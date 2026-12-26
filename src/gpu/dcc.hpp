@@ -5,21 +5,22 @@
 #include <cstring>
 
 namespace ps5::gpu {
+// AnyPS5 DccMetadata.cpp DccKeyCount for single-level R64KBX surfaces.
+inline std::size_t dcc_key_count(TiledSurface surface) {
+    const auto keys = surface.size / 256;
+    if (surface.pixel_bytes() != 4) return keys;
+    const std::size_t columns = (surface.width + 511) / 512;
+    const std::size_t rows = (surface.height + 511) / 512;
+    return std::max(keys, columns * rows * 4096);
+}
+
 // AnyPS5 7251c7a8 Graphics/src/{GuestTextureResource,State,DccMetadata}.cpp.
 // One pipe-aligned R64KBX surface, one slice, one mip, packed RGB10A2
 // UNORM with alpha in the high bits. The geometry decoders check that ABI.
 class DccLayout {
-    static std::size_t key_count(TiledSurface surface) {
-        // DccKeyCount: one key per 256 color bytes, rounded out to complete
-        // 512x512 metadata blocks on both axes for four-byte elements.
-        const std::size_t columns = (surface.width + 511) / 512;
-        const std::size_t rows = (surface.height + 511) / 512;
-        return std::max(surface.size / 256, columns * rows * 4096);
-    }
-
     DccLayout(TiledSurface surface, Address keys, bool target)
         : address(surface.address), bytes(surface.size), key_address(keys),
-          key_bytes(key_count(surface)), width(surface.width), height(surface.height),
+          key_bytes(dcc_key_count(surface)), width(surface.width), height(surface.height),
           render_target(target) {
         check_resource_range(keys, key_bytes);
         if (!keys || (keys < address + bytes && address < keys + key_bytes))
@@ -55,6 +56,46 @@ inline DccLayout dcc_target_layout_from_cx(Get&& get, Word slot) {
     const auto high = get(0x3a8 + slot);
     if (!low || !high || *high > 255) throw Error{"invalid_dcc_address", 0};
     return {surface, (Address(*high) << 40) | (Address(*low) << 8), true};
+}
+
+// Byte ranges only. These cannot be passed to packed clear decoding or
+// writeback. Channel order and number type do not affect the tile extent.
+struct DccCaptureRanges {
+    Address address;
+    std::size_t bytes;
+    Address key_address;
+    std::size_t key_bytes;
+};
+
+inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
+    if (slot >= 8) throw Error{"invalid_dcc_slot", 0};
+    const Word stride = 15 * slot;
+    auto read = [&](Word reg) {
+        const auto value = get(reg);
+        if (!value) throw Error{"missing_dcc_register", 0};
+        return *value;
+    };
+    const auto info = read(0x31c + stride);
+    if (info == 0x10008024) {
+        const auto packed = dcc_target_layout_from_cx(get, slot);
+        return {packed.address, packed.bytes, packed.key_address, packed.key_bytes};
+    }
+    const auto hi = read(0x390 + slot), key_hi = read(0x3a8 + slot), dims = read(0x3b0 + slot);
+    if (hi > 255 || key_hi > 255 || dims >> 28 || read(0x31b + stride) ||
+        read(0x31d + stride) || read(0x31e + stride) != 0x180028 || read(0x3b8 + slot) != 0x4dc6c000)
+        throw Error{"unsupported_dcc_capture", 0};
+    // Use the four- or eight-byte tile geometry only.
+    if (info != 0x10040730 && info != 0x10008828 && info != 0x10008e28 && info != 0x10008014)
+        throw Error{"unsupported_dcc_capture", 0};
+    const auto address = (Address(hi) << 40) | (Address(read(0x318 + stride)) << 8);
+    const auto keys = (Address(key_hi) << 40) | (Address(read(0x325 + stride)) << 8);
+    const auto surface = color_tiles(address, 1 + (dims >> 14), 1 + (dims & 16383),
+        info == 0x10040730 ? TiledPixelFormat::rgba16_float : TiledPixelFormat::rgba8_unorm);
+    const auto bytes = dcc_key_count(surface);
+    check_resource_range(keys, bytes);
+    if (!keys || (keys < address + surface.size && address < keys + bytes))
+        throw Error{"invalid_dcc_range", 0, keys, bytes, "resource"};
+    return {address, surface.size, keys, bytes};
 }
 
 template<class Get>

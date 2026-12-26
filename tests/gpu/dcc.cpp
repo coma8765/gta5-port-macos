@@ -228,6 +228,23 @@ void target() {
         if (auto it = cx.find(reg); it != cx.end()) return it->second;
         return {};
     };
+    for (Word info : {0x10040730u,0x10008828u,0x10008e28u,0x10008014u}) {
+        cx[0x31c+stride] = info;
+        const auto ranges = dcc_capture_ranges(get, slot);
+        const bool wide = info == 0x10040730;
+        check(ranges.address == color && ranges.key_address == metadata &&
+              ranges.bytes == (wide ? 262144 : 131072) && ranges.key_bytes == (wide ? 1024 : 4096));
+        reject("unsupported_packed_dcc_target", [&] { dcc_target_layout_from_cx(get, slot); });
+    }
+    cx[0x31c+stride] = 0x10008828;
+    cx.erase(0x3a8+slot);
+    reject("missing_dcc_register", [&] { dcc_capture_ranges(get, slot); });
+    cx[0x3a8+slot] = Word(color >> 40);
+    cx[0x325+stride] = Word(color >> 8);
+    reject("invalid_dcc_range", [&] { dcc_capture_ranges(get, slot); });
+    cx[0x3a8+slot] = Word(metadata >> 40);
+    cx[0x325+stride] = Word(metadata >> 8);
+    cx[0x31c+stride] = 0x10008024;
     const auto layout = dcc_target_layout_from_cx(get, slot);
     check(layout.address == color && layout.key_address == metadata && layout.render_target &&
           layout.width == 128 && layout.height == 256 && layout.bytes == 131072 && layout.key_bytes == 4096);

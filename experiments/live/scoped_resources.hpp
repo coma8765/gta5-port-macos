@@ -307,6 +307,18 @@ class Snapshotter {
             return;
         }
         const Address layers = image[4] + 1;
+        // AnyPS5 TextureFormat and TextureTiling: single-level 64 KiB
+        // blocks. A volume has depth blocks, an array has independent slices.
+        if (!(base % 65536) && image[3] == 0xa0900004 && format == 11) {
+            // R16_UINT standard 3D, 32 x 32 x 32 texels per block.
+            fetch(base, Address((width+31)/32)*((height+31)/32)*((layers+31)/32)*65536, Source::color_plane);
+            return;
+        }
+        if (!(base % 65536) && image[3] == 0xd0900fac && format == 181) {
+            // BC7: 64 x 64 elements, each covering 4 x 4 texels.
+            fetch(base, layers * ((width+255)/256)*((height+255)/256)*65536);
+            return;
+        }
         if (image[3] == 0x90900f2e && format == 56 && layers == 1 && !(base % 65536)) {
             // Standard 64 KiB, BGRA8, one mip. Each block is 128 x 128.
             fetch(base, Address((width+127)/128)*((height+127)/128)*65536, Source::color_plane);
@@ -319,7 +331,8 @@ class Snapshotter {
         Word tile_width = 128, tile_height = 128;
         if (format == 5) tile_width = tile_height = 256;
         else if (format == 71) tile_height = 64;
-        else if (format != 20 && format != 56 && format != 60) {
+        else if (format != 20 && format != 56 && format != 60 &&
+                 !(format == 22 && image[3] == 0xd1800204)) {
             missing(base, 4);
             return;
         }
@@ -663,8 +676,8 @@ class Snapshotter {
                 fetch(mask, 4096ull * ((width + 1023) / 1024) * ((height + 511) / 512));
             }
             if (info->front() & (1u << 28)) {
-                std::optional<gpu::DccLayout> layout;
-                try { layout.emplace(gpu::dcc_target_layout_from_cx(read_cx, i)); }
+                std::optional<gpu::DccCaptureRanges> layout;
+                try { layout.emplace(gpu::dcc_capture_ranges(read_cx, i)); }
                 catch (const gpu::Error&) { missing(target, 4); continue; }
                 fetch(layout->key_address, layout->key_bytes);
                 fetch(layout->address, layout->bytes, Source::color_plane);

@@ -165,9 +165,16 @@ int main() try {
         capture.resources.clear();
         auto incomplete = capture_resources(*engine, mappings, capture, shaders);
         check(incomplete.missing.size() == 1 && incomplete.missing.front().address == split);
+        auto volume = make({0xc0087602,0x240,split>>8,11u<<20,0,0xa0900004,
+                            31,0x700000,0,0,0xc0031502,1,1,1,1});
+        auto gap = capture_resources(*engine,mappings,volume,shaders);
+        check(gap.missing.size() == 1 && gap.missing.front().bytes == 65536 && volume.resources.empty());
         map_half(32768);
         check(!mappings.owns_virtual(split,65536) && mappings.covers_virtual(split,65536));
         write(split+32768, uint32_t(0x12345678));
+        check(capture_resources(*engine,mappings,volume,shaders).missing.empty());
+        check(volume.resources.size() == 1 && volume.resources.front().bytes.size() == 65536 &&
+              volume.resources.front().bytes[32768] == 0x78);
         capture.resources.clear();
         auto complete = capture_resources(*engine, mappings, capture, shaders);
         check(complete.missing.empty());
@@ -422,6 +429,10 @@ int main() try {
     storage(56, 0xd1b00f2e, 1, 65536);
     storage(20, 0xd1b00204, 1, 65536);
     storage(5, 0xd1800204, 1, 65536);
+    storage(22, 0xd1800204, 2, 131072);
+    storage(11, 0xa0900004, 32, 65536);
+    storage(11, 0xa0900004, 33, 131072);
+    storage(181, 0xd0900fac, 2, 131072);
     storage(60, 0xa1b00fac, 2, 131072);
     storage(60, 0xa0000fac, 16, 4096);
 
