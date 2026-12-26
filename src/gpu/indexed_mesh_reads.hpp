@@ -2,6 +2,7 @@
 
 #include "gpu/indexed_sampler_constants.hpp"
 #include <cstring>
+#include <map>
 
 #include "gpu/submission.hpp"
 
@@ -14,12 +15,16 @@ inline std::optional<BufferRange> mesh_vertex_range(const std::array<Word,4>& v)
     return BufferRange{base,size_t(bytes)};
 }
 
+enum class MeshReadPolicy { automatic, indexed };
+
 // Observe only loads rooted in the registered merged program's user SGPRs.
 // Walk the fall-through side of an EXECZ guard up to its join. This plans
 // possible reads, never branch outcomes or GPU execution. Stop on an
 // unfamiliar instruction rather than searching for load-like words.
 template<class Read>
-void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, Read read) {
+void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, Read read,
+                       MeshReadPolicy policy = MeshReadPolicy::automatic) {
+    const bool indexed = policy == MeshReadPolicy::indexed;
     if (users.size() > 32) return;
     std::array<std::optional<Word>,108> values{};
     std::bitset<108> original, pending, masked, table_offset;
@@ -32,14 +37,39 @@ void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, 
             values[i].reset();
         }
     };
-    size_t end = std::min<size_t>(code.size(), 128);
+    // Linear sweep of forward, acyclic blocks only. An earlier edge
+    // can bypass a wait or a selector derivation. At a join union the
+    // outstanding loads and discard all derived constants. Original
+    // user provenance only decreases, including across alternative paths.
+    std::map<size_t,std::bitset<108>> joins;
+    size_t end = std::min<size_t>(code.size(), indexed ? 1536 : 128);
     for (size_t pc = 0; pc < end;) {
+        if (!joins.empty()) {
+            auto it = joins.begin();
+            if (it->first < pc) return; // branch into a payload
+            if (it->first == pc) {
+                pending |= it->second;
+                joins.erase(it);
+                values.fill(std::nullopt);
+                masked.reset();
+                table_offset.reset();
+            }
+        }
         const Word x = code[pc++];
         if (!(x >> 31)) {
             // V_ADD_NC_U32 with a register operand.
             if ((x>>25)==37 && (x&511)<128) continue;
-            if ((x>>25)==62 && (x&511)==249) return; // SDWA can replace a scalar pair.
-            const auto n = sampler_detail::vector_words(x);
+            if ((x>>25)==62 && (x&511)==249) {
+                // RdnaVectorOpDecoder::decodeVopcSdwaFields. An explicit
+                // scalar mask replaces the default VCC pair.
+                const auto op = (x>>17)&255;
+                if (!indexed || pc==end || (op!=128 && op!=4 && op!=5)) return;
+                const Word y = code[pc++];
+                invalidate(y&0x8000 ? (y>>8)&127 : 106,2);
+                continue;
+            }
+            const auto n = (indexed && (x>>25)==62 && ((x>>17)&255)==5 &&
+                            (x&511)<=208) ? 1 : sampler_detail::vector_words(x,indexed);
             if (!n || n-1 > end-pc) return;
             pc += n-1;
             if ((x >> 25) == 62) invalidate(106,2);
@@ -52,25 +82,42 @@ void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, 
             end = std::min(end,pc+distance);
             continue;
         }
+        if (indexed && (x>>16 == 0xbf82 || x>>16 == 0xbf84 || x>>16 == 0xbf86)) {
+            const Word distance = x&0xffff;
+            if (!distance || distance >= end-pc) return;
+            // Do not consume dead fall-through bytes after an unconditional
+            // jump. Continue only at a known destination from a prior branch.
+            if (x>>16 == 0xbf82 && !joins.contains(pc)) return;
+            joins[pc+distance] |= pending;
+            continue;
+        }
         if ((x >> 16) == 0xbf8c) {
             if (!(x & 0x3f00)) pending.reset();
             continue;
         }
         if ((x >> 26) == 0x3d) {
             if (pc == end || (x & 0x3e000)) return;
+            if (!joins.empty() && joins.begin()->first == pc) return;
             const Word y = code[pc++], op = (x>>18)&255;
             const Word base = (x&63)*2, dst = (x>>6)&127, offset = y>>25;
             const Word width = 1u << (op&7);
             // AnyPS5 7251c7a8 RdnaMemoryOpDecoder.cpp: S_BUFFER_LOAD_DWORD
             // through X16 are opaque here. Invalidate every destination,
             // including selector provenance, without following a buffer.
-            if ((op > 2 && (op < 8 || op > 12)) || dst+width > 106) return;
+            const bool vcc = indexed && op >= 8 && dst == 106 && width <= 2;
+            if ((op > 2 && (op < 8 || op > 12)) || (!vcc && dst+width > 106)) return;
             for (Word i=dst; i<dst+width; ++i) if (pending[i]) return;
             if (op < 8) {
                 if (base < 8 || base+2 > users.size()+8 || !original[base] ||
-                    !original[base+1] || (y&0x1ffffff)) return;
+                    !original[base+1]) return;
+                // SMEM signed 21-bit byte displacement. Permit only a
+                // single nonnegative selector within the first 32 dwords.
+                const Word immediate = y&0x1ffffff;
+                if (immediate && (!indexed || width!=1 || offset!=125 || immediate>124)) return;
+                if (indexed && (offset == 125 ? width != 1 :
+                    width != 4 || offset >= 108 || !table_offset[offset])) return;
                 const Address address = users[base-8] | (Address(users[base-7]) << 32);
-                Word delta = 0;
+                Word delta = immediate;
                 if (offset != 125) {
                     if (offset >= values.size() || pending[offset] || !values[offset]) return;
                     delta = *values[offset];
@@ -104,14 +151,24 @@ void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, 
             for (Word shift : {0u,9u,18u}) if (((y>>shift)&511)==255) return;
             continue;
         }
-        if ((x>>16)==0xe004) {
+        if (indexed && ((x>>16)==0xd541 || (x>>16)==0xd51f || (x>>16)==0xd54a ||
+                        (x>>16)==0xd76d || (x>>16)==0xd569)) {
+            if (pc==end) return;
+            const auto y = code[pc++];
+            if ((y&511)==255 || ((y>>9)&511)==255 || ((y>>18)&511)==255) {
+                if (pc==end) return;
+                ++pc;
+            }
+            continue;
+        }
+        if ((x>>16)==0xe004 || (indexed && ((x>>16)==0xe008 || (x>>16)==0xe00c))) {
             if (pc == end) return;
             ++pc;
             continue;
         }
         if ((x>>30)!=2) return; // unhandled wide encoding
         const Word op=(x>>23)&127, dst=(x>>16)&127, a=x&255, b=(x>>8)&255;
-        if (op==126 && (dst==6 || dst==13) && a!=255 && b!=255) continue;
+        if (op==126 && (dst==6 || dst==13 || (indexed && dst==8)) && a!=255 && b!=255) continue;
         if (op==125 && (b==3 || b==6)) {
             if (a==255) {
                 if (pc==end) return;
@@ -122,12 +179,12 @@ void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, 
             continue;
         }
         if (op!=10 && op!=11 && op!=14 && op!=16 && op!=30 && op!=37 &&
-            op!=39 && op!=41 && op!=49) return;
+            op!=39 && op!=41 && op!=49 && !(indexed && (op==15 || op==36))) return;
         if (a==255 || b==255) {
             if (pc==end) return;
             ++pc;
         }
-        const Word width = (op==11 || op==37 || op==41) ? 2 : 1;
+        const Word width = (op==11 || op==15 || op==37 || op==41) ? 2 : 1;
         for (Word i=dst; i<dst+width && i<values.size(); ++i) if (pending[i]) return;
         std::optional<Word> derived;
         if (a<values.size() && !pending[a] && values[a] && b>=128 && b<=192) {

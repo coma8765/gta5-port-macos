@@ -22,14 +22,14 @@ void scalar_mesh_inputs() {
         0xbf8cc07f,
         0x87149f11,0x8f158414,0xf4080604,21u<<25,
         0x87169f10,0x8f178416,0xf4080704,23u<<25,0xbf810000};
-    auto observe = [&](auto code, size_t words) {
+    auto observe = [&](auto code, size_t words, gpu::MeshReadPolicy policy = gpu::MeshReadPolicy::automatic) {
         std::vector<Access> trace;
         const std::array<Word,4> values{0x102,0x305,0,0};
         gpu::mesh_scalar_reads(code,std::span(users).first(words),
             [&](uint64_t a,size_t n) {
                 trace.emplace_back(a,n);
                 return std::span(reinterpret_cast<const uint8_t*>(values.data()),n);
-            });
+            },policy);
         return trace;
     };
     const std::vector<Access> expected{{selectors,8},{table+80,16},{table+32,16}};
@@ -54,6 +54,43 @@ void scalar_mesh_inputs() {
         0xf4001005,0xfa000000,0xf4300804,0xfa000000,0xbf8cc07f,
         0x876a9f40,0xf42c1404,0xfa000000,0x8f6a846a,0xf4081304,106u<<25};
     check(observe(scalar,4)==std::vector<Access>{{selectors,4},{table+32,16}});
+    // A forward conditional and unconditional edge meet at a fresh
+    // selector load. Each block must establish its own offset provenance.
+    const auto indexed = gpu::MeshReadPolicy::indexed;
+    std::vector<Word> flow(130,0xbf800000);
+    flow.insert(flow.end(),{0xbf860004,0xd54a0000,0x040200ff,0x12345678,0xbf820003,
+                            0x7c0800f9,0x06869880,0x87ea147e});
+    const auto start = flow.size();
+    flow.insert(flow.end(),scalar.begin(),scalar.end());
+    flow[start+1] |= 8;
+    check(observe(flow,4).empty());
+    check(observe(flow,4,indexed)==std::vector<Access>{{selectors+8,4},{table+32,16}});
+    auto forbidden = [&](size_t at, Word x) {
+        auto bad = flow;
+        bad[at] = x;
+        check(observe(bad,4,indexed).empty());
+    };
+    forbidden(130,0xbf860002); // join inside a VOP3 literal
+    forbidden(130,0xbf86fffe); // backwards edge
+    forbidden(130,0xbf820004); // dead fallthrough
+    forbidden(136,0x06868a80); // SDWA replaces the selector pointer
+    forbidden(start+1,0xfa000002); // unaligned
+    forbidden(start+1,0xfa000080); // too far
+    forbidden(start+1,0xfa1ffffc); // negative
+    auto vcc = flow;
+    vcc.insert(vcc.begin()+start,{0xf4241a84,0xfa000000,0xbf8cc07f});
+    check(observe(vcc,4,indexed)==std::vector<Access>{{selectors+8,4},{table+32,16}});
+    vcc[start]=0xf4281a84; // X4 cannot fit VCC
+    check(observe(vcc,4,indexed).empty());
+    auto unmasked = flow;
+    unmasked[start+5]=0x876a8f40;
+    check(observe(unmasked,4,indexed)==std::vector<Access>{{selectors+8,4}});
+    auto bypass = flow;
+    bypass.insert(bypass.begin()+start,0xbf840005); // branch skips a selector load
+    check(observe(bypass,4,indexed)==std::vector<Access>{{selectors+8,4}});
+    auto clobber = flow;
+    clobber[136]=0x06868880; // one arm overwrites the descriptor pointer
+    check(observe(clobber,4,indexed)==std::vector<Access>{{selectors+8,4}});
     check(observe(loads,3).empty());
     const std::array<Word,4> descriptor{0x4000,0x100005,4,0x5204};
     auto vertices = [&](auto code, auto v) {
