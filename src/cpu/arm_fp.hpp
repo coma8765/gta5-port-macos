@@ -28,11 +28,13 @@ inline void store(const auto& m, uint8_t* out, unsigned s) {
     std::memcpy(out, m.xmm + 16*s, 16);
     if constexpr (Wide) std::memcpy(out + 16, m.high + 16*s, 16);
 }
-template<bool Wide, bool Clear>
+// Older generated headers also supplied a clear bit. The checked VEX.128
+// result clears YMMH regardless of the addressing mode.
+template<bool Wide, bool = true>
 inline void load(auto& m, unsigned d, const uint8_t* src) {
     std::memcpy(m.xmm + 16*d, src, 16);
     if constexpr (Wide) std::memcpy(m.high + 16*d, src + 16, 16);
-    else if constexpr (Clear) std::memset(m.high + 16*d, 0, 16);
+    else std::memset(m.high + 16*d, 0, 16);
     m.modified |= 1u << d;
 }
 template<bool Last>
@@ -47,7 +49,7 @@ inline bool vaesdec(auto& m, unsigned d, unsigned s) {
     auto value = vaesdq_u8(vld1q_u8(m.xmm + 16*d), vdupq_n_u8(0));
     if constexpr (!Last) value = vaesimcq_u8(value);
     value = veorq_u8(value, rhs);
-    load<false, false>(m, d, reinterpret_cast<const uint8_t*>(&value));
+    load<false>(m, d, reinterpret_cast<const uint8_t*>(&value));
     return true;
 #else
     (void)m;
@@ -58,10 +60,12 @@ inline bool vaesdec(auto& m, unsigned d, unsigned s) {
 }
 template<bool Wide>
 inline void copy(auto& m, unsigned d, unsigned s) {
-    if (d == s) return;
-    std::memcpy(m.xmm + 16*d, m.xmm + 16*s, 16);
-    if constexpr (Wide) std::memcpy(m.high + 16*d, m.high + 16*s, 16);
-    m.modified |= 1u << d;
+    if (d != s) std::memcpy(m.xmm + 16*d, m.xmm + 16*s, 16);
+    if constexpr (Wide) {
+        if (d == s) return;
+        std::memcpy(m.high + 16*d, m.high + 16*s, 16);
+        m.modified |= 1u << d;
+    } else mark(m, d);
 }
 
 // As for scalar arithmetic, check exponent bounds only when precision is
@@ -145,7 +149,7 @@ inline void load_qword(auto& m, unsigned d, uint64_t value) {
 inline void duplicate_qword(auto& m, unsigned d, uint64_t value) {
     const uint64_t out[]{value, value};
     std::memcpy(m.xmm + 16*d, out, 16);
-    m.modified |= 1u << d;
+    mark(m, d);
 }
 template<bool Wide>
 inline void broadcast_ss(auto& m, unsigned d, uint32_t value) {

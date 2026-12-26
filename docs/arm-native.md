@@ -329,7 +329,11 @@ With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVS
 
 ### Loading vector operands
 
-On ARM64 a checked scalar load reads only the requested four or eight bytes into a zeroed vector, then writes one XMM register. This keeps the upper half of YMM unchanged. The data is visible to the next guest operation immediately. Generated graphs collect the modified-register bits for loads in a local mask. All exits, including fault and short-budget paths, merge that mask with any changes made by arithmetic helpers before the dispatcher or an ordinary block resumes. Helpers in a graph may add bits, but cannot consume or clear the mask while it is incomplete. Ordinary blocks and previously generated headers continue to update the mask directly.
+The native VEX.128 moves clear the upper half of the destination YMM register, even for a register self-copy. A checked memory load reads exactly the operand width for both plain and indexed addresses. Scalar `VMOVSS` and `VMOVSD` loads zero the rest of XMM. `VMOVDDUP` duplicates one eight-byte input across XMM. A failed load leaves both halves untouched. Stores leave their source registers intact.
+
+Generated graphs collect the modified-register bits for loads in a local mask. All exits, including fault and short-budget paths, merge that mask with any changes made by arithmetic helpers before the dispatcher or an ordinary block resumes. Helpers in a graph may add bits, but cannot consume or clear the mask while it is incomplete. Ordinary blocks update the mask directly.
+
+Regenerate private headers with the current `tools/arm_native.py` and the original generation options before rebuilding the training and scoring releases. The load helper still accepts earlier calls, but old generated `VANDNPS` bodies can read the destination in place of the first encoded source. Recompiling those headers alone cannot recover the missing operand.
 
 When generating a private program with `--graph-offsets`, the compiler can keep one scalar XMM value per graph in a local variable. It ranks registers by the observed frequency of stores that could use that variable and loads that could replace its old value. It considers only the existing checked, narrow memory forms. A trace can influence the choice of register. The compiler establishes safety separately over the entire graph.
 

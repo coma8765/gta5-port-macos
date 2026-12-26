@@ -224,14 +224,14 @@ struct Machine {
         std::memcpy(p, &value, size);
         return true;
     }
-    // read() already zero-extended the last successful scalar load. Publish
-    // exactly XMM and leave YMMH alone. The graph owns the sticky dirty bit.
+    // read() zero-extended the scalar. The graph owns the sticky dirty bit.
     void publish_scalar(unsigned dst, uint64_t value) {
         const uint64_t lanes[2]{value, 0};
         std::memcpy(xmm + 16 * dst, lanes, sizeof(lanes));
+        std::memset(high + 16 * dst, 0, 16);
     }
     // The engine has a single active owner. All YMM banks are resident.
-    // Narrow SSE-delegated moves preserve YMMH in the checked reference.
+    // Only VEX moves use these helpers. A narrow destination clears YMMH.
     template<unsigned Width, bool Aligned>
     bool load_vec(auto addr, unsigned dst) {
         return load_vec<Width, Aligned>(modified, addr, dst);
@@ -242,8 +242,7 @@ struct Machine {
         auto* p = ram<false>(addr, Width);
         if (!p) return false;
         auto* v = xmm + 16 * dst;
-        // A scalar load zeroes the rest of XMM, preserving YMMH. Keep
-        // the guest read narrow even at the last byte of a checked page.
+        // Keep the guest read narrow even at the end of a checked page.
 #if defined(__aarch64__)
         static_assert(Width == 4 || Width == 8 || Width == 16);
         uint8x16_t value{};
@@ -253,6 +252,7 @@ struct Machine {
         std::memcpy(v, p, Width);
         if constexpr (Width < 16) std::memset(v + Width, 0, 16 - Width);
 #endif
+        std::memset(high + 16 * dst, 0, 16);
         dirty |= 1u << dst;
         return true;
     }
@@ -265,8 +265,7 @@ struct Machine {
         return true;
     }
     void copy_vec(unsigned dst, unsigned src) {
-        if (dst != src) std::memcpy(xmm + 16 * dst, xmm + 16 * src, 16);
-        modified |= 1u << dst;
+        fp::copy<false>(*this, dst, src);
     }
     uint64_t logic(uint64_t value, unsigned bits) {
         return integer::logic(flags, value, bits);
