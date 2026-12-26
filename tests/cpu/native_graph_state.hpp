@@ -21,10 +21,14 @@ struct Run {
     bool mutate{}, protect{};
     uint64_t fence{};
 };
-struct Stats { uint64_t regions, blocks, steps; };
+struct Stats {
+    uint64_t regions, blocks, steps;
+    uint64_t probes, misses, reuses, groups, refreshes;
+};
 Stats ordinary(State&, Run);
 Stats selected(State&, Run);
 Stats granted(State&, Run);
+Stats offset(State&, Run);
 
 #ifdef RUN_GRAPH
 #include "native_graph_image.hpp"
@@ -57,7 +61,9 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     if (cfg.protect) memory.protect(data+4096,4096,6);
     if (cfg.mutate) { text[11] ^= 1; memory.bump_text_epoch(); }
     if (std::memcmp(text,image,sizeof(image))) throw std::runtime_error("text modified");
-    return {dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges};
+    return {dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges,
+            dispatch.links.offset_probes,dispatch.links.offset_misses,dispatch.links.offset_reuses,
+            dispatch.links.offset_groups,dispatch.links.offset_refreshes};
 }
 #endif
 }

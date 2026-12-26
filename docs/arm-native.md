@@ -64,6 +64,16 @@ Each graph keeps scalar state local across joins and loops. Ordinary paths handl
 
 `ARM_REGIONS` reports live graph entries, block attempts and instruction charges when using this mode. An increase in those counts does not imply a reduction in frame time. Compare a counters-only gameplay launch to both the FEX control and the linear region build. Keep the independent reference and the same workload for all runs.
 
+### Carrying checked stack ranges along edges
+
+Use `--graph-offsets` with `--graph-trace` to test the edge-based stack policy. This is an alternative to `--graph-stack-ranges`. The resulting private program runs under the existing ARM experiment only.
+
+The compiler determines how each block changes RSP. It tries the most frequent internal edges first and groups compatible blocks whose stack accesses fit in one interval of up to 1,024 bytes. The trace supplies ordering only. For each edge into a block that needs a pointer, generated code can carry that pointer only if the source has the same checked interval and its proven stack adjustment reproduces the destination offset. A partial write, unknown change or inconsistent loop depth can require a new check. Each external entry starts from the current RSP. Frame-pointer accesses require a proven derivation from that block’s incoming RSP. Branches never carry a captured guest value in place of a memory read.
+
+A check obtains one writable, non-executable host allocation through the normal permission and GPU-fence checks. If it fails, execution publishes the already completed prefix and resumes ordinary code at the destination without recording a second entry. Budget, cancellation, target and service guards remain in force. Every store remains visible to subsequent accesses, including reads of aliased return words.
+
+For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.
