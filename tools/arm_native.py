@@ -222,7 +222,8 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None):
+def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
+         expanded_graphs=False):
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
@@ -262,7 +263,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
     for graph in graphs:
         import native_graph
         import native_graph_emit
-        native_graph.validate(graph, blocks, spans, starts, shortcuts)
+        native_graph.validate(graph, blocks, spans, starts, shortcuts, expanded=expanded_graphs)
         for k in graph.roots:
             pc = graph.nodes[k].pc
             if pc in graph_roots or pc in regions:
@@ -388,6 +389,8 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--experimental-expanded-graphs', action='store_true',
+                     help='select up to 24 graphs of 128 blocks and 16 entries (requires --graph-trace)')
     proofs = cli.add_mutually_exclusive_group()
     proofs.add_argument('--graph-offsets', action='store_true',
                         help='share checked stack ranges along compatible graph edges')
@@ -400,6 +403,8 @@ def main():
         cli.error('--include-startup requires --profile and --warm-sites')
     if args.startup_text and not args.include_startup:
         cli.error('--startup-text requires --include-startup')
+    if args.experimental_expanded_graphs and not args.graph_trace:
+        cli.error('--experimental-expanded-graphs requires --graph-trace')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -459,7 +464,8 @@ def main():
     if args.graph_trace:
         import native_graph
         graphs = native_graph.select(blocks, spans, native_region.trace_words(args.graph_trace),
-                                     continuations(blocks), weights=weights)
+                                     continuations(blocks), weights=weights,
+                                     expanded=args.experimental_expanded_graphs)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
     if args.region_trace:
         if not 1 <= args.regions <= 512:
@@ -477,7 +483,8 @@ def main():
             for pc in warm:
                 print(f'  {literal(pc)},', file=f)
             print('};', file=f)
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges, offsets=weights):
+        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
+                         offsets=weights, expanded_graphs=args.experimental_expanded_graphs):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

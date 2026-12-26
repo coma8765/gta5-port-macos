@@ -2,7 +2,9 @@
 from array import array
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
@@ -19,9 +21,10 @@ def inventory(images):
     return arm.inventory(rows, len(rows))[:2]
 
 
-def choose(blocks, spans, offsets, *, weights=None):
+def choose(blocks, spans, offsets, *, weights=None, expanded=False):
     words = array('Q', (0 if p is None else BASE+p for p in offsets))
-    return native_graph.select(blocks, spans, words, arm.continuations(blocks), weights=weights)
+    return native_graph.select(blocks, spans, words, arm.continuations(blocks),
+                               weights=weights, expanded=expanded)
 
 
 class GraphTest(unittest.TestCase):
@@ -59,8 +62,9 @@ class GraphTest(unittest.TestCase):
             replace(graph, nodes=(call, cont, replace(ret, successors=(3,)))),
             replace(graph, nodes=(call, cont, replace(ret, steps=1))),
         ):
-            with self.assertRaises(ValueError):
-                list(arm.emit(blocks, spans, set(), graphs=[unsafe]))
+            for expanded in (False, True):
+                with self.assertRaises(ValueError):
+                    list(arm.emit(blocks, spans, set(), graphs=[unsafe], expanded_graphs=expanded))
 
     def test_branch(self):
         blocks, spans = inventory([(0, '7502 eb02 eb00 ffe0')])
@@ -113,10 +117,61 @@ class GraphTest(unittest.TestCase):
             images.append((address, 'e8'+rel.hex()+' ffe0'))
             path.extend([address, 128, address+5, None]*(k+2))
         blocks, spans = inventory(images)
-        graph, = choose(blocks, spans, path)
-        ret = next(v for v in graph.nodes if v.kind == 'ret')
-        self.assertEqual([graph.nodes[j].pc-BASE for j in ret.successors],
-                         [37, 53, 69, 85])
+        for expanded in (False, True):
+            graph, = choose(blocks, spans, path, expanded=expanded)
+            ret = next(v for v in graph.nodes if v.kind == 'ret')
+            self.assertEqual([graph.nodes[j].pc-BASE for j in ret.successors],
+                             [37, 53, 69, 85])
+
+    def test_expanded_limits(self):
+        # Every ring exceeds both node limits. There are more independent
+        # rings than either graph budget can retain.
+        ring = 'eb00'*128 + 'e9' + (-261).to_bytes(4, 'little', signed=True).hex()
+        blocks, spans = inventory([(512*k, ring) for k in range(25)])
+        path = []
+        for k in range(25):
+            path.extend([512*k+2*j for j in range(129)]*4 + [None])
+        graphs = choose(blocks, spans, path, expanded=True)
+        self.assertEqual(graphs, choose(dict(reversed(blocks.items())), spans, path, expanded=True))
+        self.assertEqual(len(graphs), 24)
+        self.assertEqual(len({node.pc for g in graphs for node in g.nodes}), 24*128)
+        for g in graphs:
+            self.assertEqual((len(g.nodes), len(g.roots)), (128, 16))
+            reached = set(g.roots)
+            todo = list(g.roots)
+            while todo:
+                for j in g.nodes[todo.pop()].successors:
+                    if j not in reached:
+                        reached.add(j)
+                        todo.append(j)
+            self.assertEqual(len(reached), 128)
+        # Validation has to use the same preset. Selecting a larger
+        # plan must not change default limits in this process.
+        starts = [pc for pc, _ in spans]
+        hints = arm.continuations(blocks)
+        g = graphs[0]
+        native_graph.validate(g, blocks, spans, starts, hints, expanded=True)
+        with self.assertRaisesRegex(ValueError, 'invalid graph size'):
+            native_graph.validate(g, blocks, spans, starts, hints)
+        for bad in (replace(g, roots=tuple(range(17))), replace(g, nodes=g.nodes+(g.nodes[0],))):
+            with self.assertRaisesRegex(ValueError, 'invalid graph size'):
+                native_graph.validate(bad, blocks, spans, starts, hints, expanded=True)
+        self.assertEqual(len(choose(blocks, spans, path)), 12)
+
+    def test_expanded_cli(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, trace, out = (Path(folder)/name for name in ('image', 'trace', 'header'))
+            code.write_bytes(b'\xeb\x00'*127 + b'\xe9' + (-259).to_bytes(4, 'little', signed=True))
+            trace.write_bytes(b''.join((BASE+2*k).to_bytes(8, 'little') for k in range(128))*4)
+            cmd = [sys.executable, '-B', arm.__file__, '--raw', code, '--base', str(BASE), '--output', out]
+            option = '--experimental-expanded-graphs'
+            failed = subprocess.run([*cmd, option], capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn(option+' requires --graph-trace', failed.stderr)
+            self.assertFalse(out.exists())
+            result = subprocess.check_output([*cmd, option, '--graph-trace', trace, '--graph-offsets'], text=True)
+            self.assertIn('experimental graphs 1 blocks 128', result)
+            self.assertIn(f'void graph{BASE}(Machine& m)', out.read_text())
 
     def test_bounds_and_order(self):
         # Fifteen disjoint 72-block rings, each too large for one graph.

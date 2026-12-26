@@ -11,9 +11,16 @@ from heapq import heapify, heappop, heappush
 
 from fex_regions_aot import COND, LIMIT, X86_OP_IMM
 
-MAX_NODES = 64
-MAX_GRAPHS = 768 // MAX_NODES
-MAX_ROOTS = 8
+
+@dataclass(frozen=True)
+class Limits:
+    graphs: int
+    nodes: int
+    roots: int
+
+
+DEFAULT = Limits(graphs=12, nodes=64, roots=8)
+EXPANDED = Limits(graphs=24, nodes=128, roots=16)
 MAX_RETURNS = 4
 
 
@@ -55,7 +62,7 @@ def _edges(seq, continuations):
     raise ValueError('inconsistent graph terminator')
 
 
-def _partition(edges):
+def _partition(edges, limits):
     # Merge the hottest neighboring pair. PC order breaks every tie.
     adj = defaultdict(Counter)
     for (u, v), weight in edges.items():
@@ -69,7 +76,7 @@ def _partition(edges):
         neg, u, v = heappop(heap)
         if u not in groups or v not in groups or adj[u][v] != -neg:
             continue
-        if len(groups[u]) + len(groups[v]) > MAX_NODES:
+        if len(groups[u]) + len(groups[v]) > limits.nodes:
             continue
         groups[u].update(groups.pop(v))
         del adj[u][v]
@@ -86,7 +93,7 @@ def _partition(edges):
         if u in owner and owner[u] == owner.get(v):
             gain[owner[u]] += weight
     order = sorted(gain, key=lambda k: (-gain[k], k))
-    return [groups[k] for k in order if len(groups[k]) >= 2][:MAX_GRAPHS]
+    return [groups[k] for k in order if len(groups[k]) >= 2][:limits.graphs]
 
 
 def _size(pc, seq, starts, spans):
@@ -107,8 +114,9 @@ def _size(pc, seq, starts, spans):
     return end - pc
 
 
-def select(blocks, spans, words, continuations, *, weights=None):
+def select(blocks, spans, words, continuations, *, weights=None, expanded=False):
     """Consume native_region.trace_words. Zero and unknown PCs cut edges."""
+    limits = EXPANDED if expanded else DEFAULT
     legal = {pc: _edges(seq, continuations) for pc, seq in blocks.items()}
     visits, hits = Counter(), Counter()
     prev = None
@@ -125,7 +133,7 @@ def select(blocks, spans, words, continuations, *, weights=None):
         weights.update(hot)
     starts = [pc for pc, _ in spans]
     graphs = []
-    for group in _partition(hot):
+    for group in _partition(hot, limits):
         incoming = {u: visits[u] for u in group}
         targets = {}
         for u in group:
@@ -137,7 +145,7 @@ def select(blocks, spans, words, continuations, *, weights=None):
             # All remaining visits entered from outside the retained edges.
             for v in targets[u]:
                 incoming[v] -= hot[u, v]
-        roots = sorted(group, key=lambda u: (-incoming[u], -visits[u], u))[:MAX_ROOTS]
+        roots = sorted(group, key=lambda u: (-incoming[u], -visits[u], u))[:limits.roots]
         live, todo = set(roots), list(roots)
         while todo:
             for v in targets[todo.pop()]:
@@ -152,10 +160,11 @@ def select(blocks, spans, words, continuations, *, weights=None):
     return graphs
 
 
-def validate(graph, blocks, spans, starts, continuations):
+def validate(graph, blocks, spans, starts, continuations, *, expanded=False):
     """Recheck plans at emission. No trace edge can waive a text guard."""
+    limits = EXPANDED if expanded else DEFAULT
     nodes = graph.nodes
-    if not 0 < len(nodes) <= MAX_NODES or not 0 < len(graph.roots) <= MAX_ROOTS:
+    if not 0 < len(nodes) <= limits.nodes or not 0 < len(graph.roots) <= limits.roots:
         raise ValueError('invalid graph size')
     if len({v.pc for v in nodes}) != len(nodes):
         raise ValueError('duplicate graph block')
