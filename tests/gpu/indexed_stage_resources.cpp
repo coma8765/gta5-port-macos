@@ -75,6 +75,46 @@ void reject(const CompiledModule& module, const IndexedDrawStep& draw, std::span
     throw std::runtime_error("accepted invalid indexed stage resources");
 }
 
+void procedural_vertex() {
+    Words users{0x410000,71u<<20,0,0x90900fac,0,0x700000,0,0,0,high,3,0x4dfac};
+    auto draw = draw_for(users,true);
+    auto m = module_for(users,1,true);
+    m.bindings[0].guest_descriptor = {0,high,3,0};
+    m.bindings[0].buffer_extent = m.bindings[0].buffer_read_bound = {36};
+    auto& image = m.bindings.emplace_back();
+    image.binding = 3;
+    image.role = CompiledBindingRole::guest_images;
+    image.kind = CompiledBindingKind::sampled_image;
+    image.image_shape = image.count = 1;
+    image.image_samplers = {0};
+    image.guest_descriptor.assign(users.begin(),users.begin()+8);
+    IndexedDescriptorLayout layout{0xffff,0,{},{},{}};
+    layout.procedural = true;
+    layout.direct_buffers = {8};
+    layout.direct_images = {0};
+    const std::vector<uint8_t> bytes(48,0x72);
+    const std::array memory{Snapshot{base,bytes}};
+    const auto resources = resolve_indexed_stage_resources(m,draw,memory,&layout);
+    check(resources.buffers.size()==1 && resources.buffers[0].bytes.size()==48 &&
+          resources.images.size()==1 && resources.images[0][3]==0x90900fac &&
+          resources.samplers.empty() && resources.eud.empty());
+    auto bad = layout;
+    bad.direct_buffers = {12};
+    reject(m,draw,memory,"invalid_indexed_vertex_layout",&bad);
+    auto copy = m;
+    copy.bindings[0].guest_descriptor[3] = 0x4dfac;
+    reject(copy,draw,memory,"invalid_indexed_vertex_layout",&layout);
+    copy = m;
+    copy.bindings[1].guest_descriptor[0] ^= 1;
+    reject(copy,draw,memory,"indexed_descriptor_mismatch",&layout);
+    users[11] ^= 1;
+    reject(m,draw_for(users,true),memory,"invalid_indexed_vertex_layout",&layout);
+    const std::array short_data{Snapshot{base,std::span(bytes).first(36)}};
+    reject(m,draw,short_data,"missing_range",&layout);
+    draw.indices.automatic = true;
+    reject(m,draw,memory,"invalid_indexed_vertex_layout",&layout);
+}
+
 void storage() {
     Words users;
     for (Word i = 0; i < 5; ++i)
@@ -974,6 +1014,7 @@ void extended_sampling() {
 
 int main() {
     storage();
+    procedural_vertex();
     vertex_table();
     fragment_payloads();
     halfword_records();

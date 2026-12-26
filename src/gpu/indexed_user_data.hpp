@@ -12,6 +12,7 @@ struct IndexedDescriptorLayout {
     // Subsets of buffers/direct_buffers declared in the compute RW Sharp table.
     std::vector<Word> rw_buffers{}, direct_rw_buffers{};
     std::vector<Word> direct_rw_images{}, rw_images{};
+    bool procedural{}; // Indexed vertex stage without a fetch table or EUD.
 };
 
 using IndexedPixelLayout = IndexedDescriptorLayout;
@@ -51,7 +52,15 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     if (!user || read(*user+42,2) || read(*user+44,2) != 11) return {};
     const Word words = Word(read(*user+40,2));
     const auto direct = section(*user,22,2);
-    if ((!compute && !words && !capture) || words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
+    if (words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
+    // DecodeVertexStageInfo has no fixed-function fetch in this case.
+    // Do not treat a partially bound direct table as a procedural shader.
+    bool procedural = vertex && !words && !read(80,4);
+    for (size_t i=0; procedural && i<11; ++i)
+        procedural = read(*direct+2*i,2) == 0xffff;
+    if (!compute && !words && !capture && !procedural) return {};
+    if (procedural && (read(*user+46,2)!=1 || read(*user+48,2) ||
+                       read(*user+50,2) || read(*user+52,2)!=1)) return {};
     const Word pointer = Word(read(*direct+5*2,2));
     // Direct-only headers declare no EUD and mark its SGPR absent.
     if (words ? (pointer >= 31 || ((compute || vertex) && pointer % 2)) : pointer != 0xffff) return {};
@@ -60,7 +69,7 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     if (words) occupied[pointer] = occupied[pointer+1] = true;
     // The primitive shader shares its direct user bank with the fetch
     // tables. Only the three known pointer pairs may appear in this layout.
-    if (vertex) {
+    if (vertex && !procedural) {
         for (size_t i = 0; i < 11; ++i) {
             if (i == 5) continue;
             const auto slot = read(*direct+2*i,2);
@@ -103,14 +112,18 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
             else (buffer ? result.buffers : result.images).push_back(relative);
         }
     }
+    if (procedural && (result.direct_images != std::vector<Word>{0} ||
+                       result.direct_buffers != std::vector<Word>{8})) return {};
+    result.procedural = procedural;
     return result;
 }
 
 // Direct-only V#s can also be declared by a primitive with no EUD.
-// Limit this capture path to buffer-only layouts; execution continues
-// to resolve non-EUD programs through the direct stage ABI.
+// Outside the procedural pair, limit this capture path to buffer-only
+// layouts. Existing direct programs continue through the direct stage ABI.
 inline auto captured_vertex_layout(Address header, std::span<const uint8_t> h) {
     auto layout = indexed_descriptor_layout(header,h,false,true,true);
+    if (layout && !layout->words && layout->procedural) return layout;
     if (layout && !layout->words && (layout->direct_buffers.empty() ||
         !layout->direct_images.empty() || !layout->direct_samplers.empty())) layout.reset();
     return layout;

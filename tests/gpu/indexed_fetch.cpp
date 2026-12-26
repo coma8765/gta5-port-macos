@@ -67,6 +67,34 @@ struct Fixture {
 }
 
 int main() {
+    {
+        Fixture f(8);
+        f.put(80,0,4);
+        f.put(48,0);
+        std::fill_n(f.image.begin()+152,22,0xff);
+        f.put(104,header+176);
+        f.put(128,header+178);
+        f.put(142,1,2);
+        f.put(148,1,2);
+        f.put(176,0,2);
+        f.put(178,0x8008,2);
+        const auto layout = indexed_fetch_layout(header,f.image);
+        check(layout && layout->buffers==0xffff && layout->attributes==0xffff &&
+              layout->semantics.empty() && !indexed_fetch_layout(header,f.image,true));
+        const auto vertex = indexed_vertex_layout(header,f.image);
+        const auto capture = captured_vertex_layout(header,f.image);
+        check(vertex && capture && vertex->procedural && capture->procedural &&
+              !vertex->words && vertex->pointer==0xffff &&
+              vertex->direct_images==std::vector<Word>{0} &&
+              vertex->direct_buffers==std::vector<Word>{8});
+        for (auto pos : {80,90,136,138,140,142,144,146,148,152,162,168,172,176,178}) {
+            auto bad = f.image;
+            bad[pos] ^= 1;
+            check(!indexed_fetch_layout(header,bad) && !indexed_vertex_layout(header,bad));
+        }
+        f.put(128,header+176);
+        check(!indexed_fetch_layout(header,f.image));
+    }
     for (Word words : {8u,24u}) {
         Fixture f(words);
         auto layout = indexed_fetch_layout(header, f.image);

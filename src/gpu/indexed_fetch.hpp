@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/commands.hpp"
+#include "gpu/indexed_user_data.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -30,6 +31,10 @@ inline std::optional<IndexedFetchLayout> indexed_fetch_layout(Address address, s
     const auto user = read(8,8) - address;
     const auto inputs = read(48,8) - address;
     const auto count = read(80,4);
+    if (!count && !automatic) {
+        const auto layout = indexed_vertex_layout(address,h);
+        if (layout && layout->procedural) return IndexedFetchLayout{0xffff,0xffff,{}};
+    }
     if (!inside(user,56,8) || !count || count > 32 || !inside(inputs,count*4,4) ||
         read(user+44,2) != 11) return {};
     const auto direct = read(user,8) - address;

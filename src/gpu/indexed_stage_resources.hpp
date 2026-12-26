@@ -63,9 +63,19 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     // Only a caller-verified vertex header can authorize extended resources.
     const Word group = vertex ? 0 : 65;
     const bool vertex_eud = vertex && layout;
+    const bool procedural = layout && layout->procedural;
+    if (procedural) {
+        require(vertex && !draw.indices.automatic && module.vertex_attributes.empty() &&
+                !layout->words && layout->pointer == 0xffff && layout->buffers.empty() &&
+                layout->images.empty() && layout->samplers.empty() && layout->direct_samplers.empty() &&
+                layout->direct_buffers == std::vector<Word>{8} && layout->direct_images == std::vector<Word>{0} &&
+                users.words.size() >= 12 && users.words[3] == 0x90900fac &&
+                ((users.words[1]>>20)&511) == 71 && users.words[11] == 0x4dfac &&
+                users.words[9]>>16 == 16 && derived_samplers.empty(), "invalid_indexed_vertex_layout");
+    }
     require(!vertex || vertex_eud || derived_samplers.empty(), "unsupported_indexed_stage_abi");
     if (vertex_eud)
-        require(users.first_sgpr == 8 && !(layout->pointer % 2) &&
+        require(users.first_sgpr == 8 && (procedural || !(layout->pointer % 2)) &&
                 layout->rw_buffers.empty() && layout->direct_rw_buffers.empty() &&
                 layout->rw_images.empty() && layout->direct_rw_images.empty(), "invalid_indexed_vertex_layout");
     const CompiledBinding* flat = nullptr;
@@ -124,6 +134,10 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             }
         }
     }
+    if (procedural)
+        require(module.bindings.size()==2 && storage && storage->count==1 && images && images->count==1 &&
+                !images->image_samplers.front() && !storage->guest_descriptor[3],
+                "invalid_indexed_vertex_layout");
     require(!flat || !vertex || !storage || storage->count < 24, "invalid_indexed_binding_count");
     require(!samplers || images || array_image || volume_images, "missing_indexed_sampling_pair");
     // The caller authenticates both fragment activity arrays. Absent proof
@@ -186,7 +200,10 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     std::array<Word,32+indexed_pixel_eud_words> words{};
     std::ranges::copy(users.words,words.begin());
     std::array<std::optional<Role>,32+indexed_pixel_eud_words> declared{};
-    if (layout) {
+    if (procedural) {
+        declared[0] = Role::guest_images;
+        declared[8] = Role::guest_buffers;
+    } else if (layout) {
         // DescriptorBindingBuilder subtracts userDataBase from reflected
         // registers. Sharp offsets and the pointer already index words[0].
         const char* invalid = vertex ? "invalid_indexed_vertex_layout" : "invalid_indexed_pixel_layout";
