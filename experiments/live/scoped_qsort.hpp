@@ -48,13 +48,25 @@ class ScopedQsort : private ScopedComparator {
         if (limit == services::ScopedSort::Limit::live && image && r.rdx >= 4 && r.rcx >= image->bias) {
             const auto offset = r.rcx - image->bias;
             constexpr auto length = services::ascending_u32_key.size();
-            const bool executable = std::ranges::any_of(image->module.segments, [&](const auto& segment) {
-                return (segment.flags & 3) == 1 && segment.filesz >= length && offset >= segment.vaddr &&
+            const auto segment_it = std::ranges::find_if(image->module.segments, [&](const auto& segment) {
+                return (segment.flags == 1 || segment.flags == 5) && segment.filesz >= length &&
+                       segment.filesz <= segment.memsz && offset >= segment.vaddr &&
                        offset - segment.vaddr <= segment.filesz - length;
             });
-            if (executable && services::verified_u32_key(engine.memory(), r.rcx, r.rdi, r.rsi * r.rdx)) {
-                s.state.finish_u32_key(engine.memory());
-                return true;
+            if (segment_it != image->module.segments.end() &&
+                services::disjoint_u32_comparator(r.rcx, r.rdi, r.rsi * r.rdx)) {
+                // Inspect immutable instructions, including execute-only image text.
+                // Record and stack accesses still use checked guest data permissions.
+                std::array<uint8_t, length> body{};
+                auto status = engine.memory().read(r.rcx, body);
+                if (status == cpu::CopyResult::protected_access && segment_it->flags == 1) {
+                    engine.read(r.rcx, body);
+                    status = cpu::CopyResult::ok;
+                }
+                if (status == cpu::CopyResult::ok && body == services::ascending_u32_key) {
+                    s.state.finish_u32_key(engine.memory());
+                    return true;
+                }
             }
         }
         auto it = pending.emplace(thread, std::move(s)).first;

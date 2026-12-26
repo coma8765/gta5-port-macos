@@ -157,10 +157,11 @@ void sort_records() {
 enum class ComparatorCase { exact, modified, truncated, writable, disabled, no_image };
 
 template<size_t Count>
-void verified_records(ComparatorCase mode) {
+void verified_records(ComparatorCase mode, bool execute_only = false) {
     auto engine = cpu::unicorn();
     auto& e = *engine;
-    e.map(code, 4096, 5);
+    const auto flags = execute_only ? 1u : 5u;
+    e.map(code, 4096, flags);
     e.map(data, 4096, 6);
     e.map(top, 65536, 6);
     e.write(code, std::array<uint8_t,6>{0xe8,59,0,0,0,0xcc});
@@ -177,7 +178,7 @@ void verified_records(ComparatorCase mode) {
     loader::Mapping image{};
     image.bias = code;
     const auto length = body.size() + (mode == ComparatorCase::modified);
-    image.module.segments.push_back({0,compare-code,length,length,5});
+    image.module.segments.push_back({0,compare-code,length,length,flags});
     auto& segment = image.module.segments.front();
     if (mode == ComparatorCase::truncated) --segment.filesz;
     if (mode == ComparatorCase::writable) segment.flags |= 2;
@@ -216,6 +217,8 @@ void verified_records(ComparatorCase mode) {
         sort.resume(e,t,reply,data,top);
     }
     const auto done = run(code+5);
+    if (execute_only)
+        check(e.memory().read(compare,body) == cpu::CopyResult::protected_access);
     Bytes result{};
     e.read(base,result);
     check(done.rsp == top && done.rax == saved && std::bit_cast<Table>(result) == expected);
@@ -377,6 +380,8 @@ int main() try {
     sort_records<4990,2>();
     live_sort_limits();
     verified_records<4990>(ComparatorCase::exact);
+    verified_records<4990>(ComparatorCase::exact, true);
+    verified_records<12>(ComparatorCase::modified, true);
     for (const auto mode : {ComparatorCase::modified, ComparatorCase::truncated, ComparatorCase::writable,
                             ComparatorCase::disabled, ComparatorCase::no_image})
         verified_records<12>(mode);

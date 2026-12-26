@@ -14,13 +14,10 @@ namespace ps5::services {
 inline constexpr std::array<uint8_t, 13> ascending_u32_key{
     0x8b, 0x07, 0x3b, 0x06, 0x0f, 0x97, 0xc0, 0x1c, 0, 0x0f, 0xbe, 0xc0, 0xc3};
 
-inline bool verified_u32_key(cpu::GuestMemory& memory, uint64_t target, uint64_t base, uint64_t bytes) {
-    std::array<uint8_t, ascending_u32_key.size()> code{};
-    if (!target || target > UINT64_MAX - (code.size() - 1) ||
-        (target < base ? base - target < code.size() : target - base < bytes) ||
-        memory.read(target, code) != cpu::CopyResult::ok || code != ascending_u32_key)
-        return false;
-    return true;
+inline bool disjoint_u32_comparator(uint64_t target, uint64_t base, uint64_t bytes) {
+    constexpr auto length = ascending_u32_key.size();
+    return target && target <= UINT64_MAX - (length - 1) &&
+           (target < base ? base - target >= length : target - base >= bytes);
 }
 
 // https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1226

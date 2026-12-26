@@ -15,7 +15,9 @@ inline bool batch11_primary(uint64_t offset, std::string_view nid) noexcept {
 inline bool verified_sort_u32(cpu::GuestMemory& memory, const cpu::Registers& r) {
     if (!r.rdi || r.rdx!=4 || r.rsi<2 || r.rsi>4096 || r.rdi>UINT64_MAX-(4*r.rsi-1))
         return false;
-    return verified_u32_key(memory, r.rcx, r.rdi, 4 * r.rsi);
+    std::array<uint8_t, ascending_u32_key.size()> code{};
+    return disjoint_u32_comparator(r.rcx, r.rdi, 4 * r.rsi) &&
+           memory.read(r.rcx, code) == cpu::CopyResult::ok && code == ascending_u32_key;
 }
 
 inline uint64_t batch11_dispatch(std::string_view nid, cpu::GuestMemory& memory,
