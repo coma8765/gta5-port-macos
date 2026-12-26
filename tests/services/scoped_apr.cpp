@@ -16,7 +16,7 @@ void rejects(auto action, std::string_view reason) {
 }
 
 constexpr uint64_t large = (1ull << 34) + 23;
-struct Tree final : content::Tree {
+struct Tree : content::Tree {
     mutable unsigned stats{};
     std::optional<content::Entry> stat(std::string_view name) const override {
         ++stats;
@@ -40,7 +40,7 @@ struct Tree final : content::Tree {
     }
 };
 
-struct Memory final : cpu::GuestMemory {
+struct Memory : cpu::GuestMemory {
     content::Bytes data = content::Bytes(131072, 0xab);
     bool writable = true;
     uint64_t denied = UINT64_MAX;
@@ -63,6 +63,75 @@ struct Memory final : cpu::GuestMemory {
         return v;
     }
 };
+
+void large_reads() {
+    using namespace services;
+    constexpr uint32_t mib=1u<<20, chunk=4*mib, source_size=64*mib+17, request=source_size+16;
+    constexpr uint64_t destination=0x100010000;
+    struct Source final : Tree {
+        mutable size_t consumed{};
+        bool fail_last{};
+        std::optional<content::Entry> stat(std::string_view name) const override {
+            check(name=="dir/a");
+            return content::Entry{"a", source_size};
+        }
+        content::Bytes read(std::string_view name,uint64_t at,size_t n) const override {
+            check(name=="dir/a" && at==consumed && n && n<=chunk && at+n<=source_size);
+            consumed+=n;
+            if (fail_last && consumed==source_size) throw std::runtime_error("late_source_io");
+            return content::Bytes(n,uint8_t(1+at/chunk));
+        }
+    } source;
+    // Validate a single atomic store without allocating a second 64 MiB buffer.
+    struct Sink final : Memory {
+        unsigned writes{};
+        cpu::CopyResult write(uint64_t at,std::span<const uint8_t> bytes) override {
+            if (at!=destination) return Memory::write(at,bytes);
+            ++writes;
+            check(bytes.size()==request);
+            for (size_t i=0;i<source_size;i+=chunk)
+                check(bytes[i]==1+i/chunk && bytes[i+std::min<size_t>(chunk,source_size-i)-1]==bytes[i]);
+            check(std::ranges::all_of(bytes.subspan(source_size),[](uint8_t c) {return !c;}));
+            return cpu::CopyResult::ok;
+        }
+    } memory;
+    ScopedFileMeta metadata;
+    ScopedApr ordinary(source,metadata), expanded(source,metadata,nullptr,nullptr,true);
+    constexpr uint64_t object=64, commands=96, ticket=160, paths=192, id=208;
+    memory.put(paths,256);
+    memory.text(256,"/app0/dir/a");
+    check(!expanded.dispatch("WT-5NKy42fw",memory,{.rdi=paths,.rsi=1,.rdx=id}) && !memory.get(id));
+    auto install=[&](uint32_t size,uint32_t extra=0,uint32_t file=0) {
+        std::array<uint32_t,10> reads{
+            0x428,size-1,file,uint32_t(destination),uint32_t(destination>>32),
+            0x428,extra-1,file,uint32_t(destination),uint32_t(destination>>32)};
+        memory.put(object,uint64_t(extra ? 40 : 20)<<32);
+        memory.put(object+8,uint64_t{40}<<32);
+        memory.put(object+16,commands);
+        std::memcpy(memory.data.data()+commands,reads.data(),sizeof(reads));
+    };
+    const auto& [submit,with_id,with_result,wait]=scoped_apr_submit_nids;
+    auto issue=[&](ScopedApr& session) {
+        return session.dispatch(with_id,memory,{.rdi=object,.rdx=ticket});
+    };
+    auto status=[&] {return expanded.dispatch(wait,memory,{.rdi=memory.get(ticket)});};
+    install(request);
+    rejects([&] {issue(ordinary);},"apr_read_budget");
+    install(128*mib,128*mib+1);
+    rejects([&] {issue(expanded);},"apr_read_budget");
+    check(!source.consumed && !memory.writes && memory.get(ticket)==0xabababab);
+    // Invalid file IDs exercise exact aggregate caps without a large allocation.
+    install(64*mib,0,1);
+    check(!issue(ordinary) && memory.get(ticket)==1);
+    install(128*mib,128*mib,1);
+    check(!issue(expanded) && memory.get(ticket)==1 && status()==0x80020002);
+    install(request);
+    source.fail_last=true;
+    check(!issue(expanded) && status()==0x80020005 && source.consumed==source_size && !memory.writes);
+    source.fail_last=false;
+    source.consumed=0;
+    check(!issue(expanded) && !status() && source.consumed==source_size && memory.writes==1);
+}
 
 void counter_commands() {
     using namespace services;
@@ -125,6 +194,7 @@ void counter_commands() {
 
 int main() {
     counter_commands();
+    large_reads();
     Memory m;
     Tree tree;
     services::ScopedFileMeta metadata;
