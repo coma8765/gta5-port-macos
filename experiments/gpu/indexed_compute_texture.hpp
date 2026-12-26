@@ -27,6 +27,7 @@ inline Layout layout(const IndexedComputeImage& image) {
     // Both RG16 shaders write raw channel bits, including the packed half pair.
     if (!image.volume && image.layout != IndexedComputeImage::Layout::standard) {
         return {image.two_dimensional() ? MTLTextureType2D : MTLTextureType2DArray,
+                image.layout == IndexedComputeImage::Layout::tiled_r16_mip ? MTLPixelFormatR16Uint :
                 image.texel_bytes == 1 ? MTLPixelFormatR8Uint : MTLPixelFormatRG16Uint,
                 MTLRegionMake2D(0,0,image.width,image.height),row,plane,bytes};
     }
@@ -60,7 +61,7 @@ inline id<MTLTexture> indexed_compute_texture(id<MTLDevice> device, const Indexe
 }
 
 // The queue owner calls this only after successful command-buffer completion.
-inline std::vector<Resource> indexed_texture_results(id<MTLTexture> texture, const IndexedComputeImage& image) {
+inline std::vector<uint8_t> indexed_texture_linear_result(id<MTLTexture> texture, const IndexedComputeImage& image) {
     const auto l = compute_texture_detail::layout(image);
     if (!texture || !texture.device.hasUnifiedMemory || texture.storageMode != MTLStorageModeShared ||
         texture.textureType != l.type || texture.pixelFormat != l.format ||
@@ -72,7 +73,11 @@ inline std::vector<Resource> indexed_texture_results(id<MTLTexture> texture, con
     for (NSUInteger z=0; z<texture.arrayLength; ++z)
         [texture getBytes:linear.data()+z*l.plane bytesPerRow:l.row bytesPerImage:l.plane
                fromRegion:l.region mipmapLevel:0 slice:z];
-    return indexed_storage_results(image,linear);
+    return linear;
+}
+
+inline std::vector<Resource> indexed_texture_results(id<MTLTexture> texture, const IndexedComputeImage& image) {
+    return indexed_storage_results(image,indexed_texture_linear_result(texture,image));
 }
 
 inline Resource indexed_texture_result(id<MTLTexture> texture, const IndexedComputeImage& image) {

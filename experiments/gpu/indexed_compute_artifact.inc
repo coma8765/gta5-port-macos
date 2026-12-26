@@ -353,8 +353,27 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
         else if (std::memcmp(bytes,view.bytes.data(),view.bytes.size())) fail("unexpected_grid_write");
     }
     if (texture) results.push_back(indexed_texture_result(texture,*a.image));
+    // Each binding names one writable level, but retirement replaces the
+    // entire acquired backing once. Scatter only active texels, including
+    // when multiple levels share the same tail block.
+    struct MipWrite { size_t result; const uint8_t* source; Word levels; };
+    std::map<Address,MipWrite> mip_writes;
     for (size_t i=0;i<outputs.size();++i) {
-        auto planes=indexed_texture_results(outputs[i],a.views.outputs[i]);
+        const auto& plane = a.views.outputs[i];
+        if (plane.layout == IndexedComputeImage::Layout::tiled_r16_mip) {
+            const auto linear = indexed_texture_linear_result(outputs[i],plane);
+            auto [it,first] = mip_writes.try_emplace(plane.range.address,
+                MipWrite{results.size(),plane.bytes.data(),0});
+            auto& write = it->second;
+            const Word bit = 1u << plane.level; // validated by layout()
+            if (write.source != plane.bytes.data() || (write.levels & bit))
+                fail("indexed_grid_mip_alias");
+            write.levels |= bit;
+            if (first) results.push_back({plane.range.address,{plane.bytes.begin(),plane.bytes.end()}});
+            indexed_storage_overlay(plane,linear,results.at(write.result).bytes);
+            continue;
+        }
+        auto planes=indexed_texture_results(outputs[i],plane);
         for (auto& r : planes) results.push_back(std::move(r));
     }
     return results;

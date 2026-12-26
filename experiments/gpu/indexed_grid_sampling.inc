@@ -4,6 +4,25 @@ id<MTLTexture> indexed_grid_sampled(id<MTLDevice> device, const std::array<Word,
                                     std::span<const Snapshot> memory, Word binding) {
     // Match the shader's dimension and scalar type before sharing a sampled
     // draw view. The descriptor decoders validate the format and full planes.
+    if (binding == 3 && (d[1]&0x1ff00000u) == (13u<<20) && indexed_r16_mip_control(d[3])) {
+        // BASE_LEVEL == LAST_LEVEL. Gather at Metal LOD zero sees only
+        // this guest level, with the stored half bits interpreted as float.
+        const auto mip = indexed_r16_mip(d);
+        IndexedComputeImage view{{mip.address,mip.bytes},resource_range(mip.address,mip.bytes,memory),
+                                 mip.width,mip.height,1,2,false};
+        view.layout = IndexedComputeImage::Layout::tiled_r16_mip;
+        view.level = mip.level;
+        const auto linear = indexed_storage_linear(view);
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                    width:view.width height:view.height mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) fail("indexed_grid_texture_allocation");
+        [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                     withBytes:linear.data() bytesPerRow:size_t(view.width)*2];
+        return texture;
+    }
     const bool tiled_uint = d[3] == 0x91800204 && (d[1] & ~0xc00000ffu) == (5u << 20);
     if ((binding == 3 && indexed_data_control(d[3]) && !tiled_uint) ||
         (binding == 10 && tiled_uint) ||

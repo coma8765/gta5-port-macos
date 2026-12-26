@@ -17,6 +17,7 @@
 #include "gpu/indexed_surface.hpp"
 #include "gpu/indexed_bc7.hpp"
 #include "gpu/indexed_mip.hpp"
+#include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_unorm_array.hpp"
