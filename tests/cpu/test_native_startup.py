@@ -189,6 +189,66 @@ class Startup(unittest.TestCase):
         self.evidence([(4096, 1, '0f0b'), (8192, 1, '0f0b')])
         self.cli(*self.extended, error=True)
 
+    def test_static_fallthrough(self):
+        # The ordinary count check still rejects the miscounted record.
+        # Re-decode separately from the matched text, including a faulting
+        # load. Stop before the extra executable NOP in the image.
+        raw = self.root / 'text'
+        extension = [*self.extended, '--startup-text', '0x1000', raw]
+        code = '486307488d5004'
+        self.evidence([(4096, 1, '7510'), (4098, 3, code), (8192, 1, 'c3')])
+        before = self.cli(*self.extended)
+        self.assertEqual(entries(before), {4096, 8192})
+        raw.write_bytes(bytes.fromhex('7510' + code + '90'))
+        after = self.cli(*extension)
+        self.assertEqual(entries(after), entries(before) | {4098, 4101})
+        self.assertEqual(spans(after), {**spans(before), 4098: bytes.fromhex(code)})
+        self.assertIn('m.refuse(0x1002ULL, budget - 0)', after)
+        self.assertIn('m.commit(0x1009ULL, budget - 2)', after)
+        self.assertEqual(self.cli(*extension), after)
+        self.assertEqual(self.cli(*self.extended), before)
+
+    def test_static_evidence(self):
+        raw = self.root / 'text'
+        extension = [*self.extended, '--startup-text', '4096', raw]
+        self.evidence([(4096, 1, '7510'), (4098, 2, '90'), (4100, 1, 'c3')])
+        for data in ('', '7510', '74109090c3', '75109190c3', '7510909090'):
+            raw.write_bytes(bytes.fromhex(data))
+            self.cli(*extension, error=True)
+        raw.write_bytes(bytes.fromhex('75109090c3'))
+        self.cli(*self.profile, '--startup-text', '4096', raw, error=True)
+        self.cli(*self.extended, '--startup-text', '0', raw, error=True)
+        self.cli(*self.extended, '--startup-text', (1 << 47) - 1, raw, error=True)
+        self.cli(*self.extended, '--startup-text', '4096', self.root, error=True)
+        self.assertEqual(entries(self.cli(*extension)), {4096, 4098, 4100})
+
+    def test_static_never_replaces_reduced_rows(self):
+        # Reduced rows and the ranked cut remain authoritative even when a
+        # row reports an inconsistent count. Do not turn it into a new site.
+        raw = self.root / 'text'
+        raw.write_bytes(bytes.fromhex('751090'))
+        self.evidence([(4096, 1, '7510'), (4098, 2, '90')], reduced=(0, 1))
+        for blocks in (1, 2):
+            self.cli(*self.extended, '--blocks', blocks, '--startup-text', 4096, raw, error=True)
+
+        self.evidence([(4096, 2, '7510'), (4098, 2, '90')])
+        self.cli(*self.extended, '--startup-text', 4096, raw, error=True)
+
+    def test_static_rejections(self):
+        raw = self.root / 'text'
+        extension = [*self.extended, '--startup-text', '4096', raw]
+        for head, n, code in [('eb10', 2, '90'), ('7510', 2, '9048'),
+                              ('7510', 2, 'cc'), ('7510', 0, '90'),
+                              ('7510', 3, '900f0b'), ('7510', 2, 'eb00'),
+                              ('7510', 3, '90c3'), ('7510', 18, '90'*17)]:
+            with self.subTest(head=head, code=code):
+                raw.write_bytes(bytes.fromhex(head + code))
+                self.evidence([(4096, 1, head), (4098, n, code)])
+                self.cli(*extension, error=True)
+        raw.write_bytes(bytes.fromhex('75109090'))
+        self.evidence([(4096, 1, '7510'), (4098, 3, '9090'), (4099, 1, '90')])
+        self.cli(*extension, error=True)
+
     def test_arguments(self):
         self.evidence([(4096, 1, '90')])
         raw = self.root / 'raw'

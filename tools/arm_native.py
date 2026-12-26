@@ -383,6 +383,8 @@ def main():
                      help='optional full n0-sites.tsv for private fallback precompilation')
     cli.add_argument('--include-startup', action='store_true',
                      help='append verified N0 shapes after the selected gameplay rows')
+    cli.add_argument('--startup-text', nargs=2, metavar=('BASE', 'FILE'),
+                     help='independently decode bounded conditional fallthroughs from raw RX text')
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
@@ -396,6 +398,8 @@ def main():
     args = cli.parse_args()
     if args.include_startup and not (args.profile and args.warm_sites):
         cli.error('--include-startup requires --profile and --warm-sites')
+    if args.startup_text and not args.include_startup:
+        cli.error('--startup-text requires --include-startup')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -408,12 +412,15 @@ def main():
         with (args.profile/'blocks.jsonl').open() as f:
             rows = [json.loads(line) for line in f]
     warm = []
+    text = None
     startup = [] if args.include_startup else None
     if args.warm_sites:
         if not args.profile:
             cli.error('--warm-sites requires --profile')
         import native_warm
-        warm = native_warm.hints(args.warm_sites, rows, startup=startup)
+        if args.startup_text:
+            text = native_warm.StartupText(*args.startup_text)
+        warm = native_warm.hints(args.warm_sites, rows, startup=startup, text=text)
         print('embedded fallback hints', len(warm))
     # A sparse gameplay cut can be entirely unsupported while valid
     # startup code still exists. Only the preliminary pass may be empty.
@@ -431,6 +438,21 @@ def main():
         selected = sorted(rows, key=lambda r: -r['retired'])[:args.blocks] + startup
         blocks, spans, observed = inventory(selected, len(selected))
         observed.update(retained)
+    if text:
+        added = text.fallthroughs(blocks, lower)
+        if not added:
+            cli.error('no verified startup fallthroughs')
+        print('static fallthrough instructions', len(added))
+        # New isolated spans cannot move any existing block cut. Give every
+        # instruction its own observed entry for cold resumes and short budgets.
+        extra, ranges, starts = inventory(added, len(added))
+        if blocks.keys() & starts:
+            raise ValueError('overlapping startup entry')
+        blocks.update(extra)
+        spans = sorted(spans + ranges)
+        if any(a + len(data) > b for (a, data), (b, _) in zip(spans, spans[1:])):
+            raise ValueError('overlapping startup span')
+        observed.update(starts)
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
