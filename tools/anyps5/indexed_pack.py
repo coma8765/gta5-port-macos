@@ -188,7 +188,7 @@ def check_fragment_activity(module):
         for i in range(counts[slot]):
             active = samplers[i] if slot == 122 else images[offset+i]
             if not active:
-                if slot not in (68, 122) or any(b["guest_descriptor"][width*i:width*(i+1)]):
+                if slot not in (68, 69, 122) or any(b["guest_descriptor"][width*i:width*(i+1)]):
                     raise ValueError("invalid inactive fragment descriptor")
             elif slot != 122 and b["image_samplers"][i] & disabled:
                 raise ValueError("active image references inactive sampler")

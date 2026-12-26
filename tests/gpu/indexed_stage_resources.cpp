@@ -885,6 +885,11 @@ void extended_sampling() {
     reject(bad,draw,memory,"invalid_indexed_image_sampler",&layout,derived,active,active);
     bad = sparse;
     std::fill_n(bad.bindings[1].guest_descriptor.begin(),8,0);
+    const auto unused = resolve_indexed_stage_resources(bad,draw,memory,&layout,derived,
+                                                          {false,true,true,false},active);
+    check(unused.images.back()==std::array<Word,8>{});
+    reject(bad,draw,memory,"indexed_descriptor_mismatch",&layout,derived,active,active);
+    bad.bindings[1].guest_descriptor[7] = 1;
     reject(bad,draw,memory,"invalid_indexed_stage_activity",&layout,derived,{false,true,true,false},active);
     bad = sparse;
     bad.bindings[0].guest_descriptor[0] ^= 4;

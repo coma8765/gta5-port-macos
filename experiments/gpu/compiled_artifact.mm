@@ -2856,7 +2856,7 @@ struct IndexedStage {
     // assigns independent Metal texture and sampler slot namespaces.
     std::vector<Word> texture_slots;
     std::vector<uint64_t> sampler_masks;
-    std::vector<bool> unsigned_textures;
+    std::vector<bool> unsigned_textures, array_textures;
     Word sampler_base{};
     bool sampled_only{};
     id<MTLFunction> function;
@@ -3002,6 +3002,10 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != (storage && !shader_data && !flat))
                 fail("indexed_translation_slot");
             if (storage) {
+                if (flat || (shader_data && !mesh && !draw.indices.automatic)) {
+                    const auto minimum = word(b[@"minimum_dwords"]);
+                    if (!minimum || minimum > it->guest_descriptor.size()) fail("indexed_auxiliary_extent");
+                }
                 if (flat) {
                     // The resolver proved the flattened order against the guest table.
                     if (!layout || !slots.shader_data.empty() || index >= 25 ||
@@ -3032,6 +3036,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 result.texture_slots.push_back(image_base[image_group(slot)]+i);
                 result.sampler_masks.push_back(it->image_samplers[i]);
                 result.unsigned_textures.push_back(slot == base+10);
+                result.array_textures.push_back(slot == base+4);
             }
         }
     }
@@ -3240,15 +3245,17 @@ id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,
 #include "indexed_grid_sampling.inc"
 // A proven inactive resource still needs a type-compatible argument
 // for Metal. This texture has no guest address or writeback authority.
-static id<MTLTexture> inactive_sampled_2d(id<MTLDevice> device) {
+static id<MTLTexture> inactive_sampled_2d(id<MTLDevice> device, bool array = false) {
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
         width:1 height:1 mipmapped:NO];
     d.storageMode = MTLStorageModeShared;
     d.usage = MTLTextureUsageShaderRead;
+    if (array) d.textureType = MTLTextureType2DArray;
     auto texture = [device newTextureWithDescriptor:d];
     if (!texture) fail("inactive_texture_allocation");
     Word zero{};
-    [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+    [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 slice:0
+                 withBytes:&zero bytesPerRow:4 bytesPerImage:4];
     return texture;
 }
 #include "indexed_compute_artifact.inc"
@@ -3295,7 +3302,7 @@ void bind_indexed_descriptors(id<MTLDevice> device, id<MTLRenderCommandEncoder> 
     for (size_t i=0; i<stage.resources.images.size(); ++i) {
         bool mipmapped = false;
         if (!stage.input.image_active.empty() && !stage.input.image_active[i]) {
-            textures.push_back(inactive_sampled_2d(device));
+            textures.push_back(inactive_sampled_2d(device,stage.array_textures[i]));
             continue;
         }
         const auto& d = stage.resources.images[i];

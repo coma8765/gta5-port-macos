@@ -526,6 +526,11 @@ class IndexedPack(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(module)
             binding["guest_descriptor"][0] = 0
+        other.update(guest_descriptor=[0]*8, binding=69, image_shape=2)
+        self.assertTrue(check(module | dict(image_active=[False,True,True,True,False])))
+        other.update(guest_descriptor=[1]*8)
+        with self.assertRaises(ValueError):
+            check(module | dict(image_active=[False,True,True,True,False]))
         other.update(guest_descriptor=[0]*8, binding=72, image_shape=4)
         with self.assertRaises(ValueError):
             check(module | dict(image_active=[False,True,True,True,False]))

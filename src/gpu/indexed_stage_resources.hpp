@@ -291,7 +291,8 @@ inline IndexedStageResources resolve_indexed_stage_resources(
                     "invalid_indexed_image_sampler");
             if (activity && !image_active[result.images.size()]) {
                 const auto first = binding->guest_descriptor.begin() + 8*i;
-                require(binding == images && std::all_of(first, first+8, [](Word x) { return !x; }),
+                require((binding == images || binding == array_image) &&
+                        std::all_of(first, first+8, [](Word x) { return !x; }),
                         "invalid_indexed_stage_activity");
                 result.images.emplace_back();
                 continue;
