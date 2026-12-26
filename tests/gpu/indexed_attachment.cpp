@@ -845,6 +845,55 @@ void geometry() {
         catch (const Error& e) { check(e.reason==reason && calls==renders); return; }
         throw std::runtime_error("invalid geometry accepted");
     };
+    {
+        // Inherit the previous submission's clear only for one uninterrupted
+        // geometry encoder. A split cannot give the first batch partial credit.
+        const auto fill = layout.depth.htile;
+        const auto proof = indexed_batch_fill(queue,fill);
+        check(proof && proof->address == fill.address && proof->bytes == fill.bytes);
+        check(!indexed_batch_fill(queue,{}));
+        check(!indexed_batch_fill(queue,BufferRange{fill.address+4,fill.bytes}));
+        check(!indexed_batch_fill(queue,BufferRange{fill.address,fill.bytes-4}));
+        for (size_t i=0; i<=queue.steps.size(); ++i) {
+            auto mixed = queue;
+            mixed.steps.insert(mixed.steps.begin()+i,GridStep{});
+            check(!indexed_batch_fill(mixed,fill));
+        }
+        auto split = queue;
+        split.steps.insert(split.steps.begin()+1,SyncStep{});
+        check(!indexed_batch_fill(split,fill));
+        auto changed = queue;
+        auto different = cx;
+        different[0x12] = different[0x14] = 0x4000;
+        changed.steps.back() = draw(different);
+        check(!indexed_batch_fill(changed,fill));
+
+        auto pending = capture;
+        for (auto& r : pending.resources) {
+            if (r.address == layout.depth.depth.address) std::ranges::fill(r.bytes,0xab);
+            if (r.address == fill.address) std::ranges::fill(r.bytes,0);
+        }
+        auto replay = [&](const IndexedQueue& q, std::optional<BufferRange> previous) {
+            return execute_indexed_passes(pending,q,[&](auto batch,auto) {
+                ++calls;
+                check(batch.size()==2 && batch.front().current_fill && !batch.back().current_fill);
+                check(batch.front().current_fill->address == fill.address &&
+                      batch.front().current_fill->bytes == fill.bytes);
+                return IndexedPassResult{outputs};
+            },nullptr,{},0,previous);
+        };
+        calls = 0;
+        check(replay(queue,fill).writes == outputs && calls==1);
+        reject([&] { replay(queue,{}); },"unsupported_indexed_htile_state");
+        reject([&] { replay(split,fill); },"unsupported_indexed_htile_state");
+        auto mixed = queue;
+        mixed.steps.push_back(GridStep{});
+        reject([&] { replay(mixed,fill); },"unsupported_indexed_htile_state");
+        // Even an exact range from the preceding queue is insufficient
+        // if a single byte of HTILE has since changed.
+        pending.resources.back().bytes.back() = 1;
+        reject([&] { replay(queue,fill); },"invalid_indexed_geometry_fill");
+    }
     for (auto reg : {0x12u,0x13u,5u}) {
         auto bad = cx;
         bad[reg] = 0x400;
