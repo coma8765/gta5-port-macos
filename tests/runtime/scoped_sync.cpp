@@ -11,7 +11,7 @@ using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
 namespace {
-constexpr uint64_t page = 0x4000, slot = 0x100000, base = 0x9000000000;
+constexpr uint64_t guest_page = 0x4000, slot = 0x100000, base = 0x9000000000;
 constexpr uint64_t dcb = base + 0x100, descriptor = base + 0x400, labels = base + 0x800;
 constexpr size_t nop = 32, dma = nop + 10, release = dma + 7, wait_tag = release + 8;
 constexpr size_t acquire = wait_tag + 14;
@@ -78,21 +78,23 @@ constexpr auto blank_stream() {
 }
 
 #include "scoped_chain_test.hpp"
-namespace { void test_scoped_triangle(); }
+#include "scoped_triangle_test.hpp"
+#include "scoped_effect_vertex_test.hpp"
+#include "scoped_effect_pixel_test.hpp"
 
 int main() try {
     auto engine = cpu::unicorn();
     auto store = [&](uint64_t address, auto value) {
         engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
     };
-    engine->map(slot, page, 6);
-    engine->protect_data(slot, page, 6);
+    engine->map(slot, guest_page, 6);
+    engine->protect_data(slot, guest_page, 6);
     store(slot, base);
     services::ScopedMap mappings;
     auto all = [](uint64_t, uint64_t) { return true; };
-    check(!mappings.map(*engine, {.rdi=slot, .rsi=page, .rdx=0x32, .rcx=0x10}, all, all));
+    check(!mappings.map(*engine, {.rdi=slot, .rsi=guest_page, .rdx=0x32, .rcx=0x10}, all, all));
     auto snapshot = [&] {
-        std::array<uint8_t, page> bytes{};
+        std::array<uint8_t, guest_page> bytes{};
         engine->read(base, bytes);
         return bytes;
     };
@@ -332,7 +334,11 @@ int main() try {
         }
         check(rejected && calls == 6 && snapshot() == before);
     }
+    test_chain_forwarding();
     test_scoped_triangle();
+    test_scoped_effect_vertex();
+    test_scoped_effect_pixel();
+    test_scoped_effect_raster();
     test_scoped_chain(*engine,mappings,store,snapshot,recapture);
     check(!engine->began_execution());
     return 0;
@@ -340,5 +346,3 @@ int main() try {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;
 }
-
-#include "scoped_triangle_test.hpp"

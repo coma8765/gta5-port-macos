@@ -1,6 +1,7 @@
 #pragma once
 #include "../gpu/realtime_surface_write.hpp"
 #include "scoped_chain_shader.hpp"
+#include "scoped_chain_effect.hpp"
 #include "scoped_release.hpp"
 #include "scoped_video.hpp"
 #include "scoped_write_set.hpp"
@@ -97,23 +98,50 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
     }
 }
 
+// A submission can switch between display and offscreen targets and
+// consume an earlier pass. Hold the final image of each tile allocation
+// privately until every draw and synchronization packet is checked.
+struct ScopedChainState {
+    std::map<uint32_t,uint32_t> cx, sh, uc;
+    uint32_t instances{};
+    uint64_t last_target{};
+    size_t remaining = gpu::max_submission_bytes;
+    size_t tables{};
+    struct Image { gpu::TiledSurface surface; std::vector<uint8_t> pixels; };
+    std::map<uint64_t, Image> images;
+    size_t bytes{};
+    // A consumer can sample a prior pass, never a partially forwarded
+    // range or the allocation it is rendering into.
+    std::vector<uint8_t> read(uint64_t target, uint64_t at, size_t n, auto&& guest) const {
+        if (!at || !n || at > UINT64_MAX - n)
+            throw std::runtime_error("invalid_scoped_chain_input");
+        for (const auto& [base, prior] : images) {
+            if (at >= base + prior.pixels.size() || at + n <= base) continue;
+            if (target == base || at < base || n > prior.pixels.size() - (at-base))
+                throw std::runtime_error("scoped_chain_input_alias");
+            const auto begin = prior.pixels.begin() + (at-base);
+            return {begin, begin + n};
+        }
+        return guest(at, n);
+    }
+    void stage(ScopedWriteSet& journal) {
+        for (const auto& [address,image] : images)
+            journal.stage_chain_surface(address, image.pixels);
+        bytes = 0;
+        images.clear();
+    }
+};
+
 // Packet and raster state are checked independently of the shader lowering.
 // The guest remains paused. All dependencies are protected through commit.
 inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
-        const services::ScopedShader& shaders, const ScopedVideo& video, ScopedQueueRegisters& registers,
-        std::span<const uint32_t> words, ScopedWriteSet& journal, uint32_t handle, uint32_t index,
+        const services::ScopedShader& shaders, ScopedChainState& state, ScopedQueueRegisters& registers,
+        std::span<const uint32_t> words, ScopedWriteSet& journal,
         auto&& owned) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_chain_draw");
     };
-    video.validate_first_flip(engine, mappings, handle, index);
-    const auto& group = *video.registration(handle);
-    const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
-    const auto width = attr[3], height = attr[4];
-    require(!attr[1] && !attr[5] && attr[8] == 0x22000000);
-    const auto surface = gpu::rgba_tiles(group.addresses[index], width, height);
-    require(surface.size <= (64u << 20) && engine.gpu_writable(surface.address, surface.size));
-    size_t remaining = gpu::max_submission_bytes;
+    auto& remaining = state.remaining;
     auto input = [&](uint64_t at, size_t bytes) {
         require(at && !(at & 3) && bytes && bytes <= remaining);
         remaining -= bytes;
@@ -124,13 +152,15 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     using W = uint32_t;
     using Bank = std::map<W,W>;
-    Bank cx, sh, uc;
+    auto& cx = state.cx;
+    auto& sh = state.sh;
+    auto& uc = state.uc;
     auto get = [](const Bank& bank, W key) {
         if (!bank.contains(key)) throw std::runtime_error("missing_scoped_chain_register");
         return bank.at(key);
     };
-    W instances = 0;
-    size_t tables = 0;
+    auto& instances = state.instances;
+    auto& tables = state.tables;
     while (words.size() > 3) {
         const auto h = words.front();
         const size_t n = 2 + ((h >> 16) & 0x3fff);
@@ -146,26 +176,29 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
                 require(pair[0] < 0x400);
                 bank[pair[0]] = pair[1];
             }
-        } else if (h == 0xc0027600) {
+        } else if (h == 0xc0027600 || h == 0xc0047600 || h == 0xc0067600) {
             require((p[1] == 0x8c || p[1] == 0xc) && registers.update(p[1], p.subspan(2)));
-            sh[p[1]] = p[2];
-            sh[p[1]+1] = p[3];
+            for (size_t i = 2; i < n; ++i) sh[p[1] + i - 2] = p[i];
         } else if (h == 0xc0017900 && p[1] == 0x24a) uc[p[1]] = p[2];
         else if (h == 0xc0002f00) instances = p[1];
         else require(false);
         words = words.subspan(n);
     }
     require(words.size() == 3 && words[0] == 0xc0012d00 && words[1] == 3 && words[2] == 2 &&
-            instances == 1 && get(uc,0x242) == 4 && !get(uc,0x24a));
+            instances == 1 && !get(uc,0x24a));
     auto c = [&](W key) { return get(cx,key); };
     // GFX10 CB_COLOR0, SW_64KB_R_X, uncompressed RGBA8, full target.
-    require(((uint64_t(c(0x390)) << 40) | (uint64_t(c(0x318)) << 8)) == surface.address &&
-            !c(0x390) && !c(0x31b) && c(0x31c) == 0x8028 && !c(0x31d) && c(0x31e) == 0x48 &&
+    const auto width = 1 + (c(0x3b0) >> 14), height = 1 + (c(0x3b0) & 0x3fff);
+    require(c(0x390) < 256);
+    const auto address = (uint64_t(c(0x390)) << 40) | (uint64_t(c(0x318)) << 8);
+    const auto surface = gpu::rgba_tiles(address, width, height);
+    require(surface.size <= (64u << 20) && mappings.owns_virtual(address, surface.size) &&
+            engine.gpu_readable(address, surface.size) && engine.gpu_writable(address, surface.size));
+    require(!c(0x31b) && c(0x31c) == 0x8028 && !c(0x31d) && c(0x31e) == 0x48 &&
             !c(0x31f) && !c(0x321) && !c(0x398) && !c(0x3a0) && !c(0x323) && !c(0x324) && !c(0x325) &&
             c(0x3b8) == 0x4dc6c000 && c(0x3b0) == (((width-1)<<14) | (height-1)));
-    require(c(0x8e) == 15 && c(0x8f) == 15 && !(c(0x1e0) & (1u<<30)) && !(c(0x200) & 7) &&
-            c(0x205) == 0x1000248 && c(0x204) == 0xc080000 && c(0x206) == 0x43f &&
-            c(0x191) == 0x400 && c(0x1b6) == 1 && c(0x1c5) == 4 && c(0x203) == 0x10);
+    require(c(0x8e) == 15 && c(0x8f) == 15 && !(c(0x200) & 7) &&
+            c(0x206) == 0x43f && c(0x1c5) == 4 && c(0x203) == 0x10);
     const W extent = (height << 16) | width;
     require(!c(0xc) && c(0xd) == extent && c(0x94) == 0x80000000 && c(0x95) == extent &&
             c(0x90) == 0x80000000 && (c(0x91) & 0x7fff) >= width && (c(0x91)>>16) >= height);
@@ -180,14 +213,28 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         return input(record->record.code, record->sizes.code);
     };
     const auto vs = program(0xc8), ps = program(8);
-    require(get(sh,0x8b) == 0x30004 && get(sh,0xb) == 4 && get(sh,0x8c) == get(sh,0xc) &&
-            get(sh,0x8d) == get(sh,0xd));
-    const auto address = (uint64_t(get(sh,0x8c)) << 4) | (uint64_t(get(sh,0x8d) & 0xfff) << 36);
-    const auto data = input(address, uint64_t(get(sh,0x8d) >> 12) << 4);
-    const auto triangle = run_scoped_chain_shader(vs, ps, data, address);
-    std::vector<uint8_t> pixels(surface.size);
-    engine.read(surface.address, pixels);
-    raster_scoped_triangle(triangle, surface, pixels);
-    journal.stage_attachment(surface.address, pixels);
+    auto& image = state.images[address];
+    if (image.pixels.empty()) {
+        require(surface.size <= (64u << 20) - state.bytes);
+        state.bytes += surface.size;
+        image.surface = surface;
+        image.pixels.resize(surface.size);
+        engine.read(address, image.pixels);
+    }
+    require(image.surface == surface);
+    if (get(sh,0x8b) == 0x30004) {
+        require(get(uc,0x242) == 4 && !(c(0x1e0) & (1u<<30)) && c(0x205) == 0x1000248 &&
+                c(0x204) == 0xc080000 && c(0x191) == 0x400 && c(0x1b6) == 1 &&
+                get(sh,0xb) == 4 && get(sh,0x8c) == get(sh,0xc) && get(sh,0x8d) == get(sh,0xd));
+        const auto base = (uint64_t(get(sh,0x8c)) << 4) | (uint64_t(get(sh,0x8d) & 0xfff) << 36);
+        const auto data = input(base, uint64_t(get(sh,0x8d) >> 12) << 4);
+        raster_scoped_triangle(run_scoped_chain_shader(vs, ps, data, base), surface, image.pixels);
+    } else {
+        auto read = [&](uint64_t at, size_t bytes) {
+            return state.read(address, at, bytes, input);
+        };
+        stage_chain_effect(cx, sh, uc, vs, ps, read, surface, image.pixels);
+    }
+    state.last_target = address;
 }
 }

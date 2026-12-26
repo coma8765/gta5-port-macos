@@ -219,6 +219,16 @@ public:
         attachment_bytes = data.size();
         append(address, data, false);
     }
+    // Multiple offscreen passes may share the same aggregate image budget.
+    // Each distinct allocation is published just once after forwarding.
+    void stage_chain_surface(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        if (data.empty() || data.size() > (64u << 20) - attachment_bytes ||
+            address % 65536 || data.size() % 65536)
+            throw std::runtime_error("invalid_scoped_attachment");
+        attachment_bytes += data.size();
+        append(address, data, false, true);
+    }
     void stage_scratch(size_t nop_word_offset, uint64_t address, uint32_t value) {
         static_assert(std::endian::native == std::endian::little);
         begin();
