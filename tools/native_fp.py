@@ -9,9 +9,12 @@ def lower(i, operand=None):
     ctrl = i.bytes[2 if vex3 else 1]
     wide = bool(ctrl & 4)
     require(not wide or op in ('vmovups', 'vmovdqu'))
-    require(not (vex3 and ctrl & 128))
+    w = vex3 and bool(ctrl & 128)
+    require(not w or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si'))
     if vex3:
-        require((i.bytes[1] & 31) == {'vfmadd213ss': 2, 'vfnmadd213ss': 2, 'vinsertps': 3}.get(op, 1))
+        map_id = {'vfmadd213ss': 2, 'vfnmadd213ss': 2, 'vfmadd213sd': 2,
+                  'vinsertps': 3, 'vroundss': 3, 'vroundsd': 3}.get(op, 1)
+        require((i.bytes[1] & 31) == map_id)
         require(i.bytes[1] & 64 or any(a.type == X86_OP_MEM for a in args))
     end = i.address + i.size
     body = []
@@ -45,6 +48,15 @@ def lower(i, operand=None):
             require(a.type == X86_OP_REG and a.size == 4)
             return f'uint32_t({gpr(a.reg)})'
         return f'fp::word(m, {xmm(a)}, {lane})'
+
+    def qword(a, scalar=False):
+        if a.type == X86_OP_MEM:
+            body.append(f'uint64_t v; if (!m.read({mem(a, 8)}, 8, v)) return;')
+            return 'v'
+        if scalar:
+            require(a.type == X86_OP_REG and a.size == 8)
+            return gpr(a.reg)
+        return f'fp::qword(m, {xmm(a)})'
 
     def reserved():
         require((ctrl & 0x78) == 0x78)
@@ -98,10 +110,41 @@ def lower(i, operand=None):
         reserved()
         require(len(args) == 2)
         statement = f'if (!fp::compare(m, {word(args[0])}, {word(args[1])})) return;'
-    elif op == 'vcvtsi2ss':
+    elif op == 'vfmadd213sd':
+        require(len(args) == 3 and w)
+        statement = f'if (!fp::fma_sd(m, {xmm(args[0])}, {xmm(args[1])}, {qword(args[2])})) return;'
+    elif op in ('vcvtss2sd', 'vcvtsd2ss'):
+        require(len(args) == 3 and args[2].type == X86_OP_REG)
+        xmm(args[1])
+        fn, src = ('widen', word) if op == 'vcvtss2sd' else ('narrow', qword)
+        statement = f'if (!fp::{fn}(m, {xmm(args[0])}, {src(args[2])})) return;'
+    elif op in ('vcvtsi2ss', 'vcvtsi2sd'):
         require(len(args) == 3)
         xmm(args[1])
-        statement = f'if (!fp::convert(m, {xmm(args[0])}, {word(args[2], True)})) return;'
+        ty = 'float' if op == 'vcvtsi2ss' else 'double'
+        value = f'int64_t({qword(args[2], True)})' if w else f'int32_t({word(args[2], True)})'
+        statement = f'if (!fp::convert_signed<{ty}>(m, {xmm(args[0])}, {value})) return;'
+    elif op == 'vcvttsd2si':
+        reserved()
+        bits = 64 if w else 32
+        require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == bits//8)
+        statement = f'if (!fp::truncate_sd<int{bits}_t>(m, {gpr(args[0].reg)}, {qword(args[1])})) return;'
+    elif op in ('vroundss', 'vroundsd'):
+        # The delegated memory form reads a full 16 bytes. Avoid binding a
+        # scalar-sized RAM proof to a wider access.
+        require(len(args) == 4 and args[2].type == X86_OP_REG and args[3].type == X86_OP_IMM)
+        xmm(args[1])
+        mode = 0 if args[3].imm & 4 else args[3].imm & 3
+        ty, src = ('float', word) if op == 'vroundss' else ('double', qword)
+        value = f'std::bit_cast<{ty}>({src(args[2])})'
+        statement = f'if (!fp::rounded<{mode}>(m, {xmm(args[0])}, {value})) return;'
+    elif op in ('vminss', 'vmaxss', 'vcmpltss'):
+        require(len(args) == 3)
+        xmm(args[1])
+        if op == 'vcmpltss':
+            require(args[2].type == X86_OP_REG and i.bytes[-1] == 1)
+        opcode = {'vminss': 0x5d, 'vmaxss': 0x5f, 'vcmpltss': 0xc2}[op]
+        statement = f'if (!fp::select_ss<{opcode}>(m, {xmm(args[0])}, {word(args[2])})) return;'
     elif op == 'vcvttss2si':
         reserved()
         require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == 4)

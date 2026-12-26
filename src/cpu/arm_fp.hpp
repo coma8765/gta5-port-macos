@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include "fex_fp_helper.hpp"
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -174,8 +175,9 @@ inline bool binary(auto& m, unsigned d, unsigned l, uint32_t rhs) {
 
 // The pinned SSE paths only touch destination lane zero. Their private
 // SoftFloat exception state is separate from the reported guest MXCSR.
-inline void legacy_write(auto& m, unsigned d, uint32_t bits) {
-    std::memcpy(m.xmm + 16*d, &bits, 4);
+inline void legacy_write(auto& m, unsigned d, auto bits) {
+    static_assert(sizeof(bits) == 4 || sizeof(bits) == 8);
+    std::memcpy(m.xmm + 16*d, &bits, sizeof(bits));
     m.modified |= 1u << d;
 }
 inline bool legacy_div(auto& m, unsigned d, uint32_t rhs) {
@@ -192,9 +194,86 @@ inline bool root(auto& m, unsigned d, uint32_t rhs) {
     legacy_write(m, d, std::bit_cast<uint32_t>(std::sqrt(std::bit_cast<float>(rhs))));
     return true;
 }
-inline bool convert(auto& m, unsigned d, uint32_t rhs) {
+inline uint64_t qword(const auto& m, unsigned reg) {
+    uint64_t result;
+    std::memcpy(&result, m.xmm + 16 * reg, 8);
+    return result;
+}
+
+// Corrected VFMADD213SD keeps the high qword of its destination and clears
+// YMMH. The input grid starts at exponent -440, so the product's smallest
+// spacing is 2^-984. All nonzero rounded results are normal, and a product
+// below 2^1000 plus an addend below 2^500 cannot overflow.
+inline bool fma_sd(auto& m, unsigned d, unsigned l, uint64_t rhs) {
     if (!enabled(m)) return false;
-    legacy_write(m, d, std::bit_cast<uint32_t>(float(int32_t(rhs))));
+    auto fits = [](uint64_t v) {
+        return !(v << 1) || ((v >> 52) & 2047u) - (1023 - 440) < 940u;
+    };
+    const auto lhs = qword(m, l), dst = qword(m, d);
+    if ((m.mxcsr & 32) && fits(lhs) && fits(rhs) && fits(dst)) {
+        const auto result = std::fma(std::bit_cast<double>(dst), std::bit_cast<double>(lhs),
+                                     std::bit_cast<double>(rhs));
+        std::memcpy(m.xmm + 16*d, &result, 8);
+    } else {
+        const FexFloat op{.length=1, .dest=d, .lhs=l, .opcode=0xa9, .fp64=true};
+        if (!op.execute(reinterpret_cast<uint64_t (*)[2]>(m.xmm), m.mxcsr, &rhs)) return false;
+    }
+    mark(m, d);
+    return true;
+}
+
+// Delegated SSE conversion and rounding preserve every byte above the low
+// result, including the destination's upper YMM half. FPCR is validated at
+// dispatch entry. Do not publish host exception bits into guest MXCSR.
+template<class Float, class Integer>
+inline bool convert_signed(auto& m, unsigned d, Integer value) {
+    if (!enabled(m)) return false;
+    legacy_write(m, d, Float(value));
+    return true;
+}
+template<class Integer>
+inline bool truncate_sd(auto& m, uint64_t& dst, uint64_t bits) {
+    if (!enabled(m)) return false;
+    constexpr auto bound = sizeof(Integer) == 8 ? 0x43e0000000000000ULL : 0x41e0000000000000ULL;
+    constexpr auto indefinite = 1ULL << (8*sizeof(Integer)-1);
+    dst = (bits & 0x7fffffffffffffffULL) >= bound ? indefinite :
+        std::make_unsigned_t<Integer>(Integer(std::bit_cast<double>(bits)));
+    return true;
+}
+inline bool widen(auto& m, unsigned d, uint32_t bits) {
+    if (!enabled(m)) return false;
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        const uint64_t nan = (uint64_t(bits >> 31) << 63) | 0x7ff8000000000000ULL |
+                             (uint64_t(bits & 0x7fffffu) << 29);
+        legacy_write(m, d, nan);
+    } else legacy_write(m, d, double(std::bit_cast<float>(bits)));
+    return true;
+}
+inline bool narrow(auto& m, unsigned d, uint64_t bits) {
+    if (!enabled(m)) return false;
+    if ((bits & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL) {
+        uint32_t ignored{};
+        legacy_write(m, d, detail::narrow_binary64(bits, ignored));
+    } else legacy_write(m, d, float(std::bit_cast<double>(bits)));
+    return true;
+}
+template<unsigned Mode, class Float>
+inline bool rounded(auto& m, unsigned d, Float x) {
+    if (!enabled(m) || std::isnan(x)) return false;
+    if constexpr (Mode == 0) legacy_write(m, d, std::nearbyint(x));
+    else if constexpr (Mode == 1) legacy_write(m, d, std::floor(x));
+    else if constexpr (Mode == 2) legacy_write(m, d, std::ceil(x));
+    else legacy_write(m, d, std::trunc(x));
+    return true;
+}
+template<unsigned Op>
+inline bool select_ss(auto& m, unsigned d, uint32_t rhs) {
+    if (!enabled(m)) return false;
+    const auto lhs = word(m, d);
+    const auto x = std::bit_cast<float>(lhs), y = std::bit_cast<float>(rhs);
+    // Strict comparison chooses the second source on ties, including ±0.
+    if constexpr (Op == 0xc2) legacy_write(m, d, x < y ? UINT32_MAX : 0u);
+    else legacy_write(m, d, (Op == 0x5d ? x < y : x > y) ? lhs : rhs);
     return true;
 }
 inline bool truncate(auto& m, uint64_t& dst, uint32_t rhs) {

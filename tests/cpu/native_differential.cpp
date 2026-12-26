@@ -45,7 +45,7 @@ struct Model : State {
     uint8_t* xmm = reinterpret_cast<uint8_t*>(lo);
     uint8_t* high = reinterpret_cast<uint8_t*>(hi);
     struct {
-        bool text(uint64_t pc) const { return pc-code < 16384; }
+        bool text(uint64_t pc) const { return pc-code < 32768; }
     } memory;
     bool ok{};
     template<bool Write> uint8_t* ram(uint64_t a, unsigned n) {
@@ -72,9 +72,9 @@ struct Model : State {
 };
 struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect; };
 #include "native_differential.hpp"
-static_assert(std::size(ops)*32 <= 16384);
+static_assert(std::size(ops)*32 <= 32768);
 
-void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirect) {
+void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirect, bool bit_ops = false) {
     // Alternate clean and sticky precision states. Include signed zero, ties,
     // min/max, subnormals, infinities, NaNs and the int32 conversion limits.
     constexpr uint32_t cases[] = {0,0x80000000,0x3f800000,0xbf800000,0x40000000,0x3f800001,
@@ -90,11 +90,20 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
     for (auto& v : m.r) v = rng();
     if (k < 40) m.r[2] = uint64_t(int64_t(m.r[0]) >> 63);
     if (!k) m.r[1] = m.r[10] = 0;
+    if (bit_ops) {
+        // Preserve high garbage to catch unmasked counts or non-dword sources.
+        constexpr uint16_t controls[] = {0,1,31,32,33,63,64,65,0x0804,0x011f,
+            0x0120,0x2000,0xff00,0xff1c,0xffff,0x0101};
+        if (k < std::size(controls)) {
+            m.r[2] = m.r[9] = 0x12345678abcd0000ULL | controls[k];
+            m.r[1] = 0xfedcba9887654321ULL;
+        }
+    }
     m.r[7] = m.r[5] = data + (k == 62 ? 4106 : 36);
     m.r[8] = 2;
     m.r[4] = k == 61 ? data+4 : data+104;
     // Invalid targets must refuse before any stack publication.
-    if (indirect) m.r[0] = !k ? 0 : k == 1 ? 1ULL << 47 : k == 2 ? data : code+16000;
+    if (indirect) m.r[0] = !k ? 0 : k == 1 ? 1ULL << 47 : k == 2 ? data : code+32000;
     for (unsigned x = 0; x < 16; ++x) {
         uint64_t buf[4] = {0,0,rng(),rng()};
         uint32_t words[4] = {value(x),value(x+1),value(x+2),value(x+3)};
@@ -151,7 +160,7 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
 int main() try {
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
-    check(uc_mem_map(u,code,16384,5));
+    check(uc_mem_map(u,code,32768,5));
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u};
     unsigned accepted = 0, declined = 0;
@@ -168,9 +177,31 @@ int main() try {
             const auto& op = ops[i];
             check(uc_mem_write(u,pc,op.bytes,op.length));
             const auto start = accepted;
+            const bool bit_ops = (op.bytes[0] == 0xc4 && (op.bytes[1] & 31) == 2 &&
+                                  (op.bytes[3] == 0xf7 || op.bytes[3] == 0xf2)) ||
+                                 std::strncmp(op.name,"bt ",3) == 0;
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
-                seed(m,u,rng,k,op.indirect);
+                seed(m,u,rng,k,op.indirect,bit_ops);
+                // The binary32 grid alone often produces arbitrary exponents
+                // in a double. Exercise exact binary64 boundaries as well.
+                if (k < 48 && (std::strncmp(op.name,"vcvtsd2ss ",10) == 0 ||
+                               std::strncmp(op.name,"vcvttsd2si ",11) == 0 ||
+                               std::strncmp(op.name,"vroundsd ",9) == 0 ||
+                               std::strncmp(op.name,"vfmadd213sd ",12) == 0)) {
+                    constexpr uint64_t d[] = {0,0x8000000000000000,1,0x8000000000000001,
+                        0x0010000000000000,0x380fffffffffffff,0x3810000000000000,0x3fe0000000000000,
+                        0x3ff8000000000000,0xc004000000000000,0x41dfffffffffffff,0x41e0000000000000,
+                        0x43dfffffffffffff,0x43e0000000000000,0xc3e0000000000000,0x47efffffe0000000,
+                        0x47effffff0000000,0x7fefffffffffffff,0x7ff0000000000000,0xfff0000000000000,
+                        0x7ff8000000012345,0xfff0000000023456,0x3ff0000010000000,0x3ff0000030000000};
+                    for (unsigned x = 0; x < 3; ++x) {
+                        m.lo[x][0] = d[(k/2+x) % std::size(d)];
+                        check(uc_reg_write(u,UC_X86_REG_XMM0+x,m.lo[x]));
+                    }
+                    std::memcpy(m.bytes.data()+36,&m.lo[2][0],8);
+                    check(uc_mem_write(u,data+36,&m.lo[2][0],8));
+                }
                 const State before = m;
                 op.run(m);
                 if ((op.indirect && k < 3 && m.ok) ||

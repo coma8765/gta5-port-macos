@@ -6,6 +6,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import decoder, lower
 
 
+def packed_forms():
+    # Split AVX banks, overlapping sources, unaligned loads and extended SIB.
+    for op, prefixes in (('db', ('f1', 'f5')), ('ef', ('f1', 'f5')), ('55', ('f0', 'f4'))):
+        for prefix in prefixes:
+            for rm in ('c0', 'c1', 'c2', '4701'):
+                yield 'c5' + prefix + op + rm
+            yield f'c4a1{int(prefix, 16) & 0x7f:02x}{op}444701'
+    yield from ('c5f9efc0', 'c5fdefc0', 'c4412ddbd3', 'c4412855d3', 'c4412c55d3')
+    for prefix in ('79', '7d'):
+        for rm in ('c0', 'c2', '4701'):
+            yield 'c4e2' + prefix + '58' + rm
+        yield 'c4a2' + prefix + '58444701'
+    # The high six bits of the lane selector are ignored.
+    for imm in ('00', '01', '02', '03', 'fc', 'ff'):
+        for src in ('e37122c2', 'e379224701', '432922d3', 'a37122444701'):
+            yield 'c4' + src + imm
+
+
 def forms():
     # VEX2/VEX3, destination alias, register and unaligned memory sources.
     for op in ('58', '5c', '59', '5e', '51'):
@@ -36,6 +54,18 @@ def forms():
         for rm in ('c0', 'c2'):
             yield prefix + '5b' + rm
 
+    # 64-bit integer sources, destructive scalar conversions, min/max and
+    # corrected double-precision FMA with aliases and unaligned memory.
+    for opcode in ('c4e1f22a', 'c4e1f32a', 'c5f32a', 'c5fb2c', 'c4e1fb2c',
+                   'c5f25d', 'c5f25f', 'c4e2f1a9'):
+        for rm in ('c0', 'c2', '07', '4701'):
+            yield opcode + rm
+    for rm in ('c0', 'c1', 'c2'):
+        yield from ('c5f25a'+rm, 'c5f35a'+rm, 'c5f2c2'+rm+'01')
+        for op in ('0a', '0b'):
+            for mode in (0, 1, 2, 3, 4, 9, 15):
+                yield f'c4e371{op}{rm}{mode:02x}'
+
     # IMUL, partial registers, INC/DEC, sign extension, IDIV, all SET/CMOV
     # conditions, shifts with masked counts, count one and CL.
     yield from '''486bd2ff 4869d201000080 486b0721 0faf07 4d0fafc8 660faf07
@@ -53,9 +83,32 @@ def forms():
     # Non-atomic RMW with register and sign-extended immediate sources.
     yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
         8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()
+    # VEX GPR shifts and logic, including source and count aliases.
+    for mode in (0, 1, 2, 3, 0x81, 0x82, 0x83):
+        for rm in ('c0', 'c1', 'd1', '4701'):
+            yield f'c4e2{0x68 | mode:02x}f7{rm}'
+        yield f'c442{0x30 | mode:02x}f7d8'
+        if mode:
+            yield f'c4a2{0x68 | mode:02x}f70447'
+    for width in (0, 128):
+        for rm in ('c0', 'c1', 'd1', '07', '4701'):
+            yield f'c4e2{0x68 | width:02x}f2{rm}'
+        for rm in ('c0', 'c1', '4701'):
+            for imm in ('00', '1f', '20', 'ff'):
+                yield f'c4e3{0x7b | width:02x}f0{rm}{imm}'
+    yield from ('c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205')
+    for prefix in ('66', '', '48'):
+        yield from (prefix+'0fa3d0', prefix+'0fbae0ff')
     for cc in range(16):
         yield from (f'0f{144+cc:02x}c0', f'0f{144+cc:02x}07', f'410f{64+cc:02x}c1',
                     f'480f{64+cc:02x}07', f'660f{64+cc:02x}07')
+    for group in (4, 5, 7):
+        for prefix in ('c0', '66c1'):
+            rm = f'{0xc0 + group*8:02x}'
+            for n in (0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 255):
+                yield f'{prefix}{rm}{n:02x}'
+        for prefix in ('d0', '66d1', 'd2', '66d3'):
+            yield f'{prefix}{0xc0 + group*8:02x}'
     for group in (4, 5, 7):
         for rex in ('41', '49'):
             rm = f'{0xc1 + group*8:02x}'
@@ -63,14 +116,16 @@ def forms():
                 yield f'{rex}c1{rm}{n:02x}'
             yield from (f'{rex}d1{rm}', f'{rex}d3{rm}')
 
+    yield from packed_forms()
+
 
 def generate():
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms()):
         raw = bytes.fromhex(encoded)
         pc = 0x100000 + j*32
-        if encoded in ('ff25', 'ff15', 'ff35'):
-            raw += (0x200000 + 36 - (pc + 6)).to_bytes(4, 'little')
+        if encoded in ('ff25', 'ff15', 'ff35', 'c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205'):
+            raw += (0x200000 + 36 - (pc + len(raw) + 4)).to_bytes(4, 'little')
         insn = next(decoder.disasm(raw, pc))
         body, edges, cc = lower(insn)
         indirect = insn.mnemonic in ('ret', 'jmp', 'call')

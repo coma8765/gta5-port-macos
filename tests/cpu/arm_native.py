@@ -16,6 +16,19 @@ def check(mode, timed):
         p.check_returncode()
     records = [list(map(int, line.split()[1:])) for line in p.stderr.splitlines()
                if line.startswith(b'ARM_NATIVE ')]
+    sites = [list(map(int, line.split()[1:])) for line in p.stderr.splitlines()
+             if line.startswith(b'ARM_CALLSITE ')]
+    if mode == '1' and timed:
+        assert sites
+        for seq, pc, calls, empty, retired, known in sites:
+            assert 1 <= seq <= 6 and calls > 0 and 0 <= empty <= calls
+            assert retired >= calls - empty and known in (0, 1)
+        for frame in range(1, 7):
+            rows = [r for r in sites if r[0] == frame]
+            assert len(rows) <= 32 and len(set(r[1] for r in rows)) == len(rows)
+            assert rows == sorted(rows, key=lambda r: (-r[2], r[1]))
+    else:
+        assert not sites
     if mode == '0':
         assert not records
         return
