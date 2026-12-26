@@ -228,7 +228,7 @@ def emit(path, blocks, bind, lower, fuse):
     yield '  [[maybe_unused]] uint64_t regs[16];'
     for j in used:
         yield f'  regs[{j}] = m.r[{j}];'
-    yield '  [[maybe_unused]] uint32_t flags = m.flags;'
+    yield '  [[maybe_unused]] auto flags = m.flags;'
     yield '  auto publish = [&](uint64_t pc, unsigned steps, unsigned blocks, [[maybe_unused]] unsigned dirty, bool fault) __attribute__((always_inline)) {'
     for j in used:
         if dirty & (1 << j):

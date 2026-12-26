@@ -182,7 +182,10 @@ def generate(folder):
         elif marker in output or 'm.fixed_read(' in output:
             raise ValueError('offset optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
+        # Keep an independent eager-flag reference for interrupted compact dispatches.
+        reference = '#undef PS5_ARM_COMPACT_FLAGS\n' if name == 'ordinary' else ''
         (folder / f'native_graph_{name}.cpp').write_text(
+            reference +
             '#define PS5_ARM_OFFSET_STATS 1\n'
             f'#define arm_native arm_graph_{name}\n#define RUN_GRAPH {name}\n'
             f'#define PS5_ARM_NATIVE_HEADER "{header}"\nstatic unsigned cancel_after;\n'

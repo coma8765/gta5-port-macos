@@ -187,6 +187,9 @@ void exercise(Runner run) {
         }
         for (unsigned v = 0; v < (k ? 40 : 106); ++v) {
             auto s = seed(k,v);
+            // Include unrelated EFLAGS bits and both incoming carry values
+            // at budget cuts, faults, stop/service guards and cancellation.
+            s.flags ^= 0x65432200u + 0x9e3779b9u*v;
             for (unsigned b = 0; b < 80; ++b) compare(run,s,{.budget=b});
             compare(run,s,{.budget=UINT64_MAX});
             for (unsigned off = 0; off < 161; ++off) {

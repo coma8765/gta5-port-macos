@@ -77,6 +77,39 @@ cmake --build "$EVAL" --target ps5_live
 
 The wrapper requires a trusted local `ps5_live` beside its CMake cache. It keeps the working directory and live settings, directs LLVM output to a new private directory and captures both logs. It checks process success, the reset and dump sequence, generated ARM activity and the reference frame counters. Only the raw profile for the directly launched process goes to `xcrun llvm-profdata`. Keep all files private. Use the evaluation build for separate replay correctness and performance checks. Matching counters alone cannot establish image or terminal-state equality.
 
+## Compact arithmetic flags
+
+On ARM64, `-DPS5_ARM_COMPACT_FLAGS=ON` selects an experimental flag representation at build time. The option defaults to OFF and requires a native program or the synthetic fixture. The normal runtime opt-in `PS5_EXPERIMENT_ARM_NATIVE=1` still applies. No additional runtime flag is needed.
+
+Regenerate the private header once with this checkout's `tools/arm_native.py` using the same profile, startup inputs, warm sites, graph trace and offset policy as the control. Keep the graph plan fixed. For a comparison without profile-guided optimization, build both variants against that exact header in separate directories.
+
+```sh
+for mode in OFF ON; do
+    build="$PRIVATE/flags-$mode"
+    cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
+        -DPS5_CPU_AUTO_PGO=OFF -DPS5_CPU_PROFILE_GENERATE=OFF \
+        -DPS5_ARM_NATIVE_HEADER="$PRIVATE/program.hpp" -DPS5_ARM_COMPACT_FLAGS="$mode"
+    cmake --build "$build" --target ps5_live
+    codesign --verify --strict "$build/ps5_live"
+done
+```
+
+Ordinary blocks, linear regions and graphs share one flag type per build. Older headers that copy the dispatcher's flags into a fixed `uint32_t` local fail to compile in compact mode. Regenerate those headers. The OFF build retains the ordinary x86 flag word.
+
+The compact word keeps sign, zero, carry and overflow at the ARM NZCV positions, auxiliary carry at bit 4 and a byte for computing parity when needed. Subtraction inverts ARM carry to represent borrow. INC and DEC preserve carry. A separate expression computes the integer result so an overwritten status can be optimized away. Narrow arithmetic goes through the checked helper. The dispatcher merges the six arithmetic bits with the original unrelated bits on every exit, including partial progress and interrupted execution.
+
+For synthetic verification, configure a separate build with the same dependencies, `-DBUILD_TESTING=ON -DPS5_ARM_NATIVE_FIXTURE=ON -DPS5_ARM_COMPACT_FLAGS=ON` and omit `PS5_ARM_NATIVE_HEADER`. Repeat with the option OFF. The graph test keeps an eager ordinary reference. The differential test compares the resulting guest state with Unicorn.
+
+```sh
+cmake --build "$FIXTURE" --target native_flags_test native_graph_test native_grouped_test \
+    native_differential_test native_moves_test native_spans_test arm_native_test
+ctest --test-dir "$FIXTURE" --repeat until-fail:2 --output-on-failure --no-tests=error \
+    -R '^cpu[.](arm_native|native_(flags|graph|grouped|differential|moves|spans|integer))$'
+```
+
+Check correctness and timing in separate replays. Match frame identities, output hashes, exit state and dispatch counts before interpreting timing. Measure entry and handback along with execution in both orders. Short dispatches can cost more when packing and unpacking the flags.
+
 ## Live execution without a frame deadline
 
 Use `PS5_EXPERIMENT_ARM_NATIVE=1` with a prepared native build. Choose the scope with `PS5_EXPERIMENT_ARM_CLOCKLESS`. A guest running without a wall-clock deadline can take longer than the ordinary slice. Keep host cancellation available.

@@ -144,6 +144,10 @@ if(BUILD_TESTING)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/fex_build.cmake")
+option(PS5_ARM_COMPACT_FLAGS "Keep arithmetic status in compact form inside ARM64 dispatch" OFF)
+if(PS5_ARM_COMPACT_FLAGS AND NOT PS5_FEXCORE)
+    message(FATAL_ERROR "PS5_ARM_COMPACT_FLAGS requires checked FEX")
+endif()
 option(PS5_ARM_MEMORY_STATS "Count native data checks and region searches per frame" OFF)
 option(PS5_ARM_SERVICE_PROBE "Build observational ARM ordinary-service counters" OFF)
 if(PS5_ARM_SERVICE_PROBE AND NOT PS5_FEXCORE)
@@ -195,6 +199,16 @@ if(PS5_FEXCORE)
             COMMAND "${CMAKE_COMMAND}" -E rename "${PS5_ARM_NATIVE_HEADER}.tmp" "${PS5_ARM_NATIVE_HEADER}"
             DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_fp.py tools/native_integer.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
         add_custom_target(arm_fixture DEPENDS "${PS5_ARM_NATIVE_HEADER}")
+    endif()
+    if(PS5_ARM_COMPACT_FLAGS)
+        if(NOT PS5_ARM_NATIVE_HEADER)
+            message(FATAL_ERROR "PS5_ARM_COMPACT_FLAGS needs a generated native program or fixture")
+        endif()
+        # Limit the definition to the dispatcher, fixtures that include its
+        # implementation directly, and the generated-instruction model.
+        set_property(SOURCE src/cpu/arm_native.cpp tests/cpu/native_memory_stats.cpp
+            tests/cpu/native_window_replay.cpp tests/cpu/native_differential.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS PS5_ARM_COMPACT_FLAGS)
     endif()
     if(PS5_ARM_WINDOW_REPLAY AND NOT PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "Window replay requires a native program or fixture")
@@ -339,6 +353,10 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_moves_test)
             add_test(NAME cpu.native_moves COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/native_moves.py" "$<TARGET_FILE:native_moves_test>")
+            add_executable(native_flags_test tests/cpu/native_flags.cpp)
+            target_include_directories(native_flags_test PRIVATE src/cpu)
+            ps5_sign_cpu(native_flags_test)
+            add_test(NAME cpu.native_flags COMMAND native_flags_test)
             set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.cpp"
@@ -357,6 +375,11 @@ if(PS5_FEXCORE)
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})
+            if(PS5_ARM_COMPACT_FLAGS)
+                # Generated dispatchers embed arm_native.cpp. The ordinary
+                # reference explicitly undefines the option before that copy.
+                set_property(SOURCE ${graph_sources} APPEND PROPERTY COMPILE_DEFINITIONS PS5_ARM_COMPACT_FLAGS)
+            endif()
             target_include_directories(native_graph_test PRIVATE include src/cpu tests/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
             ps5_sign_cpu(native_graph_test)
             add_test(NAME cpu.native_graph COMMAND native_graph_test)

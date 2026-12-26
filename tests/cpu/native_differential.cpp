@@ -1,7 +1,11 @@
 // Differentially execute generated instruction bodies against the project
 // Unicorn frontend, including its VEX corrections and SSE delegation.
 #include "arm_fp.hpp"
+#ifdef PS5_ARM_COMPACT_FLAGS
+#include "arm_flags.hpp"
+#else
 #include "guest_integer.hpp"
+#endif
 #include "vex.hpp"
 #include <cstdio>
 #include <random>
@@ -35,13 +39,18 @@ struct Memory {
 };
 struct State {
     uint64_t lo[16][2]{}, hi[16][2]{}, r[16]{};
-    uint32_t flags{}, mxcsr{};
+    uint32_t eflags{}, mxcsr{};
     uint64_t next{};
     uint16_t modified{};
     std::array<uint8_t,128> bytes{};
     bool operator==(const State&) const = default;
 };
 struct Model : State {
+#ifdef PS5_ARM_COMPACT_FLAGS
+    integer::ArmFlags flags{0};
+#else
+    uint32_t flags{};
+#endif
     uint8_t* xmm = reinterpret_cast<uint8_t*>(lo);
     uint8_t* high = reinterpret_cast<uint8_t*>(hi);
     struct {
@@ -71,6 +80,17 @@ struct Model : State {
     bool cond(unsigned cc) const { return integer::cond(flags,cc); }
 };
 struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect; };
+// Compare the published x86 state with Unicorn, including unchanged
+// declines. Never give Unicorn a pointer to the compact representation.
+void execute(const Op& op, Model& m) {
+    m.flags = m.eflags;
+    op.run(m);
+#ifdef PS5_ARM_COMPACT_FLAGS
+    m.eflags = (m.eflags & ~integer::ArmFlags::mask) | uint32_t(m.flags);
+#else
+    m.eflags = m.flags;
+#endif
+}
 #include "native_differential.hpp"
 static_assert(std::size(ops)*32 <= 32768);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
@@ -94,7 +114,7 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
         if (k < 56) return std::bit_cast<uint32_t>(float(int(rng()%50)-25)/3.0f);
         return rng();
     };
-    m.flags = (rng() & 0x8d5) | 2;
+    m.eflags = (rng() & 0x8d5) | 2;
     m.mxcsr = k == 63 ? 0x5f80 : (k & 1 ? 0x1fa0 : 0x1f80);
     for (auto& v : m.r) v = rng();
     if (k < 40) m.r[2] = uint64_t(int64_t(m.r[0]) >> 63);
@@ -131,7 +151,7 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
         for (auto off : {4,36,96,104}) std::memcpy(m.bytes.data()+off,&m.r[0],8);
     check(uc_mem_write(u,data,m.bytes.data(),m.bytes.size()));
     check(uc_reg_write(u,UC_X86_REG_MXCSR,&m.mxcsr));
-    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
+    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.eflags));
 }
 
 bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsigned length) {
@@ -148,7 +168,7 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
         }
     }
     State ref;
-    check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.flags));
+    check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.eflags));
     check(uc_reg_read(u,UC_X86_REG_MXCSR,&ref.mxcsr));
     check(uc_mem_read(u,data,ref.bytes.data(),ref.bytes.size()));
     for (unsigned x = 0; x < 16; ++x) {
@@ -227,10 +247,10 @@ int main() try {
                     check(uc_mem_write(u,data+36,&m.lo[2][0],8));
                 }
                 const State before = m;
-                op.run(m);
+                execute(op,m);
                 if (vaes && (m.ok != (has_aes && k >= 16) ||
                              (m.ok && (m.modified != (1u << dst) || m.hi[dst][0] || m.hi[dst][1] ||
-                                       m.flags != before.flags || m.mxcsr != before.mxcsr))))
+                                       m.eflags != before.eflags || m.mxcsr != before.mxcsr))))
                     throw std::runtime_error("incorrect VEX register result or refusal");
                 if ((op.indirect && k < 3 && m.ok) ||
                     !(m.ok ? verify(m,before,mem,pc,op.length) : before == m)) {
@@ -249,7 +269,7 @@ int main() try {
                     std::memcpy(m.bytes.data()+40,&right,4);
                     check(uc_mem_write(u,data+40,&right,4));
                     const State before = m;
-                    op.run(m);
+                    execute(op,m);
                     if (!m.ok || !verify(m,before,mem,pc,op.length))
                         throw std::runtime_error("destructive divide edge case");
                     ++accepted;

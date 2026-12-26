@@ -3,7 +3,14 @@
 #include "arm_window_replay.hpp"
 #endif
 #include "arm_private_trace.hpp"
+#ifdef PS5_ARM_COMPACT_FLAGS
+#ifndef __aarch64__
+#error "PS5_ARM_COMPACT_FLAGS requires an ARM64 build"
+#endif
+#include "arm_flags.hpp"
+#else
 #include "guest_integer.hpp"
+#endif
 #include "arm_fp.hpp"
 #include <algorithm>
 #include <atomic>
@@ -25,7 +32,11 @@ struct Machine {
     uint8_t* high;
     uint32_t mxcsr;
     uint64_t pc, left, stop, service;
+#ifdef PS5_ARM_COMPACT_FLAGS
+    integer::ArmFlags flags;
+#else
     uint32_t flags;
+#endif
     uint8_t& cancel;
     uint16_t modified{};
     uint64_t blocks{};
@@ -448,7 +459,11 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
 #endif
     blocks += m.blocks;
     pc = m.pc;
+#ifdef PS5_ARM_COMPACT_FLAGS
+    flags = (flags & ~integer::ArmFlags::mask) | uint32_t(m.flags);
+#else
     flags = m.flags;
+#endif
     modified = m.modified;
     mxcsr = m.mxcsr;
 #ifdef PS5_ARM_MEMORY_STATS
