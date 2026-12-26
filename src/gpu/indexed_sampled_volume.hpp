@@ -8,15 +8,29 @@
 
 namespace ps5::gpu {
 struct IndexedSampledVolume {
-    enum class Format { rgba16_float, r16_float };
+    enum class Format { rgba16_float, r16_float, rgba8_unorm };
     Word width, height, depth;
     std::vector<uint8_t> linear;
     Format format = Format::rgba16_float;
 
     std::size_t row_bytes() const {
+        if (format == Format::rgba8_unorm) return std::size_t(width) * 4;
         return std::size_t(width) * (format == Format::r16_float ? 2 : 8);
     }
 };
+
+// AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp:
+// SW_4KB_S, four bytes per element, thick 8x16x8 blocks. A single mip
+// never uses a mip tail. For a unit volume the only texel is at offset 0.
+inline BufferRange indexed_unit_bgra_volume(std::span<const Word,8> d) {
+    if ((d[1] & ~255u) != (56u << 20) || d[2] || d[3] != 0xa0500f2e ||
+        d[4] || d[5] != 0x700000 || d[6] || d[7])
+        throw Error{"unsupported_unit_bgra_volume",0};
+    const Address base = (Address(d[0]) << 8) | (Address(d[1] & 255) << 40);
+    if (!base || base % 4096) throw Error{"invalid_unit_bgra_volume_base",0,base,4096,"resource"};
+    check_resource_range(base,4096);
+    return {base,4096};
+}
 
 // AnyPS5 7251c7a8 TextureDetile.comp equationOffset, thin R64KBX
 // equation 27 for eight-byte texels. guest_surface_offset handles the
@@ -84,6 +98,12 @@ inline IndexedSampledVolume indexed_sampled_volume(std::span<const Word,8> d,
                 }
         return out;
     };
+    if (d[3] == 0xa0500f2e) {
+        const auto tile = indexed_unit_bgra_volume(d);
+        const auto bytes = resource_range(tile.address,tile.bytes,memory);
+        // Format 56 stores RGBA8_UNORM. Apply the Z,Y,X,W selectors once.
+        return {1,1,1,{bytes[2],bytes[1],bytes[0],bytes[3]},IndexedSampledVolume::Format::rgba8_unorm};
+    }
     if (d[3] == 0xa0900204) return r16(scoped_sampled_volume_layout(d));
     if (d[3] == 0xa1b00204) return r16(indexed_r16_volume(d));
     if (d[3] != 0xa1b00fac) throw Error{"unsupported_rgba16_volume",0};

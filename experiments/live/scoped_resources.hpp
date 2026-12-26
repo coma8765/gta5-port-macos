@@ -15,6 +15,7 @@
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_sampled.hpp"
+#include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/dcc.hpp"
@@ -304,6 +305,13 @@ class Snapshotter {
         fetch(address,bytes,aligned ? Source::color_plane : Source::mapping);
     }
 
+    void unit_volume(std::span<const Word,8> d) {
+        gpu::BufferRange tile;
+        try { tile = gpu::indexed_unit_bgra_volume(d); }
+        catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+        fetch(tile.address,tile.bytes);
+    }
+
     void data_image(std::span<const Word,8> d) {
         gpu::BufferRange color{}, keys{};
         try {
@@ -569,6 +577,7 @@ class Snapshotter {
                 else if (d[3]==0xd1b003ac || d[3]==0x9000022c) capture_destination(d.first<8>());
             }
             if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
+            else if (bank == 0xc && d[3] == 0xa0500f2e) unit_volume(d.first<8>());
             else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
             else if (d[3] == 0x90000fac) linear_image(d);
             else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
@@ -590,6 +599,7 @@ class Snapshotter {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
         Word pixel_words = 32;
+        Word sampled_unit_slots = 0;
         std::optional<Word> extended_pointer;
         if (indexed && !indexed_inputs) {
             const auto pair = at<2>(state.sh, 8);
@@ -621,7 +631,8 @@ class Snapshotter {
                     for (Word at_word : it->second.direct_images) {
                         if (at_word+8 > pixel_words) continue;
                         const auto d = at<8>(state.sh,0xc+at_word);
-                        if (d && data_control((*d)[3])) data_image(*d);
+                        if (d && (*d)[3] == 0xa0500f2e) sampled_unit_slots |= 1u << at_word;
+                        else if (d && data_control((*d)[3])) data_image(*d);
                     }
                 }
             }
@@ -774,7 +785,10 @@ class Snapshotter {
                     i += 4;
                 } else if (d[3] >> 28 == 13 || d[3] >> 28 == 10 ||
                            (compute && !i && d[3] == 0x9000022c)) {
-                    if (auto image = image_words()) storage_image(*image);
+                    if (auto image = image_words()) {
+                        if (bank == 0xc && (sampled_unit_slots & (1u << i))) unit_volume(*image);
+                        else storage_image(*image);
+                    }
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);

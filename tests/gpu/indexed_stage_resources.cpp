@@ -286,6 +286,34 @@ void volume_bytes() {
     invalid(memory,"unsupported_rgba16_volume");
 }
 
+void sampled_unit_volume() {
+    constexpr Address address = 0x133456700000ull;
+    const std::array<Word,8> image{Word(address>>8),(56u<<20)|Word(address>>40),
+                                   0,0xa0500f2e,0,0x700000,0,0};
+    std::array<uint8_t,4096> tile{7,19,201,127};
+    tile.back() = 0xee;
+    const std::array memory{Snapshot{address,tile}};
+    const auto sample = indexed_sampled_volume(image,memory);
+    check(sample.width == 1 && sample.height == 1 && sample.depth == 1 && sample.row_bytes() == 4 &&
+          sample.format == IndexedSampledVolume::Format::rgba8_unorm &&
+          sample.linear == std::vector<uint8_t>{201,19,7,127});
+    auto reject = [&](auto d, auto snapshots, std::string_view why) {
+        try { (void)indexed_sampled_volume(d,snapshots); }
+        catch (const Error& e) { check(e.reason == why); return; }
+        throw std::runtime_error("accepted unverified unit volume");
+    };
+    reject(image,std::array{Snapshot{address,std::span(tile).first(4095)}},"missing_range");
+    reject(image,std::array{memory[0],Snapshot{address+2048,std::span(tile).last(1)}},"overlapping_snapshot");
+    for (size_t i : {1,2,4,5,6,7}) {
+        auto bad = image;
+        bad[i] ^= i == 1 ? 1u<<20 : 1u;
+        reject(bad,memory,"unsupported_unit_bgra_volume");
+    }
+    auto shifted = image;
+    ++shifted[0];
+    reject(shifted,memory,"invalid_unit_bgra_volume_base");
+}
+
 void sampled_r16_volume() {
     // Eight padded 32^3 blocks. Write independent coordinates from the
     // two-byte thick equation, including one active texel in the last block.
@@ -556,6 +584,7 @@ int main() {
     sampling();
     volume_binding();
     volume_bytes();
+    sampled_unit_volume();
     sampled_r16_volume();
     sampled_thin_r16_volume();
     extended_sampling();

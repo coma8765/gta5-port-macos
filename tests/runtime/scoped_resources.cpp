@@ -1082,6 +1082,33 @@ int main() try {
         }
         // Registered EUD images use the same data-plane proof as direct T#s.
         const auto original_extended = extended;
+        {
+            std::array<uint8_t,4096> block{9,11,53,77};
+            block.back() = 0x81;
+            write(texture,block);
+            const std::array<uint32_t,8> unit{texture>>8,56u<<20,0,0xa0500f2e,0,0x700000,0,0};
+            auto table = extended;
+            std::ranges::copy(unit,table.begin());
+            write(eud,table);
+            check(observe(0,30u<<1,0).empty());
+            exact(eud,table);
+            exact(texture,block);
+            check(observe(0,29u<<1,0).empty() && !present(texture));
+            table[4] = 1; // Not a unit volume.
+            write(eud,table);
+            const auto missing = observe(0,30u<<1,0);
+            check(missing.size() == 1 && missing.front().address == texture && !present(texture));
+            for (uint32_t count : {11u,12u}) {
+                second = make({0xc0047600,8,pc>>8,0,0,count<<1,
+                               0xc0087600,0x10,texture>>8,56u<<20,0,0xa0500f2e,0,0x700000,0,0,
+                               0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                               0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                const auto result = capture_resources(*engine,mappings,second,registry);
+                check(result.missing.empty() && result.overflow.empty());
+                if (count == 12) exact(texture,block);
+                else check(!present(texture));
+            }
+        }
         constexpr uint32_t eud_keys = base+0x60000;
         auto observe_image = [&](uint32_t format, uint32_t control, bool dcc) {
             extended[0] = texture>>8;
