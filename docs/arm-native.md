@@ -229,7 +229,12 @@ Both modes require native host threads.
 
 Guest stores preflight the whole interval. After any overlapping GPU
 publication they check it again before modifying memory, including when a
-callback arms a second overlapping publication. A direct host store requires
+callback arms a second overlapping publication. A masked vector store
+checks only enabled lanes. It retires overlapping publications and
+rechecks every enabled lane after each callback before writing the first
+byte. A permission fault leaves the entire store uncommitted.
+
+A direct host store requires
 a current writable, readable, nonexecutable shared allocation. Hooked tails,
 cross-allocation stores, executable pages and privileged writes to read-only
 memory use the backend. Pending GPU writes still participate in the byte

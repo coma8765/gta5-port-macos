@@ -168,6 +168,10 @@ struct VexMemory {
     }
     CopyResult read(uint64_t address, std::span<uint8_t> bytes) { return memory.read(address, bytes); }
     CopyResult probe_write(uint64_t address, size_t size) const { return memory.probe_write(address, size); }
+    bool publish_masked_store(uint64_t address, size_t length, unsigned stride, auto enabled) const
+        requires requires { memory.publish_masked_store(address, length, stride, enabled); } {
+        return memory.publish_masked_store(address, length, stride, enabled);
+    }
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) { return memory.write(address, bytes); }
 };
 

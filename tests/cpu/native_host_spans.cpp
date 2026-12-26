@@ -23,6 +23,60 @@ void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+// Lanes 0 and 2 straddle a permission boundary. A publication at lane 2
+// may revoke its write grant or install another fence back at lane 0.
+template<class Lane>
+void masked_publication(Engine& e, unsigned owner) {
+    using Lanes = std::array<Lane,4>;
+    using Bytes = std::array<uint8_t,sizeof(Lanes)>;
+    constexpr bool wide = sizeof(Lane) == 8;
+    constexpr uint64_t pc = code+64, dst = mid-2*sizeof(Lane);
+    constexpr uint8_t load = wide ? 0xfe : 0xfa;
+    constexpr uint8_t program[]{
+        0xc5,load,0x6f,0x0f,                  // vmovdqu mask, [rdi]
+        0xc5,load,0x6f,0x57,sizeof(Lanes),    // vmovdqu data, [rdi+width]
+        0xc4,0xe2,wide ? 0x75 : 0x71,wide ? 0x2f : 0x2e,0x16, // vmaskmovps/pd
+        0xcc
+    };
+    constexpr Lanes prior{11,22,33,44};
+    constexpr Lane sign = Lane{1} << (sizeof(Lane)*8-1);
+    e.write(pc,program);
+    e.write(base,std::bit_cast<Bytes>(Lanes{sign,sign-1,sign,0}));
+    e.write(base+sizeof(Lanes),std::bit_cast<Bytes>(Lanes{1,2,sign+3,4}));
+    enum class Fence { disabled, later, rearm, initial_fault };
+    for (auto fence : {Fence::disabled, Fence::later, Fence::rearm, Fence::initial_fault}) {
+        e.protect_data(base,2*unit,6);
+        e.write(dst,std::bit_cast<Bytes>(prior));
+        e.reset_thread(owner,{.rip=pc,.rdi=base,.rsi=dst});
+        const bool disabled = fence==Fence::disabled;
+        const bool initial = fence==Fence::initial_fault;
+        if (initial) e.protect_data(mid,unit,4);
+        unsigned joins = 0;
+        auto revoke = [&] {
+            ++joins;
+            e.protect_data(mid,unit,4);
+        };
+        // Exercise the last byte of the enabled lane, including a high dword.
+        const GpuWriteRange pending{initial ? dst : disabled ? dst+sizeof(Lane) : mid+sizeof(Lane)-1,1};
+        const GpuWriteRange earlier{dst,1};
+        check(e.defer_gpu_writes({&pending,1},[&] {
+            if (fence!=Fence::rearm) return revoke();
+            ++joins;
+            check(e.defer_gpu_writes({&earlier,1},revoke),"masked rearm");
+        }),"masked fence");
+        const auto result = e.run(owner,8,std::chrono::steady_clock::now()+std::chrono::seconds(3));
+        const unsigned expected = initial || disabled ? 0 : fence==Fence::rearm ? 2 : 1;
+        check(joins==expected,"masked publication count");
+        e.finish_gpu_writes();
+        Bytes after{};
+        e.read(dst,after);
+        check(std::bit_cast<Lanes>(after)==(disabled ? Lanes{1,22,sign+3,44} : prior),"partial masked store");
+        check(disabled ? result.reason==Reason::service && result.trap_pc==pc+14 :
+              result.reason==Reason::fault && result.state.rip==pc+9 &&
+              result.fault_address==mid && result.detail=="write_protected","masked store fault");
+    }
+}
+
 // Compare fresh real FEX engines. Neither path can satisfy this fixture by
 // bypassing the checked memory service interface or caching the packet bytes.
 struct Result {
@@ -340,6 +394,8 @@ Result trial(bool native, bool gpu_pages, const char* setting) {
             check(get(at)==std::bit_cast<uint64_t>(next) && mem.write(at,Word{})==protected_access,
                   "revocation changed privileged write semantics");
         }
+        masked_publication<uint64_t>(*e,owner);
+        masked_publication<uint32_t>(*e,owner);
     }
 
     const GpuWriteRange poisoned{base,8};
