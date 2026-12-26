@@ -400,13 +400,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto& varied_flip = progress.varied_flip;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted && !closed) {
-        if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
+        // Sample only at a resumable dispatch boundary. Never interrupt a
+        // provider or convert a watchdog failure into a successful save.
+        const bool near_limit = options.before_deadline && growing.empty() &&
+            (!waiting || (options.shader_store && !options.gpu_directory)) &&
+            options.deadline_due(std::chrono::steady_clock::now(), deadline);
+        if (options.save && !options.failure && (near_limit || varied_flip ||
+            (options.calls && progress.calls == options.calls) ||
             (options.exports && progress.retired_exports_this_run == options.exports) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
             if (options.expected_prefix && options.expected_prefix != progress.prefix)
                 throw std::runtime_error("checkpoint_replay_diverged");
             transfer(false);
+            if (near_limit) std::cerr << "checkpoint_before_deadline=1\n";
             return;
         }
         if (resume_compute()) continue;

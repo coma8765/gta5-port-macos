@@ -2,6 +2,7 @@
 #include "services/pad.hpp"
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string_view>
@@ -19,6 +20,12 @@ struct Checkpoints {
     const char* varied_capture{};
     uint64_t exports{}; // Per invocation, unlike cumulative guest submissions.
 
+    bool before_deadline{};
+    bool deadline_due(std::chrono::steady_clock::time_point now,
+                      std::chrono::steady_clock::time_point limit) const {
+        return before_deadline && now < limit && limit - now <= std::chrono::seconds(30);
+    }
+
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, const char* const* argv) {
         for (int i = 3; i < argc; ++i) {
@@ -33,6 +40,7 @@ struct Checkpoints {
                 extended_mappings = true;
                 continue;
             }
+            if (flag == "--checkpoint-before-deadline" && !before_deadline) { before_deadline = true; continue; }
             if (flag == "--checkpoint-on-varied-flip" && !varied) { varied = true; continue; }
             if (flag == "--checkpoint-after-init" && !initialized) { initialized = true; continue; }
             if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }
@@ -74,7 +82,7 @@ struct Checkpoints {
                 return false;
         }
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) ==
-            (varied || exports) + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+            (varied || exports || before_deadline) + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
 int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, services::Pad::Source, Window*);

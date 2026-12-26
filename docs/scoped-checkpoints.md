@@ -39,8 +39,8 @@ memory layout changes.
 
 ## Selecting the boundary
 
-Use one trigger with `--checkpoint-save`. The export limit can also be paired
-with the varied flip trigger. Counts are positive and cumulative across
+Use one trigger with `--checkpoint-save`. The export limit, varied flip and
+pre-deadline save can be combined. The first boundary reached wins. Counts are positive and cumulative across
 restores except for the per-run export limit.
 
 | Trigger | Boundary |
@@ -51,6 +51,7 @@ restores except for the per-run export limit.
 | `--checkpoint-after-submission N` | After N successful synchronous retirements. A rejected submission or capture-only stop does not retire. |
 | `--checkpoint-after-exports N` | After N new shader exports retire in this invocation. Requires a shader request directory and store. |
 | `--checkpoint-on-varied-flip` | First committed indexed flip with multiple active RGB colors in this invocation. |
+| `--checkpoint-before-deadline` | Save at a dispatch boundary in the last 30 seconds before the six-minute host deadline. A successful save logs `checkpoint_before_deadline=1`. A long dispatch or provider can still hit the deadline before another safe boundary. |
 | `--checkpoint-before-event N` | Before dispatch N, counting callback returns, retries and worker exits. Use the failure event printed on stderr by a prior checkpoint run. |
 | `--checkpoint-before-failure` | Discover the failing event, then automatically repeat from the original input checkpoint or startup and stop one dispatch before it. |
 

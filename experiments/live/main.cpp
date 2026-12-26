@@ -416,7 +416,9 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                          "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
                          "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
                          "--checkpoint-after-submission COUNT | --checkpoint-on-varied-flip | "
-                         "--checkpoint-after-exports COUNT [--checkpoint-on-varied-flip] | --checkpoint-before-event NUMBER | "
+                         "--checkpoint-before-deadline [--checkpoint-on-varied-flip] | "
+                         "--checkpoint-after-exports COUNT [--checkpoint-on-varied-flip] [--checkpoint-before-deadline] | "
+                         "--checkpoint-before-event NUMBER | "
                          "--checkpoint-before-failure)]\n";
             return 2;
         }

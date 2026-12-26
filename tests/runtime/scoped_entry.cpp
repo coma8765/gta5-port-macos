@@ -91,6 +91,45 @@ void varied_flip_options() {
     parse({flip, "--checkpoint-before-import", "abcdefghijk", save, "next"}, false);
 }
 
+void deadline_options() {
+    using namespace std::chrono_literals;
+    auto parse = [](std::vector<const char*> flags, bool valid) {
+        flags.insert(flags.begin(), 3, nullptr);
+        Checkpoints options;
+        check(options.parse(static_cast<int>(flags.size()), flags.data()) == valid,
+              "unexpected deadline checkpoint parse result");
+        if (valid)
+            check(options.enabled() && options.before_deadline && options.save &&
+                  std::string_view(options.save) == "next", "lost deadline checkpoint");
+        return options;
+    };
+    constexpr auto deadline = "--checkpoint-before-deadline", save = "--checkpoint-save";
+    constexpr auto flip = "--checkpoint-on-varied-flip", exports = "--checkpoint-after-exports";
+    const auto only = parse({deadline, save, "next"}, true);
+    check(!only.varied && !only.exports, "deadline enabled other triggers");
+    const auto limit = std::chrono::steady_clock::time_point{} + 60s;
+    check(!Checkpoints{}.deadline_due(limit-30s, limit), "deadline enabled by default");
+    check(!only.deadline_due(limit-31s, limit) && only.deadline_due(limit-30s, limit) &&
+          only.deadline_due(limit-1ns, limit) && !only.deadline_due(limit, limit) &&
+          !only.deadline_due(limit+1s, limit), "incorrect deadline window");
+    check(parse({save, "next", flip, deadline}, true).varied, "lost varied trigger");
+    for (bool varied : {false, true}) {
+        std::vector<const char*> flags{"--checkpoint-load", "previous", deadline, save, "next",
+                                       "--shader-store", "/store", "--shader-requests", "/requests", exports, "3"};
+        if (varied) flags.push_back(flip);
+        const auto resumed = parse(flags, true);
+        check(resumed.load && resumed.exports == 3 && resumed.varied == varied, "lost combined deadline triggers");
+    }
+    parse({deadline}, false);
+    parse({deadline, save, "next", deadline}, false);
+    parse({deadline, save, "next", exports, "3"}, false);
+    for (auto other : {"--checkpoint-after-init", "--checkpoint-before-failure"})
+        parse({deadline, save, "next", other}, false);
+    for (auto other : {"--checkpoint-after-calls", "--checkpoint-after-submission", "--checkpoint-before-event"})
+        parse({other, "1", save, "next", deadline}, false);
+    parse({deadline, "--checkpoint-before-import", "abcdefghijk", save, "next"}, false);
+}
+
 void varied_capture_options() {
     auto parse = [](std::vector<const char*> flags, bool valid) {
         flags.insert(flags.begin(), 3, nullptr);
@@ -520,6 +559,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 int main() try {
     mapping_options();
     varied_flip_options();
+    deadline_options();
     varied_capture_options();
     scoped_flip_interval();
     scoped_defaults();
