@@ -397,6 +397,41 @@ void fixed_reads() {
     }
 }
 
+void return_joins() {
+    auto s = seed(14);
+    const auto base = s.pc;
+    s.pc += 64;
+    auto a = s, b = s;
+    const auto split = selected(a,{}), joined = offset(b,{});
+    require(a == b && split.regions == 2 && joined.regions == 1 &&
+            joined.refreshes == 1 && joined.steps == 9 && b.blocks == 4 &&
+            b.retired == 9 && b.pc == base+192 && b.r[4] == sp && b.r[0] == 4 &&
+            word(b,sp-8) == base+69 && word(b,sp-24) == 3 &&
+            b.lo[8][0] == 0x3fc00000 && !b.lo[8][1] && b.modified == 0x100,
+            "checked return root lost state or split the graph");
+    for (unsigned n = 1; n <= 4; ++n) compare(offset,s,{.cancel_at=n});
+    for (Run cfg : {Run{.stop=base+69},Run{.service=base+69},Run{.mutate=true},
+                    Run{.protect=true},Run{.fence=sp-8},Run{.fence=sp-24}})
+        compare(offset,s,cfg);
+
+    // The original stack proof fits but the joined root accesses a lower slot.
+    auto miss = s;
+    miss.r[4] = data+16;
+    compare(offset,miss,{});
+    const auto failed = offset(miss,{});
+    require(failed.refreshes == 1 && failed.misses == 1 && miss.pc == base+69 &&
+            miss.retired == 4 && miss.r[4] == data+16, "return root reused a stale grant");
+
+    // Overwrite the actual return word with a joined, retained, unknown
+    // executable, non-executable or invalid target before RET reads it.
+    for (auto target : {base+69, base+5, base+192, data, uint64_t{0}, uint64_t{1}<<47}) {
+        auto changed = s;
+        changed.r[7] = sp-8;
+        put(changed,changed.r[6],target);
+        for (unsigned n = 0; n <= 10; ++n) compare(offset,changed,{.budget=n});
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -446,6 +481,7 @@ int main() try {
     exercise(granted);
     exercise(offset);
     offset_paths();
+    return_joins();
     scalar_paths();
     fixed_reads();
     std::printf("%u ordinary/graph comparisons\n",checks);

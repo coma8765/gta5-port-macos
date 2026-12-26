@@ -129,6 +129,12 @@ Each graph keeps scalar state local across joins and loops. Ordinary paths handl
 
 `ARM_REGIONS` reports live graph entries, block attempts and instruction charges when using this mode. An increase in those counts does not imply a reduction in frame time. Compare a counters-only gameplay launch to both the FEX control and the linear region build. Keep the independent reference and the same workload for all runs.
 
+### Returns to another graph entry
+
+In graph-offset mode a return with four retained internal targets can also match up to four additional entry points in the same graph. Each candidate must already be an external root and a decoded continuation of a direct call. The planner ranks only omitted edges observed at least twice. Rebuild the private header to try this with the existing native runtime switch.
+
+Generated code still loads the actual guest return word, checks the executable target and requires remaining budget. A match publishes any pending scalar, checks the destination stack range afresh if required and enters through the normal root guards. Root selection, the original four edges and their carried stack proofs are unchanged. An unknown target still goes through ordinary dispatch. The optimization can reduce `ARM_REGIONS` entries without changing the number of blocks or guest instructions. Additional comparisons may cost time on a miss.
+
 ### Carrying checked stack ranges along edges
 
 Use `--graph-offsets` with `--graph-trace` to test the edge-based stack policy. This is an alternative to `--graph-stack-ranges`. The resulting private program runs under the existing ARM experiment only.

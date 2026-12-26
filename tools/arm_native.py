@@ -268,7 +268,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack,
+                                    offsets=offsets, continuations=shortcuts)
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]

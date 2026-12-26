@@ -107,6 +107,12 @@ PROGRAMS = [
      (32, rip(13, 32, '4c8b0d', DATA+4094) + ' eb17'),
      (64, rip(13, 64, 'c57b1005', DATA+8184) + ' eb16'),
      (96, rip(13, 96, '488b1d', DATA+8192) + ' eb17')],
+    # Five direct callers share a scalar load/store and RET. The fifth
+    # continuation is a root outside the usual four-target RET ladder.
+    [(k, 'e8'+(128-k-5).to_bytes(4, 'little').hex()
+      +' 48894424'+('e8' if k == 64 else 'f0')+' ffc0 eb'
+      +((144 if k == 64 else 112)-k-14).to_bytes(1, 'little').hex())
+     for k in range(0, 80, 16)] + [(128, 'c57b1006 c5791307 c3'), (112, 'ffc2 eb4c'), (144, 'ffc2 eb2c')],
 ]
 
 
@@ -132,7 +138,7 @@ def program():
             seq = blocks[pc]
             last, _, edges, cc = seq[-1]
             if last.mnemonic == 'ret':
-                kind, possible = 'ret', [start+11]
+                kind, possible = 'ret', [start+i for i in (5, 21, 37, 53)] if j == 14 else [start+11]
             elif not edges:
                 kind, possible = 'indirect', []
             elif cc is not None:
@@ -143,6 +149,8 @@ def program():
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
         roots = (0, pcs.index(start+11)) if not j else (0,)
+        if j == 14:
+            roots = tuple(pcs.index(start+i) for i in (0, 16, 32, 48, 64, 69))
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -163,10 +171,12 @@ def generate(folder):
     source = source.replace(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
+    joined = BASE + 14*256
+    weights = {(joined+128, joined+69): 12}
     for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs)]:
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
-                                    offsets={} if name == 'offset' else None))
+                                    offsets=weights if name == 'offset' else None))
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
         marker = 'm.publish_scalar(8, scalar)'
@@ -174,6 +184,9 @@ def generate(folder):
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')
+            join = f'if (left && target == {arm.literal(joined+69)})'
+            if output.count(join + ' { ' + marker + '; goto P') != 1:
+                raise ValueError('missing checked scalar return root')
             for j, targets in [(12, [4088, 8184, 8188, 8184]), (13, [4092, 8184, 8192])]:
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
                 if (body.count('m.fixed_read(') != len(targets) or

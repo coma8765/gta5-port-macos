@@ -152,6 +152,22 @@ def select(blocks, spans, words, continuations, *, weights=None):
     return graphs
 
 
+def return_roots(graph, node, terminator, continuations, weights):
+    """Rank omitted RET destinations without changing the graph or its proofs."""
+    if weights is None or node.kind != 'ret' or len(node.successors) != MAX_RETURNS:
+        return ()
+    permitted = continuations.get(terminator.address, ())
+    # Use the same two-observation minimum as select(). A root is already
+    # valid for arbitrary incoming state. Never jump into an interior node.
+    choices = []
+    for k in graph.roots:
+        pc = graph.nodes[k].pc
+        hits = weights.get((node.pc, pc), 0)
+        if k not in node.successors and pc in permitted and hits >= 2:
+            choices.append((-hits, pc, k))
+    return tuple(k for _, _, k in sorted(choices)[:MAX_RETURNS])
+
+
 def validate(graph, blocks, spans, starts, continuations):
     """Recheck plans at emission. No trace edge can waive a text guard."""
     nodes = graph.nodes

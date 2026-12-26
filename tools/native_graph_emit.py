@@ -1,6 +1,7 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local
+from native_graph import return_roots
 
 
 def fixed_read(i):
@@ -19,7 +20,7 @@ def fixed_read(i):
     return None
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, continuations=None):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -201,6 +202,14 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
+                    # The real stack read and the ordinary executable-text
+                    # check above still guard these additional destinations.
+                    # Re-enter exactly like an external root: publish any
+                    # pending scalar and refresh the destination stack proof.
+                    if continuations is not None:
+                        for z in return_roots(graph, node, i, continuations, offsets):
+                            t = literal(nodes[z].pc)
+                            yield f'    if (left && target == {t}) {ingress(None, z)}'
                     yield '    ' + finish('return save(target);')
                 elif cc is not None:
                     yield f'    if (integer::cond(flags, {cc})) {{ {jump(out[0])} }}'

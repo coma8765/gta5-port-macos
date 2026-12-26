@@ -113,10 +113,30 @@ class GraphTest(unittest.TestCase):
             images.append((address, 'e8'+rel.hex()+' ffe0'))
             path.extend([address, 128, address+5, None]*(k+2))
         blocks, spans = inventory(images)
-        graph, = choose(blocks, spans, path)
+        weights = {}
+        graph, = choose(blocks, spans, path, weights=weights)
         ret = next(v for v in graph.nodes if v.kind == 'ret')
         self.assertEqual([graph.nodes[j].pc-BASE for j in ret.successors],
                          [37, 53, 69, 85])
+        last = blocks[ret.pc][-1][0]
+        hints = arm.continuations(blocks)
+
+        def joined(plan=graph, edges=hints, hits=weights, node=ret):
+            roots = native_graph.return_roots(plan, node, last, edges, hits)
+            return [plan.nodes[k].pc-BASE for k in roots]
+
+        self.assertEqual(joined(), [21, 5])
+        self.assertEqual(joined(hits=None), [])
+        self.assertEqual(joined(edges={}), [])
+        self.assertEqual(joined(node=replace(ret, successors=ret.successors[:3])), [])
+        self.assertEqual(joined(replace(graph, roots=tuple(k for k in graph.roots
+                                                          if graph.nodes[k].pc != BASE+21))), [5])
+        # High counts cannot legitimize an unrelated root or a retained edge.
+        weights[ret.pc, BASE] = weights[ret.pc, BASE+37] = 1000
+        weights[ret.pc, BASE+21] = 2
+        self.assertEqual(joined(), [5, 21])
+        weights[ret.pc, BASE+21] = 1
+        self.assertEqual(joined(), [5])
 
     def test_bounds_and_order(self):
         # Fifteen disjoint 72-block rings, each too large for one graph.
