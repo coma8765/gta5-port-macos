@@ -55,6 +55,13 @@ struct Machine {
         return nullptr;
     }
 
+    template<uint64_t Dispatcher::Links::*Counter>
+    void offset_event() {
+#ifdef PS5_ARM_OFFSET_STATS
+        if (links) ++(links->*Counter);
+#endif
+    }
+
     void record_entry([[maybe_unused]] uint64_t start) {
 #ifdef PS5_ARM_TRACE_FRAME
         if (trace) trace->record(start);
@@ -242,6 +249,11 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
                  frame, links.frames, links.returns, links.hits);
     std::fprintf(stderr, "ARM_REGIONS %llu %llu %llu %llu\n",
                  frame, links.regions, links.region_blocks, links.region_charges);
+#ifdef PS5_ARM_OFFSET_STATS
+    std::fprintf(stderr, "ARM_OFFSETS %llu %llu %llu %llu %llu %llu\n",
+                 frame, links.offset_probes, links.offset_refreshes, links.offset_misses,
+                 links.offset_reuses, links.offset_groups);
+#endif
     residuals.clear();
 #ifdef PS5_ARM_TRACE_FRAME
     if (trace) trace->boundary(frame);

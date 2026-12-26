@@ -222,7 +222,7 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False):
+def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None):
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
@@ -268,7 +268,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False):
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack)
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]
@@ -384,11 +384,16 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
-    cli.add_argument('--graph-stack-ranges', action='store_true',
-                     help='try shared stack ranges across a graph (requires --graph-trace)')
+    proofs = cli.add_mutually_exclusive_group()
+    proofs.add_argument('--graph-offsets', action='store_true',
+                        help='share checked stack ranges along compatible graph edges')
+    proofs.add_argument('--graph-stack-ranges', action='store_true',
+                        help='try shared stack ranges across a graph (requires --graph-trace)')
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.graph_offsets and not args.graph_trace:
+        cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
         cli.error('--graph-stack-ranges requires --graph-trace')
     if args.blocks < 1 or bool(args.raw) != (args.base is not None):
@@ -408,9 +413,11 @@ def main():
     blocks, spans, observed = inventory(rows, args.blocks)
     regions = {}
     graphs = []
+    weights = {} if args.graph_offsets else None
     if args.graph_trace:
         import native_graph
-        graphs = native_graph.select(blocks, spans, native_region.trace_words(args.graph_trace), continuations(blocks))
+        graphs = native_graph.select(blocks, spans, native_region.trace_words(args.graph_trace),
+                                     continuations(blocks), weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
     if args.region_trace:
         if not 1 <= args.regions <= 512:
@@ -428,7 +435,7 @@ def main():
             for pc in warm:
                 print(f'  {literal(pc)},', file=f)
             print('};', file=f)
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges):
+        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges, offsets=weights):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

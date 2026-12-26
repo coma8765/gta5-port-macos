@@ -111,9 +111,9 @@ void independent(Runner run, unsigned k) {
     auto s = seed(k);
     const auto start = s.pc;
     const auto stats = run(s,{});
-    constexpr unsigned steps[]{68,70,75,12,7,10};
-    constexpr unsigned blocks[]{25,25,20,4,4,4};
-    constexpr unsigned exits[]{15,100,100,128,3000,128};
+    constexpr unsigned steps[]{68,70,75,12,7,10,65,15,14};
+    constexpr unsigned blocks[]{25,25,20,4,4,4,20,4,4};
+    constexpr unsigned exits[]{15,100,100,128,3000,128,109,160,128};
     require(s.pc == (k == 4 ? code : start)+exits[k] && s.retired == steps[k] &&
             s.blocks == blocks[k],"incorrect normal exit");
     require(stats.regions && stats.blocks == s.blocks && stats.steps == s.retired,"graph inactive");
@@ -142,7 +142,7 @@ void independent(Runner run, unsigned k) {
 }
 
 void exercise(Runner run) {
-    for (unsigned k = 0; k < 6; ++k) {
+    for (unsigned k = 0; k < 9; ++k) {
         independent(run,k);
         auto normal = seed(k);
         ordinary(normal,{});
@@ -158,7 +158,7 @@ void exercise(Runner run) {
             auto s = seed(k,v);
             for (unsigned b = 0; b < 80; ++b) compare(run,s,{.budget=b});
             compare(run,s,{.budget=UINT64_MAX});
-            for (unsigned off = 0; off < 129; ++off) {
+            for (unsigned off = 0; off < 161; ++off) {
                 compare(run,s,{.stop=s.pc+off});
                 compare(run,s,{.service=s.pc+off});
             }
@@ -218,11 +218,56 @@ void exercise(Runner run) {
     run(s,{.mutate=true});
     require(s == seed(0), "stale text");
 }
+
+void offset_paths() {
+    auto s = seed(6);
+    auto stats = offset(s,{});
+    require(stats.probes == 5 && stats.refreshes == 4 && stats.reuses == 15 &&
+            stats.groups == 20 && !stats.misses && s.r[4] == sp-40 && word(s,sp-56) == 3,
+            "unbalanced stack loop");
+    s = seed(7);
+    stats = offset(s,{});
+    require(stats.probes == 1 && !stats.refreshes && stats.reuses == 3 && stats.groups == 4 &&
+            s.r[4] == sp-32 && word(s,sp-64) == 3, "shared offset path");
+    s = seed(7);
+    s.r[1] = 4;
+    compare(offset,s,{});
+    stats = offset(s,{});
+    require(stats.probes == 2 && stats.refreshes == 1 && stats.reuses == 2 &&
+            stats.groups == 4 && s.r[4] == sp && word(s,sp-32) == 3, "incompatible offset path");
+    // The full refreshed span crosses the upper bound. Its two actual
+    // stack operands fit, so ordinary dispatch must complete the program.
+    s = seed(7);
+    s.r[1] = 4;
+    s.r[4] = data+8192;
+    compare(offset,s,{});
+    stats = offset(s,{});
+    require(stats.misses == 1 && stats.blocks == 2 && stats.steps == 7 &&
+            s.retired == 14 && s.r[0] == 4 && s.pc == code+7*256+160, "overwide refresh");
+    for (Run cfg : {Run{.protect=true},Run{.fence=data+4100}}) {
+        s = seed(8);
+        compare(offset,s,cfg);
+        stats = offset(s,cfg);
+        require(stats.probes == 2 && stats.refreshes == 1 && stats.misses == 1 &&
+                stats.reuses == 1 && stats.groups == 2 && stats.blocks == 2 && stats.steps == 7 &&
+                s.retired == 8 && s.blocks == 3 && s.r[0] == 4 && s.pc == code+8*256+66,
+                "failed refresh did not resume ordinary destination");
+        cfg.cancel_at = 2;
+        compare(offset,seed(8),cfg);
+        cfg.cancel_at = 0;
+        for (unsigned b = 0; b <= 16; ++b) {
+            cfg.budget = b;
+            compare(offset,seed(8),cfg);
+        }
+    }
+}
 }
 
 int main() try {
     exercise(selected);
     exercise(granted);
+    exercise(offset);
+    offset_paths();
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_graph %s\n",e.what());

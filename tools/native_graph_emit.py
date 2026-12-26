@@ -3,7 +3,7 @@ from fex_regions_aot import literal
 from native_region import local
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False):
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -21,9 +21,17 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False):
     yield f'static PS5_ARM_BLOCK void {name}(Machine& m) {{'
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
     probes, slots = [], {}
-    if stack:
+    ranges, carry = {}, set()
+    if stack or offsets is not None:
         import graph_grants
-        probes, slots = graph_grants.grants(graph, blocks, fuse)
+        if offsets is None:
+            probes, slots = graph_grants.grants(graph, blocks, fuse)
+        else:
+            import graph_offsets
+            if stack:
+                raise ValueError('select only one graph stack policy')
+            plan = graph_offsets.plan(graph, blocks, fuse, offsets)
+            ranges, carry, slots = plan.ranges, plan.carry, plan.slots
     for key, expr in probes:
         yield f'  const auto entry{key[-1]} = m.r[{key[-1]}];'
         yield f'  auto* const {key} = admit ? {expr} : nullptr;'
@@ -47,8 +55,26 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False):
     yield '    m.blocks += count;'
     yield '    if (fault) m.refuse(pc, left); else m.commit(pc, left);'
     yield '  };'
+    # The checked pointer is live only between compatible nodes. Every
+    # external ingress and incompatible internal edge goes through P.
+    refresh = set(graph.roots)
+    refresh.update(v for u, node in enumerate(nodes) for v in node.successors if (u, v) not in carry)
+    refresh.intersection_update(ranges)
+    if ranges:
+        yield '  uint64_t anchor; uint8_t* proof;'
+
+    def event(field):
+        return f'm.offset_event<&Dispatcher::Links::offset_{field}>();'
+
+    def ingress(u, v):
+        if v not in ranges:
+            return f'goto L{v};'
+        if (u, v) in carry:
+            return f'{event("reuses")} goto L{v};'
+        return f'goto P{v};'
+
     for k in graph.roots:
-        yield f'  if (m.pc == {literal(nodes[k].pc)}) goto L{k};'
+        yield f'  if (m.pc == {literal(nodes[k].pc)}) {ingress(None, k)}'
     yield '  return;'
     for k, node in enumerate(nodes):
         pc = literal(node.pc)
@@ -57,20 +83,32 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False):
 
         def jump(target):
             if target in edges:
-                return f'goto L{edges[target]};'
+                return ingress(k, edges[target])
             tail = f'[[clang::musttail]] return b{target}(m);' if target in blocks else 'return;'
             return f'save({literal(target)}); {tail}'
 
+        if k in refresh:
+            low, width = ranges[k]
+            yield f'P{k}:'
+            yield f'  {event("probes")} if (count) {event("refreshes")}'
+            yield f'  anchor = regs[4] + {literal(low)};'
+            yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
+            yield f'  if (!proof) {{ {event("misses")} save({pc}); {ordinary(node.pc)} }}'
         yield f'L{k}: {{'
         yield f'  if (left < {len(seq)}) {{ save({pc}); {ordinary(node.pc)} }}'
         yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) return save({pc});'
         yield f'  m.record_entry({pc}); ++count;'
-        if stack:
+        removed = set()
+        if stack or offsets is not None:
             guards, operands = graph_grants.bind_node(k, seq, slots, bind, fuse)
+            if offsets is not None:
+                removed = set(bind(seq, 'false')[0]) - guards.keys()
         else:
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
             fault = f'return save({literal(i.address)}, true);'
+            if j in removed:
+                yield '  '+event('groups')
             if j in guards:
                 key, expr = guards[j]
                 yield f'  auto* const {key} = {expr}; if (!{key}) {fault}'
@@ -94,7 +132,10 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False):
             if j+1 == len(seq):
                 if not out:
                     for t, z in edges.items():
-                        yield f'    if (target == {literal(t)}) goto L{z};'
+                        dest = ingress(k, z)
+                        if (k, z) in carry:
+                            dest = '{ '+dest+' }'
+                        yield f'    if (target == {literal(t)}) {dest}'
                     yield '    return save(target);'
                 elif cc is not None:
                     yield f'    if (integer::cond(flags, {cc})) {{ {jump(out[0])} }}'

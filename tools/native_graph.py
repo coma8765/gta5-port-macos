@@ -107,7 +107,7 @@ def _size(pc, seq, starts, spans):
     return end - pc
 
 
-def select(blocks, spans, words, continuations):
+def select(blocks, spans, words, continuations, *, weights=None):
     """Consume native_region.trace_words. Zero and unknown PCs cut edges."""
     legal = {pc: _edges(seq, continuations) for pc, seq in blocks.items()}
     visits, hits = Counter(), Counter()
@@ -121,6 +121,8 @@ def select(blocks, spans, words, continuations):
             hits[prev, pc] += 1
         prev = pc
     hot = {edge: n for edge, n in hits.items() if n >= 2}
+    if weights is not None:
+        weights.update(hot)
     starts = [pc for pc, _ in spans]
     graphs = []
     for group in _partition(hot):

@@ -46,6 +46,25 @@ PROGRAMS = [
      (32, 'c5fa2cec eb1a'),
      (64, '8955fc 8b45fc eb18'),
      (96, '01f0 eb1c')],
+    # One shared RSP proof per iteration. SUB shifts the next iteration
+    # by eight bytes, so the loop edge cannot retain the old proof.
+    [(0, '48894424f8 488b5424f8 eb14'),
+     (32, '48895424f0 4c8b4424f0 eb14'),
+     (64, '4c894424e8 4c8b4c24e8 eb14'),
+     (96, '488b4424f8 4883ec08 ffc9 7593')],
+    # With equal edge weights the lower-address arm determines the join
+    # displacement. The other arm must refresh its proof before the join.
+    [(0, '48894424f8 488b5424f8 f7c101000000 742e '
+         '4883ec20 48895424f8 4c8b4424f8 eb3e'),
+     (64, '48895424f0 4c8b4424f0 eb14'),
+     (96, 'ffc0 4c894424e8 4c8b4c24e8 eb12'),
+     (128, '4c894c24e0 4c8b5424e0 eb14')],
+    # MOV RSP,RBX splits two independent proofs. A refused refresh must
+    # replay the destination (INC EAX) exactly once before the first store.
+    [(0, '48894424f8 488b5424f8 eb14'),
+     (32, '48895424f0 4c8b4424f0 4889dc eb11'),
+     (64, 'ffc0 4c894424f8 4c8b4c24f8 eb12'),
+     (96, '4c894c24f0 4c8b5424f0 eb14')],
 ]
 
 
@@ -102,13 +121,15 @@ def generate(folder):
     source = source.replace(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
-    for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs)]:
+    for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs)]:
         header = f'native_graph_{name}.hpp'
-        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted'))
+        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
+                                    offsets={} if name == 'offset' else None))
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(
+            '#define PS5_ARM_OFFSET_STATS 1\n'
             f'#define arm_native arm_graph_{name}\n#define RUN_GRAPH {name}\n'
             f'#define PS5_ARM_NATIVE_HEADER "{header}"\nstatic unsigned cancel_after;\n'
             + source + '\n#include "native_graph_state.hpp"\n')

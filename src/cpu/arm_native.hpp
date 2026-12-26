@@ -38,6 +38,7 @@ public:
     struct Links {
         uint64_t frames{}, returns{}, hits{};
         uint64_t regions{}, region_blocks{}, region_charges{};
+        uint64_t offset_probes{}, offset_refreshes{}, offset_misses{}, offset_reuses{}, offset_groups{};
     } links;
     bool trace_links{};
     Dispatcher();
