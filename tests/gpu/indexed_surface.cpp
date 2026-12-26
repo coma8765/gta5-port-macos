@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 using namespace ps5::gpu;
 namespace {
@@ -22,17 +23,18 @@ Image image(Address base, Word w, Word h, Address meta = 0) {
             meta ? 0x6b0000u | (Word(meta >> 8) << 24) : 0u, Word(meta >> 16)};
 }
 IndexedDrawStep draw(Image texture, Word width, Word height, bool packed,
-                     Word tiled_info = 0, Address mask = keys, Word clear = 0,
-                     Word linear_info = 0x8828, Word last_mip = 0) {
-    const std::array<Word,28> cx{
+                     Word tiled_info = 0, Address mask = keys, std::optional<Word> clear = 0,
+                     Word linear_info = 0x8828, Word last_mip = 0, Word slot = 0) {
+    std::array<Word,28> cx{
         0x318, Word(dest >> 8), 0x390, Word(dest >> 40), 0x31b, 0,
         0x31c, tiled_info ? tiled_info : (packed ? 0x10008024u : linear_info),
         0x31d, 0, 0x31e, packed ? 0x180028u : 0x48u,
         0x3b0, (last_mip << 28) | ((width-1) << 14) | (height-1),
         0x3b8, packed || tiled_info ? 0x4dc6c000u : 0x4dc00000u,
         0x325, Word(keys >> 8), 0x3a8, Word(keys >> 40),
-        0x31f, Word(mask >> 8), 0x398, Word(mask >> 40), 0x323, clear, 0x324, 0
+        0x31f, Word(mask >> 8), 0x398, Word(mask >> 40), clear ? 0x323u : 0x322u, clear.value_or(0), 0x324, 0
     };
+    for (size_t i = 0; i < cx.size(); i += 2) cx[i] += cx[i] >= 0x390 ? slot : 15*slot;
     const std::array snapshots{Snapshot{0x20000, {reinterpret_cast<const uint8_t*>(cx.data()), sizeof(cx)}}};
     std::vector<Word> commands{0xc0039f00, 0x20000, 0, 0x80000000, cx.size()/2, 0xc0097600, 0xb, 16};
     commands.insert(commands.end(), texture.begin(), texture.end());
@@ -40,6 +42,72 @@ IndexedDrawStep draw(Image texture, Word width, Word height, bool packed,
         0xc0017a00, 0x20000243, 0x400, 0xc0033500, 6, 0, 6, 0});
     const auto queue = CommandReducer{}.reduce_indexed({commands, snapshots}, 0x10000);
     return std::get<IndexedDrawStep>(queue.steps.at(0));
+}
+
+void unorm_dcc_targets() {
+    constexpr Word width = 129, height = 2, clear = 0xc7531409;
+    std::vector<uint8_t> color(2*65536,0xad), meta(4096);
+    color[0] = 3;
+    color[4] = 11;
+    color[256] = 17;
+    color[65536] = 23;
+    const std::array memory{Snapshot{dest,color},Snapshot{keys,meta}};
+    using F = IndexedSurfaceFormat;
+    for (auto [info,format,slot] : {std::tuple{0x10008014u,F::rg16_unorm,1u},
+                                   std::tuple{0x10008828u,F::bgra8_unorm,2u},
+                                   std::tuple{0x10008e28u,F::bgra8_srgb,7u}}) {
+        const auto step = draw({},width,height,true,info,keys,clear,0,0,slot);
+        auto load = [&] { return indexed_target(step,memory,slot); };
+        for (Word key : {0u,0x40u,0x80u,0xc0u,0x20u,0x10u,0xffu}) {
+            std::ranges::fill(meta,uint8_t(key));
+            const auto view = load();
+            check(view.target && view.format == format && view.pixel_bytes() == 4 &&
+                  view.linear.size() == width*height*4 && view.bytes == color.size() &&
+                  view.key_bytes == meta.size());
+            auto expected = color;
+            if (key == 0x10 || key == 0xff) {
+                check(view.linear[0] == 3 && view.linear[4] == (key == 0x10 ? 3 : 11) &&
+                      view.linear[8*4] == 17 && view.linear[128*4] == 23);
+                if (key == 0x10) {
+                    for (Word y=0; y<height; ++y)
+                        for (Word x=0; x<width; ++x) {
+                            const auto off = guest_surface_offset(rgba_tiles(dest,width,height),x,y);
+                            std::memcpy(expected.data()+off,color.data()+(off & ~size_t{255}),4);
+                        }
+                }
+            } else {
+                const uint8_t low = key & 0x80 ? 255 : 0;
+                const uint8_t high = key & 0x40 ? 255 : 0;
+                const std::array<uint8_t,4> pixel = key == 0x20 ?
+                    std::array<uint8_t,4>{9,20,83,199} :
+                    std::array<uint8_t,4>{low,low,format == F::rg16_unorm ? high : low,high};
+                for (size_t i=0; i<expected.size(); i+=4)
+                    std::memcpy(expected.data()+i,pixel.data(),4);
+                check(std::ranges::equal(view.linear,std::span(expected).first(view.linear.size())));
+            }
+            auto rendered = view.linear;
+            rendered[128*4+2] = 0x52;
+            expected[65536+2] = 0x52;
+            const auto writes = indexed_writeback(view,rendered);
+            check(writes.size() == 2 && writes[0].address == dest && writes[0].bytes == expected &&
+                  writes[1].address == keys && writes[1].bytes == std::vector<uint8_t>(4096,0xff));
+            const std::array after{Snapshot{dest,writes[0].bytes},Snapshot{keys,writes[1].bytes}};
+            check(indexed_target(step,after,slot).linear == rendered &&
+                  color[65536+2] == 0xad && meta.front() == key);
+        }
+        meta.back() = 0;
+        reject("mixed_dcc_keys",load);
+        std::ranges::fill(meta,0x11);
+        reject("unsupported_dcc_key",load);
+        std::ranges::fill(meta,0x20);
+        reject("missing_dcc_clear_word",[&] {
+            indexed_target(draw({},width,height,true,info,keys,std::nullopt,0,0,slot),memory,slot);
+        });
+        reject("missing_range",[&] { indexed_target(step,std::span(memory).first(1),slot); });
+        reject("unsupported_dcc_capture",[&] {
+            indexed_target(draw({},width,height,true,info,keys,clear,0,1,slot),memory,slot);
+        });
+    }
 }
 
 void standard_to_linear() {
@@ -501,6 +569,7 @@ void packed_roundtrip() {
 }
 }
 int main() {
+    unorm_dcc_targets();
     standard_to_linear();
     sampled_256();
     linear_r8_target();

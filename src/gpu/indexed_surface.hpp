@@ -10,7 +10,7 @@
 namespace ps5::gpu {
 enum class IndexedSurfaceFormat {
     bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float, rg11b10_float, r8_unorm,
-    r32_float, rgba32_float
+    r32_float, rgba32_float, rg16_unorm
 };
 
 struct IndexedTiledBgraTarget {
@@ -131,6 +131,48 @@ private:
         detile(data, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
     }
 
+    // The three UNORM/sRGB targets use the same four-byte R_X equation.
+    // Keep their native channel order for upload, including BGRA and sRGB.
+    IndexedSurface(DccCaptureRanges ranges, Word dims, IndexedSurfaceFormat kind,
+                   std::optional<Word> clear_word, std::span<const Snapshot> memory)
+        : address(ranges.address), width(1 + (dims >> 14)), height(1 + (dims & 16383)),
+          format(kind), bytes(ranges.bytes), key_address(ranges.key_address),
+          key_bytes(ranges.key_bytes), target(true), tiles(rgba_tiles(address,width,height)) {
+        const auto keys = resource_range(key_address,key_bytes,memory);
+        const auto key = keys.front();
+        if (!std::ranges::all_of(keys,[key](uint8_t k) { return k == key; }))
+            throw Error{"mixed_dcc_keys",0,key_address,key_bytes,"resource"};
+        const auto color = resource_range(address,bytes,memory);
+        if (key == 0xff || key == 0x10) {
+            native.assign(color.begin(),color.end());
+            // AnyPS5 7251c7a8 Draw.cpp storeSingleTexels: active texels
+            // read their physical 256-byte block's first element. Writeback
+            // replaces all active texels and preserves inactive native bytes.
+            detile(native,[&](Word x, Word y) {
+                const auto offset = guest_surface_offset(*tiles,x,y);
+                return key == 0x10 ? offset & ~size_t{255} : offset;
+            });
+            return;
+        }
+        // DccMetadata.cpp FillDccClear and DccAlphaOnMsb: STD and ALT
+        // select the last channel as alpha, including G for RG16_UNORM.
+        // Draw.cpp clearTexel copies the low register verbatim for 32 bpp.
+        Word texel;
+        if (key == 0x20) {
+            if (!clear_word) throw Error{"missing_dcc_clear_word",0};
+            texel = *clear_word;
+        } else {
+            if (key & 0x3f) throw Error{"unsupported_dcc_key",0,key_address,key_bytes,"resource"};
+            const Word alpha = kind == IndexedSurfaceFormat::rg16_unorm ? 0xffff0000u : 0xff000000u;
+            texel = ((key & 0x80) ? ~alpha : 0) | ((key & 0x40) ? alpha : 0);
+        }
+        // Draw.cpp writeTexels materializes uniform clears over all padding.
+        native.resize(bytes);
+        for (size_t i = 0; i < bytes; i += 4)
+            std::memcpy(native.data()+i,&texel,4);
+        linear.assign(native.begin(),native.begin()+size_t(width)*height*4);
+    }
+
     IndexedSurface(FloatDccTarget layout, std::span<const Snapshot> memory, bool render_target)
         : address(layout.color.address), width(layout.color.width), height(layout.color.height),
           format(layout.color.format == TiledPixelFormat::rgba32_float ?
@@ -223,6 +265,13 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (info == 0x8828 && get(0x3b8 + slot) == 0x4dc00000)
         return {linear_bgra_target_from_cx(get, slot), memory};
     if (info == 0x8828 || info == 0xa828) return {indexed_tiled_bgra_target_from_cx(get, slot), memory};
+    if (info == 0x10008014 || info == 0x10008828 || info == 0x10008e28) {
+        const auto ranges = dcc_capture_ranges(get,slot);
+        const auto kind = info == 0x10008014 ? IndexedSurfaceFormat::rg16_unorm :
+                          info == 0x10008e28 ? IndexedSurfaceFormat::bgra8_srgb :
+                                               IndexedSurfaceFormat::bgra8_unorm;
+        return {ranges,*get(0x3b0 + slot),kind,get(0x323 + 15*slot),memory};
+    }
     if (info == 0x10008024) return {dcc_target_layout_from_cx(get, slot), memory};
     if (info == 0x10040718) return {dcc_capture_ranges(get, slot), memory};
     if (info == 0x10040730 || info == 0x10040738) return {float_dcc_target_from_cx(get, slot), memory, true};
