@@ -39,7 +39,7 @@ int main() try {
     // retain separate guest boundaries, protections and GPU ownership.
     cold->map(0x50000, 16384, 6);
     cold->map(0x54000, 16384, 6);
-    cold->protect_data(0x54000, 16384, 6);
+    cold->protect_gpu_readonly(0x54000, 16384);
     // Split one dynamic GPU allocation, dirtying every page before release.
     constexpr uint64_t base = 0x60000, page = 16384, hole = base + page;
     using Page = std::array<uint8_t, page>;
@@ -154,7 +154,11 @@ int main() try {
     require(restored->gpu_writable(base, 3 * page));
     require(restored->memory().write(hole, middle) == cpu::CopyResult::ok);
     check_fragments(*restored);
-    require(!restored->gpu_readable(0x50000, 1) && restored->gpu_writable(0x54000, 1));
+    require(!restored->gpu_readable(0x50000, 1) && restored->gpu_readable(0x54000, page));
+    require(!restored->gpu_writable(0x54000, 1));
+    require(restored->memory().write(0x54000, tail) == cpu::CopyResult::ok);
+    restored->protect_data(0x54000, page, 6);
+    require(restored->gpu_writable(0x54000, page));
     restored->protect_data(0x54000, 16384, 4);
     require(restored->memory().write(0x50000, tail) == cpu::CopyResult::ok);
     require(restored->memory().write(0x54000, tail) == cpu::CopyResult::protected_access);

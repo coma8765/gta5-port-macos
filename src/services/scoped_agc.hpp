@@ -84,10 +84,9 @@ public:
         }
     }
 
-    uint32_t initialize(cpu::GuestMemory& memory, uint64_t state, uint64_t version) {
-        // The 0090 ABI ignores RDI and consumes ESI. Keep the measured v13
-        // initializer and its strict state validation on the original path.
-        if (uint32_t(version) != 7) return original.initialize(memory, state, version);
+    uint32_t initialize(cpu::GuestMemory&, uint64_t, uint64_t version) {
+        // The 0090 ABI ignores RDI. Keep the exact v13 version check.
+        if (uint32_t(version) != 7) return original.initialize_legacy(version);
         initialized7 = true;
         return 0;
     }

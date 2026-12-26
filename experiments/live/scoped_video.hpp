@@ -86,8 +86,10 @@ public:
         return scoped_append(engine, r, std::array<uint32_t, 6>{0xc004105c, uint32_t(r.rsi),
             uint32_t(r.rdx), uint32_t(r.rcx), uint32_t(r.r8), uint32_t(r.r8 >> 32)}, stack);
     }
-    uint64_t record_wait(cpu::Engine& engine, const cpu::Registers& r) const {
-        return agc_wait_safe(engine, r, port);
+    uint64_t record_wait(cpu::Engine& engine, const cpu::Registers& r, ScopedStackBounds stack = {}) const {
+        const auto handle = uint32_t(r.rsi);
+        if (r.rdi && !port.lookup(handle)) return 0;
+        return scoped_append(engine, r, std::array<uint32_t, 4>{0xc0021018u, handle, uint32_t(r.rdx), 0}, stack);
     }
 
     bool handles(uint64_t pc, std::string_view nid) const {

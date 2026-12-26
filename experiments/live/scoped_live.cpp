@@ -8,12 +8,14 @@
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
 #include "scoped_bsearch.hpp"
+#include "scoped_qsort.hpp"
 #include "scoped_event_op.hpp"
 #include "scoped_acb.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"
 #include "scoped_patch.hpp"
 #include "scoped_video.hpp"
+#include "scoped_driver.hpp"
 #include "scoped_shader_image.hpp"
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
@@ -172,12 +174,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
     using scoped_detail::check;
     services::ScopedVm vm;
-    services::ScopedDirect direct;
+    ScopedBatches batches;
+    auto& mapper = std::get<services::Batch4>(batches.handlers);
+    auto direct = options.large_mappings ? services::ScopedDirect::large() : services::ScopedDirect{};
     auto mappings = options.large_mappings ? services::ScopedMap::large()
                                            : services::ScopedMap(options.extended_mappings);
     const auto map_direct = [&](const cpu::Registers& args) {
         const auto result = mappings.map(engine, args,
-            [&](auto start, auto size) { return vm.contains(start, size); },
+            [&](auto start, auto size) { return !mapper.overlaps_amm(start, size) && vm.contains(start, size); },
             [&](auto start, auto size) { return direct.contains(start, size); });
         progress.mapped_bytes = mappings.mapped_bytes();
         if (result && !progress.map_result) {
@@ -210,7 +214,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedUpdateModule updates;
     services::ScopedModules modules;
     services::ScopedOptional optional;
-    ScopedBatches batches;
     services::ScopedTrophy trophy;
     ScopedUds uds;
     services::ScopedPeripherals peripherals;
@@ -231,7 +234,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::FallbackFiles files(tree);
     services::ScopedStat file_stat(tree, files.metadata);
     services::ScopedEqueue queues;
-    services::ScopedApr apr(tree, files.metadata, &queues);
+    services::ScopedApr apr(tree, files.metadata, &queues, &mapper.counters);
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
     services::Heap heap;
@@ -266,6 +269,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
     allowed.push_back({ScopedBsearch::stop(search_stub), ScopedBsearch::stop(search_stub) + 1});
+    ScopedQsort sorts;
+    constexpr auto sort_stub = callbacks + 0x180;
+    static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
+    ScopedQsort::install(engine, sort_stub);
+    allowed.push_back({ScopedQsort::stop(sort_stub), ScopedQsort::stop(sort_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -308,8 +316,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
+        if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
+            throw std::runtime_error("checkpoint_amm_window");
+        services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
     };
     auto transfer = [&](bool load) {
+        if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
@@ -411,6 +423,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.calls;
             continue;
         }
+        if (pc == ScopedQsort::stop(sort_stub)) {
+            progress.nid = services::qsort_nid;
+            ServiceTimer timer(progress.nid, "libc.prx", progress.calls, progress.indexed_flips);
+            if (!sorts.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
+            schedule.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            ++progress.calls;
+            continue;
+        }
         if (pc == ScopedBsearch::stop(search_stub)) {
             progress.nid = "NesIgTmfF0Q";
             if (!searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
@@ -421,6 +442,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
+            check(!sorts.active(thread), "unfinished_qsort");
             check(!searches.active(thread), "unfinished_bsearch");
             check(!growing.contains(thread), "unfinished_agc_growth");
             check(!bridge.active(), "worker_callback_active");
@@ -431,7 +453,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
-            check(!searches.active(thread) && !growing.contains(thread) && !bridge.active(),
+            check(!sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
             auto value = context.exits.resume(engine, thread, regs);
             if (value) {
@@ -488,7 +510,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
-        check(context.exits.accepts(regs, progress.caller) || growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
+        check(sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
+              growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
                    progress.caller - image.bias - s.vaddr < s.filesz;
@@ -660,6 +683,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 ++progress.retired_submissions;
                 if (progress.stream) progress.stream->retire();
                 value = 0;
+            } else if (b.required.module == "libSceAgcDriver.prx" && pc >= user_trap && pc <= user_trap + 216) {
+                const auto status = scoped_driver_registration(b, pc, engine.memory(), regs);
+                check(status.has_value(), "unsupported_scoped_service");
+                value = *status;
             } else if (pc >= batch_first && pc < batch_end) {
                 const auto& module = *b.required.module;
                 if (module == "libSceNpAuth.prx") check(np.count(0x9d), "extended_module_not_loaded");
@@ -671,6 +698,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         auto& memory = engine.memory();
                         using Provider = std::remove_cvref_t<decltype(h)>;
                         if constexpr (std::is_same_v<Provider, services::Batch1>) {
+                            if (nid == services::Batch1::mtypeprotect_nid)
+                                return h.mtypeprotect(engine, mappings, direct, r);
                             auto result = h.session(nid, memory, r, startup.entry.rdi, counter, flags, attrs, kernel,
                                                     schedule, posix, file_stat, app.path(), apr, context.error_slot);
                             if (nid == "4czppHBiriw" || nid == "R1Jvn8bSCW8")
@@ -681,8 +710,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             return h.dispatch_live(nid, engine, thread, r, &files, context.error_slot);
                         } else if constexpr (std::is_same_v<Provider, services::Batch3>)
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
-                        else if constexpr (std::is_same_v<Provider, services::Batch4>)
-                            return h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
+                        else if constexpr (std::is_same_v<Provider, services::Batch4>) {
+                            const auto result = h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
+                            progress.mapped_bytes = mappings.mapped_bytes();
+                            return result;
+                        }
                         else if constexpr (std::is_same_v<Provider, services::Batch5>)
                             return h.dispatch(nid, memory, r, playgo, app, pad, offline.extra_save);
                         else
@@ -747,7 +779,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
                        nid == agc_suspend_point_nid) {
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
-            } else if (const auto idx = services::progression_index(b, pc);
+            } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
+                                            ? scoped_driver_progression_index(b, pc)
+                                            : services::progression_index(b, pc);
                        idx && services::progression_imports[*idx].group != services::ProviderGroup::basic) {
                 const auto& entry = services::progression_imports[*idx];
                 if (entry.group == services::ProviderGroup::agc) {
@@ -930,7 +964,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         if (!record(*words)) continue;
                     } else value = operation(engine, regs);
                 } else if (pc == user_trap + 218 && nid == compute_list_nid)
-                    value = scoped_sh_pairs(engine, regs);
+                    value = scoped_sh_pairs(engine, regs, stack);
                 else if (pc == user_trap + 170 && nid == prim_nid)
                     value = scoped_prim(engine, nid, regs, stack);
                 else if (pc == user_trap + 178 && nid == interpolant_nid)
@@ -940,7 +974,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 else if (pc == user_trap + 156 && nid == set_flip_nid)
                     value = video.record_flip(engine, regs, stack);
                 else if (pc == user_trap + 224 && nid == wait_safe_nid)
-                    value = video.record_wait(engine, regs);
+                    value = video.record_wait(engine, regs, stack);
                 else if (pc == user_trap + 182 && nid == payload_nid)
                     value = scoped_payload(engine, regs);
                 else if (pc == user_trap + 198 && nid == event_write_nid) {
@@ -959,7 +993,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 else if (pc == user_trap + 212 && nid == patch_release_nid)
                     value = scoped_patch_release(engine, regs);
                 else if (pc == user_trap + 214 && nid == acquire_nid) {
-                    value = agc_acquire_standalone(engine, regs);
+                    value = scoped_acquire_mem(engine, regs, stack);
                     ++progress.acquire_packets;
                 } else throw std::runtime_error("unsupported_scoped_service");
             } else if (b.required.module && scoped_ajm_call(pc, *b.required.module, nid)) {
@@ -1046,7 +1080,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
                 value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
             else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
-                value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
+                value = mapper.overlaps_amm(regs.rdi, regs.rsi) || mappings.overlaps_virtual(regs.rdi, regs.rsi)
+                    ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
             else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
                 value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
             else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid) {
@@ -1107,9 +1142,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = counter.frequency();
             else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
                 value = counter.read();
-            else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid))
-                value = services::batch11_dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
+            else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid)) {
+                if (nid == services::qsort_nid && regs.rsi >= 2) {
+                    check(ScopedThreadExit::executable(image, regs.rcx), "invalid_qsort_target");
+                    if (!services::verified_sort_u32(engine.memory(), regs)) {
+                        sorts.begin(engine, thread, regs, progress.caller, context.worker.bottom,
+                                    context.worker.top, sort_stub);
+                        continue;
+                    }
+                    check(regs.rdi > regs.rsp + 7 || regs.rdi + (regs.rsi * 4 - 1) < regs.rsp,
+                          "invalid_qsort_entry");
+                    services::sort_u32(engine.memory(), regs.rdi, regs.rsi);
+                    value = regs.rax;
+                } else value = services::batch11_dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
                 value = services::scoped_vsnprintf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
                 value = services::scoped_printf(engine.memory(), regs);
@@ -1218,7 +1264,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services34-playgo-table/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services39-apr-counters/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -13,7 +14,7 @@ using namespace ps5::cpu;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t code = 0x190000, data = code + 4096, end = data + 4096;
+constexpr uint64_t code = 0x190000, data = code + 8192, end = data + 4096;
 using Bytes = std::array<uint8_t, 32>;
 enum class Source { reg, memory, crossing };
 
@@ -22,13 +23,29 @@ void probe(Engine& cpu, uint64_t pc, bool wide, Source form, uint8_t opcode,
     const unsigned width = wide ? 32 : 16;
     const bool fault = form == Source::crossing;
     const auto address = end - width + fault;
-    const uint8_t map = opcode == 0x29 ? 2 : 1;
+    const uint8_t map = opcode == 0x02 || opcode == 0x28 || opcode == 0x29 ||
+                        (opcode >= 0x38 && opcode <= 0x40) ? 2 : 1;
+    const bool high = (opcode == 0x3f || opcode == 0x28) && form == Source::reg;
     std::vector<uint8_t> bytes{
         0xc5, 0xfe, 0x6f, 7,          // vmovdqu ymm0, [rdi]
         0xc5, 0xfe, 0x6f, 0x4f, 32,   // vmovdqu ymm1, [rdi+32]
     };
     const uint8_t vex = wide ? 0xfd : 0xf9;
-    if (form == Source::reg) {
+    if (high && opcode == 0x28) {
+        bytes = {
+            0xc5, 0x7e, 0x6f, 0x27,      // vmovdqu ymm12, [rdi]
+            0xc5, 0x7e, 0x6f, 0x77, 32,  // vmovdqu ymm14, [rdi+32]
+            0xc4, 0x42, uint8_t(wide ? 0x1d : 0x19), 0x28, 0xe6,
+            0xc5, 0x7e, 0x7f, 0x27, 0xcc // vmovdqu [rdi], ymm12; int3
+        };
+    } else if (high) {
+        bytes = {
+            0xc5, 0x7e, 0x6f, 0x17,       // vmovdqu ymm10, [rdi]
+            0xc5, 0xfe, 0x6f, 0x77, 32,   // vmovdqu ymm6, [rdi+32]
+            0xc4, uint8_t(0x60 | map), uint8_t(wide ? 0x2d : 0x29), opcode, 0xd6,
+            0xc5, 0x7e, 0x7f, 0x17, 0xcc, // vmovdqu [rdi], ymm10; int3
+        };
+    } else if (form == Source::reg) {
         if (map == 2)
             bytes.insert(bytes.end(), {0xc4, 0xe2, uint8_t(vex & 0x7f), opcode, 0xc1});
         else
@@ -37,7 +54,7 @@ void probe(Engine& cpu, uint64_t pc, bool wide, Source form, uint8_t opcode,
         // WIG=1, v0, v0, [r8+r9*2-8]. Read exactly one vector.
         bytes.insert(bytes.end(), {0xc4, uint8_t(0x80 | map), vex, opcode, 0x44, 0x48, 0xf8});
     }
-    bytes.insert(bytes.end(), {0xc5, 0xfe, 0x7f, 7, 0xcc});
+    if (!high) bytes.insert(bytes.end(), {0xc5, 0xfe, 0x7f, 7, 0xcc});
     cpu.write(pc, bytes);
     cpu.write(data, left);
     cpu.write(data + 32, rhs);
@@ -54,6 +71,60 @@ void probe(Engine& cpu, uint64_t pc, bool wide, Source form, uint8_t opcode,
     std::fprintf(stderr, "opcode=%x width=%u source=%d %s rip=%llx\n",
                  opcode, width, int(form), result.detail.c_str(), result.state.rip);
     throw std::runtime_error("packed integer result or fault");
+}
+
+template<class T>
+void extrema(Engine& cpu, uint64_t& pc, bool wide, Source form, uint8_t minimum, uint8_t maximum) {
+    using Lanes = std::array<T, 32 / sizeof(T)>;
+    constexpr T lo = std::numeric_limits<T>::lowest(), hi = std::numeric_limits<T>::max();
+    Lanes left{}, right{}, smaller{}, larger{};
+    for (unsigned i = 0; i < left.size(); ++i) {
+        left[i] = i % 4 == 0 ? hi : i % 4 == 1 ? lo : T(i);
+        right[i] = i % 4 == 0 ? lo : i % 4 == 1 ? hi : T(i + (i & 1));
+        if (i < (wide ? 32 : 16) / sizeof(T)) {
+            smaller[i] = std::min(left[i], right[i]);
+            larger[i] = std::max(left[i], right[i]);
+        }
+    }
+    for (auto op : {minimum, maximum}) {
+        probe(cpu, pc, wide, form, op, std::bit_cast<Bytes>(left), std::bit_cast<Bytes>(right),
+              std::bit_cast<Bytes>(op == minimum ? smaller : larger));
+        pc += 32;
+    }
+}
+
+void dword_products(Engine& cpu, uint64_t& pc, bool wide, Source form) {
+    using Dwords = std::array<uint32_t, 8>;
+    constexpr Dwords left{UINT32_MAX,2,0x80000000,4,5,6,7,8};
+    constexpr Dwords right{UINT32_MAX,3,5,7,11,13,17,19};
+    Dwords low{}, sums{};
+    std::array<uint64_t, 4> even{};
+    for (unsigned i = 0; i < (wide ? 8 : 4); ++i) {
+        low[i] = left[i] * right[i];
+        if (!(i & 1)) even[i / 2] = uint64_t(left[i]) * right[i];
+        // VPHADDD packs adjacent sums independently in each 128-bit half.
+        const auto& source = i & 2 ? right : left;
+        const unsigned j = (i & 4) + 2 * (i & 1);
+        sums[i] = source[j] + source[j + 1];
+    }
+    auto run = [&](uint8_t opcode, auto result) {
+        probe(cpu, pc, wide, form, opcode, std::bit_cast<Bytes>(left), std::bit_cast<Bytes>(right),
+              std::bit_cast<Bytes>(result));
+        pc += 32;
+    };
+    run(0x40, low);
+    run(0xf4, even);
+    run(0x02, sums);
+
+    // VPMULDQ sign-extends only even dwords. Include results outside int32_t.
+    using Signed = std::array<int32_t, 8>;
+    constexpr Signed a{INT32_MIN,11,INT32_MIN,13,-1,17,INT32_MAX,19};
+    constexpr Signed b{INT32_MIN,21,5,23,INT32_MIN,27,-2,29};
+    const std::array<int64_t, 4> products{
+        1ll << 62, -10737418240ll, wide ? 1ll << 31 : 0, wide ? -4294967294ll : 0};
+    probe(cpu, pc, wide, form, 0x28, std::bit_cast<Bytes>(a), std::bit_cast<Bytes>(b),
+          std::bit_cast<Bytes>(products));
+    pc += 32;
 }
 
 template<class T>
@@ -115,7 +186,7 @@ void pack_mask(Engine& cpu) {
 
 int main(int argc, char** argv) try {
     auto cpu = argc == 2 && std::string_view(argv[1]) == "--fex" ? fexcore() : unicorn();
-    cpu->map(code, 4096, 5);
+    cpu->map(code, data - code, 5);
     cpu->map(data, 4096, 6);
     pack_mask(*cpu);
     auto pc = code + 64;
@@ -123,6 +194,13 @@ int main(int argc, char** argv) try {
         for (auto form : {Source::reg, Source::memory, Source::crossing}) {
             compare(*cpu, pc, wide, form);
             pc += 144;
+            extrema<uint32_t>(*cpu, pc, wide, form, 0x3b, 0x3f);
+            extrema<int32_t>(*cpu, pc, wide, form, 0x39, 0x3d);
+            extrema<uint16_t>(*cpu, pc, wide, form, 0x3a, 0x3e);
+            extrema<int16_t>(*cpu, pc, wide, form, 0xea, 0xee);
+            extrema<uint8_t>(*cpu, pc, wide, form, 0xda, 0xde);
+            extrema<int8_t>(*cpu, pc, wide, form, 0x38, 0x3c);
+            dword_products(*cpu, pc, wide, form);
             for (bool add : {false, true}) {
                 probe<uint16_t>(*cpu, pc, wide, form, add ? 0xfd : 0xf9, add);
                 probe<uint8_t>(*cpu, pc + 64, wide, form, add ? 0xfc : 0xf8, add);

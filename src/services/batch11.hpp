@@ -12,6 +12,23 @@ inline bool batch11_primary(uint64_t offset, std::string_view nid) noexcept {
            (offset==126 && nid==qsort_nid);
 }
 
+inline bool verified_sort_u32(cpu::GuestMemory& memory, const cpu::Registers& r) {
+    if (!r.rdi || r.rdx!=4 || r.rsi<2 || r.rsi>4096 || r.rdi>UINT64_MAX-(4*r.rsi-1))
+        return false;
+    // Clang x86_64 -O2 -fomit-frame-pointer for unsigned 32-bit keys:
+    // mov (%rdi),%eax; cmp (%rsi),%eax; seta %al; sbb $0,%al;
+    // movsbl %al,%eax; ret. CF supplies the negative case. Only this exact
+    // side-effect-free comparator can be replaced by the existing sort_u32.
+    constexpr std::array<uint8_t,13> ascending{
+        0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3};
+    std::array<uint8_t,ascending.size()> code{};
+    if (!r.rcx || r.rcx>UINT64_MAX-(code.size()-1) ||
+        (r.rcx<r.rdi ? r.rdi-r.rcx<code.size() : r.rcx-r.rdi<4*r.rsi) ||
+        memory.read(r.rcx,code)!=cpu::CopyResult::ok || code!=ascending)
+        return false;
+    return true;
+}
+
 inline uint64_t batch11_dispatch(std::string_view nid, cpu::GuestMemory& memory,
                                  const cpu::Registers& r) {
     if (nid==snprintf_nid) return scoped_format(memory,r,FormatSource::bounded_direct);
@@ -29,16 +46,7 @@ inline uint64_t batch11_dispatch(std::string_view nid, cpu::GuestMemory& memory,
     if (!r.rdi || r.rdx!=4 || r.rsi>4096 || r.rdi>UINT64_MAX-(4*r.rsi-1))
         throw std::runtime_error("invalid_sort_extent");
 
-    // Clang x86_64 -O2 -fomit-frame-pointer for unsigned 32-bit keys:
-    // mov (%rdi),%eax; cmp (%rsi),%eax; seta %al; sbb $0,%al;
-    // movsbl %al,%eax; ret. CF supplies the negative case. Only this exact
-    // side-effect-free comparator can be replaced by the existing sort_u32.
-    constexpr std::array<uint8_t,13> ascending{
-        0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3};
-    std::array<uint8_t,ascending.size()> code{};
-    if (!r.rcx || r.rcx>UINT64_MAX-(code.size()-1) ||
-        (r.rcx<r.rdi ? r.rdi-r.rcx<code.size() : r.rcx-r.rdi<4*r.rsi) ||
-        memory.read(r.rcx,code)!=cpu::CopyResult::ok || code!=ascending)
+    if (!verified_sort_u32(memory, r))
         throw std::runtime_error("unsupported_sort_comparator");
     sort_u32(memory,r.rdi,r.rsi);
     return r.rax;

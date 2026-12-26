@@ -1,10 +1,12 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "services/scoped_ampr.hpp"
+#include "services/ampr_counter.hpp"
 #include "services/scoped_audio.hpp"
 #include "services/scoped_direct.hpp"
 #include "services/scoped_equeue.hpp"
 #include "services/scoped_vm.hpp"
+#include "services/scoped_prt.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -201,19 +203,12 @@ struct Batch4 {
         return publish(m, {{dest, bytes(p).first(size)}, {r.rdi, bytes(b)}}) ? 0 : fault;
     }
 
-    // Reserve the 480+32 GiB unbacked mapper window in the session VM.
-    // Stage the reservation and all four copyouts before committing either.
-    uint64_t ranges(Memory& m, const Regs& r, ScopedVm& vm) {
-        constexpr uint64_t window = 512ull << 30;
-        std::array<uint64_t, 4> ptr{r.rdi, r.rsi, r.rdx, r.rcx}, old{};
-        for (size_t i = 0; i < 4; ++i) {
-            if (!read(m, ptr[i], old[i])) return fault;
-            for (size_t j = 0; j < i; ++j)
-                if (overlap(ptr[i], 8, ptr[j], 8)) return invalid;
-        }
-        if (amm_base && !vm.contains(amm_base, window)) throw std::runtime_error("amm_reservation_lost");
-        auto staged = vm;
-        uint64_t base = amm_base;
+    static constexpr uint64_t window = 512ull << 30;
+    bool overlaps_amm(uint64_t address, uint64_t size) const {
+        return amm_base && size && overlap(address, size, amm_base, window);
+    }
+    static uint32_t reserve_amm(ScopedVm& staged, uint64_t& base) {
+        if (base && !staged.contains(base, window)) throw std::runtime_error("amm_reservation_lost");
         if (!base) {
             // A private slot lets ScopedVm select a free guest address without
             // treating the caller's previous output as an allocation hint.
@@ -233,6 +228,21 @@ struct Batch4 {
             if (auto err = staged.reserve(slot, 8, window, 0, 0)) return err;
             base = slot.value;
         }
+        return 0;
+    }
+
+    // Reserve the 480+32 GiB unbacked mapper window in the session VM.
+    // Stage the reservation and all four copyouts before committing either.
+    uint64_t ranges(Memory& m, const Regs& r, ScopedVm& vm) {
+        std::array<uint64_t, 4> ptr{r.rdi, r.rsi, r.rdx, r.rcx}, old{};
+        for (size_t i = 0; i < 4; ++i) {
+            if (!read(m, ptr[i], old[i])) return fault;
+            for (size_t j = 0; j < i; ++j)
+                if (overlap(ptr[i], 8, ptr[j], 8)) return invalid;
+        }
+        auto staged = vm;
+        uint64_t base = amm_base;
+        if (auto err = reserve_amm(staged, base)) return err;
         const auto split = base + (480ull << 30);
         const std::array<uint64_t, 4> values{base, split, split, base + window};
         for (size_t i = 0; i < 4; ++i) {
@@ -449,8 +459,9 @@ struct Batch4 {
 
     // libkernel/Apr/src/Apr.cpp. Synchronous AMM synchronization commands.
     // Stage all effects, including counters, until every packet validates.
-    std::array<uint32_t, 256> counters{};
-    uint64_t submit(Memory& m, const Regs& r) {
+    AmprCounters counters{};
+    uint64_t submit(Memory& m, const Regs& r, cpu::Engine* engine = nullptr, ScopedMap* mappings = nullptr,
+                    const ScopedDirect* direct = nullptr, const ScopedVm* vm = nullptr) {
         if (uint32_t(r.rdx) > 2) return invalid;
         if (!r.rdi) return perm;
         const auto length = uint32_t(r.rsi);
@@ -461,16 +472,25 @@ struct Batch4 {
             uint64_t address, value, prior;
         };
         std::vector<Store> stores;
+        std::optional<ScopedPrt> prt;
         auto next = counters;
         for (uint32_t pos = 0; pos < length;) {
             std::array<uint64_t, 5> p{};
             if (length - pos < 8) return invalid;
             if (!read(m, r.rdi + pos, p[0])) return fault;
             const auto code = uint32_t(p[0]), size = uint32_t(p[0] >> 32);
-            if (code != 2 && code != 3 && code != 5) throw std::runtime_error("unsupported_amm_mapping_or_opcode");
-            if (size > length - pos || size != (code == 2 ? 32u : code == 3 ? 24u : 40u)) return invalid;
+            const bool mapping = code == 25 || code == 26;
+            if (mapping ? (!engine || !mappings || !direct || !vm) : (code != 2 && code != 3 && code != 5))
+                throw std::runtime_error("unsupported_amm_mapping_or_opcode");
+            if (size > length - pos || size != (code == 2 ? 32u : code == 3 || code == 25 ? 24u : 40u)) return invalid;
             if (m.read(r.rdi + pos, ampr_detail::bytes(p).first(size)) != cpu::CopyResult::ok) return fault;
             pos += size;
+            if (mapping) {
+                if (!amm_base || !vm->contains(amm_base, window)) return invalid;
+                if (!prt) prt.emplace(*mappings, *direct);
+                if (auto error = prt->stage(p, amm_base, window)) return error;
+                continue;
+            }
             if (code == 2) {
                 if (p[3]) throw std::runtime_error("unsupported_amm_store_flags");
                 if ((p[1] & 7) || overlap(p[1], 8, r.rdi, length)) return invalid;
@@ -479,34 +499,24 @@ struct Batch4 {
                 stores.push_back(s);
                 continue;
             }
-            const bool wait = code == 5;
-            const auto fields = wait ? p[4] : p[1];
-            const auto i = uint32_t(fields);
-            const auto access = uint8_t(fields >> (wait ? 40 : 32)), op = uint8_t(fields >> (wait ? 32 : 40));
-            if (i > 255 || fields >> 48 || access >= 8 || (wait ? op > 6 : (i >= 128 || op > 4))) return invalid;
-            constexpr unsigned widths[]{64, 32, 16, 16, 8, 8, 8, 8}, shifts[]{0, 0, 0, 16, 0, 8, 16, 24};
-            const auto shift = shifts[access], high = 64 - widths[access];
-            const uint64_t mask = UINT64_MAX >> high;
-            const auto pair = next[i] | (uint64_t(next[(i + 1) % 256]) << 32);
-            const auto val = (pair >> shift) & mask;
-            if (wait) {
-                const auto a = (val & p[3]) << high, b = (p[2] & p[3]) << high;
-                const bool ok[]{a == b, a > b, a<b, a != b, (a - b) < (1ull << 63), int64_t(a)> int64_t(b),
-                                int64_t(a) < int64_t(b)};
-                if (!ok[op]) throw std::runtime_error("amm_counter_would_block");
-            } else {
-                const uint64_t v = p[2], result[]{v, val | v, val & ~v, val ^ v, val + v};
-                const auto updated = (pair & ~(mask << shift)) | ((result[op] & mask) << shift);
-                next[i] = uint32_t(updated);
-                if (!access) next[i + 1] = uint32_t(updated >> 32);
-            }
+            if (!ampr_counter(next, p, "amm_counter_would_block")) return invalid;
         }
-        for (size_t i = 0; i < stores.size(); ++i) {
-            if (write(m, stores[i].address, stores[i].value)) continue;
+        auto rollback = [&](size_t i) {
             while (i) {
                 const auto& s = stores[--i];
                 if (!write(m, s.address, s.prior)) throw std::runtime_error("amm_store_rollback_failed");
             }
+        };
+        size_t done = 0;
+        try {
+            while (done < stores.size() && write(m, stores[done].address, stores[done].value)) ++done;
+            if (done == stores.size() && prt) prt->commit(*engine, *mappings);
+        } catch (...) {
+            rollback(done);
+            throw;
+        }
+        if (done != stores.size()) {
+            rollback(done);
             return fault;
         }
         counters = next;
@@ -534,9 +544,19 @@ struct Batch4 {
                 (r.rsi ? r.rsi <= r.rdi : (!r.rdi || r.rdi >= ScopedDirect::capacity)))
                 return invalid;
             if (uint32_t(r.r8) > 1 || !r.r9 || !r.rdx || ((r.rdx | r.rcx) & 0x3fff)) return invalid;
-            if (uint32_t(r.r8)) throw std::runtime_error("unsupported_amm_page_pool");
             if (!direct) throw std::runtime_error("batch4_direct_required");
-            return direct->allocate_range(m, r);
+            if (!uint32_t(r.r8)) return direct->allocate_range(m, r);
+            // AnyPS5 7251c7a8 libkernel/Apr/src/Apr.cpp:980-1001. Usage 1
+            // gives type-zero physical memory to the AMM pool. Publish both
+            // owners only after the checked offset write succeeds.
+            if (!vm) throw std::runtime_error("batch4_vm_required");
+            auto staged = *vm;
+            uint64_t base = amm_base;
+            if (auto err = reserve_amm(staged, base)) return err;
+            if (auto err = direct->allocate_range(m, r, true)) return err;
+            *vm = staged;
+            amm_base = base;
+            return 0;
         }
         if (id == Submit) return submit(m, r);
         // libSceAgcDriver/State/src/Configuration.cpp, configuration only.
@@ -566,6 +586,9 @@ struct Batch4 {
     uint64_t dispatch(std::string_view n, Memory& m, Regs& r, V& video, E& engine, M& mappings, C& clock,
                       ScopedAudio& audio, ScopedEqueue& queues, ScopedDirect& direct, ScopedVm& vm) {
         auto id = index(n);
+        if constexpr (std::is_base_of_v<cpu::Engine, E> && std::is_same_v<M, ScopedMap>) {
+            if (id == Submit) return submit(m, r, &engine, &mappings, &direct, &vm);
+        }
         if (id >= SetMaster && id < MfsrInit) return display(id, m, r, video, engine, mappings, clock, queues);
         return core(id, m, r, &audio, &direct, &vm);
     }

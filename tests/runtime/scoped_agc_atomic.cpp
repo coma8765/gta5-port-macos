@@ -19,6 +19,56 @@ template<class T> T read_at(cpu::Engine& engine, uint64_t address) {
     return std::bit_cast<T>(bytes);
 }
 
+void stack_event(cpu::Engine& engine) {
+    // The ACB can follow its scratch words in a caller's stack frame.
+    constexpr uint64_t bottom = rsp + 28, top = bottom + 108, acb = rsp + 240;
+    constexpr ScopedStackBounds stack{base, base + page};
+    using Descriptor = std::array<uint64_t, 7>;
+    constexpr Descriptor initial{bottom, top, bottom, top, 0x401000};
+    auto store = [&](uint64_t at, auto value) {
+        engine.write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    auto event = [&](uint64_t address, ScopedStackBounds bounds) {
+        return scoped_agc_atomic(engine, "cFazmnXpJOE", {.rsp=rsp, .rdi=address, .rsi=7}, bounds);
+    };
+    auto reject = [&](uint64_t address, Descriptor value, ScopedStackBounds bounds, std::string_view reason) {
+        store(address, value);
+        const auto before = read_at<Page>(engine, base);
+        try { event(address, bounds); }
+        catch (const std::runtime_error& error) {
+            check(reason == error.what() && read_at<Page>(engine, base) == before);
+            check(read_at<Descriptor>(engine, address) == value);
+            return;
+        }
+        throw std::runtime_error("invalid_stack_event_accepted");
+    };
+    for (auto cursor : {bottom, top - 8}) {
+        auto state = initial;
+        state[2] = cursor;
+        store(acb, state);
+        store(cursor - 4, std::array<uint32_t, 4>{1, 2, 3, 4});
+        check(event(acb, {rsp, acb + sizeof(state)}) == cursor);
+        state[2] += 8;
+        check(read_at<Descriptor>(engine, acb) == state);
+        check(read_at<std::array<uint32_t, 4>>(engine, cursor - 4) ==
+              std::array<uint32_t, 4>{1, 0xc0004600, 0x407, 4});
+    }
+    constexpr auto bad = "invalid_agc_scratch_descriptor";
+    reject(acb, initial, {base, acb + sizeof(initial) - 1}, bad);
+    reject(acb, {rsp + 4, top, rsp + 4, top, 1}, stack, bad);
+    reject(acb, {bottom, acb + 4, bottom, acb + 4, 1}, stack, bad);
+    reject(acb, {bottom, top + 1, bottom, top + 1, 1}, stack, bad);
+    reject(acb + 0x400, {bottom, bottom + 0x404, bottom, bottom + 0x404, 1}, stack, bad);
+    reject(acb, {bottom, top, top - 4, top, 1}, stack, "invalid_agc_scratch_cursor");
+    // A read-only descriptor must not leave a packet behind on the writable page.
+    engine.map(base + page, page, 4);
+    store(top - 8, UINT64_MAX);
+    reject(base + page, {bottom, top, top - 8, top, 1}, {base, base + 2*page}, "agc_cursor_unwritable");
+    engine.protect_data(base + page, page, 6);
+    reject(base + page - 48, initial, {base, base + 2*page}, bad);
+    engine.unmap_data(base + page, page);
+}
+
 void packets(cpu::Engine& engine, ScopedStackBounds stack) {
     auto store = [&](uint64_t address, auto value) {
         engine.write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
@@ -121,6 +171,7 @@ void packets(cpu::Engine& engine, ScopedStackBounds stack) {
 int main() try {
     auto engine = cpu::unicorn();
     engine->map(base, page, 6);
+    stack_event(*engine);
     packets(*engine, {base, base + page});
     engine->protect_data(base, page, 6);
     packets(*engine, {});

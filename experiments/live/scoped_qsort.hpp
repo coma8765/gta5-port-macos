@@ -1,0 +1,71 @@
+#pragma once
+#include "scoped_comparator.hpp"
+#include "services/scoped_sort.hpp"
+#include <unordered_map>
+
+namespace ps5::runtime::live_profile {
+class ScopedQsort : private ScopedComparator {
+    struct Sort {
+        cpu::Engine* owner;
+        uint64_t sp, fs, caller, stub, compare, original_rax;
+        services::ScopedSort state{};
+    };
+    std::unordered_map<unsigned, Sort> pending;
+    static void compare(cpu::Engine& engine, unsigned thread, const Sort& s) {
+        const auto [lhs, rhs] = s.state.operands();
+        invoke(engine, thread, s, lhs, rhs, "invalid_qsort_stack");
+    }
+
+  public:
+    using ScopedComparator::stop;
+    static void install(cpu::Engine& engine, uint64_t stub) {
+        ScopedComparator::install(engine, stub, "invalid_qsort_stub");
+    }
+    bool active() const { return !pending.empty(); }
+    bool active(unsigned thread) const { return pending.contains(thread); }
+    bool accepts(unsigned thread, const cpu::Registers& r, uint64_t caller) const {
+        const auto it = pending.find(thread);
+        if (it == pending.end()) return false;
+        const auto& s = it->second;
+        return r.fs == s.fs && r.rsp == s.sp - 32 && caller == link(s.stub);
+    }
+    void begin(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t caller, uint64_t bottom,
+               uint64_t top, uint64_t stub) {
+        if (active(thread)) throw std::runtime_error("unsupported_nested_qsort");
+        if (!valid_stack(r.rsp, bottom, top) || !caller || !stub || stub > UINT64_MAX - code.size() ||
+            read(engine.memory(), r.rsp, "invalid_qsort_stack") != caller)
+            throw std::runtime_error("invalid_qsort_entry");
+        Sort s{&engine, r.rsp, r.fs, caller, stub, r.rcx, r.rax};
+        s.state.begin(engine.memory(), r);
+        // The guest array may be on the caller's stack, above our return address.
+        if (r.rdi < r.rsp + 8 && r.rdi + (r.rsi * r.rdx - 1) >= r.rsp - 32)
+            throw std::runtime_error("invalid_qsort_entry");
+        auto it = pending.emplace(thread, std::move(s)).first;
+        try {
+            compare(engine, thread, it->second);
+        } catch (...) {
+            pending.erase(it);
+            throw;
+        }
+    }
+    bool resume(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t bottom, uint64_t top) {
+        auto it = pending.find(thread);
+        if (it == pending.end()) throw std::runtime_error("unsolicited_qsort_return");
+        auto& s = it->second;
+        auto& memory = engine.memory();
+        if (s.owner != &engine || r.fs != s.fs || r.rsp != s.sp || r.rip != stop(s.stub) + 1 ||
+            !valid_stack(r.rsp, bottom, top) || read(memory, s.sp, "invalid_qsort_stack") != s.stub ||
+            read(memory, s.sp - 32, "invalid_qsort_stack") != link(s.stub))
+            throw std::runtime_error("invalid_qsort_return");
+        if (!s.state.resume(memory, int32_t(r.rax))) {
+            compare(engine, thread, s);
+            return false;
+        }
+        if (memory.write(s.sp, std::bit_cast<Word>(s.caller)) != cpu::CopyResult::ok)
+            throw std::runtime_error("invalid_qsort_stack");
+        engine.set_rax(thread, s.original_rax);
+        pending.erase(it);
+        return true;
+    }
+};
+} // namespace ps5::runtime::live_profile

@@ -1,4 +1,5 @@
 #include "scoped_packets.hpp"
+#include "scoped_record.hpp"
 
 #include <string_view>
 
@@ -88,6 +89,48 @@ int main() try {
     args.rsp = split - 256;
     reject([&] { scoped_nop(*engine, args, {split - page, split + page}); }, "agc_cursor_unwritable");
     check(get(split, before) == before && get(split - 40, uint64_t{}) == split);
+
+    // AcquireMem reads a four-byte poll interval after the saved return address.
+    // Its eight words fit exactly at the end of this caller-owned scratch array.
+    constexpr auto rsp = split - page - 256, first = rsp + 28, end = first + 108;
+    constexpr auto up = end - 32, buffer = rsp + 184;
+    constexpr ScopedStackBounds bounds{rsp, split};
+    constexpr Descriptor acquire{first, end, up, end, 0x401000};
+    constexpr std::array<uint32_t, 8> packet{0xc0065800, 0, 0x1b000, 0, 0x104ae000, 0, 0x19, 0x2d388};
+    engine->map(split - 2 * page, page, 6);
+    cpu::Registers call{.rsp=rsp, .rdi=buffer, .rcx=0x2d388, .r8=0x104ae00000, .r9=0x1b00000};
+    put(rsp + 8, uint64_t{0xffffffff00000190});
+    put(buffer, acquire);
+    put(up - 4, uint32_t{0x1234});
+    put(end, uint32_t{0x5678});
+    const auto saved = get(rsp, std::array<uint8_t, 256>{});
+    reject([&] { runtime::agc_acquire_standalone(*engine, call); }, "invalid_agc_packet_range");
+    reject([&] { scoped_acquire_mem(*engine, call); }, "invalid_agc_packet_range");
+    reject([&] { scoped_acquire_mem(*engine, call, {rsp, rsp + 11}); }, "invalid_scoped_dcb_stack");
+    auto overflow = call;
+    overflow.rsp = UINT64_MAX - 8;
+    reject([&] { scoped_acquire_mem(*engine, overflow); }, "invalid_scoped_dcb_stack");
+    auto readonly = call;
+    readonly.rdi = split - page;
+    put(readonly.rdi, acquire);
+    reject([&] { scoped_acquire_mem(*engine, readonly, bounds); }, "agc_cursor_unwritable");
+    check(get(rsp, saved) == saved && get(readonly.rdi, Descriptor{}) == acquire);
+    check(scoped_acquire_mem(*engine, call, bounds) == up);
+    auto full = acquire;
+    full[2] = end;
+    check(get(buffer, Descriptor{}) == full && get(up, packet) == packet);
+    check(get(up - 4, uint32_t{}) == 0x1234 && get(end, uint32_t{}) == 0x5678);
+    reject([&] { scoped_acquire_mem(*engine, call, bounds); }, "invalid_agc_scratch_cursor");
+    check(get(buffer, Descriptor{}) == full && get(up, packet) == packet);
+
+    // Event and register writers can share the same scratch descriptor.
+    put(buffer, acquire);
+    put(rsp + 8, std::array<uint32_t, 4>{8, 11, 9, 12});
+    check(scoped_event_write(*engine, {.rsp=rsp, .rdi=buffer, .rsi=15}, bounds) == up);
+    check(scoped_sh_pairs(*engine, {.rsp=rsp, .rdi=buffer, .rsi=rsp+8, .rdx=2}, bounds) == up + 8);
+    check(get(up, std::array<uint32_t, 6>{}) ==
+          std::array<uint32_t, 6>{0xc0004600, 0x40f, 0xc0027600, 8, 11, 12});
+    check(get(buffer + 16, uint64_t{}) == up + 24);
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& error) {

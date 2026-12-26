@@ -321,7 +321,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool to_half = map == 3 && opcode == 0x1d;
     const bool from_half = map == 2 && opcode == 0x13;
     if ((to_half || from_half) && (pp != 1 || w || lhs)) return {};
-    const bool double_convert = map == 1 && ((pp == 2 && opcode == 0xe6) || (pp == 1 && opcode == 0x5a));
+    const bool double_convert = map == 1 && ((pp == 2 && opcode == 0xe6) || (pp <= 1 && opcode == 0x5a));
+    const bool widen_ps = double_convert && !pp;
     const bool double_binary = map == 1 && pp == 1 && (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c);
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && !pp &&
@@ -351,17 +352,21 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool unpack_low_ps = map == 1 && ((!pp && opcode == 0x14) || (pp == 1 && opcode == 0x62));
     const bool or_ps = map == 1 && pp <= 1 && opcode == 0x56;
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
-    const bool test_bits = map == 2 && pp == 1 && opcode == 0x17;
+    const bool test_signs = map == 2 && (opcode == 0x0e || opcode == 0x0f);
+    if (test_signs && (pp != 1 || w)) return {};
+    const bool test_bits = test_signs || (map == 2 && pp == 1 && opcode == 0x17);
     // VPMOVSX* and VPMOVZX* share the low opcode nibble and exact source widths.
     const bool widen = map == 2 && pp == 1 && (opcode & 0xe0) == 0x20 && (opcode & 15) <= 5;
     const bool horizontal = map == 1 && (pp == 1 || pp == 3) && opcode == 0x7c;
+    const bool permute_halves = map == 3 && (opcode == 0x06 || opcode == 0x46);
+    if (permute_halves && (pp != 1 || w || !wide)) return {};
     const bool lane_permute = map == 2 && (opcode == 0x0c || opcode == 0x0d);
     if (lane_permute && (pp != 1 || w)) return {};
     const bool truncate_sd = scoped_vdivss && map == 1 && pp == 3 && opcode == 0x2c;
     if (truncate_sd && (wide || lhs)) return {};
     const bool scoped_convert = scoped_vdivss && map == 1 && pp == 2 && !w && !wide && opcode == 0x2a;
     if ((widen || test_bits) && lhs) return {};
-    const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
+    const bool multiply_even = pp == 1 && ((map == 1 && opcode == 0xf4) || (map == 2 && opcode == 0x28));
     const bool variable_shift = map == 2 && pp == 1 &&
         (opcode == 0x47 || opcode == 0x45 || (!w && opcode == 0x46));
     const bool shared_shift = map == 1 && pp == 1 && wide && (opcode == 0xd2 || opcode == 0xf2);
@@ -374,8 +379,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && (opcode == 0x19 || opcode == 0x39);
     const bool equal_bytes = map == 1 && pp == 1 && opcode == 0x74;
     const bool equal_dwords = map == 1 && pp == 1 && opcode == 0x76;
-    const bool compare_words = pp == 1 && ((map == 2 && opcode == 0x3e) ||
-        (map == 1 && (opcode == 0x75 || opcode == 0x65)));
+    const bool compare_words = map == 1 && pp == 1 && (opcode == 0x75 || opcode == 0x65);
+    const bool minmax = pp == 1 && ((map == 2 && opcode >= 0x38 && opcode <= 0x3f) ||
+        (map == 1 && (opcode == 0xda || opcode == 0xde || opcode == 0xea || opcode == 0xee)));
+    const bool multiply_low = map == 2 && pp == 1 && opcode == 0x40;
+    const bool horizontal_add = map == 2 && pp == 1 && opcode == 0x02;
     const bool compare_qwords = map == 2 && pp == 1 && (opcode == 0x29 || opcode == 0x37);
     // VPEXTRW 0F C5 reverses the ModRM operands and only accepts registers.
     const bool extract_small = pp == 1 && !wide && !lhs &&
@@ -418,11 +426,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x2c || opcode == 0x2e || (!w && (opcode == 0x8c || opcode == 0x8e)));
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
-        !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !truncate_sd && !scoped_convert &&
+        !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
-        !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
+        !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
-        !unpack_low_ps && !variable_shift && !shared_shift &&
+        !minmax && !multiply_low && !horizontal_add && !unpack_low_ps && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
         !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
@@ -485,7 +493,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 4;
     } else if (or_ps) {
         kind = Kind::bit_or;
-    } else if (reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute) {
+    } else if (reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
     } else if (scalar_binary || scalar_double) {
         kind = Kind::float_lanes;
@@ -495,7 +503,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (scalar_fma) length = w ? 8 : 4;
     } else if (double_convert || double_binary) {
         if (double_convert && lhs) return {};
-        if (opcode == 0xe6) length /= 2;
+        if (opcode == 0xe6 || widen_ps) length /= 2;
         kind = Kind::float_lanes;
     } else if (float_convert || float_binary) {
         if (float_convert && lhs) return {};
@@ -537,7 +545,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (compare_qwords) {
         kind = opcode == 0x29 ? Kind::equal_qwords : Kind::greater_signed;
     } else if (compare_words) {
-        kind = opcode == 0x3e ? Kind::max_words : opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
+        kind = opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
     } else if (extract_small) {
         kind = Kind::extract_small;
         length = opcode == 0x14 ? 1 : 2;
@@ -559,15 +567,18 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         case 0xd4: kind = Kind::add_qwords; break;
         default: return {};
         }
-    } else if (multiply_even_unsigned) {
-        kind = Kind::multiply_even_unsigned;
+    } else if (multiply_even) {
+        kind = Kind::multiply_even;
     } else if (pack_unsigned) {
         kind = Kind::pack_unsigned_bytes;
     } else if (permute64) {
         if (lhs) return {};
         kind = Kind::permute_qwords;
-    } else if (map == 2 && pp == 1 && wide && direct && opcode == 0x3b) {
-        kind = Kind::minimum;
+    } else if (minmax) {
+        // Keep the NEON fast path for unsigned dwords.
+        kind = opcode == 0x3b ? Kind::minimum : opcode == 0x3f ? Kind::maximum : Kind::minmax;
+    } else if (multiply_low || horizontal_add) {
+        kind = multiply_low ? Kind::multiply_low : Kind::horizontal_add;
     } else if (pack_signed) {
         kind = opcode == 0x6b ? Kind::pack_dwords : Kind::pack_words;
     } else if (map == 1 && pp == 1 && direct &&
@@ -633,8 +644,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::equal;
     } else if (float_and_not || (map == 1 && pp == 1 && opcode == 0xdf && !wide && direct)) {
         kind = Kind::and_not;
-    } else if (map == 2 && pp == 1 && !wide && !w && relative && opcode == 0x3f) {
-        kind = Kind::maximum;
     } else if (shared_shift) {
         kind = opcode == 0xf2 ? Kind::shift_left : Kind::shift_right;
         length = 16; // XMM/m128 count operand even for a YMM result.
@@ -650,7 +659,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool immediate = to_half || (float_binary && opcode == 0xc2) || extract_small || (kind == Kind::insert && !scoped_convert) || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
-                           shuffle_pd || insert_ps || insert_half || mix_ps;
+                           shuffle_pd || insert_ps || insert_half || permute_halves || mix_ps;
     const unsigned size = prefix + 2 + sib + displacement + immediate;
     // Invalid translations may first report just the prefix and opcode.
     // Let the invalid-instruction path fetch the full operand exactly once.
@@ -803,7 +812,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (scalar_memory_move || to_half || from_half || lane_permute || (horizontal && pp == 3)) {
+            if (scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -841,6 +850,21 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto original = status;
         value[0] = detail::dword_to_binary32(rhs[0], status);
         if (!commit_scalar(value.data(), status, original)) return {};
+        return {next};
+    }
+    if (permute_halves) {
+        // VPERM2F128 and VPERM2I128 share bitwise routing. Each nibble
+        // selects a source and half, or zeros the result via bit 3.
+        // The full m256 operand is checked even when both halves are zeroed.
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned control = selector >> (4 * half);
+            if (control & 8) continue;
+            const auto& source = (control & 2) ? rhs : left;
+            std::copy_n(source.begin() + 4 * (control & 1), 4, value.begin() + 4 * half);
+        }
+        if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
         return {next};
     }
     if (lane_permute) {
@@ -896,11 +920,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         Vector left{};
         uint32_t flags{};
         if (!read(UC_X86_REG_YMM0 + reg, left) || !read(UC_X86_REG_EFLAGS, flags)) return {};
-        // VPTEST clears OF, SF, AF and PF and reduces over all active bits.
+        // VPTEST examines every bit. VTESTPS/PD use only each element's
+        // sign bit, including for NaNs and signed zero, without touching MXCSR.
+        const unsigned step = opcode == 0x0f ? 2 : 1;
+        const uint32_t mask = test_signs ? 0x80000000u : UINT32_MAX;
         flags = (flags & ~0x8d5u) | 0x41u;
-        for (unsigned i = 0; i < length / 4; ++i) {
-            if (left[i] & rhs[i]) flags &= ~0x40u;
-            if (~left[i] & rhs[i]) flags &= ~1u;
+        for (unsigned i = step - 1; i < length / 4; i += step) {
+            if (left[i] & rhs[i] & mask) flags &= ~0x40u;
+            if (~left[i] & rhs[i] & mask) flags &= ~1u;
         }
         if (!write(UC_X86_REG_EFLAGS, flags)) return {};
         return {next};
@@ -1007,7 +1034,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t status{};
         if (!read(UC_X86_REG_MXCSR, status)) return {};
         const auto original = status;
-        if (opcode == 0xe6) {
+        if (widen_ps) {
+            std::array<uint64_t, 4> result{};
+            uint32_t flags{};
+            for (unsigned i = 0; i < length / 4; ++i)
+                result[i] = detail::widen_binary32(rhs[i], status & 0x40u, flags);
+            if (flags & ~(status >> 7)) return {0, {}, "unsupported_double_mxcsr"};
+            status |= flags;
+            value = std::bit_cast<Vector>(result);
+        } else if (opcode == 0xe6) {
             // All signed 32-bit integers have exact binary64 representations.
             std::array<double, 4> result{};
             for (int i = 0; i < (wide ? 4 : 2); ++i) result[i] = std::bit_cast<int32_t>(rhs[i]);
@@ -1084,14 +1119,54 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         case 0x35: value = extend.template operator()<uint32_t, uint64_t>(); break;
         default: return {};
         }
-    } else if (kind == Kind::multiply_even_unsigned) {
-        // VPMULUDQ (VEX.66.0F.WIG F4) widens only the even dwords.
-        // Keep the full product and clear the upper half for VEX.128.
+    } else if (kind == Kind::minmax) {
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        // Bit 2 selects the maximum in both the 0F and 0F38 maps.
+        auto select = [&]<class T>() {
+            using Lanes = std::array<T, 32 / sizeof(T)>;
+            const auto a = std::bit_cast<Lanes>(left);
+            const auto b = std::bit_cast<Lanes>(rhs);
+            Lanes result{};
+            for (unsigned i = 0; i < length / sizeof(T); ++i)
+                result[i] = (opcode & 4) ? std::max(a[i], b[i]) : std::min(a[i], b[i]);
+            return std::bit_cast<Vector>(result);
+        };
+        switch (opcode & ~4u) {
+        case 0xda: value = select.template operator()<uint8_t>(); break;
+        case 0xea: value = select.template operator()<int16_t>(); break;
+        case 0x38: value = select.template operator()<int8_t>(); break;
+        case 0x39: value = select.template operator()<int32_t>(); break;
+        case 0x3a: value = select.template operator()<uint16_t>(); break;
+        default: return {};
+        }
+    } else if (kind == Kind::multiply_low || kind == Kind::horizontal_add) {
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        if (kind == Kind::multiply_low) {
+            // VPMULLD keeps the low 32 bits, independent of signedness.
+            for (unsigned i = 0; i < length / 4; ++i) value[i] = left[i] * rhs[i];
+        } else {
+            // VPHADDD sums adjacent pairs independently in each 128-bit lane.
+            for (unsigned i = 0; i < length / 4; i += 4) {
+                value[i] = left[i] + left[i + 1];
+                value[i + 1] = left[i + 2] + left[i + 3];
+                value[i + 2] = rhs[i] + rhs[i + 1];
+                value[i + 3] = rhs[i + 2] + rhs[i + 3];
+            }
+        }
+    } else if (kind == Kind::multiply_even) {
+        // VPMULDQ and VPMULUDQ widen only the even dwords. Sign-extend
+        // before multiplication so even INT32_MIN squared fits exactly.
         alignas(uint64_t) Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         std::array<uint64_t, 4> products{};
-        for (unsigned i = 0; i < length / 8; ++i)
-            products[i] = uint64_t(left[2 * i]) * rhs[2 * i];
+        for (unsigned i = 0; i < length / 8; ++i) {
+            const auto a = left[2 * i], b = rhs[2 * i];
+            if (opcode == 0x28)
+                products[i] = uint64_t(int64_t(std::bit_cast<int32_t>(a)) * std::bit_cast<int32_t>(b));
+            else products[i] = uint64_t(a) * b;
+        }
         value = std::bit_cast<Vector>(products);
     } else if (wrapping && kind != Kind::add && kind != Kind::subtract) {
         Vector left{};
@@ -1174,8 +1249,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto b = std::bit_cast<Words>(rhs);
         Words result{};
         for (unsigned i = 0; i < length / 2; ++i) {
-            if (kind == Kind::max_words) result[i] = std::max(a[i], b[i]);
-            else if (kind == Kind::greater_signed)
+            if (kind == Kind::greater_signed)
                 result[i] = std::bit_cast<int16_t>(a[i]) > std::bit_cast<int16_t>(b[i]) ? UINT16_MAX : 0;
             else result[i] = a[i] == b[i] ? UINT16_MAX : 0;
         }

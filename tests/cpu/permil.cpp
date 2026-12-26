@@ -19,6 +19,62 @@ using Bytes = std::array<uint8_t, 32>;
 using Floats = std::array<float, 8>;
 enum class Source { relative, reg, crossing, reserved_w };
 
+// VPERM2I128 and VPERM2F128 select whole 128-bit lanes without interpreting
+// their contents. Include the destination aliasing either input.
+void permute_halves(Engine& cpu, uint64_t& pc, uint8_t opcode) {
+    using Lane = std::array<uint64_t, 2>;
+    using Pair = std::array<Lane, 2>;
+    constexpr Lane a{1, 2}, b{3, 4}, c{5, 6}, d{7, 0x7ff0000000000001ull}, zero{};
+    constexpr Pair left{a, b}, right{c, d};
+    auto run = [&](uint8_t mask, Pair expected, uint8_t dst, Source form, uint8_t vex = 0x75) {
+        const bool fault = form == Source::crossing;
+        const bool reg = form == Source::reg;
+        const auto address = end - sizeof(Pair) + fault;
+        std::vector<uint8_t> bytes{
+            0xc5, 0xfe, 0x6f, 0x0f,     // vmovdqu ymm1, [rdi]
+            0xc5, 0xfe, 0x6f, 0x47, 32, // vmovdqu ymm0, [rdi+32]
+            0xc4, 0xe3, vex, opcode, uint8_t(dst * 8 + (reg ? 0xc0 : 5))
+        };
+        if (!reg) {
+            const uint32_t disp = address - (pc + bytes.size() + 5); // disp32 and imm8
+            for (unsigned i = 0; i < 4; ++i) bytes.push_back(disp >> (8 * i));
+        }
+        bytes.insert(bytes.end(), {mask, 0xc5, 0xfe, 0x7f, uint8_t(dst * 8 + 7), 0xcc});
+        cpu.write(pc, bytes);
+        cpu.write(data, std::bit_cast<Bytes>(left));
+        const auto rhs = std::bit_cast<Bytes>(right);
+        cpu.write(data + 32, rhs);
+        cpu.write(address, {rhs.data(), rhs.size() - fault});
+        const auto id = cpu.create({.rip = pc, .rdi = data});
+        const auto result = cpu.run(id, 8, std::chrono::steady_clock::now() + 3s);
+        Bytes output{};
+        cpu.read(data, output);
+        const bool ok = fault || vex != 0x75
+            ? result.reason == Reason::fault && result.state.rip == pc + 9 &&
+              result.detail == (fault ? "read_unmapped" : "invalid_instruction") &&
+              (!fault || result.fault_address == end) && output == std::bit_cast<Bytes>(left)
+            : result.reason == Reason::service && result.trap_pc == pc + bytes.size() - 1 &&
+              std::bit_cast<Pair>(output) == expected;
+        if (!ok) {
+            std::fprintf(stderr, "opcode=%x mask=%x vex=%x form=%d %s rip=%llx\n",
+                         opcode, mask, vex, int(form), result.detail.c_str(), result.state.rip);
+            throw std::runtime_error("128-bit lane permutation");
+        }
+        pc += 64;
+    };
+    run(0x31, {b, d}, 6, Source::reg);
+    run(0x02, {c, a}, 1, Source::reg);
+    run(0x13, {d, b}, 0, Source::reg);
+    run(0x64, {a, c}, 1, Source::relative); // ignored immediate bits 2 and 6
+    run(0x28, {zero, c}, 0, Source::reg);
+    run(0x83, {d, zero}, 1, Source::relative);
+    run(0xff, {zero, zero}, 6, Source::reg);
+    run(0x88, {}, 1, Source::crossing); // zeroing both lanes still reads m256
+    run(0x31, {}, 6, Source::reg, 0x71); // L=0
+    run(0x31, {}, 6, Source::reg, 0xf5); // W=1
+    run(0x31, {}, 6, Source::reg, 0x74); // missing mandatory 66
+}
+
 void probe(Engine& cpu, uint64_t pc, uint8_t op, bool wide, Source form) {
     Words input{0x7f800123, 0x80000000, 2, 3, 4, 5, 6, 7};
     Words control{0xfffffffe, 7, 1, 0, 0x80000001, 3, 6, 4};
@@ -78,6 +134,7 @@ int main(int argc, char** argv) try {
     cpu->map(code, 4096, 5);
     cpu->map(data, 4096, 6);
     auto pc = code;
+    for (uint8_t op : {0x46, 0x06}) permute_halves(*cpu, pc, op);
     for (uint8_t op : {0x0c, 0x0d, 0x7c}) {
         for (bool wide : {true, false}) {
             for (auto form : {Source::relative, Source::reg, Source::crossing, Source::reserved_w}) {

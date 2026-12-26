@@ -174,7 +174,56 @@ struct Fixture {
         check(run(35, {.rsi = 65536, .rdx = 16384, .r9 = UINT64_MAX}) == Batch4::fault &&
               !direct.contains(0, 16384));
         check(!run(35, {.rsi = 65536, .rdx = 16384, .r9 = 80}) && direct.contains(m.get(80), 16384));
-        stop(35, {.rsi = 65536, .rdx = 16384, .r8 = 1, .r9 = 80}, "unsupported_amm_page_pool");
+        const auto base = h.amm_base;
+        check(!run(35, {.rsi = 65536, .rdx = 16384, .r8 = 1, .r9 = 80}) &&
+              m.get(80) == 16384 && direct.amm_contains(16384, 16384) && h.amm_base == base);
+    }
+    void page_pool() {
+        constexpr auto page = ScopedDirect::page, capacity = ScopedDirect::capacity;
+        constexpr uint64_t size = 0x185c00000, alignment = 0x200000;
+        constexpr uint32_t exhausted = 0x80020023;
+        const R pool{.rsi = capacity, .rdx = size, .rcx = alignment, .r8 = 1, .r9 = 80};
+        m.put(80, UINT64_MAX);
+        auto bad = pool;
+        bad.r8 = 2;
+        check(run(35, bad) == Batch4::invalid);
+        bad = pool;
+        ++bad.rcx;
+        check(run(35, bad) == Batch4::invalid);
+        bad = pool;
+        bad.rsi = size - page;
+        check(run(35, bad) == exhausted);
+        m.deny = 80;
+        check(run(35, pool) == Batch4::fault);
+        check(!direct.amm_bytes() && !h.amm_base && !vm.contains(ScopedVm::base, page) && m.get(80) == UINT64_MAX);
+        m.deny = 0;
+        check(!run(35, pool) && !m.get(80) && direct.amm_bytes() == size && direct.amm_contains(0, size));
+        const auto base = h.amm_base;
+        check(base && vm.contains(base, 512ull << 30));
+        const auto end = base + (512ull << 30);
+        check(!h.overlaps_amm(base - page, page) && h.overlaps_amm(base - page, page + 1) &&
+              h.overlaps_amm(end - 1, 2) && !h.overlaps_amm(end, page));
+        uint32_t type{};
+        check(!direct.contains(0, page) && !direct.query_type(size - page, page, type));
+        check(direct.dispatch(scoped_direct_nids[2], m, {.rdi = page, .rsi = page}) == Batch4::busy);
+        check(!run(35, {.rsi = capacity, .rdx = page, .r9 = 88}) && m.get(88) == size);
+        check(direct.query_type(size, page, type) && !type && !direct.amm_contains(size, page));
+        // The next aligned pool allocation must skip the ordinary direct page.
+        check(!run(35, pool) && m.get(80) == size + alignment && h.amm_base == base);
+        check(run(35, pool) == exhausted && m.get(80) == size + alignment && direct.amm_bytes() == 2 * size);
+        check(direct.dispatch(scoped_direct_nids[2], m, {.rdi = size - page, .rsi = 2 * page}) == Batch4::busy);
+        check(direct.contains(size, page) && direct.amm_contains(0, size));
+        ScopedDirect restored;
+        auto save = [&](auto&... fields) {
+            auto load = [&](auto&... outputs) { ((outputs = fields), ...); };
+            restored.checkpoint(load);
+        };
+        direct.checkpoint(save);
+        check(restored.amm_bytes() == 2 * size && restored.amm_contains(size + alignment, size) &&
+              restored.contains(size, page) && !restored.contains(0, page));
+        Fixture full;
+        check(!full.vm.reserve(full.m, 96, ScopedVm::capacity, 0, 0));
+        check(full.run(35, pool) == 0x8002000c && !full.direct.amm_bytes() && !full.h.amm_base);
     }
 };
 } // namespace
@@ -188,6 +237,7 @@ int main() {
     Fixture{}.sound();
     Fixture{}.display();
     Fixture{}.ampr();
+    Fixture{}.page_pool();
     Fixture f;
     cpu::Registers r{};
     try {
