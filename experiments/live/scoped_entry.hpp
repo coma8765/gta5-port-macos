@@ -16,8 +16,8 @@ inline constexpr uint64_t scoped_fs = 0x60000000;
 inline constexpr uint64_t scoped_stack_size = 8u << 20;
 
 // AnyPS5 7251c7a8 libSceJson2/Export.cpp JsonMemAllocatorVtable.
-// The first three callback bytes are reserved for startup and worker exit.
-inline constexpr uint64_t json_pure_virtual = callbacks + 3;
+// The first four callback bytes are reserved for startup and worker exit.
+inline constexpr uint64_t json_pure_virtual = callbacks + 4;
 inline constexpr uint64_t json_allocator_vptr = callbacks + 0x20;
 
 namespace scoped_detail {

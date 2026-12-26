@@ -19,6 +19,7 @@ class ScopedSchedule {
     struct Context {
         ScopedWorkers::Worker worker;
         ScopedCallbacks bridge;
+        ScopedThreadExit exits;
         std::optional<uint64_t> result;
         std::optional<uint64_t> joining_fs;
         bool joined{};
@@ -52,7 +53,7 @@ public:
         // fresh guest memory before restoring its active callback frames.
         std::set<unsigned> active;
         auto context = [&](Context& c) {
-            ar(c.worker, c.bridge, c.result, c.joining_fs, c.joined, c.error_slot);
+            ar(c.worker, c.bridge, c.exits, c.result, c.joining_fs, c.joined, c.error_slot);
             if (!c.result) active.insert(c.worker.thread);
         };
         if (ar.loading()) {
@@ -109,6 +110,8 @@ public:
         std::set<uint64_t> identities;
         uint64_t alive{};
         for (const auto& [id, c] : contexts) {
+            c.exits.validate(workers.image);
+            require(!c.result || !c.exits.size());
             const auto& w = c.worker;
             require(id >= main && id - main < contexts.size() &&
                     c.error_slot == errno_base + 4 * (id - main) && identities.insert(w.fs).second);
@@ -275,6 +278,7 @@ public:
     void wake() { retries = waiting.size(); }
     void finish(unsigned thread, uint64_t value) {
         auto& c = contexts.at(thread);
+        if (c.exits.active() || c.exits.size()) throw std::runtime_error("worker_destructors_pending");
         if (c.bridge.active()) throw std::runtime_error("worker_callback_active");
         kernel.retire_thread(c.worker.fs);
         session.retire(thread);

@@ -256,6 +256,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     for (const auto& [pc, object] : objects.traps()) allowed.push_back({pc, pc + 1});
     ScopedWorkers workers(engine, plan.modules.front());
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
+    allowed.push_back({ScopedThreadExit::stop, ScopedThreadExit::stop + 1});
     constexpr auto growth_stub = callbacks + 0x100;
     constexpr auto growth_stop = ScopedGrowth::stop(growth_stub);
     ScopedGrowth::install(engine, growth_stub);
@@ -418,15 +419,40 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.calls;
             continue;
         }
-        if (pc == ScopedWorkers::return_trap) {
+        // Keep TLS and the join claim live until all guest destructors return.
+        auto finish_thread = [&](uint64_t value, bool via_ret) {
             check(!searches.active(thread), "unfinished_bsearch");
             check(!growing.contains(thread), "unfinished_agc_growth");
-            check(thread != main_thread && regs.rsp == context.worker.top, "invalid_worker_return");
-            schedule.finish(thread, regs.rax);
+            check(!bridge.active(), "worker_callback_active");
+            if (context.exits.begin(engine, thread, regs, context.worker.bottom, context.worker.top,
+                                    value, via_ret)) return;
+            check(thread != main_thread, via_ret ? "scoped_main_exit" : "scoped_exit");
+            schedule.finish(thread, value);
             ++progress.workers_exited;
+        };
+        if (pc == ScopedThreadExit::stop) {
+            check(!searches.active(thread) && !growing.contains(thread) && !bridge.active(),
+                  "unfinished_thread_exit_callback");
+            auto value = context.exits.resume(engine, thread, regs);
+            if (value) {
+                check(thread != main_thread, "scoped_exit");
+                schedule.finish(thread, *value);
+                ++progress.workers_exited;
+            }
             continue;
         }
-        check(pc != callbacks && pc != callbacks + 1, "scoped_exit");
+        if (pc == ScopedWorkers::return_trap) {
+            check(thread != main_thread && regs.rsp == context.worker.top, "invalid_worker_return");
+            finish_thread(regs.rax, false);
+            continue;
+        }
+        if (pc == callbacks || pc == callbacks + 1) {
+            check(thread == main_thread && context.exits.size(), "scoped_exit");
+            // A normal main RET first lands at callbacks. The adjacent INT3 is
+            // also the exit hook passed in RSI, and both paths converge there.
+            if (pc == callbacks + 1) finish_thread(regs.rax, false);
+            continue;
+        }
         check(pc != json_pure_virtual, "json_allocator_pure_virtual");
         check(!objects.traps().contains(pc), "unsupported_virtual_call");
         if (bridge.finish(pc, regs, engine.memory())) {
@@ -462,7 +488,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
-        check(growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
+        check(context.exits.accepts(regs, progress.caller) || growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
                    progress.caller - image.bias - s.vaddr < s.filesz;
@@ -650,9 +676,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             if (nid == "4czppHBiriw" || nid == "R1Jvn8bSCW8")
                                 schedule.notify_sleepers([&](uint64_t fs) { return h.ready(fs); });
                             return result;
-                        } else if constexpr (std::is_same_v<Provider, services::Batch2>)
+                        } else if constexpr (std::is_same_v<Provider, services::Batch2>) {
+                            if (nid == services::Batch2::thread_exit_nid) return context.exits.add(image, r);
                             return h.dispatch_live(nid, engine, thread, r, &files, context.error_slot);
-                        else if constexpr (std::is_same_v<Provider, services::Batch3>)
+                        } else if constexpr (std::is_same_v<Provider, services::Batch3>)
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
                         else if constexpr (std::is_same_v<Provider, services::Batch4>)
                             return h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
@@ -975,12 +1002,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (const auto worker_op = scoped_worker_operation(nid);
                        b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, worker_op)) {
                 if (worker_op == scoped_worker_nids[3]) {
-                    check(thread != main_thread, "scoped_main_exit");
-                    check(!growing.contains(thread), "unfinished_agc_growth");
-                    schedule.finish(thread, regs.rdi);
-                    ++progress.workers_exited;
+                    finish_thread(regs.rdi, true);
                     ++progress.calls;
-                    ++progress.worker_calls;
+                    if (thread != main_thread) ++progress.worker_calls;
                     continue;
                 }
                 uint32_t error;
@@ -1194,7 +1218,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services31-app-integers/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services32-thread-exit/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
