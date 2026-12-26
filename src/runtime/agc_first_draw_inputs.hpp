@@ -6,7 +6,11 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <cstdlib>
 #include <optional>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace ps5::runtime {
 
@@ -79,6 +83,27 @@ inline bool scalar_kind(gpu::FirstDrawDependencyKind kind) {
            kind == fragment_color || kind == fragment_filter_step;
 }
 
+inline void commit_phase_prefix(gpu::SubmissionCapture& staged, std::size_t index, gpu::Resource expanded) {
+    const auto* option = std::getenv("PS5_EXPERIMENT_CAPTURE_PREFIX_SWAP");
+    if (option && std::string_view(option) == "1") {
+        // Only this private staged resource changes. Preserve the scalar snapshot
+        // for the caller's diagnostic fallback on any validation failure.
+        static_assert(std::is_nothrow_swappable_v<gpu::Resource>);
+        std::swap(staged.resources[index], expanded);
+        try {
+            gpu::validate_submission(staged, gpu::runtime_layout(staged.origin));
+        } catch (...) {
+            std::swap(staged.resources[index], expanded);
+            throw;
+        }
+        return;
+    }
+    auto candidate = staged;
+    candidate.resources[index] = std::move(expanded);
+    gpu::validate_submission(candidate, gpu::runtime_layout(candidate.origin));
+    staged = std::move(candidate);
+}
+
 // Extend the already verified scalar read to the descriptor base for a
 // compiler backend that binds a contiguous storage-buffer range. The image
 // remains a replay dependency when SurfaceHistory proves a prior clear.
@@ -132,11 +157,7 @@ inline void capture_phase_prefix(cpu::Engine& engine, const services::DirectMemo
         !std::ranges::equal(scalar->bytes, std::span(expanded.bytes).subspan(
             scalar->address - address, scalar->bytes.size())))
         throw error();
-    const auto index = scalar - staged.resources.begin();
-    auto candidate = staged;
-    candidate.resources[index] = std::move(expanded);
-    gpu::validate_submission(candidate, gpu::runtime_layout(candidate.origin));
-    staged = std::move(candidate);
+    commit_phase_prefix(staged, scalar - staged.resources.begin(), std::move(expanded));
 }
 
 inline gpu::SubmissionCapture capture_impl(

@@ -82,6 +82,10 @@ if(TARGET ps5_cpu)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(capture_prefix_swap_test tests/runtime/capture_prefix_swap.cpp)
+    target_link_libraries(capture_prefix_swap_test PRIVATE ps5_gpu)
+    add_test(NAME runtime.capture_prefix_swap COMMAND capture_prefix_swap_test)
+
     if(TARGET ps5_bounded)
         set(bounded_test_command "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/integration/bounded.py" "$<TARGET_FILE:ps5_bounded>")
