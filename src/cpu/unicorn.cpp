@@ -422,6 +422,9 @@ public:
         return CopyResult::ok;
     }
 
+#ifdef PS5_FEXCORE
+    std::optional<size_t> scan_zero(uint64_t address, size_t limit) override;
+#endif
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override;
 };
 
@@ -2103,6 +2106,30 @@ CopyResult CheckedMemory::prepare_guest_store(uint64_t address, size_t size) con
         if (status != CopyResult::ok) return status;
     }
     return CopyResult::ok;
+}
+#endif
+
+#ifdef PS5_FEXCORE
+std::optional<size_t> CheckedMemory::scan_zero(uint64_t address, size_t limit) {
+    auto& owner = static_cast<CheckedEngine&>(engine);
+    // Decline before any possible fence callback. Ordinary byte reads then
+    // synchronize only when the scan actually reaches a pending write.
+    if (!owner.shared_memory || owner.retire || owner.gpu_failure || limit > UINT64_MAX - address)
+        return std::nullopt;
+    size_t offset = 0;
+    while (offset < limit) {
+        const auto at = address + offset;
+        const auto count = std::min<size_t>(limit - offset, page_size - at % page_size);
+        if (validate(at, count, 4) != CopyResult::ok) return std::nullopt;
+        // Whole readable, non-executable backing only. Volatile byte loads
+        // keep vectorization and libc lookahead from fetching past NUL.
+        const volatile auto* src = owner.shared_memory->ordinary_read(at, count);
+        if (!src) return std::nullopt;
+        for (size_t i = 0; i < count; ++i)
+            if (!src[i]) return offset + i;
+        offset += count;
+    }
+    return limit;
 }
 #endif
 

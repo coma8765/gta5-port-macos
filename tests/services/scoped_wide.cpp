@@ -1,4 +1,5 @@
 #include "services/scoped_wide.hpp"
+#include <vector>
 
 using namespace ps5;
 using namespace ps5::services;
@@ -43,9 +44,54 @@ void rejects(std::string_view reason, auto call) {
     }
     throw std::logic_error("unsupported wide operation accepted");
 }
+
+void guest_lengths(cpu::Engine& engine, bool accelerated) {
+    constexpr uint64_t base=0x100000000, page=16384, limit=1u<<20, end=base+limit;
+    auto length=[&](uint64_t at) { return scoped_wide(strlen_nid,engine.memory(),{.rdi=at}); };
+    engine.map(base,limit,6);
+    engine.protect_data(base,limit,6);
+    engine.write(base,std::vector<uint8_t>(limit,0xff));
+    constexpr std::array<uint8_t,1> nul{0}, nonzero{0xa1};
+    rejects("scoped_strlen_unterminated",[&] {length(base);});
+    rejects("scoped_strlen_read_denied",[&] {length(base+1);});
+    engine.write(end-1,nul);
+    if (accelerated && (engine.memory().scan_zero(base,limit)!=limit-1 ||
+                        engine.memory().scan_zero(end-65,64)!=64 ||
+                        engine.memory().scan_zero(end-1,1)!=0))
+        throw std::logic_error("bounded strlen acceleration unavailable");
+    if (length(base)!=limit-1 || length(end-1)!=0)
+        throw std::logic_error("lost final guest terminator");
+    for (unsigned i : {0,1,15,16,31,32,63,64,4092,4093,4094,16380,16381,16382}) {
+        constexpr auto start=base+3;
+        engine.write(start+i,nul);
+        if (length(start)!=i) throw std::logic_error("wrong unaligned guest length");
+        engine.write(start+i,nonzero);
+    }
+    // The first NUL immediately precedes a pending GPU store. Reading it
+    // cannot retire the store, even when both addresses share a host page.
+    constexpr auto target=base+page+17;
+    engine.write(target-1,nul);
+    unsigned retirements=0;
+    if (!engine.defer_gpu_writes(std::array{cpu::GpuWriteRange{target,1}},[&] {
+            ++retirements;
+            engine.write(target,nul);
+        })) throw std::logic_error("strlen fence not installed");
+    const auto prefix=length(target-64);
+    const bool premature=retirements!=0;
+    const auto dependent=length(target);
+    engine.finish_gpu_writes();
+    if (prefix!=63 || premature || dependent!=0 || retirements!=1)
+        throw std::logic_error("strlen GPU dependency mismatch");
+
+    engine.map_tail(end,7);
+    engine.write(end-1,std::array<uint8_t,8>{1,1,1,1,1,1,1,0});
+    if (length(end-1)!=7) throw std::logic_error("lost partial-page terminator");
+    engine.write(end+6,nonzero);
+    rejects("scoped_strlen_read_denied",[&] {length(end-1);});
+}
 }
 
-int main() {
+int main() try {
     Memory memory;
     auto length = [&](uint64_t addr) { return scoped_wide("WkkeywLJcgU", memory, {.rdi = addr}); };
     // U+0100, a surrogate pair, ASCII and a terminator at the mapping edge.
@@ -115,4 +161,9 @@ int main() {
     rejects("unsupported_scoped_wide_class", [&] { classify('X', 14); });
     rejects("unsupported_scoped_wide_class", [&] { classify('X', 0x100000002); });
     rejects("unsupported_scoped_wide", [&] { scoped_wide("unknown", memory, {}); });
+    guest_lengths(*cpu::unicorn(), false);
+    if (cpu::fexcore_primary_available()) guest_lengths(*cpu::fexcore(), true);
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what())=="unicorn_host_cache_unavailable") return 77;
+    throw;
 }
