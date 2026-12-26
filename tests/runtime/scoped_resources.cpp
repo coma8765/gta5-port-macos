@@ -678,7 +678,7 @@ int main() try {
     second = make({0xc0087600, 0x0c, texture >> 8, 56u << 20, 0,
                    0x90100fac, 1, 0x700000, 0, 0, 0xc0012d00, 3, 2});
     check(capture_resources(*engine, mappings, second, shaders).missing.size() == 1);
-    // Both graphics banks can hold standard two-byte array views. Include
+    // Both graphics banks can hold standard one- and two-byte array views. Include
     // the padded slice extent and reject a mismatched channel selector.
     for (uint32_t bank : {0x0cu,0x8cu}) {
         auto array = [&](uint32_t format, uint32_t control, uint32_t layers) {
@@ -686,6 +686,11 @@ int main() try {
                            control,layers-1,0x700000,0,0,0xc0012d00,3,2});
             return capture_resources(*engine,mappings,second,shaders);
         };
+        check(array(1,0xd0500204,225).missing.empty());
+        verify(texture,921600,61);
+        check(array(1,0xd0900204,2).missing.empty());
+        verify(texture,131072,61);
+        check(array(1,0xd090022c,2).missing.size() == 1 && second.resources.empty());
         check(array(7,0xd0500204,4).missing.empty());
         verify(texture,32768,61);
         check(array(14,0xd090022c,2).missing.empty());

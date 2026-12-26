@@ -13,7 +13,7 @@ struct IndexedUnormArrayLayout {
     Address address;
     Word width, height, layers;
     bool rg;
-    Word block_width;
+    Word block_width, texel_bytes;
     size_t slice_bytes, bytes;
 };
 
@@ -25,14 +25,17 @@ inline IndexedUnormArrayLayout indexed_unorm_array_layout(std::span<const Word> 
         (d[2] & ~0x0fffcfffu) || d[4] >= 2048 || d[5] != 0x700000 || d[6] || d[7])
         throw Error{"unsupported_indexed_unorm_array",0};
     const bool rg = (d[3] & 0xfff) == 0x22c;
-    if ((d[1] & ~0xc00000ffu) != ((rg ? 14u : 7u) << 20))
+    const Word format = d[1] & ~0xc00000ffu;
+    const bool r8 = !rg && format == (1u << 20);
+    if (!r8 && format != ((rg ? 14u : 7u) << 20))
         throw Error{"unsupported_indexed_unorm_array",0};
     const Address base = (Address(d[0]) << 8) | (Address(d[1] & 255) << 40);
     const Word width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);
     const Word height = 1 + (d[2] >> 14);
     const Word layers = d[4] + 1;
     const Word bw = ((d[3] >> 20) & 31) == 9 ? 256 : 64;
-    const Word bh = bw/2, block_bytes = bw*bh*2;
+    const Word texel_bytes = r8 ? 1 : 2;
+    const Word bh = bw/texel_bytes, block_bytes = bw*bw;
     if (!base || base % block_bytes)
         throw Error{"invalid_indexed_unorm_array_base",0,base,0,"resource"};
     const size_t slice = size_t((width+bw-1)/bw)*((height+bh-1)/bh)*block_bytes;
@@ -40,35 +43,43 @@ inline IndexedUnormArrayLayout indexed_unorm_array_layout(std::span<const Word> 
     if (bytes > indexed_range_payload_limit)
         throw Error{"indexed_unorm_array_budget",0,base,bytes,"resource"};
     check_resource_range(base,bytes);
-    return {base,width,height,layers,rg,bw,slice,bytes};
+    return {base,width,height,layers,rg,bw,texel_bytes,slice,bytes};
 }
 
 struct IndexedUnormArray {
     Word width, height, layers;
     bool rg;
+    Word texel_bytes;
     std::vector<uint8_t> linear;
 };
 
 inline IndexedUnormArray indexed_unorm_array(std::span<const Word> d, std::span<const Snapshot> memory) {
     const auto a = indexed_unorm_array_layout(d);
     const auto tiled = resource_range(a.address,a.bytes,memory);
-    const Word bw = a.block_width, bh = bw/2, columns = (a.width+bw-1)/bw;
-    IndexedUnormArray image{a.width,a.height,a.layers,a.rg,{}};
-    image.linear.resize(size_t(a.layers)*a.width*a.height*2);
+    const Word bw = a.block_width, bh = bw/a.texel_bytes, columns = (a.width+bw-1)/bw;
+    const Word block = bw*bw;
+    IndexedUnormArray image{a.width,a.height,a.layers,a.rg,a.texel_bytes,{}};
+    image.linear.resize(size_t(a.layers)*a.width*a.height*a.texel_bytes);
     size_t out = 0;
     // AnyPS5 TextureDetile.comp::standardOffset and standard64Extra.
-    // Byte bits 1..6 select a texel in an 8x8 cell. Bits 7..11 (4 KiB)
-    // or 7..15 (64 KiB) interleave the higher X and Y bits, X first.
+    // R8 uses a 16x32 cell followed by X4,Y5,X5,Y6,X6,Y7,X7.
+    // Two-byte formats interleave from X3,Y3 after an 8x8 cell.
     for (Word layer=0; layer<a.layers; ++layer) {
         for (Word y=0; y<a.height; ++y) {
-            const auto row = layer*a.slice_bytes + size_t(y/bh)*columns*bw*bh*2;
+            const auto row = layer*a.slice_bytes + size_t(y/bh)*columns*block;
             for (Word x=0; x<a.width; ++x) {
-                Word offset = (x&7)*2 + (y&7)*16;
-                for (unsigned i=0; i<5; ++i) offset |= ((x >> (3+i)) & 1u) << (7+2*i);
-                for (unsigned i=0; i<4; ++i) offset |= ((y >> (3+i)) & 1u) << (8+2*i);
-                const auto src = row + (x/bw)*bw*bh*2 + (offset & (bw*bh*2-1));
+                Word offset;
+                if (a.texel_bytes == 1) {
+                    offset = (x&15) | ((y&31)<<4) | ((x&16)<<5) | ((y&32)<<5) |
+                             ((x&32)<<6) | ((y&64)<<6) | ((x&64)<<7) | ((y&128)<<7) | ((x&128)<<8);
+                } else {
+                    offset = (x&7)*2 + (y&7)*16;
+                    for (unsigned i=0; i<5; ++i) offset |= ((x >> (3+i)) & 1u) << (7+2*i);
+                    for (unsigned i=0; i<4; ++i) offset |= ((y >> (3+i)) & 1u) << (8+2*i);
+                }
+                const auto src = row + (x/bw)*block + (offset & (block-1));
                 image.linear[out++] = tiled[src];
-                image.linear[out++] = tiled[src+1];
+                if (a.texel_bytes == 2) image.linear[out++] = tiled[src+1];
             }
         }
     }

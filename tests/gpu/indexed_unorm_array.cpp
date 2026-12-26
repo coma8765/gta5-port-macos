@@ -23,6 +23,52 @@ void reject(std::string_view reason, std::span<const Word> d, std::span<const Sn
     throw std::runtime_error("invalid indexed unorm array accepted");
 }
 
+Descriptor r8(Word width, Word height, Word layers, bool large) {
+    auto d = descriptor(width,height,layers,large,false);
+    d[1] ^= (7u^1u)<<20;
+    return d;
+}
+
+void exercise_r8(bool large) {
+    const Word side = large ? 256 : 64, block = side*side;
+    const Word w = side+3, h = side+1;
+    const auto d = r8(w,h,2,large);
+    const auto layout = indexed_unorm_array_layout(d);
+    check(layout.texel_bytes == 1 && !layout.rg && layout.block_width == side &&
+          layout.slice_bytes == 4*block && layout.bytes == 8*block);
+    constexpr std::array<unsigned,8> xb{0,1,2,3,9,11,13,15};
+    constexpr std::array<unsigned,8> yb{4,5,6,7,8,10,12,14};
+    std::vector<uint8_t> tiled(layout.bytes,0xcc);
+    for (Word t=0; t<8; ++t) {
+        for (Word p=0; p<block; ++p) {
+            Word x=(t%2)*side, y=((t/2)%2)*side;
+            for (Word i=0; i<8; ++i) {
+                x |= ((p>>xb[i])&1)<<i;
+                y |= ((p>>yb[i])&1)<<i;
+            }
+            if (x<w && y<h) tiled[t*block+p] = uint8_t(x+11*y+13*(t%4)+71*(t/4));
+        }
+    }
+    const std::array memory{Snapshot{address,tiled}};
+    const auto image = indexed_unorm_array(d,memory);
+    check(image.texel_bytes == 1 && !image.rg && image.linear.size() == 2*w*h);
+    size_t pos = 0;
+    for (Word layer=0; layer<2; ++layer)
+        for (Word y=0; y<h; ++y)
+            for (Word x=0; x<w; ++x)
+                check(image.linear[pos++] == uint8_t(x+11*y+13*(x/side+2*(y/side))+71*layer));
+    reject("missing_range",d,std::array{Snapshot{address,std::span(tiled).first(tiled.size()-1)}});
+    auto bad = d;
+    bad[3] ^= 0x204^0x22c;
+    reject("unsupported_indexed_unorm_array",bad);
+    bad = d;
+    bad[1] ^= 4u<<20; // R8_UINT
+    reject("unsupported_indexed_unorm_array",bad);
+    bad = d;
+    bad[0] |= 1;
+    reject("invalid_indexed_unorm_array_base",bad);
+}
+
 void exercise(bool large, bool rg) {
     const Word bw = large ? 256 : 64, bh = bw/2, width = bw+3, height = bh+1;
     const Word block = large ? 65536 : 4096;
@@ -48,7 +94,7 @@ void exercise(bool large, bool rg) {
     const std::array memory{Snapshot{address,tiled}};
     const auto image = indexed_unorm_array(d,memory);
     check(image.width == width && image.height == height && image.layers == 2 &&
-          image.rg == rg && image.linear.size() == 4*width*height);
+          image.rg == rg && image.texel_bytes == 2 && image.linear.size() == 4*width*height);
     size_t pos = 0;
     for (Word layer=0; layer<2; ++layer)
         for (Word y=0; y<height; ++y)
@@ -81,6 +127,11 @@ void exercise(bool large, bool rg) {
 }
 
 int main() {
+    exercise_r8(false);
+    exercise_r8(true);
+    check(indexed_unorm_array_layout(r8(64,64,225,false)).bytes == 921600);
+    check(indexed_unorm_array_layout(r8(1024,1024,12,true)).bytes == 12582912);
+    reject("indexed_unorm_array_budget",r8(1024,1024,129,true));
     for (bool rg : {false,true}) {
         exercise(false,rg);
         exercise(true,rg);
