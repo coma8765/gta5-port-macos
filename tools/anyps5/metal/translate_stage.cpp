@@ -108,7 +108,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     const bool compute = stage == "compute";
     if (!compute && !vertex && !mesh && stage != "fragment") throw std::runtime_error("unsupported_stage");
     if (mesh && scalar_regions) throw std::runtime_error("unexpected_mesh_transform");
-    if (indexed_array_image && stage != "fragment") throw std::runtime_error("expected_indexed_fragment_stage");
+    if (indexed_array_image && stage != "fragment" && !(vertex && simd32_vertex)) throw std::runtime_error("expected_indexed_graphics_stage");
     if (compute && (inline_precise || scalar_regions)) throw std::runtime_error("unexpected_compute_transform");
     const auto model = compute ? spv::ExecutionModelGLCompute :
                        mesh ? spv::ExecutionModelMeshEXT :
@@ -205,10 +205,10 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
                     if (!float_view || binding != 4)
                         throw std::runtime_error("unsupported_compute_sampled_array");
                 } else if (image.arrayed) {
-                    // Binding 69 can be an array of 2D-array descriptors.
+                    // Main 4 and Fragment 69 can be an array of 2D-array descriptors.
                     // Descriptor count and the individual layer counts are independent.
                     const auto first = metal_index(compiler,b);
-                    if (!indexed_array_image || found_array || !float_view || binding != 69 ||
+                    if (!indexed_array_image || found_array || !float_view || binding != (vertex ? 4u : 69u) ||
                         count(shader_type) > 64 || first >= 128 || count(shader_type) > 128-first)
                         throw std::runtime_error("unsupported_metal_image_shape");
                     found_array = true;
@@ -300,13 +300,14 @@ int main(int argc, char** argv) try {
         return 0;
     }
     // Only use for validated paired compiler modules targeting 32 lanes.
-    const bool simd32_vertex = argc >= 6 && std::string_view(argv[argc-1]) == "--simd32-vertex";
     const bool indexed_array_image = argc >= 6 && std::string_view(argv[argc-1]) == "--indexed-array-image";
-    if (simd32_vertex || indexed_array_image) --argc;
+    if (indexed_array_image) --argc;
+    const bool simd32_vertex = argc >= 6 && std::string_view(argv[argc-1]) == "--simd32-vertex";
+    if (simd32_vertex) --argc;
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";
     const bool regions = inline_precise && argc == 7 && std::string_view(argv[6]) == "--scalar-regions";
     if (argc != 5 && !(argc == 6 && inline_precise) && !regions)
-        throw std::runtime_error("expected INPUT.spv vertex|mesh|fragment|compute OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex|--indexed-array-image]");
+        throw std::runtime_error("expected INPUT.spv vertex|mesh|fragment|compute OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex] [--indexed-array-image]");
     translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex, indexed_array_image);
     return 0;
 } catch (const std::exception& e) {

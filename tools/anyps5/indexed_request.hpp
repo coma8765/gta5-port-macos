@@ -35,7 +35,7 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
         if (programs.linked[0].binary.stage == ShaderStage::Mesh)
             throw std::runtime_error("unsupported_mesh_fetch_table");
     }
-    const auto tables = vertex_tables(programs.vertex, programs.vertex_users);
+    const auto tables = vertex_tables(programs.vertex, programs.vertex_users, memory);
     auto address = [](Address base, Address bytes) {
         if (!base || base % 4) throw std::runtime_error("invalid_vertex_table");
         ps5::gpu::check_resource_range(base, bytes);

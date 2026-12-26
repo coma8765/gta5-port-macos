@@ -48,51 +48,68 @@ def artifact(path):
 
 
 def array_image(stage, items, *, abi=False, check_plain=False):
-    """Return the indexed fragment texture and sampler counts for ABI comparison."""
+    """Return the indexed graphics texture and sampler counts for ABI comparison."""
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise ValueError("invalid indexed bindings")
     shape = ("shape", "2d_array") if abi else ("image_shape", 2)
-    volume = any(b.get(shape[0]) == ("3d" if abi else 4) or b.get("binding") == 72 for b in items)
-    array = any(b.get(shape[0]) == shape[1] or b.get("binding") == 69 for b in items)
-    uint = any(b.get("binding") == 75 for b in items)
-    if not (array or volume or uint or check_plain):
-        return False
-    slots_expected = set()
-    if array:
-        slots_expected.update((68, 69, 122))
-    if volume:
-        slots_expected.update((72, 122))
-    if uint:
-        slots_expected.add(75)
-    if not slots_expected or any(b.get("binding") == 68 for b in items):
-        slots_expected.add(68)
-        if any(b.get("binding") == 122 for b in items):
-            slots_expected.add(122)
-    if stage != "fragment":
-        raise ValueError("invalid indexed array image")
+    vertex = stage == "vertex"
+    image_slots = (3, 4) if vertex else FRAGMENT_IMAGES
+    sampler_slot = 57 if vertex else 122
+    slots = [b.get("binding") for b in items]
+
+    def sampling(b):
+        return (b.get("type") in ("sampled_image", "sampler") if abi else
+                b.get("kind") in (4, 6) or b.get("role") in (1, 2))
+
+    if vertex:
+        # RuntimeAbi::Stage::Main has base zero. VS loads may use only
+        # array textures and no sampler, including loads from extended data.
+        slots_expected = {i for i in (*image_slots, sampler_slot) if i in slots}
+        if not slots_expected and not any(shape[0] in b or sampling(b) for b in items):
+            return False
+        if not slots_expected.intersection(image_slots):
+            raise ValueError("invalid vertex image bindings")
+    else:
+        volume = any(b.get(shape[0]) == ("3d" if abi else 4) for b in items) or 72 in slots
+        array = any(b.get(shape[0]) == shape[1] for b in items) or 69 in slots
+        uint = 75 in slots
+        if not (array or volume or uint or check_plain):
+            return False
+        if stage != "fragment":
+            raise ValueError("invalid indexed array image")
+        slots_expected = set()
+        if array:
+            slots_expected.update((68, 69, 122))
+        if volume:
+            slots_expected.update((72, 122))
+        if uint:
+            slots_expected.add(75)
+        if not slots_expected or 68 in slots:
+            slots_expected.add(68)
+            if 122 in slots:
+                slots_expected.add(122)
     counts = {}
     textures = set()
     masks = []
     for b in items:
         slot = b.get("binding")
-        sampling = (b.get("type") in ("sampled_image", "sampler") if abi else
-                    b.get("kind") in (4, 6) or b.get("role") in (1, 2))
-        if not sampling and slot not in FRAGMENT_IMAGES and slot != 122 and shape[0] not in b:
+        if not sampling(b) and slot not in image_slots and slot != sampler_slot and shape[0] not in b:
             continue
         if type(slot) is not int or slot not in slots_expected or slot in counts:
             raise ValueError("unexpected indexed sampling binding")
-        sampler = slot == 122
+        sampler = slot == sampler_slot
         # Match bridge::Bindings. Samplers have a separate Metal slot namespace.
         limit = 16 if sampler else 128
         count = b.get("count")
-        if type(count) is not int or not 1 <= count <= limit or (slot in (69, 75) and count > 64):
+        count_limit = 32 if vertex and not sampler else 64 if slot in (69, 75) else limit
+        if type(count) is not int or not 1 <= count <= count_limit:
             raise ValueError("invalid indexed sampling count")
         counts[slot] = count
         expected = {"set": 0}
         if abi:
             expected.update(type="sampler" if sampler else "sampled_image", needs_byte_size=False)
             if not sampler:
-                expected.update(shape="3d" if slot == 72 else "2d_array" if slot == 69 else "2d",
+                expected.update(shape="3d" if slot == 72 else "2d_array" if slot in (4, 69) else "2d",
                                 sample_scalar="uint" if slot == 75 else "float")
             start = b.get("metal_index")
             if type(start) is not int or start < 0 or start + count > limit:
@@ -105,11 +122,20 @@ def array_image(stage, items, *, abi=False, check_plain=False):
         else:
             expected.update(kind=6 if sampler else 4, role=2 if sampler else 1)
             if not sampler:
-                expected.update(image_shape=4 if slot == 72 else 2 if slot == 69 else 1)
+                expected.update(image_shape=4 if slot == 72 else 2 if slot in (4, 69) else 1)
             words = b.get("guest_descriptor")
             if (not isinstance(words, list) or len(words) != count * (4 if sampler else 8) or
                     any(type(w) is not int or not 0 <= w <= 0xffffffff for w in words)):
                 raise ValueError("invalid indexed sampling descriptor")
+            if vertex:
+                width = 4 if sampler else 8
+                for start in range(0, len(words), width):
+                    if not any(words[start:start+width]):
+                        raise ValueError("null vertex sampling descriptor")
+                    if not sampler and ((words[start+1] >> 20) & 511) == 5:
+                        raise ValueError("invalid vertex image scalar")
+                    if not sampler and words[start+3] >> 28 != (13 if slot == 4 else 9):
+                        raise ValueError("invalid vertex image dimension")
             usage = b.get("image_samplers")
             if (not isinstance(usage, list) or len(usage) != (0 if sampler else count) or
                     (slot == 69 and not all(usage)) or (slot == 75 and any(usage))):
@@ -119,8 +145,8 @@ def array_image(stage, items, *, abi=False, check_plain=False):
                 any(type(b.get(k)) is not type(v) or b[k] != v for k, v in expected.items())):
             raise ValueError("invalid indexed sampling metadata")
     # An image fetch without sampling legitimately has a zero mask.
-    if (counts.keys() != slots_expected or sum(counts.get(i, 0) for i in FRAGMENT_IMAGES) > 128 or
-            any(type(mask) is not int or not 0 <= mask < (1 << counts.get(122, 0)) for mask in masks)):
+    if (counts.keys() != slots_expected or sum(counts.get(i, 0) for i in image_slots) > 128 or
+            any(type(mask) is not int or not 0 <= mask < (1 << counts.get(sampler_slot, 0)) for mask in masks)):
         raise ValueError("incomplete indexed sampling bindings")
     return counts
 
@@ -190,7 +216,7 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
         run(args.spirv_val, "--target-env", "vulkan1.2" if mesh else "vulkan1.1", spv)
         abi = pair / (stage + ".abi.json")
         extra = ["--simd32-vertex"] if stage == "vertex" else []
-        if array and 69 in array:
+        if array and (4 if stage == "vertex" else 69) in array:
             extra.append("--indexed-array-image")
         flags = [] if stage == "mesh" else ["--scalar-regions"]
         run(args.translate_stage, spv, stage, pair / (stage + ".metal"), abi,

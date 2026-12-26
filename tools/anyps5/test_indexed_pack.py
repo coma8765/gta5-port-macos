@@ -31,6 +31,8 @@ class IndexedPack(unittest.TestCase):
         self.bad_draw = {}
         self.mesh = False
         self.fault = ""
+        self.vertex_bindings = []
+        self.vertex_resources = []
         self.fragment_bindings = []
         self.fragment_resources = []
         self.expect_array = False
@@ -72,6 +74,8 @@ class IndexedPack(unittest.TestCase):
                 (pair / (stage + ".spv")).write_bytes(data)
                 meta = dict(stage=stage, capture_sha256=self.sha, spirv_sha256=hashlib.sha256(data).hexdigest(),
                             draw=dict(index_count=3, packet_word_offset=100 + int(ordinal)))
+                if stage == "vertex":
+                    meta["bindings"] = self.vertex_bindings
                 if stage == "fragment":
                     meta["bindings"] = self.fragment_bindings
                     meta.update(getattr(self, "fragment_activity", {}))
@@ -148,6 +152,8 @@ class IndexedPack(unittest.TestCase):
                                                local=[] if self.fault == "local" else [32, 1, 1])))
                 return
             extra = ["--simd32-vertex"] if stage == "vertex" else []
+            if stage == "vertex" and any(b["binding"] == 4 for b in self.vertex_bindings):
+                extra.append("--indexed-array-image")
             if stage == "fragment" and self.expect_array:
                 extra.append("--indexed-array-image")
             self.assertEqual(flags, ["--inline-precise"] if stage == "mesh" else
@@ -161,7 +167,7 @@ class IndexedPack(unittest.TestCase):
                 metal.symlink_to(self.capture)
             elif self.fault != "missing":
                 metal.write_text(stage)
-            resources = self.fragment_resources if stage == "fragment" else []
+            resources = self.fragment_resources if stage == "fragment" else self.vertex_resources if stage == "vertex" else []
             info = dict(entry_point=stage + "_main", resources=resources)
             if stage == "mesh":
                 info.update(local=[128, 1, 1], output_vertices=90, output_primitives=30,
@@ -172,6 +178,57 @@ class IndexedPack(unittest.TestCase):
                 path = self.snapshots[self.fault]
                 path.chmod(0o600)
                 path.write_bytes(bytes(path.stat().st_size))
+
+    def vertex_array(self):
+        self.vertex_bindings = [dict(set=0, binding=4, kind=4, role=1, count=2, image_shape=2,
+                                     guest_descriptor=[1, 7 << 20, 0, 13 << 28, 0, 0, 0, 0] * 2,
+                                     image_samplers=[0, 0])]
+        self.vertex_resources = [dict(set=0, binding=4, type="sampled_image", count=2,
+                                      shape="2d_array", sample_scalar="float", metal_index=0,
+                                      needs_byte_size=False)]
+
+    def test_vertex_array_fetch(self):
+        self.stream()
+        self.vertex_array()
+        indexed_pack.main(self.argv)
+        self.assertEqual(self.calls.count("translate vertex"), 2)
+
+    def test_vertex_array_rejections(self):
+        self.vertex_array()
+        image = self.vertex_bindings[0]
+        for change in (dict(binding=69), dict(image_shape=1), dict(image_samplers=[1, 0]),
+                       dict(guest_descriptor=[0]*16), dict(guest_descriptor=[1]*16),
+                       dict(count=True), dict(set=1)):
+            with self.assertRaises(ValueError):
+                indexed_pack.array_image("vertex", [image | change])
+        for change in (dict(count=1), dict(metal_index=127), dict(sample_scalar="uint"),
+                       dict(shape="2d"), dict(binding=69)):
+            self.vertex_array()
+            self.vertex_resources[0].update(change)
+            self.failed(self.argv)
+        self.vertex_resources = []
+        self.failed(self.argv)
+
+    def test_vertex_mixed_image_slots(self):
+        self.vertex_array()
+        self.vertex_bindings.append(dict(set=0, binding=3, kind=4, role=1, count=1, image_shape=1,
+                                         guest_descriptor=[1, 7 << 20, 0, 9 << 28, 0, 0, 0, 0],
+                                         image_samplers=[0]))
+        self.vertex_resources.append(dict(set=0, binding=3, type="sampled_image", count=1,
+                                          shape="2d", sample_scalar="float", metal_index=1,
+                                          needs_byte_size=False))
+        self.failed(self.argv)
+        self.vertex_resources[-1]["metal_index"] = 2
+        indexed_pack.main(self.argv)
+
+    def test_vertex_sampled_pair(self):
+        self.vertex_array()
+        self.vertex_bindings[0]["image_samplers"] = [0, 1]
+        self.vertex_bindings.append(dict(set=0, binding=57, count=1, kind=6, role=2,
+                                         guest_descriptor=[1, 0, 0, 0], image_samplers=[]))
+        self.vertex_resources.append(dict(set=0, binding=57, type="sampler", count=1,
+                                          metal_index=0, needs_byte_size=False))
+        indexed_pack.main(self.argv)
 
     def test_mesh_and_vertex_stream(self):
         self.stream()

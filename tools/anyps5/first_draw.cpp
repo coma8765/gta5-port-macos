@@ -6,6 +6,7 @@
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_user_data.hpp"
 #include "gpu/indexed_mesh.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_compat.hpp"
@@ -80,7 +81,8 @@ struct VertexTables {
     std::vector<ShaderSemantic> semantics;
 };
 
-VertexTables vertex_tables(const ProgramObservation& primitive, std::span<const Word> users) {
+VertexTables vertex_tables(const ProgramObservation& primitive, std::span<const Word> users,
+                           std::optional<std::span<const ps5::gpu::Snapshot>> indexed_memory = {}) {
     const auto shader = read_header<Shader>(primitive, reinterpret_cast<const void*>(primitive.header));
     if (shader.type != 2u) throw std::runtime_error("vertex_program_type_not_plain");
     const auto user_data = read_header<ShaderUserData>(primitive, shader.user_data);
@@ -99,6 +101,22 @@ VertexTables vertex_tables(const ProgramObservation& primitive, std::span<const 
     const auto table_address = [&](std::uint32_t reg) {
         return Address(users[reg]) | (Address(users[reg + 1u]) << 32u);
     };
+    // Type-2 direct offsets already index the user bank. SrtWalker adds
+    // the shader register base itself. Require one captured EUD allocation
+    // before handing the unmodified bank and bounded memory to Recompile.
+    if (indexed_memory && user_data.eud_size_dw) {
+        constexpr auto eud = static_cast<size_t>(ShaderRegs::AgcDirectResourceType::PtrExtendedUserData);
+        if (direct.size() <= eud || direct[eud]%2 || direct[eud]+1u >= users.size() ||
+            user_data.eud_size_dw > ps5::gpu::indexed_pixel_eud_words || user_data.srt_size_dw)
+            throw std::runtime_error("invalid_indexed_vertex_eud");
+        const Word pointer = direct[eud];
+        const auto overlaps = [&](Word reg) { return pointer <= reg+1 && reg <= pointer+1; };
+        const auto address = table_address(pointer);
+        if (!address || address%4 || overlaps(buffer_reg) || overlaps(attrib_reg))
+            throw std::runtime_error("invalid_indexed_vertex_eud_pointer");
+        if (ps5::gpu::find_resource_range(address,4u*user_data.eud_size_dw,*indexed_memory).empty())
+            throw std::runtime_error("missing_indexed_vertex_eud");
+    }
     const auto buffer_table = table_address(buffer_reg);
     const auto attrib_table = table_address(attrib_reg);
     const auto semantics = read_header_array<ShaderSemantic>(primitive, shader.input_semantics, shader.num_input_semantics);
