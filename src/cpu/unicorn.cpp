@@ -92,19 +92,37 @@ class CheckedMemory final : public GuestMemory {
         }
     };
     mutable Grant cpu_grant, gpu_grant;
+    // Only "pages" allocates this second level. Hash the first requested
+    // page, including high bits for large strides. A collision is harmless:
+    // the full original interval and permissions must still match.
+    using GrantPages = std::array<Grant, 512>;
+    std::unique_ptr<GrantPages> span_pages;
+    static size_t grant_slot(uint64_t address) {
+        return ((address / page_size) * 0x9e3779b97f4a7c15ULL) >> 55;
+    }
 
-    // Call only with a checked, nonempty interval. Both slots contain
+    // Call only with a checked, nonempty interval. All grants contain
     // whole-page data, so a write hit proves exactly flags 6.
-    bool data_grant(uint64_t address, uint64_t end, unsigned permission) const {
-        return cpu_grant.covers(address, end, permission) || gpu_grant.covers(address, end, permission);
+    const Grant* data_grant(uint64_t address, uint64_t end, unsigned permission) const {
+        if (cpu_grant.covers(address, end, permission)) return &cpu_grant;
+        if (gpu_grant.covers(address, end, permission)) return &gpu_grant;
+        if (!span_pages) return nullptr;
+        const auto& page = (*span_pages)[grant_slot(address)];
+        if (!page.covers(address, end, permission)) return nullptr;
+        auto& recent = page.mapping.gpu ? gpu_grant : cpu_grant;
+        recent = page;
+        return &recent;
     }
     void clear_grants() {
         cpu_grant = {};
         gpu_grant = {};
+        if (span_pages) span_pages->fill({});
     }
-    void remember(uint64_t stop, const Mapping& mapping) const {
+    void remember(uint64_t address, uint64_t stop, const Mapping& mapping) const {
         if (stop % page_size || (mapping.flags != 4 && mapping.flags != 6)) return;
-        (mapping.gpu ? gpu_grant : cpu_grant) = {mapping, stop};
+        const Grant grant{mapping, stop};
+        (mapping.gpu ? gpu_grant : cpu_grant) = grant;
+        if (span_pages) (*span_pages)[grant_slot(address)] = grant;
     }
 #endif
 
@@ -128,7 +146,7 @@ class CheckedMemory final : public GuestMemory {
             address = it->first;
         }
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
-        if (host_spans && data && end <= first->first) remember(first->first, first->second);
+        if (host_spans && data && end <= first->first) remember(end - size, first->first, first->second);
 #endif
         return CopyResult::ok;
     }
@@ -226,6 +244,17 @@ public:
             span_stats.hit(true);
             return true;
         }
+        // A previously successful ordinary mapping check also proves GPU
+        // visibility and writability, even for a CPU-only or read-only span.
+        // Never remember a failed lookup, a hole or a composite interval.
+        if (span_pages) {
+            if (const auto* grant = data_grant(address, end, 4)) {
+                const bool allowed = grant->mapping.gpu && (!writable || grant->mapping.flags == 6);
+                span_stats.hit(true);
+                if (!allowed) span_stats.denied();
+                return allowed;
+            }
+        }
 #endif
         const auto first = mappings.upper_bound(address);
         for (auto it = first; address < end; ++it) {
@@ -234,7 +263,7 @@ public:
             address = it->first;
         }
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
-        if (host_spans && end <= first->first) remember(first->first, first->second);
+        if (host_spans && end <= first->first) remember(end - size, first->first, first->second);
 #endif
         return true;
     }
@@ -1867,11 +1896,13 @@ protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
     void enable_host_spans() {
         const auto* option = use_hosts ? std::getenv("PS5_EXPERIMENT_ARM_HOST_SPANS") : nullptr;
-        checked.host_spans = option && std::string_view(option) == "1" ? this : nullptr;
+        const std::string_view mode = option ? option : "";
+        if (mode == "pages") checked.span_pages = std::make_unique<CheckedMemory::GrantPages>();
+        checked.host_spans = mode == "1" || checked.span_pages ? this : nullptr;
     }
 #ifdef PS5_ARM_HOST_SPAN_STATS
     void report_host_spans(uint64_t sequence) {
-        checked.span_stats.flush(sequence, checked.host_spans);
+        checked.span_stats.flush(sequence, checked.span_pages ? 2u : checked.host_spans ? 1u : 0u);
     }
 #endif
 #ifdef PS5_ARM_NATIVE_READ_STATS

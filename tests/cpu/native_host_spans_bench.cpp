@@ -13,6 +13,7 @@
 
 namespace ps5::cpu {
 uint64_t host_span_hits_for_test(const Engine&);
+uint64_t host_span_writes_for_test(const Engine&);
 }
 
 namespace {
@@ -92,7 +93,7 @@ Result exercise(Engine& engine, unsigned start, unsigned end) {
 }
 
 template<Mix mode>
-void trial(Engine& e, bool enabled, bool pending, const char* name) {
+void trial(Engine& e, unsigned variant, bool pending, const char* name) {
     Bytes expected(stride*banks);
     for (unsigned b=0; b<banks; ++b) {
         const unsigned desc = b*stride + scratch(b), gpu = b*stride + 2*page;
@@ -116,12 +117,26 @@ void trial(Engine& e, bool enabled, bool pending, const char* name) {
     const auto pre = exercise<mode>(e,0,warm);
     check(!pre.failures && !joins,"warmup");
     const auto hits = host_span_hits_for_test(e);
+    const auto stores = host_span_writes_for_test(e);
     const auto start = Clock::now();
     const auto got = exercise<mode>(e,warm,warm+iterations);
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
     const auto delta = host_span_hits_for_test(e)-hits;
+    const auto direct = host_span_writes_for_test(e)-stores;
     check(!got.failures && !joins && elapsed > 0,"access or early retirement");
-    check((delta>0)==enabled && (hits>0)==enabled,"host span activation");
+    check((delta>0)==(variant!=0) && (hits>0)==(variant!=0),"host span activation");
+    // In pages mode both CPU-only visibility queries hit the permission proof
+    // except when the last bank's second query is in the untouched mapping.
+    // The two crossing accesses always miss. The alternating banks' first
+    // pages occupy distinct slots and have been warmed before timing.
+    constexpr std::array<unsigned,3> hits_per_16 =
+        mode==Mix::list ? std::array{0u,208u,208u} :
+        mode==Mix::scratch ? std::array{0u,112u,144u} : std::array{0u,302u,349u};
+    check(delta==hits_per_16[variant]*(iterations/16),"unexpected permission hit count");
+    // The rotating stack crosses two allocations once per sixteen iterations.
+    constexpr unsigned eligible = mode==Mix::list ? iterations : mode==Mix::scratch
+        ? 2*iterations : 3*iterations-iterations/16;
+    check(direct==(variant ? eligible : 0),"direct write count");
     e.finish_gpu_writes();
     e.finish_gpu_writes();
     Block<8> published{};
@@ -144,17 +159,39 @@ void trial(Engine& e, bool enabled, bool pending, const char* name) {
     for (unsigned at=0; at<expected.size(); at+=page)
         e.read(base+at,std::span(actual).subspan(at,page));
     check(actual==expected,"byte mismatch");
-    std::printf("HOST_SPANS mix=%s enabled=%d pending=%d warm=%u iterations=%u joins=%u "
-                "hits=%llu checksum=%llu elapsed_ns=%lld\n",name,int(enabled),int(pending),warm,
+    std::printf("HOST_SPANS mix=%s mode=%u pending=%d warm=%u iterations=%u joins=%u "
+                "hits=%llu direct=%llu checksum=%llu elapsed_ns=%lld\n",name,variant,int(pending),warm,
                 iterations,joins,static_cast<unsigned long long>(delta),
+                static_cast<unsigned long long>(direct),
                 static_cast<unsigned long long>(got.sum),static_cast<long long>(elapsed));
+}
+
+// Warm a CPU-only permission and then change visibility and write access
+// separately. A denied write must preserve the original bytes.
+void permissions(Engine& e) {
+    auto& mem = e.memory();
+    Block<8> read{};
+    const Block<8> original{21,22}, changed{44,45};
+    check(mem.write(fence,original)==CopyResult::ok && mem.read(fence,read)==CopyResult::ok &&
+          read==original && !e.gpu_readable(fence,8),"CPU-only preflight");
+    e.protect_data(fence,page,6);
+    check(e.gpu_writable(fence,8) && e.gpu_readable(fence,8),"visibility promotion");
+    e.protect_data(fence,page,4);
+    check(e.gpu_readable(fence,8) && !e.gpu_writable(fence,8) &&
+          mem.write(fence,changed)==CopyResult::protected_access &&
+          mem.read(fence,read)==CopyResult::ok && read==original,"write revocation");
+    e.protect_data(fence,page,6);
+    check(e.gpu_writable(fence,8) && mem.write(fence,changed)==CopyResult::ok &&
+          mem.read(fence,read)==CopyResult::ok && read==changed,"permission restore");
 }
 }
 
 int main(int argc, char** argv) try {
     const char* env = std::getenv("PS5_EXPERIMENT_ARM_HOST_SPANS");
-    check(env && (std::string_view(env)=="0" || std::string_view(env)=="1"),"explicit mode required");
-    const bool enabled = *env=='1', reverse = argc==2 && std::string_view(argv[1])=="--reverse";
+    const std::string_view option = env ? env : "";
+    check(option=="0" || option=="1" || option=="pages","explicit mode required");
+    const unsigned variant = option=="pages" ? 2 : option=="1";
+    const bool reverse = argc==2 && std::string_view(argv[1])=="--reverse";
     check(argc==1 || reverse,"unknown option");
     auto engine = fexcore();
     enable_native_instruction_guard(*engine);
@@ -162,7 +199,7 @@ int main(int argc, char** argv) try {
     engine->map(code,4096,5);
     engine->write(code,Block<4>{0xcc,0xcc,0xcc,0xcc});
     engine->map(fence,page,6);
-    engine->protect_data(fence,page,6);
+    permissions(*engine);
     for (unsigned b=0; b<banks; ++b) {
         const auto here = base+b*stride;
         for (unsigned p=0; p<stride; p+=page) engine->map(here+p,page,6);
@@ -172,11 +209,11 @@ int main(int argc, char** argv) try {
     const auto trap = engine->run(owner,64,Clock::time_point::max());
     check(trap.reason==Reason::service && trap.detail=="int3","owner must be paused");
     for (bool pending : {reverse,!reverse}) {
-        if (!reverse) trial<Mix::list>(*engine,enabled,pending,"list");
-        else trial<Mix::mixed>(*engine,enabled,pending,"mixed");
-        trial<Mix::scratch>(*engine,enabled,pending,"scratch");
-        if (!reverse) trial<Mix::mixed>(*engine,enabled,pending,"mixed");
-        else trial<Mix::list>(*engine,enabled,pending,"list");
+        if (!reverse) trial<Mix::list>(*engine,variant,pending,"list");
+        else trial<Mix::mixed>(*engine,variant,pending,"mixed");
+        trial<Mix::scratch>(*engine,variant,pending,"scratch");
+        if (!reverse) trial<Mix::mixed>(*engine,variant,pending,"mixed");
+        else trial<Mix::list>(*engine,variant,pending,"list");
     }
 } catch (const std::exception& ex) {
     std::fprintf(stderr,"host spans benchmark failed: %s\n",ex.what());

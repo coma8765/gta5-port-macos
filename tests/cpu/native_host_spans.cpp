@@ -25,14 +25,22 @@ void check(bool ok, const char* message) {
 
 // Compare fresh real FEX engines. Neither path can satisfy this fixture by
 // bypassing the checked memory service interface or caching the packet bytes.
-std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
+struct Result {
+    std::vector<uint8_t> observed;
+    uint64_t churn_hits{};
+};
+
+Result trial(bool native, bool gpu_pages, const char* setting) {
     using enum CopyResult;
-    check(!setenv("PS5_EXPERIMENT_ARM_HOST_SPANS",spans ? "1" : "0",1),"span setting");
+    constexpr auto option = "PS5_EXPERIMENT_ARM_HOST_SPANS";
+    const bool spans = setting != nullptr;
+    check((spans ? setenv(option,setting,1) : unsetenv(option))==0,"span setting");
     auto e = fexcore();
     enable_native_instruction_guard(*e);
     check(arm_native_active(*e) == native,"native setting");
     auto& mem = e->memory();
-    std::vector<uint8_t> observed;
+    Result result;
+    auto& observed = result.observed;
     auto snapshot = [&](uint64_t addr, size_t size) {
         auto offset = observed.size();
         observed.resize(offset+size);
@@ -65,6 +73,13 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
         op();
         check((hits() > count) == (native && spans),"wrong permission cache activation");
     };
+    // Only pages can reuse a warm mapping to answer a negative GPU query.
+    auto cached_denial = [&](auto probe) {
+        const auto before = hits();
+        check(!probe(),"unexpected GPU permission");
+        const bool cached = native && spans && std::string_view(setting)=="pages";
+        check(hits()==before+unsigned(cached),"wrong GPU denial route");
+    };
 
     e->map(base,3*unit,6);
     e->map(low,unit,4); // Same low 32 bits, different allocation and permission.
@@ -74,6 +89,8 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
     e->map(code+8192,4096,7);
     repeat([&] { store(true,[&] { put(mid,17); }); });
     repeat([&] { check(get(mid)==17,"CPU data"); });
+    cached_denial([&] { return e->gpu_readable(mid,8); });
+    cached_denial([&] { return e->gpu_writable(mid,8); });
     check(!e->gpu_readable(base,8) && !e->gpu_writable(mid,8),"CPU-only visible");
     check(mem.write(low,Word{}) == protected_access && get(low)==0,"truncated address");
     const GpuWriteRange cpu_only{mid,8};
@@ -85,7 +102,8 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
     check(!e->gpu_readable(mid-1,2) && !e->gpu_writable(end-1,2),"GPU fragment leak");
     put(mid-4,0x123456789abcdef0ull);
     e->protect_data(mid,unit,4);
-    check(e->gpu_readable(mid,8) && !e->gpu_writable(mid,8),"stale GPU write");
+    check(e->gpu_readable(mid,8),"read-only GPU mapping");
+    cached_denial([&] { return e->gpu_writable(mid,8); });
     check(mem.write(mid-4,Word{}) == protected_access &&
           mem.fill(mid-4,0,8) == protected_access && get(mid-4)==0x123456789abcdef0ull,
           "denied crossing changed prefix");
@@ -148,7 +166,7 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
     };
     check(poll()==42 && joins==1,"guest ticket");
     store(false,[&] { put(mid+8,44); }); // Disjoint, but still on the ticket page.
-    store(pages,[&] { put(end,45); });
+    store(gpu_pages,[&] { put(end,45); });
     check(get(mid+8)==44 && get(end)==45 && joins==1,"adjacent host access drained ticket");
     check(get(mid)==43 && joins==2,"missed host ticket hazard");
     e->finish_gpu_writes();
@@ -173,6 +191,73 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
           get(base)==68 && get(mid)==61,"fill failed to revalidate after publication");
     snapshot(base,3*unit+11);
 
+    // Independent adjacent CPU pages and GPU records. The high bank has
+    // identical low address bits but different bytes and permissions.
+    constexpr unsigned count = 48, groups = 16;
+    constexpr uint64_t high = 1ull<<46;
+    auto cpu = [](unsigned i) { return 0x20000000ull + 4096*i; };
+    auto gpu = [](unsigned i) { return 0x30000000ull + 3*unit*i; };
+    for (unsigned i=0; i<count; ++i) {
+        e->map(cpu(i),4096,6);
+        e->map(cpu(i)+high,4096,4);
+        put(cpu(i),i+1);
+        e->write(cpu(i)+high,std::bit_cast<Word>(uint64_t{1000}+i));
+    }
+    for (unsigned i=0; i<groups; ++i) {
+        const auto addr = gpu(i);
+        e->map(addr,3*unit,6);
+        put(addr+unit-4,0x1234567800000001ull+i);
+        check(!e->gpu_readable(addr,8),"unpromoted GPU allocation");
+        e->protect_data(addr,3*unit,6);
+    }
+
+    // Revisit alternating pairs, then disturb the working set. Compare
+    // aggregate hits only. No assumption about table size or victim order.
+    const auto start = hits();
+    for (unsigned step=0; step<4*count; ++step) {
+        const unsigned a = (step*7)%count, b = (a+1)%count;
+        for (unsigned i : {a,b,a,b}) {
+            check(get(cpu(i))==i+1 && e->gpu_writable(gpu(i%groups)+unit,8),
+                  "alternating mapping mismatch");
+        }
+        check(get(cpu(a)+high)==1000+a && mem.write(cpu(a)+high,Word{})==protected_access &&
+              !e->gpu_readable(cpu(a),8) && get(cpu(a))==a+1,"colliding tag reused");
+    }
+    result.churn_hits = hits()-start;
+    for (unsigned i=0; i<count; i+=7) {
+        const auto at = cpu(i);
+        check(get(at)==i+1 && get(cpu(i+1))==i+2,"missing warm CPU grants");
+        e->unmap_data(at,4096);
+        denied(at,unmapped);
+        e->map(at,4096,4);
+        check(mem.write(at,Word{})==protected_access && get(at)==0 &&
+              get(cpu(i+1))==i+2 && get(at+high)==1000+i,"stale CPU remap");
+    }
+    for (unsigned i=0; i<groups; ++i) {
+        const auto at = gpu((i*5)%groups)+unit;
+        const auto other = gpu((i*5+1)%groups)+unit;
+        const auto before = get(at-4);
+        check(e->gpu_writable(at,8) && e->gpu_writable(other,8),"missing warm grants");
+        e->protect_data(at,unit,4);
+        check(!e->gpu_writable(at,8) && e->gpu_readable(at-4,8) &&
+              mem.write(at-4,Word{})==protected_access && get(at-4)==before,
+              "stale split write grant");
+        check(e->gpu_readable(other,8),"neighbor lost GPU access");
+        e->unmap_data(at,unit);
+        denied(at,unmapped);
+        denied(at-4,unmapped);
+        check(!e->gpu_readable(at,1) && e->gpu_writable(at-8,8) &&
+              e->gpu_writable(at+unit,8),"stale GPU hole");
+        e->map(at,unit,6);
+        check(get(at)==0 && get(at-4)==uint32_t(before) &&
+              !e->gpu_readable(at,8) && !e->gpu_readable(at-4,8),
+              "old GPU grant or partial write survived remap");
+        put(at,500+i);
+        e->protect_data(at,unit,6);
+        check(e->gpu_writable(at-4,8) && get(at)==500+i,"same-flags promotion lost data");
+        snapshot(at-8,24);
+    }
+
     if (native && spans) {
         // A previously writable packet can lose its grant during a join.
         // The guest must never fall through to the privileged store, even
@@ -194,8 +279,8 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
                 check(e->defer_gpu_writes({&range,1},revoke),"rearm overlapping fence");
             }),"revoke fence");
             auto before = writes();
-            const auto result = mem.write(at,next);
-            check(result==protected_access && retired==(rearm ? 2u : 1u),
+            const auto status = mem.write(at,next);
+            check(status==protected_access && retired==(rearm ? 2u : 1u),
                   "guest write ignored publication revocation");
             check(writes()==before && get(at)==prior && !e->gpu_writable(mid,8),
                   "revoked write changed bytes or retained grant");
@@ -224,7 +309,7 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
     fails([&] { e->finish_gpu_writes(); });
     check(joins==5 && (hits()!=0)==(native && spans) && (writes()!=0)==(native && spans),
           "sticky failure or disabled hits");
-    return observed;
+    return result;
 }
 }
 
@@ -235,8 +320,14 @@ int main(int argc, char** argv) try {
     const bool native = mode!="no_native";
     check(!setenv("PS5_EXPERIMENT_ARM_NATIVE",native ? "1" : "0",1) &&
           !setenv("PS5_FEX_GPU_PAGES",mode=="no_pages" ? "0" : "1",1),"environment");
-    const auto reference = trial(native,mode!="no_pages",false);
-    check(reference == trial(native,mode!="no_pages",true),"host span byte mismatch");
+    const bool gpu_pages = mode!="no_pages";
+    const auto reference = trial(native,gpu_pages,nullptr);
+    const auto spans = trial(native,gpu_pages,"1");
+    const auto pages = trial(native,gpu_pages,"pages");
+    check(reference.observed==spans.observed && reference.observed==pages.observed,
+          "host span byte mismatch");
+    check(reference.churn_hits==0 && (native ? pages.churn_hits>spans.churn_hits :
+          !pages.churn_hits && !spans.churn_hits),"missing extra page cache hits under churn");
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_host_spans: %s\n",e.what());
     return 1;
