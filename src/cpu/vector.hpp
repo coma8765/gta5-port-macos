@@ -352,14 +352,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool or_ps = map == 1 && pp <= 1 && opcode == 0x56;
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
     const bool test_bits = map == 2 && pp == 1 && opcode == 0x17;
-    const bool extend_q = map == 2 && pp == 1 && (opcode == 0x22 || opcode == 0x34);
+    // VPMOVSX* and VPMOVZX* share the low opcode nibble and exact source widths.
+    const bool widen = map == 2 && pp == 1 && (opcode & 0xe0) == 0x20 && (opcode & 15) <= 5;
     const bool horizontal = map == 1 && (pp == 1 || pp == 3) && opcode == 0x7c;
     const bool lane_permute = map == 2 && (opcode == 0x0c || opcode == 0x0d);
     if (lane_permute && (pp != 1 || w)) return {};
     const bool truncate_sd = scoped_vdivss && map == 1 && pp == 3 && opcode == 0x2c;
     if (truncate_sd && (wide || lhs)) return {};
     const bool scoped_convert = scoped_vdivss && map == 1 && pp == 2 && !w && !wide && opcode == 0x2a;
-    if ((extend_q || test_bits) && lhs) return {};
+    if ((widen || test_bits) && lhs) return {};
     const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
     const bool variable_shift = map == 2 && pp == 1 &&
         (opcode == 0x47 || opcode == 0x45 || (!w && opcode == 0x46));
@@ -380,16 +381,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool extract_small = pp == 1 && !wide && !lhs &&
         ((map == 3 && !w && (opcode == 0x14 || opcode == 0x15)) ||
          (map == 1 && direct && opcode == 0xc5));
-    const bool signed_bytes = map == 2 && pp == 1 && wide && (opcode == 0x20 || opcode == 0x21);
     const bool broadcast_scalar = map == 2 && pp == 1 && !w &&
         (opcode == 0x18 || opcode == 0x58 || opcode == 0x78 || opcode == 0x79);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && opcode == 0x19));
     const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
-    const bool widen_bytes = map == 2 && pp == 1 && wide && opcode == 0x30;
-    const bool expand_bytes = map == 2 && pp == 1 && opcode == 0x31;
-    const bool widen_words = map == 2 && pp == 1 && !lhs && opcode == 0x33;
-    const bool widen_dwords = map == 2 && pp == 1 && !lhs && opcode == 0x35;
     const bool logic = map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x64 || opcode == 0x66);
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
     const bool shuffle_pd = map == 3 && pp == 1 && !w && !lhs && opcode == 0x05;
@@ -422,14 +418,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x2c || opcode == 0x2e || (!w && (opcode == 0x8c || opcode == 0x8e)));
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
-        !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !lane_permute && !truncate_sd && !scoped_convert &&
-        !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
+        !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !truncate_sd && !scoped_convert &&
+        !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
         !unpack_low_ps && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
-        !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
-        !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
+        !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
+        !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -475,9 +471,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (to_half || from_half) {
         kind = Kind::load;
         length /= 2;
-    } else if (extend_q) {
-        kind = Kind::load;
-        length /= opcode == 0x22 ? 8 : 4;
+    } else if (widen) {
+        // BW, BD, BQ, WD, WQ, DQ in opcode order. Never fetch a full XMM
+        // from guest memory for a narrower input.
+        constexpr unsigned ratios[]{2, 4, 8, 2, 4, 2};
+        kind = Kind::widen;
+        length /= ratios[opcode & 15];
     } else if (truncate_sd) {
         kind = Kind::load;
         length = 8;
@@ -564,10 +563,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::multiply_even_unsigned;
     } else if (pack_unsigned) {
         kind = Kind::pack_unsigned_bytes;
-    } else if (signed_bytes) {
-        if (lhs) return {};
-        kind = Kind::sign_extend; // VPMOVSXBW / VPMOVSXBD
-        length = opcode == 0x20 ? 16 : 8;
     } else if (permute64) {
         if (lhs) return {};
         kind = Kind::permute_qwords;
@@ -587,10 +582,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         kind = Kind::broadcast; // VPBROADCASTB/W/D or VBROADCASTSS
         length = opcode == 0x78 ? 1 : opcode == 0x79 ? 2 : 4;
-    } else if (expand_bytes) {
-        if (lhs) return {};
-        kind = Kind::expand_bytes; // VPMOVZXBD xmm/ymm, xmm or m32/m64
-        length = wide ? 8 : 4;
     } else if (blend_variable) {
         kind = Kind::blend;
     } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4c) {
@@ -606,13 +597,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::mask_to_gpr; // VMOVMSKPS / VMOVMSKPD / VPMOVMSKB
     } else if (shuffle_bytes || permute32) {
         kind = Kind::shuffle_bytes;
-    } else if (widen_bytes) {
-        if (lhs) return {};
-        kind = Kind::expand_bytes; // VPMOVZXBW ymm, xmm/m128
-        length = 16;
-    } else if (widen_dwords || widen_words) {
-        kind = widen_words ? Kind::widen_words : Kind::widen_dwords;
-        length /= 2;
     } else if (logic) {
         kind = opcode == 0xeb ? Kind::bit_or : Kind::greater_signed;
     } else if (broadcast_q) {
@@ -921,15 +905,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_EFLAGS, flags)) return {};
         return {next};
     }
-    if (extend_q) {
-        const auto bytes = std::bit_cast<std::array<int8_t, 32>>(rhs);
-        const auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
-        std::array<uint64_t, 4> lanes{};
-        for (unsigned i = 0; i < (wide ? 4u : 2u); ++i)
-            lanes[i] = opcode == 0x22 ? uint64_t(bytes[i]) : uint64_t(words[i]);
-        if (!write(UC_X86_REG_YMM0 + reg, lanes)) return {};
-        return {next};
-    }
     if (sign_bytes) {
         alignas(uint64_t) std::array<uint8_t, 32> source{}, output{};
         if (!read(UC_X86_REG_YMM0 + lhs, source)) return {};
@@ -1086,14 +1061,28 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (kind == Kind::broadcast_lane) {
         std::copy_n(rhs.begin(), 4, value.begin());
         std::copy_n(rhs.begin(), 4, value.begin() + 4);
-    } else if (kind == Kind::sign_extend) {
-        const auto bytes = std::bit_cast<std::array<int8_t, 32>>(rhs);
-        if (opcode == 0x20) {
-            std::array<int16_t, 16> words{};
-            std::copy_n(bytes.begin(), words.size(), words.begin());
-            value = std::bit_cast<Vector>(words);
-        } else {
-            for (unsigned i = 0; i < 8; ++i) value[i] = static_cast<uint32_t>(bytes[i]);
+    } else if (kind == Kind::widen) {
+        auto extend = [&]<class In, class Out>() {
+            const auto input = std::bit_cast<std::array<In, 32 / sizeof(In)>>(rhs);
+            std::array<Out, 32 / sizeof(Out)> result{};
+            for (unsigned i = 0; i < length / sizeof(In); ++i)
+                result[i] = static_cast<Out>(input[i]);
+            return std::bit_cast<Vector>(result);
+        };
+        switch (opcode) {
+        case 0x20: value = extend.template operator()<int8_t, int16_t>(); break;
+        case 0x21: value = extend.template operator()<int8_t, int32_t>(); break;
+        case 0x22: value = extend.template operator()<int8_t, int64_t>(); break;
+        case 0x23: value = extend.template operator()<int16_t, int32_t>(); break;
+        case 0x24: value = extend.template operator()<int16_t, int64_t>(); break;
+        case 0x25: value = extend.template operator()<int32_t, int64_t>(); break;
+        case 0x30: value = extend.template operator()<uint8_t, uint16_t>(); break;
+        case 0x31: value = extend.template operator()<uint8_t, uint32_t>(); break;
+        case 0x32: value = extend.template operator()<uint8_t, uint64_t>(); break;
+        case 0x33: value = extend.template operator()<uint16_t, uint32_t>(); break;
+        case 0x34: value = extend.template operator()<uint16_t, uint64_t>(); break;
+        case 0x35: value = extend.template operator()<uint32_t, uint64_t>(); break;
+        default: return {};
         }
     } else if (kind == Kind::multiply_even_unsigned) {
         // VPMULUDQ (VEX.66.0F.WIG F4) widens only the even dwords.
@@ -1224,14 +1213,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         else if (kind == Kind::pack_unsigned_words) value = pack.template operator()<int32_t, uint16_t>();
         else if (kind == Kind::pack_unsigned_bytes) value = pack.template operator()<int16_t, uint8_t>();
         else value = pack.template operator()<int16_t, int8_t>();
-    } else if (widen_bytes) {
-        const auto bytes = std::bit_cast<std::array<uint8_t, 32>>(rhs);
-        std::array<uint16_t, 16> words{};
-        std::copy_n(bytes.begin(), words.size(), words.begin());
-        value = std::bit_cast<Vector>(words);
-    } else if (kind == Kind::expand_bytes) {
-        const auto bytes = std::bit_cast<std::array<uint8_t, 32>>(rhs);
-        std::copy_n(bytes.begin(), length, value.begin());
     } else if (kind == Kind::blend && opcode == 0x4c) {
         // The mask register (imm8[7:4]) may alias either input or destination.
         using Bytes = std::array<uint8_t, 32>;
@@ -1264,11 +1245,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < length; ++i)
             if (!(indices[i] & 0x80)) shuffled[i] = source[(i & 16) | (indices[i] & 15)];
         value = std::bit_cast<Vector>(shuffled);
-    } else if (kind == Kind::widen_words) {
-        auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
-        for (unsigned i = 0; i < length / 2; ++i) value[i] = words[i];
-    } else if (kind == Kind::widen_dwords) {
-        for (unsigned i = 0; i < length / 4; ++i) value[i * 2] = rhs[i];
     } else if (kind == Kind::broadcast_qword) {
         for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) value[i] = rhs[i % 2];
     } else if (kind == Kind::unpack_low_qword) {
