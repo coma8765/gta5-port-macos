@@ -1,0 +1,31 @@
+#!/bin/sh
+# Run from the repository root. Only the mock reader is launched.
+set -eu
+dir=build-pad-test
+mkdir -p "$dir"
+compile() {
+    "${CXX:-c++}" -std=c++20 -Isrc -Iinclude -Iexperiments/live "$@"
+}
+compile tools/scoped_pad_tap.cpp -o "$dir/scoped_pad_tap"
+compile tests/macos/scoped_pad_tap.cpp -o "$dir/reader"
+tap() {
+    "$dir/scoped_pad_tap" "$1" "$2" "$dir/reader" "$3" --execute-scoped \
+        --pad-stdin --checkpoint-load "$2" --extended-mappings
+}
+tap down 1 64
+tap up 2 16
+tap left 15 128
+tap right 31 32 <&-
+reject() {
+    direction=$1 poll=$2
+    shift 2
+    "$dir/scoped_pad_tap" "$direction" "$poll" "$dir/reader" 64 --execute-scoped "$@" 2>/dev/null && exit 1
+    test "$?" = 2
+}
+reject down 0 --pad-stdin --checkpoint-load 1
+reject down 32 --pad-stdin --checkpoint-load 1
+reject down 1x --pad-stdin --checkpoint-load 1
+reject other 1 --pad-stdin --checkpoint-load 1
+reject down 1 --pad-stdin
+reject down 1 --checkpoint-load 1
+reject down 1 --pad-stdin --checkpoint-load 1 --checkpoint-save out --checkpoint-after-init

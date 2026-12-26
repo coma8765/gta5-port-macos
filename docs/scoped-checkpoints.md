@@ -380,6 +380,27 @@ A session can load a checkpoint before attaching this input. External
 input cannot be replayed during a failure retry or serialized, so the
 launcher rejects all checkpoint saves with a live channel.
 
+### One D-pad tap after restore
+
+From the repository root, `sh tools/test_scoped_pad_tap.sh` builds the
+standalone driver and checks it against a synthetic reader. For example,
+to queue Down on the third connected poll after restore, run
+
+```sh
+build-pad-test/scoped_pad_tap down 3 build/ps5_live "$GAME" --execute-scoped \
+  --pad-stdin --checkpoint-load "$STATE/startup.ps5state"
+```
+
+Choose `up`, `down`, `left` or `right` and a one-based press poll from 1
+through 31. The driver preloads the shared channel before replacing itself
+with the launcher. In this example polls 1 and 2 are neutral, poll 3 is
+Down, and poll 4 and all later polls are neutral. The release must fit
+within the channel's 32 retained changes. Read and ReadState share the
+count. Disconnected reads and failed copies do not advance the delivered
+sequence. Polls need not coincide with frames. The driver cannot confirm
+that execution reached the release or that a menu reacted. Timestamps
+still come from the live input source.
+
 ### Interactive indexed presentation
 
 Run `ps5_live --window IMAGE --execute-scoped` with the same mapping,
