@@ -1,4 +1,7 @@
 #include "runtime/service_index.hpp"
+#ifdef PS5_ARM_SERVICE_PROBE
+#include "runtime/arm_service_probe.hpp"
+#endif
 #include "runtime/session.hpp"
 #include "services/static_guard.hpp"
 #include "services/random.hpp"
@@ -610,6 +613,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     };
     ServiceProfile profile(engine, measured_engine_time && cpu::arm_native_service_timing(engine)
                                        ? measured_engine_time : nullptr);
+#ifdef PS5_ARM_SERVICE_PROBE
+    ArmServiceProbe service_probe(measured_engine_time && service_option("PS5_EXPERIMENT_ARM_SERVICE_PROBE") &&
+                                  cpu::arm_native_service_timing(engine) ? cpu::native_service_text(engine) : nullptr);
+#endif
     auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
                                     const char* bad_return) {
         // Launch suspends the caller at its trap. Only _Release can
@@ -985,8 +992,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
     };
     auto dynamic_agc_call = [&](const DynamicImport& import) {
+#ifdef PS5_ARM_SERVICE_PROBE
+        return service_probe.call(import, event.thread, bool(scalar_trace), fast_service_returns, [&] {
+#endif
         return profile.call(event.exit.trap_pc, import, fast_service_returns,
                             [&] { return invoke_dynamic(import); });
+#ifdef PS5_ARM_SERVICE_PROBE
+        });
+#endif
     };
     auto main_fill = [&](const MainZeroFill& fill, const PlatformCall* site = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
@@ -1563,6 +1576,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (draw_timeline) draw_timeline->submit();
                 submitted_counter = counter.read(started);
                 profile.frame(returned_dcbs + 1);
+#ifdef PS5_ARM_SERVICE_PROBE
+                service_probe.frame(returned_dcbs + 1);
+#endif
                 if (!on_dcb(event, returned_dcbs + 1)) return event;
                 const auto completed = std::chrono::steady_clock::now();
                 submission_backend_us += std::chrono::duration_cast<std::chrono::microseconds>(completed - started).count();
@@ -1955,7 +1971,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                 return std::nullopt;
                             return dynamic_agc_call(next_import->second);
                         };
+#ifdef PS5_ARM_SERVICE_PROBE
+                        service_probe.draining = true;
+#endif
                         if (!drain_dynamic_services(event, pending_boundary, advance, ordinary)) return event;
+#ifdef PS5_ARM_SERVICE_PROBE
+                        service_probe.draining = false;
+#endif
                         uc_checkpoint_begun = true;
                     }
                     continue;

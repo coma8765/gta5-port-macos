@@ -30,6 +30,9 @@ public:
         bool profitable_reentry{};
     };
     bool enable_lazy_state();
+#ifdef PS5_ARM_SERVICE_PROBE
+    bool resident_arm_service() const;
+#endif
     void materialize(uc_engine*);
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);

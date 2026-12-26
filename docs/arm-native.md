@@ -97,6 +97,28 @@ Run the same input with the option unset and with the desired scope. Compare cha
 
 Measure fallback independently. Subtract consecutive cumulative counts, using zero before frame one. Take native entries from the third number after `ARM_NATIVE` and fallback calls from the fourth number after `FEX_FRAME`. Divide fallback calls by the sum of both counts for each nonempty frame. Report the peak as well as the aggregate. A change to deadline handling can reduce native entries and raise the ratio even when fallback calls stay constant. This ratio does not measure time. Use separate counters-only launches for timings.
 
+### Observe ordinary service transitions
+
+Configure a separate native diagnostic build with `-DPS5_ARM_SERVICE_PROBE=ON`.
+Run the usual detailed live ARM launch with `PS5_EXPERIMENT_ARM_SERVICE_PROBE=1`.
+Counters-only and non-native launches emit no probe rows. This study leaves
+dispatch, guest reads and checked returns unchanged. Exclude it from timings.
+
+Each submission emits one `ARM_SERVICE_PROBE` row. Match `calls` and `checked`
+to the sums of the frame's `ARM_SERVICE` rows. Among checked returns, `drain`
+counts ordinary imports reached inside the single-runnable service loop.
+`owner` requires the matching paused resident context and lazy state support.
+`banks` further requires a generated ARM predecessor with compact flags and
+supported floating-point mode, pending registers and all vector lanes live.
+`math` selects untraced register-only scalar families within `banks`, excluding
+the general float family with output-pointer variants. `pending` and
+`math_pending` count the respective subsets with GPU publication outstanding
+on entry. An outstanding fence need not overlap any service operand.
+
+These are upper bounds for a continuation restricted to those conditions.
+The probe cannot prove a safe return, guard reuse or elapsed savings. Compare
+guest work, outputs and terminal state against a run with the flag unset.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.

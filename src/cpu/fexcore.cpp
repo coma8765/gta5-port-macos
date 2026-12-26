@@ -686,6 +686,9 @@ struct FexExecutor::Impl {
     std::optional<uint64_t> coverage_after;
     // Only the single resident context may own deferred register banks.
     bool lazy_state{}, pending{};
+#ifdef PS5_ARM_SERVICE_PROBE
+    bool native_service{};
+#endif
     uint16_t live_vectors{}, dirty_vectors{};
     unsigned long long resumes{}, spills{};
     bool primary_execution{}, banks{}, detailed_timing{true};
@@ -1267,6 +1270,10 @@ struct FexExecutor::Impl {
             // publication. Absent that proof, retain the global handoff.
             if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
+#if defined(PS5_ARM_SERVICE_PROBE) && defined(FEXCORE_CHECKED_VEX_V1)
+                // Compact flags are abandoned before any mixed execution.
+                native_service = imported && resume_native && compact && fp_enabled;
+#endif
                 // A service needs the guest RIP advanced even on first entry.
                 if (!imported) {
                     const uint64_t next = r.pc + 1;
@@ -2080,6 +2087,12 @@ void FexExecutor::invalidate() {
 #endif
 }
 
+#ifdef PS5_ARM_SERVICE_PROBE
+bool FexExecutor::resident_arm_service() const {
+    return impl->native_service && impl->pending && impl->live_vectors == 0xffff;
+}
+#endif
+
 bool FexExecutor::enable_lazy_state() {
     const auto* mode = std::getenv("PS5_FEX_LAZY_STATE");
     impl->lazy_state = impl->primary_execution && mode && std::string_view(mode) == "1";
@@ -2489,6 +2502,9 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
 
 FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     auto& x = *impl;
+#ifdef PS5_ARM_SERVICE_PROBE
+    x.native_service = false;
+#endif
     auto& frame = *x.thread->CurrentFrame;
     auto& s = frame.State;
     uint32_t flags{}, mxcsr{};
