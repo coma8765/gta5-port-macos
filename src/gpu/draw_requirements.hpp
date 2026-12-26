@@ -68,7 +68,8 @@ template<class OnDispatch>
 DrawRequirements collect_geometry(const SubmissionCapture& capture, OnDispatch on_dispatch,
                                    FramePolicy policy = FramePolicy::generic,
                                    bool reuse_shader_proof = false,
-                                   std::optional<FrameCommands>* paused_frame = nullptr) {
+                                   std::optional<FrameCommands>* paused_frame = nullptr,
+                                   bool prefilter = false) {
     if (policy != FramePolicy::generic) throw Error{"invalid_geometry_policy", 0};
     fragment_resource::validate_capture(capture);
     std::vector<Snapshot> memory;
@@ -94,7 +95,7 @@ DrawRequirements collect_geometry(const SubmissionCapture& capture, OnDispatch o
         auto& checked = vertex ? vertex_programs : fragment_programs;
         const auto key = std::pair{binding.lo, binding.hi};
         if (std::ranges::find(checked, key) != checked.end()) return;
-        const auto entry = lookup(capture, binding, vertex);
+        const auto entry = lookup(capture, binding, vertex, prefilter);
         if (vertex) (void)extract_program(entry, Profile::primitive);
         checked.push_back(key);
     };

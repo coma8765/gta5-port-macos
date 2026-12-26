@@ -3,6 +3,8 @@
 #include "gpu/metal/replay_writes.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 
+#include <array>
+
 namespace ps5::runtime {
 namespace fragment_storage_capture_detail {
 // The prefetch and M0 move precede a fixed-offset, two-DWORD S_BUFFER_LOAD
@@ -42,19 +44,34 @@ inline std::optional<gpu::BufferRange> phase_prefix(
 inline gpu::DrawRequirements missing_storage_prefixes(const gpu::SubmissionCapture& capture,
                                                       const gpu::FrameCommands& frame,
                                                       std::span<const gpu::Snapshot> snapshots,
-                                                      bool reuse = false) {
+                                                      bool reuse = false, bool prefilter = false) {
+    using namespace gpu::fragment_resource;
     gpu::DrawRequirements plan;
     bool validated = false;
+    // Cache only successful exact pixel registrations in this immutable capture.
+    // An index never escapes the scan. A full table falls back to normal lookup.
+    struct Checked { gpu::Word lo, hi; std::size_t index; };
+    std::array<Checked, 16> checked;
+    std::size_t count = 0;
+    auto resolve = [&](const gpu::CommandEvent& draw) -> RegisteredEntry {
+        if (!reuse) return bound_entry(capture, draw, false);
+        if (!validated) validate_capture(capture);
+        validated = true;
+        const auto binding = reduced_draw_binding(capture, draw, false);
+        for (std::size_t i = 0; i < count; ++i)
+            if (checked[i].lo == binding.lo && checked[i].hi == binding.hi)
+                return {binding, capture.resources[checked[i].index], false};
+        const auto program = lookup(capture, binding, false, prefilter);
+        if (prefilter && count < checked.size())
+            checked[count++] = {binding.lo, binding.hi,
+                                static_cast<std::size_t>(&program.resource - capture.resources.data())};
+        return program;
+    };
     for (const auto& event : frame.events) {
         const auto* draw = std::get_if<gpu::CommandEvent>(&event);
         if (!draw || draw->kind != gpu::CommandKind::draw) continue;
-        // Only the immutable submission proof is shared. Resolve every draw
-        // against its own register state, including changes between draws.
-        using namespace gpu::fragment_resource;
-        const auto program = validated
-            ? lookup(capture, reduced_draw_binding(capture, *draw, false), false)
-            : bound_entry(capture, *draw, false);
-        validated = reuse;
+        // Recheck the current packet, user count and descriptors even on a hit.
+        const auto program = resolve(*draw);
         const auto pair = parameter_pair(program, *draw);
         if (!pair) continue;
         for (const auto& range : {pair, phase_prefix(program, *draw)}) {
@@ -97,8 +114,9 @@ inline std::optional<gpu::SubmissionCapture> capture_fragment_storage_prefixes(
                                                capture.commands.address, FramePolicy::generic);
     }
     const auto& frame = paused_frame ? **paused_frame : *local;
-    const auto plan = fragment_storage_capture_detail::missing_storage_prefixes(capture, frame, snapshots,
-                                                                                paused_frame != nullptr);
+    const bool prefilter = cpu::arm_native_active(engine);
+    const auto plan = fragment_storage_capture_detail::missing_storage_prefixes(
+        capture, frame, snapshots, paused_frame != nullptr, prefilter);
     if (plan.ranges.empty()) return {};
 
     gpu::metal::ReplayWrites writes;
@@ -122,7 +140,7 @@ inline std::optional<gpu::SubmissionCapture> capture_fragment_storage_prefixes(
     }
     if (plan.ranges.size() > max_submission_resources - capture.resources.size())
         throw Error{"fragment_storage_resource_limit", 0};
-    const auto fill_writes = draw_detail::collect_geometry_fill_writes(capture, true, paused_frame);
+    const auto fill_writes = draw_detail::collect_geometry_fill_writes(capture, true, paused_frame, prefilter);
     auto staged = draw_detail::stage_draw_inputs(capture, plan, fill_writes,
         [&](Address address, std::size_t bytes) {
             Resource resource{address, std::vector<uint8_t>(bytes)};

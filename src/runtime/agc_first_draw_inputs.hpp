@@ -159,7 +159,7 @@ inline gpu::SubmissionCapture capture_impl(
         snapshots.push_back({resource.address, resource.bytes});
 
     const auto fill_writes = gpu::draw_detail::collect_geometry_fill_writes(
-        capture, reuse_shader_proof, paused_frame);
+        capture, reuse_shader_proof, paused_frame, cpu::arm_native_active(engine));
     std::vector<gpu::BufferRange> protected_ranges;
     protected_ranges.push_back({authority.bottom, authority.top - authority.bottom});
     protected_ranges.push_back({capture.commands.address,

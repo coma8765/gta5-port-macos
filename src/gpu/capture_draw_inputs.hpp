@@ -105,7 +105,8 @@ SubmissionCapture stage_draw_inputs(const SubmissionCapture& capture, const Draw
 inline DrawRequirements plan_geometry_capture(const SubmissionCapture& capture,
                                               std::vector<FillWrite>& writes,
                                               bool reuse_shader_proof,
-                                              std::optional<FrameCommands>* paused_frame = nullptr) {
+                                              std::optional<FrameCommands>* paused_frame = nullptr,
+                                              bool prefilter = false) {
     return collect_geometry(capture, [&](const CommandEvent& cmd) {
         if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
         const auto footprint = decode_fill_footprint(cmd);
@@ -117,14 +118,15 @@ inline DrawRequirements plan_geometry_capture(const SubmissionCapture& capture,
                 throw Error{"partial_fill_alias", cmd.offset};
         }
         writes.push_back({dst, cmd.offset});
-    }, FramePolicy::generic, reuse_shader_proof, paused_frame);
+    }, FramePolicy::generic, reuse_shader_proof, paused_frame, prefilter);
 }
 
 inline std::vector<FillWrite> collect_geometry_fill_writes(const SubmissionCapture& capture,
                                                          bool reuse_shader_proof = false,
-                                                         std::optional<FrameCommands>* paused_frame = nullptr) {
+                                                         std::optional<FrameCommands>* paused_frame = nullptr,
+                                                         bool prefilter = false) {
     std::vector<FillWrite> writes;
-    (void)plan_geometry_capture(capture, writes, reuse_shader_proof, paused_frame);
+    (void)plan_geometry_capture(capture, writes, reuse_shader_proof, paused_frame, prefilter);
     return writes;
 }
 inline void append_fill_write(const SubmissionCapture& capture, const CommandEvent& cmd,

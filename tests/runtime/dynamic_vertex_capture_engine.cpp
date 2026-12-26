@@ -16,6 +16,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -999,6 +1000,94 @@ void test_fragment_storage_reuse() {
     require(reference && reference->resources.size() == geometry.capture.resources.size() + 2 &&
             reference == run(geometry.capture, true), "fragment storage snapshots differ");
     require(!run(*reference, true) && !run(*reference, false), "duplicate storage capture");
+
+    // Exercise both lookup policies directly, even with the Unicorn fixture.
+    // Re-reduce each changed packet stream and borrow only its own resources.
+    const auto check = [](const gpu::SubmissionCapture& capture,
+                          std::initializer_list<gpu::Address> expected,
+                          std::string_view error = {}, std::size_t at = 0,
+                          bool geometry_error = false) {
+        std::vector<gpu::Snapshot> memory;
+        for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+        std::optional reduced{gpu::draw_detail::reduce_draw_frame(capture)};
+        for (auto [reuse, filter] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+            const auto verify = [&](auto operation) {
+                try {
+                    operation();
+                    require(error.empty(), "accepted invalid repeated draw");
+                } catch (const gpu::Error& e) {
+                    require(!error.empty() && error == e.reason && at == e.offset,
+                            "wrong repeated draw diagnostic");
+                }
+            };
+            verify([&] {
+                const auto plan = fragment_storage_capture_detail::missing_storage_prefixes(
+                    capture, *reduced, memory, reuse, filter);
+                require(plan.ranges.size() == expected.size(), "wrong storage prefix count");
+                std::size_t i = 0;
+                for (auto address : expected) {
+                    const auto& r = plan.ranges[i];
+                    require(!r.captured && r.address == address && r.size == (i % 2 ? 91 * 16 : 8),
+                            "stale per-draw storage prefix");
+                    ++i;
+                }
+            });
+            if (geometry_error || error.empty()) verify([&] {
+                std::vector<gpu::draw_detail::FillWrite> writes;
+                const auto plan = gpu::draw_detail::plan_geometry_capture(
+                    capture, writes, reuse, &reduced, filter);
+                require(plan.draws.size() >= 2, "missing repeated geometry");
+            });
+        }
+    };
+    const auto phase = f.phase - 0x570;
+    check(geometry.capture, {f.parameters, phase});
+    check(*reference, {});
+    auto changed = geometry.capture;
+    auto& words = changed.commands.words;
+    const auto next_phase = f.input_base + 0x9000, next_parameters = f.input_base + 0xa000;
+    words.insert(words.end(), {0xc0017600, 0x18, gpu::Word(next_phase),
+                               0xc0017600, 0x1c, gpu::Word(next_parameters), 0xc0012d00, 6, 2});
+    check(changed, {f.parameters, phase, next_parameters, next_phase});
+    const auto last = words.size() - 3;
+    const auto write_last = [&](gpu::Word reg, gpu::Word value) {
+        auto copy = changed;
+        copy.commands.words.insert(copy.commands.words.end() - 3, {0xc0017600, reg, value});
+        return copy;
+    };
+    check(write_last(0x0b, 19u << 1), {}, "fragment_pair_user_count", last + 3);
+    check(write_last(0x1a, 90), {}, "buffer_bounds", 2);
+    check(write_last(0x1f, 0), {}, "unsupported_buffer_control", 3);
+    check(write_last(8, gpu::Word(pixel_code >> 8) + 1), {}, "missing_fragment_header", last + 3, true);
+    // HI flags select a different registration even when the entry address agrees.
+    check(write_last(9, 0x100), {}, "missing_fragment_header", last + 3, true);
+
+    const auto resource = [](auto& capture, gpu::Address address) -> auto& {
+        auto it = std::ranges::find(capture.resources, address, &gpu::Resource::address);
+        require(it != capture.resources.end(), "missing fixture shader resource");
+        return *it;
+    };
+    auto stale = changed;
+    resource(stale, pixel_code).bytes[0] ^= 0xff;
+    check(stale, {});
+    // Fill the 16-entry cache and require the normal lookup beyond it. The
+    // fixture header has two self-relative sections and one SH register pair.
+    const auto add_header = [&](unsigned index, gpu::Word high) {
+        auto header = resource(changed, pixel_header);
+        header.address += 1024 * index;
+        const auto user = header.address + 96, sh = header.address + 152;
+        std::memcpy(header.bytes.data() + 8, &user, sizeof(user));
+        std::memcpy(header.bytes.data() + 32, &sh, sizeof(sh));
+        std::memcpy(header.bytes.data() + 164, &high, sizeof(high));
+        changed.resources.push_back(std::move(header));
+    };
+    for (unsigned i = 1; i <= 16; ++i) {
+        add_header(i, i << 8);
+        words.insert(words.end(), {0xc0017600, 9, i << 8, 0xc0012d00, 6, 2});
+    }
+    check(changed, {f.parameters, phase, next_parameters, next_phase});
+    add_header(17, 16u << 8);
+    check(changed, {}, "ambiguous_fragment_header", words.size() - 3, true);
 
     auto invalid = geometry.capture;
     invalid.fragment.words.push_back(1);
