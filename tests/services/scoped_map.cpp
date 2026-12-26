@@ -9,9 +9,10 @@ namespace {
 struct MapImage {
     uint64_t count, size, total;
     unsigned words{};
+    uint32_t type_override = UINT32_MAX;
     bool loading() const { return true; }
     void operator()(uint64_t& value) { value = words++ ? total : count; }
-    void operator()(auto& record) { record = {0x100000000ull, 0, size, 2, 0x10}; }
+    void operator()(auto& record) { record = {0x100000000ull, 0, size, 2, 0x10, type_override}; }
 };
 
 void check(bool ok) {
@@ -198,6 +199,7 @@ int main() try {
     bad_image(extended, {1, large + page, large + page}, "checkpoint_map_limit");
     bad_image(extended, {1, large, large - page}, "checkpoint_map_accounting");
     bad_image(extended, {1, page, UINT64_MAX}, "checkpoint_map_accounting");
+    bad_image(extended, {1, page, page, 0, 10}, "checkpoint_map_type");
     MapImage full{1, large, large};
     extended.checkpoint(full);
     check(extended.mapped_bytes() == large && extended.query_mappings().size() == 1);
