@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu/zero_snapshot.hpp"
 #include "gpu/submission.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_vm.hpp"
@@ -55,8 +56,7 @@ class ScopedWriteSet {
     // A null owned snapshot denotes an exact all-zero comparison including
     // padding. Use a small hot prefix for the engine's checked comparisons.
     bool matches_zero(uint64_t address, size_t n) const {
-        static const auto zeros = std::make_unique<uint8_t[]>(1u << 20);
-        const std::span<const uint8_t> block{zeros.get(), 1u << 20};
+        const auto block = cpu::zero_snapshot();
         while (n) {
             const auto part = block.first(std::min(n, block.size()));
             if (!engine.memory().compare_snapshot(address, part).value_or(false)) return false;

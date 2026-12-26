@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include "../../src/cpu/zero_snapshot.hpp"
 
 #include <array>
 #include <bit>
@@ -57,7 +58,22 @@ void snapshot_edges(Engine& cpu, bool accelerated) {
     const auto mismatch = memory.compare_snapshot(split - expected.size(), stale);
     check(accelerated ? match == true && mismatch == false : !match && !mismatch,
           "snapshot equality or fallback mismatch");
+    const auto zeros = zero_snapshot();
+    check(!memory.compare_snapshot(split - 127, zeros.first(128)), "zero crossed backing");
+    constexpr auto base = start + 3;
+    for (size_t length : {1, 15, 16, 127, 128, 129, 4095, 4096, 4097, 8321}) {
+        const auto part = zeros.first(length);
+        const auto same = memory.compare_snapshot(base, part);
+        check(accelerated ? same == true : !same, "zero snapshot mismatch");
+        for (size_t offset : {size_t{0}, length / 2, length - 1}) {
+            cpu.write(base + offset, std::array<uint8_t, 1>{0x80});
+            const auto changed = memory.compare_snapshot(base, part);
+            check(accelerated ? changed == false : !changed, "missed changed byte");
+            cpu.write(base + offset, zeros.first(1));
+        }
+    }
     cpu.protect_gpu_readonly(start, bytes);
+    check(!memory.compare_snapshot(start, zeros.first(page)), "zero GPU read-only accepted");
     check(!memory.compare_snapshot(split - expected.size(), expected), "GPU read-only accepted");
 }
 
@@ -219,7 +235,8 @@ std::vector<Exit> exercise(Engine& cpu, bool profile) {
               "protection preceded publication");
     }) && joins == prior, "arm protection fence");
     check(!cpu.memory().compare_snapshot(target, std::bit_cast<Word>(old)) &&
-          !cpu.memory().compare_snapshot(label, Word{}) && joins == prior,
+          !cpu.memory().compare_snapshot(label, Word{}) &&
+          !cpu.memory().compare_snapshot(label, zero_snapshot().first(8)) && joins == prior,
           "snapshot bypassed or retired GPU fence");
     cpu.protect_data(data, 4 * page, 4);
     check(joins == prior + 1 && !cpu.gpu_writable(target, 8), "protection skipped retirement");
