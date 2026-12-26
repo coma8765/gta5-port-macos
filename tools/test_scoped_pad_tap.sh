@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run from the repository root. Only the mock reader is launched.
 set -eu
-dir=build-pad-test
+dir=${1:-build-pad-test}
 mkdir -p "$dir"
 compile() {
     "${CXX:-c++}" -std=c++20 -Isrc -Iinclude -Iexperiments/live "$@"

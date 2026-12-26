@@ -33,3 +33,10 @@ add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
 
 add_test(NAME tools.compare_flips COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_compare_flips.py")
+if(APPLE AND PS5_CPU)
+    add_test(NAME tools.scoped_pad_tap COMMAND "${CMAKE_COMMAND}" -E env
+        "CXX=${CMAKE_CXX_COMPILER}" sh tools/test_scoped_pad_tap.sh
+        "${CMAKE_CURRENT_BINARY_DIR}/scoped_pad_tap")
+    set_tests_properties(tools.scoped_pad_tap PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 45)
+endif()
