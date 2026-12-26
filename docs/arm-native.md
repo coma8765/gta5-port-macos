@@ -77,6 +77,24 @@ cmake --build "$EVAL" --target ps5_live
 
 The wrapper requires a trusted local `ps5_live` beside its CMake cache. It keeps the working directory and live settings, directs LLVM output to a new private directory and captures both logs. It checks process success, the reset and dump sequence, generated ARM activity and the reference frame counters. Only the raw profile for the directly launched process goes to `xcrun llvm-profdata`. Keep all files private. Use the evaluation build for separate replay correctness and performance checks. Matching counters alone cannot establish image or terminal-state equality.
 
+### Include service execution in a manual CPU profile
+
+Add `-DPS5_ARM_SERVICE_PROFILE=ON` to the training and evaluation commands
+above to include `src/runtime/session.cpp` and `src/runtime/dt_init.cpp`.
+The switch defaults to off. It requires Clang, the FEX backend, a private
+native program and manual profile generation or use. The frame boundaries
+in `bounded.cpp` stay outside the instrumentation. The two service files
+use the same merged profile as the CPU adapter. Replacing it invalidates
+both objects. The build treats missing and stale profile diagnostics for
+these files as errors.
+
+For a controlled comparison, train once with the switch on. Use that
+profile for two fresh evaluation builds, one with the switch off and one
+with it on. Keep the CPU adapter, native program and runtime settings
+identical. Check both application outputs against the reference before
+comparing gameplay frames outside the training window. Include service
+time, engine transitions and final drain in the comparison.
+
 ## Live execution without a frame deadline
 
 Use `PS5_EXPERIMENT_ARM_NATIVE=1` with a prepared native build. Choose the scope with `PS5_EXPERIMENT_ARM_CLOCKLESS`. A guest running without a wall-clock deadline can take longer than the ordinary slice. Keep host cancellation available.
