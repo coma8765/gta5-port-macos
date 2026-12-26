@@ -21,6 +21,13 @@ int main() try {
     std::vector<uint32_t> sequence(draw.begin(),draw.end());
     sequence.insert(sequence.end(),{0xc0021018,1,0,0});
     check(!offscreen_indexed(sequence));
+    auto mixed = sequence;
+    mixed.insert(mixed.begin(),dispatch.begin(),dispatch.end());
+    check(offscreen_indexed(mixed) && !direct_indexed_display(mixed));
+    check(!offscreen_indexed(std::span(mixed).first(mixed.size()-1)));
+    auto legacy = sequence;
+    legacy.insert(legacy.begin()+draw.size(),dispatch.begin(),dispatch.end());
+    check(!offscreen_indexed(legacy));
     sequence.insert(sequence.begin(),{0xc004105c,1,0,1,0,0});
     check(!offscreen_indexed(std::span(sequence).first(11)));
     std::vector<uint32_t> chain(draw.begin(),draw.end());

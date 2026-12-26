@@ -19,9 +19,12 @@ inline bool offscreen_indexed(std::span<const uint32_t> words) {
     bool draw = false, dispatch = false;
     while (!words.empty()) {
         const auto header = words.front();
-        if (header == 0xc004105c || header == 0xc0021018) return false;
+        if (header == 0xc004105c) return false;
+        // A clear and its offscreen draws can share the display command
+        // buffer. Leave draw-then-dispatch compatibility batches alone.
+        if (header == 0xc0021018) return words.size() >= 4 && dispatch && draw;
         if (header == 0xc0033500) draw = true;
-        if (header == 0xc0031500) dispatch = true;
+        if (header == 0xc0031500 && !draw) dispatch = true;
         const size_t size = header == 0x80000000 ? 1 : 2 + ((header >> 16) & 0x3fff);
         if (size > words.size()) return false;
         if (header == 0xc00c3f00) {

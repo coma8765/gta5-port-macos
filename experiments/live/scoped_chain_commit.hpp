@@ -50,7 +50,12 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
         memory.push_back({r.address,r.bytes});
     }
     const auto checked = gpu::plan_indexed_segments({base.commands.words,memory},base.commands.address);
-    const bool direct = checked.segments.size() == 1;
+    // The clear, offscreen batch and display pass can all be inline.
+    // Classify from the independently reduced queue before claiming outputs.
+    const bool direct = checked.segments.size() == 1 &&
+        std::ranges::none_of(checked.segments.front().queue.steps, [](const auto& step) {
+            return std::holds_alternative<gpu::GridStep>(step);
+        });
     require(writes.size() == (direct ? 2 : 3) && checked.segments.size() == plan.segments.size() &&
             checked.wait && plan.wait && checked.flip && plan.flip &&
             (direct || checked.before_flip) && bool(checked.before_flip) == bool(plan.before_flip) &&

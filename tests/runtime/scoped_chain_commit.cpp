@@ -13,13 +13,14 @@ using gpu::Word;
 constexpr Word base = 0x1000000, descriptor = base + 0x800, cx = base + 0x1000;
 constexpr Word indices = base + 0x2000, label = base + 0x3000, predicate = base + 0x4000;
 constexpr Word child = base + 0x5000, header = base + 0x6000, code = base + 0x7000;
+constexpr Word clear_header = base + 0x8000, clear_code = base + 0x9000, constants = base + 0xa000;
 constexpr Word tile = 65536, display = base + tile, mask = base + 2*tile, other = base + 3*tile;
 
 void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::runtime_error("scoped chain commit at " + std::to_string(line));
 }
 
-enum class Draws { adjacent, change_target, split };
+enum class Draws { adjacent, change_target, split, prepass };
 
 gpu::SubmissionCapture fixture(Draws draws = Draws::adjacent) {
     gpu::SubmissionCapture c{};
@@ -45,12 +46,42 @@ gpu::SubmissionCapture fixture(Draws draws = Draws::adjacent) {
     c.resources.push_back({display, std::vector<uint8_t>(tile,0x3d)});
     c.resources.push_back({mask, std::vector<uint8_t>(4096)});
     auto& w = c.commands.words;
-    w = {0xc0021018,1,0,0, 0xc0039f00,cx,0,0x80000000,12, 0xc0017600,0x8c,7};
+    auto wait_display = [&] {
+        w.insert(w.end(), {0xc0021018,1,0,0, 0xc0039f00,cx,0,0x80000000,12, 0xc0017600,0x8c,7});
+    };
     auto draw = [&] {
         w.insert(w.end(), {0xc0002f00,1, 0xc0012600,indices,0, 0xc0001300,6,
                            0xc0017a00,0x20000243,0x400, 0xc0033500,6,0,6,0});
     };
-    draw();
+    if (draws == Draws::prepass) {
+        // The same generated 8x8 IMAGE_STORE program as gpu.indexed_clear,
+        // bound to a complete 128x128 tiled offscreen attachment.
+        std::array<Word,80> h{};
+        h[0] = 0x34333231; h[1] = 0x18; h[4] = clear_code; h[8] = clear_header+96;
+        h[16] = sizeof(h); h[17] = 224; h[23] = 2;
+        h[24] = 0x20c; h[25] = clear_code >> 8; h[26] = 0x20d;
+        const auto bytes = std::bit_cast<std::array<uint8_t,sizeof(h)>>(h);
+        c.resources.push_back({clear_header,{bytes.begin(),bytes.end()}});
+        save(clear_code, {0xd7460004,0x0401060c,0xf4280404,0xfa000000,0xd7460005,0x0405060d,
+                          0x7e0c020e,0xbf8cc07f,0x7e000210,0x7e020211,0x7e040212,0x7e060213,
+                          0xf0200f28,4,0xbf810000});
+        c.resources.back().bytes.resize(224);
+        save(constants, {0x3f800000,0,0,0x3f800000});
+        save(cx + 256, {0x318,other >> 8, 0x390,0, 0x31b,0, 0x31c,0x8828,
+                        0x31d,0, 0x31e,0x48, 0x3b0,(127 << 14) | 127, 0x3b8,0x4dc6c000});
+        c.resources.push_back({other,std::vector<uint8_t>(tile,0x5a)});
+        w = {0xc0067600,0x204,0,0,0,8,8,1, 0xc0027600,0x20c,clear_code >> 8,0,
+             0xc0027600,0x212,0x402c0081,0xb98,
+             0xc00c7600,0x240,other >> 8,0xc3800000,0x1fc01f,0xd1b00f2e,0,0x700000,0,0,
+             constants,0x100000,1,0x4dfac, 0xc0031500,16,16,1,0x41,
+             0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0, 0xc0039f00,cx+256,0,0x80000000,8};
+        draw();
+        w.insert(w.end(), {0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+        wait_display();
+    } else {
+        wait_display();
+        draw();
+    }
     if (draws == Draws::change_target) {
         save(cx + 256, {0x318,other >> 8});
         c.resources.push_back({other, std::vector<uint8_t>(tile)});
@@ -98,8 +129,8 @@ int main() try {
     };
     ScopedQueueRegisters regs{};
     std::set<gpu::Address> programs{header,code};
-    std::array writes{gpu::Resource{display,std::vector<uint8_t>(tile,0x78)},
-                      gpu::Resource{mask,std::vector<uint8_t>(4096,0xff)}};
+    std::vector<gpu::Resource> writes{{display,std::vector<uint8_t>(tile,0x78)},
+                                      {mask,std::vector<uint8_t>(4096,0xff)}};
     auto commit = [&](const auto& c, const auto& plan) {
         return commit_scoped_chain(*engine,mappings,vm,regs,c,plan,writes,programs,descriptor,
                                    [] { return uint64_t{123}; },display);
@@ -155,6 +186,35 @@ int main() try {
     words.erase(guard,guard+12);
     const auto plain_plan = install(plain,false);
     check(commit(plain,plain_plan).interrupt);
+
+    // A prepass does not require a jump to another command buffer.
+    regs = {};
+    programs.insert({clear_header,clear_code});
+    writes.insert(writes.begin(),gpu::Resource{other,std::vector<uint8_t>(tile,0x9a)});
+    const auto prepass = fixture(Draws::prepass);
+    auto unsynchronized = prepass;
+    auto& commands = unsynchronized.commands.words;
+    const auto acquire = std::ranges::find(commands,0xc0065800u);
+    check(commands.end() - acquire >= 8);
+    commands.erase(acquire,acquire+8);
+    reject(unsynchronized,install(unsynchronized),invalid);
+    const auto mixed = install(prepass);
+    const auto& steps = mixed.segments.front().queue.steps;
+    check(steps.size() == 6 && std::holds_alternative<gpu::GridStep>(steps[0]) &&
+          std::get<gpu::IndexedDrawStep>(steps[2]).indices.draw_offset < mixed.wait->offset &&
+          std::get<gpu::IndexedDrawStep>(steps[4]).indices.draw_offset > mixed.wait->offset);
+    expected = snapshot();
+    writes.back().bytes.back() = 0;
+    reject(prepass,mixed,invalid);
+    writes.back().bytes.back() = 0xff;
+    const auto complete = commit(prepass,mixed);
+    check(complete.interrupt && complete.acquires == 2 && complete.releases == 1 && !complete.dma);
+    check(regs.present[0] && regs.words[0] == other >> 8 &&
+          regs.vertex_present[0] && regs.vertex[0] == 7 && regs.pixel_present[0] && regs.pixel[0] == 23);
+    for (const auto& write : writes)
+        std::ranges::copy(write.bytes,expected.begin() + (write.address-base));
+    expected[label-base] = 9;
+    check(snapshot() == expected && !engine->began_execution());
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
