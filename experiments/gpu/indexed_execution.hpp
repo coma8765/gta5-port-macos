@@ -217,15 +217,25 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 ++i;
             }
             std::optional<IndexedMeshTargets> mesh;
-            if (indexed_mesh_route(draw)) {
-                mesh = indexed_mesh_targets(draw,memory);
+            std::optional<IndexedDualTargets> dual;
+            auto preflight = [&](const auto& targets) {
                 size_t remaining = budget;
-                for (const auto& target : mesh->targets)
+                for (const auto& target : targets)
                     for (auto plane : {target.color,target.keys}) {
                         if (plane.bytes > remaining) throw Error{"indexed_working_set_limit",offset};
                         remaining -= plane.bytes;
                         if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
                     }
+            };
+            if (indexed_mesh_route(draw)) {
+                mesh = indexed_mesh_targets(draw,memory);
+                preflight(mesh->targets);
+            } else if (indexed_dual_route(draw)) {
+                dual = indexed_dual_targets(draw,memory);
+                preflight(*dual);
+                // The other index intervals must also avoid any key-page padding.
+                for (const auto& item : std::span(batch).subspan(1))
+                    (void)indexed_dual_layout(*item.draw,memory);
             }
             auto pass = render(std::span<const IndexedBatchItem>(batch),std::span<const Snapshot>(memory));
             if (pass.writes.empty()) throw Error{"empty_indexed_draw_result",offset};
@@ -239,6 +249,22 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                         if (plane.address == target.keys.address &&
                             !std::ranges::all_of(it->bytes,[](auto k) { return k == 0xff; }))
                             throw Error{"invalid_mesh_keys",offset,plane.address,plane.bytes};
+                    }
+            }
+            if (dual) {
+                if (pass.writes.size() != 4) throw Error{"invalid_dual_outputs",offset};
+                for (const auto& target : *dual)
+                    for (auto plane : {target.color,target.keys}) {
+                        const auto it = std::ranges::find(pass.writes,plane.address,&Resource::address);
+                        if (it == pass.writes.end() || it->bytes.size() != plane.bytes)
+                            throw Error{"invalid_dual_outputs",offset,plane.address,plane.bytes};
+                        if (plane.address != target.keys.address) continue;
+                        const auto keys = std::span(it->bytes);
+                        const auto active = target.rgba16_keys;
+                        const auto prior = resource_range(plane.address,plane.bytes,memory);
+                        if (!std::ranges::all_of(keys.first(active),[](auto k) { return k == 0xff; }) ||
+                            !std::ranges::equal(keys.subspan(active),prior.subspan(active)))
+                            throw Error{"invalid_dual_keys",offset,plane.address,plane.bytes};
                     }
             }
             for (auto& write : pass.writes) stage(std::move(write),offset);

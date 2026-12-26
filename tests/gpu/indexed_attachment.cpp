@@ -379,6 +379,90 @@ void mesh_targets() {
     denied(cx,"missing_range");
 }
 
+void dual_targets() {
+    auto cx = target(0x10040738,64,64);
+    cx[0x323] = cx[0x324] = 0;
+    for (auto [reg,value] : target(0x10040730,64,64))
+        cx[reg + (reg >= 0x390 ? 1 : 15)] = value;
+    cx[0x332] = cx[0x333] = 0;
+    cx[0x327] += 256;
+    cx[0x334] += 16;
+    cx[0x8e] = cx[0x8f] = 0xff;
+    cx[0x1c5] = 0x49;
+    auto first = draw(cx);
+    const auto layout = indexed_dual_layout(first);
+    check(layout[0].color.address == color && layout[1].color.address == color+65536);
+    check(layout[0].keys.address == keys && layout[1].keys.address == keys+4096);
+    check(same_indexed_attachment(first,first));
+    auto changed = [&](Word reg,Word value) {
+        auto other = cx;
+        other[reg] = value;
+        return draw(other);
+    };
+    check(!same_indexed_attachment(first,changed(0x334,cx[0x334]+16)));
+    auto reject = [&](auto step,std::string_view reason) {
+        try { (void)indexed_dual_layout(step); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("accepted invalid dual targets");
+    };
+    reject(changed(0x8e,15),"unsupported_dual_targets");
+    reject(changed(0x8f,15),"unsupported_dual_targets");
+    reject(changed(0x1c5,0x44),"unsupported_dual_targets");
+    reject(changed(0x32b,0x10040738),"unsupported_dual_targets");
+    reject(changed(0x3b1,cx[0x3b1]+1),"dual_target_dimensions");
+    reject(changed(0x334,cx[0x325]),"dual_target_alias");
+    reject(changed(0x327,cx[0x318]),"dual_target_alias");
+    reject(draw(cx,color+65536),"indexed_index_alias");
+
+    SubmissionCapture capture{};
+    capture.commands.address = 0x10000;
+    append(capture,cx,0x40000);
+    append(capture,cx,0x40000);
+    capture.resources.push_back({0x40000,std::vector<uint8_t>(12)});
+    std::vector<Resource> outputs;
+    for (const auto& t : layout) {
+        check(t.color.bytes == 65536 && t.rgba16_keys == 256);
+        capture.resources.push_back({t.color.address,std::vector<uint8_t>(65536)});
+        capture.resources.push_back({t.keys.address,std::vector<uint8_t>(4096,0x55)});
+        outputs.push_back({t.color.address,std::vector<uint8_t>(65536,7)});
+        outputs.push_back(capture.resources.back());
+        std::fill_n(outputs.back().bytes.begin(),256,0xff);
+    }
+    const auto original = capture;
+    const auto queue = reduce(capture);
+    size_t calls = 0;
+    auto run = [&](const auto& writes,const IndexedSegments* plan = nullptr) {
+        return execute_indexed_passes(capture,queue,[&](auto batch, auto) {
+            ++calls;
+            check(batch.size() == 2);
+            return IndexedPassResult{writes};
+        },plan);
+    };
+    check(run(outputs).writes == outputs && calls == 1);
+    auto reject_output = [&](auto writes,std::string_view reason,const IndexedSegments* plan = nullptr) {
+        calls = 0;
+        try { (void)run(writes,plan); }
+        catch (const Error& e) {
+            check(e.reason == reason && calls == (plan ? 0u : 1u) && capture == original);
+            return;
+        }
+        throw std::runtime_error("invalid dual output accepted");
+    };
+    IndexedSegments plan;
+    plan.guard_inputs.push_back({keys+4096+256,4});
+    reject_output(outputs,"indexed_guard_alias",&plan);
+    auto bad = outputs;
+    bad.back().bytes[256] ^= 1;
+    reject_output(bad,"invalid_dual_keys");
+    bad = outputs;
+    bad.back().bytes[0] = 0;
+    reject_output(bad,"invalid_dual_keys");
+    bad.pop_back();
+    reject_output(bad,"invalid_dual_outputs");
+    bad.push_back(outputs.front());
+    reject_output(bad,"invalid_dual_outputs");
+}
+
 enum class Boundary { adjacent, changed, event, acquire };
 
 void grouping(Boundary boundary) {
@@ -435,6 +519,7 @@ int main() {
     packed();
     wide();
     mesh_targets();
+    dual_targets();
     for (auto boundary : {Boundary::adjacent,Boundary::changed,Boundary::event,Boundary::acquire})
         grouping(boundary);
 }

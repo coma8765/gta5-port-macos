@@ -65,6 +65,48 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
     throw;
 }
 
+inline bool indexed_dual_route(const IndexedDrawStep& draw) {
+    return !indexed_mesh_route(draw) && (register_value(draw.registers,0xa08e) == 0xff ||
+        register_value(draw.registers,0xa08f) == 0xff || register_value(draw.registers,0xa1c5) == 0x49);
+}
+
+using IndexedDualTargets = std::array<IndexedAttachment,2>;
+
+// A 32_ABGR export and an FP16_ABGR export in one 2D render pass.
+inline IndexedDualTargets indexed_dual_layout(const IndexedDrawStep& draw,
+                                              std::span<const Snapshot> memory = {}) {
+    const auto at = draw.indices.draw_offset;
+    auto get = [&](Word reg) { return register_value(draw.registers,0xa000 + reg); };
+    if (indexed_mesh_route(draw) || get(0x8e) != 0xff || get(0x8f) != 0xff ||
+        get(0x1c5) != 0x49 || get(0x31c) != 0x10040738 || get(0x32b) != 0x10040730)
+        throw Error{"unsupported_dual_targets",at};
+    IndexedDualTargets result{indexed_attachment(draw,memory,0),indexed_attachment(draw,memory,1)};
+    const auto& [a,b] = result;
+    if (a.width != b.width || a.height != b.height)
+        throw Error{"dual_target_dimensions",at};
+    for (auto first : {a.color,a.keys})
+        for (auto second : {b.color,b.keys})
+            if (first.address < second.address+second.bytes && second.address < first.address+first.bytes)
+                throw Error{"dual_target_alias",at,second.address,second.bytes};
+    return result;
+}
+
+inline IndexedDualTargets indexed_dual_targets(const IndexedDrawStep& draw,
+                                               std::span<const Snapshot> memory) try {
+    auto targets = indexed_dual_layout(draw,memory);
+    for (const auto& target : targets)
+        for (auto plane : {target.color,target.keys}) {
+            resource_range(plane.address,plane.bytes,memory);
+            const auto it = std::ranges::find(memory,plane.address,&Snapshot::address);
+            if (it == memory.end() || it->data.size() != plane.bytes)
+                throw Error{"invalid_dual_snapshot",0,plane.address,plane.bytes};
+        }
+    return targets;
+} catch (Error& e) {
+    e.offset = draw.indices.draw_offset;
+    throw;
+}
+
 // Layered draws may vary per-slot blending inside the same pass, but
 // neither their complete volume geometry nor any plane may change.
 inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawStep& b) {
@@ -77,6 +119,14 @@ inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawS
             for (size_t i=0; i<x.targets.size(); ++i)
                 if (x.targets[i].color.address != y.targets[i].color.address ||
                     x.targets[i].keys.address != y.targets[i].keys.address) return false;
+            return true;
+        }
+        if (indexed_dual_route(a) || indexed_dual_route(b)) {
+            const auto x = indexed_dual_layout(a), y = indexed_dual_layout(b);
+            for (size_t i=0; i<x.size(); ++i)
+                if (x[i].width != y[i].width || x[i].height != y[i].height ||
+                    x[i].color.address != y[i].color.address || x[i].keys.address != y[i].keys.address)
+                    return false;
             return true;
         }
         const auto left = indexed_attachment(a);

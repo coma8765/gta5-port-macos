@@ -188,7 +188,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     size_t proof_index = 0;
     gpu::IndexedGridHazards hazards;
     std::vector<gpu::BufferRange> static_inputs;
-    std::set<Address> compute_images, compute_buffers, mesh_colors, mesh_keys;
+    std::set<Address> compute_images, compute_buffers, tiled_colors, tiled_keys;
     bool pending = false, pending_compute = false, drawn = false;
     const gpu::IndexedDrawStep* adjacent = nullptr;
     for (size_t part = 0; part < reduced.segments.size(); ++part)
@@ -233,22 +233,29 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             require(packet_fields(other.indices) == packet_fields(draw->indices));
             same_state(other.registers, draw->registers);
             const bool mesh = gpu::indexed_mesh_route(*draw);
-            if (mesh || !proofs.empty()) {
+            const bool dual = gpu::indexed_dual_route(*draw);
+            if (mesh || dual || !proofs.empty()) {
                 for (auto stage : {gpu::IndexedProgramStage::primitive,gpu::IndexedProgramStage::pixel}) {
                     const auto p = gpu::bind_indexed_program(capture.resources,*draw,stage);
                     require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 }
             }
-            if (mesh) {
-                const auto layout = gpu::indexed_mesh_targets(*draw,bindings);
-                (void)gpu::indexed_mesh_raster(*draw,layout.width,layout.height);
-                for (const auto& target : layout.targets) {
+            if (mesh || dual) {
+                auto add_target = [&](const auto& target, size_t active) {
                     output(target.color.address,target.color.bytes);
                     output(target.keys.address,target.keys.bytes);
-                    mesh_colors.insert(target.color.address);
-                    mesh_keys.insert(target.keys.address);
-                    const auto [it, inserted] = rgba16_keys.emplace(target.keys.address,target.keys.bytes);
-                    require(inserted || it->second == target.keys.bytes);
+                    tiled_colors.insert(target.color.address);
+                    tiled_keys.insert(target.keys.address);
+                    const auto [it, inserted] = rgba16_keys.emplace(target.keys.address,active);
+                    require(inserted || it->second == active);
+                };
+                if (mesh) {
+                    const auto layout = gpu::indexed_mesh_targets(*draw,bindings);
+                    (void)gpu::indexed_mesh_raster(*draw,layout.width,layout.height);
+                    for (const auto& target : layout.targets) add_target(target,target.keys.bytes);
+                } else {
+                    for (const auto& target : gpu::indexed_dual_targets(*draw,bindings))
+                        add_target(target,target.rgba16_keys);
                 }
                 drawn = true;
                 continue;
@@ -424,8 +431,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(it != outputs.end() && it->second == write.bytes.size());
         gpu::resource_range(write.address, write.bytes.size(), memory);
         outputs.erase(it);
-        if (mesh_colors.contains(write.address)) {
-            // Complete tiled volumes use the same 64 KiB ownership checks
+        if (tiled_colors.contains(write.address)) {
+            // Complete tiled planes and volumes use the same 64 KiB ownership checks
             // and aggregate image budget as the shared compute path.
             require(!rgba16_keys.contains(write.address) && !mip_keys.contains(write.address) &&
                     !mip_arrays.contains(write.address) && !single_mapping.contains(write.address) &&
@@ -436,7 +443,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         if (const auto key = rgba16_keys.find(write.address); key != rgba16_keys.end()) {
             require(!single_mapping.contains(write.address) && !mip_keys.contains(write.address) &&
                     !compute_images.contains(write.address));
-            if (mesh_keys.contains(write.address)) {
+            if (tiled_keys.contains(write.address)) {
                 require(!mip_arrays.contains(write.address));
                 journal.stage_rgba16_keys(write.address,write.bytes,key->second);
                 continue;
