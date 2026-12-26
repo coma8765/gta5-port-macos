@@ -10,6 +10,7 @@
 #include "gpu/conditional_indirect.hpp"
 #include "gpu/indexed_fetch.hpp"
 #include "gpu/indexed_copy_views.hpp"
+#include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/dcc.hpp"
@@ -246,23 +247,10 @@ class Snapshotter {
         }
     }
 
-    // AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp:
-    // kStandard256B uses 8x8 blocks for RGBA8 (including sRGB) and RGB10A2. This is a
-    // capture extent only, separate from the 64 KiB renderer layout.
     void standard_256_image(Words image) {
-        const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
-        const auto format = image[1] & ~0xc00000ffu;
-        const bool supported = (format == (56u << 20) && image[3] == 0x90100fac) ||
-                               (format == (130u << 20) && image[3] == 0x90100f2e) ||
-                               (format == (50u << 20) && image[3] == 0xd0100fac);
-        if (!supported || (image[2] & ~0x0fffcfffu) ||
-            image[4] || image[5] != 0x700000 || image[6] || image[7]) {
-            missing(base, 4);
-            return;
-        }
-        const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
-        const Word height = 1 + (image[2] >> 14);
-        fetch(base, Address((width + 7) / 8) * ((height + 7) / 8) * 256);
+        if (const auto view = gpu::standard_256_view(image.first<8>()))
+            fetch(view->address, view->bytes);
+        else missing((Address(image[0]) << 8) | (Address(image[1] & 255) << 40), 4);
     }
 
     void linear_image(Words image) {
@@ -530,6 +518,14 @@ class Snapshotter {
                 auto& d = *desc;
                 const auto stride = d[1] >> 16;
                 const auto address = pointer(d) & 0xffffffffffffull;
+                // A registered indexed vertex program may load an entire
+                // RG32_FLOAT buffer dynamically, independently of its fetch table.
+                if (indexed && bank == 0x8c && stride == 8 && d[3] == 0x4022c && d[2] &&
+                    primitive && verified_primitives.contains(*primitive)) {
+                    const auto rsrc = at<1>(state.sh, 0x8b);
+                    if (rsrc && !(rsrc->front() >> 28)) fetch(address, size_t(stride) * d[2]);
+                    continue;
+                }
                 // Embedded fetch programs also read typed buffers within
                 // the declared banks. Ignore stale trailing registers.
                 if (declared && (bank == 0x8c || bank == 0xc)) {

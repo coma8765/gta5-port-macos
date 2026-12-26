@@ -1,0 +1,120 @@
+#include "gpu/indexed_sampler_constants.hpp"
+#include <stdexcept>
+
+using namespace ps5::gpu;
+
+namespace {
+using Program = std::vector<Word>;
+using Samplers = std::vector<std::array<Word,4>>;
+
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("indexed sampler proof mismatch");
+}
+
+constexpr Word scalar(Word family) { return (1u << 31) | (family << 23); }
+constexpr Word control(Word op, Word imm = 0) { return scalar(127) | op << 16 | imm; }
+constexpr Word end = control(1);
+constexpr Word mov(Word dst, Word src) { return scalar(125) | dst << 16 | 3u << 8 | src; }
+constexpr Word movk(Word dst, Word imm) { return scalar(96) | dst << 16 | imm; }
+constexpr Word bfm(Word dst, Word width, Word shift) {
+    return scalar(36) | dst << 16 | (128 + shift) << 8 | (128 + width);
+}
+constexpr Word smem(Word dst) { return (0x3du << 26) | 2u << 18 | dst << 6; }
+constexpr Word offset = 125u << 25;
+constexpr Word image = (0x3cu << 26) | 0x27u << 18 | 3u << 8 | 1u << 3;
+constexpr Word operands(Word base) { return (base / 4) << 21 | (32 / 4) << 16; }
+constexpr Word mad = (0x35u << 26) | 0x141u << 16;
+constexpr Word mad_literal = 255u | 256u << 9 | 257u << 18;
+
+Program block(Word base) {
+    return {mov(base + 2,255), 0x13579bdf, mov(base + 3,128),
+            movk(base,0xffed), bfm(base + 1,3,6),
+            image, operands(base), end};
+}
+
+Samplers decode(const Program& p, size_t trim = 0) {
+    return indexed_sampler_constants({reinterpret_cast<const uint8_t*>(p.data()), p.size()*4 - trim});
+}
+
+void definitions() {
+    const Samplers expected{{0xffffffed,0x1c0,0x13579bdf,0}};
+    for (Word base : {0u,12u,56u,100u}) check(decode(block(base)) == expected);
+    auto p = block(12);
+    p.insert(p.begin()+5,{smem(16),offset,control(12),smem(20),offset});
+    p.insert(p.end()-1,{smem(12),offset}); // An overwrite after use is harmless.
+    check(decode(p) == expected);
+    p = block(12);
+    p[2] = mov(15,194);
+    p[4] = bfm(13,33,63);
+    check(decode(p) == Samplers{{0xffffffed,0x80000000,0x13579bdf,0xfffffffe}});
+    p = block(12);
+    p.insert(p.begin()+5,{mov(12,132),image,operands(12),movk(12,9)});
+    check(decode(p) == Samplers{{4,0x1c0,0x13579bdf,0},{9,0x1c0,0x13579bdf,0}});
+
+    for (Word i = 12; i < 16; ++i) {
+        p = block(12);
+        p.insert(p.begin()+5,mov(i,28)); // Dynamic definition
+        check(decode(p).empty());
+    }
+    p = block(12);
+    p.insert(p.begin()+5,{smem(12),offset,control(12)});
+    check(decode(p).empty());
+    p = block(12);
+    p.insert(p.begin(),{smem(12),offset,control(12,1u << 8)});
+    check(decode(p).empty()); // Potential late clobber
+    p[2] = control(12);
+    check(decode(p) == expected);
+    p = block(12);
+    p[4] &= ~Word(255); // Nonconstant width
+    check(decode(p).empty());
+    check(decode(block(32)).empty()); // T# overlap
+    check(decode(block(104)).empty()); // VCC aliases the final pair
+}
+
+void boundaries() {
+    const auto original = block(12);
+    const auto expected = decode(original);
+    auto p = original;
+    // Branch skips a complete block. The literal of a vector instruction
+    // resembles a control operation and must never be executed.
+    p.insert(p.begin(),{control(8,10),mad,mad_literal,end});
+    check(decode(p) == expected);
+    for (Word target : {1u,2u,4u,5u,6u,7u,8u,9u,11u,65535u}) {
+        p[0] = control(8,target);
+        check(decode(p).empty());
+    }
+    p = original;
+    p.insert(p.begin()+3,control(8,4));
+    check(decode(p).empty()); // Cannot cross a block boundary
+    p = original;
+    p.insert(p.end()-1,control(8,65531));
+    check(decode(p).empty()); // Later back edge
+    p = original;
+    p.insert(p.begin()+3,{mad,mad_literal}); // MOVK absorbed as a literal
+    check(decode(p).empty());
+    p = original;
+    p.insert(p.begin()+3,mov(25,255));
+    check(decode(p).empty()); // Hidden scalar definition
+    for (Word invalid : {control(2,1), Word(0xffffffff), scalar(125) | 0x20u << 8}) {
+        p = original;
+        p.insert(p.end()-1,invalid);
+        check(decode(p).empty());
+    }
+    p = original;
+    p[6] = operands(20);
+    check(decode(p).empty());
+    p = original;
+    p[5] |= 2; // NSA
+    check(decode(p).empty());
+    for (size_t n = 1; n <= original.size()*4; ++n) check(decode(original,n).empty());
+    check(decode({mad,mad_literal}).empty());
+    check(decode({mov(0,255)}).empty());
+    check(decode({smem(0)}).empty());
+    check(decode({end,image,operands(12)}).empty());
+}
+} // namespace
+
+int main() {
+    definitions();
+    boundaries();
+}

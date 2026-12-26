@@ -22,10 +22,11 @@ Image image(Address base, Word w, Word h, Address meta = 0) {
             meta ? 0x6b0000u | (Word(meta >> 8) << 24) : 0u, Word(meta >> 16)};
 }
 IndexedDrawStep draw(Image texture, Word width, Word height, bool packed,
-                     Word tiled_info = 0, Address mask = keys, Word clear = 0) {
+                     Word tiled_info = 0, Address mask = keys, Word clear = 0,
+                     Word linear_info = 0x8828) {
     const std::array<Word,28> cx{
         0x318, Word(dest >> 8), 0x390, Word(dest >> 40), 0x31b, 0,
-        0x31c, tiled_info ? tiled_info : (packed ? 0x10008024u : 0x8828u),
+        0x31c, tiled_info ? tiled_info : (packed ? 0x10008024u : linear_info),
         0x31d, 0, 0x31e, packed ? 0x180028u : 0x48u,
         0x3b0, ((width-1) << 14) | (height-1), 0x3b8, packed || tiled_info ? 0x4dc6c000u : 0x4dc00000u,
         0x325, Word(keys >> 8), 0x3a8, Word(keys >> 40),
@@ -54,6 +55,7 @@ void standard_to_linear() {
     const auto target = indexed_target(step, memory);
     const auto texture = indexed_texture(step, memory);
     check(target.linear == dst && !target.key_bytes && target.format == IndexedSurfaceFormat::bgra8_unorm);
+    check(!target.arrayed && !texture.arrayed);
     check(!indexed_surfaces_overlap(texture, target) && texture.linear.size() == src.size());
     check(texture.width == 256 && texture.height == 256 && texture.address == source);
     auto point = [&](Word x, Word y, std::size_t offset) {
@@ -76,6 +78,90 @@ void standard_to_linear() {
         bad[i] ^= 1;
         reject("unsupported_indexed_texture", [&] { indexed_texture(bad, memory); });
     }
+}
+
+Image sampled(Word w, Word h, Word format, Word control) {
+    auto d = image(source,w,h);
+    d[1] = (d[1] & 0xc00000ffu) | (format << 20);
+    d[3] = control;
+    return d;
+}
+
+void sampled_256() {
+    // Three blocks per row, two rows, including partial tiles on both axes.
+    constexpr Word width = 17, height = 9;
+    std::vector<uint8_t> src(3*2*256,0xcd), expected(width*height*4);
+    for (Word block = 0; block < 6; ++block) {
+        // Each block has two consecutive 4x8 strips in native order.
+        for (Word i = 0; i < 64; ++i) {
+            const Word x = (block%3)*8 + (i/32)*4 + i%4;
+            const Word y = (block/3)*8 + (i/4)%8;
+            if (x >= width || y >= height) continue;
+            const std::array<uint8_t,4> pixel{uint8_t(x),uint8_t(y),uint8_t(block),0xaf};
+            std::memcpy(src.data()+(block*64+i)*4,pixel.data(),4);
+            std::memcpy(expected.data()+(width*y+x)*4,pixel.data(),4);
+        }
+    }
+    const std::array memory{Snapshot{source,src}};
+    const std::array truncated{Snapshot{source,std::span(src).first(src.size()-1)}};
+    auto test = [&](Word format, Word control, IndexedSurfaceFormat host, bool arrayed) {
+        const auto desc = sampled(width,height,format,control);
+        const auto surface = indexed_texture(desc,memory);
+        check(surface.address == source && surface.width == width && surface.height == height);
+        check(surface.bytes == src.size() && surface.linear == expected && !surface.key_bytes);
+        check(surface.format == host && surface.arrayed == arrayed && !surface.target);
+        reject("invalid_indexed_writeback", [&] { indexed_writeback(surface,expected); });
+        reject("missing_range", [&] { indexed_texture(desc,truncated); });
+        for (unsigned i : {3u,4u,5u,6u,7u}) {
+            auto bad = desc;
+            bad[i] ^= 1;
+            reject("unsupported_indexed_texture", [&] { indexed_texture(bad,memory); });
+        }
+    };
+    test(56,0x90100fac,IndexedSurfaceFormat::rgba8_unorm,false);
+    test(130,0x90100f2e,IndexedSurfaceFormat::bgra8_srgb,false);
+    test(50,0xd0100fac,IndexedSurfaceFormat::rgb10a2_unorm,true);
+    // Equal storage size cannot authorize a different channel order or dimension.
+    for (const auto& bad : {sampled(width,height,56,0x90100f2e),
+                            sampled(width,height,130,0x90100fac),
+                            sampled(width,height,50,0x90100fac),
+                            sampled(width,height,56,0xd0100fac)})
+        reject("unsupported_indexed_texture", [&] { indexed_texture(bad,memory); });
+}
+
+void rg16_sampled_and_target() {
+    constexpr Word width = 192, height = 11;
+    const auto desc = sampled(width,height,29,0x91b0022c);
+    std::vector<uint8_t> src(2*65536,0xa3), dst(width*height*4,0x7f);
+    // R_X equation 27: x=8 selects bit 8, y=8 selects bits 8 and 12.
+    // Their shared XOR term cancels at (8,8). x=128 begins a new block.
+    src[256] = 1;
+    src[4352] = 2;
+    src[4096] = 3;
+    src[65536] = 4;
+    const std::array memory{Snapshot{source,src},Snapshot{dest,dst}};
+    const auto step = draw(desc,width,height,false,0,keys,0,0x40714);
+    const auto texture = indexed_texture(step,memory);
+    check(texture.format == IndexedSurfaceFormat::rg16_float && !texture.arrayed && !texture.target);
+    check(texture.bytes == src.size() && !texture.key_bytes && texture.linear.size() == dst.size());
+    check(texture.linear[8*4] == 1 && texture.linear[8*width*4] == 2 &&
+          texture.linear[(8*width+8)*4] == 3 && texture.linear[128*4] == 4);
+    const auto target = indexed_target(step,memory);
+    check(target.target && !target.arrayed && target.format == IndexedSurfaceFormat::rg16_float);
+    check(target.width == width && target.height == height && target.linear == dst && !target.key_bytes);
+    const auto writes = indexed_writeback(target,texture.linear);
+    check(writes.size() == 1 && writes[0].address == dest && writes[0].bytes == texture.linear);
+    check(dst[8*4] == 0x7f);
+    reject("missing_range", [&] { indexed_texture(step,std::span(memory).last(1)); });
+    reject("missing_range", [&] { indexed_target(step,std::span(memory).first(1)); });
+    reject("unsupported_indexed_texture", [&] { indexed_texture(sampled(width,height,29,0x91b0022d),memory); });
+    reject("unsupported_tiled_image", [&] { indexed_texture(sampled(width,height,27,0x91b0022c),memory); });
+    auto bad = desc;
+    bad[6] = 1;
+    reject("unsupported_tiled_image", [&] { indexed_texture(bad,memory); });
+    reject("unsupported_indexed_target", [&] { indexed_target(draw({},width,height,false,0x40714),memory); });
+    reject("unsupported_indexed_target", [&] { indexed_target(draw({},width,height,false,0,keys,0,0x40715),memory); });
+    reject("invalid_linear_data_extent", [&] { indexed_target(draw({},width-1,height,false,0,keys,0,0x40714),memory); });
 }
 
 void tiled_bgra_roundtrip() {
@@ -134,6 +220,7 @@ void packed_roundtrip() {
     const auto target = indexed_target(step, memory);
     const auto texture = indexed_texture(step, memory);
     check(target.linear == texture.linear && indexed_surfaces_overlap(texture, target));
+    check(!target.arrayed && !texture.arrayed);
     check(target.format == IndexedSurfaceFormat::rgb10a2_unorm && target.key_address == keys);
     check(target.linear[0] == 1 && target.linear[4] == 1 && target.linear[8*4] == 2 &&
           target.linear[128*4] == 3);
@@ -156,6 +243,8 @@ void packed_roundtrip() {
 }
 int main() {
     standard_to_linear();
+    sampled_256();
+    rg16_sampled_and_target();
     tiled_bgra_roundtrip();
     packed_roundtrip();
 }

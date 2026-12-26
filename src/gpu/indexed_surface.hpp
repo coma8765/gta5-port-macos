@@ -2,12 +2,13 @@
 
 #include "gpu/dcc.hpp"
 #include "gpu/guest_surface_write.hpp"
+#include "gpu/indexed_sampled.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/shader/graphics_users.hpp"
 #include "gpu/submission.hpp"
 
 namespace ps5::gpu {
-enum class IndexedSurfaceFormat { bgra8_unorm, rgb10a2_unorm };
+enum class IndexedSurfaceFormat { bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float };
 
 struct IndexedTiledBgraTarget {
     TiledSurface color;
@@ -69,6 +70,7 @@ public:
     const Address key_address;
     const std::size_t key_bytes;
     const bool target;
+    const bool arrayed = false;
     std::vector<uint8_t> linear;
 
 private:
@@ -77,20 +79,38 @@ private:
     std::optional<DccLayout> dcc;
     std::vector<uint8_t> native;
 
-    IndexedSurface(LinearColor layout, std::span<const Snapshot> memory)
+    IndexedSurface(LinearColor layout, std::span<const Snapshot> memory,
+                   IndexedSurfaceFormat kind = IndexedSurfaceFormat::bgra8_unorm)
         : address(layout.address), width(layout.width), height(layout.height),
-          format(IndexedSurfaceFormat::bgra8_unorm), bytes(layout.bytes),
+          format(kind), bytes(layout.bytes),
           key_address(0), key_bytes(0), target(true) {
         const auto data = resource_range(address, bytes, memory);
         linear.assign(data.begin(), data.end());
     }
 
+    IndexedSurface(Standard256View layout, std::span<const Snapshot> memory)
+        : address(layout.address), width(layout.width), height(layout.height),
+          format(layout.format == Standard256Format::rgba8 ? IndexedSurfaceFormat::rgba8_unorm :
+                 layout.format == Standard256Format::bgra8_srgb ? IndexedSurfaceFormat::bgra8_srgb :
+                 IndexedSurfaceFormat::rgb10a2_unorm), bytes(layout.bytes),
+          key_address(0), key_bytes(0), target(false),
+          arrayed(layout.format == Standard256Format::rgb10a2_array) {
+        // TextureDetile.comp standardOffset, four-byte elements. The low
+        // eight address bits select one texel within an 8x8 tile.
+        detile(resource_range(address, bytes, memory), [&](Word x, Word y) {
+            const auto block = std::size_t(y / 8) * ((width + 7) / 8) + x / 8;
+            return block * 256 + (x & 3)*4 + (y & 7)*16 + (x & 4)*32;
+        });
+    }
+
     IndexedSurface(TiledSurface layout, std::span<const Snapshot> memory)
         : address(layout.address), width(layout.width), height(layout.height),
-          format(IndexedSurfaceFormat::bgra8_unorm), bytes(layout.size),
+          format(layout.format == TiledPixelFormat::rg16_float ? IndexedSurfaceFormat::rg16_float :
+                 IndexedSurfaceFormat::bgra8_unorm), bytes(layout.size),
           key_address(0), key_bytes(0), target(false) {
         const auto data = resource_range(address, bytes, memory);
         detile(data, [&](Word x, Word y) {
+            if (format == IndexedSurfaceFormat::rg16_float) return guest_surface_offset(layout, x, y);
             return indexed_surface_detail::standard_offset(width, x, y);
         });
     }
@@ -145,6 +165,8 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (slot >= 8) throw Error{"invalid_indexed_target_slot", 0};
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c + 15 * slot);
+    if (info == 0x40714 && get(0x3b8 + slot) == 0x4dc00000)
+        return {linear_rg16_target_from_cx(get, slot), memory, IndexedSurfaceFormat::rg16_float};
     if (info == 0x8828 && get(0x3b8 + slot) == 0x4dc00000)
         return {linear_bgra_target_from_cx(get, slot), memory};
     if (info == 0x8828 || info == 0xa828) return {indexed_tiled_bgra_target_from_cx(get, slot), memory};
@@ -157,6 +179,8 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
 
 inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const Snapshot> memory) {
     if (d[3] == 0x91b00fac) return {dcc_sampled_layout(d), memory};
+    if (const auto view = standard_256_view(d)) return {*view, memory};
+    if (d[3] == 0x91b0022c) return {tiled_image_geometry(d, TiledFormatPolicy::compiled), memory};
     if ((d[1] & ~0xc00000ffu) != (56u << 20) || (d[2] & ~0x0fffcfffu) ||
         d[3] != 0x90900f2e || d[4] || d[5] != 0x700000 || d[6] || d[7])
         throw Error{"unsupported_indexed_texture", 0};

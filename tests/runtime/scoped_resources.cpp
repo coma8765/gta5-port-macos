@@ -251,6 +251,23 @@ int main() try {
         verify(meta+16, 16, uint8_t(stream));
         std::swap(indexed, second);
         {
+            constexpr auto data = uniform+8192;
+            write(data, std::array<uint32_t,6>{1,2,3,4,5,6});
+            auto typed = [&](uint32_t count, uint32_t stride) {
+                auto input = make({0xc0027600,0xc8,(code+256)>>8,0,
+                               0xc0057600,0x8b,count<<1,data,stride<<16,3,0x4022c,
+                               0xc0012600,meta+32,0, 0xc0002a00,1, 0xc0033500,3,0,3,0});
+                const auto ranges = capture_resources(*engine,mappings,input,shaders);
+                check(ranges.missing.empty() && ranges.overflow.empty());
+                const auto it = std::ranges::find(input.resources,data,&gpu::Resource::address);
+                if (it == input.resources.end()) return false;
+                check(it->bytes.size() == 24 && it->bytes.front() == 1 && it->bytes[20] == 6);
+                return true;
+            };
+            check(typed(4,8));
+            check(!typed(3,8) && !typed(4,4));
+        }
+        {
             // A previous program left a typed descriptor beyond the current
             // eight user words. Neither half is an independent pointer.
             auto prefix = indexed.commands.words;

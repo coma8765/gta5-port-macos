@@ -48,9 +48,40 @@ void reject(const IndexedDrawStep& step, std::string_view why) {
     }
     throw std::runtime_error("accepted unsupported indexed state");
 }
+
+void rg16_mask() {
+    auto cx = context(256,false);
+    cx[0x8e] = 3;
+    cx[0x8f] = 3;
+    reject(draw(cx), "unsupported_color_mask"); // No CB_COLOR0_INFO.
+    for (Word info : {0x8828u,0x40730u,0x40715u}) {
+        cx[0x31c] = info;
+        reject(draw(cx), "unsupported_color_mask");
+    }
+    cx[0x31c] = 0x40714;
+    for (Word shader : {3u,0xfffff3u,15u}) {
+        cx[0x8f] = shader;
+        const auto state = indexed_raster(draw(cx),256,256);
+        check(state.write_mask == 3 && !state.cull_back);
+    }
+    for (Word shader : {0u,1u,0xfffff2u}) {
+        cx[0x8f] = shader;
+        reject(draw(cx), "unsupported_color_mask");
+    }
+    cx[0x8f] = 3;
+    for (Word mask : {1u,2u,7u,0x33u}) {
+        cx[0x8e] = mask;
+        reject(draw(cx), "unsupported_color_mask");
+    }
+    cx[0x8e] = 15;
+    check(indexed_raster(draw(cx),256,256).write_mask == 3);
+    cx[0x31c] = 0x8828;
+    reject(draw(cx), "unsupported_color_mask");
+}
 }
 
 int main() {
+    rg16_mask();
     for (Word size : {1024u, 256u}) {
         const bool cull = size == 256;
         const auto state = indexed_raster(draw(context(size,cull)), size, size);

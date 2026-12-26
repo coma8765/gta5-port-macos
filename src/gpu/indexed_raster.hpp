@@ -40,7 +40,8 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     expect(0xa202, 0xcc0010, "unsupported_color_control");
     const auto mask = require(0xa08e);
     // State.cpp ColorWriteMask: exports to disabled targets cannot write.
-    if (mask != 15 || (require(0xa08f) & 15) != 15)
+    const Word channels = read(0xa31c) == 0x40714 ? 3 : 15;
+    if ((mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
         throw Error{"unsupported_color_mask", at};
     const auto blend = decode_blend_equations(require(0xa1e0), at);
     // Straight-alpha RGB with separate coverage accumulation. Keep both
@@ -88,6 +89,6 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     RasterState raster{ox-sx, oy+sy, 2*sx, -2*sy, left, top, right-left, bottom-top,
                        BlendMode::disabled, draw.indices.count, 0, PrimitiveTopology::triangle_list, blend};
     validate_raster(raster, width, height, at, FramePolicy::generic);
-    return {raster, mask, bool(mode & 2), bool(mode & 4)};
+    return {raster, mask & channels, bool(mode & 2), bool(mode & 4)};
 }
 }

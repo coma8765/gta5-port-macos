@@ -2,10 +2,12 @@
 
 #include "gpu/buffer_view.hpp"
 #include "gpu/compiled_draw.hpp"
+#include "gpu/indexed_user_data.hpp"
 #include "gpu/shader/graphics_users.hpp"
 
 #include <array>
 #include <cstring>
+#include <utility>
 
 namespace ps5::gpu {
 // Buffer views borrow the validated snapshots in descriptor-array order.
@@ -18,9 +20,12 @@ struct IndexedStageResources {
 };
 
 // The caller verifies the compiled module against its captured program and
-// reflected Metal ABI. This adapter handles direct, read-only stage users.
+// reflected Metal ABI. Optional pixel metadata must belong to that registered
+// program. Derived samplers require separate proof from the bound shader.
 inline IndexedStageResources resolve_indexed_stage_resources(
-        const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> snapshots) {
+        const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> snapshots,
+        const IndexedPixelLayout* layout = nullptr,
+        std::span<const std::array<Word,4>> derived_samplers = {}) {
     const auto at = draw.indices.draw_offset;
     auto require = [at](bool valid, const char* reason) {
         if (!valid) throw Error{reason, at, 0, 0, "resource"};
@@ -36,9 +41,10 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             "indexed_stage_entry_mismatch");
 
     const auto users = graphics_users(draw, vertex);
-    const CompiledBinding *storage = nullptr, *images = nullptr, *samplers = nullptr;
+    require(!vertex || (!layout && derived_samplers.empty()), "unsupported_indexed_stage_abi");
+    const CompiledBinding *storage = nullptr, *images = nullptr, *array_image = nullptr, *samplers = nullptr;
     for (const auto& b : module.bindings) {
-        require(!b.descriptor_set && b.count && b.count <= users.words.size() / 4,
+        require(!b.descriptor_set && b.count && b.count <= (layout ? 8 : users.words.size() / 4),
                 "invalid_indexed_binding_count");
         if (b.role == CompiledBindingRole::guest_buffers) {
             require(!storage && b.kind == CompiledBindingKind::storage_buffer &&
@@ -51,10 +57,13 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             require(!vertex && b.buffer_extent.empty() && b.buffer_read_bound.empty() &&
                     b.buffer_written.empty() && b.buffer_atomic.empty(), "unsupported_indexed_binding");
             if (b.role == CompiledBindingRole::guest_images) {
-                require(!images && b.kind == CompiledBindingKind::sampled_image && b.binding == 68 &&
-                        b.image_shape == 1 && b.guest_descriptor.size() == b.count * 8 &&
+                const bool array = b.binding == 69;
+                auto& binding = array ? array_image : images;
+                require(!binding && b.kind == CompiledBindingKind::sampled_image &&
+                        (array ? b.count == 1 && b.image_shape == 2 : b.binding == 68 && b.image_shape == 1) &&
+                        b.guest_descriptor.size() == b.count * 8 &&
                         b.image_samplers.size() == b.count, "invalid_indexed_image_layout");
-                images = &b;
+                binding = &b;
             } else {
                 require(!samplers && b.role == CompiledBindingRole::guest_samplers &&
                         b.kind == CompiledBindingKind::sampler && b.binding == 122 &&
@@ -64,7 +73,18 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             }
         }
     }
-    require(bool(images) == bool(samplers), "missing_indexed_sampling_pair");
+    require(!samplers || images || array_image, "missing_indexed_sampling_pair");
+    // ResourceTracker::AddSampler reuses a source across sample sites.
+    // Equal constants prove one reflected sampler, even if used repeatedly.
+    std::array<std::array<Word,4>,8> derived{};
+    size_t derived_count = 0;
+    for (const auto& value : derived_samplers) {
+        const auto end = derived.begin() + derived_count;
+        if (std::find(derived.begin(),end,value) != end) continue;
+        require(samplers && derived_count < samplers->count && derived_count < derived.size(),
+                "invalid_indexed_sampler_layout");
+        derived[derived_count++] = value;
+    }
 
     // AnyPS5 7251c7a8 BindingAllocator and EmitMemoryOffsets: sorted active
     // user dwords followed by one byte offset per buffer, padded to a word.
@@ -75,7 +95,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             module.memory_offset_dword == slots.size() && module.shader_data_dwords == slots.size() + tail &&
             module.push_constants.size() == module.shader_data_dwords * 4 &&
             module.push_constants.size() <= (vertex ? 124u : 128u), "invalid_indexed_push_layout");
-    std::array<bool, 32> available{};
+    std::array<bool, 32+128> available{};
     for (size_t i = 0; i < slots.size(); ++i) {
         const auto slot = slots[i];
         require(slot < users.words.size() && (!i || slots[i-1] < slot) &&
@@ -85,6 +105,47 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     }
     for (size_t i = 4 * slots.size(); i < module.push_constants.size(); ++i)
         require(!module.push_constants[i], "unsupported_indexed_memory_offset");
+
+    // Direct shader words and the relocated extended table occupy separate
+    // banks. An extended descriptor may only start at a declared Sharp slot.
+    using Role = CompiledBindingRole;
+    std::array<Word,32+128> words{};
+    std::ranges::copy(users.words,words.begin());
+    std::array<std::optional<Role>,32+128> declared{};
+    if (layout) {
+        const auto p = layout->pointer;
+        require(p < 31 && p+2 <= users.words.size() && available[p] && available[p+1] &&
+                layout->words && layout->words <= 128, "invalid_indexed_pixel_layout");
+        std::array<bool,32+128> occupied{};
+        occupied[p] = occupied[p+1] = true;
+        auto mark = [&](const auto& offsets, Role role, bool extended) {
+            const size_t count = extended ? layout->words : users.words.size();
+            const size_t width = role == Role::guest_images ? 8 : 4;
+            for (Word offset : offsets) {
+                require(offset <= count && width <= count-offset, "invalid_indexed_pixel_layout");
+                const size_t first = (extended ? 32 : 0) + offset;
+                for (size_t i = first; i < first+width; ++i)
+                    require(!std::exchange(occupied[i],true), "invalid_indexed_pixel_layout");
+                declared[first] = role;
+            }
+        };
+        mark(layout->direct_images,Role::guest_images,false);
+        mark(layout->direct_buffers,Role::guest_buffers,false);
+        mark(layout->direct_samplers,Role::guest_samplers,false);
+        mark(layout->images,Role::guest_images,true);
+        mark(layout->buffers,Role::guest_buffers,true);
+        mark(layout->samplers,Role::guest_samplers,true);
+        const Address address = words[p] | (Address(words[p+1]) << 32);
+        require(address && !(address % 4), "invalid_indexed_pixel_pointer");
+        try {
+            const auto bytes = resource_range(address, layout->words*4, snapshots);
+            std::memcpy(words.data()+32, bytes.data(), bytes.size());
+        } catch (Error& error) {
+            error.offset = at;
+            throw;
+        }
+        std::fill_n(available.begin()+32,layout->words,true);
+    }
 
     // Never search unrelated captured bytes or the other stage's bank for
     // matching descriptors. Scalar float4 loads omit the control word in
@@ -96,22 +157,41 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             require(value[1] >> 16 == 16, "invalid_indexed_scalar_stride");
             value[3] = 0x4dfac;
         }
-        for (size_t i = 0; i + N <= users.words.size(); i += 4) {
-            if (!std::equal(value.begin(), value.end(), users.words.begin() + i) ||
+        const size_t end = layout ? 32 + layout->words : users.words.size();
+        for (size_t i = 0; i + N <= end; i += layout ? 1 : 4) {
+            if (layout && declared[i] != b.role) continue;
+            if (!std::equal(value.begin(), value.end(), words.begin() + i) ||
                 !std::all_of(available.begin() + i, available.begin() + i + N, [](bool x) { return x; })) continue;
             std::fill_n(available.begin() + i, N, false);
             return value;
+        }
+        if constexpr (N == 4) {
+            if (b.role == Role::guest_samplers)
+                for (size_t i = 0; i < derived_count; ++i)
+                    if (derived[i] == value) {
+                        derived[i] = derived[--derived_count];
+                        return value;
+                    }
         }
         throw Error{"indexed_descriptor_mismatch", at, 0, N * 4, "resource"};
     };
 
     IndexedStageResources result;
-    if (images) {
-        for (Word i = 0; i < images->count; ++i) {
-            const auto mask = images->image_samplers[i];
-            require(mask && !(mask >> samplers->count), "invalid_indexed_image_sampler");
-            result.images.push_back(descriptor.template operator()<8>(*images, i));
+    // AnyPS5 DescriptorBindingBuilder::Prepare emits one sampler mask for
+    // each image. A declared fetch-only 2D image consumes no sampler.
+    for (const auto* binding : {images, array_image}) {
+        if (!binding) continue;
+        for (Word i = 0; i < binding->count; ++i) {
+            const auto mask = binding->image_samplers[i];
+            require(samplers || !mask, "missing_indexed_sampling_pair");
+            require(mask ? !(mask >> samplers->count) : layout && binding == images,
+                    "invalid_indexed_image_sampler");
+            const auto image = descriptor.template operator()<8>(*binding, i);
+            require((image[3] >> 28) == (binding == array_image ? 13u : 9u), "invalid_indexed_image_layout");
+            result.images.push_back(image);
         }
+    }
+    if (samplers) {
         for (Word i = 0; i < samplers->count; ++i)
             result.samplers.push_back(descriptor.template operator()<4>(*samplers, i));
     }
