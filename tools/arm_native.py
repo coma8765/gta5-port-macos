@@ -384,9 +384,13 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--graph-stack-ranges', action='store_true',
+                     help='try shared stack ranges across a graph (requires --graph-trace)')
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.graph_stack_ranges and not args.graph_trace:
+        cli.error('--graph-stack-ranges requires --graph-trace')
     if args.blocks < 1 or bool(args.raw) != (args.base is not None):
         cli.error('positive block count required, --base is for raw input only')
     if args.raw:
@@ -424,7 +428,7 @@ def main():
             for pc in warm:
                 print(f'  {literal(pc)},', file=f)
             print('};', file=f)
-        for line in emit(blocks, spans, observed, regions, graphs, stack=True):
+        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
