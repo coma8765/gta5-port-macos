@@ -9,6 +9,32 @@ void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+// Match the indexed Metal linkage contract. The vertex shader exports two
+// ordinary parameters. The rasterizer alone supplies the third input.
+void test_native_barycentric(id<MTLDevice> device) {
+    auto source = @"#include <metal_stdlib>\n"
+                   "using namespace metal;\n"
+                   "struct V { float4 pos [[position]]; float4 a [[user(locn0)]]; float4 b [[user(locn1)]]; };\n"
+                   "struct F { float4 a [[user(locn0)]]; float4 b [[user(locn1)]];"
+                   " float3 weights [[barycentric_coord, center_perspective]]; };\n"
+                   "vertex V triangle_vs(uint i [[vertex_id]]) {"
+                   " float2 xy = float2(i == 1 ? 1 : -1, i == 2 ? 1 : -1);"
+                   " return V{float4(xy,0,1),float4(xy,1,0),float4(xy.yx,0,1)};"
+                   "}\n"
+                   "fragment float4 triangle_fs(F f [[stage_in]]) {"
+                   " return f.a * f.weights.y + f.b * f.weights.z;"
+                   "}";
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:source options:nil error:&error];
+    check(library != nil, error.localizedDescription.UTF8String ?: "native barycentric library failed");
+    auto descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.vertexFunction = native_metal::resolve(device, library, @"triangle_vs", MTLFunctionTypeVertex);
+    descriptor.fragmentFunction = native_metal::resolve(device, library, @"triangle_fs", MTLFunctionTypeFragment);
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    auto pipeline = native_metal::pipeline(device, descriptor, nullptr, &error);
+    check(pipeline != nil, error.localizedDescription.UTF8String ?: "native barycentric link failed");
+}
+
 void test_stages(id<MTLDevice> device) {
     auto source = @"#include <metal_stdlib>\n"
                    "using namespace metal;\n"
@@ -48,6 +74,10 @@ int main() {
         if (!device) return 77;
         try {
             test_stages(device);
+            if (@available(macOS 15, *)) {
+                if (device.hasUnifiedMemory && device.supportsShaderBarycentricCoordinates)
+                    test_native_barycentric(device);
+            }
         } catch (const std::exception& e) {
             std::cerr << e.what() << '\n';
             return 1;
