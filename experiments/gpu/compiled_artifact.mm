@@ -14,6 +14,7 @@
 #include "gpu/indexed_streams.hpp"
 #include "gpu/indexed_surface.hpp"
 #include "gpu/indexed_bc7.hpp"
+#include "gpu/indexed_mip.hpp"
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_unorm_array.hpp"
@@ -2892,7 +2893,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             fail("changed_indexed_shader");
     std::optional<IndexedPixelLayout> layout;
     std::vector<std::array<Word,4>> constants;
-    if (!vertex && !mesh) {
+    if (!mesh) {
         // bind_indexed_program checked the relocated user section. A
         // declared extension cannot fall back to direct descriptor search.
         Address user{};
@@ -2900,17 +2901,18 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         if (user) {
             const auto offset = user - program.header_address;
             if (program.header[offset+40] || program.header[offset+41]) {
-                layout = indexed_pixel_layout(program.header_address,program.header);
-                if (!layout) fail("invalid_indexed_pixel_layout");
-                const auto users = graphics_users(draw,false);
-                if (layout->pointer+2 > users.words.size()) fail("invalid_indexed_pixel_pointer");
+                layout = vertex ? indexed_vertex_layout(program.header_address,program.header) :
+                                  indexed_pixel_layout(program.header_address,program.header);
+                if (!layout) fail(vertex ? "invalid_indexed_vertex_layout" : "invalid_indexed_pixel_layout");
+                const auto users = graphics_users(draw,vertex);
+                if (layout->pointer+2 > users.words.size()) fail(vertex ? "invalid_indexed_vertex_pointer" : "invalid_indexed_pixel_pointer");
                 const Address base = users.words[layout->pointer] |
                     (Address(users.words[layout->pointer+1]) << 32);
                 std::vector<Snapshot> initial;
                 for (const auto& r : capture.resources) initial.push_back({r.address,r.bytes});
                 const auto size = layout->words*4;
                 if (!std::ranges::equal(resource_range(base,size,initial),resource_range(base,size,memory)))
-                    fail("changed_indexed_pixel_table");
+                    fail(vertex ? "changed_indexed_vertex_table" : "changed_indexed_pixel_table");
                 constants = indexed_sampler_constants(program.instructions());
             }
         }
@@ -2949,7 +2951,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             slots.shader_data = data->guest_descriptor;
             slots.storage_base = 0;
             slots.shader_data_index = Word(result.resources.buffers.size());
-        } else if (!vertex && !module.bindings.empty() && abi[@"push_constant"] == NSNull.null &&
+        } else if ((!vertex || layout) && !module.bindings.empty() && abi[@"push_constant"] == NSNull.null &&
                    abi[@"buffer_size_table_index"] == NSNull.null &&
                    std::ranges::all_of(module.bindings, [](const auto& binding) {
                        return binding.kind == CompiledBindingKind::sampled_image ||
@@ -2973,7 +2975,16 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         std::set<Word> consumed;
         std::array<bool,128> used_textures{};
         std::array<Word,4> image_base{};
-        auto image_group = [](Word slot) { return slot == 75 ? 3 : slot == 72 ? 2 : slot == 69 ? 1 : 0; };
+        const Word base = vertex ? 0 : 65;
+        auto image_group = [base](Word slot) {
+            switch (slot-base) {
+            case 3: return 0;
+            case 4: return 1;
+            case 7: return 2;
+            case 10: return 3;
+            default: fail("indexed_texture_binding");
+            }
+        };
         for (id item in array(abi[@"resources"],16)) {
             auto b = object(item);
             const auto slot = word(b[@"binding"]);
@@ -2991,8 +3002,8 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 if (index != (shader_data ? slots.shader_data_index : slots.storage_base))
                     fail("indexed_translation_slot");
             } else if (it->kind == CompiledBindingKind::sampled_image) {
-                NSString* shape = slot == 72 ? @"3d" : slot == 69 ? @"2d_array" : @"2d";
-                NSString* scalar = slot == 75 ? @"uint" : @"float";
+                NSString* shape = slot == base+7 ? @"3d" : slot == base+4 ? @"2d_array" : @"2d";
+                NSString* scalar = slot == base+10 ? @"uint" : @"float";
                 if (![shape isEqual:b[@"shape"]] || ![scalar isEqual:b[@"sample_scalar"]] ||
                     index >= used_textures.size() || it->count > used_textures.size()-index)
                     fail("indexed_texture_slot");
@@ -3004,13 +3015,13 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 result.sampler_base = index;
             }
         }
-        for (Word slot : {68u,69u,72u,75u}) {
+        for (Word slot : {base+3,base+4,base+7,base+10}) {
             auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
             if (it == module.bindings.end()) continue;
             for (Word i=0; i<it->count; ++i) {
                 result.texture_slots.push_back(image_base[image_group(slot)]+i);
                 result.sampler_masks.push_back(it->image_samplers[i]);
-                result.unsigned_textures.push_back(slot == 75);
+                result.unsigned_textures.push_back(slot == base+10);
             }
         }
     }
@@ -3121,6 +3132,30 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                 withBytes:bytes.data()+slice*layer bytesPerRow:row bytesPerImage:slice];
         return texture;
     };
+    if (indexed_mip_control(d[3])) {
+        const auto layout = indexed_mip_layout(d);
+        const auto raw = resource_range(layout.address,layout.bytes,memory);
+        const bool bgra = layout.format == IndexedMipFormat::bgra8_unorm;
+        if (!bgra && !device.supportsBCTextureCompression) fail("unsupported_indexed_bc_device");
+        const auto format = bgra ? MTLPixelFormatBGRA8Unorm :
+            layout.format == IndexedMipFormat::bc5_unorm ? MTLPixelFormatBC5_RGUnorm :
+                                                           MTLPixelFormatBC7_RGBAUnorm_sRGB;
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+            width:layout.width height:layout.height mipmapped:YES];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture || texture.mipmapLevelCount != layout.levels) fail("indexed_mip_allocation");
+        for (Word i=0; i<layout.levels; ++i) {
+            const auto data = indexed_mip_level(layout,raw,i);
+            const Word width = std::max(1u,layout.width >> i), height = std::max(1u,layout.height >> i);
+            const size_t row = bgra ? width*4 : ((width+3)/4)*16;
+            [texture replaceRegion:MTLRegionMake2D(0,0,width,height)
+                      mipmapLevel:i withBytes:data.data() bytesPerRow:row];
+        }
+        mipmapped = true;
+        return texture;
+    }
     if (indexed_unorm_array_control(d[3])) {
         const auto a = indexed_unorm_array(d,memory);
         const auto format = a.texel_bytes == 1 ? MTLPixelFormatR8Unorm :
@@ -3208,6 +3243,50 @@ static id<MTLTexture> inactive_sampled_2d(id<MTLDevice> device) {
 
 namespace {
 #include "indexed_geometry_uma.inc"
+
+void bind_indexed_images(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
+                         const IndexedStage& stage, std::span<const Snapshot> memory, bool vertex) {
+    if (stage.resources.images.size() != stage.texture_slots.size() ||
+        stage.resources.samplers.size() > indexed_sampler_limit)
+        fail("indexed_resource_count");
+    std::vector<id<MTLTexture>> textures;
+    std::vector<id<MTLSamplerState>> samplers;
+    std::array<std::optional<bool>,indexed_sampler_limit> mip_usage{};
+    for (size_t i=0; i<stage.resources.images.size(); ++i) {
+        bool mipmapped = false;
+        if (!stage.input.image_active.empty() && !stage.input.image_active[i]) {
+            textures.push_back(inactive_sampled_2d(device));
+            continue;
+        }
+        const auto& d = stage.resources.images[i];
+        auto texture = indexed_sampled_uma(device,d,memory,mipmapped);
+        if (!texture || (texture.pixelFormat == MTLPixelFormatR8Uint) != stage.unsigned_textures[i] ||
+            (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
+            fail("indexed_texture_shape");
+        textures.push_back(texture);
+        for (size_t j=0; j<stage.resources.samplers.size(); ++j) {
+            if (!(stage.sampler_masks[i] & (uint64_t{1} << j))) continue;
+            if (mip_usage[j] && *mip_usage[j] != mipmapped) fail("indexed_mixed_mip_usage");
+            mip_usage[j] = mipmapped;
+        }
+    }
+    for (size_t j=0; j<stage.resources.samplers.size(); ++j) {
+        const bool active = stage.input.sampler_active.empty() || stage.input.sampler_active[j];
+        if (active != mip_usage[j].has_value()) fail("indexed_unused_sampler");
+        auto sampler = active ? indexed_sampler(device,stage.resources.samplers[j],*mip_usage[j]) :
+            [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+        if (!sampler) fail("indexed_sampler_allocation");
+        samplers.push_back(sampler);
+    }
+    for (size_t i=0; i<textures.size(); ++i) {
+        if (vertex) [encoder setVertexTexture:textures[i] atIndex:stage.texture_slots[i]];
+        else [encoder setFragmentTexture:textures[i] atIndex:stage.texture_slots[i]];
+    }
+    for (size_t i=0; i<samplers.size(); ++i) {
+        if (vertex) [encoder setVertexSamplerState:samplers[i] atIndex:stage.sampler_base+i];
+        else [encoder setFragmentSamplerState:samplers[i] atIndex:stage.sampler_base+i];
+    }
+}
 
 IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::span<const uint8_t> original,
         std::span<const IndexedBatchItem> items, std::span<const Snapshot> current, const char* path,
@@ -3311,8 +3390,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             for (const auto* input : {&vs.input,&ps.input})
                 if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)
                     fail("indexed_vertex_bounds_mismatch");
-            if (fetch.streams.size() > 16 || ps.resources.images.size() != ps.texture_slots.size() ||
-                ps.resources.samplers.size() > indexed_sampler_limit)
+            if (fetch.streams.size() > 16)
                 fail("indexed_resource_count");
             std::optional<std::array<IndexedRaster,2>> pair_state;
             if (dual) pair_state = indexed_dual_raster(draw,indexed_dual_targets(draw,current));
@@ -3321,35 +3399,6 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             const auto state = mrt ? IndexedRaster{mrt->raster,15,mrt->cull_back,mrt->front_clockwise} :
                 mesh ? indexed_mesh_raster(draw,layered.plan.width,layered.plan.height) :
                 dual ? pair_state->front() : indexed_raster(draw,surface->width,surface->height);
-            std::vector<id<MTLTexture>> textures;
-            std::vector<id<MTLSamplerState>> samplers;
-            std::array<std::optional<bool>,indexed_sampler_limit> mip_usage{};
-            for (size_t i=0; i<ps.resources.images.size(); ++i) {
-                bool mipmapped = false;
-                if (!ps.input.image_active.empty() && !ps.input.image_active[i]) {
-                    textures.push_back(inactive_sampled_2d(device));
-                    continue;
-                }
-                const auto& d = ps.resources.images[i];
-                auto texture = indexed_sampled_uma(device,d,memory,mipmapped);
-                if (!texture || (texture.pixelFormat == MTLPixelFormatR8Uint) != ps.unsigned_textures[i] ||
-                    (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
-                    fail("indexed_texture_shape");
-                textures.push_back(texture);
-                for (size_t j=0; j<ps.resources.samplers.size(); ++j) {
-                    if (!(ps.sampler_masks[i] & (uint64_t{1} << j))) continue;
-                    if (mip_usage[j] && *mip_usage[j] != mipmapped) fail("indexed_mixed_mip_usage");
-                    mip_usage[j] = mipmapped;
-                }
-            }
-            for (size_t j=0; j<ps.resources.samplers.size(); ++j) {
-                const bool active = ps.input.sampler_active.empty() || ps.input.sampler_active[j];
-                if (active != mip_usage[j].has_value()) fail("indexed_unused_sampler");
-                auto sampler = active ? indexed_sampler(device,ps.resources.samplers[j],*mip_usage[j]) :
-                    [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
-                if (!sampler) fail("indexed_sampler_allocation");
-                samplers.push_back(sampler);
-            }
             IndexedMeshDispatch grid{};
             DrawUpload index{};
             if (mesh) {
@@ -3411,17 +3460,15 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 if (!p.automatic) index = uploads.copy(device,fetch.indices,0);
                 if (!pipeline || (!p.automatic && !index.buffer)) fail("indexed_pipeline_setup");
                 [encoder setRenderPipelineState:pipeline];
-                if (!vs.input.module.push_constants.empty() || !vs.input.module.bindings.empty())
+                if (!vs.sampled_only && (!vs.input.module.push_constants.empty() || !vs.input.module.bindings.empty()))
                     bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
                 for (size_t i=0; i<streams.size(); ++i)
                     [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
             }
             if (!ps.sampled_only && (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty()))
                 bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
-            for (size_t i=0; i<textures.size(); ++i)
-                [encoder setFragmentTexture:textures[i] atIndex:ps.texture_slots[i]];
-            for (size_t i=0; i<samplers.size(); ++i)
-                [encoder setFragmentSamplerState:samplers[i] atIndex:ps.sampler_base+i];
+            if (!mesh) bind_indexed_images(device,encoder,vs,memory,true);
+            bind_indexed_images(device,encoder,ps,memory,false);
             const auto& r = state.raster;
             [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
             [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
