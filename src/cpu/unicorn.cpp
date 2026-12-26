@@ -712,6 +712,8 @@ private:
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
             case 0xda: case 0xde: case 0xea: case 0xee: return (op[prefix - 1] & 3) == 1; // VPMIN/MAXUB/SW
             case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
+            case 0xe7: return (op[prefix - 1] & 3) == 1; // VMOVNTDQ
+            case 0x2b: // VMOVNTPS/PD
             case 0x54: case 0x55: case 0x56:
                 return (op[prefix - 1] & 3) <= 1; // VAND, VANDN and VOR PS/PD
             case 0xe6: return (op[prefix - 1] & 3) == 2;

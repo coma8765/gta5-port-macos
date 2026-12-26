@@ -335,8 +335,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         ((pp == 1 && opcode == 0xdf) || (pp <= 1 && opcode == 0x55));
     const bool float_xor = map == 1 && pp <= 1 && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
+    // VMOVNTPS/PD and VMOVNTDQ are aligned, memory-only stores.
+    // The cache hint has no guest-visible data effect on this serialized
+    // backend. Publish through the same checked write as VMOVAPS.
+    const bool streaming_store = map == 1 &&
+        ((opcode == 0x2b && pp <= 1) || (opcode == 0xe7 && pp == 1));
+    if (streaming_store && direct) return {};
     const bool aligned_integer_move = map == 1 && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
-    const bool aligned_move = aligned_integer_move ||
+    const bool aligned_move = streaming_store || aligned_integer_move ||
         (map == 1 && pp <= 1 && (opcode == 0x28 || opcode == 0x29));
     const bool scalar_memory_move = map == 1 && !direct && !wide && pp >= 2 &&
         (opcode == 0x10 || opcode == 0x11);
@@ -516,7 +522,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (checked_move) {
         if (lhs) return {};
         if (scalar_memory_move) length = pp == 2 ? 4 : 8;
-        kind = opcode == 0x7f || opcode == 0x11 || opcode == 0x29 ? Kind::store : Kind::load;
+        kind = streaming_store || opcode == 0x7f || opcode == 0x11 || opcode == 0x29 ? Kind::store : Kind::load;
     } else if (unpack_low_ps) {
         kind = Kind::unpack_low;
     } else if (map == 1 && pp == 0 && opcode == 0x13 && !direct) {
@@ -782,8 +788,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto* d = op.data() + prefix + 2 + sib;
         if (displacement == 1) address += static_cast<int8_t>(*d);
         if (displacement == 4) address += std::bit_cast<int32_t>(std::array{d[0], d[1], d[2], d[3]});
-        if (aligned_move && address % length)
+        if (aligned_move && address % length) {
+            if (streaming_store)
+                return {0, address, opcode == 0xe7 ? "unaligned_vmovntdq" :
+                                    pp ? "unaligned_vmovntpd" : "unaligned_vmovntps"};
             return {0, address, aligned_integer_move ? "unaligned_vmovdqa" : "unaligned_vmovaps"};
+        }
         if (mask_move) {
             Vector mask{};
             const bool store = opcode & 2;
