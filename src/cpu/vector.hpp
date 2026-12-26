@@ -336,7 +336,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool move = aligned_move || (map == 1 &&
         (((pp == 0 || (wide && pp == 1)) && (opcode == 0x10 || opcode == 0x11)) ||
          (pp == 2 && (opcode == 0x6f || opcode == 0x7f))));
-    const bool checked_move = move && (wide || (sib && pp == 2));
+    // Unicorn can leave the old YMM high half after a VEX.128 load.
+    const bool checked_move = move && (wide || (sib && pp == 2) ||
+                                       (!direct && !pp && opcode == 0x10));
     const bool permute32 = map == 2 && pp == 1 && !w && wide && (opcode == 0x16 || opcode == 0x36);
     // Immediate VPERMQ and VPERMPD rearrange identical 64-bit lanes.
     const bool permute64 = map == 3 && pp == 1 && w && wide && (opcode == 0 || opcode == 1);

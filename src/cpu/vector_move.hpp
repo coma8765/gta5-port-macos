@@ -19,7 +19,46 @@ inline constexpr uint8_t loop[] = {
 };
 inline constexpr size_t width = sizeof(loop);
 
+// VMOVUPS [rcx-16] -> xmm0 -> [rcx], then step down one record.
+// All stores land above every subsequent source. Keep one full iteration
+// for ordinary execution before the branch exits or a poll becomes due.
+inline constexpr uint8_t backward[] = {
+    0xc5,0xf8,0x10,0x41,0xf0, 0xc5,0xf8,0x11,0x01,
+    0x48,0x83,0xc1,0xf0, 0x48,0x39,0xf9, 0x77,0xee
+};
+static_assert(sizeof(backward) <= width);
+
+inline bool shift_right(uc_engine* uc, auto& memory, uint64_t& remaining) {
+    uint64_t cursor{}, begin{};
+    uint32_t flags{};
+    if (uc_reg_read(uc,UC_X86_REG_RCX,&cursor) != UC_ERR_OK ||
+        uc_reg_read(uc,UC_X86_REG_RDI,&begin) != UC_ERR_OK ||
+        uc_reg_read(uc,UC_X86_REG_EFLAGS,&flags) != UC_ERR_OK ||
+        (flags & 0x40100) || cursor > INT64_MAX || cursor <= begin ||
+        (cursor-begin)%16) return true;
+
+    constexpr size_t instructions = 5;
+    const auto groups = std::min((cursor-begin)/16, ((remaining & 1023)+1)/instructions);
+    if (groups < 2 || !memory.ordinary_data(cursor-groups*16,groups*16+16,true)) return true;
+    const auto skipped = groups-1, bytes = skipped*16;
+    cursor -= bytes;
+    alignas(32) std::array<uint8_t,16*(1024/instructions)> storage;
+    auto snapshot = std::span(storage).first(bytes);
+    if (memory.read(cursor,snapshot) != CopyResult::ok) return true;
+    if (memory.write(cursor+16,snapshot) != CopyResult::ok) return false;
+
+    // CMP has a strictly positive signed result with no low-nibble borrow.
+    flags = (flags & ~0x8d5u) | (std::popcount(uint8_t(cursor-begin))%2 ? 0u : 4u);
+    alignas(32) std::array<uint8_t,32> ymm{};
+    std::memcpy(ymm.data(),storage.data(),16);
+    remaining -= skipped*instructions;
+    return uc_reg_write(uc,UC_X86_REG_YMM0,ymm.data()) == UC_ERR_OK &&
+           uc_reg_write(uc,UC_X86_REG_RCX,&cursor) == UC_ERR_OK &&
+           uc_reg_write(uc,UC_X86_REG_EFLAGS,&flags) == UC_ERR_OK;
+}
+
 inline bool batch(uc_engine* uc, auto& memory, const uint8_t* op, uint64_t& remaining) {
+    if (!std::memcmp(op,backward,sizeof(backward))) return shift_right(uc,memory,remaining);
     if (std::memcmp(op,loop,width)) return true;
     uint64_t cursor{}, count{};
     uint32_t flags{};

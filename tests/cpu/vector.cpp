@@ -3552,6 +3552,63 @@ std::vector<uint8_t> copy_kernel(bool scalar) {
     return body;
 }
 
+void scoped_backward_move() {
+    constexpr size_t count = 9, start = 37, bytes = count*16;
+    constexpr uint64_t begin = source+start, loop = code+4;
+    std::array<uint8_t,bytes+96> initial{};
+    for (size_t i=0; i<initial.size(); ++i) initial[i] = uint8_t(i*23 + i/7);
+    auto execute = [&](bool scoped, uint64_t budget, uint64_t stop) {
+        auto cpu = program({
+            0xc5,0xfc,0x10,0x02,      // seed YMM0, including the upper half
+            0xc5,0xf8,0x10,0x41,0xf0, // vmovups -16(%rcx),%xmm0
+            0xc5,0xf8,0x11,0x01,      // vmovups %xmm0,(%rcx)
+            0x48,0x83,0xc1,0xf0,      // addq $-16,%rcx
+            0x48,0x39,0xf9, 0x77,0xee,// cmpq %rdi,%rcx; ja -18
+            0x9c,0x58,                // pushfq, pop rax
+            0xc5,0xfc,0x11,0x02,0xcc // spill full YMM0 and trap
+        });
+        if (scoped) enable_scoped_vector_moves(*cpu);
+        cpu->map(source,page,6);
+        cpu->write(source,initial);
+        cpu->write(data,pattern(47));
+        const auto id = cpu->create({.rip=code,.rsp=data+page,.rdi=begin,.rdx=data,.rcx=begin+bytes});
+        auto result = run(*cpu,id,budget,stop);
+        auto expected = initial;
+        decltype(initial) actual{};
+        if (stop || budget <= 1+5*count) {
+            // Pause before the first store, after four iterations and a
+            // fifth store, or exactly at the final branch's fallthrough.
+            const size_t done = stop ? 0 : (budget-1)/5;
+            const size_t stores = done + (!stop && done<count);
+            const auto pc = stop ? stop : loop+(done==count ? 18 : 9);
+            check(result.reason == (stop ? Reason::stopped : Reason::budget) &&
+                  result.state.rip == pc && result.state.rcx == begin+bytes-16*done,
+                  "backward move crossed stop or budget");
+            const auto pos = start+bytes-16*stores;
+            std::copy_n(initial.begin()+pos,16*stores,expected.begin()+pos+16);
+            cpu->read(source,actual);
+            check(actual == expected, "backward move partial bytes");
+            result = run(*cpu,id,128);
+        }
+        const auto& r = result.state;
+        check(result.reason == Reason::service && result.trap_pc == loop+24 && r.rcx == begin &&
+              r.rdi == begin && (r.rax & 0x8d5) == 0x44, "backward move exit state");
+        std::copy_n(initial.begin()+start,bytes,expected.begin()+start+16);
+        cpu->read(source,actual);
+        check(actual == expected, "backward move data or sentinel");
+        Ymm xmm{};
+        std::copy_n(initial.begin()+start,16,xmm.begin());
+        const auto spill = read(*cpu,data);
+        check(spill == xmm, "backward move XMM value or upper clear");
+        return std::tuple{r.rax,r.rcx,actual,spill};
+    };
+    const auto ordinary = execute(false,128,0);
+    check(execute(true,128,0) == ordinary, "backward move disagrees with ordinary execution");
+    for (bool scoped : {false,true})
+        check(execute(scoped,128,loop+5) == ordinary && execute(scoped,1+4*5+2,0) == ordinary &&
+              execute(scoped,1+count*5,0) == ordinary, "backward move resume mismatch");
+}
+
 void scoped_vector_compaction() {
     constexpr size_t iterations = 9, start = 39, size = iterations*128;
     constexpr uint64_t cursor = source+start+64;
@@ -4137,6 +4194,7 @@ int main(int argc, char** argv) try {
     rewritten_operand(true);
     byte_runs();
     scoped_vector_compaction();
+    scoped_backward_move();
     for (unsigned budget : {29, 30, 45, 56, 1024, 2048, 2580, 2581})
         forward_loop(source, source + 3, budget);
     forward_loop(source, source + 512, 3000);
