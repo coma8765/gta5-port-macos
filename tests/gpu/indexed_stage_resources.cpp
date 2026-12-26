@@ -16,25 +16,33 @@ void check(bool condition) {
     if (!condition) throw std::runtime_error("indexed stage resource assertion");
 }
 
-IndexedDrawStep draw_for(const Words& users, bool vertex, bool mesh = false) {
+enum class Mesh { none, automatic_strip, indexed_list };
+
+IndexedDrawStep draw_for(const Words& users, bool vertex, Mesh mesh = Mesh::none) {
     Words words{0xc0027600, vertex ? 0xc8u : 8u, 0x4455, 0x64000000,
                 0xc0007600 | (Word(users.size()+1) << 16), vertex ? 0x8bu : 0x0bu,
                 users.size() == 32 ? 1u<<27 : Word(users.size() * 2)};
     words.insert(words.end(), users.begin(), users.end());
-    if (mesh) {
+    auto append_indices = [&] {
+        words.insert(words.end(), {0xc0002f00,1,0xc0012600,0x8000,0,0xc0001300,3,
+            0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+    };
+    if (mesh != Mesh::none) {
+        const bool indexed = mesh == Mesh::indexed_list;
         const Word cx[]{0x1ff,96,0x29b,2,0x2ab,4,0x2ce,3,0x2d5,0x2030};
-        const Word uc[]{0x242,6,0x25b,(32u<<9)|32};
+        const Word uc[]{0x242,indexed ? 4u : 6u,0x25b,(32u<<9)|32};
         const std::array memory{
             Snapshot{0x20000,{reinterpret_cast<const uint8_t*>(cx),sizeof(cx)}},
             Snapshot{0x30000,{reinterpret_cast<const uint8_t*>(uc),sizeof(uc)}}};
         words.insert(words.end(),{0xc0039f00,0x20000,0,0x80000000,5,
-            0xc0036400,0x30000,0,0x80000000,2,0xc0017600,0x8b,8u<<19,
-            0xc0002f00,2,0xc0017a00,0x20000243,0x400,0xc0012d00,4,2});
+            0xc0036400,0x30000,0,0x80000000,2,0xc0017600,0x8b,8u<<19});
+        if (indexed) append_indices();
+        else
+            words.insert(words.end(),{0xc0002f00,2,0xc0017a00,0x20000243,0x400,0xc0012d00,4,2});
         const auto queue = CommandReducer{}.reduce_indexed({words,memory},0x2000);
         return std::get<IndexedDrawStep>(queue.steps.at(0));
     }
-    words.insert(words.end(), {0xc0002f00,1,0xc0012600,0x8000,0,0xc0001300,3,
-        0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+    append_indices();
     const auto queue = CommandReducer{}.reduce_indexed({words, {}}, 0x2000);
     return std::get<IndexedDrawStep>(queue.steps.at(0));
 }
@@ -520,7 +528,7 @@ void volume_binding() {
     samplers.binding = 122;
     samplers.count = 2;
     samplers.guest_descriptor.assign(users.begin()+20,users.end());
-    const auto draw = draw_for(users,false,true);
+    const auto draw = draw_for(users,false,Mesh::automatic_strip);
     std::array<uint8_t,16> backing{};
     const std::array memory{Snapshot{base,backing}};
     const auto resolved = resolve_indexed_stage_resources(module,draw,memory);
@@ -528,6 +536,26 @@ void volume_binding() {
           resolved.images[1][0] == users[4] && resolved.samplers.size() == 2 &&
           resolved.buffers.size() == 1 && resolved.buffers[0].bytes.data() == backing.data());
     reject(module,draw_for(users,false),memory,"unsupported_indexed_stage_abi");
+    // The indexed mesh fragment can spill a short shader-data block
+    // without a MeshLayerBase specialization. Neither an automatic strip
+    // nor an ordinary indexed draw proves that ABI.
+    const auto indexed = draw_for(users,false,Mesh::indexed_list);
+    auto pixel = module;
+    pixel.specialization.clear();
+    check(!indexed.indices.automatic && pixel.shader_data_dwords <= 32);
+    const auto bound = resolve_indexed_stage_resources(pixel,indexed,memory);
+    check(bound.images == resolved.images && bound.samplers == resolved.samplers &&
+          bound.buffers.size()==1 && bound.buffers.front().bytes.data()==backing.data());
+    reject(pixel,draw,memory,"invalid_indexed_shader_data");
+    reject(pixel,draw_for(users,false),memory,"invalid_indexed_shader_data");
+    auto forged = indexed;
+    ++forged.indices.first;
+    reject(pixel,forged,memory,"invalid_mesh_draw");
+    pixel.specialization = {{8237,1}};
+    reject(pixel,indexed,memory,"unsupported_indexed_stage_abi");
+    pixel.specialization = {{8238,0}};
+    reject(pixel,indexed,memory,"unsupported_indexed_stage_abi");
+
     auto invalid = [&](auto change, std::string_view why) {
         auto bad = module;
         change(bad);
