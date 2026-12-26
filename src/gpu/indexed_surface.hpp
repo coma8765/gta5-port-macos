@@ -8,7 +8,7 @@
 #include "gpu/submission.hpp"
 
 namespace ps5::gpu {
-enum class IndexedSurfaceFormat { bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float };
+enum class IndexedSurfaceFormat { bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float };
 
 struct IndexedTiledBgraTarget {
     TiledSurface color;
@@ -73,11 +73,14 @@ public:
     const bool arrayed = false;
     std::vector<uint8_t> linear;
 
+    Word pixel_bytes() const { return format == IndexedSurfaceFormat::rgba16_float ? 8 : 4; }
+
 private:
     // Preserve inactive texels for tiled target writeback.
     std::optional<TiledSurface> tiles;
     std::optional<DccLayout> dcc;
     std::vector<uint8_t> native;
+    std::vector<uint8_t> key_padding;
 
     IndexedSurface(LinearColor layout, std::span<const Snapshot> memory,
                    IndexedSurfaceFormat kind = IndexedSurfaceFormat::bgra8_unorm)
@@ -135,6 +138,35 @@ private:
         detile(data, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
     }
 
+    IndexedSurface(Rgba16DccTarget layout, std::span<const Snapshot> memory)
+        : address(layout.color.address), width(layout.color.width), height(layout.color.height),
+          format(IndexedSurfaceFormat::rgba16_float), bytes(layout.color.size),
+          key_address(layout.key_address), key_bytes(rgba16_dcc_key_extent(layout, memory)),
+          target(true), tiles(layout.color) {
+        const auto keys = resource_range(key_address, key_bytes, memory);
+        const auto active = keys.first(layout.key_bytes);
+        const auto key = active.front();
+        if (!std::ranges::all_of(active, [key](uint8_t b) { return b == key; }))
+            throw Error{"mixed_dcc_keys", 0, key_address, layout.key_bytes, "resource"};
+        // AnyPS5 Draw.cpp writeTexels and DccMetadata.cpp FillDccClear.
+        // Uniform clear keys select RGB and alpha independently. Each
+        // channel stores IEEE half 1.0 (0x3c00) or 0.0 in guest byte order.
+        const auto color = resource_range(address, bytes, memory);
+        if (key == 0xff) native.assign(color.begin(), color.end());
+        else {
+            if (key & 0x3f) throw Error{"unsupported_dcc_key", 0, key_address, layout.key_bytes, "resource"};
+            native.resize(bytes);
+            const uint8_t rgb = (key & 0x80) ? 0x3c : 0;
+            for (size_t i=0; i<bytes; i+=8) {
+                native[i+1] = native[i+3] = native[i+5] = rgb;
+                native[i+7] = (key & 0x40) ? 0x3c : 0;
+            }
+        }
+        const auto tail = keys.subspan(layout.key_bytes);
+        key_padding.assign(tail.begin(), tail.end());
+        detile(native, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
+    }
+
     IndexedSurface(DccLayout layout, std::span<const Snapshot> memory)
         : address(layout.address), width(layout.width), height(layout.height),
           format(IndexedSurfaceFormat::rgb10a2_unorm), bytes(layout.bytes),
@@ -148,11 +180,12 @@ private:
     }
 
     void detile(std::span<const uint8_t> data, auto&& offset) {
-        linear.resize(std::size_t(width) * height * 4);
+        const auto stride = pixel_bytes();
+        linear.resize(std::size_t(width) * height * stride);
         for (Word y = 0; y < height; ++y)
             for (Word x = 0; x < width; ++x)
-                std::memcpy(linear.data() + (std::size_t(y) * width + x) * 4,
-                            data.data() + offset(x,y), 4);
+                std::memcpy(linear.data() + (std::size_t(y) * width + x) * stride,
+                            data.data() + offset(x,y), stride);
     }
 
     friend IndexedSurface indexed_target(const IndexedDrawStep&, std::span<const Snapshot>, Word);
@@ -171,6 +204,7 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
         return {linear_bgra_target_from_cx(get, slot), memory};
     if (info == 0x8828 || info == 0xa828) return {indexed_tiled_bgra_target_from_cx(get, slot), memory};
     if (info == 0x10008024) return {dcc_target_layout_from_cx(get, slot), memory};
+    if (info == 0x10040730) return {rgba16_dcc_target_from_cx(get, slot), memory};
     throw Error{"unsupported_indexed_target", 0};
 } catch (Error& e) {
     e.offset = draw.indices.draw_offset;
@@ -212,7 +246,7 @@ inline bool indexed_surfaces_overlap(const IndexedSurface& a, const IndexedSurfa
 // Stage both resources together. The caller publishes them atomically only
 // once rendering succeeded. No mutation of the input capture or snapshots.
 inline std::vector<Resource> indexed_writeback(const IndexedSurface& target, std::span<const uint8_t> linear) {
-    if (!target.target || linear.size() != std::size_t(target.width) * target.height * 4)
+    if (!target.target || linear.size() != std::size_t(target.width) * target.height * target.pixel_bytes())
         throw Error{"invalid_indexed_writeback", 0, target.address, linear.size(), "resource"};
     std::vector<Resource> out;
     if (!target.tiles) {
@@ -223,8 +257,11 @@ inline std::vector<Resource> indexed_writeback(const IndexedSurface& target, std
     write_guest_surface(*target.tiles, linear, data);
     if (!target.dcc) {
         out.push_back({target.address, std::move(data)});
-        if (target.key_bytes)
-            out.push_back({target.key_address, std::vector<uint8_t>(target.key_bytes, 0xff)});
+        if (target.key_bytes) {
+            std::vector<uint8_t> keys(target.key_bytes, 0xff);
+            std::ranges::copy(target.key_padding, std::span(keys).last(target.key_padding.size()).begin());
+            out.push_back({target.key_address, std::move(keys)});
+        }
         return out;
     }
     const auto& layout = *target.dcc;

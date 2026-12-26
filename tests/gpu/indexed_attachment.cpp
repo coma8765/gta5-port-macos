@@ -17,7 +17,7 @@ void check(bool ok) {
 }
 
 Context target(Word info, Word width, Word height) {
-    const bool dcc = info == 0x10008024;
+    const bool dcc = info == 0x10008024 || info == 0x10040730;
     return {{0x318,Word(color >> 8)}, {0x390,Word(color >> 40)},
             {0x31b,0}, {0x31c,info}, {0x31d,0}, {0x31e,dcc ? 0x180028u : 0x48u},
             {0x3b0,((width-1) << 14) | (height-1)}, {0x3b8,dcc ? 0x4dc6c000u : 0x4dc00000u},
@@ -52,8 +52,8 @@ IndexedDrawStep draw(const Context& cx, Address index = 0x40000) {
     return std::get<IndexedDrawStep>(queue.steps.at(0));
 }
 
-void reject(const IndexedDrawStep& step, std::string_view reason) {
-    try { (void)indexed_attachment(step); }
+void reject(const IndexedDrawStep& step, std::string_view reason, std::span<const Snapshot> memory = {}) {
+    try { (void)indexed_attachment(step,memory); }
     catch (const Error& e) {
         check(e.offset == 15 && e.reason == reason);
         check(!same_indexed_attachment(step,step));
@@ -122,6 +122,35 @@ void packed() {
     reject(draw(bad),"unsupported_packed_dcc_target");
 }
 
+void wide() {
+    auto cx = target(0x10040730,256,256);
+    cx[0x323] = cx[0x324] = 0;
+    const auto step = draw(cx);
+    const auto layout = indexed_attachment(step);
+    check(!layout.linear_rg16 && layout.width == 256 && layout.height == 256);
+    check(layout.color.address == color && layout.color.bytes == 8*65536);
+    check(layout.keys.address == keys && layout.keys.bytes == 2048 && layout.rgba16_keys == 2048);
+    check(!same_indexed_attachment(step,step));
+    const std::array<uint8_t,4096> page{};
+    std::array snapshots{Snapshot{keys,page}};
+    const auto padded = indexed_attachment(step,snapshots);
+    check(padded.keys.bytes == 4096 && padded.rgba16_keys == 2048);
+    reject(draw(cx,keys+2048),"indexed_index_alias",snapshots);
+    snapshots.front().data = std::span(page).first(2048);
+    check(indexed_attachment(draw(cx,keys+2048),snapshots).keys.bytes == 2048);
+    snapshots.front().data = std::span(page).first(2049);
+    reject(step,"invalid_dcc_snapshot",snapshots);
+    for (auto reg : {0x323u,0x324u}) {
+        auto bad = cx;
+        bad.erase(reg);
+        reject(draw(bad),"unsupported_rgba16_dcc_target");
+        bad[reg] = 1;
+        reject(draw(bad),"unsupported_rgba16_dcc_target");
+    }
+    cx[0x31e] ^= 1;
+    reject(draw(cx),"unsupported_dcc_capture");
+}
+
 enum class Boundary { adjacent, changed, event, acquire };
 
 void grouping(Boundary boundary) {
@@ -176,6 +205,7 @@ void grouping(Boundary boundary) {
 int main() {
     dense();
     packed();
+    wide();
     for (auto boundary : {Boundary::adjacent,Boundary::changed,Boundary::event,Boundary::acquire})
         grouping(boundary);
 }

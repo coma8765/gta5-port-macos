@@ -10,6 +10,7 @@ namespace ps5::gpu {
 struct IndexedComputeAccess {
     std::array<Word,4> descriptor;
     bool read, written;
+    bool specialized{};
 };
 
 struct IndexedComputeBuffers {
@@ -126,7 +127,11 @@ inline IndexedComputeBuffers resolve_indexed_compute_buffers(
             result.writes.push_back(range);
         }
         // A previous acquired pass may have changed data, never the EUD.
-        resource_range(base,size,initial);
+        const auto original = resource_range(base,size,initial);
+        if (access.specialized)
+            require(access.read && !access.written &&
+                    std::ranges::equal(original,resource_range(base,size,current)),
+                    "changed_indexed_compute_constant");
         result.buffers.push_back({base,stride,d[2],resource_range(base,size,current)});
         if (access.read) result.reads.push_back(range);
         remaining -= size;

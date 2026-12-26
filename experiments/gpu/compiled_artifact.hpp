@@ -148,6 +148,13 @@ struct IndexedStreamPosition {
     Address segment;
     size_t ordinal;
 };
+struct GridStep;
+struct IndexedGridProof;
+struct IndexedGridHazards;
+// Returns only staged resources. Publication belongs to the queue owner.
+std::vector<Resource> replay_indexed_grid(const SubmissionCapture&, std::span<const uint8_t> identity,
+                                         const GridStep&, IndexedStreamPosition, std::span<const Snapshot>,
+                                         const char* pack, IndexedGridHazards&, IndexedGridProof&);
 struct IndexedBatchItem {
     const IndexedDrawStep* draw;
     Address segment;

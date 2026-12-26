@@ -113,6 +113,32 @@ int main() try {
         extent(base+2176,16);
         extent(base+2240,32);
         extent(texture,65536);
+        // The declared indexed fetch path bounds complete PS T#s by RSRC2.
+        constexpr uint32_t sampled_keys = base+0x50000;
+        auto sampled = [&](uint32_t format, uint32_t control, bool dcc) {
+            auto packet = typed;
+            packet[4] = (format<<20) | (3u<<30);
+            packet[6] = control;
+            if (dcc) {
+                packet[9] = 0x6b0000;
+                packet[10] = sampled_keys>>16;
+            }
+            inputs = make(packet);
+            const auto out = capture_resources(*engine,mappings,inputs,registry);
+            check(out.missing.empty() && out.overflow.empty());
+            extent(texture,65536);
+            if (dcc) extent(sampled_keys,4096);
+            packet[2] = 14; // Last descriptor word is outside the live bank.
+            inputs = make(packet);
+            capture_resources(*engine,mappings,inputs,registry);
+            for (auto address : {texture,sampled_keys})
+                check(std::ranges::find(inputs.resources,address,&gpu::Resource::address) == inputs.resources.end());
+        };
+        sampled(7,0x90900204,false);
+        sampled(56,0x90000f2e,false);
+        sampled(22,0x91800204,false);
+        sampled(56,0x91b00f2e,true);
+        sampled(130,0x91b00f2e,true);
         typed[2] = 8; // Texture descriptor extends beyond the new pixel user count.
         auto short_bank = make(typed);
         capture_resources(*engine,mappings,short_bank,registry);
@@ -683,10 +709,11 @@ int main() try {
         put(shader, user+32, uint64_t(buffers-(user+32)));
         put(shader, user+40, uint16_t{12});
         put(shader, user+44, uint16_t{11});
-        put(shader, user+46, uint16_t{1});
+        put(shader, user+46, uint16_t{2});
         put(shader, user+52, uint16_t{1});
         put(shader, direct+10, uint16_t{28});
         put(shader, images, uint16_t{32});
+        put(shader, images+2, uint16_t{4});
         put(shader, buffers, uint16_t{0x8028});
         put(shader, pairs, 8u);
         put(shader, pairs+8, 9u);
@@ -726,6 +753,48 @@ int main() try {
         exact(eud,extended);
         exact(cb,records);
         exact(tex,tile);
+        // A direct T# at user word 4 also appears in the registered Sharp
+        // layout. It does not require a separate indexed fetch shader.
+        for (uint32_t count : {11u,12u}) {
+            second = make({0xc0047600,8,pc>>8,0,0,count<<1,
+                           0xc0087600,0x10,texture>>8,7u<<20,0,0x90900204,0,0x700000,0,0,
+                           0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                           0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+            const auto direct_capture = capture_resources(*engine,mappings,second,registry);
+            check(direct_capture.missing.empty() && direct_capture.overflow.empty());
+            check(present(texture) == (count == 12) && !present(eud));
+        }
+        // Registered EUD images use the same data-plane proof as direct T#s.
+        const auto original_extended = extended;
+        constexpr uint32_t eud_keys = base+0x60000;
+        auto observe_image = [&](uint32_t format, uint32_t control, bool dcc) {
+            extended[0] = texture>>8;
+            extended[1] = (format<<20)|(3u<<30);
+            extended[2] = 0x1fc01f; // 128 x 128
+            extended[3] = control;
+            extended[6] = dcc ? 0x6b0000 : 0;
+            extended[7] = dcc ? eud_keys>>16 : 0;
+            write(eud,extended);
+            check(observe(0,30u<<1,0).empty());
+            const auto it = std::ranges::find(second.resources,texture,&gpu::Resource::address);
+            check(it != second.resources.end() && it->bytes.size() == 65536);
+            exact(eud,extended);
+            if (dcc) {
+                const auto keys = std::ranges::find(second.resources,eud_keys,&gpu::Resource::address);
+                check(keys != second.resources.end() && keys->bytes.size() == 4096);
+            }
+            extended[6] ^= 1;
+            write(eud,extended);
+            const auto missing = observe(0,30u<<1,0);
+            check(missing.size() == 1 && missing[0].address == texture && missing[0].bytes == 4);
+            check(!present(texture) && !present(eud_keys));
+        };
+        observe_image(7,0x90900204,false);
+        observe_image(56,0x90000f2e,false);
+        observe_image(22,0x91800204,false);
+        observe_image(56,0x91b00f2e,true);
+        observe_image(130,0x91b00f2e,true);
+        extended = original_extended;
         extended[1] = 130u<<20;
         extended[3] = 0x90100f2e;
         write(eud,extended);

@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_grid_proof.hpp"
 
 #include "compiled_artifact.hpp"
 #include "indexed_grid.hpp"
@@ -11,13 +12,18 @@ struct IndexedExecution {
     std::vector<Resource> writes;
     std::vector<std::size_t> changed_pixels, distinct_rgb;
     std::size_t grids{};
+    std::vector<IndexedGridProof> proofs;
 };
+
+using IndexedGridRenderer = std::function<std::vector<Resource>(
+    const GridStep&, IndexedStreamPosition, std::span<const Snapshot>, IndexedGridHazards&, IndexedGridProof&)>;
 
 // Synchronous, offscreen work only. All shader snapshots borrow the initial
 // submission. A new version becomes visible only after a global acquire.
 // Queue-label effects and presentation are separate submitter obligations.
 inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
-                                               auto&& render, const IndexedSegments* plan = nullptr) {
+                                               auto&& render, const IndexedSegments* plan = nullptr,
+                                               const IndexedGridRenderer& dispatch = {}) {
     IndexedExecution out;
     std::vector<Snapshot> memory;
     for (const auto& resource : input.resources) memory.push_back({resource.address,resource.bytes});
@@ -66,17 +72,31 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             prior->data = current->bytes;
         }
     };
-    bool pending = false;
+    bool pending = false, pending_compute = false;
+    IndexedGridHazards hazards;
     size_t ordinal = 0;
     for (size_t i=0; i<queue.steps.size(); ++i) {
         const auto& step = queue.steps[i];
         if (auto sync = std::get_if<SyncStep>(&step)) {
             if (sync->kind == SyncStep::blank_flip) throw Error{"indexed_flip_in_offscreen",sync->offset};
             if (sync->kind == SyncStep::acquire && (sync->value == 0x103c0 || sync->value == 0x103e0))
-                pending = false;
+            {
+                pending = pending_compute = false;
+                hazards.acquire();
+            }
             continue;
         }
         if (auto grid = std::get_if<GridStep>(&step)) {
+            if (dispatch) {
+                if (pending && !pending_compute) throw Error{"missing_indexed_acquire",grid->offset};
+                IndexedGridProof proof{};
+                auto results = dispatch(*grid,{input.commands.address,out.grids},memory,hazards,proof);
+                for (auto& r : results) stage(std::move(r),grid->offset);
+                out.proofs.push_back(std::move(proof));
+                ++out.grids;
+                pending = pending_compute = true;
+                continue;
+            }
             if (pending) throw Error{"missing_indexed_acquire",grid->offset};
             if (const auto* peer = indexed_fill_peer(queue,i,*grid)) {
                 auto results = indexed_fills(input,*grid,*peer,memory);
@@ -124,11 +144,23 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
 inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
         std::span<const uint8_t> identity, const std::filesystem::path& pack, bool extended,
         const IndexedSegments* plan = nullptr) {
+    IndexedGridRenderer dispatch;
+    // A mixed pack owns every grid ordinal, including paired operations.
+    // Never fall back to a legacy validator on a broken or missing member.
+    if (extended && std::filesystem::is_directory(pack) &&
+        std::ranges::any_of(std::filesystem::directory_iterator(pack), [](const auto& entry) {
+            return entry.path().filename().string().starts_with("grid");
+        })) {
+        dispatch = [&](const GridStep& grid, IndexedStreamPosition position, auto current,
+                       IndexedGridHazards& hazards, IndexedGridProof& proof) {
+            return replay_indexed_grid(input,identity,grid,position,current,pack.c_str(),hazards,proof);
+        };
+    }
     return execute_indexed_passes(input, queue, [&](auto batch, auto current) {
         if (extended) return replay_indexed_batch(input,identity,batch,current,pack.c_str());
         if (batch.size() != 1) throw Error{"missing_indexed_stream_position",batch.front().draw->indices.draw_offset};
         const auto pair = pack / ("pair"+std::to_string(batch.front().ordinal));
         return replay_indexed_draw(input,identity,*batch.front().draw,current,pair.c_str());
-    },plan);
+    },plan,dispatch);
 }
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_grid_proof.hpp"
 #include "gpu/shader/indexed_program.hpp"
 #include "gpu/shader/depth_export.hpp"
 #include "scoped_history.hpp"
@@ -18,7 +19,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         const services::ScopedVm& vm, ScopedQueueRegisters& registers,
         const gpu::SubmissionCapture& capture, const gpu::IndexedQueue& queue,
         std::span<const gpu::Resource> writes, const std::set<gpu::Address>& programs,
-        uint64_t descriptor, auto&& clock_ticks, const ScopedRegisterHistory* history = nullptr) {
+        uint64_t descriptor, auto&& clock_ticks, const ScopedRegisterHistory* history = nullptr,
+        std::span<const gpu::IndexedGridProof> proofs = {}) {
     using gpu::Address;
     using gpu::Word;
     auto require = [](bool ok) {
@@ -71,6 +73,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     std::set<Address> single_mapping;
     std::map<Address,Address> mip_arrays;
     std::set<Address> mip_keys;
+    std::map<Address,size_t> rgba16_keys;
     std::map<Address,size_t> outputs;
     auto output = [&](Address address, size_t bytes) {
         auto [it, inserted] = outputs.emplace(address, bytes);
@@ -95,7 +98,24 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 std::tie(other->offset,other->x,other->y,other->z,other->control));
         same_state(other->registers, grid.registers);
     };
-    bool pending = false, drawn = false;
+    // As in execution, release labels are never shader inputs. A proof
+    // records descriptors, not a renderer-supplied output address.
+    std::vector<gpu::Snapshot> grid_memory;
+    if (!proofs.empty()) {
+        grid_memory = memory;
+        for (const auto& step : checked.steps) {
+            const auto* s = std::get_if<SyncStep>(&step);
+            if (!s || s->kind != SyncStep::release || s->mask != UINT64_MAX) continue;
+            std::erase_if(grid_memory,[&](const gpu::Snapshot& r) {
+                return s->address < r.address ? r.address-s->address < 8 : s->address-r.address < r.data.size();
+            });
+        }
+    }
+    size_t proof_index = 0;
+    gpu::IndexedGridHazards hazards;
+    std::vector<gpu::BufferRange> static_inputs;
+    std::set<Address> compute_images, compute_buffers;
+    bool pending = false, pending_compute = false, drawn = false;
     for (size_t i = 0; i < checked.steps.size(); ++i) {
         const auto& step = checked.steps[i];
         const auto& supplied = queue.steps[i];
@@ -114,13 +134,16 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 break;
             case SyncStep::acquire:
                 ++plan.sync.acquires;
-                if (s->value == 0x103c0 || s->value == 0x103e0) pending = false;
+                if (s->value == 0x103c0 || s->value == 0x103e0) {
+                    pending = pending_compute = false;
+                    hazards.acquire();
+                }
                 break;
             default: break;
             }
             continue;
         }
-        if (pending) {
+        if (pending && !(pending_compute && std::holds_alternative<gpu::GridStep>(step))) {
             const auto* previous = i ? std::get_if<gpu::IndexedDrawStep>(&checked.steps[i-1]) : nullptr;
             const auto* next = std::get_if<gpu::IndexedDrawStep>(&step);
             require(previous && next && gpu::same_indexed_attachment(*previous,*next));
@@ -130,14 +153,53 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             const auto& other = std::get<gpu::IndexedDrawStep>(supplied);
             require(packet_fields(other.indices) == packet_fields(draw->indices));
             same_state(other.registers, draw->registers);
-            const auto shape = gpu::indexed_attachment(*draw);
+            if (!proofs.empty()) {
+                for (auto stage : {gpu::IndexedProgramStage::primitive,gpu::IndexedProgramStage::pixel}) {
+                    const auto p = gpu::bind_indexed_program(capture.resources,*draw,stage);
+                    require(programs.contains(p.header_address) && programs.contains(p.code_address));
+                }
+            }
+            const auto shape = gpu::indexed_attachment(*draw,memory);
             output(shape.color.address,shape.color.bytes);
             if (shape.linear_rg16) single_mapping.insert(shape.color.address);
             if (shape.keys.bytes) output(shape.keys.address,shape.keys.bytes);
+            if (shape.rgba16_keys) {
+                const auto [it, inserted] = rgba16_keys.emplace(shape.keys.address,shape.rgba16_keys);
+                require(inserted || it->second == shape.rgba16_keys);
+            }
             drawn = true;
         } else {
             const auto& grid = std::get<gpu::GridStep>(step);
             verify_grid(grid,i);
+            if (!proofs.empty()) {
+                require(proof_index < proofs.size());
+                const auto& proof = proofs[proof_index++];
+                require(proof.offset == grid.offset);
+                const auto p = gpu::bind_indexed_program(capture.resources,grid);
+                require(programs.contains(p.header_address) && programs.contains(p.code_address));
+                const auto buffers = gpu::resolve_indexed_compute_buffers(capture,grid,grid_memory,proof.accesses);
+                std::optional<gpu::IndexedComputeImage> image;
+                if (proof.image)
+                    image = gpu::resolve_indexed_compute_image(capture,grid,grid_memory,buffers,*proof.image);
+                hazards.validate(buffers,image,grid.offset);
+                if (buffers.eud.bytes) static_inputs.push_back(buffers.eud);
+                require(buffers.buffers.size() == proof.accesses.size());
+                for (size_t j = 0; j < proof.accesses.size(); ++j)
+                    if (proof.accesses[j].specialized) {
+                        const auto& b = buffers.buffers[j];
+                        static_inputs.push_back({b.address,b.bytes.size()});
+                    }
+                for (const auto& r : buffers.writes) {
+                    output(r.address,r.bytes);
+                    compute_buffers.insert(r.address);
+                }
+                if (image) {
+                    output(image->range.address,image->range.bytes);
+                    compute_images.insert(image->range.address);
+                }
+                pending_compute = true;
+                continue;
+            }
             if (const auto* peer = gpu::indexed_fill_peer(checked,i,grid)) {
                 verify_grid(*peer,++i);
                 for (const auto& range : gpu::indexed_fill_extents(capture,grid,*peer,memory)) {
@@ -164,7 +226,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 single_mapping.insert(shape.address);
         }
     }
-    require((drawn || gpu::standalone_indexed_grid(checked)) && writes.size() == outputs.size());
+    require(proof_index == proofs.size() && (drawn || gpu::standalone_indexed_grid(checked)) &&
+            writes.size() == outputs.size());
     // Registration is proven against whole, disjoint resources. Keep
     // each allocation immutable even after its shader's last dispatch.
     for (const auto address : programs)
@@ -178,6 +241,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 !labels.contains(range->first) && !outputs.contains(range->first));
     };
     for (const auto& r : reduced.guard_inputs) immutable(r.address,r.bytes);
+    // Even across acquires, EUD and specialized constants used to compile
+    // the shader must stay unchanged for the entire queue.
+    for (const auto& r : static_inputs) immutable(r.address,r.bytes);
     for (const auto& packet : gpu::inspect(input, gpu::RegisterTables::indexed))
         if (!packet.pairs.empty()) immutable(packet.address, packet.pairs.size()*4);
     for (const auto& step : checked.steps)
@@ -208,6 +274,17 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(it != outputs.end() && it->second == write.bytes.size());
         gpu::resource_range(write.address, write.bytes.size(), memory);
         outputs.erase(it);
+        if (const auto key = rgba16_keys.find(write.address); key != rgba16_keys.end()) {
+            require(!single_mapping.contains(write.address) && !mip_keys.contains(write.address) &&
+                    !compute_images.contains(write.address));
+            // A previous grid can initialize the whole page. In that case
+            // output() already required its exact V# extent to agree with
+            // this snapshot. Draw writeback preserves the acquired suffix,
+            // which can differ from the initial guest bytes.
+            if (compute_buffers.contains(write.address)) journal.stage_compute_buffer(write.address,write.bytes);
+            else journal.stage_rgba16_keys(write.address,write.bytes,key->second);
+            continue;
+        }
         if (mip_keys.contains(write.address)) continue; // paired with the color plane
         if (auto array = mip_arrays.find(write.address); array != mip_arrays.end()) {
             auto keys = std::ranges::find(writes,array->second,&gpu::Resource::address);
@@ -215,9 +292,13 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             journal.stage_mip_array(write.address,write.bytes,keys->address,keys->bytes);
             continue;
         }
-        // Structured data and dense RG16 rows can end between tiles.
-        // Require a single owned mapping and use the ordinary write budget.
-        if (single_mapping.contains(write.address)) journal.stage(write.address,write.bytes);
+        if (compute_images.contains(write.address)) {
+            require(!single_mapping.contains(write.address) && !compute_buffers.contains(write.address));
+            journal.stage_compute(write.address,write.bytes);
+        }
+        // Verified V# writes still require one whole owned mapping.
+        else if (compute_buffers.contains(write.address)) journal.stage_compute_buffer(write.address,write.bytes);
+        else if (single_mapping.contains(write.address)) journal.stage(write.address,write.bytes);
         else journal.stage_offscreen(write.address,write.bytes);
     }
     stage_scoped_indexed_sync(plan, journal, clock_ticks);

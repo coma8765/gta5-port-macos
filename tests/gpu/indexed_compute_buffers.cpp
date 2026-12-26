@@ -123,6 +123,12 @@ int main() {
     // An acquired previous pass may replace input or output data, never the
     // program or descriptor table. Unwritten bytes use the current version.
     for (auto& r : current.resources) if (r.address == ro || r.address == output) r.bytes[0] = 42;
+    f.accesses[1].specialized = true;
+    bool stale = false;
+    try { (void)f.resolve(current); }
+    catch (const Error& e) { stale = std::string_view(e.reason) == "changed_indexed_compute_constant"; }
+    check(stale);
+    f.accesses[1].specialized = false;
     const auto result = f.resolve(current);
     check(result.eud.address == eud && result.eud.bytes == 48 && result.buffers.size() == 5);
     check(result.buffers[0].bytes[0] == 42 && result.buffers[1].bytes[0] == 42 &&

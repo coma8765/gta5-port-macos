@@ -14,30 +14,30 @@ inline std::optional<Word> integer(Word src) {
 }
 
 // Only instructions with no general SGPR destination. These opcodes have
-// no mandatory extra literal. SDWA comparisons can write an SGPR, so do
-// not admit their extended form.
+// no mandatory extra literal. The caller separately invalidates scalar
+// destinations for extended comparisons.
 inline unsigned vector_words(Word x) {
     const Word op = x >> 25, src = x & 511;
     switch (op) {
     case 63: // VOP1
         switch ((x >> 9) & 255) {
-        case 1: case 8: case 32: case 35: case 42: case 46: case 51: case 56: break;
+        case 1: case 7: case 8: case 37: case 39: case 32: case 35: case 42: case 46: case 51: case 56: break;
         default: return 0;
         }
         break;
     case 62: // VOPC, implicit VCC
         switch ((x >> 17) & 255) {
-        case 1: case 6: case 194: break;
+        case 1: case 6: case 13: case 130: case 194: case 197: break;
         default: return 0;
         }
         break;
-    case 1: case 3: case 4: case 5: case 8: case 16: case 47: // VOP2
+    case 1: case 3: case 4: case 5: case 8: case 15: case 16: case 27: case 47: // VOP2
         if (src == 249) return 2; // SDWA
         break;
     case 31: break;
     default: return 0;
     }
-    if (src == 255) return 2;
+    if (src == 255 || src == 249) return 2;
     return src <= 208 || (src >= 240 && src <= 248) || src >= 256 ? 1 : 0;
 }
 } // namespace sampler_detail
@@ -45,7 +45,7 @@ inline unsigned vector_words(Word x) {
 // The span starts at the verified fragment entry. Follow the RDNA subset
 // in AnyPS5 7251c7a8 RdnaDecoder through S_ENDPGM, including the suffix
 // after the sample so an unrecognized back edge cannot invalidate the
-// proof. Constant definitions must all be local to the sample's block.
+// proof. A branch join retains only constants shared by both paths.
 inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const uint8_t> code) {
     if (code.size() % 4) return {};
     const auto count = code.size() / 4;
@@ -57,12 +57,17 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
     std::array<std::optional<Word>,106> known{};
     std::bitset<108> pending, skipped;
     std::optional<size_t> join;
+    auto before_branch = known;
+    auto invalidate_pair = [&](Word dst) {
+        for (Word i=dst; i<dst+2 && i<known.size(); ++i) known[i].reset();
+    };
     for (size_t pc = 0; pc < count;) {
         if (join) {
             if (pc > *join) return {}; // Target landed inside an instruction.
             if (pc == *join) {
                 join.reset();
-                known = {};
+                for (size_t i=0;i<known.size();++i)
+                    if (known[i] != before_branch[i]) known[i].reset();
                 pending |= skipped;
             }
         }
@@ -70,6 +75,10 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         if (!(x >> 31)) {
             const auto length = sampler_detail::vector_words(x);
             if (!length || length - 1 > count - pc) return {};
+            // RdnaVectorOpDecoder::decodeVopcSdwaFields. An explicit
+            // scalar result invalidates both halves of a wave mask.
+            if (x >> 25 == 62 && (x & 511) == 249 && (word(pc) & 0x8000))
+                invalidate_pair((word(pc) >> 8) & 127);
             pc += length - 1;
             continue;
         }
@@ -87,7 +96,15 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                     if (join || !distance || distance >= 32768 || distance >= count - pc) return {};
                     join = pc + distance;
                     skipped = pending;
-                    known = {};
+                    // Carry only complete, aligned sampler definitions into
+                    // the conditional. Never assemble a partial descriptor
+                    // from definitions on opposite sides of a branch.
+                    for (size_t base=0; base+4<=known.size(); base+=4) {
+                        auto first = known.begin()+base;
+                        if (!std::all_of(first,first+4,[](auto v) { return v.has_value(); }))
+                            std::fill_n(first,4,std::nullopt);
+                    }
+                    before_branch = known;
                     break;
                 }
                 case 12: // WAITCNT lgkmcnt(0)
@@ -98,13 +115,21 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                 continue;
             }
             if (family == 125 && (op == 4 || op == 10 || op == 36)) {
-                // MOV_B64, WQM_B64 and AND_SAVEEXEC_B64. Do not propagate
-                // scalar constants across these wide or EXEC operations.
+                // MOV_B64, WQM_B64 and AND_SAVEEXEC_B64 only modify
+                // their destination pair and possibly EXEC/SCC.
                 if (src > 127) return {};
-                known = {};
+                invalidate_pair(dst);
+                continue;
+            }
+            if (family == 17 && src < 128 && op < 128) { // S_OR_B64
+                invalidate_pair(dst);
                 continue;
             }
             if (family == 125 && op == 3 && dst == 124 && src < 106) continue; // MOV_B32 M0
+            if (family == 125 && op == 3 && (dst == 106 || dst == 107) && src == 255) {
+                if (pc++ == count) return {};
+                continue; // MOV_B32 literal to VCC
+            }
             if (dst >= known.size()) return {};
             std::optional<Word> value;
             if (family == 125 && op == 3) { // MOV_B32
@@ -117,6 +142,10 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                 }
             } else if (family == 96) { // MOVK_I32
                 value = Word(int32_t(int16_t(x & 65535)));
+            } else if (family == 30) { // S_LSHL_B32, inline constants only
+                const auto bits = sampler_detail::integer(src), shift = sampler_detail::integer(op);
+                if (!bits || !shift) return {};
+                value = *bits << (*shift & 31);
             } else if (family == 36) { // BFM_B32
                 const auto width = sampler_detail::integer(src), shift = sampler_detail::integer(op);
                 if (!width || !shift) return {};
@@ -132,7 +161,7 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         if (family == 0x3e) continue; // EXP
         if (family == 0x35) { // VOP3 MAC_F32, MAD_F32
             const Word op = (x >> 16) & 1023;
-            if (op != 0x11f && op != 0x141) return {};
+            if (op != 0x11f && op != 0x141 && op != 0x101 && op != 0x12f && op != 0x157 && op != 0x36d) return {};
             if (op == 0x11f && ((y >> 18) & 511)) return {};
             bool literal = false;
             for (unsigned shift : {0,9,18}) {

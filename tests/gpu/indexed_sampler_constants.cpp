@@ -116,5 +116,24 @@ void boundaries() {
 
 int main() {
     definitions();
+    {
+        auto shifted = block(12);
+        shifted[0] = scalar(30) | (14u<<16) | (152u<<8) | 133;
+        shifted.erase(shifted.begin()+1);
+        auto constants = decode(shifted);
+        check(constants.size() == 1 && constants[0][2] == (5u<<24));
+        shifted[0] &= ~Word(255);
+        check(decode(shifted).empty());
+        auto conditional = block(12);
+        conditional.insert(conditional.begin()+5,{control(8,1),mov(44,128)});
+        check(decode(conditional) == decode(block(12)));
+        conditional[6] = mov(12,128);
+        check(decode(conditional).empty());
+        auto sdwa = block(12);
+        sdwa.insert(sdwa.begin()+5,{(62u<<25) | (1u<<17) | 249u,0x8000u | (12u<<8)});
+        check(decode(sdwa).empty());
+        sdwa[6] = 0x8000u | (44u<<8);
+        check(decode(sdwa) == decode(block(12)));
+    }
     boundaries();
 }

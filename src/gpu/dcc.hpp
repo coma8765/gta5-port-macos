@@ -98,6 +98,40 @@ inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
     return {address, surface.size, keys, bytes};
 }
 
+struct Rgba16DccTarget {
+    TiledSurface color;
+    Address key_address;
+    std::size_t key_bytes;
+};
+
+inline Rgba16DccTarget rgba16_dcc_target_from_cx(auto&& get, Word slot = 0) {
+    if (slot >= 8) throw Error{"invalid_dcc_slot", 0};
+    const Word stride = 15 * slot;
+    const auto dims = get(0x3b0 + slot);
+    if (!dims || get(0x31c + stride) != 0x10040730u ||
+        get(0x323 + stride) != 0u || get(0x324 + stride) != 0u)
+        throw Error{"unsupported_rgba16_dcc_target", 0};
+    const auto ranges = dcc_capture_ranges(get, slot);
+    const auto color = color_tiles(ranges.address, 1 + (*dims >> 14), 1 + (*dims & 16383),
+                                   TiledPixelFormat::rgba16_float);
+    return {color, ranges.key_address, ranges.key_bytes};
+}
+
+// DccMetadata.cpp DccKeyCount and MarkDccUncompressed: only size/256
+// bytes are keys for 64-bit pixels. If the current snapshot is a whole
+// aligned page, preserve the inactive suffix in that same allocation.
+inline std::size_t rgba16_dcc_key_extent(const Rgba16DccTarget& layout,
+                                        std::span<const Snapshot> memory) {
+    const auto base = layout.key_address;
+    const auto it = std::ranges::find(memory, base, &Snapshot::address);
+    if (it == memory.end()) throw Error{"missing_range", 0, base, layout.key_bytes, "resource"};
+    const auto bytes = it->data.size();
+    if (bytes != layout.key_bytes && !(layout.key_bytes < 4096 && base % 4096 == 0 && bytes == 4096))
+        throw Error{"invalid_dcc_snapshot", 0, base, bytes, "resource"};
+    resource_range(base, bytes, memory);
+    return bytes;
+}
+
 template<class Get>
 inline DccLayout dcc_target_layout_from_cx(Get&& get) {
     return dcc_target_layout_from_cx(get, 0);

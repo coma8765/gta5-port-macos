@@ -34,7 +34,7 @@ class ScopedWriteSet {
     std::map<uint64_t, size_t> spans;
     std::vector<bool> scratch_nops;
     bool closed{};
-    size_t attachment_bytes{}, dense_bytes{}, mip_bytes{}, volume_bytes{};
+    size_t attachment_bytes{}, dense_bytes{}, mip_bytes{}, volume_bytes{}, compute_bytes{};
 
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return n && m && (a >= b ? a - b < m : b - a < n);
@@ -50,10 +50,10 @@ class ScopedWriteSet {
     // Complete color planes may span adjacent mappings only at 64 KiB
     // tile boundaries in one reservation. DCC key pages stay in a single
     // mapping. This check does not grant write authority.
-    size_t offscreen_chunk(uint64_t address, size_t n) {
+    size_t offscreen_chunk(uint64_t address, size_t n, size_t limit = 4u << 20) {
         constexpr size_t tile = 65536, key_page = 4096;
         const bool keys = n <= 4 * key_page && !(n % key_page) && !(address % key_page);
-        if (!address || !n || n > (4u << 20) || address > UINT64_MAX - n ||
+        if (!address || !n || n > limit || address > UINT64_MAX - n ||
             (!keys && (address % tile || n % tile)))
             throw std::runtime_error("invalid_scoped_offscreen_extent");
         if (mappings.owns_virtual(address, n)) return n;
@@ -95,7 +95,7 @@ class ScopedWriteSet {
     }
     void append(uint64_t address, std::span<const uint8_t> data, bool scratch, bool dense = false) {
         const auto n = data.size();
-        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes + mip_bytes + volume_bytes - pending.size())
+        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes + mip_bytes + volume_bytes + compute_bytes - pending.size())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
         if (!scratch && overlaps(address, n, commands.address, command_bytes()))
@@ -227,6 +227,44 @@ public:
         for (size_t off = 0; off < data.size(); off += chunk) {
             if (off) begin();
             dense_bytes += chunk;
+            append(address + off, data.subspan(off, chunk), false, true);
+        }
+    }
+    // RGBA16Float uses one key per 256 bytes of tiled color. A captured
+    // metadata page may be larger than that active prefix. Keep the page
+    // exclusive, check its original tail and revalidate it at commit.
+    void stage_rgba16_keys(uint64_t address, std::span<const uint8_t> data, size_t active) {
+        begin();
+        if (!active || active % 256 || address % 256 || active > data.size() ||
+            (active != data.size() && (data.size() != 4096 || address % 4096)) ||
+            !std::ranges::all_of(data.first(active), [](uint8_t k) { return k == 0xff; }))
+            throw std::runtime_error("invalid_scoped_rgba16_keys");
+        const auto start = original.size();
+        append(address,data,false,true);
+        if (!std::ranges::equal(data.subspan(active),std::span(original).subspan(start+active))) {
+            closed = true;
+            throw std::runtime_error("changed_scoped_key_padding");
+        }
+    }
+    // Structured V# ranges must stay inside one mapping, even when aligned.
+    void stage_compute_buffer(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        if (data.size() > (128u << 20) - compute_bytes)
+            throw std::runtime_error("invalid_scoped_compute_extent");
+        compute_bytes += data.size();
+        append(address, data, false, true);
+    }
+    // The grid resolver proves a full storage image, including its padding.
+    // Keep the compute working set separate from display and attachment limits.
+    void stage_compute(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        constexpr size_t limit = 128u << 20;
+        if (address % 65536 || data.size() % 65536 || data.size() > limit - compute_bytes)
+            throw std::runtime_error("invalid_scoped_compute_extent");
+        const auto chunk = offscreen_chunk(address, data.size(), limit);
+        for (size_t off = 0; off < data.size(); off += chunk) {
+            if (off) begin();
+            compute_bytes += chunk;
             append(address + off, data.subspan(off, chunk), false, true);
         }
     }

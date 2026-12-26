@@ -55,7 +55,7 @@ void standard_to_linear() {
     const auto target = indexed_target(step, memory);
     const auto texture = indexed_texture(step, memory);
     check(target.linear == dst && !target.key_bytes && target.format == IndexedSurfaceFormat::bgra8_unorm);
-    check(!target.arrayed && !texture.arrayed);
+    check(!target.arrayed && !texture.arrayed && target.pixel_bytes() == 4 && texture.pixel_bytes() == 4);
     check(!indexed_surfaces_overlap(texture, target) && texture.linear.size() == src.size());
     check(texture.width == 256 && texture.height == 256 && texture.address == source);
     auto point = [&](Word x, Word y, std::size_t offset) {
@@ -209,6 +209,70 @@ void tiled_bgra_roundtrip() {
     check(layout.color.size == 33423360 && layout.cmask_bytes == 81920);
 }
 
+void rgba16_dcc_roundtrip() {
+    constexpr Word info = 0x10040730;
+    const auto step = draw({}, 256, 256, true, info);
+    std::vector<uint8_t> color(256*256*8, 0x71), page(4096, 0);
+    // Keys cover 256 bytes of color each. The rest of this captured page
+    // is unrelated to the target and must survive even a full clear.
+    for (std::size_t i = 2048; i < page.size(); ++i) page[i] = uint8_t(i);
+    const std::array memory{Snapshot{dest, color}, Snapshot{keys, page}};
+    const auto target = indexed_target(step, memory);
+    check(target.target && !target.arrayed && target.format == IndexedSurfaceFormat::rgba16_float);
+    check(target.pixel_bytes() == 8 && target.key_bytes == page.size() && target.bytes == color.size());
+    check(target.linear == std::vector<uint8_t>(color.size()));
+    const std::array<uint8_t,8> pixel{0x00,0x3c,0x00,0x38,0x01,0x34,0x80,0x40};
+    auto rendered = target.linear;
+    std::memcpy(rendered.data()+8*8, pixel.data(), pixel.size());
+    const auto writes = indexed_writeback(target, rendered);
+    check(writes.size() == 2 && writes[0].address == dest && writes[1].address == keys);
+    // Eight-byte R_X equation: x=8 sets bits 8 and 13.
+    std::vector<uint8_t> expected(color.size());
+    std::memcpy(expected.data()+8448, pixel.data(), pixel.size());
+    auto expected_page = page;
+    std::fill_n(expected_page.begin(), 2048, 0xff);
+    check(writes[0].bytes == expected && writes[1].bytes == expected_page);
+    check(color[8448] == 0x71 && page.front() == 0);
+    const std::array updated{Snapshot{dest, writes[0].bytes}, Snapshot{keys, writes[1].bytes}};
+    check(indexed_target(step, updated).linear == rendered);
+    reject("invalid_indexed_writeback", [&] { indexed_writeback(target, std::span(rendered).first(256*256*4)); });
+    reject("unsupported_rgba16_dcc_target", [&] { indexed_target(draw({},256,256,true,info,keys,1),memory); });
+    reject("missing_range", [&] { indexed_target(step, std::span(memory).last(1)); });
+    reject("missing_range", [&] { indexed_target(step, std::span(memory).first(1)); });
+    const std::array truncated{memory[0], Snapshot{keys, std::span(page).first(4095)}};
+    reject("invalid_dcc_snapshot", [&] { indexed_target(step, truncated); });
+    const std::array ambiguous{memory[0], memory[1], Snapshot{keys+2048, std::span(page).last(1)}};
+    reject("overlapping_snapshot", [&] { indexed_target(step, ambiguous); });
+    page[2047] = 0xff;
+    reject("mixed_dcc_keys", [&] { indexed_target(step, memory); });
+    for (uint8_t key : {0x40,0x80,0xc0}) {
+        std::fill_n(page.begin(),2048,key);
+        const auto clear = indexed_target(step,memory);
+        for (size_t i=0; i<clear.linear.size(); i+=2) {
+            const bool one = key & ((i%8 == 6) ? 0x40 : 0x80);
+            check(!clear.linear[i] && clear.linear[i+1] == (one ? 0x3c : 0));
+        }
+        const auto stored = indexed_writeback(clear,clear.linear);
+        check(stored[0].bytes == clear.linear && stored[1].bytes == expected_page);
+    }
+    std::fill_n(page.begin(), 2048, 0x10);
+    reject("unsupported_dcc_key", [&] { indexed_target(step, memory); });
+
+    // An uncompressed partial tile carries both untouched pixels and
+    // inactive storage. Only the final active texel changes.
+    const auto partial = draw({}, 129, 65, true, info);
+    std::vector<uint8_t> native(4*65536, 0x7d), active(native.size()/256, 0xff);
+    const std::array exact{Snapshot{dest, native}, Snapshot{keys, active}};
+    const auto partial_target = indexed_target(partial, exact);
+    check(partial_target.key_bytes == active.size() && partial_target.linear.size() == 129*65*8);
+    auto changed = partial_target.linear;
+    std::memcpy(changed.data()+changed.size()-8, pixel.data(), pixel.size());
+    const auto result = indexed_writeback(partial_target, changed);
+    auto padded = native;
+    std::memcpy(padded.data()+3*65536, pixel.data(), pixel.size());
+    check(result.size() == 2 && result[0].bytes == padded && result[1].bytes == active);
+}
+
 void packed_roundtrip() {
     constexpr Word width = 129, height = 128;
     const auto step = draw(image(dest, width, height, keys), width, height, true);
@@ -246,5 +310,6 @@ int main() {
     sampled_256();
     rg16_sampled_and_target();
     tiled_bgra_roundtrip();
+    rgba16_dcc_roundtrip();
     packed_roundtrip();
 }

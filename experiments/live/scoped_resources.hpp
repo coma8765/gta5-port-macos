@@ -10,6 +10,8 @@
 #include "gpu/conditional_indirect.hpp"
 #include "gpu/indexed_fetch.hpp"
 #include "gpu/indexed_copy_views.hpp"
+#include "gpu/indexed_bgra.hpp"
+#include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/shader/program_sections.hpp"
@@ -265,6 +267,28 @@ class Snapshotter {
         else missing((Address(image[0]) << 8) | (Address(image[1] & 255) << 40), 4);
     }
 
+    static bool data_control(Word control) {
+        return gpu::indexed_data_control(control) || control == 0x91b00f2e;
+    }
+
+    void data_image(std::span<const Word,8> d) {
+        gpu::BufferRange color{}, keys{};
+        try {
+            if (d[3] == 0x91b00f2e) {
+                const auto layout = gpu::indexed_bgra_layout(d);
+                color = {layout.address,layout.bytes};
+                keys = {layout.key_address,layout.key_bytes};
+            } else {
+                const auto layout = gpu::indexed_data_image(d);
+                color = {layout.address,layout.bytes};
+            }
+        } catch (const gpu::Error&) {
+            return missing((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),4);
+        }
+        if (keys.bytes) fetch(keys.address,keys.bytes);
+        fetch(color.address,color.bytes,d[3] == 0x90000f2e ? Source::mapping : Source::color_plane);
+    }
+
     void linear_image(Words image) {
         // Same uncompressed single-level T# layout as gpu::resolve_image.
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
@@ -452,7 +476,8 @@ class Snapshotter {
         }
         for (auto offset : layout.images) {
             const auto d = Words(table).subspan(offset,8);
-            if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
+            if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
+            else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
             else if (d[3] == 0x90000fac) linear_image(d);
             else if (d[3] == 0x90900f2e) storage_image(d);
             else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d.first<8>());
@@ -484,8 +509,14 @@ class Snapshotter {
             const auto it = pair ? pixel_layouts.find(*pair) : pixel_layouts.end();
             if (it != pixel_layouts.end()) {
                 extended_pointer = it->second.pointer;
-                if (rsrc && !(rsrc->front() >> 28) && *extended_pointer+2 <= pixel_words)
-                    extended_inputs(state, it->second, 0xc);
+                if (rsrc && !(rsrc->front() >> 28)) {
+                    if (*extended_pointer+2 <= pixel_words) extended_inputs(state, it->second, 0xc);
+                    for (Word at_word : it->second.direct_images) {
+                        if (at_word+8 > pixel_words) continue;
+                        const auto d = at<8>(state.sh,0xc+at_word);
+                        if (d && data_control((*d)[3])) data_image(*d);
+                    }
+                }
             }
         }
         if (copy_inputs && compute) {
@@ -598,8 +629,12 @@ class Snapshotter {
                         fetch(address, size_t(stride) * d[2]);
                         continue;
                     }
-                    if (bank == 0xc && words <= 32 && i + 8 <= words && d[3] == 0x90900f2e) {
-                        if (auto image = image_words()) storage_image(*image);
+                    if (bank == 0xc && words <= 32 && i + 8 <= words &&
+                        (d[3] == 0x90900f2e || (!(r >> 28) && data_control(d[3])))) {
+                        if (auto image = image_words()) {
+                            if (d[3] == 0x90900f2e) storage_image(*image);
+                            else data_image(*image);
+                        }
                         i += 4;
                         continue;
                     }

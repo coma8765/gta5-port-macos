@@ -41,7 +41,8 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     const auto mask = require(0xa08e);
     // State.cpp ColorWriteMask: exports to disabled targets cannot write.
     const Word channels = read(0xa31c) == 0x40714 ? 3 : 15;
-    if ((mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
+    const bool rgb_only = read(0xa31c) == 0x10040730 && mask == 7;
+    if ((!rgb_only && mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
         throw Error{"unsupported_color_mask", at};
     const auto blend = decode_blend_equations(require(0xa1e0), at);
     // Straight-alpha RGB with separate coverage accumulation. Keep both
@@ -54,7 +55,9 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     // As*(1-Ad) + Ad. Preserve the requested factors for Metal rounding.
     constexpr BlendEquation over{BlendFactor::one, BlendFactor::one_minus_source_alpha,
                                  BlendOperation::add};
-    if (blend.enabled && (blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
+    constexpr BlendEquation sum{BlendFactor::one, BlendFactor::one, BlendOperation::add};
+    const bool additive = rgb_only && blend.color == sum && blend.alpha == sum;
+    if (blend.enabled && !additive && (blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
         throw Error{"unsupported_blend", at};
 
     // State.cpp DecodeState: filled faces, first provoking vertex, no
@@ -67,7 +70,12 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     if (require(0xa207) || require(0xa204) != 0x01080000)
         throw Error{"unsupported_clip_control", at};
     const auto fp = [&](Word reg) -> double { return std::bit_cast<float>(require(reg)); };
-    if (fp(0xa0b4) != 0 || fp(0xa0b5) != 1 || fp(0xa113) != 1 || fp(0xa114) != 0)
+    // AnyPS5 State.cpp separates the clamp bounds from viewport Z scale
+    // and offset. The checked clip mode disables clamping and depth export
+    // is off, so the initial zero clamp interval is also valid.
+    const double clamp_max = fp(0xa0b5);
+    if (fp(0xa0b4) != 0 || (clamp_max != 1 && clamp_max != 0) ||
+        fp(0xa113) != 1 || fp(0xa114) != 0)
         throw Error{"unsupported_viewport", at};
     const double sx = fp(0xa10f), ox = fp(0xa110), sy = fp(0xa111), oy = fp(0xa112);
 

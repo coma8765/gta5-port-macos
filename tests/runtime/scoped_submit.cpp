@@ -807,6 +807,23 @@ int main() try {
             });
             rejected("closed_scoped_write_set", [&] { plane.commit(); });
         }
+        {
+            ScopedWriteSet partial(*engine, mappings, capture, desc, &combined);
+            rejected("invalid_scoped_compute_extent", [&] { partial.stage_compute(slab, raw); });
+            rejected("closed_scoped_write_set", [&] { partial.commit(); });
+            ScopedWriteSet separated(*engine, mappings, capture, desc, &split);
+            rejected("unowned_scoped_offscreen", [&] {
+                separated.stage_compute(slab, std::span(block).first(2*tile));
+            });
+            ScopedWriteSet structured(*engine, mappings, capture, desc, &combined);
+            rejected("invalid_scoped_write_target", [&] {
+                structured.stage_compute_buffer(slab, std::span(block).first(2*tile));
+            });
+            ScopedWriteSet storage(*engine, mappings, capture, desc, &combined);
+            storage.stage_compute(slab, std::span(block).first(2*tile));
+            rejected("scoped_write_input_alias", [&] { storage.stage(slab + tile, raw); });
+            rejected("closed_scoped_write_set", [&] { storage.commit(); });
+        }
         ScopedWriteSet across(*engine, mappings, capture, desc, &combined);
         across.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
         across.commit();
@@ -898,6 +915,37 @@ int main() try {
         verify(image, linear);
         verify(keys, key_data);
         verify(slab, block);
+        {
+            constexpr size_t active = 2048;
+            std::vector<uint8_t> page_keys(4096,0xff);
+            store(keys,0u);
+            store(keys+active,0x12345678u);
+            ScopedWriteSet padded(*engine,mappings,capture,desc,&combined);
+            rejected("changed_scoped_key_padding", [&] { padded.stage_rgba16_keys(keys,page_keys,active); });
+            rejected("closed_scoped_write_set", [&] { padded.commit(); });
+            engine->read(keys,page_keys);
+            check(!page_keys[0] && page_keys[active] == 0x78);
+            ScopedWriteSet invalid(*engine,mappings,capture,desc,&combined);
+            rejected("invalid_scoped_rgba16_keys", [&] { invalid.stage_rgba16_keys(keys,page_keys,active); });
+            std::fill_n(page_keys.begin(),active,0xff);
+            ScopedWriteSet exclusive(*engine,mappings,capture,desc,&combined);
+            exclusive.stage_rgba16_keys(keys,page_keys,active);
+            rejected("scoped_write_input_alias", [&] { exclusive.stage(keys+active,raw); });
+            ScopedWriteSet stale_keys(*engine,mappings,capture,desc,&combined);
+            stale_keys.stage_rgba16_keys(keys,page_keys,active);
+            store(keys+active,0u);
+            rejected("stale_scoped_write_target", [&] { stale_keys.commit(); });
+            store(keys+active,0x12345678u);
+            ScopedWriteSet exact(*engine,mappings,capture,desc,&combined);
+            exact.stage_rgba16_keys(keys,std::span(page_keys).first(active),active);
+            exact.commit();
+            verify(keys,page_keys);
+            store(keys,0u);
+            ScopedWriteSet complete(*engine,mappings,capture,desc,&combined);
+            complete.stage_rgba16_keys(keys,page_keys,active);
+            complete.commit();
+            verify(keys,page_keys);
+        }
         // A complete resolved mip chain and its keys publish atomically
         // across the split color reservation and the single metadata map.
         const std::vector<uint8_t> chain(36*tile,0x65);

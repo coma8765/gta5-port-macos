@@ -9,11 +9,13 @@ struct IndexedAttachment {
     BufferRange color, keys;
     Word width, height;
     bool linear_rg16;
+    size_t rgba16_keys{}; // Active keys, excluding any captured page padding.
 };
 
 // Slot zero only. Derive the output footprint without reading guest pixels.
 // The caller still checks ownership and aliases with the entire submission.
-inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw) try {
+inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
+                                            std::span<const Snapshot> memory = {}) try {
     const auto& indices = draw.indices;
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c);
@@ -22,6 +24,11 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw) try {
         const bool rg16 = info == 0x40714;
         const auto layout = rg16 ? linear_rg16_target_from_cx(get) : linear_bgra_target_from_cx(get);
         out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, rg16};
+    } else if (info == 0x10040730) {
+        const auto layout = rgba16_dcc_target_from_cx(get);
+        const auto extent = memory.empty() ? layout.key_bytes : rgba16_dcc_key_extent(layout,memory);
+        out = {{layout.color.address,layout.color.size},{layout.key_address,extent},
+               layout.color.width,layout.color.height,false,layout.key_bytes};
     } else {
         // DccLayout checks the color and metadata extents, including overlap.
         const auto layout = dcc_target_layout_from_cx(get);

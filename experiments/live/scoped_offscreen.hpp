@@ -131,7 +131,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
     } else if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
     auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
-    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,&history);
+    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,&history,result.proofs);
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);
 }

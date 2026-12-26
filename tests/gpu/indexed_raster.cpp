@@ -82,6 +82,25 @@ void rg16_mask() {
 
 int main() {
     rg16_mask();
+    {
+        auto half = context(256,false);
+        half[0x31c] = 0x10040730;
+        half[0x8e] = 7;
+        half[0x1e0] = 0x61010101;
+        half[0xb5] = 0;
+        const auto result = indexed_raster(draw(half),256,256);
+        const auto& eq = result.raster.blend_equations;
+        check(result.write_mask == 7 && eq && eq->enabled &&
+              eq->color == BlendEquation{BlendFactor::one,BlendFactor::one,BlendOperation::add});
+        half[0xb5] = 0xbf800000;
+        reject(draw(half),"unsupported_viewport");
+        half[0xb5] = 0;
+        half[0x1e0] = 0x61010121;
+        reject(draw(half),"unsupported_blend");
+        half[0x1e0] = 0x61010101;
+        half[0x8e] = 0x17;
+        reject(draw(half),"unsupported_color_mask");
+    }
     for (Word size : {1024u, 256u}) {
         const bool cull = size == 256;
         const auto state = indexed_raster(draw(context(size,cull)), size, size);

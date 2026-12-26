@@ -4,10 +4,15 @@
 
 #include "compiled_artifact.hpp"
 #include "indexed_texture_lease.hpp"
+#include "indexed_compute_texture.hpp"
+#include "gpu/indexed_grid_proof.hpp"
 #include "scoped_mip.hpp"
 #include "gpu/indexed_raster.hpp"
 #include "gpu/indexed_streams.hpp"
 #include "gpu/indexed_surface.hpp"
+#include "gpu/indexed_bc7.hpp"
+#include "gpu/indexed_bgra.hpp"
+#include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_stage_resources.hpp"
 #include "gpu/indexed_sampler_constants.hpp"
 #include "realtime_surface_write.hpp"
@@ -177,7 +182,8 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
                  const char* json, NSString* reflection_hash = nil,
                  std::optional<Word> guarded_storage_element = std::nullopt,
                  const IndexedDrawStep* indexed = nullptr,
-                 std::optional<IndexedStreamPosition> position = {}) {
+                 std::optional<IndexedStreamPosition> position = {},
+                 NSDictionary* __strong* grid_fields = nullptr) {
     const auto metadata = read(json);
     if (reflection_hash && ![digest(metadata) isEqual:reflection_hash])
         fail("compiled_storage_proof_reflection_mismatch");
@@ -185,17 +191,18 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     NSData* data = [NSData dataWithBytes:metadata.data() length:metadata.size()];
     const auto fields = object([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
     if (word(fields[@"version"]) != 2) fail("unsupported_compiled_metadata_version");
-    const auto name = expected == CompiledStage::vertex ? @"vertex" : @"fragment";
+    if ((expected == CompiledStage::compute) != (grid_fields != nullptr)) fail("invalid_compiled_stage_entry");
+    const auto name = grid_fields ? @"compute" : expected == CompiledStage::vertex ? @"vertex" : @"fragment";
     if (![name isEqual:fields[@"stage"]] || ![@"main" isEqual:fields[@"entry_point"]])
         fail("invalid_compiled_stage_entry");
     if (![capture_hash isEqual:fields[@"capture_sha256"]]) fail("compiled_draw_capture_mismatch");
     if (![digest(code) isEqual:fields[@"spirv_sha256"]]) fail("compiled_module_hash_mismatch");
-    const auto draw = object(fields[@"draw"]);
+    const auto draw = object(grid_fields ? fields[@"dispatch"] : fields[@"draw"]);
     StageInput input{};
     input.queue = word(draw[@"queue"]);
     input.sequence = word(draw[@"sequence"]);
     input.offset = word(draw[@"packet_word_offset"]);
-    if (indexed) {
+    if (indexed || grid_fields) {
         if (position) {
             if (integer(draw[@"segment_address"], (Address{1} << 48)-1) != position->segment ||
                 word(draw[@"ordinal"]) != position->ordinal ||
@@ -205,6 +212,10 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
         } else if (draw[@"segment_address"] || draw[@"ordinal"]) {
             fail("unexpected_indexed_segment");
         }
+    }
+    if (grid_fields) {
+        *grid_fields = fields;
+    } else if (indexed) {
         const auto& p = indexed->indices;
         if (input.offset != p.draw_offset || word(draw[@"instance_count"]) != p.instances ||
             integer(draw[@"index_address"],UINT64_MAX) != p.address || word(draw[@"index_width"]) != p.width ||
@@ -2873,7 +2884,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         fail("indexed_pack_hash_mismatch");
     const auto abi = json_bytes(abi_data);
     NSString* entry = vertex ? @"vertex_main" : @"fragment_main";
-    if (!vertex && module.bindings.empty() && module.push_constants.empty()) {
+    if (module.bindings.empty() && module.push_constants.empty()) {
         if (abi[@"push_constant"] != NSNull.null || abi[@"buffer_size_table_index"] != NSNull.null)
             fail("indexed_empty_stage_abi");
     } else {
@@ -2949,6 +2960,7 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     case IndexedSurfaceFormat::rgb10a2_unorm: format = MTLPixelFormatRGB10A2Unorm; break;
     case IndexedSurfaceFormat::rgba8_unorm: format = MTLPixelFormatRGBA8Unorm; break;
     case IndexedSurfaceFormat::bgra8_srgb: format = MTLPixelFormatBGRA8Unorm_sRGB; break;
+    case IndexedSurfaceFormat::rgba16_float: format = MTLPixelFormatRGBA16Float; break;
     case IndexedSurfaceFormat::rg16_float: format = MTLPixelFormatRG16Float; break;
     }
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:s.width height:s.height mipmapped:NO];
@@ -2960,9 +2972,9 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     d.usage = s.target ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
     if (present) d.usage |= MTLTextureUsageShaderRead;
     auto t = [device newTextureWithDescriptor:d];
-    if (!t || s.linear.size() != size_t(s.width)*s.height*4) fail("indexed_surface_allocation");
+    if (!t || s.linear.size() != size_t(s.width)*s.height*s.pixel_bytes()) fail("indexed_surface_allocation");
     [t replaceRegion:MTLRegionMake2D(0,0,s.width,s.height) mipmapLevel:0 slice:0
-           withBytes:s.linear.data() bytesPerRow:s.width*4 bytesPerImage:s.linear.size()];
+           withBytes:s.linear.data() bytesPerRow:s.width*s.pixel_bytes() bytesPerImage:s.linear.size()];
     return t;
 }
 
@@ -2970,6 +2982,45 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
 // layout as the scoped capture path. All levels are supplied by the guest.
 id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8>& d,
                                    std::span<const Snapshot> memory, bool& mipmapped) {
+    mipmapped = false;
+    auto sampled = [&](MTLPixelFormat format, Word width, Word height, Word layers,
+                       size_t row, size_t slice, std::span<const uint8_t> bytes) {
+        const bool array = d[3] >> 28 == 13;
+        if (!layers || layers > 2048 || bytes.size() != slice*layers) fail("indexed_texture_shape");
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                             width:width height:height mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        if (array) {
+            desc.textureType = MTLTextureType2DArray;
+            desc.arrayLength = layers;
+        }
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) fail("indexed_texture_allocation");
+        for (Word layer=0; layer<layers; ++layer)
+            [texture replaceRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0 slice:layer
+                withBytes:bytes.data()+slice*layer bytesPerRow:row bytesPerImage:slice];
+        return texture;
+    };
+    if (d[3] == 0xd0900fac) {
+        if (!device.supportsBCTextureCompression) fail("unsupported_indexed_bc7_device");
+        const auto bc = indexed_bc7(d,memory);
+        const auto row = ((bc.width+3)/4)*16;
+        return sampled(MTLPixelFormatBC7_RGBAUnorm,bc.width,bc.height,bc.layers,
+                       row,row*((bc.height+3)/4),bc.linear);
+    }
+    if (d[3] == 0x91b00f2e) {
+        const auto bgra = indexed_bgra(d,memory);
+        return sampled(bgra.srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm,
+                       bgra.width,bgra.height,1,bgra.width*4,bgra.linear.size(),bgra.linear);
+    }
+    if (indexed_data_control(d[3])) {
+        const auto image = indexed_data_image(d);
+        const auto data = image.detile(resource_range(image.address,image.bytes,memory));
+        const auto format = image.format == IndexedDataFormat::r16_unorm ? MTLPixelFormatR16Unorm :
+            image.format == IndexedDataFormat::r32_float ? MTLPixelFormatR32Float : MTLPixelFormatBGRA8Unorm;
+        return sampled(format,image.width,image.height,1,image.width*image.texel_bytes,data.size(),data);
+    }
     const bool small = scoped_small_mip_descriptor(d);
     const bool rect = scoped_rect_mip_descriptor(d);
     mipmapped = small || rect || scoped_mip_descriptor(d);
@@ -3010,6 +3061,8 @@ id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,
     return [device newSamplerStateWithDescriptor:d];
 }
 }
+
+#include "indexed_compute_artifact.inc"
 
 namespace {
 IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::span<const uint8_t> original,
@@ -3107,6 +3160,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
             if (state.write_mask == 3)
                 desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen;
+            else if (state.write_mask == 7)
+                desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
             auto layout = [MTLVertexDescriptor vertexDescriptor];
             std::vector<DrawUpload> streams;
             // 0 is push data, 1..8 storage and 25 the byte-size table.
@@ -3145,7 +3200,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             const auto index = uploads.copy(device,fetch.indices,0);
             if (!pipeline || !index.buffer) fail("indexed_pipeline_setup");
             [encoder setRenderPipelineState:pipeline];
-            bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
+            if (!vs.input.module.push_constants.empty() || !vs.input.module.bindings.empty())
+                bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
             if (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty())
                 bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
             for (size_t i=0; i<streams.size(); ++i)
@@ -3169,18 +3225,20 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) fail("indexed_draw_failed");
         std::vector<uint8_t> pixels(target.linear.size());
-        [output getBytes:pixels.data() bytesPerRow:target.width*4
+        const size_t stride = target.pixel_bytes();
+        [output getBytes:pixels.data() bytesPerRow:target.width*stride
               fromRegion:MTLRegionMake2D(0,0,target.width,target.height) mipmapLevel:0];
         size_t changed = 0;
-        for (size_t i=0; i<pixels.size(); i+=4)
-            changed += std::memcmp(pixels.data()+i,target.linear.data()+i,4) != 0;
+        for (size_t i=0; i<pixels.size(); i+=stride)
+            changed += std::memcmp(pixels.data()+i,target.linear.data()+i,stride) != 0;
         // Distinguish an alpha-only change or clear from varied RGB.
-        std::set<Word> colors;
-        const Word mask = target.format == IndexedSurfaceFormat::rg16_float ? UINT32_MAX :
+        std::set<uint64_t> colors;
+        const uint64_t mask = target.format == IndexedSurfaceFormat::rgba16_float ? 0xffffffffffffull :
+            target.format == IndexedSurfaceFormat::rg16_float ? UINT32_MAX :
             target.format == IndexedSurfaceFormat::bgra8_unorm ? 0xffffff : 0x3fffffff;
-        for (size_t i=0; i<pixels.size() && colors.size()<256; i+=4) {
-            Word value;
-            std::memcpy(&value,pixels.data()+i,4);
+        for (size_t i=0; i<pixels.size() && colors.size()<256; i+=stride) {
+            uint64_t value = 0;
+            std::memcpy(&value,pixels.data()+i,stride);
             colors.insert(value & mask);
         }
         auto writes = indexed_writeback(target,pixels);
