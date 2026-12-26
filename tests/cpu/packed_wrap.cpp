@@ -65,7 +65,8 @@ void probe(Engine& cpu, uint64_t pc, bool wide, Source form, uint8_t opcode,
     cpu.read(data, output);
     if (fault) {
         if (result.reason == Reason::fault && result.detail == "read_unmapped" &&
-            result.state.rip == pc + 9 && result.fault_address == address) return;
+            result.state.rip == pc + 9 &&
+            result.fault_address == (opcode == 0x6a || opcode == 0xf6 ? end : address)) return;
     } else if (result.reason == Reason::service && result.trap_pc == pc + bytes.size() - 1 &&
                output == expected) return;
     std::fprintf(stderr, "opcode=%x width=%u source=%d %s rip=%llx\n",
@@ -290,6 +291,57 @@ void streaming_stores(Engine& cpu, uint64_t pc) {
         throw std::runtime_error("VMOVNTPS streaming loop and SFENCE");
 }
 
+using DwordBlock = std::array<uint32_t,8>;
+constexpr DwordBlock unpack_left{0x00020001,0x7fff0003,0,0,0xfffe00c8,0x002c0003,0xffff0000,0x11223344};
+constexpr DwordBlock unpack_right{0x010000ff,0x00808000,0xffffffff,0x80808080,
+                                  0x7fff0001,0xff010002,0x00010203,0x40008000};
+
+void unpack_and_sad(Engine& cpu, uint64_t& pc, bool wide, Source form) {
+    const auto& a = unpack_left;
+    const auto& b = unpack_right;
+    auto check = [&](uint8_t opcode, DwordBlock expected) {
+        if (!wide) std::fill(expected.begin()+4, expected.end(), 0);
+        probe(cpu,pc,wide,form,opcode,std::bit_cast<Bytes>(a),std::bit_cast<Bytes>(b),
+              std::bit_cast<Bytes>(expected));
+        pc += 32;
+    };
+    check(0x62,{a[0],b[0],a[1],b[1],a[4],b[4],a[5],b[5]});
+    check(0x6a,{a[2],b[2],a[3],b[3],a[6],b[6],a[7],b[7]});
+    // One unsigned sum per eight bytes. The second group is 4*255 + 4*128.
+    check(0xf6,{0x282,0,0x5fc,0,0x273,0,0x2e4,0});
+}
+
+void packed_reduction(Engine& cpu, uint64_t& pc) {
+    constexpr uint8_t program[]{
+        0xc5,0x7e,0x6f,0x17,                // vmovdqu ymm10, [rdi]
+        0xc5,0xfe,0x6f,0x47,32,             // vmovdqu ymm0, [rdi+32]
+        0xc5,0x7e,0x6f,0x47,32,             // vmovdqu ymm8, [rdi+32]
+        0xc5,0x2d,0x6a,0xd8,                // vpunpckhdq ymm11, ymm10, ymm0
+        0xc5,0x2d,0x62,0xd0,                // vpunpckldq ymm10, ymm10, ymm0
+        0xc5,0x25,0xf6,0xd8,                // vpsadbw ymm11, ymm11, ymm0
+        0xc4,0x41,0x2d,0x67,0xd3,           // vpackuswb ymm10, ymm10, ymm11
+        0xc5,0x2d,0xfe,0xc8,                // vpaddd ymm9, ymm10, ymm0
+        0xc5,0x7e,0x7f,0x4f,64,             // vmovdqu [rdi+64], ymm9
+        0xc4,0xc3,0xfd,0x00,0xc1,0xd8,      // vpermq ymm0, ymm9, 216
+        0xc4,0xc3,0x2d,0x4a,0xc0,0x00,      // vblendvps ymm0, ymm10, ymm8, ymm0
+        0xc4,0xe3,0x7d,0x19,0xc1,1,         // vextractf128 xmm1, ymm0, 1
+        0xc4,0xe2,0x71,0x02,0xc0,           // vphaddd xmm0, xmm1, xmm0
+        0xc5,0xf9,0x7e,0xc0,0xcc,           // vmovd eax, xmm0; int3
+    };
+    cpu.write(pc,program);
+    cpu.write(data,std::bit_cast<Bytes>(unpack_left));
+    cpu.write(data+32,std::bit_cast<Bytes>(unpack_right));
+    const auto id=cpu.create({.rip=pc,.rax=UINT64_MAX,.rdi=data});
+    const auto result=cpu.run(id,20,std::chrono::steady_clock::now()+3s);
+    Bytes actual{};
+    cpu.read(data+64,actual);
+    constexpr DwordBlock added{0xff0300,0x80817f03,0xfe,0x8080817f,0x7f0000c9,0xff032c05,0x10302,0x400080a4};
+    if (result.reason!=Reason::service || result.trap_pc!=pc+sizeof(program)-1 ||
+        result.state.rax!=0xfe0200ca || std::bit_cast<DwordBlock>(actual)!=added)
+        throw std::runtime_error("packed byte difference reduction");
+    pc += 96;
+}
+
 void pack_mask(Engine& cpu) {
     using Dwords = std::array<int32_t, 8>;
     constexpr uint8_t program[]{
@@ -332,6 +384,7 @@ int main(int argc, char** argv) try {
             extrema<uint8_t>(*cpu, pc, wide, form, 0xda, 0xde);
             extrema<int8_t>(*cpu, pc, wide, form, 0x38, 0x3c);
             dword_products(*cpu, pc, wide, form);
+            unpack_and_sad(*cpu, pc, wide, form);
             for (bool add : {false, true}) {
                 probe<uint16_t>(*cpu, pc, wide, form, add ? 0xfd : 0xf9, add);
                 probe<uint8_t>(*cpu, pc + 64, wide, form, add ? 0xfc : 0xf8, add);
@@ -341,6 +394,7 @@ int main(int argc, char** argv) try {
             }
         }
     }
+    packed_reduction(*cpu,pc);
     streaming_stores(*cpu,pc);
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
