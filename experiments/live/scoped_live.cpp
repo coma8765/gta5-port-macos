@@ -409,6 +409,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const auto pending = growing.find(thread);
             check(pending != growing.end(), "unsolicited_agc_growth_return");
             progress.nid = pending->second.nid;
+            ServiceTimer timer(progress.nid, "libSceAgc.prx", progress.calls, progress.indexed_flips);
             pending->second.link.finish(engine.memory(), regs);
             const auto result = advance_context(pending->second, true);
             if (!result) continue;
@@ -926,7 +927,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     work.caller = progress.caller;
                     work.nid = nid;
                     work.fallback = fallback;
-                    work.op.begin(regs.rdi, words);
+                    work.op.begin(regs.rdi, words, regs.rsp, stack);
                     value = advance_context(work, false);
                     if (!value) growing.emplace(thread, std::move(work));
                     return value != 0;
@@ -945,7 +946,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else if (std::ranges::count(scoped_index_nids, nid)) value = scoped_index(engine, nid, regs, stack);
                     else if (std::ranges::count(std::span(scoped_register_nids).subspan(1), nid)) value = scoped_registers(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_copy_nids, nid)) value = scoped_copy(engine, nid, regs, stack);
-                    else if (std::ranges::count(scoped_flow_nids, nid)) value = scoped_flow(engine, nid, regs, stack);
+                    else if ((nid == scoped_flow_nids[0] || nid == scoped_flow_nids[6]) && !growing.contains(thread)) {
+                        if (!record(scoped_fixed_words(nid, regs).value(), true)) continue;
+                    } else if (std::ranges::count(scoped_flow_nids, nid)) value = scoped_flow(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_agc_atomic_nids, nid)) value = scoped_agc_atomic(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_info_nids, nid)) value = scoped_info(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_interp_nids, nid)) value = scoped_interp(engine, nid, regs, stack);

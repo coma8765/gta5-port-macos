@@ -56,6 +56,18 @@ inline uint32_t patch_cond_exec(cpu::Engine& engine, const cpu::Registers& r, bo
 }
 }
 
+// Command/src/Control.cpp WriteJump. The direct and callback paths
+// snapshot identical packet words before running any guest allocator.
+inline std::array<uint32_t, 4> scoped_jump_words(const cpu::Registers& r, bool compute) {
+    const auto target = compute ? r.rdx : r.rcx;
+    const auto policy = uint32_t(compute ? r.rsi : r.rdx) & 3u;
+    const auto size = uint32_t(compute ? r.rcx : r.r8) & 0xfffffu;
+    const auto chain = compute ? 1u : uint32_t(r.rsi) & 1u;
+    const auto control = (compute ? 0x0f800000u : 0x0f200000u) |
+                         (policy << 28) | (chain << 20) | size;
+    return {0xc0023f00, uint32_t(target) & ~3u, uint32_t(target >> 32), control};
+}
+
 // AnyPS5 7251c7a8 libSceAgc/{DcbFlow,Acb}/src/{Control,Sync}.cpp,
 // Command/src/Control.cpp, Cb/src/Branch.cpp and Patch/src/{Branch,Rewind}.cpp.
 // Record references without following a jump, polling or writing its target.
@@ -67,16 +79,8 @@ inline uint64_t scoped_flow(cpu::Engine& engine, std::string_view nid, const cpu
         return scoped_append(engine, r, words, stack);
     };
     auto hi = [](uint64_t v) { return uint32_t(v >> 32); };
-    if (nid == ids[0] || nid == ids[6]) {
-        const bool compute = nid == ids[6];
-        const auto target = compute ? r.rdx : r.rcx;
-        const auto policy = uint32_t(compute ? r.rsi : r.rdx) & 3u;
-        const auto size = uint32_t(compute ? r.rcx : r.r8) & 0xfffffu;
-        const auto chain = compute ? 1u : uint32_t(r.rsi) & 1u;
-        const auto control = (compute ? 0x0f800000u : 0x0f200000u) |
-                             (policy << 28) | (chain << 20) | size;
-        return emit({0xc0023f00, uint32_t(target) & ~3u, hi(target), control});
-    }
+    if (nid == ids[0] || nid == ids[6])
+        return scoped_append(engine, r, scoped_jump_words(r, nid == ids[6]), stack);
     if (nid == ids[1]) {
         check_scoped_stack(r.rsp, 52, stack);
         auto target = [&](uint64_t slot) {

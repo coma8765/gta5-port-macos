@@ -2,6 +2,7 @@
 
 #include "profile.hpp"
 #include "scoped_append.hpp"
+#include "scoped_flow.hpp"
 #include <optional>
 
 namespace ps5::runtime::live_profile {
@@ -86,6 +87,7 @@ struct ScopedContextWords {
     std::array<uint32_t, 32> words{};
     std::array<uint32_t, 4> groups{};
     size_t size{};
+    bool checked_append{};
 };
 
 template<size_t N>
@@ -107,6 +109,11 @@ inline ScopedContextWords scoped_indirect_words(const cpu::Registers& regs, uint
 }
 
 inline std::optional<ScopedContextWords> scoped_fixed_words(std::string_view nid, const cpu::Registers& regs) {
+    if (nid == scoped_flow_nids[0] || nid == scoped_flow_nids[6]) {
+        auto plan = scoped_single_group(scoped_jump_words(regs, nid == scoped_flow_nids[6]));
+        plan.checked_append = true;
+        return plan;
+    }
     if (nid == cx_indirect_nid) return scoped_indirect_words(regs, indirect::cx);
     if (nid == sh_indirect_nid) return scoped_indirect_words(regs, indirect::sh);
     if (nid == uc_indirect_nid) return scoped_indirect_words(regs, indirect::uc);
@@ -122,7 +129,9 @@ inline ScopedContextWords scoped_context_words(uint32_t op) {
     if (op > 3) throw std::runtime_error("invalid_agc_context_operation");
     if (op == 1) return {{0xc0012800, 0, 0x80018001, 0xc0001200, 1}, {5}, 5};
     ScopedContextWords result{};
-    auto& [words, groups, n] = result;
+    auto& words = result.words;
+    auto& groups = result.groups;
+    auto& n = result.size;
     size_t group = 0;
     auto pad = [&](unsigned count) {
         words[n] = 0xc0001000u | ((count - 2) << 16);
@@ -153,7 +162,8 @@ inline uint64_t scoped_context_state(cpu::Engine& engine, const cpu::Registers& 
 class ScopedContextOp {
     ScopedContextWords plan_{};
     size_t group_{}, offset_{};
-    uint64_t first_{};
+    uint64_t first_{}, rsp_{};
+    ScopedStackBounds stack_{};
 
 public:
     uint64_t dcb{}, callback{}, user{};
@@ -162,7 +172,8 @@ public:
     void begin(const cpu::Registers& r) {
         begin(r.rdi, scoped_context_words(uint32_t(r.rsi)));
     }
-    void begin(uint64_t descriptor, const ScopedContextWords& plan) {
+    void begin(uint64_t descriptor, const ScopedContextWords& plan,
+               uint64_t rsp = 0, ScopedStackBounds stack = {}) {
         size_t count = 0;
         for (auto n : plan.groups) {
             if (count == plan.size && !n) continue;
@@ -173,6 +184,8 @@ public:
         if (!count || count != plan.size) throw std::runtime_error("invalid_agc_record_plan");
         *this = ScopedContextOp{};
         plan_ = plan;
+        rsp_ = rsp;
+        stack_ = stack;
         dcb = descriptor;
     }
 
@@ -199,6 +212,20 @@ public:
             const auto space = (down - up) / 4;
             const auto available = space > reserved ? space - reserved : 0;
             if (available > UINT32_MAX) throw std::runtime_error("unsupported_agc_command_capacity");
+            // A jump retains the original GPU/stack destination policy after
+            // growth. Scratch storage is fixed and may never invoke a callback.
+            const auto words = std::span(plan_.words).subspan(offset_, need);
+            if (plan_.checked_append && (available >= need || (bottom >= stack_.bottom && bottom < stack_.top))) {
+                cpu::Registers args{};
+                args.rdi = dcb;
+                args.rsp = rsp_;
+                const auto packet = scoped_append(engine, args, words, stack_);
+                if (!first_) first_ = packet;
+                offset_ += need;
+                ++group_;
+                resumed = false;
+                continue;
+            }
             if (available < need) {
                 if (resumed) throw std::runtime_error("insufficient_agc_growth");
                 if (!grow || need > UINT32_MAX - reserved)
@@ -211,7 +238,6 @@ public:
             // Context state may be recorded in guest scratch memory for
             // later copying. The submit path independently qualifies its range.
             std::array<uint8_t, 32 * sizeof(uint32_t)> prior{}, bytes_out{};
-            const auto words = std::span(plan_.words).subspan(offset_, need);
             const auto packet = agc_queue_detail::append(engine, dcb, words,
                 std::span(prior).first(words.size_bytes()), std::span(bytes_out).first(words.size_bytes()),
                 agc_queue_detail::Destination::guest_recording);
