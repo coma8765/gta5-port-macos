@@ -38,7 +38,10 @@ for enabled in ("0", "1"):
             raise RuntimeError(f"incomplete {encoding} coverage")
     for seq, (name, helpers, refused) in cases.items():
         cost, native, fallback, count = (b-a for a, b in zip(frames[seq], frames[seq+1]))
-        if active and name.startswith("div_"):
+        if name == "mul_mode":
+            if (cost, native, fallback, count) != (3, 2, 1, 0):
+                raise RuntimeError(f"VMULSS rejection {cost=} {native=} {fallback=} {count=}")
+        elif active and name.startswith("div_"):
             if (native, fallback, count) != (2 + helpers, refused, 0) or (
                     name != "div_fault" and cost != 3 + helpers):
                 raise RuntimeError(f"inline {name} {cost=} {native=} {fallback=} {count=}")

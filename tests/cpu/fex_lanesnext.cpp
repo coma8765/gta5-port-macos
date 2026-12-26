@@ -31,8 +31,7 @@ int main() try {
         cpu->map(data, 4096, 6);
     }
     unsigned frame = 0;
-    // Each pair is register then memory. Only the first two operations
-    // run through Unicorn's SSE path, which preserves the high half.
+    // Each pair is register then memory. Narrow VEX writes clear YMMH.
     struct Form { uint8_t op, pp; bool wide; };
     constexpr Form forms[]{
         {0x12,3,false}, {0x12,2,false}, // VMOVDDUP and VMOVSLDUP
@@ -118,9 +117,6 @@ int main() try {
             const auto source = std::bit_cast<std::array<uint32_t,26>>(bytes);
             const unsigned src = alias ? 0 : 16;
             std::array<uint32_t,8> lanes{};
-            if (op == 0x12) {
-                for (unsigned i = 4; i < 8; ++i) lanes[i] = source[i];
-            }
             for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
                 unsigned index;
                 if (pp == 3) index = i & 1;

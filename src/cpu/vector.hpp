@@ -321,8 +321,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && !pp &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || (wide && (opcode == 0x5f || opcode == 0xc2)));
-    const bool float_and_not = map == 1 && wide && !pp && opcode == 0x55;
-    const bool float_xor = map == 1 && wide && !pp && opcode == 0x57;
+    const bool float_and_not = map == 1 && pp <= 1 && opcode == 0x55;
+    const bool float_xor = map == 1 && pp <= 1 && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
     const bool aligned_integer_move = map == 1 && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
     const bool aligned_move = aligned_integer_move ||
@@ -337,14 +337,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool permute64 = map == 3 && pp == 1 && w && wide && (opcode == 0 || opcode == 1);
     // VPAND and VANDPS/PD operate on bits without FP exceptions or conversion.
     const bool packed_and = map == 1 &&
-        ((pp == 1 && opcode == 0xdb) || (wide && pp <= 1 && opcode == 0x54));
+        ((pp == 1 && opcode == 0xdb) || (pp <= 1 && opcode == 0x54));
     const bool load_dword = map == 1 && pp == 1 && !w && !wide && opcode == 0x6e;
     const bool insert_dword = map == 3 && pp == 1 && !w && !wide && opcode == 0x22;
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool wrapping = map == 1 && pp == 1 &&
         ((opcode >= 0xf8 && opcode <= 0xfe) || opcode == 0xd4);
     const bool unpack_low_ps = map == 1 && ((!pp && opcode == 0x14) || (pp == 1 && opcode == 0x62));
-    const bool or_ps = map == 1 && !pp && opcode == 0x56;
+    const bool or_ps = map == 1 && pp <= 1 && opcode == 0x56;
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
     const bool test_bits = map == 2 && pp == 1 && opcode == 0x17;
     const bool extend_q = map == 2 && pp == 1 && (opcode == 0x22 || opcode == 0x34);
@@ -396,8 +396,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VINSERTF128 and VINSERTI128 copy the same 128 bits without conversion.
     const bool insert_half = map == 3 && pp == 1 && !w && wide && (opcode == 0x18 || opcode == 0x38);
     const bool mix_ps = map == 1 && pp == 0 && opcode == 0xc6;
-    const bool duplicate_float = map == 1 && pp == 2 && !lhs &&
-        (opcode == 0x16 || (opcode == 0x12 && !wide && direct));
+    const bool duplicate_float = map == 1 && !lhs &&
+        ((pp == 2 && opcode == 0x16) || (pp >= 2 && opcode == 0x12 && !wide));
+    const bool move_qword = map == 1 && ((pp == 2 && opcode == 0x7e) ||
+        (pp == 1 && (opcode == 0xd6 || (w && (opcode == 0x6e || opcode == 0x7e)))));
     // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
     // VBLENDVPS and VBLENDVPD both consume a full register or m128/m256
@@ -414,7 +416,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !lane_permute && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
-        !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
+        !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
         !unpack_low_ps && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -502,10 +504,18 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs || wide) return {};
         kind = opcode == 0x6e ? Kind::from_gpr : Kind::to_gpr;
         length = 8;
-    } else if (map == 1 && ((pp == 2 && opcode == 0x7e) || (pp == 1 && opcode == 0xd6) ||
-                            (pp == 1 && w && (opcode == 0x6e || opcode == 0x7e)))) {
+    } else if (move_qword) {
         if (lhs || wide) return {};
-        if (direct) return delegate;
+        if (direct) {
+            // VMOVQ register forms clear bits 255:64 even for an in-place move.
+            if (decoded_size && decoded_size != prefix + 2) return delegate;
+            const bool reverse = opcode == 0xd6;
+            alignas(uint64_t) Vector source{}, result{};
+            if (!read(UC_X86_REG_XMM0 + (reverse ? reg : rm), source)) return {};
+            std::copy_n(source.begin(), 2, result.begin());
+            if (!write(UC_X86_REG_YMM0 + (reverse ? rm : reg), result)) return {};
+            return {pc + prefix + 2};
+        }
         kind = opcode == 0xd6 || (pp == 1 && opcode == 0x7e) ? Kind::store : Kind::load;
         length = 8;
     } else if (map == 1 && pp == 1 && opcode == 0x6e && !w) {
@@ -612,6 +622,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::mix;
     } else if (duplicate_float) {
         kind = Kind::duplicate_float;
+        if (pp == 3) length = 8; // VMOVDDUP xmm,m64 reads just one qword.
     } else if (blend_dwords) {
         kind = Kind::blend_immediate;
     } else if (shuffle_ps || packed_shuffle) {
@@ -621,7 +632,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
         if (lhs || wide) return {};
         kind = Kind::to_gpr;
-    } else if (packed_xor || (map == 1 && pp <= 1 && opcode == 0x57 && (direct || float_xor))) {
+    } else if (packed_xor || float_xor) {
         kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
     } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
         kind = Kind::equal;
@@ -1267,9 +1278,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             for (unsigned i = 0; i < 4; ++i)
                 value[lane + i] = (i < 2 ? left : rhs)[lane + ((selector >> (2 * i)) & 3)];
     } else if (kind == Kind::duplicate_float) {
-        // VMOVSLDUP repeats even dwords; VMOVSHDUP repeats odd dwords.
-        const unsigned select = opcode == 0x16 ? 1 : 0;
-        for (unsigned i = 0; i < length / 4; ++i) value[i] = rhs[(i & ~1u) | select];
+        if (pp == 3) {
+            value[0] = value[2] = rhs[0];
+            value[1] = value[3] = rhs[1];
+        } else {
+            // VMOVSLDUP repeats even dwords, VMOVSHDUP repeats odd dwords.
+            const unsigned select = opcode == 0x16 ? 1 : 0;
+            for (unsigned i = 0; i < length / 4; ++i) value[i] = rhs[(i & ~1u) | select];
+        }
     } else if (kind == Kind::blend_immediate) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};

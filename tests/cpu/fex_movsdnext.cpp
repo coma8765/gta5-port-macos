@@ -82,7 +82,7 @@ int main() try {
         const bool reverse = f.op == 0x11 || f.op == 0xd6;
         if (high || w) {
             const uint8_t map = high ? 0x41 : 0xe1;
-            bytes.insert(bytes.end(), {0xc4,map,uint8_t(w ? f.ctrl : f.ctrl & 127)});
+            bytes.insert(bytes.end(), {0xc4,map,uint8_t(w ? f.ctrl : f.ctrl & (f.kind == merge ? 0x3f : 0x7f))});
         } else bytes.insert(bytes.end(), {0xc5,f.ctrl});
         bytes.push_back(f.op);
         if (mem) {
@@ -146,7 +146,7 @@ int main() try {
         if (f.kind == load) {
             expected[0][0] = f.width == 4 ? uint32_t(word) : word;
             expected[0][1] = 0;
-            if (f.op >= 0x6e && (!sib || f.width == 4)) expected[0][2] = expected[0][3] = 0;
+            expected[0][2] = expected[0][3] = 0;
         } else if (f.kind == store) {
             auto src = std::bit_cast<std::array<uint8_t,8>>(input[0][0]);
             std::copy_n(src.begin(), f.width, pattern.begin()+4);
@@ -155,8 +155,10 @@ int main() try {
                 throw std::runtime_error("VMOVQ GPR width");
         } else {
             const auto low = input[alias ? 0 : 2][0];
-            expected[0][0] = f.width == 8 ? low : (input[0][0] & ~0xffffffffULL) | uint32_t(low);
-            if (f.kind == quad) expected[0][1] = 0;
+            // The encoded merge source is xmm1 (or xmm9), even for aliases.
+            expected[0][0] = f.width == 8 ? low : (input[1][0] & ~0xffffffffULL) | uint32_t(low);
+            expected[0][1] = f.kind == quad ? 0 : input[1][1];
+            expected[0][2] = expected[0][3] = 0;
         }
         for (auto* cpu : {ref.get(), trial.get()}) {
             Bytes observed{};
