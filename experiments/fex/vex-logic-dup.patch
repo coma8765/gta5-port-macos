@@ -1,0 +1,44 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -881,6 +881,5 @@
+        Opcode == 0x64 || Opcode == 0x66 || Opcode == 0x6c || Opcode == 0x67 ||
+        (Wide ? (Opcode == 0xd4 || Opcode == 0xfe || Opcode == 0xfa) : Opcode == 0x65));
+-    // The pinned SSE helpers implement only the narrow 0F 12 forms
+-    // and preserve YMMH. vector_step corrects SHDUP and immediate PERMIL.
++    // Narrow duplicate forms have no merge source.
+     const bool LegacyDup = Map == 1 && !Wide && Opcode == 0x12 && PP >= 2;
+     const bool HighDup = Map == 1 && Opcode == 0x16 && PP == 2;
+@@ -898,5 +897,4 @@
+       } else if (!Imm.IsNone()) return Stop();
+       Outputs = 1ULL << FPIndex;
+-      if (LegacyDup) Inputs = Outputs;
+       if (Memory) {
+         if (!CTX->SyscallHandler->CheckedMemoryTable() ||
+@@ -1084,6 +1082,6 @@
+       // Mode bit 18 permits a clear precision flag. In the pinned backend
+       // SSE status updates never change the MXCSR field visible to STMXCSR.
+-      // Bitwise operations consume the old destination in every mode.
+-      Inputs = Logic ? Outputs : (1ULL << 18) | Outputs;
++      // VEX bitwise operations read vvvv and do not consult MXCSR.
++      Inputs = Logic ? (1ULL << Merge) : (1ULL << 18) | Outputs;
+       // Corrected forms read vvvv, including scalar merge lanes. As for
+       // register arithmetic, require sticky precision before native lowering.
+@@ -1378,4 +1376,5 @@
+       else Result = _VTrn(V, OpSize::i32Bit, Value, Value);
+       AVX128_StoreXMMRegister(FPIndex, Result, false);
++      AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
+     } else if (Memory && (HighDup || Permil)) {
+       CheckedSuffix = Suffix;
+@@ -1515,5 +1514,5 @@
+       }
+       // Load after the RAM guard so no SSA value crosses its exit.
+-      Ref A = AVX128_LoadXMMRegister(FPIndex, false), Result {};
++      Ref A = AVX128_LoadXMMRegister(Merge, false), Result {};
+       switch (Opcode) {
+       case 0x54: Result = _VAnd(V, V, A, B); break;
+@@ -1523,4 +1522,5 @@
+       }
+       AVX128_StoreXMMRegister(FPIndex, Result, false);
++      AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
+     } else if (InlineDiv) {
+       // Mode bit 18 proves masked exceptions, round-to-nearest and no
