@@ -344,9 +344,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
         checkpoint::Archive archive(options.extended_mappings);
-        if (load) archive.load(options.load, identity, state);
-        else {
-            const bool cloned = archive.save(options.save, identity, state, options.load);
+        auto compact = [](const char* path) {
+            return path && std::string_view(path).ends_with(".ps5z");
+        };
+        if (load) {
+            if (compact(options.load)) archive.load_compact(options.load, identity, state);
+            else archive.load(options.load, identity, state);
+        } else if (compact(options.save)) {
+            archive.save_compact(options.save, identity, state);
+        } else {
+            const bool cloned = archive.save(options.save, identity, state,
+                                             compact(options.load) ? nullptr : options.load);
             std::cerr << "checkpoint_clone=" << cloned << '\n';
         }
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")

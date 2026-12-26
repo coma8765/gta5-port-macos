@@ -78,13 +78,13 @@ public:
     }
     Output(const Output&) = delete;
     Output& operator=(const Output&) = delete;
-    ~Output() {
+    virtual ~Output() {
         close(fd);
         unlink(temp.c_str());
         if (cloned) rmdir(directory.c_str());
     }
 
-    void write(const void* data, size_t n) {
+    virtual void write(const void* data, size_t n) {
         auto p = static_cast<const uint8_t*>(data);
         while (n) {
             const auto count = std::min(block-used,n);
@@ -96,7 +96,7 @@ public:
         }
     }
 
-    bool publish(const char* path) {
+    virtual bool publish(const char* path) {
         flush();
         if (ftruncate(fd,offset) || fsync(fd) || link(temp.c_str(),path))
             throw std::runtime_error("checkpoint_publish");

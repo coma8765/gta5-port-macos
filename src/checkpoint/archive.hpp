@@ -1,6 +1,6 @@
 #pragma once
 
-#include "output.hpp"
+#include "compact.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
@@ -181,16 +181,25 @@ public:
             out->write(data,n);
         }
     }
-    // Verify a private, immutable copy before decoding even the first length.
-    template<class Visit> void load(const char* path, Digest identity, Visit visit) {
+private:
+    // Both encodings must verify the same complete image before decoding
+    // guest state. Compression never changes the guest ABI or mapping budget.
+    template<bool Compact, class Visit> void restore(const char* path, Digest identity, Visit& visit) {
         std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
         struct stat st{};
         require(file && !fstat(fileno(file.get()), &st) && S_ISREG(st.st_mode) &&
-                st.st_size >= 64 && uint64_t(st.st_size) <= file_limit());
-        input.resize(st.st_size - 32);
+                st.st_size > 0 && uint64_t(st.st_size) <= file_limit());
+        if constexpr (Compact) {
+            read_compact(file.get(),st.st_size,file_limit(),input);
+        } else {
+            require(st.st_size >= 64);
+            input.resize(st.st_size);
+            require(fread(input.data(),1,input.size(),file.get()) == input.size());
+        }
         Digest expected, actual;
-        require(fread(input.data(), 1, input.size(), file.get()) == input.size() &&
-                fread(expected.data(), 1, 32, file.get()) == 32);
+        require(input.size() >= 64 && input.size() <= file_limit());
+        std::memcpy(expected.data(),input.data()+input.size()-expected.size(),expected.size());
+        input.resize(input.size()-expected.size());
         hash.add(input.data(), input.size());
         require(hash.finish() == expected);
         item(actual);
@@ -199,9 +208,9 @@ public:
         visit(*this);
         require(cursor == input.size());
     }
-    template<class Visit> bool save(const char* path, Digest identity, Visit visit,
-                                    const char* seed = nullptr) {
-        out.reset(new Output(path,seed,file_limit()));
+    template<class Visit> bool store(const char* path, Digest identity, Visit& visit,
+                                     std::unique_ptr<Output> writer) {
+        out = std::move(writer);
         try {
             item(identity);
             visit(*this);
@@ -213,6 +222,21 @@ public:
             out.reset();
             throw;
         }
+    }
+
+public:
+    template<class Visit> void load(const char* path, Digest identity, Visit visit) {
+        restore<false>(path,identity,visit);
+    }
+    template<class Visit> void load_compact(const char* path, Digest identity, Visit visit) {
+        restore<true>(path,identity,visit);
+    }
+    template<class Visit> bool save(const char* path, Digest identity, Visit visit,
+                                    const char* seed = nullptr) {
+        return store(path,identity,visit,std::make_unique<Output>(path,seed,file_limit()));
+    }
+    template<class Visit> void save_compact(const char* path, Digest identity, Visit visit) {
+        store(path,identity,visit,std::make_unique<CompactOutput>(path,file_limit()));
     }
 };
 }

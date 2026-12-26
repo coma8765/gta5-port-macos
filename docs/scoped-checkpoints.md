@@ -21,7 +21,15 @@ Load alone continues through the ordinary dispatcher and returns its usual
 status, including 1 for a runtime failure. A run that stops before a requested
 trigger reports the real stop. A file that already exists is never replaced.
 
-When loading and saving on the same APFS volume, the writer tries to clone
+For limited disk space, choose an output name ending in `.ps5z` to
+compress each block independently. Keep this suffix when restoring.
+A compact checkpoint contains the same guest state and digest as an ordinary
+archive and requires the same memory budget to load. The reader checks the
+expanded size, integrity and compatibility before restoring the guest.
+Compression savings depend on the data. A compact file still contains
+private guest data.
+
+When both paths use ordinary files on the same APFS volume, the writer tries to clone
 the private source checkpoint. It compares each 64 KiB block with the new
 serialized bytes and writes changes to the clone. The result is a complete
 independent checkpoint with the usual digest. `checkpoint_clone=1` on

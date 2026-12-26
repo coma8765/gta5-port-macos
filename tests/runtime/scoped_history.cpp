@@ -1,5 +1,6 @@
 #include "scoped_release.hpp"
 #include "scoped_history.hpp"
+#include "checkpoint/compact.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -39,6 +40,78 @@ struct File {
         return std::vector<char>(std::istreambuf_iterator<char>(in), {});
     }
 };
+
+void compact_archive() {
+    File file;
+    checkpoint::Digest identity{1,2,3};
+    // Repeated bytes followed by a deterministic high-entropy tail.
+    std::vector<uint8_t> data(200*1024,0x5a);
+    uint32_t state = 0x12345678;
+    for (size_t i=128*1024; i<data.size(); ++i) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        data[i] = uint8_t(state);
+    }
+    checkpoint::Archive{}.save_compact(file.path,identity,[&](auto& ar) {
+        ar.bytes(data.data(),data.size());
+    });
+    const auto pristine = file.bytes();
+    check(!pristine.empty() && pristine.size() < data.size());
+    std::vector<uint8_t> restored(data.size());
+    checkpoint::Archive{}.load_compact(file.path,identity,[&](auto& ar) {
+        ar.bytes(restored.data(),17);
+        ar.bytes(restored.data()+17,restored.size()-17);
+    });
+    check(restored == data);
+    try {
+        checkpoint::Archive{}.save_compact(file.path,identity,[](auto&) {});
+        check(false);
+    } catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "checkpoint_publish"); }
+    check(file.bytes() == pristine);
+
+    bool visited = false;
+    auto visit = [&](auto&) { visited = true; };
+    auto wrong = identity;
+    wrong.back() ^= 1;
+    try {
+        checkpoint::Archive{}.load_compact(file.path,wrong,visit);
+        check(false);
+    } catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "checkpoint_incompatible"); }
+    check(!visited);
+    auto invalid = [&](auto mutate) {
+        auto bytes = pristine;
+        mutate(bytes);
+        File bad;
+        std::ofstream out(bad.path,std::ios::binary);
+        out.write(bytes.data(),bytes.size());
+        out.close();
+        check(bool(out));
+        rejected([&] { checkpoint::Archive{}.load_compact(bad.path,identity,visit); });
+        check(!visited);
+    };
+    invalid([](auto& bytes) { bytes[bytes.size()/2] ^= 1; });
+    invalid([](auto& bytes) { bytes.pop_back(); });
+    invalid([](auto& bytes) { bytes.push_back(0); });
+    invalid([](auto& bytes) {
+        const uint64_t oversized = (5ull << 30) + 1;
+        std::memcpy(bytes.data()+bytes.size()-sizeof(oversized), &oversized, sizeof(oversized));
+    });
+    // The block checksum alone cannot prove that the decoder consumed
+    // every byte. Extend a compressed record and recompute its CRC.
+    invalid([](auto& bytes) {
+        const auto offset = checkpoint::compact::magic.size();
+        uint32_t length;
+        std::memcpy(&length,bytes.data()+offset,sizeof(length));
+        check(length && length+1 < checkpoint::compact::block);
+        bytes.insert(bytes.begin()+offset+8+length,0);
+        ++length;
+        const auto* payload = reinterpret_cast<const uint8_t*>(bytes.data()+offset+8);
+        const uint32_t crc = crc32(checkpoint::compact::block,payload,length);
+        std::memcpy(bytes.data()+offset,&length,4);
+        std::memcpy(bytes.data()+offset+4,&crc,4);
+    });
+}
 
 void seeded_archive() {
     constexpr size_t block = 128*1024;
@@ -349,6 +422,7 @@ void malformed() {
 }
 
 int main() try {
+    compact_archive();
     seeded_archive();
     for (uint8_t tag : {3, 4}) { // Truncated async banks and unknown version.
         File bad;
