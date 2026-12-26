@@ -22,6 +22,13 @@ inline void run(const std::array<uint8_t,43>& image) {
     std::memcpy(text,image.data(),image.size());
     constexpr uint8_t jc[]{0x72,2,0xcc,0xcc,0xcc}; // FEX consumes native CF
     constexpr uint8_t dec[]{0x83,0xe8,1,0xcc};     // FEX changes all arithmetic flags
+    // SUB eax,1 followed by a short jump from +101 to +28 (MOV/RET).
+    constexpr uint8_t bridge[]{0x83,0xe8,1,0xeb,0xb7};
+    std::memcpy(text+96,bridge,sizeof(bridge));
+    // One JIT instruction immediately before a compiled CALL. The
+    // translator may chain a second JIT jump past a native entry.
+    auto* preceding = memory.map(code-4096,4096,5);
+    std::memcpy(preceding+4093,dec,3);
     std::memcpy(text+128,jc,sizeof(jc));
     std::memcpy(text+144,dec,sizeof(dec));
     auto* stack = memory.map(sp,4096,6);
@@ -96,5 +103,24 @@ inline void run(const std::array<uint8_t,43>& image) {
     setup(0x402,0xffffffff,sub);
     step(B::service,8,4,sub+4,(initial & ~mask) | 0x95);
     executor.frame(3);
+    // ARM ADD sets carry, the JIT sets different arithmetic flags,
+    // then MOV and RET must preserve them through service export.
+    setup(0x402,0xffffffff,code+96);
+    const uint64_t output = sp+64;
+    std::memcpy(stack+8,&trap,8);
+    check(uc_reg_write(raw,UC_X86_REG_RDI,&output) == UC_ERR_OK,"bridge output");
+    step(B::service,8,7,trap+1,(initial & ~mask) | 0x95);
+    uint32_t stored{};
+    std::memcpy(&stored,stack+64,4);
+    check(stored == 0xffffffffu,"bridge value");
+    executor.frame(4);
+    // The first bridge instruction gets one charge. This time there
+    // is no JIT jump. The native CALL must preserve the SUB flags.
+    setup(0x402,0xffffffff,code-3);
+    step(B::budget,4,4,code+21,(initial & ~mask) | 0x95);
+    uint64_t pushed{};
+    std::memcpy(&pushed,stack,8);
+    check(pushed == code+5,"native return address");
+    executor.frame(5);
 }
 }

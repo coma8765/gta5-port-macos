@@ -36,9 +36,12 @@ for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,
             sys.stderr.buffer.write(p.stderr)
             p.check_returncode()
         rows = [list(map(int, l.split()[1:])) for l in p.stderr.splitlines() if l.startswith(b'ARM_NATIVE ')]
-        assert [r[0] for r in rows] == [1, 2, 3]
+        assert [r[0] for r in rows] == [1, 2, 3, 4, 5]
         assert all(not r[6] for r in rows)
         # Per seed the full-budget and overflow calls each retire
         # ADD and RET. An interior stop and a short budget use FEX.
-        assert [r[3] for r in rows] == [16, 17, 23], rows
+        assert [r[3] for r in rows] == [16, 17, 23, 25, 28], rows
         assert rows[2][3] == rows[1][3]+6 and rows[2][7] == rows[1][7]+3
+        # The jump chains through MOV and RET. Falling straight into
+        # the native CALL after SUB executes exactly one JIT instruction.
+        assert rows[3][7] == rows[2][7]+4 and rows[4][7] == rows[3][7]+1, rows
