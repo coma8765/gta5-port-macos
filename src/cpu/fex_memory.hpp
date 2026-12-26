@@ -11,6 +11,18 @@ namespace ps5::cpu {
 // All native accesses must first check their full width and ELF permissions.
 // A null result requires a precise side exit before touching memory.
 class FexMemory final {
+#ifdef PS5_ARM_MEMORY_STATS
+public:
+    struct NativeStats {
+        uint64_t charges{}, direct_hits{}, direct_misses{}, stack_hits{}, stack_misses{};
+        uint64_t window_hits{}, window_misses{}, window_failures{}, stack_window_hits{};
+        uint64_t ordinary4{}, ordinary8{}, ordinary_fills{}, ordinary_failures{};
+        uint64_t fills{}, region_searches{};
+    };
+    // Bound only by the exclusive owner during native block execution.
+    NativeStats* native_stats{};
+private:
+#endif
     static constexpr uint64_t page = 4096;
     struct Region {
         uint64_t start;
@@ -48,6 +60,9 @@ class FexMemory final {
         const auto mask = ~(page - 1) | required | forbidden;
         if (size <= page - offset && (entry.tag & mask) == ((address - offset) | required))
             return entry.host + offset;
+#ifdef PS5_ARM_MEMORY_STATS
+        if (native_stats && required == 4 && forbidden == 1) ++native_stats->ordinary_fills;
+#endif
         return fill(address, size, required, forbidden);
     }
 public:
@@ -71,9 +86,20 @@ public:
         [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width) {
             const auto offset = address - start;
             if ((Write ? grant : grant & ~read_only) == memory.data_epoch &&
-                width && width <= size && offset <= size - width)
+                width && width <= size && offset <= size - width) {
+#ifdef PS5_ARM_MEMORY_STATS
+                if (memory.native_stats) ++memory.native_stats->window_hits;
+#endif
                 return host + offset;
-            return refill(memory, address, width, Write);
+            }
+            auto* p = refill(memory, address, width, Write);
+#ifdef PS5_ARM_MEMORY_STATS
+            if (auto* s = memory.native_stats) {
+                ++s->window_misses;
+                if (!p) ++s->window_failures;
+            }
+#endif
+            return p;
         }
     };
     uint64_t text_epoch() const { return code_epoch; }

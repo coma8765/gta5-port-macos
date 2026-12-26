@@ -125,9 +125,15 @@ void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
 }
 
 uint8_t* FexMemory::fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
+#ifdef PS5_ARM_MEMORY_STATS
+    if (native_stats) ++native_stats->fills;
+#endif
     if (size > UINT64_MAX - address) return nullptr;
     auto& region = cache[address / page % cache.size()];
     if (!region || address < region->start || address - region->start >= region->permissions.size() * page) {
+#ifdef PS5_ARM_MEMORY_STATS
+        if (native_stats) ++native_stats->region_searches;
+#endif
         auto it = regions.upper_bound(address);
         if (it == regions.end() || it->second.start > address) return nullptr;
         region = &it->second;

@@ -105,7 +105,13 @@ struct Machine {
         if (addr >= end || size > end - addr) return nullptr;
         if ((size != 4 && size != 8) || size > 4096 - addr % 4096)
             return ram<false>(addr, size);
-        return memory.ordinary_read(addr, size);
+        auto* p = memory.ordinary_read(addr, size);
+#ifdef PS5_ARM_MEMORY_STATS
+        auto& stats = *memory.native_stats;
+        ++(size == 4 ? stats.ordinary4 : stats.ordinary8);
+        if (!p) ++stats.ordinary_failures;
+#endif
+        return p;
     }
     // Borrow one RW extent per base register, scoped to this Machine.
     // Use separate slots because RBP need not point into the stack.
@@ -118,7 +124,14 @@ struct Machine {
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
         auto& window = windows.select(addr);
+#ifdef PS5_ARM_MEMORY_STATS
+        auto& stats = *memory.native_stats;
+        const auto before = stats.window_hits;
+#endif
         auto* p = window.access<Write>(memory, addr, size);
+#ifdef PS5_ARM_MEMORY_STATS
+        stats.stack_window_hits += stats.window_hits - before;
+#endif
         if (p) window.borrow_writable(memory, [&](uint64_t base, uint64_t bytes, uint8_t* host) {
             stack[BP] = {base, bytes, host};
         });
@@ -130,8 +143,15 @@ struct Machine {
         // The empty initial grant cannot authorize any byte.
         const auto& slot = stack[BP];
         const auto offset = addr - slot.start;
-        if (size && size <= slot.size && offset <= slot.size - size)
+        if (size && size <= slot.size && offset <= slot.size - size) {
+#ifdef PS5_ARM_MEMORY_STATS
+            ++memory.native_stats->stack_hits;
+#endif
             return slot.host + offset;
+        }
+#ifdef PS5_ARM_MEMORY_STATS
+        ++memory.native_stats->stack_misses;
+#endif
         return stack_miss<Write, BP>(addr, size);
     }
     // A proof covers a single block and one host allocation. It cannot
@@ -150,10 +170,18 @@ struct Machine {
         else return Direct{addr, base + offset, width, writable};
     }
     template<bool Write>
+#ifdef PS5_ARM_MEMORY_STATS
+    uint8_t* ram(Direct access, unsigned size) const {
+#else
     static uint8_t* ram(Direct access, unsigned size) {
+#endif
         // The emitter supplies constants here. Even a mismatched lowering
         // cannot widen the grant or turn a read into a write.
-        return size == access.width && (!Write || access.writable) ? access.host : nullptr;
+        auto* p = size == access.width && (!Write || access.writable) ? access.host : nullptr;
+#ifdef PS5_ARM_MEMORY_STATS
+        ++(p ? memory.native_stats->direct_hits : memory.native_stats->direct_misses);
+#endif
+        return p;
     }
     bool read(auto addr, unsigned size, uint64_t& value) const {
         auto* p = ram<false>(addr, size);
@@ -256,6 +284,17 @@ void Dispatcher::fallback(uint64_t pc, uint64_t retired) {
     r.empty += !retired;
 }
 
+#ifdef PS5_ARM_MEMORY_STATS
+void Dispatcher::report_memory(uint64_t frame) {
+    auto& s = memory_stats;
+    std::fprintf(stderr, "ARM_MEMORY %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                 frame, s.charges, s.direct_hits, s.direct_misses, s.stack_hits, s.stack_misses,
+                 s.window_hits, s.window_misses, s.window_failures, s.stack_window_hits,
+                 s.ordinary4, s.ordinary8,
+                 s.ordinary_fills, s.ordinary_failures, s.fills, s.region_searches);
+    s = {};
+}
+#endif
 void Dispatcher::report_fallbacks(uint64_t frame) {
     std::vector<std::pair<uint64_t, Residual>> top(residuals.begin(), residuals.end());
     const auto n = std::min<size_t>(12, top.size());
@@ -333,6 +372,14 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel) {
     if (!validate_generation(memory)) return 0;
+#ifdef PS5_ARM_MEMORY_STATS
+    struct Restore {
+        FexMemory& owner;
+        FexMemory::NativeStats* previous;
+        ~Restore() { owner.native_stats = previous; }
+    } restore{memory, memory.native_stats};
+    memory.native_stats = &memory_stats;
+#endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
     if (trace_links) m.links = &links;
@@ -355,6 +402,9 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     flags = m.flags;
     modified = m.modified;
     mxcsr = m.mxcsr;
+#ifdef PS5_ARM_MEMORY_STATS
+    memory_stats.charges += limit - m.left;
+#endif
     charges += limit - m.left;
     entries += limit != m.left;
     return limit - m.left;
