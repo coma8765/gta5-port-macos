@@ -159,6 +159,21 @@ A check obtains one writable, non-executable host allocation through the normal 
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
 
+### Native data validation counts
+
+For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.
+
+Each row covers one frame since the previous report, including startup in the first row. Columns after the marker are
+
+```
+sequence charges direct_hits direct_misses stack_hits stack_misses window_hits window_misses window_failures stack_window_hits ordinary4 ordinary8 ordinary_fills ordinary_failures fills region_searches
+```
+
+* Direct operands use a previously checked block range. A direct miss rejects a width or permission mismatch. A stack grant miss probes a window. Of those probes, `stack_window_hits` hit and `stack_misses - stack_window_hits` called refill. Subtract these from the corresponding window totals to isolate other window traffic. Failed refills count toward misses.
+* Fixed single-page reads check exactly four or eight bytes. Their translation hits equal `ordinary4 + ordinary8 - ordinary_fills`. Cross-page reads use windows. Failed reads count toward attempts.
+* `fills` counts actual data fill calls, including failures. `region_searches` counts the subset reaching the ordered mapping table after a region cache miss. Both exclude text, service and fallback work outside native data checks.
+* Compare `1000 * sum(region_searches) / sum(charges)` over frames with positive total native guest charges. Check charges against differences of cumulative `ARM_NATIVE` charges. Include zero-progress attempts. These nested counts measure validation frequency. They cannot establish a percentage of elapsed time or count every guest load and store.
+
 ### Fixed RIP-relative reads
 
 With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads, stores and ordinary blocks retain their existing checks.

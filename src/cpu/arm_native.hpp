@@ -51,6 +51,10 @@ public:
         uint64_t regions{}, region_blocks{}, region_charges{};
         uint64_t offset_probes{}, offset_refreshes{}, offset_misses{}, offset_reuses{}, offset_groups{};
     } links;
+#ifdef PS5_ARM_MEMORY_STATS
+    FexMemory::NativeStats memory_stats;
+    void report_memory(uint64_t frame);
+#endif
     bool trace_links{};
     Dispatcher();
     static std::span<const uint64_t> warm_sites();
