@@ -21,6 +21,7 @@ using ps5::runtime::live_profile::ArmPcSample;
 using Clock = std::chrono::steady_clock;
 constexpr auto output = "arm-pc.tsv";
 constexpr auto selector = "PS5_ARM_PC_SAMPLE";
+constexpr auto seed = "PS5_ARM_PC_ACTIVE_SEED";
 constexpr auto native = "PS5_EXPERIMENT_ARM_NATIVE";
 
 void require(bool ok, const char* message) {
@@ -56,7 +57,7 @@ void private_file() {
 }
 
 void exercise() {
-    require(!unsetenv(selector) && !setenv(native,"1",1), "test environment");
+    require(!unsetenv(seed) && !unsetenv(selector) && !setenv(native,"1",1), "test environment");
     {
         ArmPcSample off(5);
         for (unsigned i = 1; i <= 5; ++i) off.returned(i,now());
@@ -173,6 +174,62 @@ void exercise() {
     require(!(in >> tag) && other == outside && hits[3] && hits[4], "missing busy-loop samples");
     std::printf("arm_pc_sample: %u samples, %u busy-loop hits across two frames\n",count,hits[3]+hits[4]);
 }
+
+void active() {
+    fs::remove(output);
+    require(!setenv(selector,"2:3",1), "window");
+    for (auto bad : {"0", "123x", "4294967296"}) {
+        require(!setenv(seed,bad,1), "seed");
+        rejected([] { ArmPcSample sample(3); });
+    }
+    require(!setenv(seed,"4711",1), "seed");
+    rejected([] {
+        ArmPcSample sample(3);
+        sample.returned(1,now(),100,5);
+        sample.returned(2,now(),200,6);
+    });
+    require(!fs::exists(output), "handoff during owner sampling");
+    uint64_t cpu[4]{};
+    {
+        ArmPcSample sample(3);
+        for (unsigned i = 1; i <= 3; ++i) {
+            require(sample.active(i), "window lost");
+            if (i == 2) require(busy(i) != 0, "busy");
+            if (i == 3) std::this_thread::sleep_for(std::chrono::milliseconds(75));
+            const auto t = now();
+            cpu[i] = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            sample.returned(i,t,cpu[i],5);
+        }
+        require(!sample.active(3), "window retained");
+    }
+    private_file();
+    std::ifstream in(output);
+    std::string tag, uuid, pc;
+    unsigned version, first, last, jitter, count, outside, dropped, errors, n, running;
+    require((in >> tag >> version >> uuid >> first >> last >> jitter) && tag=="ARM_PC_SAMPLE" &&
+            version==2 && first==2 && last==3 && jitter==4711, "active header");
+    require((in >> tag >> count >> outside >> dropped >> errors) && tag=="COUNTS" &&
+            outside<=count && !dropped && !errors, "active counts");
+    uint64_t t, end, before, after, first_busy{}, last_busy{}, wall[4]{};
+    for (unsigned i = 1; i <= 3; ++i) {
+        require((in >> tag >> n >> wall[i] >> after) && tag=="B" && n==i && after==cpu[i], "owner CPU");
+    }
+    unsigned hit{}, asleep{};
+    for (unsigned i = 0; i < count; ++i) {
+        require((in >> tag >> n >> t >> pc >> end >> before >> after >> running) && tag=="S" &&
+                (n==2 || n==3) && wall[n-1]<=t && t<wall[n] && t<=end && running<=1, "active sample");
+        if (n==2 && running && end<wall[n]) {
+            if (!hit++) first_busy = after;
+            last_busy = after;
+        }
+        if (n==3 && !running) ++asleep;
+    }
+    const auto observed = last_busy-first_busy, actual = cpu[2]-cpu[1];
+    require(!(in >> tag) && hit>10 && asleep>10 && last_busy>=first_busy &&
+            observed<=actual+4000 && observed>actual/2 && cpu[3]-cpu[2]<actual/2, "CPU recovery");
+    std::printf("arm_pc_active: busy_ns=%llu sampled_span_ns=%llu sleep_ns=%llu running=%u blocked=%u\n",
+                actual, observed, cpu[3]-cpu[2], hit, asleep);
+}
 }
 
 int main() try {
@@ -180,7 +237,7 @@ int main() try {
     require(mkdtemp(dir), "test directory");
     const auto parent = fs::current_path();
     fs::current_path(dir);
-    try { exercise(); }
+    try { exercise(); active(); }
     catch (...) {
         fs::current_path(parent);
         fs::remove_all(dir);

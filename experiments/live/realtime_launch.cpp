@@ -4,6 +4,9 @@
 #endif
 #ifdef PS5_ARM_PC_SAMPLE
 #include "arm_pc_sample.hpp"
+#ifdef PS5_ARM_NATIVE_SERVICES
+#include "cpu/native_threads.hpp"
+#endif
 #endif
 
 #include "realtime.hpp"
@@ -395,6 +398,7 @@ struct RunTiming {
     std::shared_ptr<WindowCheckpoint> checkpoint;
 #ifdef PS5_ARM_PC_SAMPLE
     std::optional<ArmPcSample> pc_sample;
+    ps5::cpu::Engine* sample_engine{};
 #endif
     Window* window{};
     std::filesystem::path sample_directory;
@@ -432,6 +436,22 @@ struct RunTiming {
 
     bool returned(gpu::Word sequence, unsigned limit) {
         checked_return = monotonic_ns();
+#ifdef PS5_ARM_PC_SAMPLE
+        uint64_t owner_cpu{}, handoffs{};
+        if (pc_sample->active(sequence)) {
+#ifdef PS5_ARM_NATIVE_SERVICES
+            owner_cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            if (!sample_engine || !ps5::cpu::arm_native_active(*sample_engine) || window)
+                throw std::runtime_error("arm_pc_owner_mode");
+            const auto stats = ps5::cpu::arm_native::thread_stats(*sample_engine);
+            if (stats.active_workers) throw std::runtime_error("arm_pc_workers");
+            handoffs = stats.handoffs;
+            sample_engine = nullptr;
+#else
+            throw std::runtime_error("arm_pc_owner_mode");
+#endif
+        }
+#endif
 #ifdef PS5_ARM_OUTER_CLOCK
         if (!window) OuterClock::report(sequence, resume_ns, checked_return);
 #endif
@@ -440,7 +460,7 @@ struct RunTiming {
 #endif
         if (frame) emit(sequence);
 #ifdef PS5_ARM_PC_SAMPLE
-        pc_sample->returned(sequence, boundary);
+        pc_sample->returned(sequence, boundary, owner_cpu, handoffs);
 #endif
         return sequence == limit || (gameplay && gameplay->finish);
     }
@@ -594,6 +614,11 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         try {
             if (!result.submission_for_file()) throw std::runtime_error("realtime_missing_submission");
             const auto seq = result.submission_for_file()->sequence;
+#ifdef PS5_ARM_PC_SAMPLE
+            // A deferred or synchronous retirement may clear pending_engine
+            // before the checked return. Retain just this owner for sampling.
+            if (timing->pc_sample->active(seq)) timing->sample_engine = &engine;
+#endif
             if (timing->checkpoint) timing->checkpoint->submit(seq);
             // The menu controls input for the next guest slice. Interactive
             // decisions and the frame limit must be resolved synchronously.
