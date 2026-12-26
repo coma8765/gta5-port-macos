@@ -1095,22 +1095,24 @@ void subtract_unpack(bool guarded) {
     }
 }
 
-void unpack_low_pd(bool guarded) {
+void unpack_qwords(bool guarded) {
     using Quads = std::array<uint64_t, 4>;
-    constexpr Quads lhs{0x7ff0000000000123, 11, 0x8000000000000000, 13};
-    constexpr Quads rhs{0xfff8000012345678, 21, 1, 23};
-    for (bool wide : {false, true}) {
+    constexpr Quads lhs{0x7ff0000000000123, 0xfff0000000000456, 0x8000000000000000, 0x8000000000000001};
+    constexpr Quads rhs{0xfff8000012345678, 0x7ff80000abcdef01, 1, 0xfeedc0de98765432};
+    // VUNPCKLPD, VUNPCKHPD, VPUNPCKLQDQ, VPUNPCKHQDQ. Each 128-bit lane
+    // selects the low or high qword from both operands without FP conversion.
+    for (uint8_t opcode : {0x14, 0x15, 0x6c, 0x6d}) for (bool wide : {false, true}) {
         const uint8_t control = wide ? 0xfd : 0xf9;
         const size_t width = wide ? 32 : 16;
         auto cpu = program({
             0xc5,0xfe,0x6f,0x07,              // ymm0 = lhs
             0xc5,0xfe,0x6f,0x57,32,           // ymm2 = rhs
-            0xc5,control,0x14,0xc2,           // vunpcklpd dst0, src0, src2
+            0xc5,control,opcode,0xc2,         // dst0, src0, src2
             0xc5,0xfe,0x7f,0x47,64,
             0xc5,0xfe,0x6f,0x07,
-            0xc5,control,0x14,0xd2,           // vunpcklpd dst2, src0, src2
+            0xc5,control,opcode,0xd2,         // dst2, src0, src2
             0xc5,0xfe,0x7f,0x57,96,
-            0xc4,0xe1,control,0x14,0x04,0x0f, // vunpcklpd dst0, src0, [rdi+rcx] (W=1)
+            0xc4,0xe1,control,opcode,0x04,0x0f, // dst0, src0, [rdi+rcx] (W=1)
             0xc5,0xfe,0x7f,0x87,128,0,0,0, 0xcc,
         });
         if (guarded) enable_native_instruction_guard(*cpu);
@@ -1119,15 +1121,18 @@ void unpack_low_pd(bool guarded) {
         const auto operand = std::bit_cast<Ymm>(rhs);
         cpu->write(data+page-width, {operand.data(), width});
         const auto id = cpu->create({.rip=code, .rdi=data, .rcx=page-width});
-        const auto expected = std::bit_cast<Ymm>(Quads{lhs[0], rhs[0], wide ? lhs[2] : 0, wide ? rhs[2] : 0});
+        const auto i = opcode & 1;
+        const auto expected = std::bit_cast<Ymm>(Quads{lhs[i], rhs[i], wide ? lhs[i+2] : 0, wide ? rhs[i+2] : 0});
         check(run(*cpu,id).reason == Reason::service &&
               read(*cpu,data+64) == expected && read(*cpu,data+96) == expected &&
-              read(*cpu,data+128) == expected, "VUNPCKLPD raw bits, aliases, lane order and upper clear");
+              read(*cpu,data+128) == expected, "qword unpack raw bits, aliases, lane order and upper clear");
+        const auto guard = pattern(99);
+        cpu->write(data+128, guard);
         const auto partial = cpu->create({.rip=code, .rdi=data, .rcx=page-width+1});
         const auto fault = run(*cpu,partial);
         check(fault.reason == Reason::fault && fault.state.rip == code+31 &&
-              fault.detail == "read_unmapped" && fault.fault_address == data+page-width+1,
-              "VUNPCKLPD short indexed operand");
+              fault.detail == "read_unmapped" && fault.fault_address == data+page-width+1 &&
+              read(*cpu,data+128) == guard, "qword unpack short indexed operand");
     }
 }
 
@@ -1998,6 +2003,87 @@ void signed_dword_shifts(bool guarded) {
         check(run(*cpu, id).reason == Reason::service &&
               read(*cpu, data + 32) == std::bit_cast<Ymm>(shifted) &&
               read(*cpu, data) == std::bit_cast<Ymm>(signs), "VPSRAVD RIP and VPSRAD overshift");
+    }
+}
+
+void unsigned_word_minimum(bool guarded) {
+    using Halfwords = std::array<uint16_t, 16>;
+    constexpr Halfwords a{0, 0xffff, 0x8000, 0x7fff, 0x100, 0xff, 1, 0x8001,
+                          9, 0x8100, 0xff01, 0x1234, 0x7777, 0x8000, 0xfffe, 0xffff};
+    constexpr Halfwords b{0xffff, 1, 0x7fff, 0x8000, 0xff, 0x100, 1, 0x8000,
+                          8, 0x7f00, 0xff02, 0xfedc, 0x7777, 0xffff, 2, 0};
+    const auto lhs = std::bit_cast<Ymm>(a), rhs = std::bit_cast<Ymm>(b);
+    for (bool wide : {false, true}) {
+        const uint8_t vex = wide ? 0x7d : 0x79;
+        const size_t width = wide ? 32 : 16;
+        const auto edge = data + page - width;
+        Halfwords lanes{};
+        for (size_t i = 0; i < width / 2; ++i) lanes[i] = std::min(a[i], b[i]);
+        const auto expected = std::bit_cast<Ymm>(lanes);
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 32,
+            0xc4, 0xe2, vex, 0x3a, 0xc9,             // vpminuw v1, v0, v1
+            0xc5, 0xfe, 0x7f, 0x4f, 64,
+            0xc4, 0xe2, vex, 0x3a, 0x44, 0x8a, 0xf8, // vpminuw v0, v0, [rdx+rcx*4-8]
+            0xc5, 0xfe, 0x7f, 0x47, 96, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, lhs);
+        cpu->write(data + 32, rhs);
+        cpu->write(edge, std::span(rhs).first(width));
+        auto start = [&](uint64_t at) {
+            return cpu->create({.rip = code, .rdi = data, .rdx = at - 4, .rcx = 3});
+        };
+        check(run(*cpu, start(edge)).reason == Reason::service &&
+              read(*cpu, data + 64) == expected && read(*cpu, data + 96) == expected,
+              "VPMINUW unsigned lanes, source aliases and upper clearing");
+        cpu->write(data + 96, lhs);
+        const auto fault = run(*cpu, start(edge + 1));
+        check(fault.reason == Reason::fault && fault.state.rip == code + 19 &&
+              fault.detail == "read_unmapped" && fault.fault_address == edge + 1 &&
+              read(*cpu, data + 96) == lhs, "VPMINUW short indexed operand");
+    }
+}
+
+void blend_byte_mask_alias(bool guarded) {
+    const auto lhs = pattern(1), rhs = pattern(101);
+    constexpr std::array<uint8_t, 8> signs{0, 0x80, 0x7f, 0xff, 1, 0xfe, 0x81, 0x40};
+    Ymm mask{};
+    for (size_t i = 0; i < mask.size(); ++i)
+        mask[i] = signs[i % signs.size()] ^ (i < 16 ? 0 : 0x80);
+    for (bool wide : {false, true}) {
+        const uint8_t vex = wide ? 0x7d : 0x79;
+        const size_t width = wide ? 32 : 16;
+        const auto edge = data + page - width;
+        Ymm expected{};
+        for (size_t i = 0; i < width; ++i) expected[i] = mask[i] & 0x80 ? rhs[i] : lhs[i];
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 32,
+            0xc5, 0x7e, 0x6f, 0x57, 64,                    // ymm10 = mask
+            0xc4, 0x63, vex, 0x4c, 0xd1, 0xa7,             // vpblendvb v10, v0, v1, v10
+            0xc5, 0x7e, 0x7f, 0x57, 96,
+            0xc5, 0x7e, 0x6f, 0x57, 64,
+            0xc4, 0x63, vex, 0x4c, 0x54, 0x8a, 0xf8, 0xad, // v10, v0, [rdx+rcx*4-8], v10
+            0xc5, 0x7e, 0x7f, 0x97, 128, 0, 0, 0, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, lhs);
+        cpu->write(data + 32, rhs);
+        cpu->write(data + 64, mask);
+        cpu->write(edge, std::span(rhs).first(width));
+        auto start = [&](uint64_t at) {
+            return cpu->create({.rip = code, .rdi = data, .rdx = at - 4, .rcx = 3});
+        };
+        check(run(*cpu, start(edge)).reason == Reason::service &&
+              read(*cpu, data + 96) == expected && read(*cpu, data + 128) == expected,
+              "VPBLENDVB high mask alias, byte signs, ignored low nibble and upper clearing");
+        cpu->write(data + 128, mask);
+        const auto fault = run(*cpu, start(edge + 1));
+        check(fault.reason == Reason::fault && fault.state.rip == code + 30 &&
+              fault.detail == "read_unmapped" && fault.fault_address == edge + 1 &&
+              read(*cpu, data + 128) == mask, "VPBLENDVB short indexed operand");
     }
 }
 
@@ -3825,7 +3911,7 @@ int main(int argc, char** argv) try {
         scalar_register_merge(guarded);
         extract_ps(guarded);
         subtract_unpack(guarded);
-        unpack_low_pd(guarded);
+        unpack_qwords(guarded);
         scalar_multiply_indexed(guarded);
         scalar_subtract_alias(guarded);
         scalar_binary_page_edge(guarded);
@@ -3839,6 +3925,8 @@ int main(int argc, char** argv) try {
         signed_dword_shifts(guarded);
         unsigned_dword_products(guarded);
         packed_byte_add_memory(guarded);
+        unsigned_word_minimum(guarded);
+        blend_byte_mask_alias(guarded);
         packed_byte_equality(guarded);
         stack_xor(guarded);
         variable_qword_shifts(guarded);

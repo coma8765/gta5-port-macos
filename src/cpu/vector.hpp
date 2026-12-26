@@ -353,7 +353,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VEXTRACTF128 and VEXTRACTI128 copy the same 128 bits without conversion.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && (opcode == 0x19 || opcode == 0x39);
     const bool equal_bytes = map == 1 && pp == 1 && opcode == 0x74;
-    const bool compare_words = pp == 1 && ((map == 2 && opcode == 0x3e) ||
+    const bool compare_words = pp == 1 && ((map == 2 && (opcode == 0x3a || opcode == 0x3e)) ||
         (map == 1 && (opcode == 0x75 || (!wide && opcode == 0x65))));
     const bool compare_qwords = map == 2 && pp == 1 && opcode == 0x37;
     // VPEXTRW 0F C5 reverses the ModRM operands and only accepts registers.
@@ -364,8 +364,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_scalar = map == 2 && pp == 1 && !w &&
         (opcode == 0x18 || opcode == 0x58 || opcode == 0x78 || opcode == 0x79);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && opcode == 0x19));
-    // VPUNPCKLQDQ and VUNPCKLPD interleave the same 64-bit lanes.
-    const bool unpack_q = map == 1 && pp == 1 && (opcode == 0x6c || opcode == 0x14);
+    // Integer and packed-double forms interleave the same 64-bit lanes.
+    const bool unpack_q = map == 1 && pp == 1 &&
+                          (opcode == 0x6c || opcode == 0x6d || opcode == 0x14 || opcode == 0x15);
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
     const bool widen_bytes = map == 2 && pp == 1 && wide && opcode == 0x30;
     const bool expand_bytes = map == 2 && pp == 1 && opcode == 0x31;
@@ -389,9 +390,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x16 || (opcode == 0x12 && !wide && direct));
     // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
-    // VBLENDVPS and VBLENDVPD both consume a full register or m128/m256
+    // VBLENDVPS, VBLENDVPD and VPBLENDVB consume a full register or m128/m256
     // operand, even when no element is selected by the mask.
-    const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b);
+    const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b || opcode == 0x4c);
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     const bool reciprocal = map == 1 && !pp && opcode == 0x53;
     const bool mask_move = map == 2 && pp == 1 && (opcode == 0x2c || opcode == 0x2e);
@@ -490,7 +491,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (compare_qwords) {
         kind = Kind::greater_signed;
     } else if (compare_words) {
-        kind = opcode == 0x3e ? Kind::max_words : opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
+        kind = opcode == 0x3a ? Kind::min_words : opcode == 0x3e ? Kind::max_words :
+               opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
     } else if (extract_small) {
         kind = Kind::extract_small;
         length = opcode == 0x14 ? 1 : 2;
@@ -539,8 +541,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = wide ? 8 : 4;
     } else if (blend_variable) {
         kind = Kind::blend;
-    } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4c) {
-        kind = Kind::blend; // VPBLENDVB xmm, xmm, xmm, xmm
     } else if (insert_dword || insert_byte) {
         kind = Kind::insert;
         length = insert_byte ? 1 : 4;
@@ -566,7 +566,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 8;
     } else if (unpack_q || (map == 1 && !pp && opcode == 0x16 && direct && !wide)) {
         // VMOVLHPS has the same low-qword interleave on XMM registers.
-        kind = Kind::unpack_low_qword;
+        kind = Kind::unpack_qword;
     } else if (shuffle_pd) {
         kind = Kind::shuffle_pairs;
     } else if (insert_ps) {
@@ -999,6 +999,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         Words result{};
         for (unsigned i = 0; i < length / 2; ++i) {
             if (add_words) result[i] = uint16_t(a[i] + b[i]);
+            else if (kind == Kind::min_words) result[i] = std::min(a[i], b[i]);
             else if (kind == Kind::max_words) result[i] = std::max(a[i], b[i]);
             else if (kind == Kind::greater_signed)
                 result[i] = std::bit_cast<int16_t>(a[i]) > std::bit_cast<int16_t>(b[i]) ? UINT16_MAX : 0;
@@ -1058,10 +1059,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         // The mask register (imm8[7:4]) may alias either input or destination.
         using Bytes = std::array<uint8_t, 32>;
         alignas(uint64_t) Bytes bytes{}, mask{};
-        if (!read(UC_X86_REG_XMM0 + lhs, bytes) ||
-            !read(UC_X86_REG_XMM0 + (selector >> 4), mask)) return {};
+        const auto bank = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
+        if (!read(bank + lhs, bytes) || !read(bank + (selector >> 4), mask)) return {};
         const auto right = std::bit_cast<Bytes>(rhs);
-        for (unsigned i = 0; i < 16; ++i)
+        for (unsigned i = 0; i < length; ++i)
             if (mask[i] & 0x80) bytes[i] = right[i];
         value = std::bit_cast<Vector>(bytes);
     } else if (kind == Kind::blend) {
@@ -1093,12 +1094,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < length / 4; ++i) value[i * 2] = rhs[i];
     } else if (kind == Kind::broadcast_qword) {
         for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) value[i] = rhs[i % 2];
-    } else if (kind == Kind::unpack_low_qword) {
+    } else if (kind == Kind::unpack_qword) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        // Unpack each 128-bit lane independently. The floating-point
+        // forms are bitwise moves, including signaling NaN payloads.
+        const unsigned half = opcode == 0x6d || opcode == 0x15 ? 2 : 0;
         for (unsigned lane = 0; lane < length / 4; lane += 4) {
-            std::copy_n(left.begin() + lane, 2, value.begin() + lane);
-            std::copy_n(rhs.begin() + lane, 2, value.begin() + lane + 2);
+            std::copy_n(left.begin() + lane + half, 2, value.begin() + lane);
+            std::copy_n(rhs.begin() + lane + half, 2, value.begin() + lane + 2);
         }
     } else if (kind == Kind::shuffle_pairs) {
         for (unsigned pair = 0; pair < length / 8; ++pair) {

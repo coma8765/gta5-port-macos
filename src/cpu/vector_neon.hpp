@@ -12,8 +12,8 @@ enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, 
                       sign_extend, permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes,
                       blend_immediate, broadcast_lane, broadcast_qword, duplicate_float, extract_lane128,
                       insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
-                      shuffle_pairs, unpack_low_qword, widen_dwords, bit_or, greater_signed, widen_words, shuffle_bytes,
-                      max_words, equal_words, extract_small, pack_unsigned_words, add_words, multiply_even_unsigned,
+                      shuffle_pairs, unpack_qword, widen_dwords, bit_or, greater_signed, widen_words, shuffle_bytes,
+                      min_words, max_words, equal_words, extract_small, pack_unsigned_words, add_words, multiply_even_unsigned,
                       equal_bytes };
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
