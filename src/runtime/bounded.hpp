@@ -12,8 +12,10 @@
 
 #include <array>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stop_token>
+#include <utility>
 
 namespace ps5::services { class DirectMemory; }
 
@@ -99,6 +101,34 @@ struct DrawInputRecording {
     const char* reason{"unverified_dcb"};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,
                uint64_t dcb_top, bool registered) noexcept;
+};
+
+// Capture has one mutable writer. Only after the writer is done may copies
+// of Result share this submission's immutable inputs with a deferred worker.
+// Unfrozen records retain value semantics. reset/emplace never mutate a
+// published snapshot, even when the worker holds the last other reference.
+class DrawInputSnapshot {
+    std::optional<DrawInputRecording> local;
+    std::shared_ptr<const DrawInputRecording> frozen;
+public:
+    DrawInputRecording& emplace() {
+        frozen.reset();
+        return local.emplace();
+    }
+    void reset() {
+        local.reset();
+        frozen.reset();
+    }
+    void freeze() {
+        if (!local) return;
+        frozen = std::make_shared<const DrawInputRecording>(std::move(*local));
+        local.reset();
+    }
+    explicit operator bool() const { return local || frozen; }
+    const DrawInputRecording& operator*() const { return local ? *local : *frozen; }
+    const DrawInputRecording* operator->() const {
+        return local ? &*local : frozen.get();
+    }
 };
 
 // Generic dynamic-frame decoding is diagnostic metadata only. The flags are
@@ -193,7 +223,7 @@ struct Result {
     std::optional<DynamicFrameMetadata> dynamic_frame;
     std::optional<LiveCpuTiming> live_cpu_timing;
     std::optional<gpu::Error> graphics_error;
-    std::optional<DrawInputRecording> draw_inputs;
+    DrawInputSnapshot draw_inputs;
     std::optional<services::VideoBuffers::Registration> submission_registration;
     std::optional<gpu::Word> submission_suspend_after;
     const char* pixel_writer_rejection{};

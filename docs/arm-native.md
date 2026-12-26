@@ -476,6 +476,38 @@ between buffers, concurrent CPU work, readback and publication remain charged.
 Invalid calibration gives zero credit and invalidates the measurement. Keep
 the unadjusted intervals to assess instrumentation overhead.
 
+### Sharing draw inputs with a deferred renderer
+
+Set `PS5_EXPERIMENT_ARM_SHARE_INPUTS=1` to freeze the current draw recording
+after successful live capture. This opt-in requires native execution,
+optimized live capture and draw recording. With frame lag enabled, the
+renderer can keep the same immutable sampled backings, initial attachments
+and enriched submission when it copies the result. The original submission
+still has its own storage. Each frame reads and validates fresh guest data.
+The worker holds no guest pointers. Cancellation and clearing the owner's
+result leave the worker's snapshot alive. A synchronous submission can pay
+the freeze cost without avoiding a copy.
+
+The outer timing diagnostic below prints one `ARM_DRAW_SNAPSHOTS` line at
+teardown when the renderer received deferred requests. `deferred` counts
+enqueued snapshots, including work cancelled after enqueue. `shared` counts
+identical draw-recording objects on both sides of the handoff. `bytes` and
+`shared_bytes` count their respective image, attachment and enriched buffer
+payloads. Both exclude allocation overhead and the original submission.
+These counters measure CPU copies avoided. Guest publication, GPU execution,
+release labels and readback accounting stay unchanged.
+
+```sh
+cmake --build "$build" --target draw_snapshot_test
+ctest --test-dir "$build" -R '^runtime\.draw_snapshot$' --output-on-failure
+python3 -B tools/bench_peer.py --wait 300 -- "$build/draw_snapshot_test" --bench
+```
+
+The optional synthetic CSV alternates ABBA and BAAB order. `clone_ns` covers
+freezing when enabled and the result copy. `roundtrip_ns` includes that
+interval, counting, worker byte comparisons, both releases and acknowledgement.
+Use matched lagged gameplay runs to assess the total effect on frame time.
+
 ### Outer dispatch and service timing
 
 For an unscored headless native diagnostic, add `-DPS5_ARM_OUTER_CLOCK=ON`

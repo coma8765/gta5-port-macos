@@ -34,6 +34,12 @@ def log(*samples):
 
 
 class OuterClock(unittest.TestCase):
+    def test_draw_snapshot_summary(self):
+        frames = log(sample())
+        summary = 'ARM_DRAW_SNAPSHOTS deferred=1 shared=1 bytes=42 shared_bytes=42\n'
+        self.assertEqual(outer.measure(frames, 1, 1, True),
+                         outer.measure(frames + [summary], 1, 1, True))
+
     def test_serial(self):
         report = outer.measure(log(sample()), 1, 1, True)
         row, = report['rows']

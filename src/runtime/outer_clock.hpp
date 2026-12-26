@@ -63,6 +63,8 @@ public:
         ~Scope() { if (owner) finish(ns(Clock::now())); }
     };
 
+    static bool measuring() { return active != nullptr; }
+
     static void retry() {
         if (active) ++active->row.retries;
     }
