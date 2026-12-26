@@ -274,6 +274,38 @@ def check_graphics_buffers(module, reflection):
         raise ValueError("incomplete indexed storage reflection")
 
 
+def check_native_link(vertex, vertex_abi, fragment, fragment_abi):
+    """The rasterizer provides only the builtin. Every guest varying still needs a producer."""
+    def locations(rows):
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or
+                type(row.get("location")) is not int or not 0 <= row["location"] < 32 for row in rows):
+            raise ValueError("invalid native varying location")
+        by_location = {row["location"]: row for row in rows}
+        if len(by_location) != len(rows):
+            raise ValueError("duplicate native varying")
+        return by_location
+
+    if (fragment_abi.get("native_barycentric") is not True or
+            vertex is None or fragment["draw"].get("index_width") not in (2, 4)):
+        raise ValueError("unsupported native barycentric stage")
+    outputs = locations(vertex_abi.get("outputs"))
+    inputs = locations(fragment_abi.get("inputs"))
+    parameters = locations(fragment.get("fragment_parameters"))
+    exports = vertex.get("parameter_exports")
+    if (not isinstance(exports, list) or any(type(n) is not int for n in exports) or
+            len(exports) != len(outputs) or set(exports) != outputs.keys() or
+            inputs.keys() != parameters.keys() or not inputs.keys() <= outputs.keys()):
+        raise ValueError("missing native varying producer")
+    for location, target in inputs.items():
+        source, param = outputs[location], parameters[location]
+        if (type(param.get("source_location")) is not int or param["source_location"] != location or
+                param.get("custom") is not False or param.get("per_vertex") is not False or
+                type(param.get("flat")) is not bool or target.get("flat") is not param["flat"] or
+                any(port.get("per_vertex") is not False or port.get("scalar") != "float" or
+                    port.get("width") != 32 or port.get("components") != 4 for port in (source, target))):
+            raise ValueError("unsupported native varying linkage")
+
+
 def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
     if ranges is None:
         run(args.first_draw, "--indexed-pair", snapshot, str(ordinal), pair)
@@ -285,6 +317,7 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
     mesh = (pair / "mesh.spv").exists()
     if mesh and ranges is None:
         raise ValueError("mesh requires stream provenance")
+    vertex = vertex_abi = None
     stages = ("mesh", "fragment") if mesh else STAGES
     for stage in stages:
         spv = artifact(pair / (stage + ".spv"))
@@ -317,7 +350,16 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
                 array_image(stage, reflection.get("resources", []), abi=True, check_plain=activity) != array):
             raise ValueError(f"pair{ordinal} {stage} ABI mismatch")
 
+        if "native_barycentric" in reflection:
+            if mesh or stage != "fragment":
+                raise ValueError("unsupported native barycentric stage")
+            check_native_link(vertex, vertex_abi, module, reflection)
         if not mesh:
+            if stage == "vertex":
+                vertex, vertex_abi = module, reflection
+            elif any(port.get("name") in ("gl_BaryCoordKHR", "gl_BaryCoordNoPerspKHR",
+                                          "gl_BarycentricReciprocalW") for port in reflection.get("inputs", [])):
+                raise ValueError("unlinked indexed barycentric varying")
             check_graphics_buffers(module, reflection)
         if stage == "mesh":
             size = reflection.get("local")

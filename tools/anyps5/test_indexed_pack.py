@@ -179,6 +179,31 @@ class IndexedPack(unittest.TestCase):
                 path.chmod(0o600)
                 path.write_bytes(bytes(path.stat().st_size))
 
+    def test_native_barycentric_link(self):
+        port = dict(location=1, scalar="float", width=32, components=4, per_vertex=False, flat=False)
+        param = dict(location=1, source_location=1, flat=False, per_vertex=False, custom=False)
+        vs = dict(parameter_exports=[1])
+        vertex = dict(outputs=[port])
+        fs = dict(draw=dict(index_width=4), fragment_parameters=[param])
+        fragment = dict(inputs=[port], native_barycentric=True)
+        check = indexed_pack.check_native_link
+        check(vs, vertex, fs, fragment)
+        for v, va, f, fa in (
+            (vs, vertex, fs, fragment | dict(native_barycentric=1)),
+            (vs, vertex, fs | dict(draw=dict(index_width=0)), fragment),
+            (vs, vertex, fs, fragment | dict(inputs=[port, port])),
+            (vs, vertex, fs, fragment | dict(inputs=[port, port | dict(location=2)])),
+            (vs, vertex, fs, fragment | dict(inputs=[port | dict(flat=True)])),
+            (vs, dict(outputs=[port | dict(components=3)]), fs, fragment),
+            (vs, dict(outputs=[]), fs, fragment),
+            (dict(parameter_exports=[]), vertex, fs, fragment),
+        ):
+            with self.assertRaises(ValueError):
+                check(v, va, f, fa)
+        for change in (dict(per_vertex=True), dict(custom=True), dict(source_location=0)):
+            with self.assertRaises(ValueError):
+                check(vs, vertex, fs | dict(fragment_parameters=[param | change]), fragment)
+
     def vertex_array(self):
         self.vertex_bindings = [dict(set=0, binding=4, kind=4, role=1, count=2, image_shape=2,
                                      guest_descriptor=[1, 7 << 20, 0, 13 << 28, 0, 0, 0, 0] * 2,

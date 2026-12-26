@@ -146,6 +146,32 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
         resources.push_constant_buffers.size() > 1)
         throw std::runtime_error("unsupported_spirv_resource_class");
 
+    // The native route must originate in the compiler's fragment builtin,
+    // never a user varying named after it. SPIRV-Cross maps this decoration
+    // to a center-perspective float3 supplied directly by the rasterizer.
+    bool native_barycentric = false;
+    for (const auto& input : resources.builtin_inputs) {
+        if (input.builtin == spv::BuiltInBaryCoordNoPerspKHR)
+            throw std::runtime_error("unsupported_native_barycentric");
+        if (input.builtin != spv::BuiltInBaryCoordKHR) continue;
+        const auto& type = compiler.get_type(input.value_type_id);
+        const auto id = input.resource.id;
+        if (stage != "fragment" || native_barycentric ||
+            type.basetype != SPIRType::Float || type.width != 32 || type.vecsize != 3 ||
+            type.columns != 1 || !type.array.empty() ||
+            !compiler.has_decoration(id, spv::DecorationBuiltIn) ||
+            compiler.get_decoration(id, spv::DecorationBuiltIn) != spv::BuiltInBaryCoordKHR ||
+            std::ranges::find(compiler.get_declared_capabilities(), spv::CapabilityFragmentBarycentricKHR)
+                == compiler.get_declared_capabilities().end() ||
+            std::ranges::find(compiler.get_declared_extensions(), "SPV_KHR_fragment_shader_barycentric")
+                == compiler.get_declared_extensions().end())
+            throw std::runtime_error("unsupported_native_barycentric");
+        for (auto decoration : {spv::DecorationCentroid, spv::DecorationSample, spv::DecorationFlat,
+                                spv::DecorationNoPerspective, spv::DecorationPerVertexKHR, spv::DecorationLocation})
+            if (compiler.has_decoration(id, decoration))
+                throw std::runtime_error("unsupported_native_barycentric");
+        native_barycentric = true;
+    }
     bridge::MeshStage mesh_info;
     std::ostringstream mesh_outputs;
     if (mesh) {
@@ -168,6 +194,8 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     if (compiler.needs_swizzle_buffer() || compiler.needs_view_mask_buffer())
         throw std::runtime_error("unsupported_metal_auxiliary_binding");
 
+    if (native_barycentric && msl.find("[[barycentric_coord, center_perspective]]") == std::string::npos)
+        throw std::runtime_error("missing_native_barycentric");
     std::ofstream abi(abi_path);
     abi << std::boolalpha << R"({"entry_point":")" << entry << R"(","resources":[)";
     const char* separator = "";
@@ -302,6 +330,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
             << R"(,"output_topology":")" << mesh_info.topology << '"'
             << R"(,"writes_layer":)" << mesh_info.writes_layer;
     }
+    if (native_barycentric) abi << R"(,"native_barycentric":true)";
     abi << R"(,"inputs":)";
     io(abi, compiler, resources.stage_inputs);
     abi << R"(,"outputs":)";

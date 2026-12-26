@@ -492,7 +492,7 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             if (slot >= vs_users.words.size() || vs_users.words[slot])
                 throw std::runtime_error("unsupported_indexed_shader_offset");
         }
-        const auto pixel_result = compile({pair.linked[1].binary, pc, Target(bool(mesh)), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 128u}, pg, false});
+        const auto pixel_result = compile({pair.linked[1].binary, pc, Target(bool(mesh), !packet.automatic), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 128u}, pg, false});
         write_module(nullptr, vertex_result);
         write_module(nullptr, pixel_result);
         if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");

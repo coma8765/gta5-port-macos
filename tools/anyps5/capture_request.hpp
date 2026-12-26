@@ -35,7 +35,7 @@ using ps5::gpu::Resource;
 using ps5::gpu::SubmissionCapture;
 using ps5::gpu::Word;
 
-SpirvTarget Target(bool mesh = false) {
+SpirvTarget Target(bool mesh = false, bool native_fragment = false) {
     static constexpr std::array<std::uint32_t, 5> capabilities{
         spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses,
         spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance,
@@ -53,6 +53,20 @@ SpirvTarget Target(bool mesh = false) {
     target.maxWorkgroupSize = {1024u, 1024u, 64u};
     target.maxWorkgroupInvocations = 1024u;
     target.maxWorkgroupSharedMemoryBytes = 32768u;
+    if (native_fragment && !mesh) {
+        static constexpr std::array<std::uint32_t, 6> pixel_caps{
+            capabilities[0], capabilities[1], capabilities[2], capabilities[3], capabilities[4],
+            spv::CapabilityFragmentBarycentricKHR};
+        static constexpr std::array<std::string_view, 3> pixel_ext{
+            extensions[0], extensions[1], "SPV_KHR_fragment_shader_barycentric"};
+        // AnyPS5 7251c7a8 HostInterpolationChecker::Lower preserves ordinary
+        // interpolants and emits native weights for remaining smooth reads.
+        // fragmentShaderBarycentricEnabled would request PerVertexKHR inputs,
+        // which the pinned Metal backend cannot link.
+        target.fragmentBarycentricBuiltins = true;
+        target.supportedCapabilities = pixel_caps;
+        target.supportedExtensions = pixel_ext;
+    }
     if (mesh) {
         // Offline compilation limits. The consuming pipeline must also check
         // the device limits and the compiled mesh threadgroup size.
