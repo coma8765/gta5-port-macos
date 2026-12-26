@@ -85,6 +85,10 @@ class ScopedRegisterHistory {
     }
 
 public:
+    // Only the immediately preceding retired submission can authorize an
+    // HTILE fast clear. A pending compute job cannot share this handoff.
+    std::optional<gpu::BufferRange> depth_fill{};
+
     ScopedRegisterHistory(bool requested, bool fresh, bool verbose = false) noexcept : enabled(requested), trace(verbose) {
         if (enabled && !fresh) stop("missing_queue_prefix");
     }
@@ -95,21 +99,23 @@ public:
     void checkpoint(checkpoint::Archive& ar, bool shader_store, Word serial, uint64_t submissions,
                     bool waiting = false, const std::function<void()>& visit_wait = {}) {
         if (!ar.loading() && !shader_store) {
-            require(!waiting);
+            require(!waiting && !depth_fill);
             return;
         }
         require(!pending);
         if (ar.load_at_end()) {
             retired.reset();
+            depth_fill.reset();
             if (enabled && (submissions || serial)) stop("missing_queue_prefix");
             return;
         }
         if (!ar.loading()) require(enabled);
         constexpr Word tag = 0x48524753; // SGRH
-        Word marker = tag, version = waiting ? 2 : 1, position = serial;
+        Word marker = tag, version = depth_fill ? 3 : waiting ? 2 : 1, position = serial;
         uint64_t completed = submissions;
         ar(marker, version, position, completed);
-        require(marker == tag && (version == 1 || (version == 2 && shader_store && visit_wait)) &&
+        require(marker == tag && (version == 1 || (version == 2 && shader_store && visit_wait) ||
+                (version == 3 && shader_store && !waiting && serial && submissions)) &&
                 position == serial && completed == submissions);
         ScopedResourceState staged;
         auto& paths = !ar.loading() && retired ? retired->paths : staged.paths;
@@ -134,11 +140,22 @@ public:
         }
         if (!serial || !submissions) require(count == 1 && paths.front() == Registers{});
         if (version == 2) visit_wait();
+        std::optional<gpu::BufferRange> fill;
+        if (version == 3) {
+            uint64_t address = ar.loading() ? 0 : depth_fill->address;
+            uint64_t bytes = ar.loading() ? 0 : depth_fill->bytes;
+            ar(address,bytes);
+            constexpr uint64_t alignment = 32 * 1024, limit = uint64_t{1} << 48;
+            require(address && bytes && !(address % alignment) && !(bytes % alignment) &&
+                    bytes <= 128 * 1024 * 1024 && address <= limit - bytes);
+            fill = gpu::BufferRange{address,static_cast<size_t>(bytes)};
+        }
         if (ar.loading()) {
             require(ar.load_at_end());
             for (auto it = paths.begin(); it != paths.end(); ++it)
                 require(std::find(paths.begin(), it, *it) == it);
             retired = std::move(staged);
+            depth_fill = fill;
         }
     }
 

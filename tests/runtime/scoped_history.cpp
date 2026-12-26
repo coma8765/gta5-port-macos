@@ -399,6 +399,55 @@ void legacy(Fixture& fixture) {
     }
 }
 
+void adjacent_depth_fill(Fixture& fixture) {
+    constexpr uint64_t limit = uint64_t{1} << 48;
+    constexpr size_t page = 32 * 1024, cap = 128 * 1024 * 1024;
+    ScopedRegisterHistory history(true,true), restored(true,true);
+    fixture.submit(history,1);
+    history.depth_fill = gpu::BufferRange{limit-cap,cap};
+    File file;
+    rejected([&] { save(file,history,1,1); }); // still pending
+    history.retire();
+    rejected([&] { save(file,history,0,1); });
+    rejected([&] { save(file,history,1,0); });
+    rejected([&] { save(file,history,1,1,false); });
+    rejected([&] {
+        checkpoint::Archive{}.save(file.path,{},[&](auto& ar) {
+            history.checkpoint(ar,true,1,1,true,[] { std::abort(); });
+        });
+    });
+    save(file,history,1,1);
+    rejected([&] { load(file,restored,1,1,false); });
+    rejected([&] { load(file,restored,1,2); });
+    load(file,restored,1,1);
+    check(restored.depth_fill && restored.depth_fill->address == limit-cap && restored.depth_fill->bytes == cap);
+    for (auto r : {gpu::BufferRange{0,page}, {page,0}, {page+1,page}, {page,page+1},
+                   {page,cap+page}, {limit-page,2*page}, {uint64_t{0}-page,page}}) {
+        history.depth_fill = r;
+        File invalid;
+        rejected([&] { save(invalid,history,1,1); });
+        // Valid archive digest, malformed handoff. Keep the previous proof intact on failure.
+        checkpoint::Archive{}.save(invalid.path,{},[&](auto& ar) {
+            uint32_t words[] = {0x48524753,3,1,1,0,1,0,0,0};
+            ar.bytes(words,sizeof(words));
+            bool saved{};
+            uint64_t size = r.bytes;
+            ar(saved,r.address,size);
+        });
+        rejected([&] { load(invalid,restored,1,1); });
+        check(restored.depth_fill && restored.depth_fill->address == limit-cap);
+    }
+    history.depth_fill.reset();
+    File v1, legacy;
+    save(v1,history,1,1);
+    load(v1,restored,1,1);
+    check(!restored.depth_fill);
+    save(legacy,history,0,0,false);
+    load(file,restored,1,1);
+    load(legacy,restored,0,0);
+    check(!restored.depth_fill);
+}
+
 void malformed() {
     // Recompute a valid outer SHA-256 so these failures test the decoder.
     auto invalid = [](std::vector<uint32_t> words, std::vector<uint8_t> tail = {0}) {
@@ -497,8 +546,9 @@ int main() try {
         rejected([&] { load(file,history,0,0); });
         rejected([&] { load(file,history,0,0,false); });
         payload = 0;
+        history.depth_fill = gpu::BufferRange{32768,32768};
         checkpoint::Archive{}.load(file.path, {}, visit);
-        check(payload == 47);
+        check(payload == 47 && !history.depth_fill);
         File legacy;
         save(legacy,history,0,0);
         payload = 99;
@@ -507,6 +557,7 @@ int main() try {
     }
     malformed();
     Fixture fixture;
+    adjacent_depth_fill(fixture);
     legacy(fixture);
     roundtrip(fixture);
     {
