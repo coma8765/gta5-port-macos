@@ -1,4 +1,4 @@
-#include "gpu/indexed_mrt.hpp"
+#include "gpu/indexed_query.hpp"
 
 #include <map>
 #include <stdexcept>
@@ -66,7 +66,75 @@ void reject(std::string_view reason, auto action) {
 }
 }
 
+void query_pass() {
+    auto cx = context(1); // Previous color descriptors still bound.
+    cx[0x8e] = cx[0x8f] = 0;
+    cx[0x203] = 0;
+    cx[0x200] = 0x62;
+    cx[0x10] = 0xa0000183;
+    cx[0x11] = 0x20000181;
+    cx[0x7] = 0x800080;
+    cx[0x12] = cx[0x14] = 0x1000;
+    cx[0x13] = cx[0x15] = 0x2000;
+    cx[0x5] = 0x3000;
+    for (auto reg : {0x1a,0x1b,0x1c,0x1d,0x1e}) cx[reg] = 0;
+    auto query = [](const Bank& state) {
+        auto d = draw(state);
+        d.occlusion_address = 0x50000;
+        return d;
+    };
+    const auto d = query(cx);
+    const auto layout = indexed_query_layout(d);
+    check(!layout.write_depth && !layout.write_stencil && layout.tests.depth &&
+          !layout.tests.stencil && layout.tests.compare==6 && layout.depth_only_keys);
+    const auto r = indexed_query_raster(d);
+    check(r.raster.width==129 && r.raster.height==129 && r.cull_front);
+    std::vector<uint8_t> depth(4*65536,0x33), stencil(65536,0x80), htile(32768);
+    for (size_t i=0; i<htile.size(); i+=4) {
+        htile[i]=0x0f;
+        htile[i+2]=0xfc;
+        htile[i+3]=0xff;
+    }
+    const std::array<Snapshot,3> memory{{{0x100000,depth},{0x200000,stencil},{0x300000,htile}}};
+    auto src = indexed_query_depth(d,memory);
+    check(!src.current_fill && src.depth.data()==depth.data() &&
+          src.stencil.data()==stencil.data() && src.htile.data()==htile.data());
+    reject("missing_range",[&]{ indexed_query_depth(d,std::span(memory).first(2)); });
+    htile[0]=0;
+    reject("unsupported_indexed_htile_state",[&]{ indexed_query_depth(d,memory); });
+    htile[0]=0x0f;
+    auto other=d;
+    other.occlusion_address += 288;
+    check(same_indexed_query_attachment(d,other));
+    for (auto reg : {5,0x12,0x13}) {
+        auto changed=cx;
+        changed[reg]=0x4000;
+        if (reg==0x13) changed[0x15]=0x4000;
+        check(!same_indexed_query_attachment(d,query(changed)));
+    }
+    for (auto reg : {0x8e,0x8f}) {
+        auto active=cx;
+        active[reg]=1;
+        reject("unsupported_indexed_query_color",[&]{ indexed_query_raster(query(active)); });
+    }
+    for (auto reg : {0x200,0x203}) {
+        auto writable=cx;
+        writable[reg] |= reg==0x200 ? 4u : 1u;
+        reject("unsupported_indexed_query_depth",[&]{ indexed_query_depth(query(writable),memory); });
+    }
+    other.occlusion_address=0;
+    reject("invalid_indexed_query_address",[&]{ indexed_query_raster(other); });
+    for (auto address : {0xfff00,0x200000,0x300000,0x40000}) {
+        other.occlusion_address=address;
+        reject("indexed_query_alias",[&]{ indexed_query_raster(other); });
+    }
+    other=d;
+    other.indices.automatic=true;
+    reject("invalid_index_extent",[&]{ indexed_query_raster(other); });
+}
+
 int main() {
+    query_pass();
     auto cx = context(8);
     const auto step = draw(cx);
     auto layout = indexed_mrt_layout(step);

@@ -34,6 +34,18 @@ struct IndexedMrtRaster {
     bool cull_front, cull_back, front_clockwise;
 };
 
+namespace indexed_raster_detail {
+inline void validate_triangle_indices(const IndexedPacket& p) {
+    const auto at = p.draw_offset;
+    if (p.automatic || !p.instances || !p.base || (p.width != 2 && p.width != 4) ||
+        p.base % p.width || p.first > p.capacity || p.count > p.capacity-p.first ||
+        p.bytes != Address(p.count)*p.width || p.address != p.base+Address(p.first)*p.width)
+        throw Error{"invalid_index_extent",at};
+    check_resource_range(p.base,Address(p.capacity)*p.width);
+    check_resource_range(p.address,p.bytes);
+}
+} // namespace indexed_raster_detail
+
 // AnyPS5 State.cpp ColorWriteMask. Restrict to full exports and stores,
 // one non-layered mip per slot. DB state and depth aliases require a
 // separate proof on the same draw before execution.
@@ -46,12 +58,7 @@ inline IndexedMrtTargets indexed_mrt_layout(const IndexedDrawStep& draw) try {
         if (!value) throw Error{"missing_indexed_register",at,0xa000+reg,4};
         return *value;
     };
-    if (p.automatic || !p.instances || !p.base || (p.width != 2 && p.width != 4) ||
-        p.base % p.width || p.first > p.capacity || p.count > p.capacity-p.first ||
-        p.bytes != Address(p.count)*p.width || p.address != p.base+Address(p.first)*p.width)
-        throw Error{"invalid_index_extent",at};
-    check_resource_range(p.base,Address(p.capacity)*p.width);
-    check_resource_range(p.address,p.bytes);
+    indexed_raster_detail::validate_triangle_indices(p);
     if (require(0x2d5) != 0x02002000) throw Error{"unsupported_vertex_routing",at};
     Word mask = require(0x8e), exports = require(0x1c5);
     if (mask < 0xff || require(0x8f) != mask) throw Error{"unsupported_mrt_mask",at};
@@ -131,9 +138,9 @@ inline IndexedMrtTargets indexed_mrt_targets(const IndexedDrawStep& draw,
 }
 
 // Common triangle raster only. Never substitute disabled depth for DB state.
-inline IndexedMrtRaster indexed_mrt_raster(const IndexedDrawStep& draw, const IndexedMrtTargets& targets) {
+namespace indexed_raster_detail {
+inline IndexedMrtRaster triangle_raster(const IndexedDrawStep& draw, Word width, Word height) {
     const auto at = draw.indices.draw_offset;
-    if (indexed_mrt_layout(draw) != targets) throw Error{"invalid_mrt_attachment",at};
     auto read = [&](Word reg) { return register_value(draw.registers,reg); };
     auto require = [&](Word reg) {
         auto value = read(reg);
@@ -158,7 +165,7 @@ inline IndexedMrtRaster indexed_mrt_raster(const IndexedDrawStep& draw, const In
     if (read(0xa080).value_or(0) || read(0xa08d).value_or(0) ||
         read(0xa083).value_or(0xffff) != 0xffff || require(0xa292) != 2)
         throw Error{"unsupported_scissor_mode",at};
-    Word left=0, top=0, right=targets.width, bottom=targets.height;
+    Word left=0, top=0, right=width, bottom=height;
     for (Word reg : {0xa00cu,0xa081u,0xa090u,0xa094u}) {
         const bool screen = reg == 0xa00c;
         const bool optional = reg == 0xa081 || reg == 0xa090;
@@ -173,7 +180,14 @@ inline IndexedMrtRaster indexed_mrt_raster(const IndexedDrawStep& draw, const In
     if (left >= right || top >= bottom) throw Error{"unsupported_scissor",at};
     RasterState raster{fp(0xa110)-sx,fp(0xa112)+sy,2*sx,-2*sy,left,top,right-left,bottom-top,
                        BlendMode::disabled,draw.indices.count,0,PrimitiveTopology::triangle_list,BlendEquations{}};
-    validate_raster(raster,targets.width,targets.height,at,FramePolicy::generic);
+    validate_raster(raster,width,height,at,FramePolicy::generic);
     return {raster,bool(mode&1),bool(mode&2),bool(mode&4)};
+}
+} // namespace indexed_raster_detail
+
+inline IndexedMrtRaster indexed_mrt_raster(const IndexedDrawStep& draw, const IndexedMrtTargets& targets) {
+    const auto at = draw.indices.draw_offset;
+    if (indexed_mrt_layout(draw) != targets) throw Error{"invalid_mrt_attachment",at};
+    return indexed_raster_detail::triangle_raster(draw,targets.width,targets.height);
 }
 }
