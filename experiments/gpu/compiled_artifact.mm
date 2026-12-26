@@ -25,6 +25,7 @@
 #include "gpu/indexed_small_texture.hpp"
 #include "gpu/indexed_stage_resources.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
+#include "gpu/indexed_packed_volume.hpp"
 #include "gpu/indexed_sampler_constants.hpp"
 #include "gpu/indexed_sampler_state.hpp"
 #include "realtime_surface_write.hpp"
@@ -192,7 +193,7 @@ bool inspect_spirv(std::span<const Word> spirv, CompiledStage stage) {
 struct StageInput {
     Word queue, sequence, offset, first_vertex, vertex_count;
     CompiledModule module;
-    std::vector<bool> image_active, sampler_active;
+    std::vector<bool> image_active, sampler_active, buffer_active, flat_active;
 };
 
 StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv,
@@ -217,6 +218,14 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     if (![digest(code) isEqual:fields[@"spirv_sha256"]]) fail("compiled_module_hash_mismatch");
     const auto draw = object(grid_fields ? fields[@"dispatch"] : fields[@"draw"]);
     StageInput input{};
+    if (fields[@"buffer_active"] || fields[@"flat_active"]) {
+        if (!indexed || expected != CompiledStage::mesh || !reflection_hash ||
+            !fields[@"buffer_active"] || !fields[@"flat_active"])
+            fail("invalid_mesh_activity");
+        input.buffer_active = flags(fields[@"buffer_active"]);
+        input.flat_active = flags(fields[@"flat_active"]);
+        if (input.buffer_active.empty() || input.flat_active.empty()) fail("invalid_mesh_activity");
+    }
     if (fields[@"image_active"] || fields[@"sampler_active"]) {
         if (!indexed || expected != CompiledStage::fragment || !reflection_hash ||
             !fields[@"image_active"] || !fields[@"sampler_active"])
@@ -2921,6 +2930,13 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 if (!std::ranges::equal(resource_range(base,size,initial),resource_range(base,size,memory)))
                     fail(vertex ? "changed_indexed_vertex_table" : "changed_indexed_pixel_table");
                 constants = indexed_sampler_constants(program.instructions());
+            } else if (vertex && position && !draw.indices.automatic) {
+                const auto fetch = indexed_fetch_layout(program.header_address,program.header);
+                if (fetch && fetch->semantics.empty()) {
+                    layout = indexed_vertex_layout(program.header_address,program.header);
+                    if (!layout || layout->words || !module.vertex_attributes.empty())
+                        fail("invalid_indexed_vertex_layout");
+                }
             }
         }
     }
@@ -2933,7 +2949,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         if (code.empty() || code.size()>max_compiled_draw_bytes) fail("invalid_mesh_code_size");
         std::vector<Word> isa(code.size()/4);
         std::memcpy(isa.data(),code.data(),code.size());
-        result.mesh = indexed_mesh_resources(module,draw,isa,memory);
+        result.mesh = indexed_mesh_resources(module,draw,isa,memory,input.buffer_active,input.flat_active);
     }
     else result.resources = resolve_indexed_stage_resources(module,draw,memory,layout ? &*layout : nullptr,
         constants,input.image_active,input.sampler_active);
@@ -2952,7 +2968,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
     }
     NSString* entry = vertex ? @"vertex_main" : mesh ? @"mesh_main" : @"fragment_main";
     if (mesh) {
-        result.local = indexed_mesh_abi(abi,draw);
+        result.local = indexed_mesh_abi(abi,draw,result);
     } else {
         // The stage resolver proved the user payload and layer specialization.
         // ShaderData replaces push slot zero, so storage begins at index zero.
@@ -3118,10 +3134,16 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                                    std::span<const Snapshot> memory, bool& mipmapped) {
     mipmapped = false;
     if ((d[3] >> 28) == 10) {
-        const auto volume = indexed_sampled_volume(d,memory);
+        const auto volume = [&] {
+            if (((d[1]>>20)&511)!=50) return indexed_sampled_volume(d,memory);
+            const auto v = indexed_packed_volume(d);
+            return IndexedSampledVolume{v.slice.width,v.slice.height,v.depth,
+                indexed_packed_volume_linear(v,memory),IndexedSampledVolume::Format::rgb10a2_unorm};
+        }();
         auto desc = [MTLTextureDescriptor new];
         desc.textureType = MTLTextureType3D;
         switch (volume.format) {
+        case IndexedSampledVolume::Format::rgb10a2_unorm: desc.pixelFormat = MTLPixelFormatRGB10A2Unorm; break;
         case IndexedSampledVolume::Format::r16_float: desc.pixelFormat = MTLPixelFormatR16Float; break;
         case IndexedSampledVolume::Format::rgba16_float: desc.pixelFormat = MTLPixelFormatRGBA16Float; break;
         case IndexedSampledVolume::Format::rgba8_unorm: desc.pixelFormat = MTLPixelFormatRGBA8Unorm; break;
@@ -3158,6 +3180,12 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                 withBytes:bytes.data()+slice*layer bytesPerRow:row bytesPerImage:slice];
         return texture;
     };
+    if (d[3] == 0x90900fac && indexed_float_sample_control(d)) {
+        const auto layout = indexed_float_sample_ranges(d);
+        const Word width = 1+(d[1]>>30)+((d[2]&4095)<<2), height = 1+(d[2]>>14);
+        const auto bytes = indexed_half4_linear(width,height,resource_range(layout.address,layout.bytes,memory));
+        return sampled(MTLPixelFormatRGBA16Float,width,height,1,width*8,bytes.size(),bytes);
+    }
     if (indexed_mip_control(d[3])) {
         const auto layout = indexed_mip_layout(d);
         const auto raw = resource_range(layout.address,layout.bytes,memory);
@@ -3382,7 +3410,9 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         MeshAttachments layered;
         std::optional<IndexedSurface> surface, secondary;
         const bool geometry = !query && !mesh && indexed_geometry_route(firstDraw);
+        const bool post = !query && !mesh && !geometry && indexed_post_depth_route(firstDraw);
         GeometryAttachments gbuffer;
+        if (post) gbuffer.plan.depth = indexed_post_depth_layout(firstDraw);
         if (geometry) gbuffer.plan = indexed_geometry_pass(firstDraw,current);
         const bool dual = !query && !mesh && !geometry && indexed_dual_route(firstDraw);
         id<MTLBuffer> counts = nil;
@@ -3423,6 +3453,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             // may use those same immutable guest rows, never the metadata.
             if (query && r.address == gbuffer.plan.depth.depth.address &&
                 r.data.size() == gbuffer.plan.depth.depth.bytes) return false;
+            if (post && gbuffer.active(overlaps)) return true;
             if (geometry || query) return gbuffer.active(overlaps);
             if (mesh) {
                 for (const auto& t : layered.plan.targets)
@@ -3434,6 +3465,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                                   overlaps(secondary->key_address,secondary->key_bytes)));
         });
         const bool present = !query && !mesh && !geometry && display && display->selects(surface->address);
+        if (present && post) fail("invalid_geometry_display");
         auto output = (mesh || query) ? nil : indexed_texture_uma(device,*surface,present);
         auto second = dual ? indexed_texture_uma(device,*secondary) : nil;
         auto queue = [device newCommandQueue];
@@ -3441,7 +3473,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         if (!commands) fail("indexed_pipeline_setup");
         auto encoder = query ? gbuffer.begin_query(device,commands,counts,firstDraw,current) :
             mesh ? layered.begin(device,commands,current) :
-            geometry ? gbuffer.begin(device,commands,output,firstDraw,current,display) :
+            (geometry || post) ? gbuffer.begin(device,commands,output,firstDraw,current,display) :
             begin_compiled_render(commands,output,nil,firstDraw.indices.draw_offset,second);
         struct EndPass {
             id<MTLRenderCommandEncoder> encoder;
@@ -3458,7 +3490,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             if (!query && (mesh != indexed_mesh_route(draw) || (!mesh && geometry != indexed_geometry_route(draw)) ||
                 (!mesh && !geometry && dual != indexed_dual_route(draw))))
                 fail("indexed_attachment_change");
-            if (dual || geometry) {
+            if (post != indexed_post_depth_route(draw)) fail("indexed_attachment_change");
+            if (dual || geometry || post) {
                 if (!same_indexed_attachment(firstDraw,draw)) fail("indexed_attachment_change");
             } else if (!query && !mesh && items.size() > 1 && surface->format == IndexedSurfaceFormat::rg16_float) {
                 const auto layout = linear_rg16_target_from_cx([&](Word reg) {
@@ -3491,6 +3524,13 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 if (!base || !generic_draw_range(p.count,*base)) fail("invalid_mesh_draw");
                 fetch.minimum = *base;
                 fetch.maximum = *base+p.count-1;
+                if (!p.automatic) {
+                    const auto raw = resource_range(p.address,p.bytes,memory);
+                    const auto indices = effective_indices(raw,p.width,*base);
+                    const auto bounds = std::minmax_element(indices.begin(),indices.end());
+                    fetch.minimum = *bounds.first;
+                    fetch.maximum = *bounds.second;
+                }
             } else fetch = indexed_streams(capture,draw,vs.input.module,memory);
             for (const auto* input : {&vs.input,&ps.input})
                 if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)
@@ -3504,6 +3544,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             else if (geometry) mrt = indexed_mrt_raster(draw,gbuffer.plan.colors);
             const auto state = mrt ? IndexedRaster{mrt->raster,query ? 0u : 15u,mrt->cull_back,mrt->front_clockwise} :
                 mesh ? indexed_mesh_raster(draw,layered.plan.width,layered.plan.height) :
+                post ? indexed_post_depth_raster(draw,surface->width,surface->height) :
                 dual ? pair_state->front() : indexed_raster(draw,surface->width,surface->height);
             IndexedMeshDispatch grid{};
             DrawUpload index{};
@@ -3514,16 +3555,20 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 desc.vertexFunction = vs.function;
                 desc.fragmentFunction = ps.function;
                 if (!query) desc.colorAttachments[0].pixelFormat = output.pixelFormat;
-                if (geometry || query) gbuffer.bind(device,encoder,desc,draw);
-                else configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
+                if (geometry || query || post) gbuffer.bind(device,encoder,desc,draw);
+                if (!geometry && !query && state.write_mask) configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
                 if (dual) {
                     desc.colorAttachments[1].pixelFormat = second.pixelFormat;
                     configure_blend(desc.colorAttachments[1], *pair_state->back().raster.blend_equations);
                 }
-                if (state.write_mask == 1)
+                if (post && !state.write_mask)
+                    desc.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+                else if (state.write_mask == 1)
                     desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
                 else if (state.write_mask == 3)
                     desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen;
+                else if (state.write_mask == 12)
+                    desc.colorAttachments[0].writeMask = MTLColorWriteMaskBlue | MTLColorWriteMaskAlpha;
                 else if (state.write_mask == 7)
                     desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
                 auto layout = [MTLVertexDescriptor vertexDescriptor];
@@ -3608,7 +3653,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         }
         [encoder endEncoding];
         pass.encoder = nil;
-        if (geometry && (gbuffer.plan.depth.write_depth || gbuffer.plan.depth.write_stencil))
+        if ((geometry || post) && (gbuffer.plan.depth.write_depth || gbuffer.plan.depth.write_stencil))
             gbuffer.depth.resolve(device,commands);
         [commands commit];
         [commands waitUntilCompleted];
@@ -3646,6 +3691,12 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             std::memcpy(value.data(),pixels.data()+i,stride);
             colors.insert({value[0] & mask,value[1] & UINT32_MAX});
         }
+        if (post && register_value(firstDraw.registers,0xa08e) == 0) {
+            if (changed) fail("unexpected_stencil_color_write");
+            std::vector<Resource> db;
+            gbuffer.finish(current,db);
+            return {std::move(db),0,0};
+        }
         auto writes = indexed_writeback(target,pixels);
         // Both color planes and their DCC keys stay local until the queue
         // validates every output. Only the primary contributes RGB stats.
@@ -3655,7 +3706,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                   fromRegion:MTLRegionMake2D(0,0,secondary->width,secondary->height) mipmapLevel:0];
             for (auto& plane : indexed_writeback(*secondary,other)) writes.push_back(std::move(plane));
         }
-        if (geometry) gbuffer.finish(current,writes);
+        if (geometry || post) gbuffer.finish(current,writes);
         if (present) retain_indexed_texture(*display,target.address,output);
         return {std::move(writes),changed,colors.size()};
     }

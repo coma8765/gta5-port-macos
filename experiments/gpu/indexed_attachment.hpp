@@ -3,6 +3,7 @@
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_float_planes.hpp"
 #include "gpu/indexed_geometry_pass.hpp"
+#include "gpu/indexed_post_depth.hpp"
 #include "gpu/indexed_query.hpp"
 #include "gpu/indexed_surface.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
@@ -191,6 +192,15 @@ inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawS
             return true;
         }
         const auto left = indexed_attachment(a);
+        if (indexed_post_depth_route(a) || indexed_post_depth_route(b)) {
+            if (!indexed_post_depth_route(a) || !indexed_post_depth_route(b)) return false;
+            const auto right = indexed_attachment(b);
+            const IndexedGeometryPass pa{{},indexed_post_depth_layout(a)};
+            const IndexedGeometryPass pb{{},indexed_post_depth_layout(b)};
+            return pa == pb && left.color.address == right.color.address &&
+                   left.keys.address == right.keys.address &&
+                   register_value(a.registers,0xa08e) == register_value(b.registers,0xa08e);
+        }
         if (!left.linear_rg16) return false;
         const auto right = indexed_attachment(b);
         return right.linear_rg16 && left.color.address == right.color.address &&

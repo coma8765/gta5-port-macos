@@ -285,7 +285,7 @@ class Snapshotter {
             if (!indexed_inputs && slot == 0xc8 && r.type == 2 && n%4 == 0 && r.code%4 == 0) {
                 const auto bytes = code.subspan(entry-r.code);
                 auto& prefix = mesh_entries[*pair];
-                prefix.resize(std::min<size_t>(128,bytes.size()/4));
+                prefix.resize(std::min<size_t>(1536,bytes.size()/4));
                 if (!prefix.empty()) std::memcpy(prefix.data(),bytes.data(),prefix.size()*4);
             }
             if (layout) layouts.emplace(*pair, std::move(*layout));
@@ -619,7 +619,7 @@ class Snapshotter {
     }
 
     void sampled_input(std::span<const Word,8> d, Word bank) {
-        if (bank == 0xc && gpu::indexed_float_sample_control(d)) {
+        if ((bank == 0xc || (bank == 0x8c && d[3]==0x90900fac)) && gpu::indexed_float_sample_control(d)) {
             gpu::DccCaptureRanges planes;
             try { planes = gpu::indexed_float_sample_ranges(d); }
             catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
@@ -793,7 +793,8 @@ class Snapshotter {
                         vertex_layout = &it->second;
                         const auto& fetch_layout = layouts.at(*primitive);
                         if ((!vertex_layout->words || vertex_layout->pointer+2 <= vertex_words) &&
-                            fetch_layout.buffers+2 <= vertex_words && fetch_layout.attributes+2 <= vertex_words) {
+                            ((!vertex_layout->words && fetch_layout.semantics.empty() && vertex_words>=12) ||
+                             (fetch_layout.buffers+2 <= vertex_words && fetch_layout.attributes+2 <= vertex_words))) {
                             if (vertex_layout->words) extended_inputs(state, *vertex_layout, 0x8c);
                             for (Word slot : vertex_layout->direct_images)
                                 if (slot+8 <= vertex_words)
@@ -1011,7 +1012,7 @@ class Snapshotter {
             if (!mode || mode->front() != 0x4dc6c000) { missing(target, 4); continue; }
             if (info->front() == 0x40738) {
                 try {
-                    const auto layout = gpu::indexed_plain_rgba32_target(read_cx,i);
+                    const auto layout = gpu::indexed_plain_float_target(read_cx,i);
                     fetch(layout.address,layout.size);
                 } catch (const gpu::Error&) { missing(target,4); }
                 continue;
@@ -1069,6 +1070,34 @@ class Snapshotter {
             [&](Address a, size_t n) { return fetch(a, n, Source::vertex_input); }, state.instances);
     }
 
+    void mesh_reads(const Registers& state, Word words, Words code, gpu::MeshReadPolicy policy) {
+        std::array<Word,32> users{};
+        for (Word i=0; i<words; ++i) {
+            const auto it = state.sh.find(0x8c+i);
+            if (it == state.sh.end()) return;
+            users[i] = it->second;
+        }
+        gpu::mesh_scalar_reads(code,Words(users).first(words),[&](Address a,size_t n) {
+            return fetch(a,n);
+        }, policy);
+        if (policy != gpu::MeshReadPolicy::indexed) return;
+        const auto merged = at<2>(state.sh,0x82);
+        if (!merged) return;
+        std::array<Word,12> descriptors{};
+        const auto complete = gpu::indexed_mesh_merged_reads(code,pointer(*merged),[&](Address a,size_t n) {
+            const auto data = fetch(a,n);
+            if (data.size()==sizeof(descriptors))
+                std::memcpy(descriptors.data(),data.data(),sizeof(descriptors));
+            return data;
+        });
+        if (!complete) return;
+        // Fetches may coalesce the source region. Use the immutable copy above.
+        for (size_t i=0; i<descriptors.size(); i+=4) {
+            const auto range = gpu::indexed_mesh_merged_buffer(Words(descriptors).subspan(i,4));
+            if (range) fetch(range->address,range->bytes);
+        }
+    }
+
     void automatic_attributes(const Registers& state, Word count) {
         // Only full queue draws with registered fetch metadata reach this
         // path. Consecutive IDs need their two extrema, no index allocation.
@@ -1092,17 +1121,7 @@ class Snapshotter {
         if (!vertices || vertices > index_budget) throw gpu::Error{"capture_index_limit",0};
         index_budget -= vertices;
         if (words > 32 || !gpu::generic_draw_range(count,offset->front())) return;
-        if (mesh) {
-            std::array<Word,32> users{};
-            for (Word i=0; i<words; ++i) {
-                const auto it = state.sh.find(0x8c+i);
-                if (it == state.sh.end()) return;
-                users[i] = it->second;
-            }
-            gpu::mesh_scalar_reads(entry->second,Words(users).first(words),[&](Address a,size_t n) {
-                return fetch(a,n);
-            });
-        }
+        if (mesh) mesh_reads(state,words,entry->second,gpu::MeshReadPolicy::automatic);
         if (layout == layouts.end()) return;
         const std::array<Word,2> endpoints{offset->front(),offset->front()+count-1};
         declared_fetch(state,layout->second,words,Words(endpoints).first(count == 1 ? 1 : 2));
@@ -1128,13 +1147,23 @@ class Snapshotter {
         const Word r = resource->front();
         const auto words = ((r >> 1) & 31) | ((r >> 22) & 32);
         const auto layout = layouts.find(*primitive);
-        if (words > 32 || (layout == layouts.end() && (words != 8 || !user))) return;
+        const auto stages = at<1>(state.cx,0x2d5);
+        const auto entry = mesh_entries.find(*primitive);
+        const bool mesh = entry != mesh_entries.end() && stages && (stages->front() & 0x20) &&
+            !(stages->front() & ~0x0047ec30u) && !(r>>28) && width >= 2;
+        if (words > 32 || (!mesh && layout == layouts.end() && (words != 8 || !user))) return;
         const auto vertices = uint64_t(count) * state.instances;
         if (!vertices || vertices > index_budget) throw gpu::Error{"capture_index_limit", 0, base, bytes.size()};
         index_budget -= vertices;
         try {
             const auto effective = gpu::effective_indices(bytes, Word(width), offset->front());
+            if (mesh) {
+                if (bytes.size()%4) fetch(base + first*width, (bytes.size()+3)&~size_t{3});
+                mesh_reads(state,words,entry->second,gpu::MeshReadPolicy::indexed);
+                if (layout == layouts.end()) return;
+            }
             if (layout != layouts.end()) {
+                if (layout->second.semantics.empty()) return;
                 declared_fetch(state,layout->second,words,effective);
                 return;
             }

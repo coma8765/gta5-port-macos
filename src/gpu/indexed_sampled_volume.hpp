@@ -8,13 +8,13 @@
 
 namespace ps5::gpu {
 struct IndexedSampledVolume {
-    enum class Format { rgba16_float, r16_float, rgba8_unorm };
+    enum class Format { rgba16_float, r16_float, rgba8_unorm, rgb10a2_unorm };
     Word width, height, depth;
     std::vector<uint8_t> linear;
     Format format = Format::rgba16_float;
 
     std::size_t row_bytes() const {
-        if (format == Format::rgba8_unorm) return std::size_t(width) * 4;
+        if (format == Format::rgba8_unorm || format == Format::rgb10a2_unorm) return std::size_t(width) * 4;
         return std::size_t(width) * (format == Format::r16_float ? 2 : 8);
     }
 };

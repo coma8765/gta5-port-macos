@@ -22,9 +22,19 @@ struct GeometryAttachments {
             IndexedPresentation* display) {
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         const auto& d = plan.depth;
-        if (d.element != 4) fail("unsupported_indexed_geometry_depth");
+        const bool post = plan.colors.targets.empty() && indexed_post_depth_route(draw);
+        if (d.element != 4 && !post) fail("unsupported_indexed_geometry_depth");
         auto decoded = indexed_depth_decode(d,indexed_geometry_depth(plan,current));
-        depth.prepare(device,pass,d.width,d.height,decoded.depth,decoded.stencil,commands);
+        depth.prepare(device,pass,d.width,d.height,decoded.depth,decoded.stencil,commands,d.element==2);
+        if (post) {
+            if (!primary || primary.width != d.width || primary.height != d.height)
+                fail("indexed_geometry_dimensions");
+            textures.push_back(primary);
+            auto target = pass.colorAttachments[0];
+            target.texture = primary;
+            target.loadAction = MTLLoadActionLoad;
+            target.storeAction = MTLStoreActionStore;
+        }
         for (Word slot=0; slot<plan.colors.targets.size(); ++slot) {
             if (display && display->selects(plan.colors.targets[slot].color.address))
                 fail("invalid_geometry_display");

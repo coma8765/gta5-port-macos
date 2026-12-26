@@ -238,6 +238,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
     }
     std::set<Address> pending_outputs;
+    std::set<Address> grid_buffers;
     IndexedVersionBudget budget;
     auto stage = [&](Resource result, size_t offset, bool geometry = false) {
         const auto size = result.bytes.size();
@@ -292,7 +293,17 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                         throw Error{"invalid_indexed_cmask_write",grid->offset};
                 }
                 proof.segment = location.segment;
-                for (auto& r : results) stage(std::move(r),grid->offset);
+                for (auto& r : results) {
+                    grid_buffers.erase(r.address);
+                    for (const auto& access : proof.accesses) {
+                        const auto& d = access.descriptor;
+                        const auto base = Address(d[0]) | (Address(d[1]&65535)<<32);
+                        if (access.written && !access.specialized && base == r.address &&
+                            Address(d[1]>>16)*d[2] == r.bytes.size())
+                            grid_buffers.insert(base);
+                    }
+                    stage(std::move(r),grid->offset);
+                }
                 out.proofs.push_back(std::move(proof));
                 ++out.grids;
                 pending = pending_compute = true;
@@ -388,6 +399,39 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 for (const auto& item : std::span(batch).subspan(1))
                     (void)indexed_dual_layout(*item.draw,memory);
             }
+            const bool post = indexed_post_depth_route(draw);
+            std::vector<BufferRange> post_outputs;
+            if (post) {
+                const auto shape = indexed_attachment(draw,memory);
+                (void)indexed_post_depth_snapshot(draw,memory);
+                const auto raster = indexed_post_depth_raster(draw,shape.width,shape.height);
+                if (raster.write_mask) {
+                    post_outputs.push_back(shape.color);
+                    if (shape.keys.bytes) post_outputs.push_back(shape.keys);
+                }
+                for (auto plane : indexed_post_depth_writes(draw)) post_outputs.push_back(plane);
+                auto projected = budget;
+                for (auto plane : post_outputs) {
+                    projected.charge(plane.bytes,offset,true);
+                    if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
+                    if (command_alias(plane.address,plane.bytes))
+                        throw Error{"indexed_write_command_alias",offset,plane.address,plane.bytes};
+                }
+            }
+            std::optional<FloatDccTarget> padded;
+            BufferRange prior_grid{};
+            if (!geometry && !mesh && !dual && register_value(draw.registers,0xa31c)==0x10040730 &&
+                register_value(draw.registers,0xa08e).value_or(0)) {
+                const auto t = float_dcc_target_from_cx([&](Word reg) {
+                    return register_value(draw.registers,0xa000+reg);
+                });
+                const auto bytes = float_dcc_key_extent(t,memory);
+                if (bytes > 4096 && bytes != t.key_bytes) {
+                    if (grid_buffers.contains(t.key_address)) prior_grid = {t.key_address,bytes};
+                    (void)validate_float_dcc_key_backing(t,memory,prior_grid,offset);
+                    padded = t;
+                }
+            }
             // render_indexed_batch removes active attachments from the
             // shader views after loading their current contents.
             if (&draw == tail.draw) {
@@ -431,7 +475,20 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                     }
             }
             if (geometry) validate_indexed_geometry_outputs(*geometry,memory,pass.writes,offset);
-            for (auto& write : pass.writes) stage(std::move(write),offset,geometry.has_value());
+            if (padded) {
+                const auto it = std::ranges::find(pass.writes,padded->key_address,&Resource::address);
+                if (it==pass.writes.end()) throw Error{"missing_dcc_keys",offset};
+                validate_float_dcc_key_suffix(*padded,memory,*it,prior_grid,offset);
+            }
+            if (post) {
+                if (pass.writes.size()!=post_outputs.size()) throw Error{"invalid_post_outputs",offset};
+                for (const auto& plane : post_outputs) {
+                    const auto it = std::ranges::find(pass.writes,plane.address,&Resource::address);
+                    if (it==pass.writes.end() || it->bytes.size()!=plane.bytes)
+                        throw Error{"invalid_post_outputs",offset,plane.address,plane.bytes};
+                }
+            }
+            for (auto& write : pass.writes) stage(std::move(write),offset,geometry.has_value() || post);
             out.changed_pixels.push_back(pass.changed_pixels);
             out.distinct_rgb.push_back(pass.distinct_rgb);
         }

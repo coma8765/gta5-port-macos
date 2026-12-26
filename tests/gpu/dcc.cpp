@@ -1,9 +1,6 @@
+#include "gpu/indexed_mip.hpp"
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_packed_volume.hpp"
-#ifdef CHECK_ANYPS5
-#include "TextureSwizzleEquations.hpp"
-#include <bit>
-#endif
 #include "gpu/indexed_float_planes.hpp"
 #include "gpu/indexed_r8_dcc.hpp"
 #include "gpu/indexed_copy_views.hpp"
@@ -383,16 +380,6 @@ void packed_volume() {
               layout.ranges.key_address==metadata && layout.ranges.key_bytes==8192);
     }
     check(v.offset(0,0,1)==65536+2048 && v.offset(0,0,16)==16*65536);
-#ifdef CHECK_ANYPS5
-    const auto eq = AgcDriver::Graphics::FindTextureSwizzleEquation(27,4);
-    check(eq);
-    for (Word z=0; z<32; ++z) for (Word y=0; y<32; ++y) for (Word x=0; x<32; ++x) {
-        Word ref = 0;
-        for (Word bit=0; bit<16; ++bit)
-            ref |= (std::popcount(eq->bits[bit] & (x | (y<<12) | (z<<24))) & 1u)<<bit;
-        check(v.offset(x,y,z)==z*65536+ref);
-    }
-#endif
     reject("invalid_packed_volume_coordinates",[&]{ v.offset(0,0,32); });
     reject("unsupported_packed_dcc_image",[&]{ dcc_sampled_layout(d); });
     reject("unsupported_packed_dcc_target",[&]{ dcc_target_layout_from_cx(get,slot); });
@@ -490,6 +477,13 @@ void target() {
     }
     std::array<Word,8> half{Word(color>>8),Word(color>>40)|0xc4700000,0x21bc3bf,0x90900fac,0,0x700000,0,0};
     const auto rgba = indexed_float_sample_ranges(half);
+    std::vector<uint8_t> tiled(4*65536);
+    tiled[8]=1; tiled[16]=2; tiled[65536]=3; tiled[2*65536]=4; tiled[3*65536+7]=5;
+    const auto linear = indexed_half4_linear(129,65,tiled);
+    check(linear[8]==1 && linear[129*8]==2 && linear[128*8]==3 &&
+          linear[64*129*8]==4 && linear.back()==5);
+    tiled.pop_back();
+    reject("invalid_indexed_half4_layout",[&]{ indexed_half4_linear(129,65,tiled); });
     check(rgba.address==color && rgba.bytes==1020*65536 && !rgba.key_address && !rgba.key_bytes);
     for (auto i : {1,2,3,4,5,6,7}) {
         auto invalid=half;

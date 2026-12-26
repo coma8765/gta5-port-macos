@@ -11,6 +11,7 @@
 #include "scoped_history.hpp"
 #include "scoped_offscreen_programs.hpp"
 #include "../gpu/indexed_display.hpp"
+#include "../gpu/indexed_execution.hpp"
 
 #include "../gpu/indexed_attachment.hpp"
 #include "../gpu/indexed_grid.hpp"
@@ -67,7 +68,11 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         queue.skipped_context_pairs ? gpu::indexed_context_policy() : gpu::IndexedRegisterPolicy::strict);
     require(reduced.skipped_context_pairs == queue.skipped_context_pairs);
     const bool chained = reduced.segments.size() > 1;
-    require(scanout ? reduced.existing_display : !reduced.flip);
+    const bool presenting = reduced.repeated_wait.has_value();
+    require(scanout ? (reduced.existing_display || presenting) : !reduced.flip);
+    if (presenting)
+        require(scanout && !chained && submitted_plan && !proofs.empty() && reduced.wait && reduced.flip &&
+                !reduced.existing_display && reduced.copies.empty() && reduced.queries.empty());
     require((!chained || submitted_plan) && reduced.segments.front().queue.steps.size() == queue.steps.size());
     // Only the physical queue addresses and local packet offsets identify
     // dispatches. A transfer itself is neither a flush nor an acquire.
@@ -87,6 +92,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         auto wait = [](const auto& w) { return std::tie(w.offset,w.handle,w.index); };
         auto flip = [](const auto& f) { return std::tie(f.offset,f.handle,f.buffer,f.mode,f.argument); };
         auto jump = [](const auto& g) { return std::tie(g.predicate,g.child,g.count); };
+        require(bool(submitted.repeated_wait) == presenting &&
+                (!presenting || wait(*submitted.repeated_wait) == wait(*reduced.repeated_wait)));
         require((!reduced.wait || wait(*reduced.wait) == wait(*submitted.wait)) &&
                 (!reduced.flip || flip(*reduced.flip) == flip(*submitted.flip)) &&
                 (!reduced.before_flip || jump(*reduced.before_flip) == jump(*submitted.before_flip)));
@@ -124,6 +131,16 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     require(reduced.queries.size() == occlusion.size());
     size_t query_index = 0;
     const auto display_address = scanout ? gpu::indexed_display_address(capture,reduced,*scanout) : Address{};
+    gpu::BufferRange display_mask{};
+    if (presenting) {
+        const auto tail = gpu::reserve_indexed_display_tail(capture,reduced.segments.front().queue,
+                                                            reduced,display_address,bindings);
+        display_mask = {tail.mask.address,tail.mask.data.size()};
+        require(display_mask.bytes && extents.at(display_mask.address)==display_mask.bytes &&
+                mappings.owns_virtual(display_mask.address,display_mask.bytes));
+        if (reduced.display_metadata)
+            gpu::validate_indexed_display_metadata(*reduced.display_metadata,display_address,writes);
+    }
     std::erase_if(bindings,[&](const auto& r) {
         return children.contains(r.address) || r.address == display_address;
     });
@@ -254,11 +271,20 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             const bool mesh = gpu::indexed_mesh_route(*draw);
             const bool geometry = gpu::indexed_geometry_route(*draw);
             const bool dual = !geometry && gpu::indexed_dual_route(*draw);
-            if (draw->occlusion_address || mesh || dual || geometry || !proofs.empty()) {
+            const bool post = gpu::indexed_post_depth_route(*draw);
+            if (draw->occlusion_address || mesh || dual || geometry || post || !proofs.empty()) {
                 for (auto stage : {gpu::IndexedProgramStage::primitive,gpu::IndexedProgramStage::pixel}) {
                     const auto p = gpu::bind_indexed_program(capture.resources,*draw,stage);
                     require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 }
+            }
+            if (presenting && draw->indices.draw_offset > reduced.wait->offset) {
+                require(!pending_compute && !outputs.contains(display_address) &&
+                        compute_buffers.contains(display_mask.address));
+                output(display_address,scanout->allocation_size());
+                output(display_mask.address,display_mask.bytes);
+                drawn = true;
+                continue;
             }
             if (draw->occlusion_address) {
                 require(query_index < occlusion.size() && !scanout);
@@ -321,7 +347,30 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 continue;
             }
             const auto shape = gpu::indexed_attachment(*draw,bindings);
+            if (post) {
+                has_geometry = true;
+                const auto db = gpu::indexed_post_depth_layout(*draw);
+                (void)gpu::indexed_post_depth_snapshot(*draw,bindings);
+                const auto raster = gpu::indexed_post_depth_raster(*draw,shape.width,shape.height);
+                if (db.write_depth) output(db.depth.address,db.depth.bytes,false,Plane::depth);
+                else readonly_db.insert(db.depth.address);
+                if (db.write_stencil) output(db.stencil.address,db.stencil.bytes,false,Plane::stencil);
+                if (db.htile.bytes) readonly_db.insert(db.htile.address);
+                if (!raster.write_mask) {
+                    drawn = true;
+                    continue;
+                }
+            }
+            if (shape.rgba16_keys && shape.keys.bytes>4096 && shape.keys.bytes!=shape.rgba16_keys) {
+                const auto target = gpu::float_dcc_target_from_cx([&](Word r) {
+                    return gpu::register_value(draw->registers,0xa000+r);
+                });
+                require(compute_buffers.contains(shape.keys.address) &&
+                        outputs.at(shape.keys.address).bytes == shape.keys.bytes);
+                (void)gpu::validate_float_dcc_key_backing(target,bindings,shape.keys,draw->indices.draw_offset);
+            }
             output(shape.color.address,shape.color.bytes);
+            if (shape.tiled_plain) tiled_colors.insert(shape.color.address);
             if (shape.linear_rg16 || shape.linear_r8) single_mapping.insert(shape.color.address);
             if (shape.keys.bytes) output(shape.keys.address,shape.keys.bytes);
             if (shape.packed_mip) {
@@ -352,7 +401,21 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 const bool mixed = !proof.images.empty();
                 require(!mixed || !proof.image);
+                const bool clear_display = presenting && grid.offset > reduced.wait->offset;
+                if (clear_display) {
+                    require(grid.offset < reduced.repeated_wait->offset && !mixed && !proof.image &&
+                            proof.accesses.size()==1 && proof.accesses.front().written && !proof.accesses.front().read &&
+                            proof.accesses.front().descriptor==gpu::indexed_cmask_descriptor(grid,display_mask));
+                    grid_memory.push_back({display_mask.address,
+                        gpu::resource_range(display_mask.address,display_mask.bytes,memory)});
+                }
                 const auto buffers = gpu::resolve_indexed_compute_buffers(capture,grid,grid_memory,proof.accesses,mixed);
+                if (clear_display) {
+                    grid_memory.pop_back();
+                    require(buffers.reads.empty() && buffers.writes.size()==1 &&
+                            buffers.writes.front().address==display_mask.address &&
+                            buffers.writes.front().bytes==display_mask.bytes);
+                }
                 gpu::IndexedGridViews views;
                 if (mixed) views = gpu::resolve_grid_views(capture,grid,grid_memory,buffers,proof.images);
                 std::optional<gpu::IndexedComputeImage> image;
@@ -457,7 +520,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 !children.contains(range->first) && !labels.contains(range->first) && !outputs.contains(range->first) &&
                 !destinations.contains(range->first));
     };
-    if (scanout) {
+    if (scanout && !presenting) {
         immutable(display_address,scanout->allocation_size());
         for (const auto& copy : reduced.copies) require(copy.source != display_address);
     }
@@ -521,6 +584,15 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             require(std::ranges::equal(original,write.bytes));
         const auto plane = it->second.geometry;
         outputs.erase(it);
+        if (presenting && write.address == display_address) {
+            journal.stage_attachment(write.address,write.bytes);
+            continue;
+        }
+        if (presenting && write.address == display_mask.address) {
+            require(std::ranges::all_of(write.bytes,[](uint8_t v){ return v == 255; }));
+            journal.stage(write.address,write.bytes);
+            continue;
+        }
         if (plane != Plane::none) {
             journal.stage_geometry(write.address,write.bytes,plane);
             continue;

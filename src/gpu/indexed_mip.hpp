@@ -120,6 +120,23 @@ inline Word bc1_offset(Word x, Word y) {
 }
 }
 
+// Standard64KB uncompressed half4 uses the same eight-byte element
+// swizzle as BC1, with texels instead of compressed blocks.
+inline std::vector<uint8_t> indexed_half4_linear(Word width, Word height, std::span<const uint8_t> raw) {
+    const auto pitch = (size_t(width)+127)/128;
+    if (!width || !height || width>16384 || height>16384 ||
+        raw.size()!=pitch*((height+63)/64)*65536)
+        throw Error{"invalid_indexed_half4_layout",0};
+    std::vector<uint8_t> bytes(size_t(width)*height*8);
+    for (Word y=0; y<height; ++y)
+        for (Word x=0; x<width; ++x) {
+            const auto offset = (pitch*(y/64)+x/128)*65536 +
+                indexed_mip_detail::bc1_offset(x%128,y%64);
+            std::memcpy(bytes.data()+(size_t(y)*width+x)*8,raw.data()+offset,8);
+        }
+    return bytes;
+}
+
 inline IndexedMipLayout indexed_mip_layout(std::span<const Word> d) {
     if (d.size() != 8 || !indexed_mip_control(d[3]) || (d[2] & ~0x0fffcfffu) || d[4] || d[6] || d[7])
         throw Error{"unsupported_indexed_mip",0};

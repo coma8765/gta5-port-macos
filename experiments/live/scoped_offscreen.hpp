@@ -183,7 +183,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
             size_t grids = 0;
             // Direct display chains own their own validated clear steps.
             // Offscreen and existing-display passes dispatch every grid.
-            if (extended && (!plan.flip || plan.existing_display))
+            if (extended && (!plan.flip || plan.existing_display || plan.repeated_wait))
                 for (const auto& segment : plan.segments)
                     for (const auto& step : segment.queue.steps)
                         grids += std::holds_alternative<gpu::GridStep>(step);
@@ -207,6 +207,36 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         }
         return programs;
     };
+    if (plan.repeated_wait) {
+        // The post-wait grid clears the selected CMASK, then one draw
+        // produces scanout. Retire both with the preceding offscreen work.
+        if (!extended || !plan.flip || plan.existing_display || chained)
+            throw std::runtime_error("invalid_indexed_display_pass");
+        video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
+        const auto address = gpu::indexed_display_address(capture,plan,display);
+        const auto& queue = plan.segments.front().queue;
+        const auto programs = verify_passes();
+        require_pack(true);
+        auto rendered = scoped_host_replay(requests, [&] {
+            return gpu::replay_indexed_passes(capture,queue,original,path,true,&plan,address);
+        });
+        const auto surface = std::ranges::find(rendered.writes,address,&gpu::Resource::address);
+        if (surface == rendered.writes.end()) throw std::runtime_error("missing_indexed_display_write");
+        gpu::IndexedPresentation request{address,display.width,display.height,{}};
+        std::vector<uint8_t> pixels;
+        if (display_request) pixels.resize(size_t(display.width)*display.height*4);
+        const bool changed = (display_request || varied) &&
+            gpu::read_indexed_display(*surface,display.width,display.height,pixels);
+        if (display_request) gpu::retain_indexed_scanout(request,pixels);
+        const auto ticks = counter();
+        const auto result = commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,
+            rendered.writes,programs,descriptor,clock_ticks,&history,rendered.proofs,&display,&plan);
+        video.retire_validated_flip(plan.flip->buffer,plan.flip->argument,ticks);
+        if (display_request) *display_request = std::move(request);
+        if (varied) *varied = changed;
+        presented = true;
+        return result;
+    }
     if (plan.existing_display) {
         video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
         const auto address = gpu::indexed_display_address(capture,plan,display);
