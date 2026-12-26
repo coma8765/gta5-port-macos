@@ -259,6 +259,76 @@ void exercise(Runner run) {
     require(s == seed(0), "stale text");
 }
 
+void scalar_paths() {
+    constexpr uint64_t first = 0xaabbccdd3fc00000ull, second = 0x7654321040200000ull;
+    for (bool narrow : {false, true}) for (bool redefine : {false, true}) {
+        auto s = seed(11);
+        s.r[1] = narrow;
+        s.r[2] = redefine;
+        s.r[10] = sp;
+        s.lo[8][0] = ~first;
+        put(s,s.r[6],first);
+        put(s,s.r[3],second);
+        for (bool alias : {false, true}) {
+            auto initial = s;
+            if (alias) initial.r[7] = initial.r[6];
+            auto a = initial;
+            const auto stats = offset(a,{});
+            const auto middle = uint32_t(alias ? second : first);
+            const auto final = redefine ? second : middle;
+            require(a.retired == (redefine ? 19 : 18) && a.blocks == 7 && a.pc == s.pc+224 &&
+                    stats.regions == 1 && stats.blocks == a.blocks && stats.steps == a.retired &&
+                    stats.groups == 1 && !stats.misses, "inactive scalar graph");
+            require(word(a,a.r[7]) == (narrow ? uint32_t(second) : second) &&
+                    word(a,sp-8) == middle && word(a,a.r[7]+8) == final &&
+                    a.lo[8][0] == final && !a.lo[8][1] && !std::memcmp(a.hi[8],s.hi[8],16) &&
+                    a.modified == 0x104 && a.lo[2][0] == (alias ? 0x40600000 : 0x40200000),
+                    "wrong scalar join or FP barrier");
+            for (unsigned cut = 0; cut <= a.retired; ++cut) {
+                compare(offset,initial,{.budget=cut});
+                if (cut && cut < a.retired) {
+                    auto resumed = initial;
+                    offset(resumed,{.budget=cut});
+                    compare(offset,resumed,{});
+                }
+            }
+            for (unsigned n = 1; n <= 7; ++n) compare(offset,initial,{.cancel_at=n});
+        }
+        for (Run cfg : {Run{.protect=true},Run{.fence=data+4100},Run{.fence=data+8},
+                        Run{.stop=s.pc+96},Run{.service=s.pc+192}}) compare(offset,s,cfg);
+        auto refused = s;
+        refused.mxcsr = 0x9fc0;
+        compare(offset,refused,{});
+        offset(refused,{});
+        require(refused.pc == s.pc+128 && refused.retired == 11 &&
+                refused.modified == 0x100 && refused.lo[8][0] == uint32_t(first),
+                "lost scalar before declined FP helper");
+        // Fail the new RSP proof after a pending load and cancel before
+        // ordinary execution can overwrite it.
+        auto miss = s;
+        miss.r[10] = data+4;
+        compare(offset,miss,{});
+        compare(offset,miss,{.cancel_at=3});
+        const auto stats = offset(miss,{.cancel_at=3});
+        require(stats.misses == 1 && miss.pc == s.pc+96 && miss.retired == 8 &&
+                miss.lo[8][0] == (narrow ? uint32_t(second) : second), "lost scalar on proof miss");
+        // A failed four- or eight-byte replacement must publish the previous
+        // full-width value. A refused store must publish its actual source.
+        for (bool store : {false, true}) {
+            auto fault = s;
+            if (store) fault.r[7] = data+8188;
+            else fault.r[3] = data+8192-(narrow ? 3 : 7);
+            compare(offset,fault,{});
+            const auto stats = offset(fault,{});
+            require(fault.pc == s.pc+(store ? 64 : narrow ? 12 : 32) &&
+                    fault.retired == (store ? 5 : 3) && stats.steps == fault.retired &&
+                    fault.modified == 0x100 && fault.page == s.page && !fault.lo[8][1] &&
+                    fault.lo[8][0] == (store ? (narrow ? uint32_t(second) : second) : first),
+                    "scalar fault lost committed prefix");
+        }
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -308,6 +378,7 @@ int main() try {
     exercise(granted);
     exercise(offset);
     offset_paths();
+    scalar_paths();
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_graph %s\n",e.what());

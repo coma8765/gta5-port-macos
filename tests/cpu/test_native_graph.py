@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
+import graph_scalar
 import native_graph
 
 BASE = 0x100000
@@ -18,9 +19,9 @@ def inventory(images):
     return arm.inventory(rows, len(rows))[:2]
 
 
-def choose(blocks, spans, offsets):
+def choose(blocks, spans, offsets, *, weights=None):
     words = array('Q', (0 if p is None else BASE+p for p in offsets))
-    return native_graph.select(blocks, spans, words, arm.continuations(blocks))
+    return native_graph.select(blocks, spans, words, arm.continuations(blocks), weights=weights)
 
 
 class GraphTest(unittest.TestCase):
@@ -69,6 +70,39 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(graph.nodes[0].kind, 'branch')
         self.assertEqual(graph.nodes[-1].kind, 'indirect')
         self.assertEqual(graph.nodes[-1].successors, ())
+
+    def test_scalar_weights(self):
+        # Each arm forwards one load to a store, XMM0 vs XMM8.
+        blocks, spans = inventory([(0, '750a c5fa1006 c5fa1107 eb0a c57b1006 c57b1107 eb00 ffe0')])
+        for left, right, expected in [(3, 3, 0), (3, 7, 8), (7, 3, 0)]:
+            path = [0, 2, 22, None]*left + [0, 12, 22, None]*right
+            hits = {}
+            graph, = choose(blocks, spans, path, weights=hits)
+            self.assertEqual(graph_scalar.plan(graph, blocks, hits).reg, expected)
+
+    def test_scalar_cyclic_join(self):
+        # Two external roots load XMM8 at different widths. Both reach
+        # the same store, which branches back to the roots via a loop.
+        blocks, spans = inventory([(0, 'c57a1006 eb06 c57b1003 eb00 c5791307 75f4 ebec')])
+        graph, = choose(blocks, spans, [0, 12, 6, 12, 18, 0, None]*3)
+        graph = replace(graph, roots=(0, 1))
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}),
+                         graph_scalar.Plan(8, frozenset({2, 3})))
+        # An external entry at the store, or a different lowering on
+        # just one predecessor, prevents forwarding at the join.
+        direct = replace(graph, roots=(0, 1, 2))
+        self.assertIsNone(graph_scalar.plan(direct, blocks, {}).reg)
+        i, _, out, cc = blocks[BASE+6][0]
+        blocks[BASE+6][0] = (i, ['other_vector_helper();'], out, cc)
+        self.assertIsNone(graph_scalar.plan(graph, blocks, {}).reg)
+
+    def test_scalar_barrier(self):
+        # An independent XMM0 load preserves XMM8. A vector helper in
+        # the same position must force publication before the last store.
+        for middle, expected in [('c5fa1006', 8), ('c5ba58d3', None)]:
+            blocks, spans = inventory([(0, f'c57a1006 {middle} c5791307 eb00 ffe0')])
+            graph, = choose(blocks, spans, [0, 14, None]*3)
+            self.assertEqual(graph_scalar.plan(graph, blocks, {}).reg, expected)
 
     def test_shared_return(self):
         images = [(128, 'c3')]

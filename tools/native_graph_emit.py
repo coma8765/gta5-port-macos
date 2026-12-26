@@ -22,6 +22,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
     probes, slots = [], {}
     ranges, carry = {}, set()
+    scalar = None
     if stack or offsets is not None:
         import graph_grants
         if offsets is None:
@@ -32,6 +33,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 raise ValueError('select only one graph stack policy')
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
+            import graph_scalar
+            scalar = graph_scalar.plan(graph, blocks, offsets)
     for key, expr in probes:
         yield f'  const auto entry{key[-1]} = m.r[{key[-1]}];'
         yield f'  auto* const {key} = admit ? {expr} : nullptr;'
@@ -46,6 +49,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
     yield '  uint16_t loaded = 0;'
+    if scalar and scalar.reg is not None:
+        yield '  uint64_t scalar;'
     yield '  uint64_t left = m.left, count = 0;'
     yield '  auto save = [&](uint64_t pc, bool fault=false) __attribute__((always_inline)) {'
     yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
@@ -68,12 +73,28 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     def event(field):
         return f'm.offset_event<&Dispatcher::Links::offset_{field}>();'
 
+    # This is a code generation fact, never a runtime validity test.
+    # A pending scalar is already dirty in loaded. Publish its bits before
+    # every exit or helper that could observe or change the resident bank.
+    pending = False
+
+    def publish():
+        return f'm.publish_scalar({scalar.reg}, scalar);'
+
+    def finish(stmt):
+        return '{ ' + publish() + ' ' + stmt + ' }' if pending else stmt
+
     def ingress(u, v):
         if v not in ranges:
-            return f'goto L{v};'
-        if (u, v) in carry:
-            return f'{event("reuses")} goto L{v};'
-        return f'goto P{v};'
+            stmt = f'goto L{v};'
+        elif (u, v) in carry:
+            stmt = f'{event("reuses")} goto L{v};'
+        else:
+            stmt = f'goto P{v};'
+        if scalar and v in scalar.incoming:
+            assert pending
+            return stmt
+        return finish(stmt)
 
     for k in graph.roots:
         yield f'  if (m.pc == {literal(nodes[k].pc)}) {ingress(None, k)}'
@@ -82,23 +103,26 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
         pc = literal(node.pc)
         seq = blocks[node.pc]
         edges = {nodes[z].pc: z for z in node.successors}
+        pending = scalar is not None and k in scalar.incoming
 
         def jump(target):
             if target in edges:
                 return ingress(k, edges[target])
             tail = f'[[clang::musttail]] return b{target}(m);' if target in blocks else 'return;'
-            return f'save({literal(target)}); {tail}'
+            return finish(f'save({literal(target)}); {tail}')
 
+        resume = finish(f'save({pc}); {ordinary(node.pc)}')
+        cancel = finish(f'return save({pc});')
         if k in refresh:
             low, width = ranges[k]
             yield f'P{k}:'
             yield f'  {event("probes")} if (count) {event("refreshes")}'
             yield f'  anchor = regs[4] + {literal(low)};'
             yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
-            yield f'  if (!proof) {{ {event("misses")} save({pc}); {ordinary(node.pc)} }}'
+            yield f'  if (!proof) {{ {event("misses")} {resume} }}'
         yield f'L{k}: {{'
-        yield f'  if (left < {len(seq)}) {{ save({pc}); {ordinary(node.pc)} }}'
-        yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) return save({pc});'
+        yield f'  if (left < {len(seq)}) {{ {resume} }}'
+        yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
         yield f'  m.record_entry({pc}); ++count;'
         removed = set()
         if stack or offsets is not None:
@@ -108,15 +132,31 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
         else:
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
-            fault = f'return save({literal(i.address)}, true);'
+            fault = finish(f'return save({literal(i.address)}, true);')
             if j in removed:
                 yield '  '+event('groups')
             if j in guards:
                 key, expr = guards[j]
                 yield f'  auto* const {key} = {expr}; if (!{key}) {fault}'
-            if j in operands:
-                body, _, _ = lower(i, operands[j])
             yield '  {'
+            access = None
+            if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):
+                access = graph_scalar.move(i, body)
+                if access is None and pending:
+                    yield '    ' + publish()
+                    pending = False
+                    fault = f'return save({literal(i.address)}, true);'
+            if access and access.reg == scalar.reg and (access.load or pending):
+                addr = operands.get(j, access.address)
+                if access.load:
+                    # Failed reads leave the old scalar and dirty bits intact.
+                    body = [f'if (!m.read({addr}, {access.width}, scalar)) return;',
+                            f'loaded |= 1u << {access.reg};']
+                    pending = True
+                else:
+                    body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
+            elif j in operands:
+                body, _, _ = lower(i, operands[j])
             for line in body:
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().
@@ -142,7 +182,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
-                    yield '    return save(target);'
+                    yield '    ' + finish('return save(target);')
                 elif cc is not None:
                     yield f'    if (integer::cond(flags, {cc})) {{ {jump(out[0])} }}'
                     yield '    '+jump(out[1])

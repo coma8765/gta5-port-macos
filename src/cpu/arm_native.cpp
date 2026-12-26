@@ -151,6 +151,12 @@ struct Machine {
         std::memcpy(p, &value, size);
         return true;
     }
+    // read() already zero-extended the last successful scalar load. Publish
+    // exactly XMM and leave YMMH alone. The graph owns the sticky dirty bit.
+    void publish_scalar(unsigned dst, uint64_t value) {
+        const uint64_t lanes[2]{value, 0};
+        std::memcpy(xmm + 16 * dst, lanes, sizeof(lanes));
+    }
     // The engine has a single active owner. All YMM banks are resident.
     // Narrow SSE-delegated moves preserve YMMH in the checked reference.
     template<unsigned Width, bool Aligned>
