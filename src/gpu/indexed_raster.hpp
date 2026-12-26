@@ -5,6 +5,7 @@
 #include "gpu/raster.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace ps5::gpu {
 struct IndexedRaster {
@@ -18,7 +19,7 @@ namespace indexed_raster_detail {
 // Single-sample triangles. The reducer must start at
 // queue initialization or carry all previous writes. Optional CX defaults
 // follow AnyPS5 7251c7a8 QueueState.hpp BuildInitialContextRegisters.
-template<bool Mesh>
+template<bool Mesh, bool Dual = false>
 inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height) {
     const auto at = draw.indices.draw_offset;
     const auto read = [&](Word reg) { return register_value(draw.registers, reg); };
@@ -64,7 +65,11 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     }
     const bool half_float = info == 0x10040730;
     const bool rgb_only = !Mesh && half_float && mask == 7;
-    if constexpr (Mesh) {
+    if constexpr (Dual) {
+        static_assert(!Mesh);
+        if (mask != 0xff || require(0xa08f) != mask || require(0xa1c5) != 0x49)
+            throw Error{"unsupported_dual_color_mask",at};
+    } else if constexpr (Mesh) {
         if ((mask != 15 && mask != 255) || require(0xa08f) != mask)
             throw Error{"unsupported_mesh_color_mask", at};
     } else if ((!rgb_only && mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
@@ -147,6 +152,44 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
 
 inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Word height) {
     return indexed_raster_detail::decode<false>(draw,width,height);
+}
+
+// Pass both attachments from indexed_dual_targets. That owner checks tiled
+// layout, metadata extents, snapshots and aliases. Tie both planes to this
+// draw before sharing its viewport, culling and scissor across the pair.
+template<class Attachment>
+inline std::array<IndexedRaster,2> indexed_dual_raster(
+        const IndexedDrawStep& draw, const std::array<Attachment,2>& targets) {
+    const auto at = draw.indices.draw_offset;
+    const auto require = [&](Word reg) {
+        const auto value = register_value(draw.registers,reg);
+        if (!value) throw Error{"missing_indexed_register",at,reg,4};
+        return *value;
+    };
+    if (draw.indices.automatic || require(0xa2d5) != 0x02002000)
+        throw Error{"unsupported_vertex_routing",at};
+    const auto width = targets[0].width, height = targets[0].height;
+    for (Word slot=0; slot<2; ++slot) {
+        const auto& target = targets[slot];
+        const Word stride = 15*slot;
+        const auto dims = require(0xa3b0+slot);
+        const auto matches = [&](const auto& range, Word low, Word high) {
+            const Word hi = require(high+slot);
+            return hi <= 255 && range.address && range.bytes &&
+                   range.address == ((Address(hi)<<40) | (Address(require(low+stride))<<8));
+        };
+        if (require(0xa31c+stride) != (slot ? 0x10040730u : 0x10040738u) ||
+            dims >> 28 || width != 1+(dims >> 14) || height != 1+(dims & 16383) ||
+            target.width != width || target.height != height ||
+            !matches(target.color,0xa318,0xa390) || !matches(target.keys,0xa325,0xa3a8))
+            throw Error{"invalid_dual_attachment",at};
+    }
+    const auto first = indexed_raster_detail::decode<false,true>(draw,width,height);
+    auto second = first;
+    second.raster.blend_equations = decode_blend_equations(require(0xa1e1),at);
+    if (first.raster.blend_equations->enabled || second.raster.blend_equations->enabled)
+        throw Error{"unsupported_blend",at};
+    return {first,second};
 }
 
 // Validate the common raster controls. write_mask and blend_equations

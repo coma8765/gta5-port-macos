@@ -299,6 +299,68 @@ void mesh_groups() {
     denied(step(),"missing_indexed_register");
 }
 
+void dual_raster() {
+    struct Attachment {
+        BufferRange color, keys;
+        Word width, height;
+    };
+    const std::array<Attachment,2> targets{{
+        {{0x100000,1048576},{0x200000,4096},256,256},
+        {{0x300000,524288},{0x400000,4096},256,256}
+    }};
+    auto cx = context(256,false);
+    cx[0x2d5] = 0x02002000;
+    cx[0x8e] = cx[0x8f] = 0xff;
+    cx[0x1c5] = 0x49;
+    cx[0x1e1] = 0x20010001;
+    for (Word slot=0; slot<2; ++slot) {
+        cx[0x318+15*slot] = Word(targets[slot].color.address >> 8);
+        cx[0x325+15*slot] = Word(targets[slot].keys.address >> 8);
+        cx[0x390+slot] = cx[0x3a8+slot] = 0;
+        cx[0x31c+15*slot] = slot ? 0x10040730 : 0x10040738;
+        cx[0x3b0+slot] = (255 << 14) | 255;
+    }
+    reject(draw(cx),"unsupported_color_mask");
+    for (const auto& state : indexed_dual_raster(draw(cx),targets)) {
+        check(state.write_mask == 15 && state.raster.blend_equations &&
+              !state.raster.blend_equations->enabled && state.raster.scissor_width == 256);
+    }
+    const auto reject_pair = [&](const Bank& bank, const auto& pair, std::string_view why) {
+        try { (void)indexed_dual_raster(draw(bank),pair); }
+        catch (const Error& e) {
+            check(why == e.reason && e.offset == 20);
+            return;
+        }
+        throw std::runtime_error("accepted unsupported dual raster");
+    };
+    const auto bad = [&](Word reg, Word value, std::string_view why) {
+        auto changed = cx;
+        changed[reg] = value;
+        reject_pair(changed,targets,why);
+    };
+    bad(0x8e,15,"unsupported_dual_color_mask");
+    bad(0x8f,15,"unsupported_dual_color_mask");
+    bad(0x1c5,0x44,"unsupported_dual_color_mask");
+    bad(0x1e0,0x65010504,"unsupported_blend");
+    bad(0x1e1,0x65010504,"unsupported_blend");
+    bad(0x2d5,0x02002020,"unsupported_vertex_routing");
+    bad(0x31c,0x10040730,"invalid_dual_attachment");
+    bad(0x32b,0x10040738,"invalid_dual_attachment");
+    bad(0x3b1,0,"invalid_dual_attachment");
+    bad(0x2f8,1,"unsupported_multisampling");
+    auto changed = targets;
+    changed[1].keys.bytes = 0;
+    reject_pair(cx,changed,"invalid_dual_attachment");
+    changed = targets;
+    changed[1].color = changed[0].color;
+    reject_pair(cx,changed,"invalid_dual_attachment");
+    changed = targets;
+    changed[1].height = 128;
+    reject_pair(cx,changed,"invalid_dual_attachment");
+    cx.erase(0x1e1);
+    reject_pair(cx,targets,"missing_indexed_register");
+}
+
 void r8_mask() {
     auto cx = context(512,false);
     cx[0x31c] = 0x8004;
@@ -355,6 +417,7 @@ void rg16_mask() {
 
 int main() {
     mesh_groups();
+    dual_raster();
     r8_mask();
     rg16_mask();
     {
