@@ -11,13 +11,21 @@ inline size_t register_sync_prefix(const gpu::SubmissionCapture& capture, Scoped
     const auto first = ScopedQueueRegisters::register_prefix(capture, pending);
     if (!first || first == words.size()) return 0;
     size_t last = 0;
+    bool scratch = false;
     for (size_t i = first; i < words.size();) {
         const auto count = scoped_graphics_sync_words(words.subspan(i));
         if (!count || count > words.size() - i) return 0;
+        scratch |= words[i] == 0xc0081000;
         last = i;
         i += count;
     }
-    return words[last] == 0xc0064900 && words[last+2] == 0x42000000 ? first : 0;
+    if (words[last] != 0xc0064900) return 0;
+    const auto* tail = words.data() + last;
+    if (tail[2] == 0x42000000) return first;
+    // A scratch barrier can finish with a plain 64-bit fence. Pure
+    // register/release streams stay with ScopedQueueRegisters::execute.
+    return scratch && inline_release(tail) && tail[2] == (2u << 29) &&
+           (tail[3] || tail[4]) ? first : 0;
 }
 }
 
@@ -56,7 +64,9 @@ inline ScopedSyncResult execute_scoped_register_sync(cpu::Engine& engine, const 
         default: throw std::runtime_error("unsupported_scoped_submission");
         }
     }
-    if (!plan.sync.interrupt) throw std::runtime_error("unsupported_scoped_submission");
+    // decode_scoped_graphics_sync validates every scratch sequence and
+    // permits an interrupt only on the final release. A plain fence must
+    // commit the same journal without signalling the graphics event queue.
     stage_scoped_indexed_sync(plan, journal, clock_ticks);
     journal.commit();
     registers = pending;
