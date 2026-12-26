@@ -501,9 +501,10 @@ void indexed_buffer_acquire() {
                        0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103e0};
     const Words context{0xc0039f00,table,0,0x80000000,1};
     CommandReducer reducer;
-    for (bool restore : {false,true}) {
+    const Words empty{0xc0039f00,0x80004,1,0x80000000,0};
+    for (const auto& restore : {Words{},context,empty}) {
         auto words = stream;
-        if (restore) words.insert(words.begin()+20, context.begin(), context.end());
+        words.insert(words.begin()+20, restore.begin(), restore.end());
         const auto queue = reducer.reduce_indexed({words,memory},base);
         check(queue.steps.size() == 3);
         const auto& grid = std::get<GridStep>(queue.steps[0]);
@@ -555,6 +556,13 @@ void indexed_buffer_acquire() {
         words[20] = header;
         reject(words);
     }
+    auto empty_gap = stream;
+    empty_gap.insert(empty_gap.begin()+22, empty.begin(), empty.end());
+    reject(empty_gap);
+    auto repeated_empty = stream;
+    repeated_empty.insert(repeated_empty.begin()+20, empty.begin(), empty.end());
+    repeated_empty.insert(repeated_empty.begin()+20, empty.begin(), empty.end());
+    reject(repeated_empty);
     auto gap = stream;
     gap.insert(gap.begin()+22, context.begin(), context.end());
     reject(gap);

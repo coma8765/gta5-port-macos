@@ -79,11 +79,20 @@ void standalone() {
         });
     });
     rejects("unsupported_table",[&]{ ps5::gpu::inspect({w,{}}); });
-    for (Word i : {0,1,2,3}) {
+    w[1] = 0x80004;
+    w[2] = 1;
+    check(standalone_indexed_grid(reduce()));
+    rejects("unsupported_table",[&]{ ps5::gpu::inspect({w,{}}); });
+    for (Word i : {0,1,3}) {
         w[i] ^= 1;
         rejects("unsupported_table",reduce);
         w[i] ^= 1;
     }
+    for (Word header_word : {0xc0036300u,0xc0036400u}) {
+        w[0] = header_word;
+        rejects("unsupported_table",reduce);
+    }
+    w[0] = 0xc0039f00;
     w[4] = 1;
     rejects("missing_range",reduce);
     w[4] = 0;
@@ -97,6 +106,25 @@ void standalone() {
     check(!standalone_indexed_grid(mixed));
     queue.steps.pop_back();
     check(!standalone_indexed_grid(queue));
+}
+
+void empty_context_around_dispatch() {
+    auto c = fixture();
+    auto& w = c.commands.words;
+    const auto at = w.size()-5;
+    w.insert(w.end()-5,{0xc0039f00,0x80004,3,0x80000000,0});
+    w.insert(w.end(),{0xc0039f00,0,1,0x80000000,0});
+    auto reduce = [&]{ return CommandReducer{}.reduce_indexed({w,{}},c.commands.address); };
+    const auto queue = reduce();
+    check(queue.steps.size()==1 && !queue.skipped_context_pairs);
+    const auto& grid = std::get<GridStep>(queue.steps.front());
+    check(grid.offset==at+5 && grid.x==2 && grid.y==1 && grid.z==1 && grid.control==0x41);
+    check(register_value(grid.registers,0x2e0c)==(code>>8));
+    check(register_value(grid.registers,0x2e40)==table);
+    check(register_value(grid.registers,0x2e4f)==0x4dfac);
+    rejects("unsupported_table",[&]{ ps5::gpu::inspect({w,{}}); });
+    w.back() = 1;
+    rejects("missing_range",reduce);
 }
 
 void generated() {
@@ -139,6 +167,7 @@ void bad(std::string_view reason, auto mutate) {
 
 int main() {
     standalone();
+    empty_context_around_dispatch();
     generated();
     for (Word divisor : {2u,3u,7u,13u,64u,511u,512u,513u,8191u,65537u,scatter::record_limit}) {
         const auto inverse = scatter::reciprocal(divisor);
