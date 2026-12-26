@@ -2,6 +2,7 @@
 #include "content/content.hpp"
 #include <array>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace ps5::content {
@@ -39,4 +40,6 @@ public:
 
 std::shared_ptr<const Tree> image_tree(Bytes);
 Application describe(const Tree&);
+// A zero expected count means the package supplied no independent count.
+void validate_playgo_scenario(std::span<const uint8_t> bytes, uint16_t expected_count);
 }
