@@ -1804,6 +1804,10 @@ public:
         }
         layout.erase(region);
         layout.merge(fragments);
+#ifdef PS5_ARM_SERVICE_PROBE
+        // Discard operands observed before this change to the guest map.
+        ++service_mutations;
+#endif
         checked.invalidate_text();
         check(uc_ctl_flush_tlb(engine.get()));
         check(uc_ctl_flush_tb(engine.get()));
