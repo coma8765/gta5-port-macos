@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <ostream>
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
@@ -16,6 +17,20 @@ struct Checkpoints {
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
     bool extended_mappings{}, pad_stdin{};
+    static constexpr uint64_t max_pad_polls = 32;
+    bool observe_pad{};
+    uint64_t capture_after_pad_poll{};
+    void report_pad_delivery(std::ostream& out, uint64_t before, const services::Pad::Delivery& delivery,
+                             uint64_t indexed_flips) const {
+        if (observe_pad && before != delivery.ordinal && delivery.ordinal <= max_pad_polls)
+            out << "pad_delivery=" << delivery.ordinal << " directions=" << delivery.directions
+                << " indexed_flips=" << indexed_flips << '\n';
+    }
+    bool pad_capture_ready(const services::Pad::Delivery& delivery) const {
+        return !capture_after_pad_poll ||
+            (delivery.ordinal >= capture_after_pad_poll && !delivery.directions);
+    }
+
     const char* shader_requests{};
     const char* varied_capture{};
     const char* restored_display{};
@@ -34,6 +49,11 @@ struct Checkpoints {
             if (flag == "--pad-stdin") {
                 if (pad_stdin) return false;
                 pad_stdin = true;
+                continue;
+            }
+            if (flag == "--observe-pad-deliveries") {
+                if (observe_pad) return false;
+                observe_pad = true;
                 continue;
             }
             if (flag == "--extended-mappings") {
@@ -61,7 +81,9 @@ struct Checkpoints {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, value);
                 if (result.ec != std::errc{} || result.ptr != end || !value) return false;
-                if (flag == "--checkpoint-after-calls" && !calls) calls = value;
+                if (flag == "--capture-after-pad-poll" && !capture_after_pad_poll && value <= max_pad_polls)
+                    capture_after_pad_poll = value;
+                else if (flag == "--checkpoint-after-calls" && !calls) calls = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
                 else if (flag == "--checkpoint-after-exports" && !exports) exports = value;
                 else if (flag == "--checkpoint-before-event" && !before_event) before_event = value;
@@ -71,6 +93,8 @@ struct Checkpoints {
         }
         // External input cannot be serialized or replayed on a failure retry.
         if (pad_stdin && save) return false;
+        if (observe_pad && !pad_stdin) return false;
+        if (capture_after_pad_poll && !varied_capture) return false;
         if (varied_capture && (save || capture || gpu_directory)) return false;
         // A restored display is read once before scheduling any guest work.
         if (restored_display && (!load || save || capture || varied_capture || gpu_directory ||

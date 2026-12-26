@@ -397,9 +397,36 @@ with the launcher. In this example polls 1 and 2 are neutral, poll 3 is
 Down, and poll 4 and all later polls are neutral. The release must fit
 within the channel's 32 retained changes. Read and ReadState share the
 count. Disconnected reads and failed copies do not advance the delivered
-sequence. Polls need not coincide with frames. The driver cannot confirm
-that execution reached the release or that a menu reacted. Timestamps
-still come from the live input source.
+sequence. Polls need not coincide with frames. Timestamps still come from
+the live input source.
+
+To compare a tap against a neutral run, restore the same compatible state,
+keep shader and mapping options identical and choose two new private paths.
+For example, run the following with `$OUTPUT` outside the repository.
+
+```sh
+for action in neutral down; do
+  build-pad-test/scoped_pad_tap "$action" 3 build/ps5_live "$GAME" --execute-scoped \
+    --pad-stdin --checkpoint-load "$STATE/menu.ps5state" --observe-pad-deliveries \
+    --capture-after-pad-poll 4 --capture-varied-flip "$OUTPUT/$action.ppm"
+done
+```
+
+`neutral` queues the same number of samples with no buttons pressed.
+`--observe-pad-deliveries` requires `--pad-stdin` and explicitly enables
+private stderr diagnostics for the first 32 successful connected writes
+of this invocation. Each line gives the one-based `pad_delivery` ordinal,
+the decimal D-pad mask `directions` (Up 16, Right 32, Down 64, Left 128)
+and the cumulative `indexed_flips` at delivery. Check that delivery 3 has
+mask 64 for Down and 0 for the control, and delivery 4 has mask 0 for both.
+
+`--capture-after-pad-poll N` (1 through 32) requires `--capture-varied-flip`.
+It checks only newly retired flips after at least N successful connected
+writes and while the most recently delivered D-pad mask is zero. It also
+works with the default neutral controller. It neither enables logging nor
+polls the controller itself. The usual execution limits apply even if the
+guest never polls. Compare the two captures visually for an actual selection
+change. A successful write alone cannot establish that the menu reacted.
 
 ### Interactive indexed presentation
 

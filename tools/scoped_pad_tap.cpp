@@ -19,6 +19,7 @@ static bool prepare(int argc, char** argv, unsigned& poll, uint16_t& key) {
     else if (direction == "down") key = 0x7d;
     else if (direction == "left") key = 0x7b;
     else if (direction == "right") key = 0x7c;
+    else if (direction == "neutral") key = 0;
     else return false;
     const auto end = number.data() + number.size();
     const auto result = std::from_chars(number.data(), end, poll);
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
     unsigned poll{};
     uint16_t key{};
     if (!prepare(argc, argv, poll, key)) {
-        std::fprintf(stderr, "usage: scoped_pad_tap up|down|left|right POLL(1..%zu) PATH_TO_PS5_LIVE "
+        std::fprintf(stderr, "usage: scoped_pad_tap up|down|left|right|neutral POLL(1..%zu) PATH_TO_PS5_LIVE "
                      "IMAGE --execute-scoped --pad-stdin --checkpoint-load FILE [options]\n",
                      PadChannel::capacity - 3);
         return 2;
@@ -50,7 +51,11 @@ int main(int argc, char** argv) {
     for (unsigned i = 1; i < poll; ++i) channel->publish({}, false);
     GuestKeyboard keyboard;
     keyboard.observe([&](auto input, bool reset, bool motion) { channel->publish(input, reset, motion); });
-    if (!keyboard.key(key, true) || !keyboard.key(key, false)) return 1;
+    if (!key) {
+        // Keep the same live source, poll schedule and release slot as a tap.
+        channel->publish({}, false);
+        channel->publish({}, false);
+    } else if (!keyboard.key(key, true) || !keyboard.key(key, false)) return 1;
 
     // stdin may have been closed when tmpfile acquired its descriptor.
     int input = dup(fd);

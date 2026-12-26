@@ -4,6 +4,7 @@
 #include "scoped_live.hpp"
 
 #include <cassert>
+#include <sstream>
 #include <unistd.h>
 
 using namespace ps5;
@@ -25,19 +26,28 @@ int main(int argc, char** argv) {
     assert(std::string_view(argv[2]) == "--execute-scoped");
     const auto expected = std::stoul(argv[1]);
     const auto press = std::stoul(options.load);
+    assert(options.observe_pad && options.capture_after_pad_poll == press + 1);
     auto source = macos::pad_source(STDIN_FILENO);
     assert(source);
     services::ScopedPad pad;
     Output out;
     cpu::Registers regs{};
-    auto call = [&](std::string_view nid) { return pad.dispatch(nid, out, regs); };
+    services::Pad::Delivery delivery;
+    std::ostringstream trace, expected_trace, silent;
+    auto call = [&](std::string_view nid) {
+        const auto before = delivery.ordinal;
+        auto result = pad.dispatch(nid, out, regs, &delivery);
+        options.report_pad_delivery(trace, before, delivery, 7);
+        runtime::live_profile::Checkpoints{}.report_pad_delivery(silent, before, delivery, 7);
+        return result;
+    };
     assert(call(services::pad_init_nid) == 0);
     regs.rdi = services::ScopedUser::initial_user;
     assert(call(services::pad_open_nid) == 1);
     pad.bind(std::move(source));
     const auto state = services::scoped_pad_nids[1];
     regs.rsi = regs.rdx = 1;
-    for (unsigned i = 1; i <= press + 2; ++i) {
+    for (unsigned i = 1; i <= 34; ++i) {
         regs.rdi = 2;
         assert(call(state) == 0x80920003 && !out.buttons);
         regs.rdi = 1;
@@ -46,8 +56,17 @@ int main(int argc, char** argv) {
             assert(call(state) == 0x80920001);
             regs.rsi = 1;
         }
+        assert(delivery.ordinal == i - 1);
         if (i % 2) assert(call(services::pad_read_nid) == 1);
         else assert(call(state) == 0);
         assert(out.buttons == (i == press ? expected : 0));
+        assert(delivery.ordinal == i && delivery.directions == out.buttons);
+        assert(options.pad_capture_ready(delivery) == (i >= press + 1));
+        if (i <= 32)
+            expected_trace << "pad_delivery=" << i << " directions=" << out.buttons << " indexed_flips=7\n";
     }
+    assert(trace.str() == expected_trace.str() && silent.str().empty());
+    pad.bind([] { return services::Pad::Input{.buttons = 0x4040}; });
+    assert(call(state) == 0 && out.buttons == 0x4040 && delivery.directions == 0x40);
+    assert(!options.pad_capture_ready(delivery));
 }

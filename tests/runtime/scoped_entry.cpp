@@ -31,6 +31,10 @@ void mapping_options() {
     check(parse({external}, true) == std::pair{false, false}, "pad enabled checkpoints");
     check(parse({external, "--checkpoint-load", "previous"}, true).second, "pad lost restore");
     parse({external, external}, false);
+    constexpr auto deliveries = "--observe-pad-deliveries";
+    parse({deliveries}, false);
+    parse({external, deliveries, deliveries}, false);
+    check(!parse({deliveries, external}, true).second, "pad observation enabled checkpoints");
     parse({external, "--checkpoint-save", "next", "--checkpoint-before-failure"}, false);
     parse({"--checkpoint-after-init", "--checkpoint-save", "next", external}, false);
     constexpr auto flag = "--extended-mappings";
@@ -147,6 +151,13 @@ void varied_capture_options() {
                                 capture, "frame.ppm", "--shader-requests", "/requests", "--pad-stdin"}, true);
     check(resumed.load && resumed.shader_store && resumed.shader_requests && resumed.pad_stdin,
           "capture lost restore, shader or pad options");
+    constexpr auto gate = "--capture-after-pad-poll";
+    const auto neutral = parse({capture, "frame.ppm", gate, "32"}, true);
+    check(!neutral.observe_pad && !neutral.pad_stdin && !neutral.pad_capture_ready({31, 0}) &&
+          !neutral.pad_capture_ready({32, 64}) && neutral.pad_capture_ready({32, 0}),
+          "incorrect neutral pad gate");
+    check(resumed.pad_capture_ready({0, 64}) && !resumed.observe_pad, "implicit pad monitoring");
+    parse({capture, "frame.ppm", gate, "1", gate, "2"}, false);
     parse({capture}, false);
     parse({capture, ""}, false);
     parse({capture, "frame.ppm", capture, "other.ppm"}, false);

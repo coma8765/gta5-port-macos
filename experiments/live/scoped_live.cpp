@@ -379,6 +379,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("checkpoint_trigger_passed");
     }
     if (input) pad.bind(std::move(input));
+    services::Pad::Delivery delivery;
+    auto* monitor = options.observe_pad || options.capture_after_pad_poll ? &delivery : nullptr;
     const auto clock_ticks = [&] {
         const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
         const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
@@ -889,9 +891,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = web_method(pc, b.required.module.value_or(""), nid).invoke(nid, engine.memory(), regs);
             else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
                 value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
-            else if (b.required.module == "libScePad.prx")
-                value = pad.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
+            else if (b.required.module == "libScePad.prx") {
+                const auto before = delivery.ordinal;
+                value = pad.dispatch(nid, engine.memory(), regs, monitor);
+                options.report_pad_delivery(std::cerr, before, delivery, progress.indexed_flips);
+            } else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
                 value = scoped_detail::protect_image(engine, plan, regs);
@@ -1205,7 +1209,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (thread != main_thread) ++progress.worker_calls;
         if (!init_trap && !progress.calls) initialized = true;
         ++progress.calls;
-        if (presented && options.varied_capture) {
+        if (presented && options.varied_capture && options.pad_capture_ready(delivery)) {
             const auto ppm = read_scoped_flip(engine, mappings, video, gpu::DisplayCapture::varied_only);
             if (!ppm.empty()) {
                 gpu::save_capture(options.varied_capture, ppm);

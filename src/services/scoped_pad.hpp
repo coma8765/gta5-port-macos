@@ -26,9 +26,10 @@ class ScopedPad {
     std::array<std::array<uint8_t, 56>, 2> triggers{};
     uint32_t vibration_mode{};
 
-    uint32_t read_state(cpu::GuestMemory& memory, uint32_t handle, uint64_t address) {
+    uint32_t read_state(cpu::GuestMemory& memory, uint32_t handle, uint64_t address,
+                        Pad::Delivery* delivery) {
         // ReadState publishes a disconnected default even on a bad handle.
-        if (!pad.publish_sample(memory, handle, address, true, &retry)) return invalid;
+        if (!pad.publish_sample(memory, handle, address, true, &retry, delivery)) return invalid;
         if (!pad.initialized()) return not_initialized;
         return pad.connected(handle) ? 0 : invalid_handle;
     }
@@ -54,7 +55,8 @@ public:
     void bind(Pad::Source source) { retry.reset(); pad.bind(std::move(source)); }
     template<class A> void checkpoint(A& ar) { ar(pad, closed, triggers, vibration_mode); }
 
-    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                      Pad::Delivery* delivery = nullptr) {
         const auto& [close, state, reset, trigger, mode] = scoped_pad_nids;
         if (nid == pad_init_nid) return pad.initialize();
         if (nid == pad_open_nid) {
@@ -66,11 +68,11 @@ public:
         }
         const auto handle = uint32_t(r.rdi);
         if (nid == pad_controller_information_nid) return pad.controller_information(memory, handle, r.rsi);
-        if (nid == pad_read_nid) return pad.read(memory, handle, r.rsi, uint32_t(r.rdx), &retry);
+        if (nid == pad_read_nid) return pad.read(memory, handle, r.rsi, uint32_t(r.rdx), &retry, delivery);
         if (nid == pad_set_light_bar_nid) return pad.set_light_bar(memory, handle, r.rsi);
         if (nid == pad_reset_light_bar_nid) return pad.reset_light_bar(handle);
         if (nid == pad_set_vibration_nid) return pad.set_vibration(memory, handle, r.rsi);
-        if (nid == state) return read_state(memory, handle, r.rsi);
+        if (nid == state) return read_state(memory, handle, r.rsi, delivery);
         if (nid == mode) {
             if (!pad.initialized()) return not_initialized;
             const auto value = uint32_t(r.rsi);

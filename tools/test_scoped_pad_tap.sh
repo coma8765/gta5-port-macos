@@ -10,10 +10,12 @@ compile tools/scoped_pad_tap.cpp -o "$dir/scoped_pad_tap"
 compile tests/macos/scoped_pad_tap.cpp -o "$dir/reader"
 tap() {
     "$dir/scoped_pad_tap" "$1" "$2" "$dir/reader" "$3" --execute-scoped \
-        --pad-stdin --checkpoint-load "$2" --extended-mappings
+        --pad-stdin --checkpoint-load "$2" --extended-mappings \
+        --observe-pad-deliveries --capture-varied-flip synthetic.ppm --capture-after-pad-poll "$(($2+1))"
 }
 tap down 1 64
 tap up 2 16
+tap neutral 2 0
 tap left 15 128
 tap right 31 32 <&-
 reject() {
@@ -28,4 +30,9 @@ reject down 1x --pad-stdin --checkpoint-load 1
 reject other 1 --pad-stdin --checkpoint-load 1
 reject down 1 --pad-stdin
 reject down 1 --checkpoint-load 1
+reject down 1 --pad-stdin --checkpoint-load 1 --observe-pad-deliveries --observe-pad-deliveries
+reject down 1 --pad-stdin --checkpoint-load 1 --capture-after-pad-poll 2
+for i in 0 33 1x; do
+    reject down 1 --pad-stdin --checkpoint-load 1 --capture-varied-flip out --capture-after-pad-poll "$i"
+done
 reject down 1 --pad-stdin --checkpoint-load 1 --checkpoint-save out --checkpoint-after-init

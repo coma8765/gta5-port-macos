@@ -125,13 +125,19 @@ public:
         input_ = input;
     }
 
+    // Caller-owned observation of successful connected writes. Never serialized.
+    struct Delivery {
+        uint64_t ordinal{};
+        uint32_t directions{};
+    };
+
     // scePadRead returns a record count. The 120-byte PadData layout
     // follows the same two public sources as PadControllerInformation.
     uint32_t read(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, uint64_t count,
-                  std::optional<Input>* retry = nullptr) const {
+                  std::optional<Input>* retry = nullptr, Delivery* delivery = nullptr) const {
         require_controller(handle);
         if (!count || count > 64) throw std::runtime_error("unsupported_pad_count");
-        if (!publish_sample(memory, handle, address, false, retry))
+        if (!publish_sample(memory, handle, address, false, retry, delivery))
             throw std::runtime_error("pad_output_unwritable");
         return 1;
     }
@@ -139,7 +145,7 @@ public:
     // Read and ReadState share the same channel cursor and PadData layout.
     // Only a connected port consumes an input edge.
     bool publish_sample(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, bool state,
-                        std::optional<Input>* retry) const {
+                        std::optional<Input>* retry, Delivery* delivery = nullptr) const {
         if (!address || address > UINT64_MAX - 119) return false;
         const bool active = connected(handle);
         // A failed guest copy must not lose a short tap between polls.
@@ -163,6 +169,10 @@ public:
         std::memcpy(data.data() + 80, &input.timestamp, 8);
         data[104] = active; // connection count
         const bool written = memory.write(address, data) == cpu::CopyResult::ok;
+        if (written && active && delivery) {
+            ++delivery->ordinal;
+            delivery->directions = input.buttons & 0xf0u;
+        }
         if (active && retry && source_) {
             if (written) retry->reset();
             else *retry = input;
