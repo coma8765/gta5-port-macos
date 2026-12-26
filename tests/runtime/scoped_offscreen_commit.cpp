@@ -434,9 +434,85 @@ int main() try {
         check(readback == surface.bytes);
     }
 
+    constexpr uint32_t child = base+0x8000, target = base+0x9000, child_cx = cx+0x100;
+    // A second draw inherits the first attachment across the jump. Only
+    // the final child carries the shared-memory copy and scanout request.
+    {
+        auto source = batch;
+        auto& root = source.commands.words;
+        source.resources[2].bytes = writes.front().bytes;
+        engine->read(label,source.resources[source.resources.size()-2].bytes);
+        writes.front().bytes.front() = 0x96;
+        for (auto address : {src+size,dst}) {
+            gpu::Resource r{address,std::vector<uint8_t>(size)};
+            engine->read(address,r.bytes);
+            source.resources.push_back(std::move(r));
+        }
+        std::vector<uint32_t> body(root.begin()+23,root.begin()+tail);
+        body.insert(body.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+        const auto local = body.size();
+        body.insert(body.end(),{0xc0055000,0x80000000,src+size,0,dst,0,0x40000000|size});
+        body.insert(body.end(),root.begin()+tail,root.end());
+        body[body.size()-3] = 12;
+        root.resize(23);
+        root.insert(root.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,uint32_t(body.size()),0,0,0});
+        const auto consumed = root.size();
+        root.push_back(0xffffffff); // unreachable, excluded from logical offsets
+        source.resources.push_back({child,std::vector<uint8_t>(body.size()*4)});
+        auto install = [&](uint32_t endpoint) {
+            body[local+4] = endpoint;
+            auto& bytes = source.resources.back().bytes;
+            std::memcpy(bytes.data(),body.data(),bytes.size());
+            engine->write(child,bytes);
+        };
+        install(dst);
+        engine->write(base,{reinterpret_cast<const uint8_t*>(root.data()),root.size()*4});
+        ScopedRegisterHistory history(true,true);
+        services::ScopedShader shaders;
+        history.submit(*engine,mappings,shaders,source);
+        std::vector<gpu::Snapshot> inputs;
+        for (const auto& r : source.resources) inputs.push_back({r.address,r.bytes});
+        const auto submitted = gpu::plan_indexed_segments({root,inputs},base,gpu::IndexedTailPolicy::uma);
+        check(submitted.existing_display && submitted.segments.size()==2 && submitted.draws==2 &&
+              submitted.copies.size()==1 && submitted.copies.front().offset==consumed+local &&
+              submitted.wait->offset==consumed+local+7);
+        ScopedQueueRegisters state;
+        auto retire = [&](const gpu::IndexedSegments& proposal) {
+            return commit_scoped_offscreen(*engine,mappings,vm,state,source,proposal.segments.front().queue,
+                writes,programs,descriptor,[]{return uint64_t{0};},&history,{},&display,&proposal);
+        };
+        auto refused = [&](const auto& proposal, std::string_view reason) {
+            const auto prior = snapshot(), prior_planes = planes();
+            try { (void)retire(proposal); check(false); }
+            catch (const gpu::Error& e) { check(reason==e.reason && e.offset==consumed+local); }
+            catch (const std::runtime_error& e) { check(reason==e.what()); }
+            engine->read(screen,readback);
+            check(snapshot()==prior && planes()==prior_planes && readback==surface.bytes &&
+                  !state.vertex_present[0] && !state.pixel_present[0]);
+        };
+        auto forged = submitted;
+        forged.copies.front().offset = local;
+        refused(forged,invalid);
+        forged = submitted;
+        forged.copies.front().destination += size;
+        refused(forged,invalid);
+        install(child);
+        refused(submitted,"indexed_copy_alias");
+        install(dst);
+        auto prior = snapshot(), expected_planes = planes();
+        check(expected_planes[size] != expected_planes[2*size]);
+        std::copy_n(expected_planes.begin()+size,size,expected_planes.begin()+2*size);
+        const auto done = retire(submitted);
+        check(done.interrupt && done.acquires==1 && done.releases==1 && state.vertex_present[0] &&
+              state.vertex[0]==7 && planes()==expected_planes);
+        prior[label-base] = 12;
+        std::ranges::copy(writes.front().bytes,prior.begin()+size);
+        engine->read(screen,readback);
+        check(snapshot()==prior && readback==surface.bytes);
+    }
+
     // Two different offscreen targets. The child inherits the root's format,
     // changes only the address and dimensions, then publishes a timestamp.
-    constexpr uint32_t child = base+0x8000, target = base+0x9000, child_cx = cx+0x100;
     auto chained = [&](bool acquire, bool alias, bool stale) {
         auto source = c;
         std::memcpy(source.resources[0].bytes.data(),rg.data(),sizeof(rg));

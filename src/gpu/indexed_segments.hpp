@@ -28,6 +28,7 @@ struct IndexedTailCopy {
     size_t offset;
     Address source, destination;
     size_t bytes;
+    bool operator==(const IndexedTailCopy&) const = default;
 };
 
 struct IndexedSegments {
@@ -159,31 +160,34 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             // A disjoint batch can retire atomically with the final writes.
             if (h == 0xc0055000 && tail == IndexedTailPolicy::uma) {
                 flush(i);
-                if (total || plan.wait || !plan.draws || !plan.copies.empty())
-                    throw Error{"unsupported_indexed_copy_order",i};
+                if (plan.wait || !plan.draws || !plan.copies.empty())
+                    throw Error{"unsupported_indexed_copy_order",total+i};
                 size_t budget = indexed_copy_budget;
                 std::vector<BufferRange> seen;
                 while (i < words.size() && words[i] == h) {
-                    if (words.size()-i < 7) throw Error{"truncated_packet",i};
+                    if (words.size()-i < 7) throw Error{"truncated_packet",total+i};
                     const auto w = words.subspan(i,7);
                     const size_t bytes = w[6] & 0x3ffffff;
                     if (w[1] != 0x80000000 || (w[6] >> 26) != 16 || !bytes || bytes%4 ||
                         bytes > budget || plan.copies.size() >= 128)
-                        throw Error{"invalid_indexed_copy",i};
+                        throw Error{"invalid_indexed_copy",total+i};
                     auto endpoint = [&](size_t at) {
                         const auto a = Address(w[at]) | (Address(w[at+1]) << 32);
                         check_resource_range(a,bytes);
-                        if (!a || a%4 || overlaps(a,bytes,base,words.size_bytes()) ||
+                        if (!a || a%4 ||
+                            std::ranges::any_of(plan.segments,[&](const auto& part) {
+                                return overlaps(a,bytes,part.address,part.words*4);
+                            }) ||
                             std::ranges::any_of(seen,[&](auto r){ return overlaps(a,bytes,r.address,r.bytes); }))
-                            throw Error{"indexed_copy_alias",i,a,bytes};
+                            throw Error{"indexed_copy_alias",total+i,a,bytes};
                         const auto data = resource_range(a,bytes,input.snapshots);
                         if (!std::ranges::any_of(input.snapshots,[&](const Snapshot& r) {
                                 return r.address == a && r.data.size() == data.size();
-                            })) throw Error{"indexed_copy_extent",i,a,bytes};
+                            })) throw Error{"indexed_copy_extent",total+i,a,bytes};
                         seen.push_back({a,bytes});
                         return a;
                     };
-                    plan.copies.push_back({i,endpoint(2),endpoint(4),bytes});
+                    plan.copies.push_back({total+i,endpoint(2),endpoint(4),bytes});
                     budget -= bytes;
                     i += 7;
                 }
@@ -191,7 +195,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 if (words.size()-i >= 8 && words[i] == 0xc0064900 && words[i+2] == 0x60000000)
                     wait += 8;
                 if (wait == words.size() || words[wait] != 0xc0021018)
-                    throw Error{"unsupported_indexed_copy_order",i};
+                    throw Error{"unsupported_indexed_copy_order",total+i};
                 start = i;
                 continue;
             }
@@ -292,7 +296,10 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
         std::memcpy(child.data(),bytes.data(),bytes.size());
         words = child;
     }
-    if (!plan.copies.empty() && (!plan.existing_display || plan.segments.size() != 1))
+    // Copies must be in the final physical buffer. No transfer may
+    // consume their destinations before the live journal publishes them.
+    if (!plan.copies.empty() && (!plan.existing_display ||
+        plan.copies.front().offset < plan.segments.back().offset))
         throw Error{"unsupported_indexed_copy_order",plan.copies.front().offset};
     if (plan.wait && !plan.flip) throw Error{"missing_indexed_flip",plan.wait->offset};
     if (plan.flip) {

@@ -349,6 +349,50 @@ void indexed_uma_tail() {
     bad.insert(bad.begin()+wait+4,draw.begin(),draw.end());
     reject(bad,memory);
     reject(Words(words.begin(),words.begin()+wait),memory);
+
+    // A child DCB owns the display tail. Copy offsets include the entire
+    // consumed root (draw and transfer), as well as the child's own draw.
+    constexpr Word child = 0x110000;
+    auto chain = [&](Words root, const Words& tail, bool use_default = false) {
+        root.insert(root.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,Word(tail.size()),0,0,0});
+        auto ranges = memory;
+        ranges.push_back({child,{reinterpret_cast<const uint8_t*>(tail.data()),tail.size()*sizeof(Word)}});
+        if (use_default) return plan_indexed_segments({root,ranges},base);
+        return plan_indexed_segments({root,ranges},base,IndexedTailPolicy::uma);
+    };
+    const Words root(draw.begin(),draw.end());
+    const auto chained = chain(root,words);
+    const auto origin = root.size()+14;
+    check(chained.segments.size()==2 && chained.segments.back().offset==origin &&
+          chained.draws==2 && chained.existing_display && chained.copies.size()==2 &&
+          chained.wait && chained.wait->offset==origin+wait &&
+          chained.flip && chained.flip->offset==origin+wait+4);
+    for (size_t i=0; i<2; ++i) {
+        const auto& copy = chained.copies[i];
+        check(copy.offset==origin+first+7*i && copy.source==src+i*next &&
+              copy.destination==dst+i*next && copy.bytes==16);
+    }
+    try {
+        (void)chain(root,words,true);
+        check(false);
+    } catch (const Error&) {}
+    for (Word command : {Word(base),child}) {
+        auto overlap = words;
+        overlap[second+4] = command+4;
+        overlap[second+5] = 0;
+        try {
+            (void)chain(root,overlap);
+            check(false);
+        } catch (const Error& error) {
+            check(std::string_view(error.reason)=="indexed_copy_alias" && error.address==command+4);
+        }
+    }
+    for (auto split : {wait, wait+4}) try {
+        (void)chain(Words(words.begin(),words.begin()+split),Words(words.begin()+split,words.end()));
+        check(false);
+    } catch (const Error& error) {
+        check(std::string_view(error.reason)=="unsupported_indexed_copy_order");
+    }
 }
 
 void chained_display_guards() {

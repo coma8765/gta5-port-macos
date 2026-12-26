@@ -152,6 +152,11 @@ void offscreen_chain(OffscreenCase test, std::string_view failure = {}) {
             0xc0022000,0x31100,test == OffscreenCase::guard_alias ? constants : display_guard,0,
             0xc0023f01,0xe0000,0,0x0f200003, 0xc0022000,0x1100,0,0,
             0xc004105c,1,0,1,17,0});
+        if (test == OffscreenCase::scanout) {
+            add(0xe1000,{17});
+            add(0xe2000,{0});
+            tail.insert(tail.end()-22,{0xc0055000,0x80000000,0xe1000,0,0xe2000,0,0x40000004});
+        }
     }
     tail.insert(tail.end(),{0xc0064900,0x528,scanout ? 0x42000000u : 0x40000000u,
                             test == OffscreenCase::label_alias ? first : label,0,9,0,0});
@@ -172,7 +177,9 @@ void offscreen_chain(OffscreenCase test, std::string_view failure = {}) {
     const auto original = c;
     std::vector<Snapshot> initial;
     for (const auto& r : c.resources) initial.push_back({r.address,r.bytes});
-    auto plan = plan_indexed_segments({root,initial},c.commands.address);
+    auto plan = plan_indexed_segments({root,initial},c.commands.address,IndexedTailPolicy::uma);
+    if (test == OffscreenCase::scanout)
+        check(plan.copies.size() == 1 && plan.wait && plan.copies.front().offset + 7 == plan.wait->offset);
     check(plan.segments.size() == 4 && plan.draws == 2 && plan.flip.has_value() == scanout);
     if (scanout) {
         check(plan.existing_display && plan.wait && plan.before_flip &&

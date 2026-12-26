@@ -75,7 +75,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(submitted.existing_display == reduced.existing_display &&
                 bool(submitted.wait) == bool(reduced.wait) && bool(submitted.flip) == bool(reduced.flip) &&
                 bool(submitted.before_flip) == bool(reduced.before_flip) &&
-                submitted.copies.empty() && reduced.copies.empty() &&
+                submitted.copies == reduced.copies &&
                 submitted.guard_inputs.size() == reduced.guard_inputs.size() &&
                 submitted.depth_entries.size() == reduced.depth_entries.size() &&
                 !submitted.skipped_context_pairs && !reduced.skipped_context_pairs &&

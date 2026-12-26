@@ -52,7 +52,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             root.words != input.commands.words.size() ||
             plan->wait.has_value() != plan->existing_display ||
             plan->flip.has_value() != plan->existing_display ||
-            (plan->before_flip && !plan->existing_display) || !plan->copies.empty() ||
+            ((plan->before_flip || !plan->copies.empty()) && !plan->existing_display) ||
             plan->skipped_context_pairs || !plan->draws)
             throw Error{"unsupported_indexed_offscreen_chain",0};
         size_t consumed = 0;
@@ -71,6 +71,21 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                     throw Error{"missing_indexed_grid_proof",grid->offset};
                 chain.push_back({s.address,&step});
             }
+        }
+        // The live journal owns the copies. This replay may defer them only
+        // for a contiguous suffix of the final buffer before the display wait.
+        if (!plan->copies.empty()) {
+            size_t at = plan->copies.front().offset;
+            const auto wait = plan->wait->offset;
+            if (at < plan->segments.back().offset || wait >= consumed)
+                throw Error{"unsupported_indexed_copy_order",at};
+            for (const auto& copy : plan->copies) {
+                if (copy.offset != at || at > wait || wait-at < 7)
+                    throw Error{"unsupported_indexed_copy_order",at};
+                at += 7;
+            }
+            if (wait != at && wait-at != 8)
+                throw Error{"unsupported_indexed_copy_order",at};
         }
         std::erase_if(memory,[&](const Snapshot& r) { return command_alias(r.address,r.data.size()); });
     }
