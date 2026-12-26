@@ -1,3 +1,4 @@
+#include "gpu/indexed_r16_volume.hpp"
 #include "gpu/scoped_volume_layout.hpp"
 
 #include <algorithm>
@@ -26,9 +27,62 @@ void reject(std::string_view reason, auto action) {
     catch (const Error& error) { check(reason == error.reason); return; }
     throw std::runtime_error("invalid volume accepted");
 }
+
+void thin_volume() {
+    auto d = descriptor(128,128,128);
+    d[1] = (d[1] & 0xc00000ffu) | (13u << 20);
+    d[3] = 0xa1b00204;
+    const auto sample = indexed_r16_volume(d);
+    check(sample.address == base && sample.bytes == 128*block &&
+          sample.width == 128 && sample.height == 128 && sample.depth == 128);
+    constexpr auto bad = "unsupported_indexed_r16_volume";
+    reject(bad,[&]{ indexed_r16_volume(d,true); });
+    d[3] = 0xa1b00fac;
+    const auto store = indexed_r16_volume(d,true);
+    check(store.address == base && store.bytes == sample.bytes &&
+          store.offset(127,127,127) == sample.offset(127,127,127));
+    reject(bad,[&]{ indexed_r16_volume(d); });
+    reject(bad,[&]{ indexed_r16_volume(std::span(d).first(7),true); });
+    for (unsigned i = 1; i < 8; ++i) {
+        auto changed = d;
+        changed[i] ^= std::array<Word,8>{0,1u<<20,1u<<12,1,1u<<13,1u<<4,1,1}[i];
+        reject(bad,[&]{ indexed_r16_volume(changed,true); });
+    }
+
+    // Independent one-hot offsets from the 27,2 equation, including
+    // duplicate bit contributions and slice XOR for a full thin block.
+    const auto full = indexed_r16_volume(base,256,128,17);
+    constexpr Word xbits[]{2,4,8,384,512,2048,9216,32768};
+    constexpr Word ybits[]{16,32,64,256,4608,1024,18432};
+    for (unsigned i = 0; i < 8; ++i) check(full.offset(1u<<i,0,0) == xbits[i]);
+    for (unsigned i = 0; i < 7; ++i) check(full.offset(0,1u<<i,0) == ybits[i]);
+    for (unsigned i = 0; i < 4; ++i)
+        check(full.offset(0,0,1u<<i) == (block<<i) + (2048u>>i));
+    check(full.offset(0,0,16) == 16*block && full.offset(32,0,1) == block);
+    std::bitset<block/2> seen;
+    for (Word y = 0; y < 128; ++y)
+        for (Word x = 0; x < 256; ++x) {
+            const auto offset = full.offset(x,y,0);
+            check(!(offset % 2) && offset < block && !seen.test(offset/2));
+            seen.set(offset/2);
+        }
+    check(seen.all());
+    const auto odd = indexed_r16_volume(base,257,129,2);
+    check(odd.bytes == 8*block && odd.offset(256,128,1) == 7*block+2048);
+    reject("indexed_r16_volume_coordinates",[&]{ odd.offset(257,0,0); });
+    reject("indexed_r16_volume_coordinates",[&]{ odd.offset(0,129,0); });
+    reject("indexed_r16_volume_coordinates",[&]{ odd.offset(0,0,2); });
+    reject(bad,[]{ indexed_r16_volume(base,0,1,1); });
+    reject(bad,[]{ indexed_r16_volume(base,1,16385,1); });
+    reject(bad,[]{ indexed_r16_volume(base,1,1,8193); });
+    reject("invalid_indexed_r16_volume_base",[]{ indexed_r16_volume(0,1,1,1); });
+    reject("invalid_indexed_r16_volume_base",[]{ indexed_r16_volume(base+256,1,1,1); });
+    reject("buffer_overflow",[]{ indexed_r16_volume(limit-block,1,1,2); });
+}
 }
 
 int main() {
+    thin_volume();
     const auto full = scoped_volume_layout(descriptor(32,32,32));
     check(full.bytes == block && full.offset(31,31,31) == block-2);
     // Independent one-hot positions from the thick 0x109 two-byte equation.
