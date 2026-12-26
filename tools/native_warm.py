@@ -1,10 +1,71 @@
 """Propose compile-only starts from a private N0 inventory in observation order."""
 from pathlib import Path
 
-from fex_regions_aot import LIMIT, decoder
+from fex_regions_aot import LIMIT, decoder, Unsupported
 
 
-def _startup(shapes, rows):
+class StartupText:
+    """A separate raw, file-backed RX region at its runtime base."""
+    def __init__(self, base, path):
+        self.base = int(base, 0)
+        path = Path(path)
+        if not path.is_file() or not 0 < path.stat().st_size <= 64 << 20:
+            raise ValueError('invalid startup text')
+        with path.open('rb') as f:
+            self.data = f.read((64 << 20) + 1)
+        if not 0 < len(self.data) <= 64 << 20 or not 0 < self.base <= LIMIT - len(self.data):
+            raise ValueError('invalid startup text range')
+        self.extents = {}
+        self.occupied = set()
+        self.complete_ends = set()
+
+    def match(self, pc, data):
+        offset = pc - self.base
+        if offset >= len(self.data) or offset + len(data) <= 0:
+            return False
+        # Every intersecting publication must fit and match, including
+        # rejected records, unrelated overlaps and unselected hot rows.
+        if offset < 0 or self.data[offset:offset + len(data)] != data:
+            raise ValueError('startup text does not match inventory')
+        return True
+
+    def fallthroughs(self, blocks, lower):
+        # Only a compiled conditional branch may seed new code. A matching
+        # publication bounds the byte interval but supplies no instruction
+        # count, retirement credit, entry permission or branch decision.
+        rows = []
+        for seq in blocks.values():
+            last, _, _, cc = seq[-1]
+            pc = last.address + last.size
+            if cc is None or pc not in self.complete_ends or pc not in self.extents:
+                continue
+            end = pc + self.extents[pc]
+            if pc in self.occupied or end in self.occupied:
+                continue
+            start = pc - self.base
+            data = self.data[start:start + end - pc]
+            if len(data) > 16 * 15:
+                continue
+            chunk = []
+            for i in decoder.disasm(data, pc, 16):
+                if i.address != pc or pc in self.occupied:
+                    break
+                try:
+                    _, edges, cond = lower(i)
+                except Unsupported:
+                    break
+                if cond is not None or edges != [pc + i.size] or i.mnemonic == 'jmp':
+                    break
+                chunk.append(dict(pc=pc, hex=i.bytes.hex(), insns=1, retired=0))
+                pc += i.size
+            if pc == end:
+                rows.extend(chunk)
+                if len(rows) > 1024:
+                    raise ValueError('excessive startup fallthroughs')
+        return rows
+
+
+def _startup(shapes, rows, text=None):
     # Check *all* evidence, even records excluded by the gameplay cut or
     # rejected as incomplete. Sorted by start, the furthest-reaching prior
     # interval covers the entire overlap with already checked bytes.
@@ -29,8 +90,16 @@ def _startup(shapes, rows):
             if len(widths) > 1 << 20:
                 raise ValueError('excessive N0 instructions')
             end, count = addr + size, count + 1
-        if (not n or data[0] == 0xcc or end != pc + len(data) or
-                count != n or (pc, n, data) in known):
+        complete = n and data[0] != 0xcc and end == pc + len(data)
+        if text and text.match(pc, data):
+            if complete:
+                text.extents[pc] = max(text.extents.get(pc, 0), len(data))
+            if complete and count == n:
+                text.complete_ends.add(end)
+            # Never replace a reduced row, even one below the gameplay cut.
+            if (pc, n, data) in known or (complete and count == n):
+                text.occupied.update(a for a, *_ in decoder.disasm_lite(data, pc))
+        if not complete or count != n or (pc, n, data) in known:
             continue
         total += n
         if len(extras) >= 1 << 16 or total > 1 << 18:
@@ -44,7 +113,7 @@ def _startup(shapes, rows):
     return extras
 
 
-def hints(path: Path, rows, *, startup=None):
+def hints(path: Path, rows, *, startup=None, text=None):
     # N0 indexes emitted sites before the measured window too. The reduced
     # trace only retains sites hit in it. Late first discoveries that are
     # absent from that trace are candidates for cold transitions into play.
@@ -83,7 +152,7 @@ def hints(path: Path, rows, *, startup=None):
     if expected:
         raise ValueError('N0 inventory is incomplete')
     if startup is not None:
-        startup.extend(_startup(shapes, rows))
+        startup.extend(_startup(shapes, rows, text))
     # Exclude repeated compilations from recency. Preserve original order
     # within the chosen tail. No bytes, counts or foreign cache are emitted.
     return list(starts)[-4096:]
