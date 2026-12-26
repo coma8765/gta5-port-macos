@@ -93,6 +93,13 @@ void scalar_mesh_inputs() {
     check(observe(clobber,4,indexed)==std::vector<Access>{{selectors+8,4}});
     check(observe(loads,3).empty());
     const std::array<Word,4> descriptor{0x4000,0x100005,4,0x5204};
+    const std::array<Word,4> wide{0x4000,0x400005,13,0x5204};
+    check(!gpu::mesh_vertex_range(wide));
+    const auto range = gpu::mesh_vertex_range(wide,indexed);
+    check(range && range->address==0x500004000ull && range->bytes==13*64);
+    auto oversized = wide;
+    oversized[2]=gpu::max_submission_bytes/64+1;
+    check(!gpu::mesh_vertex_range(oversized,indexed));
     auto vertices = [&](auto code, auto v) {
         const std::array<Word,2> indices{2,5};
         std::vector<Access> reads;

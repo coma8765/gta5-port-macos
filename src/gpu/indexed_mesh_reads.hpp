@@ -7,15 +7,18 @@
 #include "gpu/submission.hpp"
 
 namespace ps5::gpu {
-inline std::optional<BufferRange> mesh_vertex_range(const std::array<Word,4>& v) {
+enum class MeshReadPolicy { automatic, indexed };
+
+inline std::optional<BufferRange> mesh_vertex_range(
+    const std::array<Word,4>& v, MeshReadPolicy policy = MeshReadPolicy::automatic) {
     const Address base = v[0] | (Address(v[1] & 65535) << 32);
-    const uint64_t bytes = uint64_t(v[2])*16;
-    if (v[3]!=0x5204 || v[1]>>16!=16 || !base || base%4 || !bytes ||
+    const Word stride = v[1]>>16;
+    if (stride!=16 && !(policy==MeshReadPolicy::indexed && stride==64)) return {};
+    const uint64_t bytes = uint64_t(v[2])*stride;
+    if (v[3]!=0x5204 || !base || base%4 || !bytes ||
         bytes>max_submission_bytes || base>(Address{1}<<48)-bytes) return {};
     return BufferRange{base,size_t(bytes)};
 }
-
-enum class MeshReadPolicy { automatic, indexed };
 
 // Observe only loads rooted in the registered merged program's user SGPRs.
 // Walk the fall-through side of an EXECZ guard up to its join. This plans
@@ -137,7 +140,7 @@ void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, 
                 // read() may coalesce the source snapshot. Copy all words first.
                 if (descriptor) {
                     const auto range = mesh_vertex_range({*values[dst],*values[dst+1],
-                                                          *values[dst+2],*values[dst+3]});
+                                                          *values[dst+2],*values[dst+3]},policy);
                     if (range) read(range->address,range->bytes);
                 }
             } else invalidate(dst,width);
