@@ -8,6 +8,9 @@
 #include "gpu/metal/ordered_frame.hpp"
 #include "macos/guest_tiles.hpp"
 #include "runtime/submission_registration.hpp"
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "runtime/outer_clock.hpp"
+#endif
 #include "../gpu/save.hpp"
 
 #include <algorithm>
@@ -668,9 +671,15 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     auto publish = [owner = state, request, &engine, expected = std::move(expected),
                     start, slot_ticket, wait_ticket, cancel]() mutable {
         const auto join = Clock::now();
+#ifdef PS5_ARM_OUTER_CLOCK
+        OuterClock::Scope publication(OuterClock::publication, ns(join));
+#endif
         auto& s = *owner;
         auto& work = *request;
         try {
+#ifdef PS5_ARM_OUTER_CLOCK
+            OuterClock::Scope wait(OuterClock::wait, ns(join));
+#endif
             s.await(work);
         } catch (const gpu::Error& e) {
             throw std::runtime_error(e.reason);

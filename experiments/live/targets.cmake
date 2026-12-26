@@ -1,4 +1,9 @@
 option(PS5_ARM_PC_SAMPLE "Enable unscored host PC sampling in ps5_live (native macOS arm64 only)" OFF)
+option(PS5_ARM_OUTER_CLOCK "Measure unscored native live dispatch and service intervals" OFF)
+if(PS5_ARM_OUTER_CLOCK AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_TESTING
+                           OR NOT PS5_FEXCORE OR NOT PS5_ARM_NATIVE_HEADER))
+    message(FATAL_ERROR "PS5_ARM_OUTER_CLOCK requires a native macOS arm64 ps5_live build with a native program")
+endif()
 if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_TESTING))
     message(FATAL_ERROR "PS5_ARM_PC_SAMPLE requires a native macOS arm64 ps5_live build")
 endif()
@@ -188,6 +193,18 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
 
     add_executable(ps5_live experiments/live/main.cpp experiments/live/progression.mm)
     target_link_libraries(ps5_live PRIVATE live_session ZLIB::ZLIB "-framework Foundation")
+    if(PS5_ARM_OUTER_CLOCK)
+        target_compile_definitions(ps5_runtime PRIVATE PS5_ARM_OUTER_CLOCK)
+        target_compile_definitions(ps5_live PRIVATE PS5_ARM_OUTER_CLOCK)
+        add_executable(arm_outer_clock_test tests/runtime/outer_clock.cpp)
+        target_include_directories(arm_outer_clock_test PRIVATE src)
+        ps5_sign_cpu(arm_outer_clock_test)
+        add_test(NAME runtime.arm_outer_clock COMMAND arm_outer_clock_test)
+        add_test(NAME runtime.arm_outer_clock_report COMMAND "${Python3_EXECUTABLE}" -IB
+            "${PROJECT_SOURCE_DIR}/tests/runtime/test_outer_clock.py")
+        set_tests_properties(runtime.arm_outer_clock runtime.arm_outer_clock_report
+            PROPERTIES TIMEOUT 15 LABELS diagnostic)
+    endif()
     if(PS5_ARM_PC_SAMPLE)
         target_compile_definitions(ps5_live PRIVATE PS5_ARM_PC_SAMPLE)
         add_executable(arm_pc_sample_test tests/cpu/arm_pc_sample.cpp)

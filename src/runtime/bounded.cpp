@@ -1,4 +1,7 @@
 #include "runtime/bounded.hpp"
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "runtime/outer_clock.hpp"
+#endif
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
 #include "runtime/agc_buffers.hpp"
@@ -564,6 +567,12 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         session.scalar_trace = limits.scalar_trace;
         const bool live_progression = !result.in_initializer && startup.origin == gpu::Origin::live &&
             limits.dynamic_agc && limits.continue_submission;
+#ifdef PS5_ARM_OUTER_CLOCK
+        const auto* host_timing = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING");
+        const bool measure_outer = live_progression && limits.profile_live_cpu && host_timing &&
+            std::string_view(host_timing) == "1" && cpu::arm_native_active(engine);
+        OuterClock outer(measure_outer, measure_outer ? OuterClock::ns(Clock::now()) : 0);
+#endif
         if (!result.in_initializer && limits.upload_slices) {
             const auto slice_cap = UploadSlices::max_timeout(live_progression);
             session.enable_upload_slices(limits.max_dispatches, std::min(limits.timeout, slice_cap),
@@ -614,6 +623,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     timing.dispatches = session.ticks() - prior_ticks;
                     timing.fast_service_returns = session.fast_service_ret_count() - prior_fast_service_returns;
                 }
+#ifdef PS5_ARM_OUTER_CLOCK
+                OuterClock::Scope submission(OuterClock::capture);
+#endif
                 result.exit = event.exit;
                 result.return_pc.reset();
                 result.caller_word.reset();
