@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/commands.hpp"
+#include <algorithm>
 #include <bit>
 #include <bitset>
 #include <span>
@@ -21,13 +22,14 @@ inline unsigned vector_words(Word x) {
     switch (op) {
     case 63: // VOP1
         switch ((x >> 9) & 255) {
-        case 1: case 6: case 7: case 8: case 37: case 39: case 32: case 35: case 42: case 46: case 51: case 56: break;
+        case 1: case 6: case 7: case 8: case 37: case 39: case 32: case 33: case 35: case 36:
+        case 42: case 46: case 51: case 53: case 54: case 56: break;
         default: return 0;
         }
         break;
     case 62: // VOPC, implicit VCC
         switch ((x >> 17) & 255) {
-        case 1: case 6: case 13: case 130: case 194: case 197: break;
+        case 1: case 4: case 6: case 13: case 130: case 194: case 197: break;
         default: return 0;
         }
         break;
@@ -64,6 +66,13 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         decltype(pending) skipped;
     };
     std::vector<Join> joins;
+    // A scalar compare can head nested loops. From that point on, retain
+    // only constants defined before the loop and never written in its
+    // entire suffix. No branch may re-enter the defining prefix.
+    enum class Boundary : uint8_t { unknown, target, seen };
+    std::vector<Boundary> loop;
+    std::bitset<106> sampled;
+    bool fallthrough = true;
     auto invalidate_pair = [&](Word dst) {
         for (Word i=dst; i<dst+2 && i<known.size(); ++i) known[i].reset();
     };
@@ -75,6 +84,11 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                 if (known[i] != join.incoming[i]) known[i].reset();
             pending |= join.skipped;
             joins.pop_back();
+        }
+        if (!loop.empty()) {
+            if (!fallthrough && loop[pc] != Boundary::target) return {};
+            loop[pc] = Boundary::seen;
+            fallthrough = true;
         }
         const Word x = word(pc++);
         if (!(x >> 31)) {
@@ -90,11 +104,37 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         if ((x >> 30) == 2) {
             const Word family = (x >> 23) & 127, dst = (x >> 16) & 127;
             const Word op = (x >> 8) & 255, src = x & 255;
+            if (family == 126 && (dst == 1 || dst == 4) && src <= 208 && op <= 208) {
+                // S_CMP_LG_I32 / S_CMP_LT_I32 write SCC only.
+                if (loop.empty()) {
+                    if (!joins.empty() || !result.empty()) return {};
+                    loop.resize(count);
+                    loop[pc-1] = Boundary::seen;
+                }
+                continue;
+            }
             if (family == 127) { // SOPP
+                if (!loop.empty() && (dst == 2 || dst == 4 || dst == 6 || dst == 8)) {
+                    // RdnaScalarOpDecoder: signed SOPP displacement from
+                    // next instruction. Validate forward targets at EOF,
+                    // backward targets against already decoded boundaries.
+                    const auto distance = int16_t(x & 65535);
+                    if (!distance || distance == -1 || (distance < 0 && size_t(-distance) > pc)) return {};
+                    const size_t target = distance < 0 ? pc - size_t(-distance) : pc + size_t(distance);
+                    if (target >= count) return {};
+                    if (target < pc) {
+                        if (loop[target] != Boundary::seen) return {};
+                    } else loop[target] = Boundary::target;
+                    fallthrough = dst != 2;
+                    continue;
+                }
                 switch (dst) {
                 case 0: case 0x20: break; // NOP, INST_PREFETCH
                 case 1:
                     if (!joins.empty() || (x & 65535)) return {};
+                    if (std::find(loop.begin(),loop.end(),Boundary::target) != loop.end()) return {};
+                    for (size_t i=0; i<known.size(); ++i)
+                        if (sampled[i] && !known[i]) return {};
                     return result;
                 case 8: { // CBRANCH_EXECZ, nested forward conditionals
                     const auto distance = x & 65535;
@@ -143,7 +183,15 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                     continue;
                 }
             }
+            if (family == 11 && src <= 208 && op <= 208) { // S_CSELECT_B64
+                invalidate_pair(dst);
+                continue;
+            }
             if (dst >= known.size()) return {};
+            if (!loop.empty() && family == 2 && src <= 208 && op <= 208) { // S_ADD_I32
+                known[dst].reset();
+                continue;
+            }
             std::optional<Word> value;
             if (family == 125 && op == 3) { // MOV_B32
                 if (src == 255) {
@@ -164,7 +212,7 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                 if (!width || !shift) return {};
                 value = ((Word{1} << (*width & 31)) - 1) << (*shift & 31);
             } else return {};
-            known[dst] = pending[dst] ? std::nullopt : value;
+            known[dst] = !loop.empty() || pending[dst] ? std::nullopt : value;
             continue;
         }
         const Word family = x >> 26;
@@ -174,7 +222,18 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         if (family == 0x3e) continue; // EXP
         if (family == 0x35) { // VOP3 MAC_F32, MAD_F32
             const Word op = (x >> 16) & 1023;
-            if (op != 0x11f && op != 0x141 && op != 0x148 && op != 0x101 && op != 0x12f && op != 0x157 && op != 0x36d) return {};
+            if (op == 0x360 || op == 0x361) { // V_READLANE / V_WRITELANE_B32
+                // Readlane reads a VGPR and defines a scalar register.
+                // Writelane reads scalar sources and defines a VGPR.
+                if ((x & 0xff00) || y >> 18 || ((y >> 9) & 511) > 208 ||
+                    (op == 0x360 ? (y & 511) < 256 : (y & 511) > 208)) return {};
+                const auto dst = x & 255;
+                if (op == 0x360) {
+                    if (dst >= known.size()) return {};
+                    known[dst].reset();
+                }
+            } else if (op != 0x11f && op != 0x141 && op != 0x148 && op != 0x101 &&
+                       op != 0x12f && op != 0x151 && op != 0x157 && op != 0x36d) return {};
             if (op == 0x11f && ((y >> 18) & 511)) return {};
             bool literal = false;
             for (unsigned shift : {0,9,18}) {
@@ -205,7 +264,7 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         }
         const Word op = (x >> 18) & 127, dim = (x >> 3) & 7, mask = (x >> 8) & 15;
         const Word texture = ((y >> 16) & 31) * 4, sampler = ((y >> 21) & 31) * 4;
-        if ((x & 0x0203f0c1) || y >> 26 || !mask || (dim != 1 && dim != 5) ||
+        if ((x & 0x0203f0c1) || y >> 26 || !mask || (dim != 1 && dim != 5 && !(dim == 2 && op == 0x20)) ||
             texture + 8 > known.size() || (y & 255) + (dim == 1 ? 2 : 3) > 256 ||
             ((y >> 8) & 255) + std::popcount(mask) > 256) return {};
         if (op == 0 || op == 0x20) continue; // IMAGE_LOAD or ordinary IMAGE_SAMPLE
@@ -218,6 +277,7 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         std::array<Word,4> descriptor{};
         for (size_t i = 0; i < descriptor.size(); ++i) {
             if (!known[sampler+i]) return {};
+            if (!loop.empty()) sampled.set(sampler+i);
             descriptor[i] = *known[sampler+i];
         }
         result.push_back(descriptor);

@@ -92,6 +92,51 @@ void definitions() {
     check(decode(block(104)).empty()); // VCC aliases the final pair
 }
 
+void loop_constants() {
+    constexpr Word cmp = scalar(126) | (4u<<16) | (24u<<8) | 22;
+    constexpr Word add = scalar(2) | (22u<<16) | (129u<<8) | 22;
+    constexpr Word read = (0x35u<<26) | (0x360u<<16);
+    constexpr Word write = (0x35u<<26) | (0x361u<<16);
+    constexpr Word sample3d = (0x3cu<<26) | (0x20u<<18) | (7u<<8) | (2u<<3);
+    auto p = block(12);
+    p.resize(5);
+    // Only the preamble defines the sampler. The two dynamic branches
+    // may bypass either sample, and the final branch repeats the loop.
+    p.insert(p.end(),{
+        cmp,control(4,14),                          // 5..6, exit at 21
+        write|12,22|(130u<<9),                     // 7..8, vector destination
+        read|26,258|(130u<<9),                      // 9..10
+        sample3d,operands(24),                      // 11..12
+        control(6,2),image,operands(12),            // 13..15
+        control(8,2),image,operands(12),            // 16..18
+        add,control(2,uint16_t(-16)),end});         // 19..21
+    const auto expected = decode(block(12)).front();
+    check(decode(p)==Samplers{expected,expected});
+    auto reject = [&](size_t index,Word word) {
+        auto bad=p;
+        bad[index]=word;
+        check(decode(bad).empty());
+    };
+    reject(6,control(4,3)); // Readlane second word
+    reject(6,control(4,15)); // Beyond END
+    reject(13,control(2,2)); // Unreachable first sample
+    reject(20,control(2,uint16_t(-17))); // Into defining prefix
+    reject(20,control(2,uint16_t(-6))); // Operand, not instruction
+    reject(20,control(2,uint16_t(-1))); // Self-loop
+    reject(9,read|12);
+    reject(10,22|(130u<<9)); // Invalid readlane source
+    reject(19,movk(14,1)); // Clobber after use on a back edge
+    reject(19,scalar(11)|(12u<<16)|(128u<<8)|126); // S_CSELECT_B64
+    reject(19,scalar(2)|(13u<<16)|(129u<<8)|22);
+    auto load = p;
+    load[17] = smem(12);
+    load[18] = offset;
+    check(decode(load).empty());
+    auto late = p;
+    late[19] = mov(15,128); // Even an identical write is outside this proof.
+    check(decode(late).empty());
+}
+
 void boundaries() {
     const auto original = block(12);
     const auto expected = decode(original);
@@ -137,6 +182,7 @@ void boundaries() {
 
 int main() {
     definitions();
+    loop_constants();
     {
         auto shifted = block(12);
         shifted[0] = scalar(30) | (14u<<16) | (152u<<8) | 133;
