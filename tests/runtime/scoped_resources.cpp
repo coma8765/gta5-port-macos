@@ -281,6 +281,41 @@ int main() try {
             write(slot,uint64_t(base));
             write(mid-4,uint32_t(0x11223344));
             write(mid,uint32_t(0x55667788));
+            // Both direct VS buffers and the selected vertex stream cross
+            // adjacent GPU mappings. Table reads and wait operands do not
+            // gain split access, even on a cache hit.
+            auto split_input = [&](uint32_t at, uint32_t control, bool wait) {
+                auto packet = words;
+                if (control) {
+                    const std::array<uint32_t,4> d{at,4u<<16,9,control};
+                    std::ranges::copy(d,packet.begin()+13);
+                } else {
+                    // Effective indices [2,4] select precisely three float3s.
+                    write(descriptors,std::array<uint32_t,4>{at-24,12u<<16,8,0x5204});
+                    write(attr,std::array<uint32_t,2>{0x2540,0x2540});
+                }
+                if (wait) packet.insert(packet.end(),{0xc0079300,0x10,mid-4,0,0,0,0,0,0});
+                inputs = make(packet);
+                const auto out = capture_resources(*engine,mappings,inputs,registry);
+                check(out.overflow.empty());
+                return out.missing;
+            };
+            for (uint32_t control : {0x1d22cu,0x39facu,0u}) {
+                constexpr uint32_t at = mid-16;
+                check(!mappings.owns_virtual(at,36) && mappings.covers_virtual(at,36));
+                check(split_input(at,control,false).empty());
+                extent(at,36);
+                const auto it = std::ranges::find(inputs.resources,at,&gpu::Resource::address);
+                check(it->bytes[15] == 0x11 && it->bytes[16] == 0x88);
+                const auto wait = split_input(at,control,true);
+                check(wait.size() == 1 && wait[0].address == mid-4 && wait[0].bytes == 8);
+                constexpr uint32_t gap = image+3*32768-16;
+                const auto missing = split_input(gap,control,false);
+                check(missing.size() == 1 && missing[0].address == gap && missing[0].bytes == 36);
+                check(std::ranges::find(inputs.resources,gap,&gpu::Resource::address) == inputs.resources.end());
+            }
+            write(descriptors,std::array<uint32_t,4>{stream,16u<<16,8,0x5204});
+            write(attr,std::array<uint32_t,2>{0,0});
             for (auto format : {56u,22u}) {
                 auto sample = [&](uint32_t address, uint32_t height, bool wait) {
                     auto packet = typed;

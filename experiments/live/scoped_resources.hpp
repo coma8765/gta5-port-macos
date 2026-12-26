@@ -109,7 +109,7 @@ class Snapshotter {
     // Requests can be repeated, nested or partially overlapping. Never
     // merge adjacent allocations. Never authorize a read from an address
     // alone, including references embedded in descriptor or index tables.
-    enum class Source { mapping, registered_shader, color_plane, register_table };
+    enum class Source { mapping, registered_shader, color_plane, register_table, vertex_input };
     std::span<const uint8_t> fetch(Address base, size_t n, Source source = Source::mapping) {
         constexpr Address end = 1ull << 48;
         // A prior single-mapping miss must remain reported, but it does
@@ -119,6 +119,15 @@ class Snapshotter {
             missing(base, n);
             return {};
         }
+        // Cache entries may also come from registered shader metadata
+        // without a GPU mapping. A vertex input always needs its own proof.
+        if (source == Source::vertex_input &&
+            (!engine.gpu_readable(base,n) || !mappings.covers_virtual(base,n))) {
+            missing(base,n);
+            return {};
+        }
+        const bool split = source == Source::color_plane || source == Source::register_table ||
+                           source == Source::vertex_input;
         auto first = data.upper_bound(base);
         if (first != data.begin()) {
             auto prev = std::prev(first);
@@ -126,7 +135,7 @@ class Snapshotter {
         }
         if (first != data.end() && first->first <= base &&
             first->first + first->second.size() >= base + n) {
-            // Cached table or image bytes grant no extra access to command buffers,
+            // Cached read-only bytes grant no extra access to command buffers,
             // sync words or other ordinary operands.
             if (source == Source::mapping && split_reads.contains(first->first) &&
                 !mappings.owns_virtual(base, n)) {
@@ -167,11 +176,12 @@ class Snapshotter {
         // plane. This grants no command or write authority.
         const auto authorized = [&] {
             if (source == Source::registered_shader) return length == n;
+            if (source == Source::vertex_input && length == n) return true;
             if (!engine.gpu_readable(lo, length)) return false;
-            // A read-only indirect list can cross a physical mapping
-            // boundary in the contiguous guest address space. Only grant
-            // coverage for the exact packet extent, never a widened union.
-            if ((source == Source::color_plane || source == Source::register_table) && length == n)
+            // Registered vertex inputs, indirect tables and image planes
+            // may cross mappings only over the exact requested extent.
+            // Never widen that permission to a union of partial overlaps.
+            if (split && length == n)
                 return mappings.covers_virtual(lo, length);
             return mappings.owns_virtual(lo, length);
         };
@@ -186,7 +196,7 @@ class Snapshotter {
         }
         for (auto it = first; it != last; ++it) split_reads.erase(it->first);
         data.erase(first, last);
-        if ((source == Source::register_table || source == Source::color_plane) && !mappings.owns_virtual(lo,length))
+        if (split && !mappings.owns_virtual(lo,length))
             split_reads.insert(lo);
         auto it = data.emplace(lo, std::move(bytes)).first;
         return std::span(it->second).subspan(base-lo, n);
@@ -770,7 +780,8 @@ class Snapshotter {
                     if (words <= 32 && i + 4 <= words && d[2] &&
                         ((stride == 16 && d[3] == 0x5204) || // R8_UINT
                          (stride == 4 && (d[3] == 0x1d22c || d[3] == 0x39fac)))) { // RG16F, RGBA8_SNORM
-                        fetch(address, size_t(stride) * d[2]);
+                        fetch(address, size_t(stride) * d[2],
+                              bank == 0x8c ? Source::vertex_input : Source::mapping);
                         continue;
                     }
                     if (bank == 0xc && words <= 32 && i + 8 <= words &&
@@ -931,8 +942,9 @@ class Snapshotter {
             if (!value) return;
             bank.push_back(value->front());
         }
-        gpu::observe_indexed_fetch(layout, bank, effective,
-            [&](Address a, size_t n) { return fetch(a, n); }, state.instances);
+        gpu::observe_indexed_fetch_streams(layout, bank, effective,
+            [&](Address a, size_t n) { return fetch(a, n); },
+            [&](Address a, size_t n) { return fetch(a, n, Source::vertex_input); }, state.instances);
     }
 
     void automatic_attributes(const Registers& state, Word count) {

@@ -73,9 +73,11 @@ inline constexpr bool indexed_zero_fetch(Word attr, Address base, Word stride, W
 
 // Snapshot observation only. A V# proves the byte interval to inspect,
 // while the shader consumer must still validate attribute formats and use.
-template<class Fetch>
-bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Word> users,
-                           std::span<const Word> indices, Fetch&& fetch, Word instances = 1) {
+// Keep table reads separate from the selected read-only payload. Their
+// ownership requirements can differ in a mapped guest address space.
+template<class Fetch, class Stream>
+bool observe_indexed_fetch_streams(const IndexedFetchLayout& layout, std::span<const Word> users,
+                                   std::span<const Word> indices, Fetch&& fetch, Stream&& stream, Word instances) {
     if (!instances || indices.empty() || indices.size() > generic_vertex_budget / instances ||
         users.size() > 32 || layout.semantics.empty() || layout.semantics.size() > 32 ||
         size_t(layout.buffers)+1 >= users.size() || size_t(layout.attributes)+1 >= users.size())
@@ -115,8 +117,14 @@ bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Wor
         if (!base || !stride || stride >= 16384 || hi >= d[2] || d[2]*stride > limit-base)
             return false;
         const auto n = (Address(hi)-lo+1)*stride;
-        if (fetch(base + stride * lo, n).size() != n) return false;
+        if (stream(base + stride * lo, n).size() != n) return false;
     }
     return true;
+}
+
+template<class Fetch>
+bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Word> users,
+                           std::span<const Word> indices, Fetch&& fetch, Word instances = 1) {
+    return observe_indexed_fetch_streams(layout,users,indices,fetch,fetch,instances);
 }
 }
