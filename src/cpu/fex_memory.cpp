@@ -54,6 +54,7 @@ FexMemory::Region::~Region() {
 }
 
 uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
+    require_paused();
     if (!size || (address | size) % page || size > UINT64_MAX - address || elf > 7)
         throw std::invalid_argument("invalid_mapping");
     auto next = regions.upper_bound(address);
@@ -65,6 +66,7 @@ uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
 }
 
 void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
+    require_paused();
     auto it = regions.find(address + size);
     if (it == regions.end() || it->second.start != address)
         throw std::logic_error("invalid_mapping_rollback");
@@ -75,6 +77,7 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
 }
 
 void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
+    require_paused();
     if (!size || (address | size) % page || size > UINT64_MAX - address || (elf != 4 && elf != 6))
         throw std::invalid_argument("invalid_data_protection");
     const auto end = address + size;
@@ -115,6 +118,7 @@ bool FexMemory::gpu_page(uint64_t address) const {
 }
 
 void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
+    require_paused();
     // defer_gpu_writes has validated RW data and coalesced these intervals.
     // A single cached tag grants access to the entire guest page. Evict
     // even partial overlaps, including an outstanding virtual ticket.

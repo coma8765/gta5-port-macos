@@ -174,6 +174,37 @@ A check obtains one writable, non-executable host allocation through the normal 
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
 
+### Dispatch-scoped window epochs
+
+With checked FEX and a native header or fixture, configure
+`-DPS5_EXPERIMENT_ARM_DISPATCH_EPOCH=ON` to experiment with checking the data
+generation once per validated native execution. The default is OFF. The
+runtime native execution switch still applies. Each dispatcher clears all
+128 windows when the globally unique data generation changes, including on
+owner replacement. A hit still checks the entire nonempty unsigned range
+and write permission. Misses use the ordinary refill and fault rules.
+
+This relies on single-thread ownership. Services must run after dispatch
+returns. Nested use of the same dispatcher or memory and attempts to change
+mappings, permissions, generations or GPU fences during a grant throw before
+mutation. These guards do not synchronize concurrent threads. A new operation
+that can invalidate backing or permissions must enforce the same boundary.
+
+For synthetic checks use a Release build with `PS5_FEXCORE`, `BUILD_TESTING`
+and the epoch option enabled. The two standalone targets compile the same
+fixture with and without binding. CTest skips timing. Run the last two
+commands manually on an idle host and compare checksums and time per visit
+at each batch size. Timings include dispatch entry, binding and return.
+The workload alternates reads and stores over 64 hot pages with one slot
+conflict per 256 visits after warmup.
+
+```sh
+cmake --build "$BUILD" --target native_dispatch_ordinary_test native_dispatch_bound_test native_memory_stats_test native_memory_test
+ctest --test-dir "$BUILD" -R '^cpu[.]native_(dispatch_(ordinary|bound)|memory(_stats)?)$' --output-on-failure
+"$BUILD/native_dispatch_ordinary_test" --bench
+"$BUILD/native_dispatch_bound_test" --bench
+```
+
 ### Native data validation counts
 
 For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.

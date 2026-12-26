@@ -51,4 +51,15 @@ int main() {
     check(!s.stack_window_hits && !s.window_hits && s.window_misses == 1 && s.window_failures == 1);
     check(!s.ordinary4 && !s.ordinary_fills && s.fills == 1 && !s.region_searches);
     dispatcher.report_memory(2);
+
+    // Identical permissions after revocation must still force a new grant.
+    memory.protect(regs[0], 8192, 6);
+    check(run() == 1 && s.window_misses == 1 && s.window_hits == 3);
+    s = {};
+    check(run() == 1 && !s.window_misses && s.window_hits == 4);
+    s = {};
+    const GpuWriteRange pending[] = {{regs[0] + 1, 1}};
+    memory.fence_gpu_pages(pending);
+    memory.release_gpu_pages();
+    check(run() == 1 && s.window_misses == 1 && s.window_hits == 3);
 }

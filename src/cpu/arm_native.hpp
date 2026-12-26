@@ -23,7 +23,7 @@ using Block = void (PS5_ARM_BLOCK *)(Machine&);
 struct Entry { uint64_t pc; Block run; };
 
 // Index by guest page for both data and stack misses. A slot is only
-// a hint. Window::access still checks the full range, epoch and rights.
+// a hint. Only Dispatcher can bind its private slots for one execute call.
 class WindowCache {
     std::array<FexMemory::Window, 128> slots;
 public:
@@ -39,6 +39,10 @@ class Dispatcher {
     bool valid{};
     std::vector<Entry> table;
     WindowCache windows;
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+    uint64_t window_epoch{};
+    bool executing{};
+#endif
     // Keep the layout independent of private build definitions.
     std::unique_ptr<class PrivateTrace> trace;
     bool validate(FexMemory&);

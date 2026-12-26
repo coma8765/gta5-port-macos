@@ -14,9 +14,47 @@ namespace ps5::cpu::arm_native {
 struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
 using integer::mask;
 using integer::sext;
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+// Only execute can bind its private cache, after validating the text.
+// No callback may change the backing or rebind these slots until return.
+class DispatchWindows {
+    friend class Dispatcher;
+    WindowCache& cache;
+    FexMemory& owner;
+    bool& executing;
+
+    DispatchWindows(WindowCache& slots, FexMemory& memory, uint64_t& epoch, bool& active)
+        : cache(slots), owner(memory), executing(active) {
+        if (executing || owner.dispatch_active) throw std::logic_error("nested_native_dispatch");
+        // Epochs are unique even when an engine is rebuilt at the same address.
+        if (epoch != owner.data_epoch) {
+            cache = {};
+            epoch = owner.data_epoch;
+        }
+        executing = owner.dispatch_active = true;
+    }
+    DispatchWindows(const DispatchWindows&) = delete;
+    DispatchWindows& operator=(const DispatchWindows&) = delete;
+public:
+    ~DispatchWindows() { executing = owner.dispatch_active = false; }
+    template<bool Write>
+    uint8_t* access(uint64_t addr, unsigned size) const {
+        return cache.select(addr).probe<Write, true>(owner, addr, size);
+    }
+    template<class Visitor>
+    void borrow_writable(uint64_t addr, Visitor visit) const {
+        cache.select(addr).borrow_writable(owner, visit);
+    }
+};
+#endif
+
 struct Machine {
     FexMemory& memory;
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+    DispatchWindows windows;
+#else
     WindowCache& windows;
+#endif
     uint64_t* r;
     uint8_t* xmm;
     uint8_t* high;
@@ -88,7 +126,11 @@ struct Machine {
 
     template<bool Write>
     uint8_t* ram(uint64_t addr, unsigned size) const {
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+        return windows.access<Write>(addr, size);
+#else
         return windows.select(addr).access<Write>(memory, addr, size);
+#endif
     }
     // The graph knows the address, never the contents or permissions.
     // A single-page access can use the checked translation tag directly.
@@ -123,18 +165,24 @@ struct Machine {
     } stack[2]{};
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
-        auto& window = windows.select(addr);
 #ifdef PS5_ARM_MEMORY_STATS
         auto& stats = *memory.native_stats;
         const auto before = stats.window_hits;
 #endif
-        auto* p = window.access<Write>(memory, addr, size);
+        auto* p = ram<Write>(addr, size);
 #ifdef PS5_ARM_MEMORY_STATS
         stats.stack_window_hits += stats.window_hits - before;
 #endif
-        if (p) window.borrow_writable(memory, [&](uint64_t base, uint64_t bytes, uint8_t* host) {
-            stack[BP] = {base, bytes, host};
-        });
+        if (p) {
+            auto borrow = [&](uint64_t base, uint64_t bytes, uint8_t* host) {
+                stack[BP] = {base, bytes, host};
+            };
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+            windows.borrow_writable(addr, borrow);
+#else
+            windows.select(addr).borrow_writable(memory, borrow);
+#endif
+        }
         return p;
     }
     template<bool Write, bool BP>
@@ -380,7 +428,13 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     } restore{memory, memory.native_stats};
     memory.native_stats = &memory_stats;
 #endif
-    Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
+    Machine m{memory,
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+              DispatchWindows(windows, memory, window_epoch, executing),
+#else
+              windows,
+#endif
+              regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
     if (trace_links) m.links = &links;
 #ifdef PS5_ARM_TRACE_FRAME
