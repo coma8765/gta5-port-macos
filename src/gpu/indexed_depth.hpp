@@ -3,30 +3,53 @@
 #include "gpu/indexed_queue.hpp"
 #include "gpu/submission.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace ps5::gpu {
 // AnyPS5 7251c7a, State.cpp decodeDepthPlane/decodeDepth and DepthSurface.cpp
 // DepthSliceBytes/HtileMetadataBytes. Only single-sample, slice zero, mip zero.
-// This describes storage. The caller owns raster state, snapshot freshness,
+// The caller owns coverage, shader results, snapshot freshness,
 // cross-resource alias checks and atomic publication of all modified ranges.
+// State.cpp decodeDepth/stencilFace. Comparison codes have VkCompareOp
+// order. Operations retain the guest encoding (fail, pass, depth fail).
+struct IndexedStencilFace {
+    Word compare{}, fail{}, pass{}, depth_fail{};
+    uint8_t reference{}, compare_mask{}, write_mask{}, op_value{};
+};
+
+struct IndexedDepthTests {
+    bool depth{}, stencil{}, depth_export{};
+    Word compare{};
+    IndexedStencilFace front{}, back{};
+};
+
+struct IndexedDepthResult {
+    bool passed{}, write_depth{};
+    uint8_t stencil{};
+};
+
 struct IndexedDepthLayout {
     Word width{}, height{}, element{};
     BufferRange depth{}, stencil{}, htile{};
-    bool stencil_keys{}, write_depth{}, write_stencil{};
+    bool depth_only_keys{}, stencil_keys{}, write_depth{}, write_stencil{};
+    IndexedDepthTests tests{};
     Word clear_bits{};
     uint8_t clear_stencil{};
 };
 
 template<class Get>
 IndexedDepthLayout indexed_depth_layout(Get get, size_t at) {
+    // QueueState.hpp BuildInitialContextRegisters. Only use with a complete
+    // reduction from initial context. Missing snapshots are never defaults.
+    auto initial = [&](Word reg) { return get(reg).value_or(0u); };
     auto read = [&](Word reg) {
         auto value = get(reg);
         if (!value) throw Error{"missing_indexed_register", at, 0xa000 + reg, 4};
         return *value;
     };
-    const Word z = read(0x10), s = read(0x11), view = read(2), size = read(7);
-    const Word control = read(0x200), render = read(0);
+    const Word z = read(0x10), s = initial(0x11), view = initial(2), size = read(7);
+    const Word control = initial(0x200), render = initial(0);
     const bool stencil = s & 1;
     if (((z & 3) != 1 && (z & 3) != 3) || (z & 0xf11fc) != (24u << 4) ||
         (stencil && (s & 0x11f0) != (24u << 4)) || (view & ~0x03000000u))
@@ -41,6 +64,29 @@ IndexedDepthLayout indexed_depth_layout(Get get, size_t at) {
     d.write_depth = (control & 6) == 6 && !(view & (1u << 24));
     // Potential writes only. The stencil ops and masks can narrow this.
     d.write_stencil = stencil && (control & 1) && !(view & (1u << 25));
+    d.tests.depth = control & 2;
+    d.tests.depth_export = initial(0x203) & 1;
+    d.tests.compare = (control >> 4) & 7;
+    d.tests.stencil = control & 1;
+    if (d.tests.stencil) {
+        if (initial(0x203) & 6) throw Error{"unsupported_indexed_stencil_export", at};
+        const Word ops = initial(0x10b);
+        auto face = [&](Word compare, Word op, Word mask) {
+            IndexedStencilFace f{compare & 7, op & 15, (op >> 4) & 15, (op >> 8) & 15,
+                uint8_t(mask), uint8_t(mask >> 8), uint8_t(d.write_stencil ? mask >> 16 : 0),
+                uint8_t(mask >> 24)};
+            if (!f.write_mask) f.fail = f.pass = f.depth_fail = 0;
+            for (auto code : {f.fail, f.pass, f.depth_fail}) {
+                if (code > 9 || ((code == 5 || code == 6 || code == 8 || code == 9) && f.op_value != 1))
+                    throw Error{"unsupported_indexed_stencil_op", at};
+            }
+            return f;
+        };
+        d.tests.front = face(control >> 8, ops, initial(0x10c));
+        d.tests.back = control & 128 ? face(control >> 20, ops >> 12, initial(0x10d)) : d.tests.front;
+        auto writes = [](auto f) { return f.fail || f.pass || f.depth_fail; };
+        d.write_stencil = writes(d.tests.front) || writes(d.tests.back);
+    }
     auto base = [&](Word lo) {
         const Word high = read(lo == 5 ? 0x1e : lo + 8);
         if (high > 255) throw Error{"invalid_indexed_depth_address", at};
@@ -60,12 +106,13 @@ IndexedDepthLayout indexed_depth_layout(Get get, size_t at) {
     d.depth = plane(0x12, d.element == 2 ? 256 : 128, 128, 65536, d.write_depth);
     if (stencil) d.stencil = plane(0x13, 256, 256, 65536, !(view & (1u << 25)));
     if (z & (1u << 29)) {
-        d.stencil_keys = stencil && !(s & (1u << 29));
+        d.depth_only_keys = s & (1u << 29);
+        d.stencil_keys = stencil && !d.depth_only_keys;
         if (!read(5) || (get(0x2af).value_or(0) & (3u << 19)))
             throw Error{"unsupported_indexed_htile", at};
         d.htile = plane(5, 1024, 512, 32768, false);
-        d.clear_bits = read(0xb);
-        if (d.stencil_keys) d.clear_stencil = uint8_t(read(0xa));
+        d.clear_bits = initial(0xb);
+        if (d.stencil_keys) d.clear_stencil = uint8_t(initial(0xa));
     }
     return d;
 }
@@ -73,6 +120,48 @@ IndexedDepthLayout indexed_depth_layout(Get get, size_t at) {
 inline IndexedDepthLayout indexed_depth_layout(const IndexedDrawStep& draw) {
     return indexed_depth_layout([&](Word reg) { return register_value(draw.registers, 0xa000 + reg); },
                                 draw.indices.draw_offset);
+}
+
+// One covered, surviving sample. Supply final fragment depth (including
+// shader export and bias) and stored depth in the same comparison domain.
+// Depth quantization, ordering with discard and publication belong to the caller.
+inline IndexedDepthResult indexed_depth_test(const IndexedDepthLayout& d, bool front,
+        float incoming, float stored, uint8_t stencil) {
+    auto compare = [](Word op, auto a, auto b) {
+        switch (op) {
+            case 0: return false;
+            case 1: return a < b;
+            case 2: return a == b;
+            case 3: return a <= b;
+            case 4: return a > b;
+            case 5: return a != b;
+            case 6: return a >= b;
+            case 7: return true;
+            default: throw Error{"invalid_indexed_compare", 0};
+        }
+    };
+    const auto& t = d.tests;
+    const auto& f = front ? t.front : t.back;
+    const bool s = !t.stencil || compare(f.compare, f.reference & f.compare_mask, stencil & f.compare_mask);
+    const bool pass = s && (!t.depth || compare(t.compare, incoming, stored));
+    uint8_t value = stencil;
+    if (t.stencil) {
+        switch (!s ? f.fail : pass ? f.pass : f.depth_fail) {
+            case 0: break;
+            case 1: value = 0; break;
+            case 2: value = 255; break;
+            case 3: value = f.reference; break;
+            case 4: value = f.op_value; break;
+            case 5: if (value != 255) ++value; break;
+            case 6: if (value) --value; break;
+            case 7: value = uint8_t(~value); break;
+            case 8: ++value; break;
+            case 9: --value; break;
+            default: throw Error{"unsupported_indexed_stencil_op", 0};
+        }
+        value = uint8_t((value & f.write_mask) | (stencil & ~f.write_mask));
+    }
+    return {pass, pass && d.write_depth, value};
 }
 
 // TextureSwizzleEquations.hpp mode 24, slice 0. Returns a byte offset.
@@ -119,6 +208,13 @@ inline Clears validate(const IndexedDepthLayout& d, IndexedDepthSnapshot src) {
         src.htile.size() != d.htile.bytes)
         throw Error{"invalid_indexed_depth_snapshot", 0};
     if (!d.htile.bytes) return {};
+    // A zero depth-only key can describe a zero clear or stale metadata.
+    // When the entire authoritative plane already encodes +0, both paths
+    // yield identical bytes. Read the plane normally, never infer a fill.
+    // As for expanded keys, the caller must exclude pending/aliased writes.
+    auto zero = [](auto bytes) { return std::ranges::all_of(bytes, [](uint8_t b) { return b == 0; }); };
+    if (!src.current_fill && d.depth_only_keys && !d.stencil_keys && !d.clear_bits && zero(src.htile) && zero(src.depth))
+        return {};
     // DepthSurface.cpp HtileFillClears, expandedHtileWord. No compressed
     // or mixed tiles. Only accept canonical expanded keys or a proven fill.
     Clears c{};
