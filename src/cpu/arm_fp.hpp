@@ -28,10 +28,11 @@ inline void store(const auto& m, uint8_t* out, unsigned s) {
     std::memcpy(out, m.xmm + 16*s, 16);
     if constexpr (Wide) std::memcpy(out + 16, m.high + 16*s, 16);
 }
-// Older generated headers also supplied a clear bit. The checked VEX.128
-// result clears YMMH regardless of the addressing mode.
-template<bool Wide, bool = true>
+// Old narrow bodies with Clear=false may have already dropped a VEX input.
+// Clearing the high bank here cannot repair that missing source.
+template<bool Wide, bool Clear = true>
 inline void load(auto& m, unsigned d, const uint8_t* src) {
+    static_assert(Wide || Clear, "Regenerate the private header with tools/arm_native.py for VEX.128");
     std::memcpy(m.xmm + 16*d, src, 16);
     if constexpr (Wide) std::memcpy(m.high + 16*d, src + 16, 16);
     else std::memset(m.high + 16*d, 0, 16);
