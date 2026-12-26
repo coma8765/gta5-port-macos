@@ -104,6 +104,39 @@ void inline_depth() {
         mutate(f);
         fails(reason,[&] { (void)f.plan(); });
     };
+    // A separate, already-satisfied 64-bit wait may precede work. The
+    // final display predicate is false, independent of the earlier call.
+    auto scanout = [] {
+        Inline f;
+        f.value = {};
+        f.root.insert(f.root.begin(), {0xc0027904,0x342,0xc8020000,Inline::predicate,
+            0xc0079300,0x113,Inline::predicate,0,0,0,UINT32_MAX,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000});
+        f.root.insert(f.root.end(),{0xc0021018,1,0,0,
+            0xc0022000,0x31100,Inline::predicate,0,0xc0023f01,Inline::child,0,0x0f200003,
+            0xc0022000,0x1100,0,0,0xc004105c,1,0,1,17,0,
+            0xc0064900,0x528,0x42000000,0x80000,0,9,0,0});
+        return f;
+    };
+    auto request = scanout();
+    auto display = request.plan();
+    check(display.existing_display && display.flip && display.wait && display.before_flip &&
+          display.guard_inputs.size() == 3 && display.flip->argument == 17);
+    const auto& wait = std::get<SyncStep>(display.segments.front().queue.steps.front());
+    check(wait.kind == SyncStep::wait && wait.length == 16 && wait.address == Inline::predicate);
+    request.root[9] = 1;
+    fails("unsatisfied_indexed_wait",[&] { request.plan(); });
+    request.root[5] ^= 1;
+    fails("unsupported_indexed_wait",[&] { request.plan(); });
+    request = scanout();
+    request.value[1] = request.root[9] = 1;
+    fails("unsupported_indexed_predicate",[&] { request.plan(); });
+    request = scanout();
+    request.root[request.root.size()-5] = Inline::predicate;
+    fails("indexed_guard_alias",[&] { request.plan(); });
+    request = scanout();
+    request.root.insert(request.root.end()-26,{0xc0031500,1,1,1,0x41});
+    fails("invalid_indexed_flip",[&] { request.plan(); });
     bad("unproven_depth_shader_state", [](Inline& f) {
         f.root.insert(f.root.begin(),{0xc0017600,8,0x300});
     });

@@ -796,6 +796,41 @@ class Snapshotter {
         }
     }
 
+    void declared_fetch(const Registers& state, const gpu::IndexedFetchLayout& layout,
+                        Word words, Words effective) {
+        std::vector<Word> bank;
+        for (Word i = 0; i < words; ++i) {
+            const auto value = at<1>(state.sh, 0x8c+i);
+            if (!value) return;
+            bank.push_back(value->front());
+        }
+        gpu::observe_indexed_fetch(layout, bank, effective,
+            [&](Address a, size_t n) { return fetch(a, n); }, state.instances);
+    }
+
+    void automatic_attributes(const Registers& state, Word count) {
+        // Only full queue draws with registered fetch metadata reach this
+        // path. Consecutive IDs need their two extrema, no index allocation.
+        const auto primitive = at<2>(state.sh, 0xc8);
+        const auto resource = at<1>(state.sh, 0x8b);
+        const auto topology = at<1>(state.uc, 0x242);
+        const auto offset = at<1>(state.uc, 0x24a);
+        const auto instance_base = at<1>(state.uc, 0x24b);
+        if (!primitive || !resource || !topology || !offset ||
+            (topology->front() != 4 && topology->front() != 6) ||
+            (instance_base && instance_base->front()) || offset->front() > INT32_MAX) return;
+        const auto layout = layouts.find(*primitive);
+        if (layout == layouts.end()) return;
+        const Word r = resource->front();
+        const Word words = ((r >> 1) & 31) | ((r >> 22) & 32);
+        const auto vertices = uint64_t(count) * state.instances;
+        if (!vertices || vertices > index_budget) throw gpu::Error{"capture_index_limit",0};
+        index_budget -= vertices;
+        if (words > 32 || !gpu::generic_draw_range(count,offset->front())) return;
+        const std::array<Word,2> endpoints{offset->front(),offset->front()+count-1};
+        declared_fetch(state,layout->second,words,Words(endpoints).first(count == 1 ? 1 : 2));
+    }
+
     void indices(const Registers& state, Address base, Word first, Word count, bool direct = false) {
         if (!count) return;
         if (state.index_type > 2) { missing(base, 1); return; }
@@ -823,14 +858,7 @@ class Snapshotter {
         try {
             const auto effective = gpu::effective_indices(bytes, Word(width), offset->front());
             if (layout != layouts.end()) {
-                std::vector<Word> bank;
-                for (Word i = 0; i < words; ++i) {
-                    const auto value = at<1>(state.sh, 0x8c+i);
-                    if (!value) return;
-                    bank.push_back(value->front());
-                }
-                gpu::observe_indexed_fetch(layout->second, bank, effective,
-                    [&](Address a, size_t n) { return fetch(a, n); }, state.instances);
+                declared_fetch(state,layout->second,words,effective);
                 return;
             }
             gpu::resolve_indexed_attributes(*user, effective,
@@ -846,7 +874,7 @@ class Snapshotter {
 
     // Pinned AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp,
     // writeRegister, ResolveDraw, ReadIndirectRegisters and Execute.
-    void packet(Words p, Registers& state, std::span<const uint8_t> table) {
+    void packet(Words p, Registers& state, std::span<const uint8_t> table, bool automatic) {
         const auto op = (p[0] >> 8) & 255;
         const size_t n = p.size();
         auto addr = [&](size_t at) { return pointer(p.subspan(at)); };
@@ -950,7 +978,10 @@ class Snapshotter {
             if (n == 5) indices(state, state.index_base, p[2], p[3], true);
             bindings(state, false, 0, true);
             break;
-        case 0x2d: bindings(state, false, p[1]); break;
+        case 0x2d:
+            bindings(state, false, p[1], automatic);
+            if (automatic) automatic_attributes(state,p[1]);
+            break;
         case 0x24: case 0x25: case 0x2c: case 0x38: {
             const bool indexed = op == 0x25 || op == 0x38;
             const bool multi = op == 0x2c || op == 0x38;
@@ -1045,6 +1076,7 @@ class Snapshotter {
     void scan(Words words, Paths& paths) {
         const size_t segment_size = words.size();
         size_t guarded_end = 0;
+        size_t automatic_offset = SIZE_MAX;
         while (!words.empty()) {
             if (words.front() == 0x80000000 || words.front() == 0xffff1000) {
                 words = words.subspan(1);
@@ -1057,13 +1089,21 @@ class Snapshotter {
             }
             const auto p = words.first(length);
             const auto op = (p[0] >> 8) & 255;
+            const auto cursor = segment_size - words.size();
+            // Match only from a packet boundary in this physical command
+            // buffer. A standalone DRAW_INDEX_AUTO retains its original path.
+            if (op == 0x2f) {
+                const auto draw = gpu::decode_queue_draw_packet(words);
+                if (draw && draw->automatic) automatic_offset = cursor + draw->draw_offset;
+            }
+            const bool automatic = cursor == automatic_offset;
             const bool table_write = op == 0x63 || op == 0x64 || op == 0x9f;
             if (observe) {
                 // Only follow command buffers and register tables. Do not
                 // collect draw, dispatch, index, texture or sync payloads.
                 if (op == 0x22 || op == 0x33 || (op != 0x3f && (p[0] & 1)))
                     throw gpu::Error{"unsupported_history_predicate", 0};
-                if (active_buffers.empty() && (op == 0x35 || op == 0x27))
+                if (active_buffers.empty() && (op == 0x35 || op == 0x27 || automatic))
                     observe(p.data() - submission.commands.words.data(), paths, *root_writes);
                 if (!(table_write || op == 0x3f || op == 0x69 || op == 0x76 ||
                       op == 0x79 || op == 0x7a || op == 0x10 || op == 0x12)) {
@@ -1073,7 +1113,6 @@ class Snapshotter {
             }
             // Pinned Submission.cpp copySegment only discards the suffix
             // outside COND_EXEC. Capture cannot assume its predicate passes.
-            const auto cursor = segment_size - words.size();
             if (op == 0x22) {
                 if (length != 5 || p[4] > 0x3fff || p[4] > words.size() - length)
                     throw gpu::Error{"invalid_conditional_extent", cursor};
@@ -1106,8 +1145,8 @@ class Snapshotter {
                 }
                 if (observe && table_write && table.empty() && (length != 5 || p[4]))
                     throw gpu::Error{"incomplete_history_table", 0};
-                if (observe && active_buffers.empty()) packet(p, *root_writes, table);
-                for (auto& state : paths) packet(p, state, table);
+                if (observe && active_buffers.empty()) packet(p, *root_writes, table, automatic);
+                for (auto& state : paths) packet(p, state, table, automatic);
             }
             if (observe && !result.missing.empty()) throw gpu::Error{"incomplete_history_read", 0};
             if (replaces_segment) return;

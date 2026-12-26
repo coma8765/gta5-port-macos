@@ -35,6 +35,12 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
         out = {{layout.address, layout.bytes}, {layout.key_address, layout.key_bytes},
                layout.width, layout.height, false};
     }
+    if (indices.automatic) {
+        if (indices.address || indices.bytes || indices.width || indices.base || indices.first ||
+            indices.capacity || !indices.count || !indices.instances)
+            throw Error{"invalid_index_extent",indices.draw_offset};
+        return out;
+    }
     if (!indices.address) throw Error{"invalid_index_extent",indices.draw_offset};
     check_resource_range(indices.address, indices.bytes);
     for (auto range : {out.color, out.keys}) {

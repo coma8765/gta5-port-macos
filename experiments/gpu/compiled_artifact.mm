@@ -263,6 +263,8 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
             fail("invalid_compiled_binding");
         module.bindings.push_back(std::move(entry));
     }
+    if (indexed && indexed->indices.automatic && expected == CompiledStage::vertex && !fields[@"vertex_attributes"])
+        fail("missing_compiled_vertex_attributes");
     if (id attributes = fields[@"vertex_attributes"]) {
         std::set<Word> locations;
         for (id item in array(attributes, 32)) {
@@ -3197,8 +3199,9 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             desc.vertexDescriptor = layout;
             NSError* error = nil;
             auto pipeline = native_metal::pipeline(device,desc,nullptr,&error);
-            const auto index = uploads.copy(device,fetch.indices,0);
-            if (!pipeline || !index.buffer) fail("indexed_pipeline_setup");
+            DrawUpload index{};
+            if (!p.automatic) index = uploads.copy(device,fetch.indices,0);
+            if (!pipeline || (!p.automatic && !index.buffer)) fail("indexed_pipeline_setup");
             [encoder setRenderPipelineState:pipeline];
             if (!vs.input.module.push_constants.empty() || !vs.input.module.bindings.empty())
                 bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
@@ -3215,9 +3218,16 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
             [encoder setFrontFacingWinding:state.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
             [encoder setCullMode:state.cull_back ? MTLCullModeBack : MTLCullModeNone];
-            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:p.count
-                indexType:(p.width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
-                indexBuffer:index.buffer indexBufferOffset:index.offset instanceCount:p.instances baseVertex:fetch.base baseInstance:0];
+            if (p.automatic) {
+                const auto type = r.topology == PrimitiveTopology::triangle_strip ?
+                    MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
+                [encoder drawPrimitives:type vertexStart:fetch.base vertexCount:p.count
+                    instanceCount:p.instances baseInstance:0];
+            } else {
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:p.count
+                    indexType:(p.width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
+                    indexBuffer:index.buffer indexBufferOffset:index.offset instanceCount:p.instances baseVertex:fetch.base baseInstance:0];
+            }
         }
         [encoder endEncoding];
         pass.encoder = nil;

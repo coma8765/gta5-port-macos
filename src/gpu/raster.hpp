@@ -79,12 +79,7 @@ inline void validate_primitive_list(PrimitiveTopology topology, Word count, Word
         throw Error{"unsupported_draw", offset};
 }
 
-// Reject invalid encoder arguments even when called with a hand-built state.
-inline void validate_raster(const RasterState& r, Word width, Word height, std::size_t offset,
-                            FramePolicy policy = FramePolicy::profiled) {
-    if (static_cast<unsigned>(r.blend) >= blend_mode_count)
-        throw Error{"unsupported_blend", offset};
-    validate_primitive_list(r.topology, r.vertex_count, r.first_vertex, offset, policy);
+inline void validate_raster_bounds(const RasterState& r, Word width, Word height, std::size_t offset) {
     if (!width || !height || width > 16384 || height > 16384 ||
         !std::isfinite(r.x) || !std::isfinite(r.y) ||
         !std::isfinite(r.width) || !std::isfinite(r.height) ||
@@ -94,6 +89,15 @@ inline void validate_raster(const RasterState& r, Word width, Word height, std::
     if (!r.scissor_width || !r.scissor_height || r.left >= width || r.top >= height ||
         r.scissor_width > width - r.left || r.scissor_height > height - r.top)
         throw Error{"unsupported_scissor", offset};
+}
+
+// Reject invalid encoder arguments even when called with a hand-built state.
+inline void validate_raster(const RasterState& r, Word width, Word height, std::size_t offset,
+                            FramePolicy policy = FramePolicy::profiled) {
+    if (static_cast<unsigned>(r.blend) >= blend_mode_count)
+        throw Error{"unsupported_blend", offset};
+    validate_primitive_list(r.topology, r.vertex_count, r.first_vertex, offset, policy);
+    validate_raster_bounds(r,width,height,offset);
 }
 
 // GFX10.3 PA_CL_VPORT_*, PA_SC_VPORT_SCISSOR_0_*, CB_BLEND0_CONTROL

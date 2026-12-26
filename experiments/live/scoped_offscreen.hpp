@@ -23,7 +23,8 @@ inline bool offscreen_indexed(std::span<const uint32_t> words) {
         // A clear and its offscreen draws can share the display command
         // buffer. Leave draw-then-dispatch compatibility batches alone.
         if (header == 0xc0021018) return words.size() >= 4 && dispatch && draw;
-        if (header == 0xc0033500) draw = true;
+        if (header == 0xc0033500 || (header == 0xc0002f00 &&
+            gpu::decode_queue_draw_packet(words))) draw = true;
         if (header == 0xc0031500 && !draw) dispatch = true;
         const size_t size = header == 0x80000000 ? 1 : 2 + ((header >> 16) & 0x3fff);
         if (size > words.size()) return false;
@@ -96,6 +97,40 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     const auto plan = gpu::plan_indexed_segments({capture.commands.words,memory},capture.commands.address);
     if (direct && (!plan.flip || plan.segments.size() != 1))
         throw std::runtime_error("invalid_scoped_indexed_chain");
+    if (plan.existing_display) {
+        video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
+        const auto address = gpu::indexed_display_address(capture,plan,display);
+        if (!extended || !std::filesystem::is_directory(path))
+            throw std::runtime_error("missing_indexed_stream_pack");
+        const auto& queue = plan.segments.front().queue;
+        if (!plan.depth_entries.empty()) history.check_depth_entry();
+        history.check_defaults(queue);
+        // Withhold the complete scanout from every shader and grid. Restore
+        // it for independent commit-time ownership and live byte checks.
+        auto it = std::ranges::find(capture.resources,address,&gpu::Resource::address);
+        const auto index = it - capture.resources.begin();
+        auto surface = std::move(*it);
+        capture.resources.erase(it);
+        const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned,&plan);
+        auto rendered = gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
+        bool changed = false;
+        gpu::IndexedPresentation request{address,display.width,display.height,{}};
+        if (display_request || varied) {
+            std::vector<uint8_t> pixels;
+            if (display_request) pixels.resize(size_t(display.width)*display.height*4);
+            changed = gpu::read_indexed_display(surface,display.width,display.height,pixels);
+            if (display_request) gpu::retain_indexed_scanout(request,pixels);
+        }
+        capture.resources.insert(capture.resources.begin()+index,std::move(surface));
+        const auto ticks = counter();
+        const auto result = commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,
+            rendered.writes,programs,descriptor,clock_ticks,&history,rendered.proofs,&display);
+        video.retire_validated_flip(plan.flip->buffer,plan.flip->argument,ticks);
+        if (display_request) *display_request = std::move(request);
+        if (varied) *varied = changed;
+        presented = true;
+        return result;
+    }
     if (plan.flip) {
         video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
         std::set<gpu::Address> programs;

@@ -425,12 +425,13 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 continue;
             }
             if (header == 0xc0002f00) {
-                const auto indices = decode_indexed_packet(input.words, p.offset);
+                const auto indices = decode_queue_draw_packet(input.words, p.offset);
                 if (!indices) throw Error{"unsupported_indexed_draw", p.offset};
                 const uint64_t vertices = uint64_t(indices->count) * indices->instances;
                 if (vertices > indexed_budget) throw Error{"index_limit", p.offset};
                 indexed_budget -= vertices;
-                write(uc, 0x243, remaining[9]);
+                // Both sequences program VGT_INDEX_TYPE immediately before the draw.
+                write(uc, 0x243, input.words[indices->draw_offset - 1]);
                 indexed->steps.emplace_back(IndexedDrawStep{*indices, current});
                 pending.reset();
                 consumed = indices->next_offset;

@@ -302,6 +302,28 @@ struct Pipeline {
 };
 }
 
+void retain_indexed_scanout(IndexedPresentation& display, std::span<const uint8_t> bgra) {
+    require(display.width && display.height && display.width <= 16384 && display.height <= 16384 &&
+            bgra.size() == size_t(display.width)*display.height*4,"invalid_indexed_scanout");
+    @autoreleasepool {
+        @try {
+            auto device = MTLCreateSystemDefaultDevice();
+            require(device.hasUnifiedMemory,"indexed_unified_memory_required");
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                width:display.width height:display.height mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead;
+            auto texture = [device newTextureWithDescriptor:desc];
+            require(texture != nil,"indexed_texture_unavailable");
+            [texture replaceRegion:MTLRegionMake2D(0,0,display.width,display.height) mipmapLevel:0
+                withBytes:bgra.data() bytesPerRow:size_t(display.width)*4];
+            retain_indexed_texture(display,display.address,texture);
+        } @catch (NSException*) {
+            throw std::runtime_error("indexed_metal_exception");
+        }
+    }
+}
+
 std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
                                           std::span<const ScopedIndexedDraw> draws,
                                           IndexedPresentation* display) {

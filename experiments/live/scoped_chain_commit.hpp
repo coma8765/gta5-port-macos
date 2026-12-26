@@ -57,6 +57,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
             return std::holds_alternative<gpu::GridStep>(step);
         });
     require(writes.size() == (direct ? 2 : 3) && checked.segments.size() == plan.segments.size() &&
+            !checked.existing_display && !plan.existing_display &&
             checked.wait && plan.wait && checked.flip && plan.flip &&
             (direct || checked.before_flip) && bool(checked.before_flip) == bool(plan.before_flip) &&
             checked.draws >= (direct ? 1u : 2u) && checked.draws == plan.draws);
@@ -89,7 +90,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
                 require(gpu::register_value(lhs,reg) == gpu::register_value(rhs,reg));
     };
     auto packet = [](const auto& p) {
-        return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances);
+        return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances,p.automatic);
     };
     auto sync = [](const auto& s) {
         return std::tie(s.kind,s.offset,s.length,s.address,s.value,s.mask,s.timestamp,s.interrupt);
@@ -169,7 +170,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
             } else {
                 const auto& draw = std::get<gpu::IndexedDrawStep>(step);
                 const auto& expected = std::get<gpu::IndexedDrawStep>(supplied);
-                require((direct || color) && packet(draw.indices) == packet(expected.indices));
+                require(!draw.indices.automatic && (direct || color) && packet(draw.indices) == packet(expected.indices));
                 same_state(draw.registers,expected.registers);
                 inputs.push_back({draw.indices.address,size_t(draw.indices.bytes)});
                 const auto target = gpu::indexed_tiled_bgra_target_from_cx([&](Word reg) {

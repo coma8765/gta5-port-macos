@@ -344,6 +344,65 @@ void indexed_buffer_acquire() {
     throw std::runtime_error("buffer flush leaked across indexed segments");
 }
 
+void automatic_draws() {
+    constexpr std::array<Word,8> automatic{
+        0xc0002f00, 3, 0xc0017a00, 0x20000243, 0x400, 0xc0012d00, 7, 2};
+    check(!decode_indexed_packet(automatic) && !decode_queue_draw_packet(automatic,SIZE_MAX));
+    for (size_t n=0; n<automatic.size(); ++n)
+        check(!decode_queue_draw_packet(std::span(automatic).first(n)));
+    for (size_t i=0; i<automatic.size(); ++i) {
+        auto invalid = automatic;
+        if (i == 1 || i == 6) invalid[i] = 0;
+        else invalid[i] ^= 2;
+        check(!decode_queue_draw_packet(invalid));
+    }
+
+    constexpr Address commands = 0x100000;
+    constexpr auto indexed = packet(0x200000,0x401,12,0,9);
+    std::vector<Word> words(indexed.begin(),indexed.end());
+    words.insert(words.end(),automatic.begin(),automatic.end());
+    words.insert(words.end(),{0xc0031500,1,2,3,0x41});
+    words.insert(words.end(),indexed.begin(),indexed.end());
+    CommandReducer reducer;
+    const auto queue = reducer.reduce_indexed({words,{}},commands);
+    check(queue.steps.size() == 4);
+    const auto& first = std::get<IndexedDrawStep>(queue.steps[0]);
+    const auto& middle = std::get<IndexedDrawStep>(queue.steps[1]);
+    const auto& grid = std::get<GridStep>(queue.steps[2]);
+    const auto& last = std::get<IndexedDrawStep>(queue.steps[3]);
+    const auto& p = middle.indices;
+    check(p.automatic && p.count == 7 && p.instances == 3 && p.draw_offset == 20 &&
+          p.next_offset == 23 && !p.base && !p.address && !p.bytes &&
+          !p.capacity && !p.first && !p.width);
+    check(!first.indices.automatic && !last.indices.automatic && last.indices.draw_offset == 38);
+    check(register_value(first.registers,0xc243) == 0x401 &&
+          register_value(middle.registers,0xc243) == 0x400 && grid.offset == p.next_offset &&
+          register_value(grid.registers,0xc243) == 0x400 && register_value(last.registers,0xc243) == 0x401);
+
+    const auto saved = reducer.register_state();
+    auto reject = [&](Word instances, Word count, Word control, std::string_view reason) {
+        auto bad = automatic;
+        bad[1] = instances;
+        bad[6] = count;
+        bad[7] = control;
+        std::vector<Word> pair(automatic.begin(),automatic.end());
+        pair.insert(pair.end(),bad.begin(),bad.end());
+        try { (void)reducer.reduce_indexed({pair,{}},commands); }
+        catch (const Error& e) {
+            check(reason == e.reason && e.offset == automatic.size() && reducer.register_state() == saved);
+            return;
+        }
+        throw std::runtime_error("accepted invalid automatic draw");
+    };
+    reject(1,3,0,"unsupported_indexed_draw");
+    reject(UINT32_MAX,UINT32_MAX,2,"index_limit");
+    reject(2,generic_vertex_budget/2,2,"index_limit");
+    auto other = automatic;
+    other[4] = 0x401;
+    const auto plan = plan_indexed_segments({other,{}},commands);
+    check(plan.draws == 1 && register_value(plan.final_state,0xc243) == 0x401);
+}
+
 void indexed_queue() {
     constexpr Address commands = 0x100000;
     const auto small = packet(0x200000, 0x400, 9, 3, 6);
@@ -431,6 +490,7 @@ int main() {
     selected_indices();
     graphics_user_banks();
     indexed_buffer_acquire();
+    automatic_draws();
     indexed_queue();
     indexed_segments();
     constexpr Address limit = Address{1} << 48;

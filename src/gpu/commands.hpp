@@ -50,7 +50,7 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTa
 enum class CommandKind { draw, dispatch };
 
 // VGT_PRIMITIVE_TYPE values in the observed UC bank.
-enum class PrimitiveTopology : Word { line_list = 2, triangle_list = 4 };
+enum class PrimitiveTopology : Word { line_list = 2, triangle_list = 4, triangle_strip = 6 };
 
 // Packet 0x64 table offset 0x24a in the UC register bank.
 inline constexpr Word vertex_base_register = 0xc24a;

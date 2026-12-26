@@ -1,8 +1,31 @@
 #pragma once
 #include "indexed_chain.hpp"
 #include "offline_display.hpp"
+#include "gpu/guest_surface_write.hpp"
 
 namespace ps5::gpu {
+// Scanout reads only active BGRA pixels. Tile padding and alpha do not
+// count as evidence of a varied frame. No display bytes are modified.
+inline bool read_indexed_display(const Resource& source, Word width, Word height,
+                                 std::span<uint8_t> linear = {}) {
+    const auto surface = rgba_tiles(source.address,width,height);
+    if (source.bytes.size() != surface.size ||
+        (!linear.empty() && linear.size() != size_t(width)*height*4))
+        throw Error{"indexed_display_extent",0,source.address,source.bytes.size()};
+    const auto* first = source.bytes.data();
+    bool varied = false;
+    for (Word y=0; y<height; ++y)
+        for (Word x=0; x<width; ++x) {
+            const auto* pixel = first + guest_surface_offset(surface,x,y);
+            if (!varied && std::memcmp(first,pixel,3)) {
+                varied = true;
+                if (linear.empty()) return true;
+            }
+            if (!linear.empty()) std::memcpy(linear.data()+(size_t(y)*width+x)*4,pixel,4);
+        }
+    return varied;
+}
+
 // A registered address alone is insufficient. Verify the complete tiled
 // extent and prohibit any access to the other display allocation.
 inline Address indexed_display_address(const SubmissionCapture& capture,
@@ -37,6 +60,7 @@ inline Address indexed_display_address(const SubmissionCapture& capture,
         else exclude(r.address,r.bytes.size());
     }
     if (!found) throw Error{"missing_indexed_display",0,selected,bytes};
+    plan.check_guard_write(selected,bytes,plan.flip->offset);
     return selected;
 }
 }

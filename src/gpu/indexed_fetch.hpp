@@ -14,7 +14,8 @@ struct IndexedFetchLayout {
 
 // Called only on a relocated, registered primitive image. Keep the compact
 // layout by value because subsequent snapshot reads may coalesce its storage.
-inline std::optional<IndexedFetchLayout> indexed_fetch_layout(Address address, std::span<const uint8_t> h) {
+inline std::optional<IndexedFetchLayout> indexed_fetch_layout(Address address, std::span<const uint8_t> h,
+                                                              bool automatic = false) {
     constexpr Address limit = Address{1} << 48;
     if (!address || address % 8 || h.size() < 96 || h.size() > 65536 ||
         address > limit - h.size() || h[90] != 2) return {};
@@ -34,6 +35,12 @@ inline std::optional<IndexedFetchLayout> indexed_fetch_layout(Address address, s
     const auto direct = read(user,8) - address;
     if (!inside(direct,22,2)) return {};
     IndexedFetchLayout result{Word(read(direct+16,2)),Word(read(direct+20,2)),{}};
+    // DecodeVertexStageInfo returns no fixed-function attributes when
+    // PtrVertexAttribDescTable is absent. For automatic draws recognize
+    // the fully unbound direct table only. The caller still has to check
+    // that the compiled shader requests no vertex attributes.
+    if (automatic && std::ranges::all_of(h.subspan(direct,22), [](uint8_t v) { return v == 0xff; }))
+        return result;
     if (result.buffers >= 31 || result.attributes >= 31) return {};
     for (size_t i = 0; i < count; ++i) {
         if (h[inputs+4*i+3] & 6) return {}; // Static table or attribute.

@@ -113,6 +113,51 @@ int main() try {
         extent(base+2176,16);
         extent(base+2240,32);
         extent(texture,65536);
+        {
+            // Independent per-vertex and per-instance streams. The vertex
+            // base selects records 1..4 while instance IDs start at zero.
+            constexpr uint32_t instances = base+1536;
+            write(attr, std::array<uint32_t,2>{0,(1u<<26)|1});
+            write(descriptors+16, std::array<uint32_t,4>{instances,8u<<16,9,0x4022c});
+            write(instances+16, uint32_t(0x47));
+            auto automatic = typed;
+            automatic.resize(automatic.size()-11); // remove index base, type and draw
+            automatic.insert(automatic.end(),{0xc0017900,0x242,6,
+                0xc0002f00,3,0xc0017a00,0x20000243,0x400,0xc0012d00,4,2});
+            inputs = make(automatic);
+            const auto out = capture_resources(*engine,mappings,inputs,registry);
+            check(out.missing.empty() && out.overflow.empty());
+            extent(stream+16,64);
+            extent(instances,24);
+            extent(texture,65536);
+            auto absent = [&](uint32_t at) {
+                check(std::ranges::find(inputs.resources,at,&gpu::Resource::address) == inputs.resources.end());
+            };
+            absent(indices+16);
+            auto truncated = automatic;
+            truncated[2] = 14; // stale last texture word
+            inputs = make(truncated);
+            capture_resources(*engine,mappings,inputs,registry);
+            absent(texture);
+            extent(stream+16,64);
+            auto oversized = automatic;
+            oversized[oversized.size()-7] = UINT32_MAX;
+            inputs = make(oversized);
+            bool limited = false;
+            try { capture_resources(*engine,mappings,inputs,registry); }
+            catch (const gpu::Error& e) { limited = std::string_view(e.reason) == "capture_index_limit"; }
+            check(limited && inputs.resources.empty());
+            for (bool standalone : {false,true}) {
+                auto bad = automatic;
+                if (standalone) bad.erase(bad.end()-8,bad.end()-3);
+                else bad.back() ^= 1;
+                inputs = make(bad);
+                capture_resources(*engine,mappings,inputs,registry);
+                absent(stream+16);
+                absent(instances);
+            }
+            write(attr, std::array<uint32_t,2>{0,0});
+        }
         // The declared indexed fetch path bounds complete PS T#s by RSRC2.
         constexpr uint32_t sampled_keys = base+0x50000;
         auto sampled = [&](uint32_t format, uint32_t control, bool dcc) {

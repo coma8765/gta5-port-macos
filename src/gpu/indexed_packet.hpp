@@ -38,6 +38,9 @@ struct IndexedPacket {
     Word capacity, first, count, width;
     uint64_t bytes;
     Word instances{1};
+    // DRAW_INDEX_AUTO consumes consecutive vertex IDs. There is no
+    // guest index allocation, element width or selected byte range.
+    bool automatic{};
 };
 
 // Decode a self-contained indexed sequence. Never borrow an index
@@ -64,5 +67,22 @@ inline constexpr std::optional<IndexedPacket> decode_indexed_packet(
         return std::nullopt;
     return IndexedPacket{at + 10, at + length, base, base + uint64_t(first) * width,
                          capacity, first, count, width, uint64_t(count) * width, p[1]};
+}
+
+// Only queue consumers support automatic draws. Callers that require a
+// guest index buffer continue to use decode_indexed_packet exclusively.
+inline constexpr std::optional<IndexedPacket> decode_queue_draw_packet(
+        std::span<const Word> words, std::size_t at = 0) noexcept {
+    if (auto indexed = decode_indexed_packet(words, at)) return indexed;
+    constexpr std::size_t length = 8;
+    if (at > words.size() || words.size() - at < length) return std::nullopt;
+    const auto p = words.subspan(at, length);
+    if (p[0] != 0xc0002f00 || !p[1] ||                       // NUM_INSTANCES
+        p[2] != 0xc0017a00 || p[3] != 0x20000243 ||           // VGT_INDEX_TYPE
+        (p[4] != 0x400 && p[4] != 0x401) ||
+        p[5] != 0xc0012d00 || !p[6] || p[7] != 2)            // DRAW_INDEX_AUTO
+        return std::nullopt;
+    return IndexedPacket{.draw_offset=at+5, .next_offset=at+length,
+                         .count=p[6], .instances=p[1], .automatic=true};
 }
 }

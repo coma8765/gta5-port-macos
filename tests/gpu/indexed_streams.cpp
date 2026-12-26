@@ -20,12 +20,16 @@ IndexedDrawStep step(Word width, Word base = 1, Word first_instance = 0) {
     const std::array<Word,4> uc{0x24a,base,0x24b,first_instance};
     const std::array<Snapshot,1> memory{{{0x70000,{reinterpret_cast<const uint8_t*>(uc.data()),sizeof(uc)}}}};
     const Word type = width == 2 ? 0x400 : 0x401;
-    const std::array<Word,35> words{
+    std::vector<Word> words{
         0xc0036400,0x70000,0,0x80000000,2,
         0xc0027600,0xc8,code>>8,0,
         0xc0097600,0x8b,16,0,0,0,0,table,0,attrs,0,
         0xc0002f00,1,0xc0012600,indices,0,0xc0001300,4,0xc0017a00,0x20000243,type,
         0xc0033500,3,1,3,0};
+    if (!width) {
+        words.resize(words.size()-15);
+        words.insert(words.end(),{0xc0002f00,5,0xc0017a00,0x20000243,0x400,0xc0012d00,3,2});
+    }
     auto queue = CommandReducer{}.reduce_indexed({words,memory},0x80000);
     return std::get<IndexedDrawStep>(queue.steps.at(0));
 }
@@ -127,6 +131,40 @@ int main() {
         f.vertex.vertex_attributes[0].guest_descriptor[2] = 5;
         f.capture.resources[8].bytes.resize(20, 7);
     };
+    // Automatic packets need vertex and instance streams, no index memory.
+    auto automatic = [&](Fixture& f) {
+        multi(f);
+        f.draw = step(0,2);
+        f.capture.resources.erase(f.capture.resources.begin()+2);
+    };
+    Fixture generated;
+    automatic(generated);
+    const auto consecutive = generated.resolve();
+    check(generated.draw.indices.automatic && consecutive.indices.empty() &&
+          consecutive.base == 2 && consecutive.minimum == 2 && consecutive.maximum == 4);
+    check(consecutive.streams.size() == 2 && consecutive.streams[0].prefix == 32 &&
+          consecutive.streams[0].bytes.size() == 44 && consecutive.streams[1].bytes.size() == 20);
+    reject([&](Fixture& f) { automatic(f); f.draw.indices.address = indices; });
+    reject([&](Fixture& f) { automatic(f); f.draw.indices.width = 4; });
+    reject([&](Fixture& f) { automatic(f); f.draw.indices.count = 4; });
+    reject([&](Fixture& f) { automatic(f); f.draw = step(0,2,1); });
+    reject([&](Fixture& f) { automatic(f); f.capture.resources.back().bytes.pop_back(); }, "missing_range");
+    // Fully unbound direct offsets permit a shader driven only by IDs.
+    // Both the relocated header and reflection must agree about the absence.
+    auto no_tables = [&](Fixture& f) {
+        automatic(f);
+        f.capture.resources.resize(2);
+        std::fill_n(f.capture.resources.front().bytes.begin()+152,22,0xff);
+        f.vertex.vertex_attributes.clear();
+    };
+    Fixture ids;
+    no_tables(ids);
+    const auto id_only = ids.resolve();
+    check(id_only.streams.empty() && id_only.indices.empty() &&
+          id_only.base == 2 && id_only.minimum == 2 && id_only.maximum == 4);
+    reject([&](Fixture& f) { no_tables(f); f.capture.resources.front().bytes[168]=0; });
+    reject([&](Fixture& f) { no_tables(f); f.vertex.vertex_attributes.push_back({}); });
+    reject([&](Fixture& f) { no_tables(f); f.draw = step(2); });
     Fixture expanded;
     multi(expanded);
     auto out = expanded.resolve();

@@ -38,7 +38,7 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
     };
     require(p.instances && p.count <= generic_vertex_budget / p.instances);
     const auto program = bind_indexed_program(capture.resources, draw, IndexedProgramStage::primitive);
-    const auto layout = indexed_fetch_layout(program.header_address, program.header);
+    const auto layout = indexed_fetch_layout(program.header_address, program.header, p.automatic);
     require(module.stage == CompiledStage::vertex && program.entry == module.guest_entry &&
             layout && layout->semantics.size() == module.vertex_attributes.size());
     const auto users = graphics_users(draw,true);
@@ -48,14 +48,25 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         require(a && a % 4 == 0 && a < (Address{1} << 48));
         return a;
     };
-    const auto descriptors = pointer(layout->buffers), attrs = pointer(layout->attributes);
     const auto base = register_value(draw.registers,0xc24a);
-    require(base && *base <= INT32_MAX && !register_value(draw.registers,0xc24b).value_or(0) &&
-            (p.width == 2 || p.width == 4) && p.count && p.bytes == Address(p.width)*p.count);
-    const auto raw = resource_range(p.address,p.bytes,memory);
-    const auto effective = effective_indices(raw,p.width,*base);
-    const auto [lo, hi] = std::minmax_element(effective.begin(),effective.end());
-    IndexedStreams out{*base,*lo,*hi,raw,{}};
+    require(base && *base <= INT32_MAX && !register_value(draw.registers,0xc24b).value_or(0) && p.count);
+    IndexedStreams out{*base,*base,*base,{},{}};
+    if (p.automatic) {
+        // DRAW_INDEX_AUTO uses vertexStart and count directly. Keep the
+        // original vertex IDs without allocating an identity index buffer.
+        require(!p.address && !p.base && !p.first && !p.capacity && !p.width && !p.bytes &&
+                generic_draw_range(p.count,*base));
+        out.maximum = *base + p.count - 1;
+    } else {
+        require((p.width == 2 || p.width == 4) && p.bytes == Address(p.width)*p.count);
+        out.indices = resource_range(p.address,p.bytes,memory);
+        const auto effective = effective_indices(out.indices,p.width,*base);
+        const auto [lo,hi] = std::minmax_element(effective.begin(),effective.end());
+        out.minimum = *lo;
+        out.maximum = *hi;
+    }
+    if (layout->semantics.empty()) return out;
+    const auto descriptors = pointer(layout->buffers), attrs = pointer(layout->attributes);
     Word used = 0;
     size_t budget = 16u << 20;
     for (auto semantic : layout->semantics) {
@@ -77,7 +88,7 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         const bool instance = (attr >> 26) & 1;
         const auto records = indexed_instance_records(p.instances,d[2],d[3],offset);
         require(!instance || records);
-        const Word first = instance ? 0 : *lo, last = instance ? records - 1 : *hi;
+        const Word first = instance ? 0 : out.minimum, last = instance ? records - 1 : out.maximum;
         const Address start = d[0] | (Address(d[1]&65535)<<32);
         Word components{}, element_bytes = 4;
         switch (d[3]) {

@@ -83,6 +83,28 @@ void rg16_mask() {
 int main() {
     rg16_mask();
     {
+        auto shape = context(256,false);
+        shape[0x2d5] = 0x2010;
+        auto strip = draw(shape,6);
+        reject(strip,"unsupported_topology"); // No indexed primitive restart contract.
+        strip.indices = {.draw_offset=20,.next_offset=23,.count=4,.instances=5,.automatic=true};
+        const auto raster = indexed_raster(strip,256,256).raster;
+        check(raster.topology == PrimitiveTopology::triangle_strip && raster.vertex_count == 4);
+        strip.indices.count = 2;
+        reject(strip,"unsupported_draw");
+        strip.indices.count = generic_vertex_budget+1;
+        reject(strip,"unsupported_draw");
+        shape[0x2d5] |= 0x20;
+        auto geometry = draw(shape,6);
+        geometry.indices = {.draw_offset=20,.next_offset=23,.count=4,.automatic=true};
+        reject(geometry,"unsupported_indexed_mesh_route");
+        auto outside = context(512,false);
+        outside[0x2d5] = 0x2010;
+        auto clipped = draw(outside,6);
+        clipped.indices = {.draw_offset=20,.next_offset=23,.count=4,.automatic=true};
+        reject(clipped,"unsupported_viewport");
+    }
+    {
         auto half = context(256,false);
         half[0x31c] = 0x10040730;
         half[0x8e] = 7;

@@ -13,7 +13,7 @@ struct IndexedRaster {
     bool front_clockwise;
 };
 
-// Single-sample, single-color triangle lists. The reducer must start at
+// Single-sample, single-color triangles. The reducer must start at
 // queue initialization or carry all previous writes. Optional CX defaults
 // follow AnyPS5 7251c7a8 QueueState.hpp BuildInitialContextRegisters.
 inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Word height) {
@@ -27,7 +27,17 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     const auto expect = [&](Word reg, Word initial, const char* reason) {
         if (read(reg).value_or(initial) != initial) throw Error{reason, at, reg, 4};
     };
-    if (require(0xc242) != Word(PrimitiveTopology::triangle_list))
+    const auto topology = static_cast<PrimitiveTopology>(require(0xc242));
+    if (draw.indices.automatic) {
+        // Type-2 primitive binaries may still be routed to the mesh stage.
+        const auto stages = require(0xa2d5);
+        if (stages & 0x20u) throw Error{"unsupported_indexed_mesh_route",at};
+        if (!(stages & 0x2000u) || ((stages & ~0x0247a010u) && stages != 0x02002008u))
+            throw Error{"unsupported_vertex_routing",at};
+    }
+    // Automatic strips cannot contain guest primitive restart indices.
+    const bool strip = draw.indices.automatic && topology == PrimitiveTopology::triangle_strip;
+    if (!strip && topology != PrimitiveTopology::triangle_list)
         throw Error{"unsupported_topology", at};
     // Indexed offsets select index bytes, not a consecutive vertex range.
     // The vertex base is applied independently by effective_indices().
@@ -99,8 +109,12 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     }
     if (left >= right || top >= bottom) throw Error{"unsupported_scissor", at};
     RasterState raster{ox-sx, oy+sy, 2*sx, -2*sy, left, top, right-left, bottom-top,
-                       BlendMode::disabled, draw.indices.count, 0, PrimitiveTopology::triangle_list, blend};
-    validate_raster(raster, width, height, at, FramePolicy::generic);
+                       BlendMode::disabled, draw.indices.count, 0, topology, blend};
+    if (strip) {
+        if (draw.indices.count < 3 || !generic_draw_range(draw.indices.count,0))
+            throw Error{"unsupported_draw",at};
+        validate_raster_bounds(raster,width,height,at);
+    } else validate_raster(raster, width, height, at, FramePolicy::generic);
     return {raster, mask & channels, bool(mode & 2), bool(mode & 4)};
 }
 }

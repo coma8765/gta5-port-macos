@@ -183,6 +183,45 @@ int main() try {
     engine->write(batch.resources.back().address,std::array<uint8_t,1>{0});
     const auto grouped = commit(batch,draws);
     check(!grouped.acquires && !grouped.releases && snapshot()[size] == 0x39);
+
+    // The flip can select a previously materialized, immutable surface.
+    constexpr uint32_t screen = base + 2*size;
+    engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(uint64_t(screen)));
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=size,.rdx=0x32,.rcx=0x10,.r8=2*size},all,all));
+    const gpu::OfflineDisplay display{1,9,7,{screen,screen+size},0,0,0};
+    batch.resources[2].bytes = writes.front().bytes;
+    writes.front().bytes.front() = 0x57;
+    batch.resources.push_back({label,{timestamp.begin(),timestamp.end()}});
+    batch.resources.push_back({screen,std::vector<uint8_t>(size)});
+    auto& surface = batch.resources.back();
+    std::vector<uint8_t> linear(9*7*4);
+    surface.bytes.back() = 255;
+    surface.bytes[3] = 128;
+    check(!gpu::read_indexed_display(surface,9,7,linear) && linear[3] == 128);
+    surface.bytes[gpu::guest_surface_offset(gpu::rgba_tiles(screen,9,7),8,6)] = 52;
+    check(gpu::read_indexed_display(surface,9,7,linear) && linear[linear.size()-4] == 52);
+    commands.insert(commands.end(),{0xc0021018,1,0,0,0xc004105c,1,0,1,13,0,
+        0xc0064900,0x528,0x42000000,label,0,9,0,0});
+    engine->write(base,{reinterpret_cast<const uint8_t*>(commands.data()),commands.size()*4});
+    memory.clear();
+    for (const auto& r : batch.resources) memory.push_back({r.address,r.bytes});
+    auto plan = gpu::plan_indexed_segments({commands,memory},base);
+    check(plan.existing_display && plan.flip->argument == 13);
+    auto scanout = [&] {
+        return commit_scoped_offscreen(*engine,mappings,vm,regs,batch,plan.segments[0].queue,
+            writes,programs,descriptor,[]{return uint64_t{0};},nullptr,{},&display);
+    };
+    const auto before = snapshot();
+    try { (void)scanout(); check(false); }
+    catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "stale_scoped_offscreen_snapshot" && snapshot() == before);
+    }
+    engine->write(screen,surface.bytes);
+    auto retired = scanout();
+    check(retired.interrupt && retired.releases == 1 && snapshot()[size] == 0x57);
+    auto readback = surface.bytes;
+    engine->read(screen,readback);
+    check(readback == surface.bytes);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

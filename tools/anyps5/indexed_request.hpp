@@ -25,6 +25,14 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
                                      const IndexedSelection& draw, std::span<const ps5::gpu::Snapshot> memory) {
     // AnyPS5 7251c7a8 ShaderInputState.cpp::DecodeVertexStageInfo. Each
     // semantic can modify the format and byte offset of the same raw V#.
+    ShaderVertexStageInfo info{};
+    info.paClVsOutCntl = require_context(draw, 0x207);
+    if (draw.step.indices.automatic) {
+        const auto layout = ps5::gpu::indexed_fetch_layout(programs.vertex.header,
+            programs.vertex.header_resource->bytes, true);
+        if (!layout) throw std::runtime_error("invalid_automatic_vertex_layout");
+        if (layout->semantics.empty()) return info;
+    }
     const auto tables = vertex_tables(programs.vertex, programs.vertex_users);
     auto address = [](Address base, Address bytes) {
         if (!base || base % 4) throw std::runtime_error("invalid_vertex_table");
@@ -32,11 +40,9 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
     };
     address(tables.attrib_table, 4);
     address(tables.buffer_table, 16);
-    ShaderVertexStageInfo info{};
     info.fetchEmbedded = true;
     info.fetchAttribReg = tables.attrib_reg;
     info.fetchBufferReg = tables.buffer_reg;
-    info.paClVsOutCntl = require_context(draw, 0x207);
     for (const auto& semantic : tables.semantics) {
         if (semantic.static_vb_index || semantic.static_attribute)
             throw std::runtime_error("unsupported_static_vertex_attribute");
@@ -247,13 +253,24 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         const auto& packet = draw->indices;
         auto reg = [&](Word key) { return ps5::gpu::register_value(draw->registers, key); };
         const auto base = reg(0xc24a);
-        if (!base || *base > INT32_MAX || reg(0xc242) != 4u || reg(0xc24b).value_or(0u) || packet.count % 3)
+        const bool strip = packet.automatic && reg(0xc242) == 6u;
+        if (!base || *base > INT32_MAX || reg(0xc24b).value_or(0u) ||
+            (strip ? packet.count < 3 : (reg(0xc242) != 4u || packet.count % 3)))
             throw std::runtime_error("unsupported_indexed_draw_state");
-        const auto raw = ps5::gpu::resource_range(packet.address, packet.bytes, snapshots);
-        const auto indices = ps5::gpu::effective_indices(raw, packet.width, *base);
-        const auto [minimum, maximum] = std::minmax_element(indices.begin(), indices.end());
-        const IndexedSelection selected{*draw, *base, *minimum, *maximum,
+        Word minimum = *base, maximum = *base + packet.count - 1;
+        if (!packet.automatic) {
+            const auto raw = ps5::gpu::resource_range(packet.address, packet.bytes, snapshots);
+            const auto indices = ps5::gpu::effective_indices(raw, packet.width, *base);
+            const auto bounds = std::minmax_element(indices.begin(), indices.end());
+            minimum = *bounds.first;
+            maximum = *bounds.second;
+        }
+        const IndexedSelection selected{*draw, *base, minimum, maximum,
                                         ranges_path ? std::optional{segment.address} : std::nullopt, ordinal};
+        // State.cpp routes GS_EN through a mesh program even when the
+        // primitive header has type 2. Never emit a plain vertex pair for it.
+        if (packet.automatic && (require_context(selected,0x2d5u) & 0x20u))
+            throw std::runtime_error("unsupported_indexed_mesh_route");
         validate_vertex_route(selected);
         const auto vs = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::primitive);
         const auto ps = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::pixel);
@@ -289,6 +306,8 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             }
         };
         const auto vertex_result = compile({pair.linked[0].binary, vc, Target(), {0u, 0u, 0u, 124u}, vg, false});
+        if (packet.automatic && vertex_result.vertexAttributes.size() != vertex.resourcesNum)
+            throw std::runtime_error("automatic_vertex_attribute_mismatch");
         // AnyPS5 Driver::FoldDrawOffsets can change the selected records
         // after recompilation. Only publish if the proved ranges still apply.
         for (const auto sgpr : {vertex_result.vertexOffsetSgpr, vertex_result.instanceOffsetSgpr}) {

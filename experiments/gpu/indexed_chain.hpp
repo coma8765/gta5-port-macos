@@ -11,7 +11,7 @@ namespace ps5::gpu {
 // The caller owns display registration, label effects and atomic retirement.
 inline IndexedExecution execute_indexed_chain(const SubmissionCapture& capture,
         const IndexedSegments& plan, Address display_address, auto&& render) {
-    if (!plan.wait || !plan.flip || !display_address || plan.segments.empty() ||
+    if (plan.existing_display || !plan.wait || !plan.flip || !display_address || plan.segments.empty() ||
         plan.segments.front().address != capture.commands.address ||
         plan.segments.front().words != capture.commands.words.size())
         throw Error{"invalid_indexed_display_chain",0};
@@ -48,6 +48,7 @@ inline IndexedExecution execute_indexed_chain(const SubmissionCapture& capture,
         for (const auto& step : segment.queue.steps) {
             if (const auto* draw = std::get_if<IndexedDrawStep>(&step)) {
                 const auto& packet = draw->indices;
+                if (packet.automatic) throw Error{"unsupported_chain_draw",packet.draw_offset};
                 if (command_alias(packet.address,packet.bytes))
                     throw Error{"indexed_index_alias",packet.draw_offset};
                 indices.push_back({packet.address,packet.bytes});

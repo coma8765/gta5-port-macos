@@ -4,6 +4,8 @@
 #include "gpu/shader/indexed_program.hpp"
 #include "gpu/shader/depth_export.hpp"
 #include "scoped_history.hpp"
+#include "scoped_offscreen_programs.hpp"
+#include "../gpu/indexed_display.hpp"
 
 #include "../gpu/indexed_attachment.hpp"
 #include "../gpu/indexed_grid.hpp"
@@ -20,7 +22,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         const gpu::SubmissionCapture& capture, const gpu::IndexedQueue& queue,
         std::span<const gpu::Resource> writes, const std::set<gpu::Address>& programs,
         uint64_t descriptor, auto&& clock_ticks, const ScopedRegisterHistory* history = nullptr,
-        std::span<const gpu::IndexedGridProof> proofs = {}) {
+        std::span<const gpu::IndexedGridProof> proofs = {},
+        const gpu::OfflineDisplay* scanout = nullptr) {
     using gpu::Address;
     using gpu::Word;
     auto require = [](bool ok) {
@@ -55,16 +58,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     }
     const gpu::Submission input{capture.commands.words, memory};
     const auto reduced = gpu::plan_indexed_segments(input, capture.commands.address);
-    require(!reduced.flip && reduced.segments.size() == 1);
+    require(reduced.segments.size() == 1 && (scanout ? reduced.existing_display : !reduced.flip));
     if (!reduced.depth_entries.empty()) {
         require(history);
-        history->check_depth_entry();
-        for (const auto& [offset,state] : reduced.depth_entries) {
-            const auto bound = gpu::bind_indexed_program(capture.resources,gpu::IndexedProgramStage::primitive,
-                *gpu::register_value(state,0x2cc8),*gpu::register_value(state,0x2cc9),offset);
-            require(programs.contains(bound.header_address) && programs.contains(bound.code_address));
-            gpu::require_depth_exports(bound.instructions(),offset);
-        }
+        check_scoped_depth_programs(capture,reduced,programs,*history);
     }
     const auto& checked = reduced.segments.front().queue;
     require(checked.steps.size() == queue.steps.size());
@@ -90,7 +87,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 require(gpu::register_value(left, reg) == gpu::register_value(right, reg));
     };
     auto packet_fields = [](const gpu::IndexedPacket& p) {
-        return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances);
+        return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances,p.automatic);
     };
     auto verify_grid = [&](const gpu::GridStep& grid, size_t index) {
         const auto* other = std::get_if<gpu::GridStep>(&queue.steps[index]);
@@ -240,6 +237,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(a-range->first < range->second && n <= range->second-(a-range->first) &&
                 !labels.contains(range->first) && !outputs.contains(range->first));
     };
+    if (scanout) {
+        const auto address = gpu::indexed_display_address(capture,reduced,*scanout);
+        immutable(address,scanout->allocation_size());
+    }
     for (const auto& r : reduced.guard_inputs) immutable(r.address,r.bytes);
     // Even across acquires, EUD and specialized constants used to compile
     // the shader must stay unchanged for the entire queue.
@@ -248,6 +249,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         if (!packet.pairs.empty()) immutable(packet.address, packet.pairs.size()*4);
     for (const auto& step : checked.steps)
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
+            if (draw->indices.automatic) continue;
             gpu::resource_range(draw->indices.address, draw->indices.bytes, memory);
             immutable(draw->indices.address, draw->indices.bytes);
         }

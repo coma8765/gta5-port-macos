@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 
 namespace ps5::gpu {
@@ -20,4 +21,6 @@ struct IndexedPresentation {
         texture = std::move(lease);
     }
 };
+
+void retain_indexed_scanout(IndexedPresentation&, std::span<const uint8_t> bgra);
 }

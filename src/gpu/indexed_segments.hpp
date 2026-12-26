@@ -23,6 +23,9 @@ struct IndexedSegments {
     std::optional<RenderingWaitRequest> wait;
     std::optional<FlipRequest> flip;
     size_t draws{};
+    // All rendering precedes the wait. Scan out existing registered bytes
+    // only after the earlier offscreen work and labels retire.
+    bool existing_display{};
     // Only permitted immediately before a flip. Execution still has to
     // sample this predicate and handle its child before presenting.
     std::optional<PredicatedJump> before_flip;
@@ -109,6 +112,28 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
                 i += sync;
                 continue;
             }
+            // A graphics WAIT_REG_MEM64 equality tag may read a completed
+            // earlier queue's label. Require the entire canonical wrapper
+            // and a satisfied, immutable snapshot. Never spin or signal it.
+            if (h == 0xc0027904 && words.size()-i >= 16 && words[i+4] == 0xc0079300) {
+                flush(i);
+                const auto w = words.subspan(i,16);
+                const Address label = w[6] | (Address(w[7])<<32);
+                const Address reference = w[8] | (Address(w[9])<<32);
+                if (total || plan.wait || w[1] != 0x342 || w[7] > 65535 ||
+                    w[2] != (0xc8020000u | w[7]) || w[3] != w[6] || !label || label%8 ||
+                    w[5] != 0x113 || w[10] != UINT32_MAX || w[11] != UINT32_MAX ||
+                    w[12] != 0x19 || w[13] != 0xc0017904 || w[14] != 0x342 ||
+                    w[15] != 0xc8000000 || plan.guard_inputs.size() >= 128)
+                    throw Error{"unsupported_indexed_wait",i};
+                const auto value = protect(label,8);
+                uint64_t observed;
+                std::memcpy(&observed,value.data(),sizeof(observed));
+                if (observed != reference) throw Error{"unsatisfied_indexed_wait",i,label,8};
+                segment.queue.steps.emplace_back(SyncStep{SyncStep::wait,i,16,label,reference,UINT64_MAX});
+                start = i += 16;
+                continue;
+            }
             if (h == 0xc00c3f00) {
                 const auto target = decode_conditional_indirect(words.subspan(i,n));
                 if (!target) throw Error{"unsupported_indexed_branch",total+i};
@@ -141,8 +166,10 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
                     call_words += jump.count;
                     const auto predicate = protect(jump.predicate,8);
                     if (std::ranges::any_of(predicate, [](auto b) { return b != 0; })) {
-                        if (register_value(reducer.register_state(),0x2c08) ||
-                            register_value(reducer.register_state(),0x2c09))
+                        // The child's push-clear disables pixel execution. Any
+                        // local PS binding must still be complete and verified.
+                        if (register_value(reducer.register_state(),0x2c08).has_value() !=
+                            register_value(reducer.register_state(),0x2c09).has_value())
                             throw Error{"unproven_depth_shader_state",i};
                         const auto bytes = protect(jump.child,jump.count*4);
                         std::vector<Word> body(jump.count);
@@ -165,9 +192,21 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
                 continue;
             } else if (h == 0xc004105c) {
                 flush(i);
-                if (!plan.wait || plan.draws == before_wait || words[i+1] != plan.wait->handle ||
+                if (!plan.wait || !plan.draws || words[i+1] != plan.wait->handle ||
                     words[i+2] != plan.wait->index || words[i+3] != 1)
                     throw Error{"invalid_indexed_flip",total+i};
+                if (plan.draws == before_wait) {
+                    if (total || std::ranges::any_of(segment.queue.steps,[&](const auto& step) {
+                        auto grid = std::get_if<GridStep>(&step);
+                        return grid && grid->offset >= plan.wait->offset;
+                    })) throw Error{"invalid_indexed_flip",total+i};
+                    plan.existing_display = true;
+                    if (plan.before_flip) {
+                        const auto predicate = protect(plan.before_flip->predicate,8);
+                        if (std::ranges::any_of(predicate, [](auto b) { return b != 0; }))
+                            throw Error{"unsupported_indexed_predicate",total+i};
+                    }
+                }
                 plan.flip = FlipRequest{total+i,words[i+1],words[i+2],words[i+3],
                                         words[i+4] | (Address(words[i+5])<<32)};
             } else {
@@ -199,7 +238,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
             if (overlaps(address,size,segment.address,segment.words*4))
                 throw Error{"sync_table_alias",segment.offset,address,size};
     if (!plan.guard_inputs.empty()) {
-        if (plan.wait || plan.flip || plan.segments.size() != 1)
+        if ((plan.flip && !plan.existing_display) || plan.segments.size() != 1)
             throw Error{"unsupported_indexed_predicate",0};
         for (const auto& step : plan.segments.front().queue.steps)
             if (auto sync = std::get_if<SyncStep>(&step);
