@@ -497,6 +497,28 @@ void extended_sampling() {
     sites.back()[0] += 8;
     reject(full,draw,memory,"invalid_indexed_sampler_layout",&layout,sites);
 
+    // Extended sampler banks can use all Metal slots. The plain direct
+    // path still has only the stage's user words.
+    std::array<std::array<Word,4>,16> extended{};
+    for (size_t i = 0; i < extended.size(); ++i) {
+        extended[i] = derived.front();
+        extended[i][0] += i;
+    }
+    for (Word count : {9u,16u}) {
+        auto many = module;
+        auto& bank = many.bindings.back();
+        bank.count = count;
+        bank.guest_descriptor.clear();
+        for (const auto& sampler : std::span(extended).first(count))
+            bank.guest_descriptor.insert(bank.guest_descriptor.end(),sampler.begin(),sampler.end());
+        many.bindings[2].image_samplers[1] = (1u << count)-1;
+        auto proof = std::span(extended).first(count);
+        check(std::ranges::equal(resolve_indexed_stage_resources(many,draw,memory,&layout,proof).samplers,proof));
+        reject(many,draw,memory,"indexed_descriptor_mismatch",&layout,proof.first(count-1));
+        bank.count = 17;
+        reject(many,draw,memory,"invalid_indexed_binding_count",&layout,proof);
+    }
+
     auto invalid = [&](auto change, std::string_view reason) {
         auto m = module;
         auto l = layout;

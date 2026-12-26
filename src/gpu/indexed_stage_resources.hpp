@@ -11,6 +11,9 @@
 #include <utility>
 
 namespace ps5::gpu {
+// Metal permits sixteen sampler slots per stage, including EUD and shader constants.
+inline constexpr size_t indexed_sampler_limit = 16;
+
 // Buffer views borrow the validated snapshots in descriptor-array order.
 // Texture storage, sampler interpretation and visibility across preceding
 // writes are checked separately by the owner of the ordered render pass.
@@ -53,7 +56,9 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     const CompiledBinding *storage = nullptr, *images = nullptr, *array_image = nullptr, *samplers = nullptr;
     const CompiledBinding *volume_images = nullptr, *shader_data = nullptr;
     for (const auto& b : module.bindings) {
-        require(!b.descriptor_set && b.count && b.count <= (layout ? 8 : users.words.size() / 4),
+        const size_t limit = b.role == CompiledBindingRole::guest_samplers && layout
+            ? indexed_sampler_limit : layout ? 8 : users.words.size() / 4;
+        require(!b.descriptor_set && b.count && b.count <= limit,
                 "invalid_indexed_binding_count");
         if (b.role == CompiledBindingRole::guest_buffers) {
             require(!storage && b.kind == CompiledBindingKind::storage_buffer &&
@@ -106,7 +111,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     }
     // ResourceTracker::AddSampler reuses a source across sample sites.
     // Equal constants prove one reflected sampler, even if used repeatedly.
-    std::array<std::array<Word,4>,8> derived{};
+    std::array<std::array<Word,4>,indexed_sampler_limit> derived{};
     size_t derived_count = 0;
     for (const auto& value : derived_samplers) {
         const auto end = derived.begin() + derived_count;

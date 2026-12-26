@@ -2997,7 +2997,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                     if (std::exchange(used_textures[index+i],true)) fail("indexed_texture_overlap");
                 image_base[image_group(slot)] = index;
             } else {
-                if (index >= 16 || it->count > 16-index) fail("indexed_sampler_slot");
+                if (index >= indexed_sampler_limit || it->count > indexed_sampler_limit-index) fail("indexed_sampler_slot");
                 result.sampler_base = index;
             }
         }
@@ -3288,7 +3288,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)
                     fail("indexed_vertex_bounds_mismatch");
             if (fetch.streams.size() > 16 || ps.resources.images.size() != ps.texture_slots.size() ||
-                ps.resources.samplers.size() > 8)
+                ps.resources.samplers.size() > indexed_sampler_limit)
                 fail("indexed_resource_count");
             std::optional<std::array<IndexedRaster,2>> pair_state;
             if (dual) pair_state = indexed_dual_raster(draw,indexed_dual_targets(draw,current));
@@ -3296,7 +3296,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 dual ? pair_state->front() : indexed_raster(draw,surface->width,surface->height);
             std::vector<id<MTLTexture>> textures;
             std::vector<id<MTLSamplerState>> samplers;
-            std::array<std::optional<bool>,8> mip_usage{};
+            std::array<std::optional<bool>,indexed_sampler_limit> mip_usage{};
             for (size_t i=0; i<ps.resources.images.size(); ++i) {
                 bool mipmapped = false;
                 if (!ps.input.image_active.empty() && !ps.input.image_active[i]) {
