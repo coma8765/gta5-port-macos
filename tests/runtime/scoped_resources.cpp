@@ -766,6 +766,8 @@ int main() try {
     storage(22, 0xd1800204, 2, 131072);
     storage(11, 0xa0900004, 32, 65536);
     storage(11, 0xa0900004, 33, 131072);
+    storage(13, 0xa0900204, 33, 131072);
+    storage(13, 0xa1b00204, 33, 33*65536);
     storage(181, 0xd0900fac, 2, 131072);
     storage(60, 0xa1b00fac, 2, 131072);
     storage(60, 0xa0000fac, 16, 4096);

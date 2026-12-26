@@ -21,6 +21,7 @@
 #include "gpu/linear_color.hpp"
 #include <string_view>
 #include "gpu/scoped_volume_layout.hpp"
+#include "gpu/indexed_r16_volume.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/vertex_range.hpp"
 #include "services/scoped_map.hpp"
@@ -354,6 +355,15 @@ class Snapshotter {
     }
 
     void storage_image(Words image) {
+        if (image[3] == 0xa1b00204) {
+            // Capture the original selectors. The normalized writable view
+            // may be bound only after the reflected shader is verified.
+            std::optional<gpu::IndexedR16Volume> volume;
+            try { volume = gpu::indexed_r16_volume(image.first<8>()); }
+            catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
+            fetch(volume->address,volume->bytes,Source::color_plane);
+            return;
+        }
         if (image[3] == 0xa1b00fac && (image[6] || image[7]))
             return float_planes(image.first<8>());
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
@@ -510,7 +520,7 @@ class Snapshotter {
     void compute_sample(std::span<const Word,8> d) {
         if (gpu::indexed_data_control(d[3])) return data_image(d);
         const Address base = (Address(d[0])<<8) | (Address(d[1]&255)<<40);
-        if (d[3]==0xd0900fac || d[3]==0xa0900204) return storage_image(d);
+        if (d[3]==0xd0900fac || d[3]==0xa0900204 || d[3]==0xa1b00204) return storage_image(d);
         if ((d[1]&~255u)==(56u<<20) && !d[2] && d[5]==0x700000 && !d[6] && !d[7]) {
             if (d[3]==0xb0100f2e && d[4]==5 && !(base%256)) fetch(base,6*256);
             if (d[3]==0xa1b00f2e && !d[4] && !(base%65536)) fetch(base,65536,Source::color_plane);
@@ -561,7 +571,7 @@ class Snapshotter {
             if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
             else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
             else if (d[3] == 0x90000fac) linear_image(d);
-            else if (d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
+            else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
             else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d.first<8>());
         }
     }
