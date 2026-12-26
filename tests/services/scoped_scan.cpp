@@ -8,7 +8,7 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_scan_test");
 }
 struct Memory final : cpu::GuestMemory {
-    std::array<uint8_t,4096> data{};
+    std::array<uint8_t,12288> data{};
     cpu::CopyResult read(uint64_t a, std::span<uint8_t> b) override {
         if (a>data.size() || b.size()>data.size()-a) return cpu::CopyResult::unmapped;
         std::memcpy(b.data(),data.data()+a,b.size());
@@ -59,9 +59,39 @@ int main() {
         check(false);
     };
     stops(fixture("7 8","%u %n"),"unsupported_scan_format");
-    stops(fixture("7 hi","%u %s"),"unsupported_scan_string");
+    check(scan("7 hi","%u %s")==2 && m.word(1120)==7 &&
+          !std::memcmp(m.data.data()+1136,"hi",3) && m.data[1139]==0xa5);
+    check(scan(" \tred\r\nfox:9 rest","%*s%s%c")==2 &&
+          !std::memcmp(m.data.data()+1120,"fox:9",6) && m.data[1136]==' ');
+    check(scan("one two three four five","%s%s%s%s%s")==5 &&
+          !std::memcmp(m.data.data()+1184,"five",5) && m.data[1189]==0xa5);
+    check(scan(" \t\r\n","%s")==UINT32_MAX && m.data[1120]==0xa5);
+    check(scan("only","%s%s")==1 && !std::memcmp(m.data.data()+1120,"only",5) && m.data[1136]==0xa5);
+    stops(fixture("ok 7","%s %n"),"unsupported_scan_format");
+    stops(fixture("ok x","%s %ls"),"unsupported_scan_string");
+    stops(fixture("ok x","%s %hs"),"unsupported_scan_string");
+    stops(fixture("abc","%0s"),"invalid_scan_width");
     stops(fixture("abc","%4097s"),"scan_width_limit");
     stops(fixture("18446744073709551616","%llu"),"scan_integer_overflow");
+    // Protected final destination: both earlier stores must be rolled back.
+    auto strings=fixture("left 42 right","%s%u%s");
+    strings.r8=4000;
+    stops(strings,"scan_write_denied");
+    strings.r8=m.data.size()-5; // token fits, terminating NUL does not
+    stops(strings,"scan_read_denied");
+    strings.r8=0;
+    stops(strings,"scan_read_denied");
+    strings.r8=UINT64_MAX;
+    stops(strings,"scan_read_denied");
+    // The maximum accepted input and output each fill one page including NUL.
+    auto longest=fixture("","%s");
+    longest.rdi=4096;
+    longest.rdx=8192;
+    std::memset(m.data.data()+4096,'x',4096);
+    stops(longest,"scan_unterminated");
+    m.data[8191]=0;
+    check(scoped_sscanf(m,longest)==1 &&
+          !std::memcmp(m.data.data()+4096,m.data.data()+8192,4096));
     auto r=fixture("11 22","%d%d");
     r.rcx=4000;
     stops(r,"scan_write_denied");
