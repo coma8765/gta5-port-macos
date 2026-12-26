@@ -335,3 +335,49 @@ return, ending at worker completion, is excluded. Encoding, commits, gaps
 between buffers, concurrent CPU work, readback and publication remain charged.
 Invalid calibration gives zero credit and invalidates the measurement. Keep
 the unadjusted intervals to assess instrumentation overhead.
+
+### Sampled non-stack window replay
+
+Use a separate Release evaluation directory with the usual checked FEX and
+native header settings. Add `-DPS5_ARM_WINDOW_REPLAY=ON -DPS5_ARM_MEMORY_STATS=OFF
+-DBUILD_TESTING=ON`. The synthetic test also works with
+`-DPS5_ARM_NATIVE_FIXTURE=ON` in place of a private header.
+
+```sh
+cmake --build "$build" --target native_window_replay_test native_memory_test native_memory_stats_test
+ctest --test-dir "$build" -R '^cpu\.native_(window_replay|memory|memory_stats)$' --output-on-failure
+```
+
+Rebuild the signed runner and repeat the same verified workload twice with
+`PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0 PS5_ARM_WINDOW_REPLAY=1`.
+Without the last switch the dispatcher allocates no replay buffer. Keep only
+the aggregate `ARM_WINDOW` lines for this analysis. Check frame counts,
+native charges, fallback and output hashes against the reference separately.
+Discard runs with route drift or rejected hits.
+
+```text
+ARM_WINDOW frame dispatches sampled stack fixed direct misses denied hits short_hits rejected batches measured operations checked_ns control_ns
+```
+
+The dispatcher samples validated calls with a fixed xorshift32 stream
+(approximately 1 in 128). All operand counts refer to sampled calls.
+Stack, fixed (including fallback) and direct attempts are excluded. Denials
+are a subset of ordinary window misses. Hits stay in order in a private
+512-record buffer cleared before any possible window refill and at dispatch
+exit. Short batches below 64 hits are excluded. Check
+`hits = short_hits + rejected + measured` and `operations = 64 * measured`.
+Report coverage and skip intervals with zero operations.
+
+Each batch checks pointer equality individually before timing. Two rounds
+per mode each repeat the batch 32 times in alternating ABBA/BAAB order.
+Both kernels load the same records and sum returned pointers. Only the
+checked kernel selects a slot and applies the original epoch, rights, width,
+extent and host offset calculation. A mismatch or invalid thread CPU clock
+interval rejects the entire batch. No payload is accessed in replay.
+
+For each run, divide summed checked and control thread nanoseconds and their
+signed difference by summed operations per mode. Report all three with
+the sampled and excluded counts. Repeated warm records, runtime widths and
+modes, and selection for long hit sequences differ from compiled gameplay.
+This measures lookup work in replay only. It cannot establish application
+speedup or whether total memory handling fits a 2% CPU budget.
