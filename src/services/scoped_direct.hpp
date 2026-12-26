@@ -138,6 +138,7 @@ public:
 
 private:
     friend class ScopedMap;
+    friend class ScopedPrt;
 
     // Only the virtual mapping owner may publish a release that intersects
     // installed guest pages. Prepare the physical split before the engine's

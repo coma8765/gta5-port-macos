@@ -316,6 +316,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
+        if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
+            throw std::runtime_error("checkpoint_amm_window");
+        services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
     };
     auto transfer = [&](bool load) {
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
@@ -707,8 +710,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             return h.dispatch_live(nid, engine, thread, r, &files, context.error_slot);
                         } else if constexpr (std::is_same_v<Provider, services::Batch3>)
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
-                        else if constexpr (std::is_same_v<Provider, services::Batch4>)
-                            return h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
+                        else if constexpr (std::is_same_v<Provider, services::Batch4>) {
+                            const auto result = h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
+                            progress.mapped_bytes = mappings.mapped_bytes();
+                            return result;
+                        }
                         else if constexpr (std::is_same_v<Provider, services::Batch5>)
                             return h.dispatch(nid, memory, r, playgo, app, pad, offline.extra_save);
                         else
@@ -1258,7 +1264,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services37-amm-pool/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services38-amm-prt/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

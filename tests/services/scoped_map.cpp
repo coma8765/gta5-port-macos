@@ -1,6 +1,8 @@
 #include "services/scoped_map.hpp"
 #include "services/scoped_query.hpp"
 #include "services/batch1.hpp"
+#include "services/batch4.hpp"
+#include "scoped_video.hpp"
 
 using namespace ps5;
 
@@ -15,8 +17,86 @@ struct MapImage {
     void operator()(auto& record) { record = {0x100000000ull, 0, size, 2, 0x10, type_override}; }
 };
 
-void check(bool ok) {
-    if (!ok) throw std::runtime_error("scoped_map_test_failed");
+void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::runtime_error("scoped_map_test_failed at " + std::to_string(line));
+}
+
+void sparse_memory(cpu::Engine& engine) {
+    using namespace services;
+    constexpr auto page = ScopedDirect::page;
+    constexpr uint64_t slot = 0x100000, buffer = slot + 128, commands = slot + 512;
+    engine.map(slot, page, 6);
+    auto& memory = engine.memory();
+    ScopedMap maps;
+    ScopedDirect direct;
+    ScopedVm vm;
+    ScopedEqueue queues;
+    ScopedAudio audio;
+    runtime::live_profile::ScopedVideo video;
+    Counter clock;
+    Batch4 batch;
+    auto call = [&](Batch4::Service op, cpu::Registers r) {
+        return batch.dispatch(Batch4::imports[op].nid, memory, r, video, engine, maps,
+                              clock, audio, queues, direct, vm);
+    };
+    check(!call(Batch4::GiveMemory, {.rsi=ScopedDirect::capacity, .rdx=2*page, .r8=1, .r9=slot}));
+    const auto base = batch.amm_base, backed = base + 2*page;
+    // Use the recorders to generate an 88-byte MapPrt, AllocatePrt, WriteCounter submission.
+    check(Batch4::write(memory, buffer, ampr_detail::Buffer{1, 5, 0, 0, 512, commands}));
+    check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=base, .rdx=8*page}));
+    check(!call(Batch4::AllocatePrt, {.rdi=buffer, .rsi=backed, .rdx=2*page, .rcx=12, .r8=0xf2}));
+    check(!call(Batch4::WriteCounter, {.rdi=buffer, .rdx=1, .rcx=1}));
+    auto submit = [&] { return call(Batch4::Submit, {.rdi=commands, .rsi=88}); };
+    auto untouched = [&] {
+        check(!maps.mapped_bytes() && !batch.counters[0] && !engine.gpu_readable(base, 1) &&
+              !engine.gpu_readable(backed, 1) && direct.amm_bytes() == 2*page);
+    };
+    check(Batch4::write(memory, commands + 40, 3*page));
+    check(submit() == 0x8002000c);
+    untouched();
+    check(Batch4::write(memory, commands + 40, 2*page));
+    check(Batch4::write(memory, commands + 56, uint64_t{1020}));
+    check(submit() == Batch4::invalid);
+    untouched();
+    check(Batch4::write(memory, commands + 56, uint64_t{1019}));
+    check(Batch4::write(memory, commands + 72, uint64_t{256}));
+    check(submit() == Batch4::invalid);
+    untouched();
+    check(Batch4::write(memory, commands + 72, uint64_t{1} << 32));
+    check(!submit() && maps.mapped_bytes() == 2*page && batch.counters[0] == 1);
+    check(submit() == Batch4::busy && maps.mapped_bytes() == 2*page);
+    check(engine.gpu_readable(base, 8*page) && !engine.gpu_writable(base, 1) &&
+          engine.gpu_writable(backed, 2*page) && !engine.gpu_writable(backed - 1, 2));
+    std::array<uint8_t, 2> bytes{42, 23};
+    check(memory.read(base, bytes) == cpu::CopyResult::unmapped &&
+          memory.write(base, bytes) == cpu::CopyResult::unmapped);
+    bytes = {42, 23};
+    check(memory.write(backed, bytes) == cpu::CopyResult::ok);
+    engine.read(backed - 1, bytes);
+    check(bytes[0] == 0 && bytes[1] == 42);
+    auto query = [&](uint64_t start, uint64_t stop, uint64_t permissions, uint64_t flags) {
+        using Info = std::array<uint64_t, 9>;
+        Info info{};
+        check(!scoped_virtual_query(memory, {.rdi=stop-1, .rdx=slot, .rcx=sizeof(info)}, vm, maps, direct));
+        check(Batch4::read(memory, slot, info) && info == Info{start, stop, 0, permissions, flags});
+    };
+    query(base, backed, 0x10, 1);
+    query(backed, backed + 2*page, (12ull << 32) | 0xf3, 0x12);
+    query(backed + 2*page, base + 8*page, 0x10, 1);
+
+    // A bad replacement cannot discard the active sparse table.
+    auto reject = [&](auto ranges) {
+        bool rejected = false;
+        try { engine.set_prt_ranges(ranges); }
+        catch (const std::invalid_argument& e) { rejected = std::string_view(e.what()) == "invalid_prt_range"; }
+        check(rejected && engine.gpu_readable(base, 8*page) && engine.gpu_writable(backed, page));
+    };
+    reject(std::array{cpu::PrtRange{base + 1, page}});
+    reject(std::array{cpu::PrtRange{backed, page}});
+    reject(std::array{cpu::PrtRange{base, 2*page}, cpu::PrtRange{base + page, page}});
+    const auto thread = engine.create({.rip=base});
+    auto result = engine.run(thread, 4, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    check(result.reason == cpu::Reason::fault && result.detail == "execute_unmapped");
 }
 
 void memory_types(cpu::Engine& engine) {
@@ -89,6 +169,8 @@ void memory_types(cpu::Engine& engine) {
 }
 
 int main() try {
+    sparse_memory(*cpu::unicorn());
+    if (cpu::fexcore_primary_available()) sparse_memory(*cpu::fexcore());
     memory_types(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) memory_types(*cpu::fexcore());
     constexpr uint64_t page = 0x4000, slot = 0x100000, base = 0x9000000000;

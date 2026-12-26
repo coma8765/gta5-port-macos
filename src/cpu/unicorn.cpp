@@ -67,6 +67,9 @@ class CheckedMemory final : public GuestMemory {
     struct Mapping { uint64_t start; unsigned flags; GpuAccess gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
+    // Unbacked texture pages are absent from both CPU backends. The AMM
+    // service owns this table and reinstalls it after checkpoint restore.
+    std::vector<PrtRange> prt;
     uint64_t immutable_end{};
     // Engine-local, direct-mapped instruction bytes. Keep tags contiguous
     // so invalidating every slot never touches the 64 KiB of text.
@@ -168,15 +171,54 @@ public:
         mappings.emplace(address + size, Mapping{address, flags});
     }
 
-    bool gpu_readable(uint64_t address, uint64_t size, bool writable = false) const {
+    auto next_prt(uint64_t address) const {
+        return std::upper_bound(prt.begin(), prt.end(), address, [](uint64_t pos, const PrtRange& r) {
+            return pos < r.address + r.size;
+        });
+    }
+
+    // A newly backed page takes precedence while a paused AMM transaction
+    // replaces an old sparse interval. Never bridge a real permission gap.
+    bool walk_gpu(uint64_t address, uint64_t size, bool writable, auto visit) const {
         if (!size || size > UINT64_MAX - address) return false;
         const auto end = address + size;
-        for (auto it = mappings.upper_bound(address); address < end; ++it) {
-            if (it == mappings.end() || it->second.start > address || !it->second.gpu ||
-                (writable && (it->second.flags != 6 || it->second.gpu != gpu_match_cpu))) return false;
-            address = it->first;
+        auto it = mappings.upper_bound(address);
+        while (address < end) {
+            const bool backed = it != mappings.end() && it->second.start <= address;
+            auto stop = end;
+            if (backed) {
+                if (!it->second.gpu || (writable && (it->second.flags != 6 || it->second.gpu != gpu_match_cpu)))
+                    return false;
+                stop = std::min(stop, it->first);
+                ++it;
+            } else {
+                if (writable || prt.empty()) return false;
+                const auto hole = next_prt(address);
+                if (hole == prt.end() || hole->address > address) return false;
+                stop = std::min(stop, hole->address + hole->size);
+                if (it != mappings.end()) stop = std::min(stop, it->second.start);
+            }
+            visit(address, stop - address, backed);
+            address = stop;
         }
         return true;
+    }
+
+    bool gpu_readable(uint64_t address, uint64_t size, bool writable = false) const {
+        return walk_gpu(address, size, writable, [](uint64_t, uint64_t, bool) {});
+    }
+
+    bool read_prt(uc_engine* uc, uint64_t address, std::span<uint8_t> bytes) const {
+        if (prt.empty() || address >= prt.back().address + prt.back().size ||
+            bytes.size() > UINT64_MAX - address || address + bytes.size() <= prt.front().address) return false;
+        const auto first = next_prt(address);
+        if (first == prt.end() || first->address >= address + bytes.size() ||
+            !gpu_readable(address, bytes.size())) return false;
+        return walk_gpu(address, bytes.size(), false, [&](uint64_t pos, uint64_t size, bool backed) {
+            auto* dst = bytes.data() + (pos - address);
+            if (backed) check(uc_mem_read(uc, pos, dst, size));
+            else std::memset(dst, 0, size);
+        });
     }
 
     void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags, GpuAccess gpu) {
@@ -1179,6 +1221,25 @@ public:
         protect_pages(address, size, 6, CheckedMemory::gpu_read_only);
     }
 
+    void set_prt_ranges(std::span<const PrtRange> ranges) override {
+        constexpr uint64_t limit = 0xfc00000000ULL, page = 16 * 1024;
+        if (ranges.size() > 65536) throw std::invalid_argument("invalid_prt_range");
+        uint64_t previous{};
+        for (const auto& [address, size] : ranges) {
+            const auto it = checked.mappings.upper_bound(address);
+            if (!address || !size || (address | size) % page || address < previous ||
+                address >= limit || size > limit - address ||
+                (it != checked.mappings.end() && it->second.start < address + size))
+                throw std::invalid_argument("invalid_prt_range");
+            previous = address + size;
+        }
+        std::vector<PrtRange> replacement(ranges.begin(), ranges.end());
+        checked.prt.swap(replacement);
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
+    }
+
     bool gpu_readable(uint64_t address, uint64_t size) const override {
         return checked.gpu_readable(address, size);
     }
@@ -1208,6 +1269,7 @@ public:
     void read(uint64_t address, std::span<uint8_t> bytes) override {
         synchronize(address, bytes.size());
         if (bytes.empty() || checked.read_cached_text(address, bytes)) return;
+        if (checked.read_prt(engine.get(), address, bytes)) return;
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         // Resolve only after synchronization. Host reads, even of a virtual
         // ticket, must observe publication or the sticky retirement failure.
