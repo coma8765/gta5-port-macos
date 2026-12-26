@@ -752,6 +752,51 @@ int main() try {
         check(!present(cb) && !present(cb+1));
         exact(eud,extended);
         exact(tex,tile);
+
+        // A compute EUD can include a read-write V# and a constant buffer.
+        // The same table is not a valid pixel layout.
+        shader[90] = 0;
+        put(shader,user+8,uint64_t{0});
+        put(shader,user+16,uint64_t(images-(user+16)));
+        put(shader,user+40,uint16_t{8});
+        put(shader,user+46,uint16_t{0});
+        put(shader,user+48,uint16_t{1});
+        put(shader,direct+10,uint16_t{4});
+        put(shader,images,uint16_t{0x8020});
+        put(shader,buffers,uint16_t{0x8024});
+        put(shader,pairs,0x20cu);
+        put(shader,pairs+8,0x20du);
+        write(ph,shader);
+        services::ScopedShader compute;
+        check(!compute.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
+        const std::array<uint32_t,8> table{tex,4u<<16,64,0x14204, cb,16u<<16,3,0x4dfac};
+        write(eud,table);
+        auto dispatch = [&](uint32_t hi, uint32_t words) {
+            second = make({0xc0027602,0x20c,pc>>8,hi, 0xc0017602,0x213,words<<1,
+                           0xc0027602,0x244,eud,0, 0xc0031502,1,1,1,0x41});
+            auto result = capture_resources(*engine,mappings,second,compute);
+            check(result.missing.empty() && result.overflow.empty());
+        };
+        dispatch(0,8);
+        exact(eud,table);
+        exact(cb,records);
+        exact(tex,tile);
+        auto relocated = shader;
+        engine->read(ph,relocated);
+        check(!gpu::indexed_pixel_layout(ph,relocated));
+        relocated[90] = 1;
+        check(!gpu::indexed_pixel_layout(ph,relocated));
+        relocated[90] = 0;
+        put(relocated,images,uint16_t{32});
+        check(!gpu::indexed_compute_layout(ph,relocated));
+        second = make({0xc0027602,0x20c,pc>>8,0,
+                       0xc0047602,0x244,eud,4u<<16,2,0x14204, 0xc0031502,1,1,1,0x41});
+        const auto absent_count = capture_resources(*engine,mappings,second,compute);
+        check(absent_count.missing.empty() && !present(eud));
+        dispatch(0,5);
+        check(!present(eud) && !present(cb) && !present(tex));
+        dispatch(0x100,8);
+        check(!present(eud) && !present(cb) && !present(tex));
     }
     std::array<uint8_t, 8> actual{};
     engine->read(label, actual);

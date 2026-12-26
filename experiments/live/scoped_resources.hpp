@@ -85,7 +85,7 @@ class Snapshotter {
     std::set<std::array<Word,2>> verified_primitives;
     std::set<std::array<Word,2>> verified_copies;
     std::map<std::array<Word,2>, gpu::IndexedFetchLayout> layouts;
-    std::map<std::array<Word,2>, gpu::IndexedPixelLayout> pixel_layouts;
+    std::map<std::array<Word,2>, gpu::IndexedDescriptorLayout> pixel_layouts, compute_layouts;
     size_t index_budget = gpu::generic_vertex_budget;
     size_t read_budget = 128ull << 20;
     size_t table_budget = 1ull << 20;
@@ -210,16 +210,18 @@ class Snapshotter {
             // Copy layout before fetching code, which may coalesce snapshots.
             auto layout = !indexed_inputs && slot == 0xc8
                 ? gpu::indexed_fetch_layout(r.header, header) : std::nullopt;
-            auto pixel = !indexed_inputs && slot == 8
+            auto descriptors = !indexed_inputs && slot == 8
                 ? gpu::indexed_pixel_layout(r.header, header) : std::nullopt;
-            if (pixel && !gpu::program_detail::relocated_program(
+            if (!indexed_inputs && slot == 0x20c)
+                descriptors = gpu::indexed_compute_layout(r.header, header);
+            if (descriptors && !gpu::program_detail::relocated_program(
                     {r.header, {header.begin(),header.end()}}, slot, (*pair)[0], (*pair)[1],
                     gpu::program_detail::Sections::indexed))
-                pixel.reset();
+                descriptors.reset();
             const auto code = fetch(r.code, n, Source::registered_shader);
             if (code.size() != n) return;
             const bool copy = !indexed_inputs && slot == 0x20c && entry == r.code && scoped_copy_kernel(code);
-            if (slot != 0xc8 && !copy && !pixel) return;
+            if (slot != 0xc8 && !copy && !descriptors) return;
             // Shared code addresses do not authorize a different HI pair,
             // even for the legacy eight-word attribute path.
             const auto bound = shaders.verified_program(engine.memory(),
@@ -227,12 +229,13 @@ class Snapshotter {
                     return code ? a == r.code && bytes == n : a == r.header && bytes == image.size();
                 });
             if (!bound) return;
-            if (pixel) {
-                pixel_layouts.emplace(*pair, std::move(*pixel));
-                return;
-            }
             if (copy) {
                 verified_copies.insert(*pair);
+                return;
+            }
+            if (descriptors) {
+                auto& layouts_by_stage = slot == 8 ? pixel_layouts : compute_layouts;
+                layouts_by_stage.emplace(*pair, std::move(*descriptors));
                 return;
             }
             verified_primitives.insert(*pair);
@@ -409,10 +412,10 @@ class Snapshotter {
         }
     }
 
-    // The declared EUD pointer is relative to the pixel user bank. Copy its
+    // The declared EUD pointer is relative to the stage user bank. Copy its
     // table before fetching any nested ranges which could coalesce with it.
-    void pixel_inputs(const Registers& state, const gpu::IndexedPixelLayout& layout) {
-        const auto slot = at<2>(state.sh, 0xc + layout.pointer);
+    void extended_inputs(const Registers& state, const gpu::IndexedDescriptorLayout& layout, Word bank) {
+        const auto slot = at<2>(state.sh, bank + layout.pointer);
         if (!slot) return;
         const auto base = pointer(*slot);
         if (!base || base % 4) return missing(base, layout.words*4);
@@ -422,6 +425,11 @@ class Snapshotter {
         std::memcpy(table.data(), raw.data(), raw.size());
         for (auto offset : layout.buffers) {
             const auto d = Words(table).subspan(offset,4);
+            if (bank == 0x240 && (d[3] == 0x14204 || d[3] == 0x14004) &&
+                d[1] >> 16 == 4 && d[2]) {
+                fetch(pointer(d) & 0xffffffffffffull, size_t(d[2])*4);
+                continue;
+            }
             if (d[3] != 0x4dfac) continue;
             std::optional<gpu::Float4Buffer> buffer;
             try { buffer.emplace(d,d[2]); }
@@ -463,7 +471,7 @@ class Snapshotter {
             if (it != pixel_layouts.end()) {
                 extended_pointer = it->second.pointer;
                 if (rsrc && !(rsrc->front() >> 28) && *extended_pointer+2 <= pixel_words)
-                    pixel_inputs(state, it->second);
+                    extended_inputs(state, it->second, 0xc);
             }
         }
         if (copy_inputs && compute) {
@@ -521,6 +529,15 @@ class Snapshotter {
         // for compute. A short dispatch can leave old image words above it.
         const auto compute_rsrc = at<1>(state.sh, 0x213);
         const Word compute_words = compute_rsrc ? (compute_rsrc->front() >> 1) & 31 : 32;
+        if (compute) {
+            const auto pair = at<2>(state.sh, 0x20c);
+            const auto it = pair ? compute_layouts.find(*pair) : compute_layouts.end();
+            if (it != compute_layouts.end()) {
+                extended_pointer = it->second.pointer;
+                if (compute_rsrc && *extended_pointer + 2 <= compute_words)
+                    extended_inputs(state, it->second, 0x240);
+            }
+        }
         // The two authenticated copy kernels read the output T# indirectly
         // through s[12:13]. A final constant lane may overlap its first word.
         if (compute && compute_rsrc && compute_rsrc->front() == 0xb9c) {
@@ -536,7 +553,7 @@ class Snapshotter {
             const Word bound = compute ? compute_words : bank == 0x8c ? vertex_words : bank == 0xc ? pixel_words : 32;
             for (Word i = 0; i + 4 <= bound; i += 4) {
                 auto overlaps_pointer = [&](Word size) {
-                    return bank == 0xc && extended_pointer && i < *extended_pointer + 2 && *extended_pointer < i + size;
+                    return (bank == 0xc || bank == 0x240) && extended_pointer && i < *extended_pointer + 2 && *extended_pointer < i + size;
                 };
                 if (overlaps_pointer(4)) continue;
                 auto image_words = [&] {
