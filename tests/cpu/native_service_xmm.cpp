@@ -1,4 +1,6 @@
 #include "cpu/native_threads.hpp"
+#include "runtime/service_profile.hpp"
+#include "services/scalar_math.hpp"
 #include "native_flags.hpp"
 #include <string_view>
 #include <array>
@@ -57,6 +59,8 @@ int main(int argc, char** argv) try {
     auto ref = unicorn(), trial = fexcore();
     enable_native_instruction_guard(*trial);
     const bool arm = arm_native_active(*trial);
+    const bool unary = argc == 2 && std::string_view(argv[1]) == "--unary";
+    ps5::runtime::ServiceProfile profile(*trial);
     std::array<unsigned,2> ids{};
     std::array<std::array<uint8_t,64>,2> expected{};
     for (auto cpu : {ref.get(),trial.get()}) {
@@ -97,12 +101,14 @@ int main(int argc, char** argv) try {
         auto id = ids[i];
         auto trap = compare(id,Reason::service);
         args(id);
-        const float result = i ? -2.75f : -0.0f;
+        // Keep the reference on the ordinary paired ABI for both workers.
+        const auto math = i ? ps5::services::guest_sinf : ps5::services::guest_cosf;
+        const float result = unary ? math(ref->scalar_args(id)[0]) : (i ? -2.75f : -0.0f);
         std::memcpy(expected[i].data(),&result,4);
-        for (auto cpu : {ref.get(),trial.get()}) {
-            cpu->set_scalar_result(id,result);
-            cpu->set_rax(id,42+i);
-        }
+        ref->set_scalar_result(id,result);
+        if (unary) profile.set_unary_result(id,math(profile.unary_arg(id)));
+        else trial->set_scalar_result(id,result);
+        for (auto cpu : {ref.get(),trial.get()}) cpu->set_rax(id,42+i);
         args(id);
         check(!trial->try_checked_service_ret(id,quantum,deadline(),target+1,trap), "wrong target");
         auto fast = trial->try_checked_service_ret(id,quantum,deadline(),target,trap);
@@ -153,6 +159,38 @@ int main(int argc, char** argv) try {
     for (auto cpu : {ref.get(),trial.get()}) cpu->set_double_result(id,-32.25);
     trial->jump_state(id); // forces spill
     check(trial->double_arg(id) == ref->double_arg(id),"dirty bit");
+    if (unary) {
+        // Re-enter a different context between the read and the write.
+        // The result must target the old context without restoring stale lanes.
+        const auto source = trial->create({.rip=entry,.rdi=data});
+        auto enter = [&](unsigned t) {
+            check(trial->run(t,quantum,deadline()).reason == Reason::service,"unary service");
+        };
+        enter(source);
+        const auto value = profile.unary_arg(source);
+        check(value == 1.25f,"unary argument");
+        const auto next = trial->create({.rip=entry,.rdi=data+256});
+        enter(next);
+        const auto other = trial->double_arg(next);
+        trial->set_double_result(source, std::bit_cast<double>(uint64_t{0x4055000000000000}));
+        profile.set_unary_result(source,ps5::services::guest_cosf(value));
+        check(std::bit_cast<uint64_t>(trial->double_arg(source)) ==
+              (uint64_t{0x4055000000000000} | std::bit_cast<uint32_t>(ps5::services::guest_cosf(value))),
+              "saved unary result");
+        check(std::bit_cast<uint64_t>(trial->double_arg(next)) == std::bit_cast<uint64_t>(other),
+              "unary result crossed contexts");
+        for (uint32_t bits : {0x7fc00123u, 0x7f800000u, 0xff800000u}) {
+            trial->set_scalar_result(next,std::bit_cast<float>(bits));
+            bool rejected = false;
+            try {
+                profile.set_unary_result(next,ps5::services::guest_sinf(profile.unary_arg(next)));
+            } catch (const std::runtime_error& e) {
+                rejected = std::string_view(e.what()) == "unsupported_sinf_argument";
+            }
+            check(rejected && std::bit_cast<uint32_t>(trial->scalar_args(next)[0]) == bits,
+                  "unsupported input changed state");
+        }
+    }
     if (clockless) {
         trial->cancel();
         auto e = trial->run(id, quantum, deadline());

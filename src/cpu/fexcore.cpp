@@ -2122,6 +2122,27 @@ bool FexExecutor::write_pending(int reg, uint64_t value) {
 #ifdef PS5_ARM_NATIVE_HEADER
 // CheckedEngine has matched the paused resident context. A different
 // context, a fallback or a checkpoint materializes its banks first.
+bool FexExecutor::read_pending_float(float& value) {
+    auto& x = *impl;
+    // Preserve the ordinary paired argument path's spill on a missing bank.
+    if (!x.arm || !x.pending || (x.live_vectors & 3) != 3) return false;
+    const auto& lanes = x.thread->CurrentFrame->State.xmm.sse.data[0];
+    std::memcpy(&value, lanes, sizeof(value));
+    if (x.detailed_timing) ++x.xmm_reads;
+    return true;
+}
+
+bool FexExecutor::write_pending_float(float value) {
+    auto& x = *impl;
+    // The full YMM0 must still be live when we mark the whole vector dirty.
+    if (!x.arm || !x.pending || !(x.live_vectors & 1)) return false;
+    auto& lanes = x.thread->CurrentFrame->State.xmm.sse.data[0];
+    std::memcpy(lanes, &value, sizeof(value));
+    x.dirty_vectors |= 1;
+    if (x.detailed_timing) ++x.xmm_writes;
+    return true;
+}
+
 bool FexExecutor::read_pending_xmm(int reg, void* value) {
     auto& x = *impl;
     if (!x.arm || !x.pending || (reg != UC_X86_REG_XMM0 && reg != UC_X86_REG_XMM1)) return false;

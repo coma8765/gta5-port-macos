@@ -1,6 +1,9 @@
 #pragma once
 #include "runtime/dynamic_import.hpp"
 #include "ps5/cpu.hpp"
+#ifdef PS5_ARM_NATIVE_SERVICES
+#include "cpu/native_service_text.hpp"
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -43,6 +46,10 @@ class ServiceProfile {
     bool legacy = service_option("PS5_SERVICE_PROFILE");
     bool enabled{};
     cpu::Engine& engine;
+#ifdef PS5_ARM_NATIVE_SERVICES
+    cpu::NativeServiceText* unary = service_option("PS5_EXPERIMENT_ARM_SCALAR_ABI")
+        ? cpu::native_service_text(engine) : nullptr;
+#endif
 
     struct Timer {
         Clock::duration* target;
@@ -130,6 +137,21 @@ public:
         return handled;
     }
     auto time_return() { return Timer(current ? &current->returns : nullptr); }
+    float unary_arg(unsigned thread) {
+        auto timer = transfer(false);
+#ifdef PS5_ARM_NATIVE_SERVICES
+        float value;
+        if (unary && unary->read_service_float(thread, value)) return value;
+#endif
+        return engine.scalar_args(thread)[0];
+    }
+    void set_unary_result(unsigned thread, float value) {
+        auto timer = transfer(true);
+#ifdef PS5_ARM_NATIVE_SERVICES
+        if (unary && unary->write_service_float(thread, value)) return;
+#endif
+        engine.set_scalar_result(thread, value);
+    }
     auto scalar_args(unsigned thread) {
         auto timer = transfer(false);
         return engine.scalar_args(thread);

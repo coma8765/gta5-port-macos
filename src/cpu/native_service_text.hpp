@@ -10,6 +10,10 @@ struct NativeServiceText {
     // Copy from a paused service exit only. No permission, synchronization or
     // bytes are retained. A decline must go through the ordinary guest read.
     virtual bool read_service_operand(uint64_t address, std::span<uint8_t> bytes) = 0;
+    // Unary float imports only. These are independent scalar transfers.
+    // Neither holds a vector or a context across an intervening host call.
+    virtual bool read_service_float(unsigned thread, float& value) = 0;
+    virtual bool write_service_float(unsigned thread, float value) = 0;
 protected:
     ~NativeServiceText() = default;
 };

@@ -30,6 +30,26 @@ for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,
         assert (writes == 3 and not missing) if banks else (writes == 2 and missing > 0)
     else:
         assert not stats
+    # Compare identical unary calls with only the ARM register shortcut changed.
+    # This includes a switch to a different guest between argument and result.
+    unary = []
+    for enabled in ('0', '1'):
+        q = subprocess.run([sys.argv[1], '--unary'],
+                           env=dict(env, PS5_EXPERIMENT_ARM_SCALAR_ABI=enabled),
+                           input=IMAGE, capture_output=True)
+        if q.returncode:
+            sys.stderr.buffer.write(q.stderr)
+            q.check_returncode()
+        unary.append(re.findall(rb'^ARM_SERVICE_XMM reads=(\d+) writes=(\d+) missing=(\d+)$',
+                                q.stderr, re.M))
+    if arm and lazy and banks and timing:
+        (before,), (after,) = unary
+        # Two successful calls save two reads each. A separate read precedes
+        # re-entry, then three rejected inputs skip the result altogether.
+        assert int(before[0]) - int(after[0]) == 8, unary
+        assert before[1:] == after[1:], unary
+    elif not (arm and lazy and timing):
+        assert unary == [[], []]
     # Same state, references and budget stops with a deadline-free request.
     # Only the detailed native run emits the per-frame clock accounting.
     p = subprocess.run([sys.argv[1], '--clockless'], env=env, input=IMAGE, capture_output=True)

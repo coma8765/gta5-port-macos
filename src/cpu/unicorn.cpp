@@ -1680,6 +1680,9 @@ protected:
     bool service_read_ready(uint64_t address, size_t size) const {
         return !gpu_failure && !pending_access(address, size);
     }
+    bool resident_service_bank(unsigned thread) const {
+        return lazy && thread < threads.size() && resident == threads[thread].saved.get();
+    }
     bool worker_gpu_pending() const { return bool(retire); }
     // Loader writes before the first context skip executor invalidation.
     // A checked read under this predicate cannot retire a GPU callback.
@@ -1826,6 +1829,14 @@ public:
         if (!source) return false;
         std::memcpy(bytes.data(), source, size);
         return true;
+    }
+    bool read_service_float(unsigned thread, float& value) override {
+        return use_hosts && paused_at_service && resident_service_bank(thread) &&
+               native.read_pending_float(value);
+    }
+    bool write_service_float(unsigned thread, float value) override {
+        return use_hosts && paused_at_service && resident_service_bank(thread) &&
+               native.write_pending_float(value);
     }
     void release_host(unsigned thread) {
         auto it = hosts.find(thread);

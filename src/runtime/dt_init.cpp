@@ -696,10 +696,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::cosf: {
             const bool sine = service == Service::sinf;
             return run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
-                const auto value = profile.scalar_args(event.thread)[0];
+                const auto value = profile.unary_arg(event.thread);
                 if (scalar_trace && sine)
                     scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), true, value, 0);
-                profile.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
+                profile.set_unary_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
                 return args.rax;
             });
         }
