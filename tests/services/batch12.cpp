@@ -1,4 +1,5 @@
 #include "scoped_bsearch.hpp"
+#include "scoped_qsort.hpp"
 #include "scoped_providers.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_memory.hpp"
@@ -77,6 +78,61 @@ void search() {
         auto done = run(code + 5);
         check(!h.active() && done.rsp == top && done.rax == (n % 2 ? 0 : array + 4 * (n / 2 - 1)));
     }
+}
+
+void sort_records() {
+    auto engine = cpu::unicorn();
+    auto& e = *engine;
+    e.map(code, 4096, 5);
+    e.map(data, 4096, 6);
+    e.write(code, std::array<uint8_t,6>{0xe8,59,0,0,0,0xcc});
+    e.write(service, std::array<uint8_t,2>{0xcc,0xc3});
+    // Signed guest comparison by the final dword, not the leading payload.
+    e.write(compare, std::array<uint8_t,7>{0x8b,0x47,12,0x2b,0x46,12,0xc3});
+    ScopedQsort sort;
+    sort.install(e, stub);
+    using Record = std::array<int32_t,4>;
+    using Table = std::array<Record,48>;
+    using Bytes = std::array<uint8_t,sizeof(Table)>;
+    Table source{};
+    for (int i=0; i<48; ++i) source[i] = {i, -i, i*3, (i*17)%48 - 24};
+    auto expected = source;
+    std::ranges::sort(expected, {}, [](const Record& row) { return row.back(); });
+    e.write(array, std::bit_cast<Bytes>(source));
+    constexpr uint64_t saved = 0x123456789abcdef0;
+    const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=array,
+                             .rsi=source.size(), .rdx=sizeof(Record), .rcx=compare});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto run = [&](uint64_t pc) {
+        auto x = e.run(t, 64, deadline);
+        check(x.reason == cpu::Reason::service && x.trap_pc == pc);
+        return x.state;
+    };
+    const auto r = run(service);
+    auto begin = [&](cpu::Registers regs) { sort.begin(e,t,regs,code+5,data,top,stub); };
+    auto invalid = r;
+    invalid.rdi = r.rsp - 32;
+    invalid.rsi = 2;
+    rejects("invalid_qsort_entry", [&] { begin(invalid); });
+    check(!sort.active());
+    begin(r);
+    rejects("unsupported_nested_qsort", [&] { begin(r); });
+    for (unsigned n=0;; ++n) {
+        check(n < 48*6 && sort.active(t));
+        auto next = run(ScopedQsort::stop(stub));
+        if (!n) {
+            auto stale = next;
+            ++stale.fs;
+            rejects("invalid_qsort_return", [&] { sort.resume(e,t,stale,data,top); });
+            rejects("unsolicited_qsort_return", [&] { sort.resume(e,t+1,next,data,top); });
+        }
+        if (sort.resume(e,t,next,data,top)) break;
+    }
+    const auto done = run(code+5);
+    Bytes result{};
+    e.read(array,result);
+    check(!sort.active() && done.rsp == top && done.rax == saved &&
+          std::bit_cast<Table>(result) == expected);
 }
 
 void large_fill() {
@@ -194,6 +250,7 @@ void math() {
 } // namespace
 int main() try {
     search();
+    sort_records();
     large_fill();
     math();
 } catch (const std::runtime_error& e) {
