@@ -16,26 +16,19 @@ inline constexpr std::array<std::string_view, 5> scoped_pad_nids{
 };
 
 // AnyPS5 7251c7a8 libScePad/{Export.cpp,src/PadState.cpp} and SceTypes.hpp.
-// One session-local standard controller, at rest, with no host device access.
+// One session-local standard controller. Without a bound source it stays at rest.
 class ScopedPad {
     static constexpr uint32_t invalid = 0x80920001, invalid_handle = 0x80920003,
                               not_initialized = 0x80920005;
     Pad pad;
+    std::optional<Pad::Input> retry;
     bool closed{};
     std::array<std::array<uint8_t, 56>, 2> triggers{};
     uint32_t vibration_mode{};
 
-    uint32_t read_state(cpu::GuestMemory& memory, uint32_t handle, uint64_t address) const {
+    uint32_t read_state(cpu::GuestMemory& memory, uint32_t handle, uint64_t address) {
         // ReadState publishes a disconnected default even on a bad handle.
-        // Use one checked copy for either outcome. No elapsed time is simulated.
-        std::array<uint8_t, 120> data{};
-        std::fill_n(data.begin() + 4, 4, 128);
-        constexpr float one = 1.0f;
-        std::memcpy(data.data() + 24, &one, 4); // orientation.w
-        std::memcpy(data.data() + 32, &one, 4); // acceleration.y in g
-        if (pad.connected(handle)) data[76] = data[104] = 1;
-        if (!address || address > UINT64_MAX - (data.size() - 1) ||
-            memory.write(address, data) != cpu::CopyResult::ok) return invalid;
+        if (!pad.publish_sample(memory, handle, address, true, &retry)) return invalid;
         if (!pad.initialized()) return not_initialized;
         return pad.connected(handle) ? 0 : invalid_handle;
     }
@@ -58,6 +51,7 @@ class ScopedPad {
     }
 
 public:
+    void bind(Pad::Source source) { retry.reset(); pad.bind(std::move(source)); }
     template<class A> void checkpoint(A& ar) { ar(pad, closed, triggers, vibration_mode); }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
@@ -72,7 +66,7 @@ public:
         }
         const auto handle = uint32_t(r.rdi);
         if (nid == pad_controller_information_nid) return pad.controller_information(memory, handle, r.rsi);
-        if (nid == pad_read_nid) return pad.read(memory, handle, r.rsi, uint32_t(r.rdx));
+        if (nid == pad_read_nid) return pad.read(memory, handle, r.rsi, uint32_t(r.rdx), &retry);
         if (nid == pad_set_light_bar_nid) return pad.set_light_bar(memory, handle, r.rsi);
         if (nid == pad_reset_light_bar_nid) return pad.reset_light_bar(handle);
         if (nid == pad_set_vibration_nid) return pad.set_vibration(memory, handle, r.rsi);

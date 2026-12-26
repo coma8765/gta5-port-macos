@@ -1,11 +1,14 @@
 #include "scoped_providers.hpp"
+#include "macos/pad_channel.hpp"
 #include "runtime/generated_startup.hpp"
 #include "services/scoped_json.hpp"
 #include "services/scoped_vsnprintf.hpp"
 
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -357,6 +360,43 @@ void pad_lifecycle(cpu::Engine& engine) {
     check(!call(close_pad, 1) && !call(close_pad, 1) && !call(orient, 1) &&
           call(services::pad_open_nid, user) == 1, "Pad known handle and reopen");
     stops("unsupported_pad_call", [&] { call("306mCg0ibh8"); });
+
+    // Two short D-pad taps between guest polls must survive across both read APIs.
+    auto channel = std::make_shared<macos::PadChannel>();
+    controller.bind(macos::pad_source(channel));
+    channel->publish({0x0040, 37, 255, 19, 117, 90, 201}, false);
+    channel->publish({}, false);
+    channel->publish({0x0010, 128, 0}, false);
+    channel->publish({}, false);
+    auto disconnected = neutral;
+    disconnected[76] = disconnected[104] = 0;
+    check(call(state, 2, out) == bad_handle && load<Sample>(engine, out) == disconnected,
+          "Pad invalid state must remain disconnected");
+    stops("invalid_pad_handle", [&] { call(services::pad_read_nid, 2, out, 1); });
+    auto now_us = []() -> uint64_t {
+        using namespace std::chrono;
+        return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    };
+    const auto before = now_us();
+    check(call(state, 1, text) == invalid && call(state, 1, out + 1) == invalid &&
+          call(state, 2, out) == bad_handle, "Pad protected copy lost pending input");
+    auto poll = [&](std::string_view nid, uint32_t buttons, std::array<uint8_t, 6> axes) {
+        check(call(nid, 1, out, nid == state ? 0 : 1) == (nid == state ? 0u : 1u),
+              "Pad channel guest result");
+        const auto timestamp = load<uint64_t>(engine, out + 80);
+        check(timestamp >= before && timestamp <= now_us(), "Pad channel timestamp");
+        check(load<uint32_t>(engine, out) == buttons && load<decltype(axes)>(engine, out + 4) == axes &&
+              load<uint8_t>(engine, out + 76) == 1 && load<uint8_t>(engine, out + 104) == 1,
+              "Pad channel direction, axes or connection");
+    };
+    poll(state, 0x0040, {37, 255, 19, 117, 90, 201});
+    poll(services::pad_read_nid, 0, {128, 128, 128, 128});
+    poll(services::pad_read_nid, 0x0010, {128, 0, 128, 128});
+    poll(state, 0, {128, 128, 128, 128});
+    controller.bind({});
+    check(!call(state, 1, out) && load<Sample>(engine, out) == neutral &&
+          call(services::pad_read_nid, 1, out, 1) == 1 && load<Sample>(engine, out) == sample,
+          "Pad default samples after unbinding");
     engine.write(out, original);
 }
 

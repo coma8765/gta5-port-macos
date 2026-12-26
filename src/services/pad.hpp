@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <stdexcept>
 
@@ -126,10 +127,27 @@ public:
 
     // scePadRead returns a record count. The 120-byte PadData layout
     // follows the same two public sources as PadControllerInformation.
-    uint32_t read(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, uint64_t count) const {
+    uint32_t read(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, uint64_t count,
+                  std::optional<Input>* retry = nullptr) const {
         require_controller(handle);
         if (!count || count > 64) throw std::runtime_error("unsupported_pad_count");
-        const auto input = source_ ? source_() : input_;
+        if (!publish_sample(memory, handle, address, false, retry))
+            throw std::runtime_error("pad_output_unwritable");
+        return 1;
+    }
+
+    // Read and ReadState share the same channel cursor and PadData layout.
+    // Only a connected port consumes an input edge.
+    bool publish_sample(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, bool state,
+                        std::optional<Input>* retry) const {
+        if (!address || address > UINT64_MAX - 119) return false;
+        const bool active = connected(handle);
+        // A failed guest copy must not lose a short tap between polls.
+        Input input{};
+        if (active) {
+            if (retry && *retry) input = **retry;
+            else input = source_ ? source_() : input_;
+        }
         std::array<uint8_t, 120> data{};
         std::memcpy(data.data(), &input.buttons, 4);
         data[4] = input.left_x;
@@ -140,11 +158,16 @@ public:
         data[9] = input.r2;
         constexpr float orientation_w = 1.0f;
         std::memcpy(data.data() + 24, &orientation_w, 4);
-        data[76] = 1; // connected
+        if (state) std::memcpy(data.data() + 32, &orientation_w, 4); // acceleration.y in g
+        data[76] = active;
         std::memcpy(data.data() + 80, &input.timestamp, 8);
-        data[104] = 1; // connection count
-        write(memory, address, data);
-        return 1;
+        data[104] = active; // connection count
+        const bool written = memory.write(address, data) == cpu::CopyResult::ok;
+        if (active && retry && source_) {
+            if (written) retry->reset();
+            else *retry = input;
+        }
+        return written;
     }
 
     // Virtual device outputs only. PadLightBarParam in AnyPS5

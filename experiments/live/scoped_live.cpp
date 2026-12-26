@@ -137,7 +137,8 @@ uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree, Progress& progress,
-             const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
+             const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity,
+             services::Pad::Source input) {
     using scoped_detail::check;
     services::ScopedVm vm;
     services::ScopedDirect direct;
@@ -308,6 +309,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    if (input) pad.bind(std::move(input));
     const auto clock_ticks = [&] {
         const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
         const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
@@ -1095,7 +1097,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 }
 
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options) {
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
+                    services::Pad::Source input) {
+    if (bool(input) != options.pad_stdin || (input && options.save)) return 2;
     Progress progress;
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
@@ -1156,7 +1160,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
-            execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish());
+            execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish(), std::move(input));
         } catch (...) {
             // A pending capture must not hide the execution failure.
             try { if (progress.stream) progress.stream->finish(); }
@@ -1184,7 +1188,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
         engine.reset();
-        return run_scoped_live(source, interrupted, retry);
+        return run_scoped_live(source, interrupted, retry, {});
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;

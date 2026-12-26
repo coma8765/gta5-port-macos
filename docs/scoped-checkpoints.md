@@ -277,3 +277,16 @@ programs occupy individual read-only, non-executable GPU-visible mappings
 in a reserved 64 MiB window. The engine archive holds their contents and
 the existing shader registry holds the exact program and header extents.
 Both geometry entries must select the same resident program.
+
+### Controller input after restore
+
+`--execute-scoped --pad-stdin` accepts the same launcher-owned, unlinked
+shared pad channel as `--execute-launch`. The file descriptor carries a
+memory mapping. It does not accept text. The guest's Read and ReadState
+calls consume the same input cursor, including short taps between polls.
+A disconnected handle leaves queued input untouched. Without a channel
+the scoped controller remains neutral.
+
+A session can load a checkpoint before attaching this input. External
+input cannot be replayed during a failure retry or serialized, so the
+launcher rejects all checkpoint saves with a live channel.

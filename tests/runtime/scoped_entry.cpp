@@ -24,6 +24,12 @@ void mapping_options() {
               "unexpected extended mappings parse result");
         return std::pair{options.extended_mappings, options.enabled()};
     };
+    constexpr auto external = "--pad-stdin";
+    check(parse({external}, true) == std::pair{false, false}, "pad enabled checkpoints");
+    check(parse({external, "--checkpoint-load", "previous"}, true).second, "pad lost restore");
+    parse({external, external}, false);
+    parse({external, "--checkpoint-save", "next", "--checkpoint-before-failure"}, false);
+    parse({"--checkpoint-after-init", "--checkpoint-save", "next", external}, false);
     constexpr auto flag = "--extended-mappings";
     check(parse({}, true) == std::pair{false, false}, "extended mappings enabled by default");
     check(parse({flag}, true) == std::pair{true, false}, "mapping option enabled checkpoints");

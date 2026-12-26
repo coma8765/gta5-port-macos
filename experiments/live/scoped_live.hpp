@@ -1,4 +1,5 @@
 #pragma once
+#include "services/pad.hpp"
 #include <atomic>
 #include <charconv>
 #include <cstdint>
@@ -11,12 +12,17 @@ struct Checkpoints {
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
-    bool extended_mappings{};
+    bool extended_mappings{}, pad_stdin{};
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, const char* const* argv) {
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
+            if (flag == "--pad-stdin") {
+                if (pad_stdin) return false;
+                pad_stdin = true;
+                continue;
+            }
             if (flag == "--extended-mappings") {
                 if (extended_mappings) return false;
                 extended_mappings = true;
@@ -45,8 +51,10 @@ struct Checkpoints {
                 else return false;
             }
         }
+        // External input cannot be serialized or replayed on a failure retry.
+        if (pad_stdin && save) return false;
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
-int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&);
+int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, services::Pad::Source);
 }

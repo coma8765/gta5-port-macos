@@ -411,7 +411,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
         ps5::runtime::live_profile::Checkpoints options;
         if (!options.parse(argc, argv)) {
-            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--extended-mappings] [--shader-store ABS_DIR] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
+            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--pad-stdin] [--extended-mappings] [--shader-store ABS_DIR] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
                          "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
                          "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
                          "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
@@ -420,13 +420,18 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             return 2;
         }
         std::signal(SIGINT, interrupt);
-        if (!qualify(false, true) || interrupted) {
+        ps5::services::Pad::Source input;
+        if (options.pad_stdin) {
+            input = ps5::macos::pad_source(STDIN_FILENO);
+            if (!input) return 2;
+        }
+        if (!qualify(options.pad_stdin, true) || interrupted) {
             ps5::runtime::LiveReport blocked;
             blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
             print(blocked);
             return 1;
         }
-        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, options);
+        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, options, std::move(input));
     }
     ps5::runtime::live_profile::GpuLaunch launch;
     ps5::runtime::live_profile::RealtimeOptions realtime_config;
@@ -487,7 +492,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE --execute-scoped [--extended-mappings] [--shader-store ABS_DIR] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE --execute-scoped [--pad-stdin] [--extended-mappings] [--shader-store ABS_DIR] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         std::cerr << "  --execute-launch [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--trace-menu NEW_DIR] [--benchmark-neutral] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--no-shader-prep] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "  --window IMAGE --execute-launch [--unicorn | --experimental-fexcore] --shader-library DIR [--headless-audio] [--shader-requests NEW_DIR --shader-exporter DIR] [--shader-store ABS_DIR | --no-shader-prep] [--trace-menu NEW_DIR] [--realtime-frames N]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";
