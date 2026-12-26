@@ -215,9 +215,10 @@ void indexed_uma_tail() {
     constexpr Address next = 0x800000;
     const auto draw = packet(0x200000, 0x400, 9, 3, 6);
     const Words stamp{0xc0064900, 0x528, 0x60000000, 0x500008, 0, 0, 0, 0};
-    const auto batch = [&](Word n) {
+    const auto batch = [&](Word n, size_t count = 2) {
         Words words(draw.begin(),draw.end());
-        for (Address delta : {Address{0},next}) {
+        for (size_t i=0; i<count; ++i) {
+            const Address delta = i*next;
             words.insert(words.end(),{0xc0055000,0x80000000,
                 Word(src+delta),Word((src+delta)>>32),Word(dst+delta),Word((dst+delta)>>32),
                 0x40000000u|n});
@@ -227,11 +228,17 @@ void indexed_uma_tail() {
         return words;
     };
     constexpr size_t first = 15, second = first+7, wait = second+7;
-    const std::vector<uint8_t> backing(max_submission_bytes/2+4);
-    const auto snapshots = [&](size_t n) {
+    constexpr Word chunk = 1u<<20;
+    static_assert(indexed_copy_budget == 64*chunk);
+    const std::vector<uint8_t> backing(chunk+4);
+    const auto snapshots = [&](size_t n, size_t count = 2) {
         auto bytes = std::span(backing).first(n);
-        return std::array{Snapshot{src,bytes},Snapshot{dst,bytes},
-                          Snapshot{src+next,bytes},Snapshot{dst+next,bytes}};
+        std::vector<Snapshot> result;
+        for (size_t i=0; i<count; ++i) {
+            result.push_back({src+i*next,bytes});
+            result.push_back({dst+i*next,bytes});
+        }
+        return result;
     };
     const auto memory = snapshots(16);
     const auto words = batch(16);
@@ -275,10 +282,39 @@ void indexed_uma_tail() {
     }
     reject(batch(14),snapshots(14));
     reject(batch(0),snapshots(0));
-    constexpr Word half = max_submission_bytes/2;
-    check(plan_indexed_segments({batch(half),snapshots(half)},base,
-                                IndexedTailPolicy::uma).copies.size() == 2);
-    reject(batch(half+4),snapshots(half+4));
+    for (const auto& [count,bytes] : {std::pair{71u,65536u},std::pair{64u,chunk},std::pair{128u,4u}}) {
+        auto stream = batch(bytes,count);
+        auto ranges = snapshots(bytes,count);
+        reject(stream,ranges,true);
+        const auto plan = plan_indexed_segments({stream,ranges},base,IndexedTailPolicy::uma);
+        check(plan.existing_display && plan.copies.size() == count && plan.wait &&
+              plan.wait->offset == first+7*count);
+        for (size_t i=0; i<count; ++i) {
+            const auto& copy = plan.copies[i];
+            check(copy.offset == first+7*i && copy.bytes == bytes &&
+                  copy.source == src+i*next && copy.destination == dst+i*next);
+        }
+        if (count*bytes == indexed_copy_budget) {
+            // The final pair is still disjoint and exact, but four bytes over budget.
+            stream[first+7*count-1] += 4;
+            ranges[ranges.size()-2].data = backing;
+            ranges.back().data = backing;
+            try {
+                (void)plan_indexed_segments({stream,ranges},base,IndexedTailPolicy::uma);
+                check(false);
+            } catch (const Error& error) {
+                check(std::string_view(error.reason) == "invalid_indexed_copy" &&
+                      error.offset == first+7*(count-1));
+            }
+        }
+    }
+    try {
+        (void)plan_indexed_segments({batch(4,129),snapshots(4,129)},base,IndexedTailPolicy::uma);
+        check(false);
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "invalid_indexed_copy" &&
+              error.offset == first+7*128);
+    }
     auto bad = words;
     bad[first+1] ^= 1;
     reject(bad,memory);

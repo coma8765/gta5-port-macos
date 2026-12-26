@@ -392,6 +392,48 @@ int main() try {
     engine->read(screen,readback);
     check(readback == surface.bytes);
 
+    // Each copy fits the ordinary submission cap, but their combined
+    // destinations exceed it. The shared-memory tail retires atomically.
+    {
+        constexpr uint32_t extent = 33*size, source = src+4*size, destination = source+2*extent;
+        static_assert(extent < gpu::max_submission_bytes && 2*extent > gpu::max_submission_bytes);
+        engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(uint64_t(source)));
+        check(!mappings.map(*engine,{.rdi=slot,.rsi=4*extent,.rdx=0x32,.rcx=0x10,.r8=7*size},all,all));
+        moved.resources.resize(batch.resources.size());
+        moved.resources[2].bytes = writes.front().bytes;
+        writes.front().bytes.front() = 0x91;
+        engine->read(label,moved.resources[moved.resources.size()-2].bytes);
+        words[words.size()-3] = 11;
+        for (uint32_t i=0; i<2; ++i) {
+            const auto at = tail+8+i*7;
+            words[at+2] = source+i*extent;
+            words[at+4] = destination+i*extent;
+            words[at+6] = 0x40000000 | extent;
+            std::vector<uint8_t> data(extent);
+            for (size_t j=0; j<data.size(); ++j) data[j] = uint8_t(j+j/size+73*i);
+            engine->write(words[at+2],data);
+            moved.resources.push_back({words[at+2],std::move(data)});
+            moved.resources.push_back({words[at+4],std::vector<uint8_t>(extent)});
+        }
+        memory.clear();
+        for (const auto& r : moved.resources) memory.push_back({r.address,r.bytes});
+        const auto large = upload();
+        const auto done = publish(large);
+        check(done.interrupt && done.releases == 1 && done.acquires == 1);
+        const auto committed = snapshot();
+        check(committed[size] == 0x91 && committed[label-base] == 11);
+        std::vector<uint8_t> plane(extent);
+        for (uint32_t i=0; i<2; ++i) {
+            const auto& original = moved.resources[batch.resources.size()+2*i].bytes;
+            for (auto address : {source,destination}) {
+                engine->read(address+i*extent,plane);
+                check(plane == original);
+            }
+        }
+        engine->read(screen,readback);
+        check(readback == surface.bytes);
+    }
+
     // Two different offscreen targets. The child inherits the root's format,
     // changes only the address and dimensions, then publishes a timestamp.
     constexpr uint32_t child = base+0x8000, target = base+0x9000, child_cx = cx+0x100;

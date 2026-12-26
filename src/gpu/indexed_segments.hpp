@@ -21,6 +21,9 @@ struct IndexedSegment {
 // Only the live journal can retire these guest memory operations. Other
 // execution consumers must reject them until they have an equivalent owner.
 enum class IndexedTailPolicy { reject, uma };
+// Each disjoint source and destination needs its own snapshot within the
+// shared 128 MiB live working set. Other resources still consume that limit.
+inline constexpr size_t indexed_copy_budget = 64u << 20;
 struct IndexedTailCopy {
     size_t offset;
     Address source, destination;
@@ -158,7 +161,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 flush(i);
                 if (total || plan.wait || !plan.draws || !plan.copies.empty())
                     throw Error{"unsupported_indexed_copy_order",i};
-                size_t budget = max_submission_bytes;
+                size_t budget = indexed_copy_budget;
                 std::vector<BufferRange> seen;
                 while (i < words.size() && words[i] == h) {
                     if (words.size()-i < 7) throw Error{"truncated_packet",i};

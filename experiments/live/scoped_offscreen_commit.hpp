@@ -478,7 +478,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         else journal.stage_offscreen(write.address,write.bytes);
     }
     for (const auto& copy : reduced.copies)
-        journal.stage(copy.destination,gpu::resource_range(copy.source,copy.bytes,memory));
+        journal.stage_compute_buffer(copy.destination,gpu::resource_range(copy.source,copy.bytes,memory));
     if (!chained) stage_scoped_indexed_sync(plan, journal, clock_ticks);
     else for (const auto& segment : reduced.segments) {
         // The reducer proves packet boundaries in this physical segment.

@@ -252,7 +252,8 @@ public:
             throw std::runtime_error("changed_scoped_key_padding");
         }
     }
-    // Structured V# ranges must stay inside one mapping, even when aligned.
+    // Structured V# and disjoint UMA copy destinations share the dense
+    // buffer budget and must each stay inside one mapping.
     void stage_compute_buffer(uint64_t address, std::span<const uint8_t> data) {
         begin();
         if (data.size() > (128u << 20) - compute_bytes)
