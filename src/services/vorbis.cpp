@@ -36,7 +36,8 @@ using Deadline = std::chrono::steady_clock::time_point;
 
 void check(std::stop_token cancel, Deadline deadline) {
     if (cancel.stop_requested()) throw std::runtime_error("cancelled");
-    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("deadline");
+    if (deadline != Deadline::max() && std::chrono::steady_clock::now() >= deadline)
+        throw std::runtime_error("deadline");
 }
 
 #ifdef PS5_STB_VORBIS_INCLUDE

@@ -67,7 +67,8 @@ inline uint64_t decode_samples(cpu::Engine& engine, const SampleDecoder& site, c
     std::vector<int16_t> pcm(r.rcx);
     services::decode_vorbis(source, pcm, channels, rate, cancel, deadline);
     if (cancel.stop_requested()) throw std::runtime_error("cancelled");
-    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("deadline");
+    if (deadline != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= deadline)
+        throw std::runtime_error("deadline");
     if (engine.memory().write(address, {reinterpret_cast<const uint8_t*>(pcm.data()), pcm.size() * 2})
         != cpu::CopyResult::ok) throw std::runtime_error("invalid_decoder_output");
     return frames;
@@ -91,7 +92,8 @@ public:
                     const services::DirectMemory& direct, std::stop_token cancel,
                     std::chrono::steady_clock::time_point deadline) {
         if (cancel.stop_requested()) throw std::runtime_error("cancelled");
-        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("deadline");
+        if (deadline != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("deadline");
         const SampleFrame frame(engine, site, r, fs, stage == 0);
         if (!stage) {
             if (active() || r.rdi != frame.word(64) || r.rsi != frame.field(68) ||

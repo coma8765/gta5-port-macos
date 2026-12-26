@@ -71,6 +71,14 @@ cmake --build "$EVAL" --target ps5_live
 
 The wrapper requires a trusted local `ps5_live` beside its CMake cache. It keeps the working directory and live settings, directs LLVM output to a new private directory and captures both logs. It checks process success, the reset and dump sequence, generated ARM activity and the reference frame counters. Only the raw profile for the directly launched process goes to `xcrun llvm-profdata`. Keep all files private. Use the evaluation build for separate replay correctness and performance checks. Matching counters alone cannot establish image or terminal-state equality.
 
+## Live execution without a frame deadline
+
+Set `PS5_EXPERIMENT_ARM_CLOCKLESS=1` alongside `PS5_EXPERIMENT_ARM_NATIVE=1` to omit the wall-clock deadline for continued native frame execution. Use this only when the host can cancel the run. A slow guest may take longer than the ordinary wall-clock slice. Omit the option to retain finite timeouts. The switch has no effect without an active ARM dispatcher, live dynamic graphics and a submission continuation.
+
+Startup, qualification, initializers and the first submission keep their existing limits. After a verified submission is accepted for continuation, the session passes an unlimited time point through the normal return and dispatch APIs. The CPU can run the remaining guest instructions in one native dispatch without cutting a block at a deadline poll. A later finite request restores deadline checks. Cancellation, instruction and dispatch limits, service and stop addresses, fault delivery and GPU synchronization still apply. Host timing measurements and guest-visible clocks remain enabled as before.
+
+To verify the policy, compare two ARM replays of the same executable with the option off and on. Compare the guest work and externally visible results. Native block and FEX entry counts may change at instruction-budget boundaries. With detailed timing, `ARM_DEADLINE` and `ARM_DUE` each report the frame number, actual deadline clock reads and bypassed reads since the previous frame. The former covers the checked adapter and the latter covers FEX preparation and polling. A fully native continued frame should report zero deadline reads for both. An uninterrupted native span can skip a poll location entirely. The bypass counts omit those locations. Use separate counters-only launches for timings.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.

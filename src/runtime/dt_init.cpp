@@ -533,7 +533,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return with_stop ? dispatch(allowed, stop) : dispatch();
             },
             [&] { return cancel.stop_requested(); }, [&] { return elapsed == max_ticks; },
-            [&] { return std::chrono::steady_clock::now() >= deadline; });
+            [&] { return deadline_expired(); });
     };
     if (startup.secondary_heap_mapped) heap.enable_secondary_arena();
     if (!stopped(init.address)) return event;
@@ -559,7 +559,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                      regs.rsi != value ||
                      regs.rdx != fill->length)) throw std::runtime_error("unexpected_main_memset");
         if (cancel.stop_requested() || elapsed == max_ticks ||
-            std::chrono::steady_clock::now() >= deadline) {
+            deadline_expired()) {
             event = dispatch({}, ret);
             return false;
         }
@@ -604,7 +604,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::set<uint64_t> worker_allocations;
     auto platform_budget = [&](uint64_t ret) {
         if (!cancel.stop_requested() && elapsed != max_ticks &&
-            std::chrono::steady_clock::now() < deadline) return true;
+            !deadline_expired()) return true;
         event = dispatch({}, ret);
         return false;
     };
@@ -1551,7 +1551,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stub != std::array<uint8_t, 2>{0xcc, 0xc3} || returned_dcbs == UINT32_MAX)
                     throw std::runtime_error("invalid_live_submit_call");
                 if (cancel.stop_requested() || elapsed == max_ticks ||
-                    std::chrono::steady_clock::now() >= deadline) {
+                    deadline_expired()) {
                     event = dispatch();
                     return event;
                 }
@@ -1569,13 +1569,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 // A verified submission starts a new slice. Pending GPU writes stay fenced.
                 // Keep the cumulative accounting, guest clock and context.
-                const auto next = frame_cpu_slice({frame_dispatches, frame_timeout},
-                                                  extended_cpu_after_submission, returned_dcbs + 1);
-                if (!frame_dispatches || elapsed > UINT_MAX - next.dispatches)
-                    throw std::runtime_error("live_frame_dispatch_overflow");
-                max_ticks = elapsed + next.dispatches;
-                deadline = completed + next.timeout;
-                ++frame_budget_renewals;
+                renew_frame_budget(completed, returned_dcbs + 1);
                 engine.set_rax(event.thread, 0);
                 last_state.rax = 0;
                 event = dispatch({}, ret);

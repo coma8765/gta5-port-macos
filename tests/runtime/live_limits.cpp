@@ -46,6 +46,29 @@ void upload_slices() {
         throw std::logic_error("renewed cancelled, expired or skipped release");
 
     {
+        auto until = Clock::time_point::max();
+        unsigned limit = 100;
+        UploadSlices progression{100, 5s};
+        progression.live_progression = true;
+        progression.preserve_join_time = true;
+        for (unsigned i = 1; i <= 3; ++i) progression.released(i, i, {}, limit, until);
+        for (unsigned i = 1; i < 16; ++i) progression.joined(i, i + 3, {}, limit, until);
+        progression.joined(16, 51, stop.get_token(), limit, until);
+        if (progression.count != 2 || limit != 101 || until != Clock::time_point::max())
+            throw std::logic_error("clockless upload changed deadline or accepted cancelled join");
+        progression.joined(16, 51, {}, limit, until);
+        if (progression.count != 3 || limit != 151 || until != Clock::time_point::max())
+            throw std::logic_error("clockless join lost dispatch renewal or restored a deadline");
+        auto tighter = start + 3s;
+        progression.state_cleared(52, {}, limit, tighter, start + 2s);
+        if (progression.count != 3 || limit != 151 || tighter != start + 3s)
+            throw std::logic_error("clockless clear bypassed a tighter deadline");
+        progression.state_cleared(52, {}, limit, until);
+        if (progression.count != 4 || limit != 152 || until != Clock::time_point::max())
+            throw std::logic_error("clockless clear lost dispatch renewal or overflowed the deadline");
+    }
+
+    {
         auto until = start + 8s;
         unsigned limit = 100;
         UploadSlices progression{100, 8s};
