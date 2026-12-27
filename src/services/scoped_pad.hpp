@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace ps5::services {
 // ps5rs data/stubs/by_library/libScePad.txt. The original seven NIDs stay in pad.hpp.
@@ -16,7 +17,7 @@ inline constexpr std::array<std::string_view, 5> scoped_pad_nids{
 };
 
 // AnyPS5 7251c7a8 libScePad/{Export.cpp,src/PadState.cpp} and SceTypes.hpp.
-// One session-local standard controller, at rest, with no host device access.
+// One session-local standard controller, at rest unless a source is bound.
 class ScopedPad {
     static constexpr uint32_t invalid = 0x80920001, invalid_handle = 0x80920003,
                               not_initialized = 0x80920005;
@@ -26,14 +27,9 @@ class ScopedPad {
     uint32_t vibration_mode{};
 
     uint32_t read_state(cpu::GuestMemory& memory, uint32_t handle, uint64_t address) const {
-        // ReadState publishes a disconnected default even on a bad handle.
-        // Use one checked copy for either outcome. No elapsed time is simulated.
-        std::array<uint8_t, 120> data{};
-        std::fill_n(data.begin() + 4, 4, 128);
+        auto data = pad.sample_data(handle);
         constexpr float one = 1.0f;
-        std::memcpy(data.data() + 24, &one, 4); // orientation.w
-        std::memcpy(data.data() + 32, &one, 4); // acceleration.y in g
-        if (pad.connected(handle)) data[76] = data[104] = 1;
+        std::memcpy(data.data() + 32, &one, 4); // ReadState reports acceleration.y in g
         if (!address || address > UINT64_MAX - (data.size() - 1) ||
             memory.write(address, data) != cpu::CopyResult::ok) return invalid;
         if (!pad.initialized()) return not_initialized;
@@ -58,6 +54,7 @@ class ScopedPad {
     }
 
 public:
+    void bind(Pad::Source source) { pad.bind(std::move(source)); }
     bool initialized() const { return pad.initialized(); }
     bool known_handle(uint32_t handle) const { return pad.connected(handle); }
     template<class A> void checkpoint(A& ar) { ar(pad, closed, triggers, vibration_mode); }

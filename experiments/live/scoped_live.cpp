@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "window.hpp"
 #include "scoped_validation.hpp"
 #include "scoped_compare_progress.hpp"
 #include "runtime/additional_services.hpp"
@@ -183,7 +184,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
-             const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
+             const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity,
+             const Window* host) {
     using scoped_detail::check;
     services::ReservedMemory address_space(options.large_mappings, options.extended_mappings);
     auto& [vm, direct, mappings] = address_space;
@@ -207,6 +209,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedAudio audio;
     services::ScopedAjm ajm;
     services::ScopedPad pad;
+    // Checkpoint replay must never consume external events or host timestamps.
+    if (host && !options.enabled()) pad.bind(host->pad_source());
     services::ScopedUser users;
     services::ScopedWeb web;
     services::ScopedNetwork network;
@@ -321,10 +325,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     if (const char* trace = std::getenv("PS5_TRACE_SCOPED_SLICES"); trace && std::string_view(trace) == "1")
         session.enable_scoped_slice_trace();
     // Session::dispatch can execute many budget slices between services.
+    std::atomic_bool cancelled{};
     std::jthread cancel([&](std::stop_token stop) {
-        while (!stop.stop_requested() && !interrupted)
+        while (!stop.stop_requested() && !interrupted && !(host && host->closed))
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        if (interrupted) engine.cancel();
+        if (!stop.stop_requested()) {
+            cancelled = true;
+            engine.cancel();
+        }
     });
     const auto& image = plan.modules.front();
     ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
@@ -476,7 +484,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto comparisons = ScopedCompareProgress::open();
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
-    while (!interrupted) {
+    while (!interrupted && !cancelled) {
         if (validation) validation->boundary();
         if (parked) resume_graphics();
         if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
@@ -491,7 +499,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
-        auto event = pending ? std::move(*pending) : schedule.next(allowed, &interrupted);
+        auto event = pending ? std::move(*pending) : schedule.next(allowed, &cancelled);
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
         pending.reset();
@@ -1432,7 +1440,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 }
 
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options, Backend backend) {
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
+                    Backend backend, const Window* host) {
     Progress progress;
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
@@ -1505,7 +1514,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         auto cxx = process.initialize ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
-            execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress, interrupted, options, hash.finish());
+            execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
+                    interrupted, options, hash.finish(), host);
         } catch (...) {
             if (progress.stream) progress.stream->finish();
             throw;
@@ -1523,7 +1533,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         progress.print(error.what());
     }
     if (options.observe) progress.report_trace();
-    if (options.failure && progress.executed && progress.events && !interrupted) {
+    if (options.failure && progress.executed && progress.events && !interrupted && !(host && host->closed)) {
         // Never serialize a provider that may already have partially mutated state.
         // Replay to the dispatch boundary preceding the observed failure.
         auto retry = options;
@@ -1531,7 +1541,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
         engine.reset();
-        return run_scoped_live(source, interrupted, retry, backend);
+        return run_scoped_live(source, interrupted, retry, backend, host);
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;

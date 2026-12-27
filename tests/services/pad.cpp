@@ -1,4 +1,5 @@
-#include "services/pad.hpp"
+#include "services/scoped_pad.hpp"
+#include "../../experiments/live/window.hpp"
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,66 @@ struct Memory : cpu::GuestMemory {
         return cpu::CopyResult::ok;
     }
 };
+
+void host_input() {
+    using runtime::live_profile::window_pad_input;
+    constexpr auto state = services::scoped_pad_nids[1];
+    constexpr auto read = services::pad_read_nid;
+    Memory memory;
+    services::ScopedPad pad;
+    auto start = [&](services::Pad::Source source) {
+        pad = {};
+        pad.bind(std::move(source));
+        check(pad.dispatch(services::pad_init_nid, memory, {}) == 0);
+        check(pad.dispatch(services::pad_open_nid, memory, {.rdi = services::ScopedUser::initial_user}) == 1);
+    };
+    auto sample = [&](std::string_view nid, uint32_t buttons, uint8_t left_y, bool host = true) {
+        check(pad.dispatch(nid, memory, {.rdi = 1, .rsi = 8, .rdx = 1}) == (nid == read ? 1u : 0u));
+        const auto data = memory.bytes.data() + 8;
+        uint32_t observed{};
+        uint64_t timestamp{};
+        std::memcpy(&observed, data, sizeof(observed));
+        std::memcpy(&timestamp, data + 80, sizeof(timestamp));
+        check(observed == buttons && data[5] == left_y && data[76] == 1 && data[104] == 1);
+        check((timestamp != 0) == host);
+    };
+
+    struct TestWindow final : runtime::live_profile::Window {
+        void present(runtime::live_profile::DisplayFrame, uint32_t, uint64_t, uint64_t) override {}
+    } window;
+    auto& channel = window.pad;
+    start(window.pad_source());
+    // Queue a quick tap. A bad handle must not consume its leading edge.
+    channel->publish(window_pad_input(0x40), false);
+    channel->publish({}, false);
+    check(pad.dispatch(state, memory, {.rdi = 2, .rsi = 8}) == 0x80920003);
+    check(memory.bytes[8 + 76] == 0);
+    sample(state, 0x40, 255);
+    sample(read, 0, 128);
+    channel->publish(window_pad_input(0x10), false);
+    sample(read, 0x10, 0);
+    channel->publish({}, false);
+    sample(state, 0, 128);
+    channel->publish(window_pad_input(0x4000), false);
+    sample(state, 0x4000, 128);
+    sample(read, 0x4000, 128);
+    channel->publish({}, false);
+    sample(state, 0, 128);
+
+    channel->publish(window_pad_input(0x40), false);
+    sample(read, 0x40, 255);
+    channel->publish(window_pad_input(0x10), false);
+    channel->publish({}, true); // Disconnect drops pending edges and recenters the stick.
+    sample(state, 0, 128);
+    channel->publish(window_pad_input(0x4000), false);
+    sample(read, 0x4000, 128);
+    TestWindow restart;
+    start(restart.pad_source());
+    sample(state, 0, 128);
+    start({});
+    sample(read, 0, 128, false);
+    sample(state, 0, 128, false);
+}
 
 void output_bounds(Memory& memory, size_t length, auto query) {
     memory.bytes.fill(0xcc);
@@ -86,6 +147,7 @@ void binding_checks(std::string symbol, bool (*matches)(const loader::Binding&, 
 }
 
 int main() {
+    host_input();
     binding_checks("hv1luiJrqQM#M#N", services::pad_init_binding);
     binding_checks("xk0AcarP3V4#M#N", services::pad_open_binding);
     binding_checks("gjP9-KQzoUk#M#N", services::pad_controller_information_binding);

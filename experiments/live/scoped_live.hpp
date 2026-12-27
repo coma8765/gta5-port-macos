@@ -79,5 +79,6 @@ struct Checkpoints {
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
-int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, Backend);
+struct Window;
+int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, Backend, const Window*);
 }
