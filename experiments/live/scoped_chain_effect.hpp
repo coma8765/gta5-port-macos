@@ -1,11 +1,12 @@
 #pragma once
 #include "scoped_chain_state.hpp"
 #include "scoped_chain_raster.hpp"
+#include <vector>
 
 namespace ps5::runtime::live_profile {
 inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
         const ChainDraw& draw, std::span<const uint8_t> vs, std::span<const uint8_t> ps,
-        auto&& input, gpu::TiledSurface surface, auto&& writable, const ScopedWriteSet& journal) {
+        auto&& input, gpu::TiledSurface surface, auto&& writable, const ScopedWriteSet* journal) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_chain_effect");
     };
@@ -13,10 +14,9 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
         require(cx.contains(key));
         return cx.at(key);
     };
-    // run_effect_vertex currently exposes one three-lane wave. Never
-    // replay its local lane IDs for another primitive or a nonzero base.
     const auto& r = draw.raster;
-    require(!r.first_vertex && r.vertex_count == 3 && draw.pixel_count == 2 &&
+    require(gpu::generic_draw_range(r.vertex_count,r.first_vertex) && r.vertex_count % 3 == 0 &&
+            draw.vertex_count <= draw.vertex.size() && draw.pixel_count == 2 &&
             c(0x1b3) == 2 && c(0x1b4) == 2 && c(0x1c2) == 1);
     const auto pointer = draw.pixel[0] | (uint64_t(draw.pixel[1]) << 32);
     const auto pixel = scoped_detail::decode_effect_pixel(ps,pointer,input);
@@ -24,13 +24,44 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
     // optionally two from input one. PARAM0 exports RGBA, PARAM1 exports XY.
     require(draw.input_count && draw.interpolants[0] == 0);
     if (pixel.textured) require(draw.input_count >= 2 && draw.interpolants[1] <= 1);
-    std::array<scoped_detail::ScopedEffectVertex,3> vertices;
-    for (unsigned i = 0; i < vertices.size(); ++i) {
-        auto& v = vertices[i];
-        v = scoped_detail::run_effect_vertex(vs,std::span(draw.vertex).first(draw.vertex_count),i,input);
-        if (pixel.textured && !draw.interpolants[1]) v.uv = {v.color[0],v.color[1]};
+    // Resolve all vertex fetches before borrowing the texture. A guest
+    // load can replace the input scratch span, and an invalid later vertex
+    // must fail before the first rectangle touches the destination.
+    using Rectangle = std::array<scoped_detail::ScopedEffectVertex,3>;
+    Rectangle single;
+    std::vector<Rectangle> list;
+    std::span<Rectangle> rectangles(&single,1);
+    if (r.vertex_count > 3) {
+        // The caller charges one tiled surface per primitive against
+        // the chain raster budget before staging this draw.
+        list.resize(r.vertex_count / 3);
+        rectangles = list;
     }
-    scoped_detail::raster_chain_effect_to(vertices,pixel,cx,input,surface,writable,&journal,
-        draw.scissor,{r.x,r.y,r.width,r.height});
+    const auto user = std::span(draw.vertex).first(draw.vertex_count);
+    auto first = r.first_vertex;
+    for (auto& vertices : rectangles) {
+        for (unsigned lane = 0; lane < vertices.size(); ++lane) {
+            auto& v = vertices[lane];
+            v = scoped_detail::run_effect_vertex(vs,user,lane,input,first);
+            if (pixel.textured && !draw.interpolants[1]) v.uv = {v.color[0],v.color[1]};
+        }
+        first += 3;
+    }
+
+    // A single decoded pixel stage references at most one immutable image.
+    // Share its checked view across the list, preserving draw order for blending.
+    decltype(input(uint64_t{},size_t{})) texture{};
+    uint64_t address{};
+    auto sample = [&](uint64_t at, size_t n) -> std::span<const uint8_t> {
+        if (texture.empty()) {
+            texture = input(at,n);
+            address = at;
+        }
+        require(at == address && n == texture.size());
+        return texture;
+    };
+    for (const auto& vertices : rectangles)
+        scoped_detail::raster_chain_effect_to(vertices,pixel,cx,sample,surface,writable,journal,
+            draw.scissor,{r.x,r.y,r.width,r.height});
 }
 }

@@ -19,14 +19,14 @@ inline void require_vertex(bool ok) {
     if (!ok) throw std::runtime_error("unsupported_scoped_effect_vertex");
 }
 
-// GFX10 wave64 primitive shader for a single non-indexed triangle. Straight
+// GFX10 wave64 primitive shader for one non-indexed primitive. Straight
 // line arithmetic only. Resolve guest loads through the caller's ownership
 // and read-after-write checks, never by dereferencing the encoded pointers.
 inline ScopedEffectVertex run_effect_vertex(std::span<const uint8_t> program,
-        std::span<const uint32_t> user, unsigned lane, auto&& input) {
+        std::span<const uint32_t> user, unsigned lane, auto&& input, uint32_t first = 0) {
     using W = uint32_t;
     using Q = uint64_t;
-    require_vertex(lane < 3 && user.size() <= 32 && !(program.size() & 3));
+    require_vertex(lane < 3 && first <= UINT32_MAX - lane && user.size() <= 32 && !(program.size() & 3));
     std::array<W,128> s{}, v{};
     std::array<bool,128> scalar{}, vector{};
     auto set = [&](unsigned i, W x) {
@@ -105,7 +105,9 @@ inline ScopedEffectVertex run_effect_vertex(std::span<const uint8_t> program,
     set(3, 0x103);
     for (unsigned i = 0; i < user.size(); ++i) set(8+i, user[i]);
     put(0, (1u<<10) | (2u<<20));
-    put(5, lane);
+    // V_CNDMASK and primitive connectivity use local lanes. Only the
+    // vertex ID used for guest fetches advances through the draw.
+    put(5, first + lane);
     put(8, 0); // instance zero
     bool allocated{}, primitive{}, position{}, color{}, uv{}, scc{}, compared{};
     ScopedEffectVertex result;

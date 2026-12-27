@@ -18,15 +18,16 @@ void test_scoped_effect_vertex() {
     std::array<uint32_t,4> user{uint32_t(pointer),uint32_t(pointer>>32)};
     std::array<float,4> values{.25f,.5f,.75f,1.f};
     unsigned fetches=0;
+    uint64_t expected=pointer+16;
     auto input=[&](uint64_t at,size_t count) {
-        check(at==pointer+16 && count==sizeof(values));
+        check(at==expected && count==sizeof(values));
         ++fetches;
         auto bytes=std::bit_cast<std::array<uint8_t,16>>(values);
         return std::vector<uint8_t>(bytes.begin(),bytes.end());
     };
-    auto execute=[&](unsigned lane) {
+    auto execute=[&](unsigned lane,uint32_t first=0) {
         auto bytes=std::bit_cast<std::array<uint8_t,sizeof(program)>>(program);
-        return scoped_detail::run_effect_vertex(bytes,user,lane,input);
+        return scoped_detail::run_effect_vertex(bytes,user,lane,input,first);
     };
     for (unsigned lane=0;lane<3;++lane) {
         values[0]=.25f*lane;
@@ -35,8 +36,8 @@ void test_scoped_effect_vertex() {
               vertex.color==std::array<float,4>{1,.75f,.5f,values[0]});
     }
     check(fetches==3);
-    auto reject=[&](unsigned lane) {
-        try { execute(lane); }
+    auto reject=[&](unsigned lane,uint32_t first=0) {
+        try { execute(lane,first); }
         catch (const std::runtime_error& e) {
             check(std::string_view(e.what())=="unsupported_scoped_effect_vertex");
             return;
@@ -66,5 +67,26 @@ void test_scoped_effect_vertex() {
     const auto count=fetches;
     reject(2);
     check(fetches==count);
+
+    // v5 addresses absolute record first+lane. Reject both an out-of-range
+    // descriptor index and a wrapped index before calling the input provider.
+    check(execute(0,1).position==values);
+    reject(1,1);
+    reject(2,UINT32_MAX); // would wrap to the valid record 1
+    check(fetches==count+1);
+
+    // V_CNDMASK selects by primitive-local lane even beyond a wave boundary.
+    program[10]=0xbe8c0482; // s_mov_b64 s[12:13], 2
+    program[11]=0xd5010001; // v_cndmask_b32 v1, 0, 1.0, s[12:13]
+    program[12]=(12u<<18)|(242u<<9)|128u;
+    constexpr uint32_t first=65;
+    user[2]=first+3;
+    for (unsigned lane=0;lane<3;++lane) {
+        expected=pointer+16*(first+lane);
+        auto position=values;
+        position[0]=lane==1 ? 1.f : 0.f;
+        check(execute(lane,first).position==position);
+    }
+    check(fetches==count+4);
 }
 }
