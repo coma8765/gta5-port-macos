@@ -876,6 +876,77 @@ void stencil_continuation() {
     check(calls==1);
 }
 
+void padded_geometry_keys() {
+    // Five by four 64 KiB color tiles use 5120 keys, but the acquired
+    // buffer covers two 512x256 metadata blocks of 4096 bytes each.
+    constexpr Word width = 640, height = 256;
+    constexpr size_t active = 5 * 4 * 256, backing = 2 * 4096;
+    auto cx = geometry_context();
+    cx[7] = ((height-1) << 16) | (width-1);
+    cx[0x31c] = 0x10040730;
+    for (Word slot=0; slot<3; ++slot) {
+        cx[0x3b0+slot] = ((width-1) << 14) | (height-1);
+        cx[0x318+15*slot] = Word((color + slot*0x200000) >> 8);
+        cx[0x325+15*slot] = Word((keys + slot*backing) >> 8);
+    }
+    SubmissionCapture capture{};
+    capture.commands.address = 0x10000;
+    capture.commands.words = {0xc0036400,0x30000,0,0x80000000,1};
+    capture.resources.push_back({0x30000,{0x42,2,0,0,4,0,0,0}});
+    append(capture,cx,0x40000);
+    const auto queue = reduce(capture);
+    const auto& first = std::get<IndexedDrawStep>(queue.steps.at(0));
+    const auto layout = indexed_geometry_layout(first);
+    check(layout.colors.targets.front().keys.bytes == active);
+    std::vector<Resource> inputs;
+    for (auto r : layout.writes()) {
+        auto& bytes = inputs.emplace_back(Resource{r.address,std::vector<uint8_t>(r.bytes)}).bytes;
+        if (r.address == keys) {
+            std::ranges::fill(bytes,0x40);
+            bytes.resize(backing);
+            for (size_t i=active; i<backing; ++i) bytes[i] = uint8_t(i);
+        } else if (r.address == layout.depth.htile.address) {
+            const Word expanded = 0xfffc000f;
+            for (size_t i=0; i<r.bytes; i+=4) std::memcpy(bytes.data()+i,&expanded,4);
+        }
+    }
+    std::vector<Snapshot> memory;
+    for (const auto& r : inputs) memory.push_back({r.address,r.bytes});
+    auto rejects = [&](auto action, std::string_view reason) {
+        try { action(); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("invalid padded geometry accepted");
+    };
+    rejects([&] { indexed_geometry_pass(first,memory); },"invalid_mrt_snapshot");
+    for (auto wrong : {BufferRange{keys,active},BufferRange{keys+4096,backing}}) {
+        const std::array proof{wrong};
+        rejects([&] { indexed_geometry_pass(first,memory,{},proof); },"invalid_mrt_snapshot");
+    }
+    const std::array acquired{BufferRange{keys,backing}};
+    const auto pass = indexed_geometry_pass(first,memory,{},acquired);
+    const auto& target = pass.colors.targets.front();
+    const auto plane = pass.key_plane(target);
+    const auto writes = pass.writes();
+    check(target.keys.bytes == active && plane.address == keys && plane.bytes == backing &&
+          writes.size() == inputs.size() && writes[1].address == keys && writes[1].bytes == backing);
+    auto outputs = inputs;
+    for (const auto& t : pass.colors.targets) {
+        auto it = std::ranges::find(outputs,t.keys.address,&Resource::address);
+        check(it != outputs.end() && it->bytes.size() >= t.keys.bytes);
+        std::fill_n(it->bytes.begin(),t.keys.bytes,0xff);
+    }
+    validate_indexed_geometry_planes(pass,memory,outputs,first.indices.draw_offset);
+    for (size_t i : {active,backing-1}) {
+        outputs[1].bytes[i] ^= 1;
+        rejects([&] { validate_indexed_geometry_planes(pass,memory,outputs,first.indices.draw_offset); },
+                "invalid_geometry_keys");
+        outputs[1].bytes[i] ^= 1;
+    }
+    outputs[1].bytes.resize(active);
+    rejects([&] { validate_indexed_geometry_planes(pass,memory,outputs,first.indices.draw_offset); },
+            "invalid_geometry_outputs");
+}
+
 void geometry() {
     auto cx = geometry_context();
     SubmissionCapture capture{};
@@ -1128,7 +1199,12 @@ void version_budget() {
     reject_charge((8u<<20)+1);
     budget.charge(8u<<20,16);
     reject_charge(1);
+    // Only synchronized replacements may consume the additional version.
+    budget.charge(single,0,false,true);
+    check(!budget.replacement_remaining && !budget.remaining);
+    reject_charge(1);
     auto display=IndexedVersionBudget::postprocess();
+    check(!display.replacement_remaining);
     for (unsigned i=0;i<9;++i) display.charge(single,i,i%2);
     check(!display.remaining && !display.geometry_remaining);
     auto invalid = [&](size_t n) {
@@ -1217,6 +1293,7 @@ int main() {
     display_tail();
     version_budget();
     geometry();
+    padded_geometry_keys();
     stencil_continuation();
     dense();
     plain_tiles();

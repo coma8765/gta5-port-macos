@@ -160,7 +160,72 @@ void htile_producer() {
     });
 }
 
+void inline_producer() {
+    using indexed_fills_detail::inline_fill_word;
+    auto make = [](Word src, Word literal = 0) {
+        auto c = fixture();
+        auto& w = c.commands.words;
+        w.resize(22);
+        w[14] = 0x402c0000;
+        w[15] = 0x88;
+        w[16] = 0xc0047600;
+        w.insert(w.end(),{0xc0031500,4,1,1,0x41});
+        std::vector<Word> code{0xd7460000, 4u | (134u<<9) | (256u<<18),
+                               0x7e000200u | (1u<<17) | src};
+        if (src == 255) code.push_back(literal);
+        code.insert(code.end(),{0xe0102000, (128u<<24) | (1u<<8), 0xbf810000});
+        auto& bytes = c.resources[1].bytes;
+        bytes.assign(size,0);
+        std::memcpy(bytes.data(),code.data(),code.size()*4);
+        return c;
+    };
+    for (Word src : {128u,192u,193u,208u,255u}) {
+        const auto c = make(src,0xabababab);
+        visit(c,[&](auto& grid,auto&,auto& memory) {
+            const Word expected = src==255 ? 0xabababab : src<=192 ? src-128 : 192u-src;
+            check(inline_fill_word(c,grid,memory)==expected);
+            const BufferRange backing{dst0,size};
+            IndexedGridProof proof{grid.offset,{{indexed_cmask_descriptor(grid,backing),false,true}},
+                                   {},{},c.commands.address};
+            auto resolve = [&] { return indexed_metadata_fill(c,grid,proof,memory,backing); };
+            const auto metadata = resolve();
+            check(metadata && metadata->value == expected && !metadata->constants.bytes);
+            ++proof.segment;
+            check(!resolve());
+            --proof.segment;
+            ++proof.offset;
+            check(!resolve());
+            --proof.offset;
+            proof.accesses.front().read = true;
+            check(!resolve());
+            auto stale = c.resources[1].bytes;
+            stale[8] ^= 1;
+            memory[1].data = stale;
+            rejects("changed_indexed_fill_program",[&]{inline_fill_word(c,grid,memory);});
+        });
+    }
+    auto reject = [&](std::string_view reason, auto mutate) {
+        auto c = make(128);
+        mutate(c);
+        visit(c,[&](auto& grid,auto&,auto& memory) {
+            rejects(reason,[&]{inline_fill_word(c,grid,memory);});
+        });
+    };
+    reject("invalid_indexed_fill_origin",[](auto& c){ c.commands.words[2]=1; });
+    reject("unsupported_indexed_fill_layout",[](auto& c){ c.commands.words[15]=0x90; });
+    reject("invalid_indexed_fill_buffer",[](auto& c){ c.commands.words[19]=8<<16; });
+    reject("invalid_indexed_fill_buffer",[](auto& c){ c.commands.words[20]--; });
+    reject("invalid_indexed_fill_buffer",[](auto& c){ c.commands.words[21]^=1; });
+    reject("invalid_indexed_fill_extent",[](auto& c){ c.resources[4].bytes.push_back(0); });
+    reject("indexed_fill_read_alias",[](auto& c){ c.commands.words[18]=ac; });
+    for (size_t i : {0u,4u,8u,12u,16u,20u})
+        reject("unsupported_indexed_fill_kernel",[&](auto& c){
+            c.resources[1].bytes[i] ^= i==8 ? 0x80 : 1;
+        });
+}
+
 int main() {
+    inline_producer();
     htile_producer();
     queue_pair(true);
     queue_pair(false);

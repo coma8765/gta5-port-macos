@@ -10,11 +10,26 @@ struct GeometryAttachments {
 
     template<class Overlap>
     bool active(Overlap overlaps) const {
-        for (const auto& t : plan.colors.targets)
-            if (overlaps(t.color.address,t.color.bytes) || overlaps(t.keys.address,t.keys.bytes)) return true;
+        for (const auto& t : plan.colors.targets) {
+            const auto keys = plan.key_plane(t);
+            if (overlaps(t.color.address,t.color.bytes) || overlaps(keys.address,keys.bytes)) return true;
+        }
         for (auto r : {plan.depth.depth,plan.depth.stencil,plan.depth.htile})
             if (overlaps(r.address,r.bytes)) return true;
         return false;
+    }
+
+    // Attachment equality uses active DCC keys. IndexedSurface retains the
+    // acquired suffix separately and indexed_writeback restores it verbatim.
+    IndexedSurface color_target(const IndexedDrawStep& draw, std::span<const Snapshot> current,
+                                Word slot) const {
+        const auto& target = plan.colors.targets.at(slot);
+        const auto keys = plan.key_plane(target);
+        auto surface = indexed_target(draw,current,slot);
+        if (surface.address != target.color.address || surface.bytes != target.color.bytes ||
+            surface.key_address != keys.address || surface.key_bytes != keys.bytes)
+            fail("indexed_attachment_change");
+        return surface;
     }
 
     id<MTLRenderCommandEncoder> begin(id<MTLDevice> device, id<MTLCommandBuffer> commands,
@@ -38,7 +53,7 @@ struct GeometryAttachments {
         for (Word slot=0; slot<plan.colors.targets.size(); ++slot) {
             if (display && display->selects(plan.colors.targets[slot].color.address))
                 fail("invalid_geometry_display");
-            if (slot) extra.push_back(indexed_target(draw,current,slot));
+            if (slot) extra.push_back(color_target(draw,current,slot));
             auto texture = slot ? indexed_texture_uma(device,extra.back()) : primary;
             if (!texture) fail("indexed_geometry_allocation");
             textures.push_back(texture);

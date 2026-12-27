@@ -22,6 +22,39 @@ struct IndexedExecution {
 using IndexedGridRenderer = std::function<std::vector<Resource>(
     const GridStep&, IndexedStreamPosition, std::span<const Snapshot>, IndexedGridHazards&, IndexedGridProof&)>;
 
+// Validate the original V#s as well as the program and the destination.
+// Execution checks current bytes. The journal independently reconstructs
+// the same clear from its paused capture and protects any scalar source.
+struct IndexedMetadataFill {
+    Word value;
+    BufferRange constants{};
+};
+
+inline std::optional<IndexedMetadataFill> indexed_metadata_fill(const SubmissionCapture& capture,
+        const GridStep& grid, const IndexedGridProof& proof, std::span<const Snapshot> memory,
+        BufferRange backing) {
+    if (proof.image || !proof.images.empty() || proof.offset != grid.offset ||
+        proof.segment != capture.commands.address) return {};
+    if (proof.accesses.size() == 1) {
+        const auto& store = proof.accesses.front();
+        if (store.read || !store.written || store.specialized ||
+            store.descriptor != indexed_cmask_descriptor(grid,backing)) return {};
+        return IndexedMetadataFill{indexed_fills_detail::inline_fill_word(capture,grid,memory)};
+    }
+    if (proof.accesses.size() != 2) return {};
+    const auto& read = proof.accesses[0];
+    const auto& store = proof.accesses[1];
+    if (!read.read || read.written || store.read || !store.written || store.specialized) return {};
+    for (Word i=0; i<4; ++i)
+        if (register_value(grid.registers,0x2e40+i) != store.descriptor[i] ||
+            register_value(grid.registers,0x2e44+i) != read.descriptor[i]) return {};
+    const auto fill = indexed_fills_detail::resolve(capture,grid,memory,false);
+    if (fill.output.address != backing.address || fill.output.bytes != backing.bytes) return {};
+    Word value;
+    std::memcpy(&value,fill.value.data(),sizeof(value));
+    return IndexedMetadataFill{value,fill.constants};
+}
+
 // Charge every staged version, including replacements. Only the final
 // version of each range is presented to the separate guest write journal.
 struct IndexedVersionBudget {
@@ -31,18 +64,23 @@ struct IndexedVersionBudget {
     // those validated outputs may use this additional allowance.
     size_t geometry_remaining = indexed_range_payload_limit;
 
+    // Bound replacement traffic separately from the final write journal.
+    size_t replacement_remaining = indexed_range_payload_limit;
+
     // Only post-depth passes with a validated wait/grid/draw/wait scanout can reserve this budget.
     // Multiple passes can replace the same tile backing, so version traffic
     // is bounded independently of the smaller final publication budget.
     static constexpr IndexedVersionBudget postprocess() {
-        return {9 * indexed_range_payload_limit,0};
+        return {9 * indexed_range_payload_limit,0,0};
     }
-    void charge(size_t bytes, size_t offset, bool geometry = false) {
+    void charge(size_t bytes, size_t offset, bool geometry = false, bool replacement = false) {
         const auto extra = geometry ? std::min(geometry_remaining,bytes) : 0;
-        if (!bytes || bytes > indexed_range_payload_limit || bytes-extra > remaining)
+        const auto reuse = replacement ? std::min(replacement_remaining,bytes-extra) : 0;
+        if (!bytes || bytes > indexed_range_payload_limit || bytes-extra-reuse > remaining)
             throw Error{"indexed_working_set_limit",offset};
         geometry_remaining -= extra;
-        remaining -= bytes-extra;
+        replacement_remaining -= reuse;
+        remaining -= bytes-extra-reuse;
     }
 };
 
@@ -326,12 +364,17 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
     }
     std::set<Address> pending_outputs;
-    std::set<Address> grid_buffers;
+    std::set<Address> grid_buffers, zero_fills, geometry_planes;
     auto budget = tail.postprocess ? IndexedVersionBudget::postprocess() : IndexedVersionBudget{};
+    auto replaces_geometry = [&](Address address) {
+        return geometry_planes.contains(address) && !pending_outputs.contains(address);
+    };
     auto stage = [&](Resource result, size_t offset, bool geometry = false) {
         const auto size = result.bytes.size();
-        budget.charge(size,offset,geometry);
+        budget.charge(size,offset,geometry,replaces_geometry(result.address));
+        geometry_planes.erase(result.address);
         pending_outputs.insert(result.address);
+        zero_fills.erase(result.address);
         if (plan) plan->check_guard_write(result.address,size,offset);
         // The reducer already read all tables from the initial snapshots.
         for (const auto& table : tables) {
@@ -381,6 +424,21 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                         throw Error{"invalid_indexed_cmask_write",grid->offset};
                 }
                 proof.segment = location.segment;
+                // A zero-looking HTILE alone does not prove a clear. Bind the
+                // actual scalar fill at dispatch time and verify its output.
+                BufferRange clear{};
+                if (location.segment == input.commands.address && results.size() == 1 &&
+                    !proof.image && proof.images.empty() && grid->control == 0x41) {
+                    try {
+                        const auto& result = results.front();
+                        const BufferRange range{result.address,result.bytes.size()};
+                        const auto fill = indexed_metadata_fill(input,*grid,proof,memory,range);
+                        if (fill && !fill->value && std::ranges::all_of(result.bytes,[](uint8_t b){return !b;}))
+                            clear = range;
+                    } catch (const Error&) {
+                        // Other kernels cannot establish depth clear provenance.
+                    }
+                }
                 for (auto& r : results) {
                     grid_buffers.erase(r.address);
                     for (const auto& access : proof.accesses) {
@@ -392,6 +450,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                     }
                     stage(std::move(r),grid->offset);
                 }
+                if (clear.bytes && grid_buffers.contains(clear.address)) zero_fills.insert(clear.address);
                 out.proofs.push_back(std::move(proof));
                 ++out.grids;
                 pending = pending_compute = true;
@@ -427,9 +486,20 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             // single encoder. No synchronization or compute step is crossed.
             std::vector<IndexedBatchItem> batch{{&draw,location.segment,ordinal++}};
             std::optional<IndexedGeometryPass> geometry;
+            std::vector<BufferRange> acquired;
             if (!query && indexed_geometry_route(draw)) {
-                geometry = indexed_geometry_pass(draw,memory,current_fill);
-                batch.front().current_fill = current_fill;
+                for (const auto& snapshot : memory)
+                    if (grid_buffers.contains(snapshot.address))
+                        acquired.push_back({snapshot.address,snapshot.data.size()});
+                auto fill = current_fill;
+                if (!zero_fills.empty()) {
+                    const auto db = indexed_depth_layout(draw);
+                    if (db.depth_only_keys && db.write_depth && !db.clear_bits &&
+                        zero_fills.contains(db.htile.address)) fill = db.htile;
+                }
+                geometry = indexed_geometry_pass(draw,memory,fill,acquired);
+                batch.front().acquired_buffers = acquired;
+                batch.front().current_fill = fill;
             }
             while (i+1 < count) {
                 const auto following = locate(i+1);
@@ -438,7 +508,10 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 if (&draw == tail.overlay) {
                     if (!same_indexed_display_attachment(draw,*next)) throw Error{"invalid_indexed_display_draw",offset};
                 } else if (!same_indexed_attachment(draw,*next)) break;
-                if (geometry) (void)indexed_mrt_raster(*next,geometry->colors);
+                if (geometry) {
+                    (void)indexed_mrt_raster(*next,geometry->colors);
+                    geometry->check_key_indices(next->indices);
+                }
                 batch.push_back({next,following.segment,ordinal++});
                 ++i;
             }
@@ -472,14 +545,14 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 auto projected = budget;
                 for (const auto& target : targets)
                     for (auto plane : {target.color,target.keys}) {
-                        projected.charge(plane.bytes,offset);
+                        projected.charge(plane.bytes,offset,false,replaces_geometry(plane.address));
                         if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
                     }
             };
             if (geometry) {
                 auto projected = budget;
                 for (auto plane : geometry->writes()) {
-                    projected.charge(plane.bytes,offset,true);
+                    projected.charge(plane.bytes,offset,true,replaces_geometry(plane.address));
                     if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
                     if (command_alias(plane.address,plane.bytes))
                         throw Error{"indexed_write_command_alias",offset,plane.address,plane.bytes};
@@ -510,7 +583,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 for (auto plane : indexed_post_depth_writes(draw)) post_outputs.push_back(plane);
                 auto projected = budget;
                 for (auto plane : post_outputs) {
-                    projected.charge(plane.bytes,offset,true);
+                    projected.charge(plane.bytes,offset,true,replaces_geometry(plane.address));
                     if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
                     if (command_alias(plane.address,plane.bytes))
                         throw Error{"indexed_write_command_alias",offset,plane.address,plane.bytes};
@@ -604,6 +677,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 }
             }
             for (auto& write : pass.writes) stage(std::move(write),offset,geometry.has_value() || post);
+            if (geometry)
+                for (auto plane : geometry->writes()) geometry_planes.insert(plane.address);
             out.changed_pixels.push_back(pass.changed_pixels);
             out.distinct_rgb.push_back(pass.distinct_rgb);
         }

@@ -161,6 +161,7 @@ struct IndexedBatchItem {
     Address segment;
     size_t ordinal;
     std::optional<BufferRange> current_fill{};
+    std::span<const BufferRange> acquired_buffers{};
 };
 struct IndexedPassResult {
     std::vector<Resource> writes;

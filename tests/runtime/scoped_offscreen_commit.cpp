@@ -928,6 +928,136 @@ int main() try {
             engine->read(r.address,bytes);
             check(bytes == r.bytes);
         }
+
+        // Scalar fills produce the complete RGBA16 key page, a BGRA key
+        // page and depth-only HTILE. The original padding is deliberately
+        // different from the acquired contents. The draw can only expand
+        // the first 256 bytes of slot zero, not the rest of its page.
+        constexpr uint32_t fh = h+0x600, fc = code+0x600, constants = base+0x8000;
+        constexpr uint32_t single = cx+0x500, query_cx = cx+0x600, counters = base+0xc000;
+        const std::array<uint32_t,12> kernel{
+            0xd7460000,8u|(134u<<9)|(256u<<18),0xf4200002u|(106u<<6),0xfa000000,
+            0xbf8cc07f,0x7e02026a,0xe0102000,0x80000100,0xbf810000};
+        std::array<uint32_t,52> fhdr{};
+        std::ranges::copy(header,fhdr.begin());
+        fhdr[16] = sizeof(fhdr); fhdr[17] = sizeof(kernel);
+        fhdr[30] = 192-120; fhdr[32] = 194-128;
+        fhdr[38] = 0; fhdr[39] = 11|(1<<16); fhdr[44] = 0xffff0000;
+        fhdr[47] = 0; fhdr[48] = 0x80008004; // Read s4, write s0, no EUD.
+        engine->write(fh,std::bit_cast<std::array<uint8_t,sizeof(fhdr)>>(fhdr));
+        engine->write(fc,std::bit_cast<std::array<uint8_t,sizeof(kernel)>>(kernel));
+        check(!shaders.create(engine->memory(),slot+160,fh,fc,owned));
+        context[0x31c] = 0x10040730;
+        context[0x10] = 0xa0000183;
+        context[0x11] = 0x20000181;
+        context[0x203] = 0;
+        pass.resources.pop_back(); // Replace the original CX table.
+        for (auto& r : pass.resources) engine->read(r.address,r.bytes);
+        save(fh,sizeof(fhdr));
+        save(fc,sizeof(kernel));
+        engine->write(constants,std::vector<uint8_t>(32,0));
+        engine->write(constants,std::vector<uint8_t>(4,0x40));
+        save(constants,32);
+        auto table_at = [&](uint32_t address, std::span<const uint32_t> data) {
+            engine->write(address,{reinterpret_cast<const uint8_t*>(data.data()),data.size_bytes()});
+            save(address,data.size_bytes());
+        };
+        std::vector<uint32_t> pairs;
+        for (auto [reg,value] : context) pairs.insert(pairs.end(),{reg,value});
+        table_at(cx,pairs);
+        table_at(single,std::array<uint32_t,10>{0x8e,7,0x8f,7,0x1c5,4,0x200,0,0x325,keys>>8});
+        table_at(query_cx,std::array<uint32_t,6>{0x8e,0,0x8f,0,0x200,0x62});
+        save(counters,256);
+        save(counters+256,8);
+        std::fill(outputs[1].bytes.begin()+256,outputs[1].bytes.end(),0x40);
+        fill(outputs.back().bytes,0xfffc000f);
+        outputs.front().bytes.front() ^= 1;
+        const auto mrt = words;
+        words = {0xc0067600,0x204,0,0,0,64,1,1,0xc0027600,0x20c,fc>>8,0,
+                 0xc0027600,0x212,0x402c0040,0x90};
+        std::vector<gpu::IndexedGridProof> seeds;
+        auto seed = [&](uint32_t dest, uint32_t bytes, uint32_t cb) {
+            const std::array<uint32_t,4> write{dest,4u<<16,bytes/4,0x14204};
+            const std::array<uint32_t,4> read{cb,16u<<16,1,0x4dfac};
+            words.insert(words.end(),{0xc0087600,0x240});
+            words.insert(words.end(),write.begin(),write.end());
+            words.insert(words.end(),read.begin(),read.end());
+            seeds.push_back({words.size(),{{read,true,false,true},{write,false,true}},{},{},base});
+            words.insert(words.end(),{0xc0031500,bytes/256,1,1,0x41});
+        };
+        seed(keys,4096,constants);
+        seed(keys+4096,4096,constants);
+        seed(ht,32768,constants+16);
+        auto barrier = [&] {
+            words.insert(words.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+        };
+        barrier();
+        const auto acquire_word = words.size()-8;
+        words.insert(words.end(),mrt.begin(),mrt.end());
+        barrier();
+        // Repeated acquired MRT uses the expanded plane, not the old zero fill.
+        words.insert(words.end(),mrt.begin(),mrt.end());
+        barrier();
+        words.insert(words.end(),{0xc0039f00,single,0,0x80000000,5});
+        words.insert(words.end(),w.begin()+8,w.begin()+23);
+        barrier();
+        words.insert(words.end(),{0xc0423700,0x40100200,counters,0});
+        words.resize(words.size()+64);
+        words.insert(words.end(),{0xc0024600,0x139,counters,0,0xc0039f00,query_cx,0,0x80000000,3});
+        words.insert(words.end(),w.begin()+8,w.begin()+23);
+        words.insert(words.end(),{0xc0024600,0x139,counters+8,0,0xc0064900,0x6200514,0x40000000,
+                                  counters+256,0,1,0,0});
+        const std::array visibility{gpu::IndexedVisibility{counters,47}};
+        auto publish_seeded = [&] {
+            engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+            std::vector<gpu::Snapshot> snapshots;
+            for (const auto& r : pass.resources) snapshots.push_back({r.address,r.bytes});
+            const auto plan = gpu::plan_indexed_segments({words,snapshots},base,gpu::IndexedTailPolicy::uma);
+            const auto& queue = plan.segments.front().queue;
+            const auto verified = verify_scoped_offscreen_programs(*engine,shaders,pass,queue,owned,&plan);
+            return commit_scoped_offscreen(*engine,mappings,vm,state,pass,queue,outputs,verified,
+                descriptor,[]{return uint64_t{};},nullptr,seeds,nullptr,&plan,visibility);
+        };
+        auto reject_seeded = [&](std::string_view why) {
+            try { (void)publish_seeded(); check(false); }
+            catch (const gpu::Error& e) { check(why == e.reason); }
+            catch (const std::runtime_error& e) { check(why == e.what()); }
+            unchanged();
+        };
+        outputs[1].bytes.back() = 0xff; // original suffix, stale after acquired clear
+        reject_seeded("invalid_geometry_keys");
+        outputs[1].bytes.back() = 0x40;
+        std::swap(seeds.front().accesses[0],seeds.front().accesses[1]);
+        reject_seeded(invalid);
+        std::swap(seeds.front().accesses[0],seeds.front().accesses[1]);
+        words.erase(words.begin()+acquire_word,words.begin()+acquire_word+8);
+        reject_seeded(invalid);
+        words.insert(words.begin()+acquire_word,{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+        auto& clear = std::ranges::find(pass.resources,constants,&gpu::Resource::address)->bytes;
+        clear[16] = 1;
+        engine->write(constants,clear);
+        reject_seeded(invalid);
+        clear[16] = 0;
+        engine->write(constants,clear);
+        auto& single_table = std::ranges::find(pass.resources,single,&gpu::Resource::address)->bytes;
+        single_table[36] ^= 0x30; // Same-sized acquired page, but paired with a different CB.
+        engine->write(single,single_table);
+        reject_seeded(invalid);
+        single_table[36] ^= 0x30;
+        engine->write(single,single_table);
+        const auto retired = publish_seeded();
+        check(!retired.blank_flip && retired.acquires == 4 && retired.releases == 1);
+        for (const auto& r : outputs) {
+            auto bytes = r.bytes;
+            engine->read(r.address,bytes);
+            check(bytes == r.bytes);
+        }
+        std::array<uint8_t,256> samples{};
+        engine->read(counters,samples);
+        check(samples == std::bit_cast<decltype(samples)>(gpu::indexed_visibility_words(47)));
+        std::array<uint8_t,8> completion{};
+        engine->read(counters+256,completion);
+        check(std::bit_cast<uint64_t>(completion) == 1);
     }
     return 0;
 } catch (const std::runtime_error& e) {

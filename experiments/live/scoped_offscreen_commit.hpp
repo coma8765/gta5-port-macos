@@ -13,6 +13,7 @@
 #include "scoped_offscreen_programs.hpp"
 #include "../gpu/indexed_display.hpp"
 #include "../gpu/indexed_execution.hpp"
+#include "../gpu/indexed_fills.hpp"
 
 #include "../gpu/indexed_attachment.hpp"
 #include "../gpu/indexed_grid.hpp"
@@ -211,9 +212,11 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     bool has_geometry = false;
     using Output = ScopedOffscreenOutput;
     std::map<Address,Output> outputs;
+    std::set<Address> consumed_db;
     auto output = [&](Address address, size_t bytes, bool compute_buffer = false, Plane geometry = Plane::none,
                       const gpu::IndexedDepthLayout* acquired_db = nullptr,
                       const Output::Descriptor* direct_image = nullptr) {
+        require(!consumed_db.contains(address));
         auto [it, inserted] = outputs.emplace(address, Output{bytes,compute_buffer,geometry,direct_image});
         require(inserted || it->second.merge(address,bytes,compute_buffer,geometry,acquired_db));
     };
@@ -265,6 +268,41 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     const auto current_fill = scanout ? std::nullopt :
         chained ? gpu::indexed_batch_fill(reduced,previous_fill) :
         gpu::indexed_batch_fill(reduced.segments.front().queue,previous_fill);
+    // Only direct scalar fills can seed geometry metadata. Reconstruct the
+    // acquired version from the authenticated kernel and immutable constants,
+    // without trusting renderer-supplied intermediate bytes.
+    struct Producer { const gpu::GridStep* grid; const gpu::IndexedGridProof* proof; };
+    std::map<Address,Producer> producers;
+    std::vector<gpu::Resource> seeds;
+    std::vector<gpu::BufferRange> acquired;
+    std::vector<gpu::Snapshot> geometry_memory;
+    std::optional<gpu::BufferRange> geometry_fill;
+    std::optional<gpu::IndexedGeometryPass> last_geometry;
+    bool db_acquired = false;
+    auto seed = [&](gpu::BufferRange range, Plane kind) {
+        const auto it = outputs.find(range.address);
+        if (!range.bytes || it == outputs.end()) return;
+        auto& prior = it->second;
+        require(prior.compute_buffer_only && prior.geometry == Plane::none && producers.contains(range.address));
+        const auto [grid,proof] = producers.at(range.address);
+        const gpu::BufferRange backing{range.address,prior.bytes};
+        const auto fill = gpu::indexed_metadata_fill(capture,*grid,*proof,grid_memory,backing);
+        require(fill.has_value());
+        if (fill->constants.bytes) eud_inputs.push_back(fill->constants);
+        const auto value = fill->value;
+        if (kind == Plane::htile) {
+            require(range.bytes == prior.bytes && !value);
+            geometry_fill = range;
+        } else acquired.push_back(backing);
+        const auto dst = std::ranges::find(geometry_memory,range.address,&gpu::Snapshot::address);
+        require(dst != geometry_memory.end() && dst->data.size() == prior.bytes);
+        seeds.push_back({range.address,std::vector<uint8_t>(prior.bytes)});
+        for (size_t i=0; i<prior.bytes; i+=sizeof(value))
+            std::memcpy(seeds.back().bytes.data()+i,&value,sizeof(value));
+        dst->data = seeds.back().bytes;
+        prior.geometry = kind;
+        prior.compute_buffer_only = false;
+    };
     bool pending = false, pending_compute = false, drawn = false;
     const gpu::IndexedDrawStep* display_base = nullptr;
     const gpu::IndexedDrawStep* adjacent = nullptr;
@@ -295,6 +333,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 if (gpu::graphics_scratch_acquire(s->value)) {
                     pending = pending_compute = false;
                     hazards.acquire();
+                    db_acquired = last_geometry.has_value();
                 }
                 break;
             default: break;
@@ -310,6 +349,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                      (!pending_compute && gpu::indexed_stencil_continuation(*previous,*adjacent)) ||
                      (adjacent->occlusion_address && !pending_compute)));
         }
+        const bool continuing = pending;
         pending = true;
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
             const auto& other = std::get<gpu::IndexedDrawStep>(supplied);
@@ -350,10 +390,34 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 require(q.address == draw->occlusion_address && sample.first == q.address &&
                         q.draw_offset == segment.offset + draw->indices.draw_offset && !(sample.second >> 63));
                 (void)gpu::indexed_query_raster(*draw);
-                (void)gpu::indexed_query_depth(*draw,bindings);
-                const auto db = gpu::indexed_depth_layout(*draw);
-                for (auto r : {db.depth,db.stencil,db.htile})
-                    if (r.bytes) readonly_db.insert(r.address);
+                const auto db = gpu::indexed_query_layout(*draw);
+                auto query_memory = bindings;
+                // An acquired DB can be read by subsequent visibility queries.
+                // Validate the exact published planes and forbid later writers.
+                auto source = [&](gpu::BufferRange r, Plane kind) {
+                    if (!r.bytes) return;
+                    if (!outputs.contains(r.address)) {
+                        readonly_db.insert(r.address);
+                        return;
+                    }
+                    require(db_acquired && last_geometry && outputs.at(r.address).geometry == kind);
+                    auto producer = last_geometry->depth;
+                    require(kind == Plane::depth ? producer.write_depth :
+                            kind == Plane::stencil ? producer.write_stencil :
+                            producer.write_depth || (producer.write_stencil && producer.stencil_keys));
+                    producer.write_depth = producer.write_stencil = false;
+                    require(gpu::IndexedGeometryPass{{},producer} == gpu::IndexedGeometryPass{{},db});
+                    const auto w = std::ranges::find(writes,r.address,&gpu::Resource::address);
+                    const auto dst = std::ranges::find(query_memory,r.address,&gpu::Snapshot::address);
+                    require(w != writes.end() && w->bytes.size() == r.bytes &&
+                            dst != query_memory.end() && dst->data.size() == r.bytes);
+                    dst->data = w->bytes;
+                    consumed_db.insert(r.address);
+                };
+                source(db.depth,Plane::depth);
+                source(db.stencil,Plane::stencil);
+                source(db.htile,Plane::htile);
+                (void)gpu::indexed_query_depth(*draw,query_memory);
                 drawn = true;
                 ++plan.sync.releases;
                 continue;
@@ -361,19 +425,48 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             if (geometry) {
                 require(!scanout && !reduced.flip);
                 has_geometry = true;
-                const auto pass = gpu::indexed_geometry_pass(*draw,bindings,current_fill);
+                if (!continuing) {
+                    const auto layout = gpu::indexed_geometry_layout(*draw);
+                    geometry_memory = bindings;
+                    seeds.clear();
+                    acquired.clear();
+                    geometry_fill = current_fill;
+                    if (db_acquired && last_geometry && *last_geometry == layout) {
+                        // The preceding pass already proved expanded DCC and
+                        // HTILE bytes, including unchanged padding/aspects.
+                        // Reuse only those idempotent results, never a clear.
+                        geometry_fill.reset();
+                        acquired = last_geometry->padded_keys;
+                        for (auto& s : geometry_memory) {
+                            const auto it = outputs.find(s.address);
+                            if (it == outputs.end()) continue;
+                            const auto kind = it->second.geometry;
+                            if (kind != Plane::keys && kind != Plane::htile) continue;
+                            const auto write = std::ranges::find(writes,s.address,&gpu::Resource::address);
+                            require(write != writes.end() && write->bytes.size() == s.data.size());
+                            s.data = write->bytes;
+                        }
+                    } else {
+                        for (const auto& t : layout.colors.targets) seed(t.keys,Plane::keys);
+                        if (layout.depth.write_depth) seed(layout.depth.htile,Plane::htile);
+                    }
+                }
+                const auto pass = gpu::indexed_geometry_pass(*draw,geometry_memory,geometry_fill,acquired);
+                last_geometry = pass;
+                db_acquired = false;
                 // The final journal can include unrelated dispatches. Check
                 // this pass's exact DCC and HTILE replacements against the
-                // paused originals before authorizing any plane for writing.
-                gpu::validate_indexed_geometry_planes(pass,bindings,writes,draw->indices.draw_offset);
+                // acquired metadata before authorizing any plane for writing.
+                gpu::validate_indexed_geometry_planes(pass,geometry_memory,writes,draw->indices.draw_offset);
                 const auto& db = pass.depth;
                 for (const auto& t : pass.colors.targets) {
                     output(t.color.address,t.color.bytes,false,Plane::color);
-                    output(t.keys.address,t.keys.bytes,false,Plane::keys);
+                    const auto keys = pass.key_plane(t);
+                    output(keys.address,keys.bytes,false,Plane::keys);
                 }
                 auto db_plane = [&](gpu::BufferRange range, Plane kind, bool writable) {
                     if (!range.bytes) return;
-                    if (writable) output(range.address,range.bytes,false,kind);
+                    if (writable) output(range.address,range.bytes,false,kind,&db);
                     else readonly_db.insert(range.address);
                 };
                 db_plane(db.depth,Plane::depth,db.write_depth);
@@ -410,6 +503,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 (void)gpu::indexed_post_depth_snapshot(*draw,bindings);
                 const auto raster = gpu::indexed_post_depth_raster(*draw,shape.width,shape.height);
                 const auto* acquired = postprocess && !pending_compute ? &db : nullptr;
+                if (last_geometry && ((db.write_depth && db.depth.address == last_geometry->depth.depth.address) ||
+                    (db.write_stencil && db.stencil.address == last_geometry->depth.stencil.address)))
+                    last_geometry.reset();
                 if (db.write_depth) output(db.depth.address,db.depth.bytes,false,Plane::depth,acquired);
                 else readonly_db.insert(db.depth.address);
                 if (db.write_stencil) output(db.stencil.address,db.stencil.bytes,false,Plane::stencil,acquired);
@@ -426,6 +522,23 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 require(compute_buffers.contains(shape.keys.address) &&
                         outputs.at(shape.keys.address).bytes == shape.keys.bytes);
                 (void)gpu::validate_float_dcc_key_backing(target,bindings,shape.keys,draw->indices.draw_offset);
+            }
+            // A later single-target pass may keep one complete MRT pair.
+            // Retain its geometry classification and the validated key suffix.
+            if (last_geometry && outputs.contains(shape.color.address) &&
+                outputs.at(shape.color.address).geometry == Plane::color) {
+                const auto& colors = last_geometry->colors;
+                const auto t = std::ranges::find_if(colors.targets,[&](const auto& target) {
+                    return target.color.address == shape.color.address;
+                });
+                require(db_acquired && !post && t != colors.targets.end() &&
+                        shape.width == colors.width && shape.height == colors.height &&
+                        gpu::register_value(draw->registers,0xa31c) == Word(t->format) &&
+                        shape.color.bytes == t->color.bytes && shape.keys.address == t->keys.address &&
+                        shape.keys.bytes == last_geometry->key_plane(*t).bytes &&
+                        outputs.at(shape.keys.address).geometry == Plane::keys);
+                drawn = true;
+                continue;
             }
             output(shape.color.address,shape.color.bytes);
             if (shape.tiled_plain) tiled_colors.insert(shape.color.address);
@@ -508,11 +621,12 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                     }
                 for (const auto& r : buffers.writes) {
                     output(r.address,r.bytes,true);
+                    if (!part) producers[r.address] = {&grid,&proof};
+                    else producers.erase(r.address);
                     compute_buffers.insert(r.address);
                 }
                 if (image) {
-                    output(image->range.address,image->range.bytes,false,Plane::none,nullptr,
-                           postprocess ? &*proof.image : nullptr);
+                    output(image->range.address,image->range.bytes,false,Plane::none,nullptr,&*proof.image);
                     // Linear grids and subsequent draws can share one RG16 plane.
                     if (image->dense())
                         single_mapping.insert(image->range.address);

@@ -3540,7 +3540,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         const bool post = !query && !mesh && !geometry && indexed_post_depth_route(firstDraw);
         GeometryAttachments gbuffer;
         if (post) gbuffer.plan.depth = indexed_post_depth_layout(firstDraw);
-        if (geometry) gbuffer.plan = indexed_geometry_pass(firstDraw,current,items.front().current_fill);
+        if (geometry) gbuffer.plan = indexed_geometry_pass(firstDraw,current,items.front().current_fill,
+                                                          items.front().acquired_buffers);
         const bool dual = !query && !mesh && !geometry && indexed_dual_route(firstDraw);
         id<MTLBuffer> counts = nil;
         if (query) {
@@ -3563,7 +3564,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 (void)indexed_dual_targets(firstDraw,current);
                 secondary.emplace(indexed_target(firstDraw,current,1));
             }
-            surface.emplace(indexed_target(firstDraw,current));
+            surface.emplace(geometry ? gbuffer.color_target(firstDraw,current,0) : indexed_target(firstDraw,current));
             if (dual && (indexed_surfaces_overlap(*surface,*secondary) ||
                          (display && (display->selects(surface->address) || display->selects(secondary->address)))))
                 fail("invalid_dual_attachment");
