@@ -188,6 +188,41 @@ void prepared_draws() {
     } catch (const std::runtime_error& e) {
         check(std::string_view(e.what()) == "mismatched_indexed_vertex_stream");
     }
+    // Identical instructions under a different HI flag must pass registration
+    // verification again before the stage cache can supply a translation.
+    for (bool primitive : {true, false}) {
+        auto changed = f;
+        const Word flag = 1u << 16;
+        changed.change(sh, primitive ? 0xc9 : 9, flag);
+        try {
+            (void)changed.bind(); // old header no longer agrees with SH
+            check(false);
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "unsupported_scoped_indexed_draw");
+        }
+        changed.put(primitive ? vs_header : ps_header, 27, flag);
+        const auto rebound = changed.bind();
+        unsigned verified = 0;
+        auto verify = [&](Word slot, Word low, Word high) {
+            ++verified;
+            const auto& stage = slot == 0xc8 ? rebound.front().vertex : rebound.front().fragment;
+            check(high == ((slot == 0xc8) == primitive ? flag : 0));
+            check(stage.entry == (low << 8));
+            return stage;
+        };
+        for (const auto& d : rebound)
+            check(cache.prepare(d, verify).variant == gpu::IndexedVariant::interpolated);
+        check(verified == 2);
+        auto bad_binding = rebound.back();
+        bad_binding.fragment_uniform = {};
+        try {
+            (void)cache.prepare(bad_binding, verify);
+            check(false);
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "invalid_indexed_controls_binding");
+        }
+        check(verified == 2);
+    }
     auto reordered = vertex;
     std::swap_ranges(reordered.begin()+17, reordered.begin()+19, reordered.begin()+19);
     reordered[23] = 0xbf8c0000;

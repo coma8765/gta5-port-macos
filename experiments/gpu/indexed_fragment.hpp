@@ -15,6 +15,7 @@ class Decoder {
     };
     std::map<std::array<Word,4>, Id> nodes;
     Id expr(Op op, Id a, Id b = 0, Id c = 0) {
+        // Only multiplication may exchange operands in the supported schedules.
         if (op == mul && a > b) std::swap(a,b);
         return nodes.try_emplace(std::array<Word,4>{op,a,b,c}, Id(nodes.size()+1)).first->second;
     }
@@ -97,9 +98,14 @@ class Decoder {
         expect(0xbefe0a7e);
     }
 
+    void destination(Word dst) const {
+        require(dst < v.size());
+        if (sampled && !texture_ready) require(dst < sample_dst || dst >= sample_dst+sample_width);
+    }
     void interpolate(Word op) {
         const Word dst = (op>>18)&255, lane = (op>>8)&255, phase = (op>>16)&3;
-        require(dst < v.size() && lane < 8 && phase <= 1 && (op&255) == phase);
+        destination(dst);
+        require(lane < 8 && phase <= 1 && (op&255) == phase);
         const Word bit = 1u<<lane;
         if (!phase) {
             require(!(started&bit) && !v[0]);
@@ -146,7 +152,8 @@ class Decoder {
     void alu(Word op) {
         if ((op>>24) == 0xd5) {
             const Word dst = op&255, fields = next();
-            require(dst < v.size() && !(fields>>27) && !(op&0x7f00));
+            destination(dst);
+            require(!(fields>>27) && !(op&0x7f00));
             const Id a = read(fields&511), b = read((fields>>9)&511), c = read(fields>>18);
             Id result;
             switch (op>>16) {
@@ -160,7 +167,7 @@ class Decoder {
             return;
         }
         const Word dst = (op>>17)&255, src = op&511, rhs = (op>>9)&255;
-        require(dst < v.size());
+        destination(dst);
         if (op>>25 == 63) {
             if (rhs == 39 && src == 249) {
                 const Word ext = next();
