@@ -1576,6 +1576,43 @@ int main() try {
                 }
             }
         }
+        // A packed RGB11 cube owns six full mip chains and their DCC keys.
+        {
+            constexpr uint32_t size = 36u*65536, keys = chain+size;
+            std::array<uint8_t,size/256> metadata{};
+            metadata.front() = 0xff;
+            metadata.back() = 0x53;
+            write(keys,metadata);
+            write(chain+size-1,uint8_t{0xb4});
+            std::array<uint32_t,8> cube{chain>>8,0xc2400000,0x3fc03f,0xb1b803ac,5,0x700080,0x6b0000,keys>>16};
+            auto verify_cube = [&] {
+                const auto it = std::ranges::find(second.resources,chain,&gpu::Resource::address);
+                check(it!=second.resources.end() && it->bytes.size()==size &&
+                      it->bytes[0x500]==0x31 && it->bytes.back()==0xb4);
+                exact(keys,metadata);
+            };
+            for (unsigned count : {11u,12u}) {
+                second = make({0xc0047600,8,pc>>8,0,0,count<<1,0xc0087600,0x10});
+                auto& words = second.commands.words;
+                words.insert(words.end(),cube.begin(),cube.end());
+                words.insert(words.end(),{0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                             0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                const auto result = capture_resources(*engine,mappings,second,registry);
+                check(result.missing.empty() && result.overflow.empty());
+                if (count==12) verify_cube();
+                else check(!present(chain) && !present(keys));
+            }
+            auto table = extended;
+            std::ranges::copy(cube,table.begin());
+            write(eud,table);
+            check(observe(0,30u<<1,0).empty());
+            verify_cube();
+            table[4] = 4;
+            write(eud,table);
+            const auto bad = observe(0,30u<<1,0);
+            check(bad.size()==1 && bad[0].address==chain && bad[0].bytes==4 &&
+                  !present(chain) && !present(keys));
+        }
         {
             std::array<uint8_t,4096> block{9,11,53,77};
             block.back() = 0x81;

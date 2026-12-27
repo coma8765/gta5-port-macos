@@ -625,6 +625,13 @@ class Snapshotter {
     }
 
     void sampled_input(std::span<const Word,8> d, Word bank) {
+        if (bank==0xc && d[3]==0xb1b803ac) {
+            gpu::DccCaptureRanges planes;
+            try { planes = gpu::packed_cube_view(d); }
+            catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+            fetch(planes.key_address,planes.key_bytes);
+            return sampled_plane(planes.address,planes.bytes);
+        }
         if (bank==0xc && (d[3]==0x909a0204 || d[3]==0xb0100f2e)) {
             gpu::BufferRange range;
             try {
@@ -747,7 +754,8 @@ class Snapshotter {
                         if (d && gpu::indexed_bgra_volume_control((*d)[3])) sampled_bgra_volume_slots |= 1u << at_word;
                         else if (d && (gpu::indexed_float_sample_control(*d) || gpu::indexed_mip_control((*d)[3]) ||
                                        gpu::indexed_small_texture_control((*d)[3]) ||
-                                       (*d)[3]==0x909a0204 || (*d)[3]==0xb0100f2e)) sampled_input(*d,0xc);
+                                       (*d)[3]==0x909a0204 || (*d)[3]==0xb0100f2e ||
+                                       (*d)[3]==0xb1b803ac)) sampled_input(*d,0xc);
                         else if (d && gpu::indexed_unorm_array_control((*d)[3])) storage_image(*d);
                         else if (d && data_control((*d)[3])) data_image(*d);
                     }
