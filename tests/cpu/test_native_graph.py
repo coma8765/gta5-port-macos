@@ -29,6 +29,12 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_empty_fixed_page_plan(self):
+        blocks, spans = inventory([(0, 'c3')])
+        header = '\n'.join(arm.emit(blocks, spans, set(blocks)))
+        self.assertIn('std::array<uint64_t, 0> fixed_read_pages{};', header)
+        self.assertNotIn('m.fixed_read<', header)
+
     def test_fixed_page_ranking(self):
         # Nine distinct readable shapes compete for eight pages. Rank
         # by trace weight, break ties by address and ignore a crossing.

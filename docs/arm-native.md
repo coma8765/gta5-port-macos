@@ -401,7 +401,10 @@ For an experimental alternative, regenerate the private header with
 `--graph-offsets` and configure a separate build with
 `-DPS5_ARM_FIXED_PAGES=ON`. This option defaults to OFF. The compiler
 ranks up to eight pages across all graphs by estimated read frequency.
-The trace influences selection only. Each dispatch starts with eight
+The trace influences selection only. Check that the generated
+`fixed_read_pages` array is nonempty before comparing runs. An empty
+array is valid for a program with no eligible operands and leaves the
+ordinary checks in place. Each dispatch starts with eight
 empty slots on the host stack. The first read on a selected page checks
 the entire guest page for ordinary readable backing. Failure declines
 at that instruction. Later reads use the same host allocation and still
