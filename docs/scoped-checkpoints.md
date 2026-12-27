@@ -159,9 +159,10 @@ provider covers scoped VM reservations and their installed direct mappings.
 
 The scoped graphics epoch records the active display slot, flip argument,
 timestamp, indexed flip count and the supported compute, pixel and vertex
-user register banks, including which slots have been written. Recreate
-older archives from startup. A submission checkpoint follows publication of
-all validated stores and the virtual flip. It does not prove that any visible
+user register banks, including which slots have been written. The graphics
+queue stores 32 pixel and 32 vertex slots. The reader accepts the previous
+20/8 layout and marks the additional slots unwritten. A submission checkpoint
+follows publication of all validated stores and the virtual flip. It does not prove that any visible
 pixel changed. The `indexed_flips` counter counts committed guest
 flips only. A uniform clear or logo background can fill a display slot and
 still leave the game without a recognizable image.
@@ -197,13 +198,13 @@ journal preserves record gaps and checks the entire written allocation
 against immutable inputs before publishing the batch.
 
 A bounded offscreen pass accepts a verified full-coverage quad with
-16-bit indices and nearest-clamp sampling of a uniform RG16F texture.
-It applies two independent red-channel masks and scalar adjustments,
+16-bit indices and nearest-clamp sampling of a 128×128 tiled RG16F texture.
+It applies two independent red-channel masks and scalar adjustments per texel,
 then clamps and rounds the two outputs toward zero in binary16. A
 validated barrier precedes a full linear-to-tiled integer copy. The copy
-uses the newly computed values. Both writes remain pending until the
-display pass succeeds. Nonuniform source textures require a separate
-sampling implementation and fail explicitly.
+reads the staged linear attachment and retiles it before later sampling.
+The registered pixel header must agree with the active float mode and
+enable DX10 clamp. Both writes remain pending until the submission succeeds.
 
 The indexed renderer and realtime shader library share relocated header
 checks and cache prepared register pairs for one immutable submission.

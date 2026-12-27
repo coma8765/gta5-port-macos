@@ -1,4 +1,5 @@
 #include "scoped_queue.hpp"
+#include "scoped_feedback.hpp"
 
 #include <algorithm>
 #include "scoped_chain_draw.hpp"
@@ -330,6 +331,8 @@ int main() try {
         ScopedWriteSet journal(*engine, mappings, input, descriptor);
         std::vector<size_t> executed;
         std::vector<uint8_t> data(tile);
+        auto linear = std::vector<uint8_t>(block.begin(), block.end());
+        linear.back() ^= 1; // Pixel (127,127) ends at byte 0xf0ff in the tiled image.
         stage_scoped_ordered(ordered, journal, [&] {
             check(display && executed.size() == 2);
             return uint64_t{11};
@@ -337,17 +340,15 @@ int main() try {
             executed.push_back(offset);
             if (offset == ordered.offscreen_draw) {
                 check(journal.size() == 0);
-                journal.stage_dense_image(image, block);
+                journal.stage_dense_image(image, linear);
             } else if (offset == ordered.offscreen_dispatch) {
                 check(journal.size() == 3);
-                journal.read_ordered_image(image, data);
-                check(std::ranges::equal(data, block));
-                data.back() ^= 1;
-                journal.stage_dense_image(image + tile, data);
+                const auto sampled = gpu::color_tiles(image + tile, 128, 128, gpu::TiledPixelFormat::rg16_float);
+                stage_scoped_feedback_copy(journal, {image, sampled});
             } else {
                 check(journal.size() == 7);
                 journal.read_ordered_image(image + tile, data);
-                check(data.front() == 0xa5 && data.back() == 0xa4);
+                check(data.front() == 0xa5 && data[0xf0ff] == 0xa4 && data.back() == 0xa5);
             }
         });
         std::vector<size_t> wanted{ordered.offscreen_draw, ordered.offscreen_dispatch};
@@ -358,7 +359,7 @@ int main() try {
         if (!display) {
             journal.commit();
             engine->read(image + tile, data);
-            check(data.back() == 0xa4);
+            check(data[0xf0ff] == 0xa4 && data.back() == 0xa5);
             engine->write(image, std::vector<uint8_t>(tile * 2));
         }
     }

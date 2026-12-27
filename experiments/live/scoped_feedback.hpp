@@ -8,14 +8,20 @@
 #include "scoped_write_set.hpp"
 
 namespace ps5::runtime::live_profile {
+struct FeedbackCopy {
+    uint64_t target;
+    gpu::TiledSurface sampled;
+};
+
 // One ordered dependency: an offscreen fragment pass reads the old tiled
 // texture and writes a linear attachment. The copy shader reads the new
 // attachment and updates the sampled texture before any display draw.
-inline uint64_t stage_scoped_feedback_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
+inline FeedbackCopy stage_scoped_feedback_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, const gpu::SubmissionCapture& capture,
         const OffscreenBindings& pass, ScopedWriteSet& journal, auto&& owned) {
-    auto authenticate = [&](services::Shader::ProgramPair pair, size_t length, std::string_view digest) {
-        const auto program = shaders.verified_program(engine.memory(), pair, owned);
+    auto authenticate = [&](services::Shader::ProgramPair pair, size_t length, std::string_view digest,
+                            std::vector<uint8_t>* header = nullptr) {
+        const auto program = shaders.verified_program(engine.memory(), pair, owned, nullptr, header);
         const auto entry = (uint64_t(pair[3]) << 40) | (uint64_t(pair[1]) << 8);
         const auto it = std::ranges::find(capture.resources, entry, &gpu::Resource::address);
         if (pair[3] > 255 || !program || program->record.code != entry || program->sizes.code != length ||
@@ -23,11 +29,17 @@ inline uint64_t stage_scoped_feedback_draw(cpu::Engine& engine, const services::
             throw std::runtime_error("invalid_feedback_program");
         const auto key = scoped_shader_key(it->bytes);
         if (key != digest) throw std::runtime_error("unsupported_feedback_shader");
+        return program->record.header;
     };
     auto sh = [&](uint32_t reg) { return indexed_detail::get(pass.sh, reg); };
     authenticate({0xc8,sh(0xc8),0xc9,sh(0xc9)}, 704,
         "31627e2f06841aaa1690c5d0d0f2121a7a15cef5c3227f34d799140c31e31c86");
-    authenticate({8,sh(8),9,sh(9)}, 448, constant_pixel_hash);
+    std::vector<uint8_t> verified;
+    const auto fragment = authenticate({8,sh(8),9,sh(9)}, 448, constant_pixel_hash, &verified);
+    const auto header = std::ranges::find(capture.resources, fragment, &gpu::Resource::address);
+    if (header == capture.resources.end() || header->bytes != verified ||
+        feedback_float_mode(*header) != sh(0xa))
+        throw std::runtime_error("invalid_feedback_float_mode");
     const std::array launches{pass.dispatch};
     const auto compute = capture_indexed_compute(capture, launches, [&](auto pair) {
         authenticate(pair, 336, scoped_copy_2d_key);
@@ -58,8 +70,8 @@ inline uint64_t stage_scoped_feedback_draw(cpu::Engine& engine, const services::
     for (uint32_t i = 0; i < pixel.size(); ++i) pixel[i] = sh(12+i);
     std::array<uint32_t,12> table;
     words(pixel[28] | (uint64_t(pixel[29]) << 32), table);
-    validate_constant_descriptors(pixel, table);
-    const auto base = pass.texture_address();
+    const auto surface = validate_constant_descriptors(pixel, table);
+    const auto base = surface.address;
     const auto cb = gpu::Float4Buffer(std::span(table).last<4>(), 1);
     std::array<float,2> values;
     const auto scalars = read(cb.address(), sizeof(values));
@@ -75,20 +87,16 @@ inline uint64_t stage_scoped_feedback_draw(cpu::Engine& engine, const services::
 
     // The sampled base is the only read-then-write range. Its original
     // bytes remain in the journal through commit and rollback.
-    const auto texel = constant_pixel(read(base, 65536, false),
-        read(uint64_t(pixel[8]) << 8, 4), read(uint64_t(pixel[16]) << 8, 4), values);
-    std::vector<uint8_t> linear(65536);
-    for (size_t i = 0; i < linear.size(); i += texel.size())
-        std::memcpy(linear.data()+i, texel.data(), texel.size());
+    const auto linear = feedback_pixels(surface, read(base, surface.size, false),
+        read(uint64_t(pixel[8]) << 8, 4), read(uint64_t(pixel[16]) << 8, 4), values, sh(0xa));
     journal.stage_dense_image(target, linear);
-    return target;
+    return {target, surface};
 }
 
-inline void stage_scoped_feedback_copy(ScopedWriteSet& journal, uint64_t target, uint64_t base) {
-    std::vector<uint8_t> linear(65536);
-    journal.read_ordered_image(target, linear);
-    // The full-tile integer copy preserves every bit. The swizzle is a
-    // permutation of identical texels, so no read of stale target memory.
-    journal.stage_dense_image(base, linear);
+inline void stage_scoped_feedback_copy(ScopedWriteSet& journal, const FeedbackCopy& copy) {
+    validate_feedback_image(copy.sampled, copy.sampled.size);
+    std::vector<uint8_t> linear(copy.sampled.size);
+    journal.read_ordered_image(copy.target, linear);
+    journal.stage_dense_image(copy.sampled.address, feedback_tile(copy.sampled, linear));
 }
 }
