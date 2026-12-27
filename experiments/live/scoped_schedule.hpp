@@ -3,20 +3,12 @@
 #include "scoped_workers.hpp"
 #include "runtime/session.hpp"
 #include "services/fallback_kernel.hpp"
-#include "services/guest_clock.hpp"
-#include "services/scoped_equeue.hpp"
-#include <atomic>
-#include <chrono>
-#include <thread>
-#include <deque>
 #include <map>
 #include <set>
 
 namespace ps5::runtime::live_profile {
-// A blocked service remains stopped immediately after INT3. Retry its saved
-// event only after another thread makes progress, before executing the RET.
+// ABI-specific worker metadata. Session owns dispatch and all pending calls.
 class ScopedSchedule {
-    struct Pending { Event event; uint64_t caller; };
     struct Context {
         ScopedWorkers::Worker worker;
         ScopedCallbacks bridge;
@@ -29,11 +21,6 @@ class ScopedSchedule {
     Session& session;
     services::FallbackKernel& kernel;
     std::map<unsigned, Context> contexts;
-    std::deque<Pending> waiting, sleeping, queue_waits;
-    using Clock = std::chrono::steady_clock;
-    std::multimap<Clock::time_point, Pending> timers;
-    size_t retries{};
-    std::optional<uint64_t> saved_caller;
 public:
     ScopedSchedule(Session& s, services::FallbackKernel& k, ScopedWorkers::Worker main,
                    const ScopedCallbacks& initial, uint64_t error_slot) : session(s), kernel(k) {
@@ -43,7 +30,7 @@ public:
         c.error_slot = error_slot;
     }
     template<class A> void checkpoint(A& ar) {
-        const auto runnable = session.checkpoint_scoped_dispatch(ar);
+        session.checkpoint_dispatch(ar);
         const auto main = contexts.begin()->first;
         size_t count = contexts.size();
         ar(count);
@@ -55,6 +42,7 @@ public:
         std::set<unsigned> active;
         auto context = [&](Context& c) {
             ar(c.worker, c.bridge, c.exits, c.result, c.joining_fs, c.joined, c.error_slot);
+            c.bridge.validate_owner(c.worker.fs);
             if (!c.result) active.insert(c.worker.thread);
         };
         if (ar.loading()) {
@@ -79,23 +67,7 @@ public:
             }
         }
 
-        ar(waiting, sleeping, queue_waits, timers, retries, saved_caller);
-        if (retries > waiting.size()) throw std::runtime_error("checkpoint_wait_count");
-
-        // Each unfinished worker is runnable or owns one pending import.
-        for (auto id : runnable)
-            if (!active.erase(id)) throw std::runtime_error("checkpoint_runnable_thread");
-        auto validate_pending = [&](const Pending& p) {
-            const auto& e = p.event;
-            if (!active.erase(e.thread) || contexts.at(e.thread).worker.fs != e.exit.state.fs ||
-                e.exit.reason != cpu::Reason::service || e.exit.detail != "int3" ||
-                e.exit.state.rip != e.exit.trap_pc + 1)
-                throw std::runtime_error("checkpoint_pending_import");
-        };
-        for (const auto* queue : {&waiting, &sleeping, &queue_waits})
-            for (const auto& p : *queue) validate_pending(p);
-        for (const auto& [when, p] : timers) validate_pending(p);
-        if (!active.empty()) throw std::runtime_error("checkpoint_missing_thread");
+        session.waits.checkpoint(ar, active, [&](unsigned id) { return contexts.at(id).worker.fs; });
     }
 
     // The live launcher creates the main thread first and one CPU slot per
@@ -184,102 +156,11 @@ public:
         kernel.select_thread(c.worker.fs);
         return c;
     }
-    // AnyPS5 7251c7a8 libkernel/Time/Time.cpp:534. Resume the saved
-    // service after the interval so the live binding and return are rechecked.
-    bool delay(const Event& event, uint64_t caller, uint32_t micros) {
-        if (!micros || saved_caller) return false;
-        session.retire(event.thread);
-        timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
-        return true;
-    }
-    Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr) {
-        saved_caller.reset();
-        while (!timers.empty()) {
-            if (interrupted && *interrupted) throw std::runtime_error("cancelled");
-            const auto now = Clock::now();
-            if (now >= session.current_deadline()) throw std::runtime_error("deadline");
-            const auto first = timers.begin();
-            if (first->first <= services::GuestClock::steady_at(now)) {
-                auto pending = std::move(first->second);
-                timers.erase(first);
-                session.enqueue(pending.event.thread);
-                saved_caller = pending.caller;
-                return std::move(pending.event);
-            }
-            if (retries || session.has_runnable()) break;
-            // Timers use guest time. Cancellation polling and execution limits
-            // stay on the host clock, including when every worker is asleep.
-            const auto wake = services::GuestClock::host_deadline(first->first);
-            std::this_thread::sleep_until(std::min({wake, session.current_deadline(),
-                                                    now + std::chrono::milliseconds(10)}));
-        }
-        if (!retries) {
-            if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
-            return session.dispatch(traps);
-        }
-        --retries;
-        auto pending = std::move(waiting.front());
-        waiting.pop_front();
-        session.enqueue(pending.event.thread);
-        saved_caller = pending.caller;
-        return std::move(pending.event);
-    }
     const ScopedWorkers::Worker* live_worker(uint64_t fs) const {
         for (const auto& [id, context] : contexts)
             if (!context.result && context.worker.fs == fs) return &context.worker;
         return nullptr;
     }
-    void validate(uint64_t caller) const {
-        if (saved_caller && caller != *saved_caller) throw std::runtime_error("changed_scoped_return");
-    }
-    void park(const Event& e, uint64_t caller) {
-        session.retire(e.thread);
-        waiting.push_back({e, caller});
-    }
-    // An unsignalled wait cannot progress on an unrelated service.
-    // After notification, normal retries still revalidate the saved return,
-    // guest tokens and mutex ownership before resuming the thread.
-    void sleep_until_ready(const Event& e, uint64_t caller,
-                            std::optional<Clock::time_point> deadline = {}) {
-        session.retire(e.thread);
-        if (deadline) timers.emplace(*deadline, Pending{e, caller});
-        else sleeping.push_back({e, caller});
-    }
-    template<class Ready> void notify_sleepers(Ready ready) {
-        for (auto it = timers.begin(); it != timers.end();) {
-            if (!ready(it->second.event.exit.state.fs)) {
-                ++it;
-                continue;
-            }
-            waiting.push_back(std::move(it->second));
-            it = timers.erase(it);
-        }
-        for (auto it = sleeping.begin(); it != sleeping.end();) {
-            if (!ready(it->event.exit.state.fs)) {
-                ++it;
-                continue;
-            }
-            waiting.push_back(std::move(*it));
-            it = sleeping.erase(it);
-        }
-    }
-    void sleep_on_queue(const Event& e, uint64_t caller) {
-        session.retire(e.thread);
-        queue_waits.push_back({e, caller});
-    }
-    void notify_queues(const services::ScopedEqueue& queues) {
-        if (queues.has_timed_waits())
-            notify_sleepers([&](uint64_t fs) { return queues.timed_ready(fs); });
-        for (auto it = queue_waits.begin(); it != queue_waits.end();) {
-            if (!queues.can_resume(it->event.exit.state.rdi)) {
-                ++it;
-                continue;
-            }
-            waiting.push_back(std::move(*it));
-            it = queue_waits.erase(it);
-        }
-    }
-    void wake() { retries = waiting.size(); }
     void finish(unsigned thread, uint64_t value) {
         auto& c = contexts.at(thread);
         if (c.exits.active() || c.exits.size()) throw std::runtime_error("worker_destructors_pending");
@@ -287,7 +168,7 @@ public:
         kernel.retire_thread(c.worker.fs);
         session.retire(thread);
         c.result = value;
-        wake();
+        session.waits.wake();
     }
     uint32_t join(cpu::GuestMemory& memory, uint64_t self, uint64_t fs, uint64_t output) {
         // AnyPS5 7251c7a8 Pthread/src/Thread.cpp:1558-1622. A parked

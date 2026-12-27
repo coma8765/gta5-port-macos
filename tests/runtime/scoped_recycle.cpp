@@ -72,7 +72,7 @@ void exercise(cpu::Engine& engine) {
     std::set<unsigned> slots;
     const std::array traps{runtime::Trap{ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1}};
     auto finish = [&](uint64_t arg, uint64_t fs, uint64_t stack_size) {
-        auto event = schedule.next(traps);
+        auto event = session.waits.next(traps);
         check(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == ScopedWorkers::return_trap &&
               event.exit.state.fs == fs && event.exit.state.rax == seed + arg, "stale registers or TLS");
         const auto& context = schedule.select(event);

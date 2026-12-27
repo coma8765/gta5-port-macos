@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ps5/cpu.hpp"
+#include "runtime/callback_stack.hpp"
 
 #include <array>
 #include <bit>
@@ -17,13 +17,9 @@ class ScopedCallbacks {
     static constexpr uint64_t base = 0x70003000, page = 4096, stride = 16;
     static constexpr uint64_t limit = 1ull << 47;
     using Stub = std::array<uint8_t, stride>;
-    struct Frame {
-        uint64_t pc, rsp, fs, caller;
-    };
     cpu::GuestMemory* owner{};
     std::array<uint64_t, page / stride> targets{};
-    std::array<Frame, 16> frames{};
-    size_t depth{};
+    CallbackStack stack;
 
     static bool slot(uint64_t pc) {
         return pc >= base && pc < base + page && pc % stride == 0;
@@ -42,22 +38,26 @@ public:
     ScopedCallbacks& operator=(const ScopedCallbacks&) = delete;
 
     void inherit_slots(const ScopedCallbacks& initial) {
-        if (owner || depth) throw std::runtime_error("callback_slots_already_set");
+        if (owner || active()) throw std::runtime_error("callback_slots_already_set");
         owner = initial.owner;
         targets = initial.targets;
     }
     // Owner and slot addresses are inherited from the freshly prepared launcher.
     template<class A> void checkpoint(A& ar) {
-        ar(depth);
-        if (depth > frames.size()) throw std::runtime_error("checkpoint_callback_depth");
-        for (size_t i = 0; i < depth; ++i) {
-            ar(frames[i]);
-            if (!owner || !installed(frames[i].pc) || frames[i].rsp < 16 || frames[i].rsp > limit - 8)
+        stack.checkpoint(ar);
+        for (const auto& frame : stack.frames()) {
+            if (!owner || !installed(frame.pc) || frame.rsp < 16 || frame.rsp > limit - 8 ||
+                frame.rsp % 16 != 8 || !frame.caller || frame.caller >= limit)
                 throw std::runtime_error("checkpoint_callback_slot");
         }
     }
 
-    bool active() const { return depth != 0; }
+    void validate_owner(uint64_t fs) const {
+        for (const auto& frame : stack.frames())
+            if (frame.fs != fs) throw std::runtime_error("checkpoint_callback_owner");
+    }
+
+    bool active() const { return stack.active(); }
 
     bool installed(uint64_t pc) const {
         return slot(pc) && targets[(pc - base) / stride] != 0;
@@ -66,7 +66,7 @@ public:
     void install(cpu::Engine& engine, uint64_t pc, uint64_t target) {
         static_assert(std::endian::native == std::endian::little);
         auto& memory = engine.memory();
-        if (!slot(pc) || installed(pc) || engine.began_execution() || depth || (owner && owner != &memory))
+        if (!slot(pc) || installed(pc) || engine.began_execution() || active() || (owner && owner != &memory))
             throw std::runtime_error("invalid_scoped_callback_slot");
         if (!target || target >= (1ull << 31) || (target >= base && target < base + page))
             throw std::runtime_error("invalid_scoped_callback_target");
@@ -88,14 +88,16 @@ public:
     }
 
     bool accepts_nested_call(const cpu::Registers& regs) const {
-        return !depth || (regs.fs == frames[depth - 1].fs && regs.rsp < frames[depth - 1].rsp - 16);
+        if (!active()) return true;
+        const auto& frame = stack.frames().back();
+        return regs.fs == frame.fs && regs.rsp < frame.rsp - 16;
     }
 
     // A tail JMP leaves the trampoline CALL's return address on top of
     // the stack. Only the innermost live frame can own this continuation.
     bool accepts_tail(const cpu::Registers& regs, uint64_t caller) const {
-        if (!depth) return false;
-        const auto& frame = frames[depth - 1];
+        if (!active()) return false;
+        const auto& frame = stack.frames().back();
         if (regs.fs != frame.fs || regs.rsp != frame.rsp - 16 || caller != frame.pc + 10)
             return false;
         std::array<uint8_t, 8> bytes;
@@ -109,27 +111,26 @@ public:
         if (!installed(pc) || regs.rip != pc + 1 || regs.rsp < 16 || regs.rsp > limit - 8 ||
             regs.rsp % 16 != 8 || !caller || caller >= limit || word(*owner, regs.rsp) != caller)
             throw std::runtime_error("invalid_scoped_callback_entry");
-        if (depth == frames.size()) throw std::runtime_error("scoped_callback_depth");
         const bool trampoline = caller >= base && caller < base + page;
         if (trampoline ? !accepts_tail(regs, caller)
                        : !accepts_nested_call(regs))
             throw std::runtime_error("invalid_scoped_callback_nesting");
-        for (size_t i = 0; i < depth; ++i)
-            if (targets[(frames[i].pc - base) / stride] == targets[(pc - base) / stride])
+        for (const auto& frame : stack.frames())
+            if (targets[(frame.pc - base) / stride] == targets[(pc - base) / stride])
                 throw std::runtime_error("recursive_scoped_callback");
-        frames[depth++] = {pc, regs.rsp, regs.fs, caller};
+        stack.push({pc, regs.rsp, regs.fs, caller});
     }
 
     bool finish(uint64_t pc, const cpu::Registers& regs, cpu::GuestMemory& memory) {
         if (pc < 14 || !installed(pc - 14)) return false;
-        if (!depth || owner != &memory) throw std::runtime_error("unsolicited_scoped_callback_return");
-        const auto& frame = frames[depth - 1];
+        if (!active() || owner != &memory) throw std::runtime_error("unsolicited_scoped_callback_return");
         // After the callback's RET and the stack adjustment, the original
         // caller is again on top. The nested CALL left its link two words below.
-        if (pc != frame.pc + 14 || regs.rip != pc + 1 || regs.rsp != frame.rsp || regs.fs != frame.fs ||
-            word(memory, frame.rsp) != frame.caller || word(memory, frame.rsp - 16) != frame.pc + 10)
-            throw std::runtime_error("invalid_scoped_callback_return");
-        --depth;
+        const bool returned = stack.finish(regs, [&](const auto& frame) {
+            return pc == frame.pc + 14 && regs.rip == pc + 1 &&
+                   word(memory, frame.rsp) == frame.caller && word(memory, frame.rsp - 16) == frame.pc + 10;
+        });
+        if (!returned) throw std::runtime_error("invalid_scoped_callback_return");
         return true;
     }
 };

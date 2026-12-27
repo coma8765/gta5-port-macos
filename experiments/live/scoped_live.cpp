@@ -39,6 +39,8 @@
 #include "services/scoped_fusion.hpp"
 #include "services/scoped_fusion_storage.hpp"
 #include "scoped_schedule.hpp"
+#include "services/scoped_equeue.hpp"
+#include "services/guest_clock.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/service_registry.hpp"
@@ -346,7 +348,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // scoped providers live here, including the state behind file_stat.
     auto batch_flip = [&](uint64_t argument, uint64_t ticks) {
         services::Batch4::on_flip(queues, argument, ticks);
-        schedule.notify_queues(queues);
+        session.waits.notify_queues(queues);
     };
     const auto clock_ticks = [&] {
         const auto elapsed = services::GuestClock::steady_now().time_since_epoch();
@@ -437,7 +439,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.submission = "graphics";
             if (progress.stream) progress.stream->retire();
         }
-        schedule.wake();
+        session.waits.wake();
     };
     auto state = [&](checkpoint::Archive& ar) {
         engine.checkpoint_state(ar);
@@ -498,7 +500,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
-        auto event = pending ? std::move(*pending) : schedule.next(allowed, &cancelled);
+        auto event = pending ? std::move(*pending) : session.waits.next(allowed, &interrupted);
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
         pending.reset();
@@ -560,7 +562,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (pending->second.fallback) ++progress.fallback_calls;
             growing.erase(pending);
             engine.set_rax(thread, result);
-            schedule.wake();
+            session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             ++progress.calls;
             continue;
@@ -569,7 +571,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.nid = json_init.nid();
             ServiceTimer timer(progress.nid, "libSceJson2.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
             if (!json_init.resume(engine, thread, regs, context.worker.bottom, context.worker.top, json)) continue;
-            schedule.wake();
+            session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             ++progress.calls;
             continue;
@@ -578,7 +580,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.nid = services::qsort_nid;
             ServiceTimer timer(progress.nid, "libc.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
             if (!sorts.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
-            schedule.wake();
+            session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             ++progress.calls;
             continue;
@@ -586,7 +588,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pc == ScopedBsearch::stop(search_stub)) {
             progress.nid = "NesIgTmfF0Q";
             if (!searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
-            schedule.wake();
+            session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             ++progress.calls;
             continue;
@@ -647,7 +649,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
         if (validation) validation->caller(progress.caller);
-        schedule.validate(progress.caller);
+        session.waits.validate(progress.caller);
         ++recent[progress.caller];
         if (++window == 4096) {
             const auto top_site = std::max_element(recent.begin(), recent.end(),
@@ -828,7 +830,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 progress.retired_acquires += result.acquires;
                 if (result.interrupt) {
                     queues.trigger_graphics(progress.guest_queue, 0);
-                    schedule.notify_queues(queues);
+                    session.waits.notify_queues(queues);
                 }
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;
@@ -860,7 +862,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             auto result = h.session(nid, memory, r, startup.entry.rdi, counter, flags, attrs, kernel,
                                                     schedule, posix, file_stat, app.path(), apr, context.error_slot);
                             if (nid == "4czppHBiriw" || nid == "R1Jvn8bSCW8")
-                                schedule.notify_sleepers([&](uint64_t fs) { return h.ready(fs); });
+                                session.waits.notify_sleepers([&](uint64_t fs) { return h.ready(fs); });
                             return result;
                         } else if constexpr (std::is_same_v<Provider, services::Batch2>) {
                             if (nid == services::Batch2::thread_exit_nid) return context.exits.add(image, r);
@@ -894,12 +896,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     });
                 if (!dispatched) {
                     if (nid == services::json_legacy_nid && json_init.active(thread)) continue;
-                    schedule.sleep_until_ready(event, progress.caller,
+                    session.waits.sleep_until_ready(event, progress.caller,
                         std::get<services::Batch1>(batches.handlers).deadline(regs.fs));
                     continue;
                 }
                 value = *dispatched;
-                if (b.required.module == "libSceVideoOut.prx") schedule.notify_queues(queues);
+                if (b.required.module == "libSceVideoOut.prx") session.waits.notify_queues(queues);
             } else if (pc >= web_model_end && pc < extended_end) {
                 const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
                 if (ext.gate) check(np.supports(ext.gate) ? np.count(ext.gate) != 0 : modules.loaded(ext.gate),
@@ -1189,12 +1191,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     std::chrono::steady_clock::time_point wake;
                     const auto result = audio.blocking_push(regs, wake);
                     if (!result) {
-                        schedule.sleep_until_ready(event, progress.caller, wake);
+                        session.waits.sleep_until_ready(event, progress.caller, wake);
                         continue;
                     }
                     value = *result;
                 } else {
-                    if (schedule.delay(event, progress.caller, audio.delay_us(nid, regs))) continue;
+                    if (session.waits.delay(event, progress.caller, audio.delay_us(nid, regs))) continue;
                     value = audio.dispatch(nid, engine.memory(), regs);
                 }
             } else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid)) {
@@ -1208,22 +1210,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     const auto phase = (counter.read() % period) * 60000 % period;
                     constexpr auto scale = services::Counter::frequency() * 60000;
                     const auto us = ((period - phase) * 1000000 + scale - 1) / scale;
-                    if (schedule.delay(event, progress.caller, uint32_t(us))) continue;
+                    if (session.waits.delay(event, progress.caller, uint32_t(us))) continue;
                 }
             } else if (b.required.module == "libkernel.prx" &&
                        (nid == scoped_usleep_nid || nid == scoped_posix_usleep_nid)) {
-                if (schedule.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
+                if (session.waits.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
                 value = 0;
             } else if (b.required.module == "libkernel.prx" &&
                        std::ranges::count(services::scoped_event_flag_nids, nid)) {
                 auto result = flags.try_dispatch(nid, engine.memory(), regs, regs.fs);
                 if (!result) {
-                    schedule.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));
+                    session.waits.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));
                     continue;
                 }
                 value = *result;
                 if (!value && (nid == services::scoped_event_flag_nids[1] || nid == services::scoped_event_flag_nids[2]))
-                    schedule.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
+                    session.waits.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
             } else if (services::thread_pad_construct_binding(b, pc)) {
                 thread_pad.construct(engine.memory(), regs.rdi);
                 pad_parent = regs.fs;
@@ -1238,14 +1240,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     check(engine.memory().read(regs.rsi, bytes) == cpu::CopyResult::ok, "thread_pad_invalid_slot");
                     thread_pad.begin_launch(engine.memory(), regs.rdi, regs.rsi, std::bit_cast<uint64_t>(bytes), entry);
                     ++progress.workers_started;
-                    schedule.sleep_until_ready(event, progress.caller);
+                    session.waits.sleep_until_ready(event, progress.caller);
                     continue;
                 }
                 thread_pad.finish_launch(engine.memory(), regs.rdi);
                 value = regs.rax;
             } else if (services::thread_pad_release_binding(b, pc)) {
                 thread_pad.child_release(engine.memory(), regs.rdi, regs.fs);
-                schedule.notify_sleepers([&](uint64_t fs) { return fs == pad_parent; });
+                session.waits.notify_sleepers([&](uint64_t fs) { return fs == pad_parent; });
                 value = regs.rax;
             } else if (services::thread_pad_destroy_binding(b, pc)) {
                 check(pad_parent == regs.fs, "thread_pad_wrong_owner");
@@ -1287,14 +1289,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     checked_fallback_offer(pc, b);
                     const auto result = queues.try_wait(engine.memory(), regs);
                     if (!result) {
-                        if (regs.r8) schedule.sleep_until_ready(event, progress.caller, queues.deadline(regs.fs));
-                        else schedule.sleep_on_queue(event, progress.caller);
+                        if (regs.r8) session.waits.sleep_until_ready(event, progress.caller, queues.deadline(regs.fs));
+                        else session.waits.sleep_on_queue(event, progress.caller);
                         continue;
                     }
                     value = *result;
                 } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
                 // Both AMPR completions and user events originate in the fallback providers.
-                schedule.notify_queues(queues);
+                session.waits.notify_queues(queues);
                 ++progress.fallback_calls;
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
                 value = attrs.dispatch_kernel(nid, engine.memory(), regs);
@@ -1346,7 +1348,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     validation->provider_error();
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
-                    schedule.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
+                    session.waits.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
                 value = cxx.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
@@ -1414,13 +1416,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else throw std::runtime_error("unsupported_scoped_service");
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
-            if (reason == "scoped_cond_release") schedule.wake();
+            if (reason == "scoped_cond_release") session.waits.wake();
             else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait") throw;
             if (reason == "scoped_cond_release" &&
                 (services::scoped_posix::operation(nid) == services::scoped_posix::cond_wait ||
                  nid == services::scoped_posix::cond_timedwait || nid == "BmMjYxmew1w"))
-                schedule.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
-            else schedule.park(event, progress.caller);
+                session.waits.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
+            else session.waits.park(event, progress.caller);
             continue;
         }
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
@@ -1430,7 +1432,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (validation) validation->returned(value);
         if (comparisons) comparisons->observe(progress.indexed_flips + progress.chain_flips, thread,
                                               progress.caller, nid, regs, value);
-        schedule.wake();
+        session.waits.wake();
         if (thread != main_thread) ++progress.worker_calls;
         if (!init_trap && !progress.calls) initialized = true;
         ++progress.calls;
