@@ -212,7 +212,9 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         target_include_directories(arm_pc_sample_test PRIVATE experiments/live)
         ps5_sign_cpu(arm_pc_sample_test)
         add_test(NAME cpu.arm_pc_sample COMMAND arm_pc_sample_test)
-        set_tests_properties(cpu.arm_pc_sample PROPERTIES TIMEOUT 15 LABELS diagnostic)
+        add_test(NAME cpu.arm_pc_sample_report COMMAND "${Python3_EXECUTABLE}" -IB
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_pc_active.py")
+        set_tests_properties(cpu.arm_pc_sample cpu.arm_pc_sample_report PROPERTIES TIMEOUT 15 LABELS diagnostic)
     endif()
     # A partial rebuild of the runner must also relink the worker and controls.
     set(controls ps5_serialized cpu_test startup_test indirect_test session_test

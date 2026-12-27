@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <time.h>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -33,6 +34,14 @@ class ArmPcSample {
     static constexpr unsigned capacity = 262144;
     static constexpr uint64_t outside = UINT64_MAX;
     struct Sample { uint64_t ns, offset; };
+    struct Active {
+        uint64_t end{}, before{}, after{};
+        bool running{};
+    };
+    unsigned seed{};
+    std::vector<Active> activity;
+    std::vector<uint64_t> owner_cpu;
+    uint64_t prior_handoffs{};
     unsigned first{}, last{};
     uint64_t base{}, size{};
     char uuid[33]{};
@@ -83,10 +92,25 @@ class ArmPcSample {
         if (!size || !uuid[0]) throw std::runtime_error("arm_pc_image");
     }
 
+    // A runnable thread can still be descheduled. Save the CPU readings
+    // around the PC as well so offline analysis can reject gaps and stalls.
+    bool read_cpu(uint64_t& ns, bool& running) const {
+        thread_basic_info_data_t info{};
+        mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(owner, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info),
+                        &count) != KERN_SUCCESS || count != THREAD_BASIC_INFO_COUNT) return false;
+        auto nanos = [](time_value_t t) {
+            return uint64_t(t.seconds) * 1000000000 + uint64_t(t.microseconds) * 1000;
+        };
+        ns = nanos(info.user_time) + nanos(info.system_time);
+        running &= info.run_state == TH_STATE_RUNNING;
+        return true;
+    }
+
     void sample() {
         using namespace std::chrono;
         const auto cutoff = Clock::now() + seconds(45);
-        uint32_t jitter = 0x34a6f72b;
+        uint32_t jitter = seed ? seed : 0x34a6f72b;
         while (!done.load(std::memory_order_relaxed)) {
             const auto now = Clock::now();
             if (now >= cutoff || samples.size() == capacity) {
@@ -95,8 +119,15 @@ class ArmPcSample {
             }
             arm_thread_state64_t state{};
             mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
-            if (thread_get_state(owner, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state),
-                                 &count) == KERN_SUCCESS && count == ARM_THREAD_STATE64_COUNT) {
+            Active cpu{0, 0, 0, true};
+            if ((!seed || read_cpu(cpu.before, cpu.running)) &&
+                thread_get_state(owner, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state),
+                                 &count) == KERN_SUCCESS && count == ARM_THREAD_STATE64_COUNT &&
+                (!seed || read_cpu(cpu.after, cpu.running))) {
+                if (seed) {
+                    cpu.end = duration_cast<nanoseconds>(Clock::now().time_since_epoch()).count();
+                    activity.push_back(cpu);
+                }
                 const uint64_t delta = arm_thread_state64_get_pc(state) - base;
                 const auto ns = duration_cast<nanoseconds>(now.time_since_epoch()).count();
                 samples.push_back({uint64_t(ns), delta < size ? delta : outside});
@@ -135,16 +166,26 @@ class ArmPcSample {
             close(copy);
             throw std::runtime_error("arm_pc_file");
         }
-        std::fprintf(out, "ARM_PC_SAMPLE\t1\t%s\t%u\t%u\nCOUNTS\t%zu\t%u\t%u\t%u\n",
-                     uuid, first, last, samples.size(), other, dropped, errors);
-        for (unsigned i = 0; i < boundaries.size(); ++i)
-            std::fprintf(out, "B\t%u\t%llu\n", first - 1 + i, boundaries[i]);
+        std::fprintf(out, "ARM_PC_SAMPLE\t%u\t%s\t%u\t%u", seed ? 2u : 1u, uuid, first, last);
+        if (seed) std::fprintf(out, "\t%u", seed);
+        std::fprintf(out, "\nCOUNTS\t%zu\t%u\t%u\t%u\n", samples.size(), other, dropped, errors);
+        for (unsigned i = 0; i < boundaries.size(); ++i) {
+            std::fprintf(out, "B\t%u\t%llu", first - 1 + i, boundaries[i]);
+            if (seed) std::fprintf(out, "\t%llu", owner_cpu[i]);
+            std::fputc('\n', out);
+        }
         size_t k = 1;
-        for (auto s : samples) {
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto s = samples[i];
             while (s.ns >= boundaries[k]) ++k;
             std::fprintf(out, "S\t%zu\t%llu\t", first - 1 + k, s.ns);
-            if (s.offset == outside) std::fputs("-\n", out);
-            else std::fprintf(out, "%llu\n", s.offset);
+            if (s.offset == outside) std::fputc('-', out);
+            else std::fprintf(out, "%llu", s.offset);
+            if (seed) {
+                const auto& a = activity[i];
+                std::fprintf(out, "\t%llu\t%llu\t%llu\t%u", a.end, a.before, a.after, unsigned(a.running));
+            }
+            std::fputc('\n', out);
         }
         const bool failed = std::ferror(out);
         if (std::fclose(out) || failed || !own_file()) throw std::runtime_error("arm_pc_write");
@@ -156,6 +197,10 @@ class ArmPcSample {
 public:
     explicit ArmPcSample(unsigned limit) {
         const auto* value = std::getenv("PS5_ARM_PC_SAMPLE");
+        if (const auto* requested = std::getenv("PS5_ARM_PC_ACTIVE_SEED")) {
+            seed = number(requested);
+            if (!value) throw std::runtime_error("arm_pc_window");
+        }
         if (!value) return;
         const auto* native = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         if (!native || std::string_view(native) != "1") throw std::runtime_error("arm_pc_requires_native");
@@ -170,6 +215,10 @@ public:
         image();
         samples.reserve(capacity);
         boundaries.reserve(last - first + 2);
+        if (seed) {
+            activity.reserve(capacity);
+            owner_cpu.reserve(last - first + 2);
+        }
     }
 
     ~ArmPcSample() {
@@ -180,11 +229,21 @@ public:
         }
     }
 
-    void returned(unsigned sequence, uint64_t ns) {
+    bool active(unsigned sequence) const {
+        return seed && first && sequence >= first - 1 && sequence <= last;
+    }
+
+    void returned(unsigned sequence, uint64_t ns, uint64_t cpu = 0, uint64_t handoffs = 0) {
         if (!first || (boundaries.empty() && sequence < first - 1)) return;
         if (sequence != first - 1 + boundaries.size() || !ns ||
             (!boundaries.empty() && (ns <= boundaries.back() || caller != std::this_thread::get_id())))
             throw std::runtime_error("arm_pc_sequence");
+        if (seed) {
+            if (!cpu || (!owner_cpu.empty() && (cpu < owner_cpu.back() || handoffs != prior_handoffs)))
+                throw std::runtime_error("arm_pc_owner_cpu");
+            owner_cpu.push_back(cpu);
+            prior_handoffs = handoffs;
+        }
         boundaries.push_back(ns);
         if (sequence == first - 1) {
             fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
