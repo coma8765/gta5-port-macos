@@ -1,5 +1,6 @@
 #include "scoped_image_copy.hpp"
 #include "scoped_copy_program_test.hpp"
+#include "scoped_dcc_copy_test.hpp"
 
 #include <array>
 #include <iostream>
@@ -90,6 +91,7 @@ void verify_2d_copy() {
 
 int main() try {
     verify_copy_program(check, [](auto action) { reject(action); });
+    verify_dcc_copy(check, [](auto action) { reject(action); });
     verify_2d_copy();
     verify(rgba, 16 * 65536, 236, 75, 16, std::array{64u,128u,512u,2048u,8192u,32768u},
            std::array{16u,32u,256u,1024u,4096u,16384u});
