@@ -55,6 +55,16 @@ class GraphTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'noncanonical graph GPR helper'):
             render(compact_gprs=True)
 
+    def test_compact_reference_destination(self):
+        # EBP appears only as the checked truncation helper's output. A
+        # refusal before assignment must still preserve all 64 input bits.
+        blocks, spans = inventory([(0, 'c5fa2cec eb00 ebf8')])
+        graph, = choose(blocks, spans, [0, 6, 0, None]*3)
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], compact_gprs=True))
+        self.assertIn('fp::truncate(m, regs[5], fp::word(m, 4, 0))', text)
+        self.assertIn('  uint64_t regs[16]; regs[5] = m.r[5];\n', text)
+        self.assertIn('    m.r[5] = regs[5]; m.flags = flags;\n', text)
+
     def test_compact_gpr_declines(self):
         load = '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
         save = '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
@@ -62,6 +72,8 @@ class GraphTest(unittest.TestCase):
         self.assertNotEqual(native_graph_emit.compact_bank(base), base)
         for extra in ('regs[i] = 0;', 'regs[16] = 0;', 'regs[01] = 0;', 'consume(regs);',
                       'escape(&(regs[0]));', 'm.r[1] = 0;', 'm.new_helper();', 'unknown(m, regs[2]);',
+                      'std::addressof(regs[0]);', '__builtin_addressof(regs[1]);',
+                      'std::ref(regs[3]);', 'auto& alias = regs[1];', 'uint64_t &ref1 = (regs[1]);',
                       load, save, ' '.join(f'regs[{i}]++;' for i in range(16))):
             lines = base + [extra]
             self.assertEqual(native_graph_emit.compact_bank(lines), lines, extra)

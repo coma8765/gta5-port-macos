@@ -50,6 +50,10 @@ def compact_bank(lines):
     checked = re.sub(masked + ' & ' + masked, '', body)
     if re.search(r'\bregs\b', _SLOT.sub('', body)) or re.search(r'&\s*\(*\s*regs\b', checked):
         return lines
+    # Refuse alternate address-taking forms and explicit reference bindings.
+    if re.search(r'\b(?:addressof|__builtin_addressof|ref|cref)\b|'
+                 r'\b(?:auto|uint64_t)\s*&+\s*\w+\s*=\s*\(*\s*regs\b', body):
+        return lines
     # Only known helpers can see Machine during the graph. None accesses
     # the backing GPRs. Tail transfers see the already published bank.
     body = re.sub(r'\breturn (?:b|ordinary|graph)[0-9]+\(m\);|Machine& m\b', '', body)
