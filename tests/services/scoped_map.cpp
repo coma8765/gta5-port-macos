@@ -175,6 +175,95 @@ void sparse_memory(cpu::Engine& engine) {
     check(result.reason == cpu::Reason::fault && result.detail == "execute_unmapped");
 }
 
+// Install metadata only for budget tests. No half-gigabyte guest allocation.
+struct PlanEngine final : cpu::Engine {
+    void map(uint64_t, uint64_t, unsigned) override {}
+    void protect_data(uint64_t, uint64_t, unsigned) override {}
+    void set_prt_ranges(std::span<const cpu::PrtRange> ranges) override { check(ranges.empty()); }
+    cpu::GuestMemory& memory() override { throw std::runtime_error("unexpected_memory"); }
+    void write(uint64_t, std::span<const uint8_t>) override { check(false); }
+    void read(uint64_t, std::span<uint8_t>) override { check(false); }
+    unsigned create(cpu::Registers) override { throw std::runtime_error("unexpected_create"); }
+    void set_r11(unsigned, uint64_t) override { check(false); }
+    cpu::Exit run(unsigned, uint64_t, std::chrono::steady_clock::time_point, uint64_t) override {
+        throw std::runtime_error("unexpected_run");
+    }
+    bool began_execution() const override { return false; }
+    void cancel() override { check(false); }
+};
+void sparse_release_limits(cpu::Engine& engine, bool large) {
+    using namespace services;
+    constexpr uint64_t page = ScopedDirect::page, mib = 1ull << 20;
+    constexpr uint64_t slot = 0x100000, buffer = slot + 128, commands = slot + 512;
+    constexpr auto total = 512*mib + page, chunk = mib/4, size = 3*chunk-page;
+    constexpr auto backing = size + 2*page;
+    const auto cap = (large ? 512 : 256)*mib;
+    engine.map(slot, page, 6);
+    auto& memory = engine.memory();
+    auto maps = large ? ScopedMap::large() : ScopedMap{};
+    ScopedDirect direct;
+    ScopedVm vm;
+    ScopedEqueue queues;
+    ScopedAudio audio;
+    runtime::live_profile::ScopedVideo video;
+    Counter clock;
+    Batch4 batch;
+    auto call = [&](Batch4::Service op, cpu::Registers r) {
+        return batch.dispatch(Batch4::imports[op].nid, memory, r, video, engine, maps,
+                              clock, audio, queues, direct, vm);
+    };
+    auto restart = [&] {
+        check(Batch4::write(memory, buffer, ampr_detail::Buffer{1, 5, 0, 0, 512, commands}));
+    };
+    check(!call(Batch4::GiveMemory, {.rsi=ScopedDirect::capacity, .rdx=total, .r8=1, .r9=slot}));
+    const auto base = batch.amm_base;
+    PlanEngine planner;
+    auto logical = maps;
+    ScopedPrt setup(logical, direct);
+    check(!setup.stage({25, base, total}, base, total));
+    check(!setup.stage({26, base, total, 12 | (0xf2ull << 32), 1019}, base, total));
+    setup.commit(planner, logical);
+    constexpr uint32_t exhausted = 0x8002000c;
+    auto plan = [&](uint64_t n) {
+        return ScopedPrt(logical, direct).stage({28, base, n}, base, total);
+    };
+    check(plan(400*mib) == (large ? 0 : exhausted));
+    check(!plan(cap) && plan(cap + page) == exhausted);
+    ScopedPrt cumulative(logical, direct);
+    check(!cumulative.stage({28, base, cap}, base, total));
+    check(cumulative.stage({28, base+cap, page}, base, total) == exhausted);
+    check(logical.mapped_bytes() == total);
+
+
+    // Exercise actual rollback on data, zero and short data chunks.
+    restart();
+    check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=base, .rdx=backing}));
+    check(!call(Batch4::AllocatePrt, {.rdi=buffer, .rsi=base, .rdx=backing, .rcx=12, .r8=0xf2}));
+    check(!call(Batch4::Submit, {.rdi=commands, .rsi=64}));
+    const auto first = base + page, conflict = base + backing + page;
+    std::vector<uint8_t> data(size, 0);
+    std::fill_n(data.begin(), chunk, 0x35);
+    std::fill(data.begin()+2*chunk, data.end(), 0x92);
+    check(memory.write(first, data) == cpu::CopyResult::ok);
+    restart();
+    check(!call(Batch4::UnmapPrt, {.rdi=buffer, .rsi=first, .rdx=size}));
+    check(!call(Batch4::WriteCounter, {.rdi=buffer, .rsi=4, .rdx=1, .rcx=31}));
+    engine.map(conflict, page, 6);
+    check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=conflict, .rdx=page}));
+    bool failed = false;
+    try { call(Batch4::Submit, {.rdi=commands, .rsi=72}); }
+    catch (const std::invalid_argument& e) { failed = std::string_view(e.what()) == "invalid_prt_range"; }
+    check(failed && !batch.counters[4] && maps.mapped_bytes() == backing);
+    std::vector<uint8_t> restored(size);
+    check(memory.read(first, restored) == cpu::CopyResult::ok && restored == data);
+    check(engine.gpu_writable(base, backing));
+    engine.unmap_data(conflict, page);
+    check(!call(Batch4::Submit, {.rdi=commands, .rsi=48, .r8=1}));
+    check(batch.counters[4] == 31 && maps.mapped_bytes() == backing-size);
+    check(!engine.gpu_writable(first, 1) && engine.gpu_readable(first, size));
+    check(memory.read(first, restored) == cpu::CopyResult::unmapped);
+}
+
 void memory_types(cpu::Engine& engine) {
     using namespace services;
     constexpr auto page = ScopedDirect::page, base = ScopedVm::base, mid = base + page;
@@ -245,6 +334,10 @@ void memory_types(cpu::Engine& engine) {
 }
 
 int main() try {
+    for (bool large : {false, true}) {
+        sparse_release_limits(*cpu::unicorn(), large);
+        if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), large);
+    }
     sparse_memory(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) sparse_memory(*cpu::fexcore());
     memory_types(*cpu::unicorn());
