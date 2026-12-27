@@ -309,8 +309,9 @@ the batch.
 The scoped CPU dispatch allowance applies from startup to the first
 committed indexed flip and between consecutive committed indexed flips.
 Restores retain the unused allowance. Labels and failed draws never renew
-it. The six-minute per-run deadline remains independent, and the service
-and event counters remain cumulative.
+it. Service and event counters remain cumulative. Ordinary headless runs
+and checkpoint saves retain a separate six-minute wall-clock limit.
+Interactive windows and scripted input captures use the progress rules below.
 
 ### Indexed submission register history
 
@@ -463,8 +464,11 @@ mask 64 for Down and 0 for the control, and delivery 4 has mask 0 for both.
 It checks only newly retired flips after at least N successful connected
 writes and while the most recently delivered D-pad mask and Cross bit are zero. It also
 works with the default neutral controller. It neither enables logging nor
-polls the controller itself. The usual execution limits apply even if the
-guest never polls. Compare the two captures visually for an actual selection
+polls the controller itself. With `--pad-stdin`, a committed indexed flip
+after a new delivery starts another six-minute interval for the session
+and shader worker, up to the requested poll. No delivery, a repeated
+ordinal, or further polls after that threshold cannot extend the interval.
+The default neutral controller retains the original limit. Compare the two captures visually for an actual selection
 change. A successful write alone cannot establish that the menu reacted.
 
 ### Interactive indexed presentation
@@ -473,7 +477,11 @@ Run `ps5_live --window IMAGE --execute-scoped` with the same mapping,
 shader store and optional checkpoint load arguments used for headless
 execution. The window supplies the shared keyboard pad channel, so omit
 `--pad-stdin` and checkpoint save options. Closing the window cancels
-execution. Existing scoped execution limits still apply.
+execution. The window has six minutes to reach its first committed indexed
+texture and six minutes between such flips. This interval measures guest
+progress even if macOS drops a drawable. Blank frames and offscreen work
+do not renew it. A window with a capture stop keeps its original deadline.
+An expired interval cannot be renewed.
 
 Only a completed indexed flip supplies a display texture. The presenter
 reads the selected BGRA8Unorm texture on the same unified-memory device

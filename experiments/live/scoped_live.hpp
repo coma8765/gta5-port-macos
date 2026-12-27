@@ -120,5 +120,26 @@ struct Checkpoints {
             failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
+// Host time only. Call after a committed indexed flip, never on an import,
+// shader export, offscreen pass, or input poll by itself.
+class ScopedFlipDeadline {
+    uint64_t last_poll{};
+public:
+    using Time = std::chrono::steady_clock::time_point;
+    static constexpr auto interval = std::chrono::minutes(6);
+
+    Time after_flip(const Checkpoints& options, bool interactive, uint64_t poll,
+                    Time current, Time now) {
+        if (now >= current || options.save) return current;
+        if (options.varied_capture) {
+            // A bounded input capture can advance once per requested poll.
+            // Repeated flips without input progress cannot keep it alive.
+            if (!options.pad_stdin || !options.capture_after_pad_poll || poll <= last_poll ||
+                last_poll >= options.capture_after_pad_poll) return current;
+            last_poll = poll;
+        } else if (!interactive) return current;
+        return now + interval;
+    }
+};
 int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, services::Pad::Source, Window*);
 }

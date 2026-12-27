@@ -275,7 +275,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const std::array threads{main_thread};
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(360);
+    ScopedFlipDeadline flip_deadline;
+    const auto deadline = std::chrono::steady_clock::now() + ScopedFlipDeadline::interval;
     Session session(engine, threads, 100000, 100'000'000, deadline);
     std::stop_source shader_stop;
     std::optional<ScopedShaderRequests> requests;
@@ -423,7 +424,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         // provider or convert a watchdog failure into a successful save.
         const bool near_limit = options.before_deadline && growing.empty() &&
             (!waiting || (options.shader_store && !options.gpu_directory)) &&
-            options.deadline_due(std::chrono::steady_clock::now(), deadline);
+            options.deadline_due(std::chrono::steady_clock::now(), session.current_deadline());
         if (options.save && !options.failure && (near_limit || varied_flip ||
             options.shared_flip_due(progress.shared_indexed_flips_this_run) ||
             (options.calls && progress.calls == options.calls) ||
@@ -707,7 +708,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     ++progress.shared_indexed_flips_this_run;
                                     if (direct_indexed_display(words)) ++progress.direct_indexed_flips_this_run;
                                 } else ++progress.specialized_indexed_flips_this_run;
-                                session.begin_scoped_flip_interval();
                             }
                         } else {
                             const auto units = plan_scoped_graphics(words, capture.commands.address);
@@ -744,6 +744,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (progress.stream) progress.stream->retire();
                     // A texture alone cannot authorize presentation. Both execution
                     // paths have now committed guest writes and retired the flip.
+                    if (presented) {
+                        const auto next = flip_deadline.after_flip(options,
+                            window && !window->closed && display_request.texture,
+                            delivery.ordinal,session.current_deadline(),std::chrono::steady_clock::now());
+                        session.begin_scoped_flip_interval(next);
+                        if (requests) requests->deadline = next;
+                    }
                     if (window && display_request.texture)
                         window->present({{},0,display_request.width,display_request.height,
                                          std::move(display_request.texture)},

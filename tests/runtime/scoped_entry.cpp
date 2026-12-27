@@ -233,6 +233,33 @@ void restored_display_options() {
         parse({load, "previous", capture, "frame.ppm", other, "output"}, false);
 }
 
+void scoped_flip_deadline() {
+    using namespace std::chrono_literals;
+    using Time = ScopedFlipDeadline::Time;
+    ScopedFlipDeadline budget;
+    Checkpoints options;
+    const auto start = Time{} + 1h;
+    const auto limit = start + 6min;
+    const auto flip = start + 2min;
+    check(budget.after_flip(options,false,1,limit,flip) == limit, "headless run extended");
+    check(budget.after_flip(options,true,0,limit,flip) == flip + 6min, "window did not renew");
+    check(budget.after_flip(options,true,1,limit,limit) == limit, "revived expired session");
+    options.save = "state";
+    check(budget.after_flip(options,true,1,limit,flip) == limit, "checkpoint extended");
+    options.save = nullptr;
+    options.varied_capture = "output";
+    options.capture_after_pad_poll = 3;
+    check(budget.after_flip(options,true,1,limit,flip) == limit, "neutral capture extended");
+    options.pad_stdin = true;
+    check(budget.after_flip(options,false,0,limit,flip) == limit, "missing input extended");
+    const auto next = budget.after_flip(options,false,1,limit,flip);
+    check(next == flip + 6min, "first delivery not tracked");
+    check(budget.after_flip(options,false,1,next,flip+1min) == next, "duplicate poll extended");
+    const auto last = budget.after_flip(options,false,4,next,flip+2min);
+    check(last == flip + 8min, "skipped poll did not advance");
+    check(budget.after_flip(options,false,5,last,flip+3min) == last, "capture exceeded poll budget");
+}
+
 void scoped_flip_interval() {
     using Clock = std::chrono::steady_clock;
     constexpr uint64_t pc = 0x100000;
@@ -252,9 +279,13 @@ void scoped_flip_interval() {
     session.begin_scoped_flip_interval();
     check(!session.ticks() && session.current_deadline() == deadline, "flip changed deadline or retained ticks");
     next(pc + 1);
+    session.begin_scoped_flip_interval(deadline + std::chrono::minutes(1));
+    check(!session.ticks() && session.current_deadline() == deadline + std::chrono::minutes(1),
+          "interactive flip did not update deadline");
+    next(pc + 2);
     const auto stop = session.dispatch(traps);
     check(stop.exit.reason == cpu::Reason::cancelled && stop.exit.detail == "dispatch_limit" &&
-          stop.exit.state.rip == pc + 2 && session.ticks() == 1, "unrenewed flip interval exceeded budget");
+          stop.exit.state.rip == pc + 3 && session.ticks() == 1, "unrenewed flip interval exceeded budget");
 }
 
 // Generated ELF headers, with identity file/virtual offsets.
@@ -634,6 +665,7 @@ int main() try {
     deadline_options();
     varied_capture_options();
     restored_display_options();
+    scoped_flip_deadline();
     scoped_flip_interval();
     scoped_defaults();
     const auto objects = backing();
