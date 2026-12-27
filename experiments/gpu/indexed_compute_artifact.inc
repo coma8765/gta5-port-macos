@@ -169,12 +169,7 @@ GridArtifacts load_grid_artifacts(const SubmissionCapture& capture, NSString* ha
 }
 
 id<MTLComputePipelineState> grid_pipeline(id<MTLDevice> device, const GridArtifacts& a) {
-    NSString* text = [[NSString alloc] initWithBytes:a.msl.data() length:a.msl.size() encoding:NSUTF8StringEncoding];
-    if (!text) fail("invalid_indexed_translation");
-    auto options = [MTLCompileOptions new];
-    if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
-    else fail("indexed_math_mode_unavailable");
-    auto library = [device newLibraryWithSource:text options:options error:nil];
+    auto library = indexed_library(device,a.msl);
     auto raw = native_metal::resolve(device,library,@"compute_main",MTLFunctionTypeKernel);
     if (!raw) fail("indexed_grid_compile");
     auto constants = [MTLFunctionConstantValues new];

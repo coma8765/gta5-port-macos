@@ -5,6 +5,7 @@
 
 #include "compiled_artifact.hpp"
 #include "indexed_texture_lease.hpp"
+#include "indexed_library_cache.hpp"
 #include "indexed_compute_texture.hpp"
 #include "gpu/indexed_grid_proof.hpp"
 #include "scoped_mip.hpp"
@@ -2894,6 +2895,26 @@ struct IndexedStage {
 
 #include "indexed_mesh_metal.inc"
 
+// Only trusted, hash-checked indexed MSL reaches this helper. Math mode is
+// the sole non-default compiler option. Keep entry resolution, specialization
+// and pipeline validation local to each draw or dispatch.
+id<MTLLibrary> indexed_library(id<MTLDevice> device, std::span<const uint8_t> source) {
+    if (@available(macOS 15, *)) {
+        static IndexedLibraryCache<id<MTLDevice>,id<MTLLibrary>,MTLMathMode> cache;
+        constexpr auto mode = MTLMathModeSafe;
+        return cache.get(device,mode,source,[&]() -> id<MTLLibrary> {
+            NSString* text = [[NSString alloc] initWithBytes:source.data() length:source.size()
+                                                 encoding:NSUTF8StringEncoding];
+            if (!text) fail("invalid_indexed_translation");
+            auto options = [MTLCompileOptions new];
+            options.mathMode = mode;
+            auto library = [device newLibraryWithSource:text options:options error:nil];
+            return library.device == device ? library : nil;
+        });
+    }
+    fail("indexed_math_mode_unavailable");
+}
+
 IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const SubmissionCapture& capture,
                                 const IndexedDrawStep& draw, std::span<const Snapshot> memory,
                                 const std::filesystem::path& dir, NSDictionary* manifest, CompiledStage kind,
@@ -3100,12 +3121,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         bindings.sizes[bindings.storage_base+bindings.buffer_count] = Word(b.bytes.size());
         bindings.buffers[bindings.buffer_count++] = b.bytes;
     }
-    NSString* text = [[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding];
-    if (!text) fail("invalid_indexed_translation");
-    auto options = [MTLCompileOptions new];
-    if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
-    else fail("indexed_math_mode_unavailable");
-    auto library = [device newLibraryWithSource:text options:options error:nil];
+    auto library = indexed_library(device,source);
     const auto type = vertex ? MTLFunctionTypeVertex : mesh ? MTLFunctionTypeMesh : MTLFunctionTypeFragment;
     result.function = native_metal::resolve(device,library,entry,type);
     if (!result.function) fail("indexed_stage_compile");
