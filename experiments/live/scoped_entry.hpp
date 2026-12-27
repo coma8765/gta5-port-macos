@@ -1,4 +1,5 @@
 #pragma once
+#include "loader/native_image.hpp"
 
 #include "scoped_providers.hpp"
 #include "services/protection.hpp"
@@ -124,14 +125,16 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     constexpr uint64_t limit = 1ull << 47;
-    check(m.module_kind == "elf" && m.elf_type == 0xfe10 && m.abi == 0x209 &&
+    check(loader::native_image(m) && m.elf_type == 0xfe10 && m.abi == 0x209 &&
           m.entry_size == elf.size() && image.bias < limit && !m.unsupported_preinit &&
           m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
     // The caller supplies the same immutable snapshot used for the link plan.
     // Reject mismatched entry metadata before consuming any planned offsets.
-    check(elf.size() >= 64 && !std::memcmp(elf.data(), "\x7f" "ELF", 4) &&
-          !std::memcmp(elf.data() + 7, &m.abi, 2) && !std::memcmp(elf.data() + 16, &m.elf_type, 2) &&
-          !std::memcmp(elf.data() + 24, &m.entry, 8), "scoped_image_mismatch");
+    check(m.elf_offset <= elf.size() && elf.size() - m.elf_offset >= 64, "scoped_image_mismatch");
+    const auto header = elf.data() + m.elf_offset;
+    check(!std::memcmp(header, "\x7f" "ELF", 4) &&
+          !std::memcmp(header + 7, &m.abi, 2) && !std::memcmp(header + 16, &m.elf_type, 2) &&
+          !std::memcmp(header + 24, &m.entry, 8), "scoped_image_mismatch");
     check(!image.name.empty() && image.name.size() <= page - 64 && image.name.find('\0') == image.name.npos,
           "native_argument_invalid");
     check(!objects.traps().empty() && objects.traps().begin()->first == object_base + 3 * page,

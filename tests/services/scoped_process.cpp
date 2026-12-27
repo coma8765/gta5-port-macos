@@ -135,6 +135,22 @@ int main() {
         reject("scoped_process_memory_mismatch", [&] { services::scoped_process(plan, f.file, &memory); });
     }
 
+    {
+        Fixture f;
+        f.put(536, 3 * 24); // Only the parameter, heap and operator table pointers.
+        const auto plan = f.plan();
+        Memory memory(plan.modules.front(), f);
+        const auto r = services::scoped_process(plan, f.file, &memory);
+        check(r.parameters && !r.initialize && !r.finalize);
+        memory.bytes[heap + 0x20] = 1;
+        reject("scoped_process_memory_mismatch", [&] { services::scoped_process(plan, f.file, &memory); });
+        f.put(heap + 0x20, text);
+        reject("missing_scoped_process_relocation", [&] { services::scoped_process(plan, f.file); });
+        f.put(heap + 0x20, 0);
+        f.put(536, 4 * 24);
+        reject("missing_scoped_process_relocation", [&] { services::scoped_process(f.plan(), f.file); });
+    }
+
     auto malformed = [](size_t pos, uint64_t value, std::string_view reason) {
         Fixture f;
         f.put(pos, value);

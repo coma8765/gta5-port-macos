@@ -781,7 +781,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
+                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm, readback);
                             batch_flip(video.last_flip_argument(), video.last_flip_ticks());
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
@@ -1473,7 +1473,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != "missing_scoped_process") throw;
         }
-        auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
+        // Without a replacement allocator, independently verify the libc RET stub.
+        auto cxx = process.initialize ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
             execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress, interrupted, options, hash.finish());
