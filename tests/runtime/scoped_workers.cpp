@@ -323,15 +323,17 @@ int main() try {
           schedule.join(memory, parent_fs, parent_fs, result) == 11 &&
           schedule.join(memory, parent_fs, UINT64_MAX, result) == 3, "join identity");
     expect(join, "scoped_join_wait");
-    session.waits.park(pending, 42);
+    session.waits.sleep_until_ready(pending, 42);
     ScopedWorkers::Worker fourth{};
     const auto child_arg = r.rcx;
     r.rcx = data + 392;
     check(!workers.create(attrs, r, false, fourth), "competing worker");
     schedule.start(fourth, bridge, data + 320);
     check(schedule.join(memory, fourth.fs, third.fs, result) == 45, "competing join accepted");
+    session.waits.wake();
     const auto child = session.waits.next(traps);
-    check(child.thread == third.thread && child.exit.trap_pc == ScopedWorkers::return_trap &&
+    check(child.thread == third.thread, "unrelated wake retried join before worker exit");
+    check(child.exit.trap_pc == ScopedWorkers::return_trap &&
           schedule.select(child).error_slot == data + 324 && !read(result) && read(child_arg) == seed,
           "parked parent advanced");
     auto& pending_exits = schedule.select(child).exits;

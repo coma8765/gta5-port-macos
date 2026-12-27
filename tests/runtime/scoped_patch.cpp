@@ -385,6 +385,28 @@ void exercise(cpu::Engine& engine) {
     reject_payload({0xcfff7600, 0x8c}, out, "invalid_agc_payload_packet");
     reject_payload({0xc0017600, 0x8c, 42}, packet + 8, "invalid_agc_payload_output");
 
+    Words write{0xc0043700, 0x46110f00, 4, 0x4321, 0xaaaaaaaa, 0x55555555};
+    put(write);
+    engine.protect_data(packet, page, 4);
+    reject(scoped_patch_write, args);
+    engine.protect_data(packet, page, 6);
+    reject(scoped_patch_write, {.rdi = packet, .rsi = label + 2});
+    check(!scoped_patch_write(engine, {.rdi = packet, .rsi = label + 4}));
+    write[2] = 0x56789abc;
+    write[3] = 0x1234;
+    check(snapshot(engine) == write);
+    put({0xc0033700, 0x100200});
+    check(!scoped_patch_write(engine, args));
+    check(snapshot(engine) == Words{0xc0033700, 0x100200, 0x56789ab8, 0x1234});
+    for (auto header : {0xc0033701u, 0xc0023700u, 0xffff3700u, 0xc0031000u}) {
+        put({header, 0x100200});
+        reject(scoped_patch_write, args);
+    }
+    for (auto control : {0x100000u, 0x100201u, 0x80100200u}) {
+        put({0xc0033700, control});
+        reject(scoped_patch_write, args);
+    }
+
     Words wait{0xc0027904, 0x342, 0xc801ffff, 0, 0xc0053c00, 0x13, 3, 0xabcfffff,
                1, UINT32_MAX, 0x19, 0xc0017904, 0x342, 0xc8000000};
     put(wait);
