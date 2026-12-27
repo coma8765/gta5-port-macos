@@ -130,6 +130,35 @@ int main() try {
     auto op = begin_release();
     check(!op.advance(*engine, false) && op.requested == 10 && op.callback == 0x401000 && op.user == 9);
     check(get(dcb, Descriptor{}) == short_buffer);
+    // Both explicit words and the reserved suffix count toward the packet
+    // limit. The allocator's two spare dwords are separate from this limit.
+    auto packet_limit = [&](uint32_t words, uint32_t preserved) {
+        ScopedContextOp pending;
+        pending.begin_packet(args, stack, {std::vector<uint32_t>(words), preserved});
+        check(!pending.advance(*engine, false) && pending.requested == 0x4001 + 2);
+    };
+    packet_limit(0x4001, 0);
+    packet_limit(2, 0x3fff);
+    reject([&] { packet_limit(0x4002, 0); }, "invalid_agc_record_plan");
+    reject([&] { packet_limit(2, 0x4000); }, "invalid_agc_record_plan");
+    reject([&] { packet_limit(2, UINT32_MAX); }, "invalid_agc_record_plan");
+    check(get(dcb, Descriptor{}) == short_buffer);
+
+    // A replacement can be writable and large enough without GPU visibility.
+    constexpr auto cpu_only = base + 8 * page;
+    engine->map(cpu_only, page, 6);
+    constexpr Descriptor replacement{cpu_only, cpu_only + 40, cpu_only, cpu_only + 40, 0x401000, 9, 2};
+    std::array<uint8_t, 40> untouched{};
+    untouched.fill(0xa5);
+    put(cpu_only, untouched);
+    check(!engine->gpu_readable(cpu_only, sizeof(release)));
+    auto into_cpu = begin_release();
+    check(!into_cpu.advance(*engine, false) && into_cpu.requested == 10);
+    put(dcb, replacement);
+    reject([&] { into_cpu.advance(*engine, true); }, "invalid_agc_packet_range");
+    check(get(dcb, Descriptor{}) == replacement && get(cpu_only, untouched) == untouched);
+
+    put(dcb, short_buffer);
     auto into_stack = begin_release();
     check(!into_stack.advance(*engine, false));
     put(dcb, initial);
