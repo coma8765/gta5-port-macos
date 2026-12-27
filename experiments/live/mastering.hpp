@@ -17,13 +17,13 @@ struct Mastering {
 
     Mastering(uint64_t bias, uint64_t frame, auto activate) : bias(bias), frame(frame) {
         const auto sp = frame - 760;
-        const auto query = activate(Through::sampler_query, 0x22527c0, "0eFLVCfWVds#G#H");
-        const auto create = activate(Through::sampler_create, 0x22527c8, "cLV4aiT9JpA#G#H");
-        const auto lookup = activate(Through::voice, 0x22527d8, "MwmHz8pAdAo#G#H");
-        const auto control = activate(Through::control, 0x2252800, "uu94irFOGpA#G#H");
-        const auto run = activate(Through::voice_run, 0x2252808, "AbYvTOZ8Pts#G#H");
+        const auto query = activate(Through::sampler_query);
+        const auto create = activate(Through::sampler_create);
+        const auto lookup = activate(Through::voice);
+        const auto control = activate(Through::control);
+        const auto run = activate(Through::voice_run);
         steps.push_back({Through::master_copy, {Service::copy,
-            activate(Through::copy, 0x2252680, "Q3VBxCXhUHs#D#E"), bias + 0x17478,
+            activate(Through::copy), bias + 0x17478,
             sp - 32, frame - 688, bias + 0x21f4378, 184}});
         steps.push_back({Through::master_query, {Service::rack_query, query, bias + 0x16daf, sp,
             frame - 72, 12288, 0, frame - 688}});
@@ -97,7 +97,7 @@ struct Mastering {
         if (through > Through::outputs) return true;
         if (!next)
             return result.target_identity && result.target_identity->module == "libkernel.prx" &&
-                result.target == "nsYoNRywwNg#C#D" && result.slot == bias + 0x22527e0 &&
+                result.target == "nsYoNRywwNg#C#D" &&
                 result.return_pc == bias + 0x170fe && r.rsp == frame - 760 && r.rdi == frame - 696;
         if (result.exit.trap_pc != next->trap_pc || result.return_pc != next->return_pc ||
             r.rsp != next->rsp) return false;

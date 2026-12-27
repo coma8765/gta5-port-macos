@@ -50,49 +50,64 @@ inline void verify_atexit_definition(const loader::Module& lib, std::span<const 
         })) throw std::runtime_error("invalid_atexit_definition");
 }
 
-// Independent of the offered export list. The pinned main has two references
-// to the libc constant, a guard reference and two GOT/PLT pairs.
-inline void verify_eager_backing(const loader::Plan& plan, const PreparedStartup& startup,
-                                 bool callable_malloc = false, bool callable_free = false) {
+// The compatibility providers are fixed. The importer chooses its own symbol
+// indices, local module/library IDs and relocation addresses. Allow repeated
+// data references but require both halves of each callable GOT/PLT pair.
+inline uint64_t verify_eager_backing(const loader::Plan& plan, const PreparedStartup& startup,
+                                     bool callable_malloc = false, bool callable_free = false) {
     using namespace loader;
     struct Expected {
-        uint64_t target;
-        uint32_t type, index;
-        std::string_view name, module;
+        std::string_view nid, module;
+        uint32_t type;
         SymbolKind kind;
         uint64_t address;
+        uint32_t index{};
+        uint64_t eager{}, plt{};
     };
-    const auto free_address = callable_free ? free_trap : traps + 2;
-    const auto malloc_address = callable_malloc ? allocation_trap : traps + 1;
-    const Expected expected[] = {
-        {0x2a18048, 1, 5, "P330P3dFF68#D#E", "libc.prx", SymbolKind::data, object},
-        {0x2a64018, 1, 5, "P330P3dFF68#D#E", "libc.prx", SymbolKind::data, object},
-        {0x2a52618, 6, 7, "f7uOxY9mM1U#C#D", "libkernel.prx", SymbolKind::data, guard},
-        {0x2a52620, 6, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, malloc_address},
-        {0x2a52690, 7, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, malloc_address},
-        {0x2a52628, 6, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, free_address},
-        {0x2a52698, 7, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, free_address},
+    Expected expected[] = {
+        {"P330P3dFF68", "libc.prx", 1, SymbolKind::data, object},
+        {"f7uOxY9mM1U", "libkernel.prx", 6, SymbolKind::data, guard},
+        {services::malloc_nid, "libc.prx", 6, SymbolKind::function, callable_malloc ? allocation_trap : traps + 1},
+        {services::free_nid, "libc.prx", 6, SymbolKind::function, callable_free ? free_trap : traps + 2},
     };
+    const auto& image = plan.modules.at(0);
     std::set<uint64_t> seen;
     for (const auto& b : plan.bindings) {
-        auto e = std::ranges::find(expected, b.target, &Expected::target);
+        if (b.type != 1 && b.type != 6 && b.type != 7) continue;
+        const auto nid = std::string_view(b.symbol).substr(0, 11);
+        const auto e = std::ranges::find(expected, nid, &Expected::nid);
         if (e == std::end(expected)) {
-            if (b.type == 1 || b.type == 6) throw std::runtime_error("unexpected_eager_target");
+            if (b.type != 7) throw std::runtime_error("unexpected_eager_target");
             continue;
         }
-        if (!seen.insert(b.target).second || b.module != "eboot.bin" || b.type != e->type ||
-            b.symbol_index != e->index || b.symbol != e->name || b.addend || b.deferred ||
-            b.decision != BindingDecision::bound || !b.selected || b.value != e->address ||
-            b.selected->source != ProviderSource::runtime || b.selected->address != e->address)
+        if (!seen.insert(b.target).second || !b.target || b.module != image.name ||
+            !b.symbol_index || (e->index && b.symbol_index != e->index) ||
+            b.symbol.size() != 15 || b.symbol[11] != '#' || b.symbol[13] != '#' ||
+            b.addend || b.deferred || b.decision != BindingDecision::bound || !b.selected ||
+            b.value != e->address || b.selected->source != ProviderSource::runtime ||
+            b.selected->address != e->address)
             throw std::runtime_error("invalid_eager_backing");
-        const auto& id = b.selected->identity;
-        if (id.module != e->module || id.identifier != e->name || id.kind != e->kind ||
-            id.abi != 0x209 || id.version != "257/1")
+        auto matches = [&](const SymbolIdentity& id) {
+            return id.module == e->module && id.identifier == b.symbol && id.kind == e->kind &&
+                   id.abi == 0x209 && id.version == "257/1";
+        };
+        if (!matches(b.required) || !matches(b.selected->identity))
             throw std::runtime_error("invalid_eager_provider");
-        if (e->type == 7 && (!startup.targets.contains(e->address) ||
-                             startup.targets.at(e->address) != &b))
-            throw std::runtime_error("invalid_eager_trap");
+        e->index = b.symbol_index;
+        if (b.type == 7) {
+            if (e->kind != SymbolKind::function || e->plt || !startup.targets.contains(e->address) ||
+                startup.targets.at(e->address) != &b)
+                throw std::runtime_error("invalid_eager_trap");
+            e->plt = b.target;
+        } else {
+            if (b.type != e->type || (e->kind == SymbolKind::function && e->eager))
+                throw std::runtime_error("invalid_eager_backing");
+            e->eager = b.target;
+        }
     }
-    if (seen.size() != std::size(expected)) throw std::runtime_error("missing_eager_backing");
+    for (const auto& e : expected)
+        if (!e.eager || (e.kind == SymbolKind::function && !e.plt))
+            throw std::runtime_error("missing_eager_backing");
+    return std::ranges::find(expected, services::malloc_nid, &Expected::nid)->eager;
 }
 }

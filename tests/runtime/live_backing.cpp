@@ -118,7 +118,7 @@ static void init_tables() {
 }
 
 static void relocated_slots(Plan plan) {
-    auto& image = plan.modules.emplace_back();
+    auto& image = plan.modules.front();
     image.bias = 0x1000;
     image.module.relocation_counts = {{1, 2}, {6, 3}, {7, 3}, {8, 1}};
     plan.bindings.reserve(plan.bindings.size() + 2);
@@ -134,6 +134,15 @@ static void relocated_slots(Plan plan) {
     deferred.deferred = true;
     deferred.decision = BindingDecision::deferred;
 
+    deferred.symbol_index = 11;
+    deferred.symbol = "unresolved";
+    image.module.symbols.resize(12);
+    for (auto& b : plan.bindings) {
+        b.module = image.name;
+        b.offset = b.target - image.bias;
+        image.module.relocations.push_back({b.offset, b.addend, b.type, b.symbol_index, b.type == 7});
+        image.module.symbols.at(b.symbol_index).name = b.symbol;
+    }
     PreparedStartup startup;
     std::map<uint64_t, uint64_t> slots;
     for (const auto& b : plan.bindings) {
@@ -156,6 +165,12 @@ static void relocated_slots(Plan plan) {
         }
         throw std::runtime_error("invalid relocation accepted");
     };
+    ++image.module.relocations.front().vaddr;
+    rejects("invalid_relocation_source");
+    --image.module.relocations.front().vaddr;
+    ++deferred.symbol_index;
+    rejects("invalid_relocation_source");
+    --deferred.symbol_index;
     ++image.module.relocation_counts.at(8);
     rejects("unexpected_binding_set");
     --image.module.relocation_counts.at(8);
@@ -218,10 +233,11 @@ int main() try {
     // No guest or CPU. Model a consistent plan where every relocation value
     // tracks its selected address, including when two providers are swapped.
     Plan plan;
+    plan.modules.emplace_back().name = "generated";
     auto add = [&](uint64_t target, uint32_t type, uint32_t index, std::string name,
                    std::string module, SymbolKind kind, uint64_t address) {
         Binding b;
-        b.module = "eboot.bin";
+        b.module = plan.modules.front().name;
         b.target = target;
         b.type = type;
         b.symbol_index = index;
@@ -229,6 +245,7 @@ int main() try {
         b.decision = BindingDecision::bound;
         b.value = address;
         b.selected = Provider{{module, 0x209, "257/1", kind, name}, ProviderSource::runtime, address};
+        b.required = b.selected->identity;
         plan.bindings.push_back(b);
     };
     add(0x2a18048, 1, 5, "P330P3dFF68#D#E", "libc.prx", SymbolKind::data, 0x61000000);
@@ -241,8 +258,16 @@ int main() try {
     PreparedStartup startup;
     for (const auto& b : plan.bindings)
         if (b.type == 7) startup.targets.emplace(b.value, &b);
-    verify_eager_backing(plan, startup);
     relocated_slots(plan);
+    for (auto& b : plan.bindings) {
+        b.target += 0x4000;
+        b.symbol_index += 23;
+        b.symbol[12] = 'Q';
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+    }
+    if (verify_eager_backing(plan, startup) != plan.bindings[3].target)
+        throw std::runtime_error("wrong relocated malloc GOT");
+
 
     auto rejects = [&](std::string_view expected) {
         try {
@@ -257,9 +282,16 @@ int main() try {
     std::swap(startup.targets.at(0x70000001), startup.targets.at(0x70000002));
     rejects("invalid_eager_trap");
     std::swap(startup.targets.at(0x70000001), startup.targets.at(0x70000002));
+    ++b[5].symbol_index;
+    rejects("invalid_eager_backing");
+    --b[5].symbol_index;
+    b[4].required.module = "other.prx";
+    rejects("invalid_eager_provider");
+    b[4].required.module = "libc.prx";
+    auto target = b[1].target;
     b[1].target = b[0].target;
     rejects("invalid_eager_backing");
-    b[1].target = 0x2a64018;
+    b[1].target = target;
     for (auto& row : b) {
         if (row.selected->identity.kind != SymbolKind::data) continue;
         row.value = row.selected->address = row.type == 1 ? 0x61001000 : 0x61000000;

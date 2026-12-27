@@ -15,7 +15,16 @@ inline RelocationCounts verify_relocated_slots(const loader::Plan& plan, const P
     using namespace loader;
     const auto& image = plan.modules.at(0);
     RelocationCounts counts;
-    for (const auto& b : plan.bindings) {
+    const auto& m = image.module;
+    if (m.relocations.size() != plan.bindings.size()) throw std::runtime_error("incomplete_bindings");
+    for (size_t i = 0; i < plan.bindings.size(); ++i) {
+        const auto& b = plan.bindings[i];
+        const auto& r = m.relocations[i];
+        if (b.module != image.name || b.type != r.type || b.offset != r.vaddr ||
+            r.vaddr > UINT64_MAX - image.bias || b.target != image.bias + r.vaddr ||
+            b.addend != r.addend || b.symbol_index != r.symbol || r.plt != (b.type == 7) ||
+            (b.type != 8 && (!r.symbol || r.symbol >= m.symbols.size() || b.symbol != m.symbols[r.symbol].name)))
+            throw std::runtime_error("invalid_relocation_source");
         const auto value = read_slot(b.target);
         if (!b.deferred && value != b.value) throw std::runtime_error("incorrect_relocation");
         if (b.type == 7) {
