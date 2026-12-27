@@ -18,6 +18,12 @@ if(BUILD_TESTING)
     add_test(NAME gpu.filter.metal COMMAND gpu_filter_metal_test)
     set_tests_properties(gpu.filter.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
+    add_executable(gpu_ordered_passes_test tests/gpu/ordered_passes.mm)
+    target_compile_options(gpu_ordered_passes_test PRIVATE -fobjc-arc)
+    target_link_libraries(gpu_ordered_passes_test PRIVATE ps5_gpu_metal)
+    add_test(NAME gpu.metal.ordered_passes COMMAND gpu_ordered_passes_test)
+    set_tests_properties(gpu.metal.ordered_passes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
     add_executable(gpu_metal_caches_test tests/gpu/metal_caches.mm)
     target_compile_options(gpu_metal_caches_test PRIVATE -fobjc-arc)
     target_link_libraries(gpu_metal_caches_test PRIVATE ps5_gpu_metal)

@@ -1,5 +1,5 @@
 #include "batch_renderer.hpp"
-#include "color_batch.hpp"
+#include "ordered_passes.hpp"
 #include "metal_blend.hpp"
 #include "parallel.hpp"
 #include "gpu/shader/alpha_composite_msl.hpp"
@@ -290,22 +290,15 @@ struct BatchRenderer::Resources : metal::ColorQueue {
         if (leased) return fail("batch_busy");
         const Plan plan(images, draws, final_target, batch);
         if (int rc = prepare(plan, draws)) return rc;
-        metal::ColorBatch passes(queue, streams);
+        metal::OrderedPasses passes([queue commandBuffer], streams);
         commands = passes.commands;
         if (!commands) return fail("batch_commands");
         FillEncoder encoder;
         if (batch)
             if (int rc = encoder.prepare(fills, commands, *batch)) return rc;
-        auto group = plan.groups.begin();
-        for (size_t i = 0; i <= draws.size(); ++i) {
-            if (group != plan.groups.end() && group->prior_draws == i) {
-                if (int rc = clear(commands, encoder, *group)) return rc;
-                ++group;
-            }
-            if (i == draws.size()) break; // Include clears after the last pass.
-            if (int rc = draw(passes, plan.keys[i], draws[i], visibility)) return rc;
-        }
-        return 0;
+        return passes.execute(draws.size(), plan.groups,
+            [&](const auto& group, size_t) { return clear(commands, encoder, group); },
+            [&](size_t i) { return draw(passes, plan.keys[i], draws[i], visibility); });
     }
 
     int prepare(const Plan& plan, std::span<const BatchDraw> draws) {
@@ -477,7 +470,7 @@ struct BatchRenderer::Resources : metal::ColorQueue {
         return 0;
     }
 
-    int draw(metal::ColorBatch& passes, const Key& key, const BatchDraw& d, id<MTLBuffer> visibility) {
+    int draw(metal::OrderedPasses& passes, const Key& key, const BatchDraw& d, id<MTLBuffer> visibility) {
         const auto pipeline = shaders.at(key).pipelines[attachment_index(d)];
         struct Uniforms {
             std::array<float,2> viewport;
@@ -499,8 +492,8 @@ struct BatchRenderer::Resources : metal::ColorQueue {
             if (key.profile == BatchFragment::color)
                 bind.fragments[2] = {d.color.data(), 4*sizeof(float)};
         }
-        if (!passes.draw(textures.at(d.target), pipeline, MTLLoadActionLoad,
-                         d.raster, bind, d.vertices, {}, visibility))
+        if (!passes.draw({textures.at(d.target), pipeline, MTLLoadActionLoad,
+                         d.raster, bind, d.vertices, {}, visibility}))
             return fail("batch_encoder");
         return 0;
     }

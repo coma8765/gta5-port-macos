@@ -39,25 +39,21 @@ inline id<MTLTexture> color_texture(id<MTLDevice> device, MTLPixelFormat format,
     return [device newTextureWithDescriptor:desc];
 }
 
-// Keep a distinct store/load boundary per draw. A later draw can sample a
-// previous target, and normalized attachment rounding happens after each draw.
-inline bool encode_color_pass(id<MTLCommandBuffer> commands, id<MTLTexture> target,
-                              id<MTLRenderPipelineState> pipeline, MTLLoadAction load,
-                              const RasterState& raster, const Geometry& geometry,
-                              id<MTLBuffer> visibility, const Bindings& bindings) {
-    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    auto color = pass.colorAttachments[0];
-    color.texture = target;
-    color.loadAction = load;
-    color.clearColor = MTLClearColorMake(0, 0, 0, 0);
-    color.storeAction = MTLStoreActionStore;
-    if (visibility) pass.visibilityResultBuffer = visibility;
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) return false;
+inline MTLPrimitiveType bind_raster(id<MTLRenderCommandEncoder> encoder,
+                                    id<MTLRenderPipelineState> pipeline,
+                                    const RasterState& raster, id<MTLBuffer> visibility) {
     if (visibility) [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
     [encoder setRenderPipelineState:pipeline];
     [encoder setViewport:MTLViewport{raster.x, raster.y, raster.width, raster.height, 0, 1}];
     [encoder setScissorRect:MTLScissorRect{raster.left, raster.top, raster.scissor_width, raster.scissor_height}];
+    return raster.topology == PrimitiveTopology::line_list
+        ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
+}
+
+inline void encode_color_pass(id<MTLRenderCommandEncoder> encoder,
+                              id<MTLRenderPipelineState> pipeline, const RasterState& raster,
+                              const Geometry& geometry, id<MTLBuffer> visibility, const Bindings& bindings) {
+    const auto primitive = bind_raster(encoder, pipeline, raster, visibility);
     if (geometry.vertex_buffer) [encoder setVertexBuffer:geometry.vertex_buffer offset:0 atIndex:0];
     else [encoder setVertexBytes:geometry.vertices.data() length:geometry.vertices.size() atIndex:0];
     [encoder setVertexBytes:bindings.vertex.data length:bindings.vertex.size atIndex:1];
@@ -68,15 +64,11 @@ inline bool encode_color_pass(id<MTLCommandBuffer> commands, id<MTLTexture> targ
     for (size_t i = 0; i < bindings.images.size(); ++i)
         if (bindings.images[i]) [encoder setFragmentTexture:bindings.images[i] atIndex:i];
     if (bindings.sampler) [encoder setFragmentSamplerState:bindings.sampler atIndex:0];
-    const auto primitive = raster.topology == PrimitiveTopology::line_list
-        ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
     if (geometry.index_buffer)
         [encoder drawIndexedPrimitives:primitive indexCount:raster.vertex_count
                              indexType:MTLIndexTypeUInt32 indexBuffer:geometry.index_buffer indexBufferOffset:0];
     else
         [encoder drawPrimitives:primitive vertexStart:0 vertexCount:raster.vertex_count];
-    [encoder endEncoding];
-    return true;
 }
 
 inline bool complete(id<MTLCommandBuffer> commands) {
