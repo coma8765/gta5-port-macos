@@ -78,13 +78,22 @@ Use flips 1–30 for warm-up and 31–150 for the throughput measurement.
 and 963 when reached. These are headless readbacks. Keep sample and source
 files private.
 
-The real-time Metal path recognizes the title's multiplicative lighting shader
-by its instruction digest, blend and write masks, draw size, and surface formats.
-If every red sample of its 320 × 180 light mask is zero, the pass retains the
-scene RGB and updates alpha. Any nonzero red sample selects ordinary lighting.
-The GPU checks the current texture after earlier draws finish writing it.
-This compatibility rule can reveal an intentionally dark scene if that shader
-uses a completely empty red channel. It does not reconstruct missing lights.
+The ordered Metal path checks the multiply blend, equal-size RGBA8
+bindings and the fragment program's zero-input path. It requires a red-only
+sample, an execution-mask branch that skips nonzero shading for zero red,
+and an opaque black export on that path. It follows the
+sampled version back through an optional horizontal and vertical filter
+pair. A transparent clear followed by a decoded GBA-only alpha composite
+leaves red unwritten. In that case the multiply preserves scene RGB and
+updates alpha. When masked tiles precede the composite, the composite's
+constant red fills uncovered texels using destination alpha. Opaque black
+tiles remain black even when the entire plane is dark. Unknown producer
+chains use ordinary blending.
+
+The generated Metal regression checks these cases. For private validation
+compare menu readbacks 962 and 963, check the flower at 1899 and exercise
+an opaque blackout. A deliberately omitted red plane with the same
+transparent clear and GBA-only history remains indistinguishable.
 The intro may contain colored pixels well before the menu. The automatic input
 test ignores those earlier frames and still requires the exact menu readback.
 
