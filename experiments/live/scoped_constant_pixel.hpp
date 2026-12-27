@@ -15,26 +15,51 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
-#include <string_view>
 
 namespace ps5::runtime::live_profile {
-inline constexpr std::string_view constant_pixel_hash =
-    "57d81f2d9c5a058bc30f6f183b38b197b9ec0a978a61cdb8f74103e4f1ce2473";
+// The copy replaces a complete allocation. Padded targets need a separate
+// version for the untouched bytes and cannot use this dense operation.
+inline void validate_feedback_image(gpu::TiledSurface surface, size_t bytes) {
+    if (surface.format != gpu::TiledPixelFormat::rg16_float || !surface.address ||
+        surface.address % 65536 || surface.size != bytes || bytes > (4u << 20) ||
+        surface != gpu::color_tiles(surface.address, surface.width, surface.height, surface.format) ||
+        bytes != size_t(surface.row_bytes()) * surface.height)
+        throw std::runtime_error("unsupported_feedback_inputs");
+}
+
+struct FeedbackBindings {
+    gpu::TiledSurface base;
+    struct Mask { uint64_t address; size_t bytes; };
+    std::array<Mask,2> masks;
+    uint64_t addends;
+};
 
 // Caller authenticates the registered pixel program and resolves all ranges
 // from the same paused submission, including the indirect sampler table.
-inline gpu::TiledSurface validate_constant_descriptors(std::span<const uint32_t> user30,
+inline FeedbackBindings validate_constant_descriptors(std::span<const uint32_t> user30,
                                                        std::span<const uint32_t> table12) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_constant_pixel_binding");
     };
     require(user30.size() == 30 && table12.size() == 12);
     const auto base = gpu::tiled_image_geometry(user30.first<8>(), gpu::TiledFormatPolicy::compiled);
-    require(base.format == gpu::TiledPixelFormat::rg16_float && base.width == 128 && base.height == 128);
-    // Both 1x1 RGBA8 UNORM views select red and have no other mip levels.
-    constexpr std::array<uint32_t,7> mask{0x03800000, 0, 0x90100fac, 0, 0x700000, 0, 0};
-    for (size_t i : {8u,16u})
-        require(user30[i] && std::ranges::equal(user30.subspan(i + 1, 7), mask));
+    validate_feedback_image(base, base.size);
+    // Nearest sampling at pixel centers needs either the origin of a
+    // single-texel view or the same R_X byte offset as the base image.
+    auto mask = [&](std::span<const uint32_t,8> image) -> FeedbackBindings::Mask {
+        if (image[3] == 0x90100fac) {
+            const uint64_t address = (uint64_t(image[0]) << 8) | (uint64_t(image[1] & 255) << 40);
+            require(address && (image[1] & ~255u) == (56u << 20) && !image[2] && !image[4] &&
+                    image[5] == 0x700000 && !image[6] && !image[7]);
+            gpu::check_resource_range(address, 4);
+            return {address,4};
+        }
+        require(image[3] == 0x91b00fac);
+        const auto view = gpu::tiled_image_geometry(image);
+        require(view.width == base.width && view.height == base.height);
+        return {view.address,view.size};
+    };
+    const std::array masks{mask(user30.subspan<8,8>()), mask(user30.subspan<16,8>())};
     // AnyPS5 7251c7a8 GuestSamplerResource.cpp maps clamp mode 2 to
     // clamp-to-edge. Neither border color nor other mip levels contribute.
     for (auto sampler : {user30.subspan<24,4>(), table12.first<4>(), table12.subspan<4,4>()})
@@ -43,8 +68,7 @@ inline gpu::TiledSurface validate_constant_descriptors(std::span<const uint32_t>
     require(address && !(address & 3));
     gpu::check_resource_range(address, 48);
     const gpu::Float4Buffer uniform(table12.last<4>(), 1);
-    (void)uniform.load_address<2>(0);
-    return base;
+    return {base, masks, uniform.load_address<2>(0)};
 }
 
 // Read the float mode from the same relocated, registered header that
@@ -85,30 +109,18 @@ inline uint16_t feedback_channel(uint16_t bits, float bias) {
     return scoped_detail::texel_half_rtz(std::bit_cast<uint32_t>(sum));
 }
 
-inline bool feedback_mask(std::span<const uint8_t> data) {
-    return data.size() == 4 || data.size() == 256;
-}
-
-// The copy replaces a complete allocation. Padded targets need a separate
-// version for the untouched bytes and cannot use this dense operation.
-inline void validate_feedback_image(gpu::TiledSurface surface, size_t bytes) {
-    if (surface.format != gpu::TiledPixelFormat::rg16_float || !surface.address ||
-        surface.address % 65536 || surface.size != bytes || bytes > (4u << 20) ||
-        surface != gpu::color_tiles(surface.address, surface.width, surface.height, surface.format) ||
-        bytes != size_t(surface.row_bytes()) * surface.height)
-        throw std::runtime_error("unsupported_feedback_inputs");
-}
-
 inline std::vector<uint8_t> feedback_pixels(gpu::TiledSurface surface, std::span<const uint8_t> tiled,
         std::span<const uint8_t> mask1, std::span<const uint8_t> mask2,
         std::array<float,2> addends, uint32_t ps_resource1) {
     validate_feedback_image(surface, tiled.size());
+    auto valid_mask = [&](std::span<const uint8_t> bytes) {
+        return bytes.size() == 4 || bytes.size() == 256 || bytes.size() == surface.size;
+    };
     if (!(ps_resource1 & (1u << 21)) ||
-        !feedback_mask(mask1) || !feedback_mask(mask2) ||
+        !valid_mask(mask1) || !valid_mask(mask2) ||
         !std::isfinite(addends[0]) || !std::isfinite(addends[1]))
         throw std::runtime_error("unsupported_feedback_inputs");
-    if (mask1.front() < 128) addends[0] = 0;
-    if (mask2.front() < 128) addends[1] = 0;
+    const std::array masks{mask1,mask2};
     std::vector<uint8_t> linear(surface.size);
     // The verified quad negates clip Y. Negative viewport scale then maps
     // nearest UV sample (x+0.5,y+0.5) to the same framebuffer pixel.
@@ -117,7 +129,10 @@ inline std::vector<uint8_t> feedback_pixels(gpu::TiledSurface surface, std::span
             const auto at = gpu::guest_surface_offset(surface, x, y);
             std::array<uint16_t,2> rg{};
             std::memcpy(rg.data(), tiled.data() + at, sizeof(rg));
-            for (unsigned i = 0; i < 2; ++i) rg[i] = feedback_channel(rg[i], addends[i]);
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto red = masks[i][masks[i].size() == surface.size ? at : 0];
+                rg[i] = feedback_channel(rg[i], red >= 128 ? addends[i] : 0.f);
+            }
             std::memcpy(linear.data() + y * surface.row_bytes() + x * 4, rg.data(), sizeof(rg));
         }
     return linear;

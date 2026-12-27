@@ -1,3 +1,4 @@
+#include "scoped_feedback_vertex.hpp"
 #include "scoped_offscreen_quad.hpp"
 #include "scoped_scissors.hpp"
 
@@ -12,16 +13,60 @@ constexpr uint64_t target = 0x121234000000ull;
 constexpr uint64_t indices = 0x110000, uniforms = 0x100120000ull;
 constexpr uint64_t table = 0x200130000ull, metadata = 0x300140000ull, vertices = 0x400150000ull;
 
+// Build a synthetic export block. Issue X before Y and vary MAD routing,
+// with an all-counters wait before each pair of attribute reads.
+void vertex_exports() {
+    using W = uint32_t;
+    std::vector<W> words;
+    auto mad = [&](W dst, W x, W y, W z) {
+        words.push_back(0xd5410000 | dst);
+        words.push_back(x | (y << 9) | (z << 18));
+    };
+    auto affine = [&](W dst, W scale, W norm) {
+        words.push_back(0xbf8c0000);
+        for (W i : {0u,1u}) mad(dst+i, scale+i, 256+dst+i, scale+2+i);
+        for (W i : {1u,0u})
+            words.push_back(0x10000000 | ((dst+i) << 17) | ((dst+i) << 9) | (norm+i));
+    };
+    affine(2, 0, 16);
+    for (W i : {2u,3u}) mad(i, 256+i, 0xf4, 0xf3);
+    words.insert(words.end(), {0x7e0602f9, 0x00160603, 0xf80008cf, 0x07060302});
+    affine(0, 4, 18);
+    words.insert(words.end(), {0xf800020f, 0x04040100, 0xbf810000, 0xdeadbeef});
+    auto run = [&] {
+        const std::span bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size()*sizeof(W));
+        feedback_vertex_detail::Reader(bytes).outputs();
+    };
+    auto rejects = [](auto test) {
+        try { test(); }
+        catch (const std::runtime_error&) { return; }
+        throw std::logic_error("accepted invalid vertex shader");
+    };
+    run();
+    words.pop_back(); // No allocation tail required.
+    run();
+    for (auto& word : words) {
+        word ^= 1;
+        rejects(run);
+        word ^= 1;
+    }
+    words.pop_back();
+    rejects(run);
+    rejects([] { validate_feedback_vertex({}); });
+    rejects([] { validate_feedback_vertex(std::array<uint8_t,3>{}); });
+    rejects([] { validate_feedback_vertex(std::array<uint8_t,16>{}); });
+}
+
 struct Fixture {
     Bank cx{
-        {0xc,0},{0xd,0x800080},{0x8e,15},{0x8f,15},{0x94,0},{0x95,0x800080},
+        {0xc,0},{0x8e,15},{0x8f,15},{0x94,0},
         {0x191,0},{0x1b3,32},{0x1b4,32},{0x1b6,1},{0x1b8,0x1000000},
         {0x1c2,1},{0x1c3,4},{0x1c4,0},{0x1c5,4},{0x1e0,0x20010001},
         {0x200,0},{0x201,0},{0x203,16},{0x204,0x1080000},{0x205,0x240},
         {0x207,0},{0x292,2},{0x2f8,0},{0x318,uint32_t(target >> 8)},
         {0x31b,0},{0x31c,0x40714},{0x31d,0},{0x31e,0x48},{0x31f,0},
         {0x321,0},{0x323,0},{0x324,0},{0x325,0},{0x390,uint32_t(target >> 40)},
-        {0x398,0},{0x3a0,0},{0x3a8,0},{0x3b0,0x1fc07f},{0x3b8,0x4dc00000}
+        {0x398,0},{0x3a0,0},{0x3a8,0},{0x3b8,0x4dc00000}
     };
     Bank sh{
         {0xa,0x22c0141},{0xb,60},{0x8a,0x622c00c2},{0x8b,0x30010},
@@ -31,6 +76,7 @@ struct Fixture {
     Bank uc{{0x242,4},{0x243,0x400},{0x24a,0},{0x262,0}};
     std::map<uint64_t,std::vector<uint8_t>> memory;
     ps5::gpu::DrawPacket index{.base=indices, .address=indices, .bytes=12, .capacity=6, .count=6, .width=2};
+    uint32_t width = 128, height = 128;
     bool truncate = false;
 
     void put(uint64_t address, const auto& data) {
@@ -39,12 +85,21 @@ struct Fixture {
         std::memcpy(bytes.data(), &data, sizeof(data));
     }
 
+    void resize(uint32_t x, uint32_t y) {
+        width = x;
+        height = y;
+        cx[0x3b0] = ((x-1) << 14) | (y-1);
+        cx[0xd] = cx[0x95] = (y << 16) | x;
+        uint32_t reg = 0x10f;
+        const float w = float(x), h = float(y);
+        for (float v : {w/2,w/2,-h/2,h/2,1.f,0.f}) cx[reg++] = std::bit_cast<uint32_t>(v);
+        put(uniforms, std::array<float,12>{w,h,0,0,1,1,0,0,1.f/w,1.f/h,1,1});
+    }
+
     Fixture() {
         cx.insert(initial_scissors.begin(), initial_scissors.end());
-        uint32_t reg = 0x10f;
-        for (float v : {64.f,64.f,-64.f,64.f,1.f,0.f}) cx[reg++] = std::bit_cast<uint32_t>(v);
+        resize(128, 128);
         put(indices, std::array<uint16_t,6>{0,1,2,2,1,3});
-        put(uniforms, std::array<float,12>{128,128,0,0,1,1,0,0,1.f/128,1.f/128,1,1});
         put(table, std::array<uint32_t,4>{uint32_t(vertices),0x200004,4,0x5204});
         put(metadata, std::array<uint32_t,2>{0x26e0,0x42020});
         uint64_t base = vertices;
@@ -63,7 +118,7 @@ struct Fixture {
             if (bytes != data.size()) throw std::logic_error("unexpected read width");
             if (truncate && address == vertices + 112) data.pop_back();
             return data;
-        });
+        }, width, height);
     }
 };
 
@@ -80,10 +135,25 @@ void reject(auto change) {
 }
 
 int main() try {
+    vertex_exports();
     Fixture fixture;
     if (fixture.validate() != target) throw std::runtime_error("incorrect target address");
     fixture.cx[0x82] = fixture.cx[0x91] = 0x800080;
     if (fixture.validate() != target) throw std::runtime_error("exact scissor rejected");
+    Fixture rect;
+    rect.resize(256, 128);
+    if (rect.validate() != target) throw std::runtime_error("wide target rejected");
+    rect.resize(128, 512);
+    if (rect.validate() != target) throw std::runtime_error("tall target rejected");
+    reject([](Fixture& f) { f.resize(64, 128); });
+    reject([](Fixture& f) { f.resize(384, 256); });
+    reject([](Fixture& f) { f.resize(256, 128); f.width = 128; });
+    reject([](Fixture& f) { f.resize(128, 256); f.height = 128; });
+    reject([](Fixture& f) { f.resize(256, 128); f.cx[0x3b0] |= 1u << 28; });
+    reject([](Fixture& f) { f.resize(256, 128); f.cx[0x82] = 0x800080; });
+    reject([](Fixture& f) { f.resize(128, 256); f.cx[0x95] = 0x800080; });
+    reject([](Fixture& f) { f.resize(256, 128); f.cx[0x10f] = std::bit_cast<uint32_t>(64.f); });
+    reject([](Fixture& f) { f.resize(256, 128); f.index.address = target + 65536; });
     reject([](Fixture& f) { f.uc.erase(0x262); });
     reject([](Fixture& f) { f.sh.erase(0x8a); });
     reject([](Fixture& f) { f.uc[0x243] = 0x401; });

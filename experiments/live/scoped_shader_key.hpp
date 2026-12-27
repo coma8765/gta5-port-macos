@@ -21,7 +21,4 @@ inline std::string scoped_shader_key(std::span<const uint8_t> bytes) {
     }
     return key;
 }
-
-inline constexpr std::string_view scoped_copy_2d_key =
-    "86911c73412351b0fa064b919161f40e85035f5956dce3d95780ea5a4388b60e";
 }
