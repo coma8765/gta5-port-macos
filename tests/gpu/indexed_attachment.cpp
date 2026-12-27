@@ -943,6 +943,34 @@ void geometry() {
         changed.steps.back() = draw(different);
         check(!indexed_batch_fill(changed,fill));
 
+        // Move the second draw behind a genuine terminal growth jump.
+        // The child inherits the first draw's attachment registers.
+        constexpr Word child = 0xa0000, count = 15;
+        std::vector<Word> root(w.begin(),w.end()-count);
+        root.insert(root.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,count,0,0,0});
+        std::vector<Snapshot> snapshots;
+        for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
+        snapshots.push_back({child,{reinterpret_cast<const uint8_t*>(w.data()+w.size()-count),count*4}});
+        const auto chain = plan_indexed_segments({root,snapshots},capture.commands.address,IndexedTailPolicy::uma);
+        check(chain.draws == 2 && chain.segments.size() == 2 &&
+              chain.segments.front().queue.steps.size() == 1 && chain.segments.back().queue.steps.size() == 1);
+        const auto inherited = indexed_batch_fill(chain,fill);
+        check(inherited && inherited->address == fill.address && inherited->bytes == fill.bytes);
+        check(!indexed_batch_fill(chain,{}));
+        check(!indexed_batch_fill(chain,BufferRange{fill.address+4,fill.bytes}));
+        check(!indexed_batch_fill(chain,BufferRange{fill.address,fill.bytes-4}));
+        auto altered = chain;
+        altered.segments.back().queue.steps.front() = changed.steps.back();
+        check(!indexed_batch_fill(altered,fill));
+        for (size_t i=0; i<2; ++i) {
+            auto interrupted = chain;
+            auto& steps = interrupted.segments[i].queue.steps;
+            steps.insert(i ? steps.begin() : steps.end(),SyncStep{});
+            check(!indexed_batch_fill(interrupted,fill));
+            steps[i ? 0 : 1] = GridStep{};
+            check(!indexed_batch_fill(interrupted,fill));
+        }
+
         auto pending = capture;
         for (auto& r : pending.resources) {
             if (r.address == layout.depth.depth.address) std::ranges::fill(r.bytes,0xab);
