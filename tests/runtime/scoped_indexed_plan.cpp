@@ -340,6 +340,76 @@ int main() try {
         engine->read(image,restored);
         check(observed.calls()==6 && std::ranges::all_of(restored,[](auto b){return !b;}));
     }
+    // A sampled transparent image may skip a premultiplied blend only
+    // while it still borrows this journal's immutable, verified zero span.
+    for (bool stale : {false,true}) {
+        InterruptedCommit observed(*engine);
+        ScopedWriteSet journal(observed,mappings,capture,descriptor);
+        ScopedChainState state;
+        const auto dest = image + tile;
+        for (auto at : {image,dest}) {
+            auto& entry = state.images[at];
+            entry.surface = gpu::rgba_tiles(at,4,4);
+            entry.original = journal.capture_chain_surface(at,tile,&entry.zero_base);
+            check(entry.zero_base);
+        }
+        auto& src = state.images[image];
+        auto& dst = state.images[dest];
+        check(journal.is_zero_capture(image,src.original) &&
+              !journal.is_zero_capture(image,src.original.first(tile-1)) &&
+              !journal.is_zero_capture(dest+tile,src.original) &&
+              !journal.is_zero_capture(image,std::vector<uint8_t>(tile)));
+        ScopedChainTriangle tri{{{{-1,1,0,1},{-1,-3,0,1},{3,1,0,1}}},0xff0000ff};
+        dst.triangle(tri);
+        std::array<scoped_detail::ScopedEffectVertex,3> corners{};
+        for (unsigned i=0; i<3; ++i) {
+            const float u=i==2, v=i!=0;
+            corners[i]={{2*u-1,1-2*v,0,1},{1,1,1,1},{u,v}};
+        }
+        std::map<uint32_t,uint32_t> regs{{0x205,0x100024a},{0x204,0x80000},{0x1e0,0x65010501}};
+        scoped_detail::EffectPixel pixel;
+        pixel.textured=true;
+        pixel.image={uint32_t(image>>8),0xc3800000,3<<14,0x91b00fac,0,0x700000,0,0};
+        unsigned reads{}, writes{};
+        auto draw = [&] {
+            auto sample = [&](uint64_t at,size_t n) {
+                ++reads;
+                return state.read(dest,at,n,[](uint64_t,size_t) -> std::span<const uint8_t> {
+                    throw std::logic_error("unexpected_guest_read");
+                });
+            };
+            scoped_detail::raster_effect_to(corners,pixel,regs,sample,dst.surface,
+                [&](bool clear) { ++writes; return dst.writable(clear); }, &journal);
+        };
+        pixel.factor[0]=2;
+        fails("unsupported_scoped_effect_raster",draw);
+        pixel.factor[0]=1;
+        draw();
+        check(reads==2 && !writes && dst.deferred && dst.pixels.empty());
+        if (!stale) {
+            // Without blending even a proven transparent texture must
+            // replace the earlier opaque destination.
+            regs[0x1e0]=0x20010001;
+            draw();
+            check(writes==1 && !dst.deferred && dst.pixels[0]==0 && dst.pixels[3]==0);
+            // A later opaque draw replaces the initial zero texture.
+            regs[0x1e0]=0x65010501;
+            tri.rgba=0xff00ff00;
+            src.triangle(tri);
+            draw();
+            check(writes==2 && dst.pixels[1]==255 && dst.pixels[3]==255);
+        }
+        state.stage(journal);
+        if (stale) {
+            engine->write(image+tile-1,std::array<uint8_t,1>{1});
+            fails("stale_scoped_write_target",[&] { journal.commit(); });
+            check(!observed.calls());
+            engine->write(image+tile-1,std::array<uint8_t,1>{});
+        } else {
+            journal.commit();
+            engine->write(image,std::vector<uint8_t>(2*tile));
+        }
+    }
     // Chained draws share a budget across all distinct tiled attachments.
     {
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);
