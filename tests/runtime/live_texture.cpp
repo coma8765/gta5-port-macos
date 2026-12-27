@@ -793,6 +793,80 @@ void mapping() {
     check(!verify_texture_map(*engine, r, frame + 16384), "unreadable locals");
 }
 
+void scalar_heap_calls() {
+    constexpr uint64_t pc = 0x4000, ret = 0x802345;
+    const LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, services::Heap::base};
+    cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
+    services::Heap heap;
+    std::set<uint64_t> objects;
+    auto binding = [](std::string nid) {
+        loader::Binding b;
+        b.symbol = nid + "#B#Z";
+        b.type = 7;
+        b.value = pc;
+        b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
+        b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, pc};
+        b.decision = loader::BindingDecision::bound;
+        return b;
+    };
+    LiveHeapPhase phase{true, true, 3, 3, 2, 2};
+    auto select = [&](const loader::Binding& b, uint64_t caller = 0x802345) {
+        return scalar_heap_call(phase, ranges, heap, objects, b, exit, caller);
+    };
+    auto alloc = binding(services::operator_new_nid);
+    auto release = binding(services::operator_delete_nid);
+    auto& r = exit.state;
+    r.rdi = 8;
+    phase.recording = false;
+    check(!select(alloc), "allocation in frame prelude");
+    phase.recording = true;
+    ++phase.returned;
+    check(!select(alloc), "allocation between submit and suspension");
+    ++phase.suspended;
+    ++phase.parked;
+    check(!select(alloc), "allocation with outstanding worker");
+    ++phase.joined;
+    check(select(alloc).value().length == r.rdi, "missing allocation during dynamic recording");
+    for (auto size : std::array<uint64_t, 6>{0, 1, 8, 65, services::Heap::capacity, UINT64_MAX}) {
+        r.rdi = size;
+        const auto call = select(alloc);
+        check(call && call->service == Service::operator_new && call->trap_pc == pc &&
+              call->rsp == r.rsp && call->return_pc == ret && call->length == size, "wrong scalar new argument");
+    }
+    check(!select(binding("hdm0YfMa7TQ")) && !select(binding("3yxLpdKD0RA")) &&
+          !select(binding("ryUxD-60bKM")), "new overload mismatch");
+    r.rdi = 0;
+    for (auto b : {alloc, release}) {
+        check(!select(b, ranges.image_begin - 1) && !select(b, ranges.image_end), "invalid heap return");
+        r.rsp += 8;
+        check(!select(b), "misaligned heap frame");
+        r.rsp -= 8;
+        auto reserved = ranges;
+        reserved.allocator = PlatformCall{Service::callback_allocate, pc, ret, r.rsp, 0};
+        check(!scalar_heap_call(phase, reserved, heap, objects, b, exit, ret), "reserved allocator callback");
+        b.deferred = true;
+        check(!select(b), "deferred heap binding");
+        b.deferred = false;
+        b.selected->identity.module = "unrelated.prx";
+        check(!select(b), "foreign heap provider");
+        b.selected->identity = b.required;
+        ++b.value;
+        check(!select(b), "wrong heap trap");
+    }
+    check(select(release).value().service == Service::operator_delete, "delete nullptr");
+    r.rdi = heap.malloc(15);
+    check(!select(release), "delete of malloc storage");
+    r.rdi = heap.operator_new(16);
+    check(!select(release), "delete of unrelated scalar object");
+    objects.insert(r.rdi);
+    check(select(release).value().output == r.rdi, "wrong scalar delete argument");
+    ++r.rdi;
+    check(!select(release), "interior scalar delete");
+    --r.rdi;
+    heap.free(r.rdi);
+    check(!select(release), "stale scalar delete");
+}
+
 void libc_calls() {
     constexpr uint64_t pc = 0x4000;
     services::Heap heap;
@@ -2188,6 +2262,7 @@ int main(int argc, char** argv) try {
     decoded_upload();
     layout();
     mapping();
+    scalar_heap_calls();
     libc_calls();
     sync_callers();
     sampler_sync_callers();

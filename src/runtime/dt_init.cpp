@@ -333,17 +333,6 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
 }
 
 namespace {
-bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
-    // Keep the reserved callers and frame bounds from next_libc_call. The
-    // immutable binding has already matched an exact scalar operation.
-    const auto& r = exit.state;
-    return exit.reason == cpu::Reason::service && exit.trap_pc && r.rip == exit.trap_pc + 1 &&
-           r.rsp >= ranges.stack_begin && r.rsp < ranges.stack_end && (r.rsp & 15) == 8 &&
-           ret >= ranges.image_begin && ret < ranges.image_end &&
-           (!ranges.buffer_copy || ret != ranges.buffer_copy->return_pc) &&
-           (!ranges.allocator || ret != ranges.allocator->return_pc);
-}
-
 bool dynamic_service_call(cpu::Engine& engine, const DtInit& init, DirectServiceCalls& calls,
                           Service service, uint64_t ret, uint64_t slot, uint64_t operation) {
     std::array<uint8_t, 5> call{};
@@ -614,6 +603,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
     std::set<uint64_t> worker_allocations;
+    // Only new expressions served by the ordinary main continuation may
+    // release storage here. Worker callables have a separate lifetime.
+    std::set<uint64_t> scalar_objects;
     auto platform_budget = [&](uint64_t ret) {
         if (!cancel.stop_requested() && elapsed != max_ticks &&
             !deadline_expired()) return true;
@@ -2040,6 +2032,42 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!completed_post_pixel_sync) throw;
                 diagnose_sampler(completed_post_pixel_sync);
                 return event;
+            }
+            // The ordered frame prelude has priority. During dynamic recording,
+            // ordinary heap calls do not belong to the first-frame graphics sequence.
+            if (dynamic_agc && !joining && !waiting_parent && event.thread == main_thread &&
+                lookup == main.launch_calls.end() && !pending_save_lookup) {
+                const LiveHeapPhase phase{startup.graphics.has_value(), dynamic_agc_active, returned_dcbs,
+                                          suspended_dcbs, parked_count, joined_workers};
+                if (const auto object = scalar_heap_call(phase, *main.continuation, heap, scalar_objects,
+                                                         binding, event.exit, ret)) {
+                    if (reserved_register_copy(main, ret) ||
+                        !service_call(engine, init, direct_calls, ret, binding.target)) return event;
+                    const bool allocate = object->service == Service::operator_new;
+                    pending_boundary = true;
+                    const auto matches = allocate ? services::operator_new_binding : services::operator_delete_binding;
+                    if (!platform_call(*object, matches,
+                            [&](const auto& args) {
+                                if (allocate) return heap.operator_new(args.rdi);
+                                heap.free(args.rdi);
+                                return args.rax;
+                            }, "invalid_live_heap_call", "invalid_live_heap_return")) return event;
+                    if (allocate) {
+                        scalar_objects.insert(event.exit.state.rax);
+                        last_allocation = event.exit.state.rax;
+                        allocation_size = object->length;
+                    } else {
+                        scalar_objects.erase(object->output);
+                        if (last_allocation == object->output) {
+                            last_allocation.reset();
+                            allocation_size = 0;
+                        }
+                    }
+                    ++continued_calls;
+                    if (post_join.joined.slices)
+                        post_join.returned(PostJoinTiming::Class::libc, main_services, StatePhase::none, elapsed, slices.count);
+                    continue;
+                }
             }
             // Once the post-sampler successor is armed, its first return is an
             // exclusive handoff. Do not let an unrelated callback consume the
@@ -3615,6 +3643,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             // A failed resize leaves the original allocation and its extent live.
             if (!call.output || event.exit.state.rax) {
+                scalar_objects.erase(call.output);
                 last_allocation = event.exit.state.rax;
                 allocation_size = call.length;
             }
@@ -3630,6 +3659,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return args.rax;
             })) return event;
             if (joining) worker_allocations.erase(call.output);
+            scalar_objects.erase(call.output);
             if (call.before_free) {
                 if (heap.contains(call.output, 1)) throw std::runtime_error("release_still_owned");
                 ++guarded_releases;
