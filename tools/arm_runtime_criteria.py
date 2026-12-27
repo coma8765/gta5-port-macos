@@ -80,22 +80,31 @@ def dispatches(rows):
                 charges + residual <= native <= total and (calls or not residual),
                 'inconsistent ARM or FEX counters')
         require(entries + calls > 0, 'zero dispatch denominator')
-        yield arm[0], entries, calls
+        yield arm[0], entries, calls, charges, residual, total
         previous = current
 
 
 def share(frames):
     entries = calls = failures = 0
+    generated = retired = charged = no_progress = 0
     peak, numerator, denominator = None, 0, 1
-    for seq, arm, fex in frames:
+    for seq, arm, fex, arm_work, fex_work, total in frames:
         count = arm + fex
         entries += arm
         calls += fex
+        generated += arm_work
+        retired += fex_work
+        charged += total
+        # A productive ExecuteThread call must retire at least one instruction.
+        # Surplus work on one frame cannot account for attempts on another.
+        no_progress += max(0, fex - fex_work)
         failures += 100 * fex >= count
         # Use integer comparisons even for ratios indistinguishable in binary64.
         if peak is None or fex * denominator > numerator * count:
             peak, numerator, denominator = seq, fex, count
     return dict(frames=len(frames), arm_entries=entries, fex_calls=calls,
+                generated_charges=generated, fex_retired=retired, total_charges=charged,
+                fex_zero_retirement_min=no_progress,
                 fex_pct=100*calls/(entries+calls), worst_pct=100*numerator/denominator,
                 worst_frame=peak, worst_calls=numerator, worst_dispatches=denominator,
                 frames_at_or_above_1pct=failures, passed=failures == 0)

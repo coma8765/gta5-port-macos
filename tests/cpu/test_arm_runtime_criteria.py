@@ -36,6 +36,26 @@ def without(rows, *prefixes):
 
 
 class CriteriaTests(unittest.TestCase):
+    def test_retirement_bound_is_per_frame(self):
+        rows = log(((1000, 2), (1000, 1), (1000, 4)))
+        # The second frame retires five instructions in one FEX call.
+        # It cannot cancel zero-retirement calls on either adjacent frame.
+        for i, row in enumerate(rows):
+            if row.startswith('ARM_NATIVE '):
+                fields = row.split()
+                fields[8] = str([0, 5, 7][int(fields[1]) - 1])
+                rows[i] = ' '.join(fields)
+            elif row.startswith('FEX_FRAME '):
+                fields = row.split()
+                fields[2] = fields[3] = str(1010 * int(fields[1]))
+                rows[i] = ' '.join(fields)
+        result = criteria.assess(rows, 2, 3)
+        self.assertEqual(result['all_frames']['fex_zero_retirement_min'], 4)
+        self.assertEqual(result['window']['fex_zero_retirement_min'], 2)
+        self.assertEqual(result['window']['fex_retired'], 7)
+        self.assertEqual(result['window']['generated_charges'], 2000)
+        self.assertEqual(result['window']['total_charges'], 2020)
+
     def test_all_and_inclusive_window(self):
         for width in (29, 33, 37):
             result = criteria.assess(log(width=width), 2, 3)
