@@ -32,6 +32,7 @@
 #include "scoped_indexed.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_queue.hpp"
+#include "scoped_automatic.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "startup_mapping.hpp"
@@ -190,6 +191,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    uint32_t suspended_serial{};
     QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
     ScopedReadback readback;
     ScopedQueueRegisters queue_registers;
@@ -461,6 +463,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
+        if (options.render) ar(suspended_serial);
         if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
             throw std::runtime_error("checkpoint_amm_window");
         services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
@@ -825,6 +828,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                                      capture, descriptor, clock_ticks, owned);
                     });
                     break;
+                case Work::automatic: {
+                    const auto completed = execute_scoped_automatic(engine, mappings, shaders, video,
+                        capture, descriptor, owned, flip_ticks, completions, suspended_serial, options.render,
+                        options.varied ? &varied_flip : nullptr);
+                    result = completed.sync;
+                    surface_flip(completed, video.last_flip_ticks());
+                    break;
+                }
                 case Work::indexed: {
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                         capture, descriptor, clock_ticks, owned, flip_ticks,
@@ -999,6 +1010,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                        nid == agc_suspend_point_nid) {
                 if (parked) throw std::runtime_error("scoped_rewind_pending");
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
+                suspended_serial = progress.serials[0];
             } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
                                             ? scoped_driver_progression_index(b, pc)
                                             : services::progression_index(b, pc);
@@ -1525,6 +1537,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             hash.string("PS5STATE/4/scoped-abi2/services42-shared-heap/unicorn-2.1.4/x86_64");
+            if (options.render) hash.string("ordered-draw-suspend-v1");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu_launch.hpp"
+#include "realtime.hpp"
 #include "services/guest_clock.hpp"
 #include <atomic>
 #include <charconv>
@@ -9,6 +10,8 @@
 namespace ps5::runtime::live_profile {
 struct Checkpoints {
     const char *load{}, *save{}, *capture{}, *gpu_directory{};
+    const char *shader_library{}, *shader_requests{}, *shader_exporter{}, *shader_store{};
+    SessionRender render;
     std::string_view nid;
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{}, until_submission{};
@@ -51,7 +54,11 @@ struct Checkpoints {
             if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }
             if (++i >= argc || !*argv[i]) return false;
             std::string_view arg(argv[i]);
-            if (flag == "--checkpoint-save" && !save) save = argv[i];
+            if (flag == "--shader-library" && !shader_library && !arg.starts_with("--")) shader_library = argv[i];
+            else if (flag == "--shader-requests" && !shader_requests && !arg.starts_with("--")) shader_requests = argv[i];
+            else if (flag == "--shader-exporter" && !shader_exporter && !arg.starts_with("--")) shader_exporter = argv[i];
+            else if (flag == "--shader-store" && !shader_store && !arg.starts_with("--")) shader_store = argv[i];
+            else if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
@@ -76,6 +83,8 @@ struct Checkpoints {
                 else return false;
             }
         }
+        if ((shader_requests && !shader_library) || (shader_exporter && !shader_requests) ||
+            (shader_store && !shader_exporter)) return false;
         if (until_submission && (enabled() || capture || gpu_directory)) return false;
         // Neither archive size profile covers the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;

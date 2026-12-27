@@ -9,7 +9,7 @@
 
 namespace ps5::runtime {
 inline std::vector<TiledAttachmentBacking> capture_tiled_attachment_loads(
-        cpu::Engine& engine, const services::DirectMemory& direct, const gpu::SubmissionCapture& capture,
+        cpu::Engine& engine, const auto& direct, const gpu::SubmissionCapture& capture,
         const gpu::FrameCommands& frame, const DynamicVertexAuthority& authority) {
     using namespace gpu;
     std::map<Address, size_t> prior_outputs;

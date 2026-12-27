@@ -508,6 +508,23 @@ void validate_completion(const RealtimeCompletion& completed, const RealtimeSubm
 }
 }
 
+static auto frame_effects(const RealtimeSubmission& submission) {
+    const auto& attachment = submission.attachment;
+    auto expected = effects(submission.frame, submission.capture);
+    const auto final = expected.resources.find(attachment.surface.address);
+    require(final != expected.resources.end() && final->second.last_draw &&
+            final->second.surface == attachment.surface && final->second.offset == attachment.draw_offset,
+            "realtime_flip_writer");
+    return expected;
+}
+
+void validate_session_completion(const RealtimeSubmission& submission, const RealtimeCompletion& completed,
+                                 const cpu::Engine& engine) {
+    auto expected = frame_effects(submission);
+    validate_destinations(expected, submission, engine);
+    validate_completion(completed, submission, expected);
+}
+
 struct RealtimeProgression::State {
     struct Work {
         std::shared_ptr<const Result> snapshot;
@@ -648,11 +665,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         capture, registered, frame, attachment, result.draw_inputs->sampled_backings, after_suspend,
         result, request->admitted.get(), request->snapshot});
 
-    auto expected = effects(frame, capture);
-    const auto final = expected.resources.find(attachment.surface.address);
-    require(final != expected.resources.end() && final->second.last_draw &&
-            final->second.surface == attachment.surface && final->second.offset == attachment.draw_offset,
-            "realtime_flip_writer");
+    auto expected = frame_effects(submission);
     validate_destinations(expected, submission, engine);
 
     auto ticket = reserve_frame(s.completions, frame);

@@ -542,6 +542,23 @@ struct RunTiming {
 };
 }
 
+// Instantiate only when the queue actually submits automatic draws.
+// Session retirement stays with the paused owner, including rendering waits.
+SessionRender session_renderer(RealtimeOptions options) {
+    return [options = std::move(options), renderer = std::shared_ptr<Renderer>{}]
+           (const RealtimeSubmission& input, const cpu::Engine& engine) mutable {
+        const std::stop_token stop;
+        if (!renderer) {
+            if (!options.shader_requests.empty()) gpu::create_shader_requests(options.shader_requests);
+            renderer = std::make_shared<Renderer>(options, options.shader_requests, nullptr);
+        }
+        if (options.prepare_shaders) renderer->prepare(input, stop);
+        auto completed = renderer->render(input, stop);
+        validate_session_completion(input, completed, engine);
+        return completed;
+    };
+}
+
 void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     auto requests = options.shader_requests;
     if (requests.empty() && !options.gameplay_directory.empty())

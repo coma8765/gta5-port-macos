@@ -59,6 +59,9 @@ struct RealtimeCompletion {
     std::shared_ptr<const gpu::HostTiming> host_timing{};
 };
 
+using SessionRender = std::function<RealtimeCompletion(const RealtimeSubmission&, const cpu::Engine&)>;
+void validate_session_completion(const RealtimeSubmission&, const RealtimeCompletion&, const cpu::Engine&);
+
 // Called on a serial worker. The submission and its bytes remain valid until
 // this function returns. Return only after Metal has completed successfully.
 using RealtimePrepare = std::function<void(const RealtimeSubmission&, std::stop_token)>;
