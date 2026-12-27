@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import graph_scalar
 import native_graph
+import native_graph_emit
 
 BASE = 0x100000
 
@@ -28,6 +29,27 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_empty_fixed_page_plan(self):
+        blocks, spans = inventory([(0, 'c3')])
+        header = '\n'.join(arm.emit(blocks, spans, set(blocks)))
+        self.assertIn('std::array<uint64_t, 0> fixed_read_pages{};', header)
+        self.assertNotIn('m.fixed_read<', header)
+
+    def test_fixed_page_ranking(self):
+        # Nine distinct readable shapes compete for eight pages. Rank
+        # by trace weight, break ties by address and ignore a crossing.
+        pages = [BASE + (k + 1)*4096 for k in range(9)]
+        rows = []
+        for k, addr in enumerate([*pages, pages[0]+8, pages[1]+4095]):
+            disp = addr - (BASE + 16*k + 6)
+            rows.append((16*k, '8b05' + disp.to_bytes(4, 'little', signed=True).hex()))
+        blocks, _ = inventory(rows)
+        nodes = tuple(native_graph.Block(pc, 1, 6, 'direct', ()) for pc in blocks)
+        graph = native_graph.Graph((0,), nodes)
+        self.assertEqual(native_graph_emit.fixed_pages([graph], blocks, {}), pages[:8])
+        hits = {(BASE + 8*16, BASE + 10*16): 100}
+        self.assertEqual(native_graph_emit.fixed_pages([graph], blocks, hits), [pages[-1], *pages[:7]])
+
     def test_independent_accounting_distances(self):
         # A long two-block arm and a shorter three-block arm reach a load
         # and indirect exit. A refusal of that load counts the admission.

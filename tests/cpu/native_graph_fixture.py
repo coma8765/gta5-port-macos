@@ -220,10 +220,12 @@ def generate(folder):
                 raise ValueError('missing scalar forwarding in graph fixture')
             for j, targets in [(12, [4088, 8184, 8188, 8184]), (13, [4092, 8184, 8192])]:
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-                if (body.count('m.fixed_read(') != len(targets) or
-                        any(body.count(f'm.fixed_read(0x{DATA+t:x}ULL)') != targets.count(t) for t in targets)):
+                if (body.count('m.fixed_read<') != len(targets) or
+                        any(body.count(f'm.fixed_read<0x{DATA+t:x}ULL>()') != targets.count(t) for t in targets)):
                     raise ValueError('unexpected fixed read selection')
-        elif marker in output or 'm.fixed_read(' in output:
+            if 'fixed_read_pages{0x201000ULL, 0x200000ULL, 0x202000ULL}' not in output:
+                raise ValueError('unexpected fixed read page order')
+        elif marker in output or 'm.fixed_read<' in output:
             raise ValueError('offset optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(

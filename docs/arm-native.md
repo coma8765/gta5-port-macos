@@ -397,6 +397,28 @@ sequence charges direct_hits direct_misses stack_hits stack_misses window_hits w
 
 With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads, stores and ordinary blocks retain their existing checks.
 
+For an experimental alternative, regenerate the private header with
+`--graph-offsets` and configure a separate build with
+`-DPS5_ARM_FIXED_PAGES=ON`. This option defaults to OFF. The compiler
+ranks up to eight pages across all graphs by estimated read frequency.
+The trace influences selection only. Check that the generated
+`fixed_read_pages` array is nonempty before comparing runs. An empty
+array is valid for a program with no eligible operands and leaves the
+ordinary checks in place. Each dispatch starts with eight
+empty slots on the host stack. The first read on a selected page checks
+the entire guest page for ordinary readable backing. Failure declines
+at that instruction. Later reads use the same host allocation and still
+load the current bytes at their original width. No slot survives a dispatch
+or service. Protection, detach and GPU fence updates require a paused
+engine. Every unselected or crossing read keeps its original path.
+
+This mode needs memory statistics and window replay disabled. With
+`PS5_ARM_NATIVE_FIXTURE=ON`, build `native_fixed_pages_test` and
+`native_graph_test` and run
+`ctest -R '^cpu\.native_(fixed_pages|graph|graph_plan)$'`.
+Compare independently trained releases and include page setup and
+transition costs in gameplay measurements. Short dispatches may regress.
+
 ### Loading vector operands
 
 The native VEX.128 moves clear the upper half of the destination YMM register, even for a register self-copy. A checked memory load reads exactly the operand width for both plain and indexed addresses. Scalar `VMOVSS` and `VMOVSD` loads zero the rest of XMM. `VMOVDDUP` duplicates one eight-byte input across XMM. A failed load leaves both halves untouched. Stores leave their source registers intact.
