@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import graph_scalar
+import graph_flag_flow
 import native_graph
 import native_graph_emit
 
@@ -190,6 +191,7 @@ class GraphTest(unittest.TestCase):
                 graph, = choose(blocks, spans, [0, 4, None]*3)
                 args = blocks, spans, set(), None, [graph]
                 self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, lazy_flags=True)))
+                self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, flag_flow=True)))
 
     def test_lazy_changed_lowering(self):
         blocks, spans = inventory([(0, '39d0 7520 90 31c0 c3')])
@@ -253,6 +255,73 @@ class GraphTest(unittest.TestCase):
         self.assertIn('flag_tag = 1;', text)
         # Fallthrough is a single-predecessor, non-root destination.
         self.assertIn('integer::add(flags, flag_a, flag_b, 32, 1); return save(', text.split('L1: {')[1])
+
+    def test_flow_transparent_join(self):
+        # The entry at the first load may supply concrete flags. The
+        # branch arms supply different recipes, plus concrete flags after INC.
+        blocks, spans = inventory([(0, '39d0 741c 85d2 7418 ffc1 eb14'),
+                                   (32, '8b1e eb1c'), (64, '8907 eb1c'), (96, '3b06 c3')])
+        path = [0, 32, 64, 96, None, 0, 4, 32, 64, 96, None, 0, 4, 8, 32, 64, 96, None]
+        graph, = choose(blocks, spans, path*3)
+        graph = replace(graph, roots=(0, 3))
+        plan = graph_flag_flow.Flow(graph, blocks)
+        for k in (3, 4, 5):
+            self.assertEqual(len(plan.incoming[k]), 3)
+            self.assertIn(None, plan.incoming[k])
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], flag_flow=True))
+        for k in (3, 4):
+            body = text.split(f'L{k}: {{')[1].split('\n}')[0]
+            for line in body.splitlines():
+                if any(key in line for key in ('if (left', 'm.cancel', 'm.read(', 'm.write(')):
+                    self.assertIn('if (flag_tag == 1)', line)
+                    self.assertIn('if (flag_tag == 2)', line)
+            self.assertNotIn('flag_tag = ', body)
+        self.assertIn('flag_tag = 0; goto L3;', text)
+
+    def test_flow_call_and_return(self):
+        blocks, spans = inventory([(0, '4883ec08 8906 e835000000 4883c408 83e901 75ec'),
+                                   (64, '4c8907 eb1b'), (96, '8b1e eb1c'), (128, 'c3')])
+        graph, = choose(blocks, spans, [0, 64, 96, 128, 11]*4)
+        graph = replace(graph, roots=(0, 1))
+        args = blocks, spans, set(), None, [graph]
+        text = '\n'.join(arm.emit(*args, flag_flow=True, offsets={}, edge_accounting=True))
+        self.assertEqual(text, '\n'.join(arm.emit(*args, flag_flow=True, lazy_flags=True,
+                                                offsets={}, edge_accounting=True)))
+        recovery = 'integer::add(flags, flag_a, flag_b, 64, 1);'
+        for k in (2, 3, 4):
+            body = text.split(f'L{k}: {{')[1].split('\n}')[0]
+            self.assertIn(recovery, next(l for l in body.splitlines() if 'm.cancel' in l))
+            self.assertIn(recovery, next(l for l in body.splitlines() if 'if (credit <' in l))
+        self.assertIn(recovery + ' return save(target, ', body)
+        self.assertIn(recovery, next(l for l in body.splitlines() if 'm.memory.text(target)' in l))
+        self.assertIn('target == 0x10000bULL', body)
+        self.assertIn('flag_tag = 1;', body)
+        for off in (0, 11, 64, 96, 128):
+            original = blocks[BASE+off][0][1]
+            original.append('stale_helper(m);')
+            with self.assertRaisesRegex(ValueError, 'noncanonical graph flag helper'):
+                list(arm.emit(*args, flag_flow=True))
+            original.pop()
+
+    def test_flow_rebound_observer(self):
+        blocks, spans = inventory([(0, '39d0 8b0424 eb19'), (32, '31c0 c3')])
+        graph, = choose(blocks, spans, [0, 32, None]*3)
+
+        def stale(i, operand=None):
+            body, out, cc = arm.lower(i, operand)
+            if operand and i.mnemonic == 'mov':
+                body.append('m.flags |= 1;')
+            return body, out, cc
+
+        with self.assertRaisesRegex(ValueError, 'changed graph flag flow'):
+            list(native_graph_emit.emit(graph, blocks, arm.bind, stale, arm.fuse, flag_flow=True))
+
+    def test_flow_cycle_without_overwrite(self):
+        blocks, spans = inventory([(0, '39d0 eb1c'), (32, '90 eb0d'), (48, '90 ebed')])
+        graph, = choose(blocks, spans, [0, 32, 48, 32, 48, None]*3)
+        plan = graph_flag_flow.Flow(graph, blocks)
+        self.assertFalse(plan.writers)
+        self.assertEqual(plan.accepts, {0})
 
     def test_scalar_weights(self):
         # Each arm forwards one load to a store, XMM0 vs XMM8.

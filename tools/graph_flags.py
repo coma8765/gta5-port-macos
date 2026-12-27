@@ -76,12 +76,10 @@ def overwrite(seq):
     return None
 
 
-class Plan:
-    def __init__(self, sources, targets, incoming):
-        self.sources = sources
-        self.targets = targets
+class Recovery:
+    def __init__(self, recipes, incoming):
         self.incoming = incoming
-        self.tags = {r: j+1 for j, r in enumerate(dict.fromkeys(sources.values()))}
+        self.tags = {r: j+1 for j, r in enumerate(dict.fromkeys(recipes))}
 
     def declarations(self):
         yield '  uint64_t flag_a = 0;'
@@ -98,6 +96,23 @@ class Plan:
             yield '    return flag_a = value & mask(bits);'
             yield '  };'
 
+    def recover(self, choices, stmt):
+        if not choices or (len(choices) == 1 and choices[0] is None):
+            return stmt
+        if len(choices) == 1:
+            recover = choices[0].recover()
+        else:
+            recover = ' '.join(f'if (flag_tag == {self.tags[r]}) {r.recover()}'
+                               for r in choices if r is not None)
+        return '{ ' + recover + ' ' + stmt + ' }'
+
+
+class Plan(Recovery):
+    def __init__(self, sources, targets, incoming):
+        super().__init__(sources.values(), incoming)
+        self.sources = sources
+        self.targets = targets
+
     def edge(self, u, v, stmt):
         recipe = self.sources.get(u)
         if v not in self.targets:
@@ -110,15 +125,7 @@ class Plan:
         return stmt
 
     def exit(self, v, stmt):
-        choices = self.incoming.get(v, ())
-        if not choices:
-            return stmt
-        if len(choices) == 1:
-            recover = choices[0].recover()
-        else:
-            recover = ' '.join(f'if (flag_tag == {self.tags[r]}) {r.recover()}'
-                               for r in choices if r is not None)
-        return '{ ' + recover + ' ' + stmt + ' }'
+        return self.recover(self.incoming.get(v, ()), stmt)
 
 
 def plan(graph, blocks):

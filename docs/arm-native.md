@@ -347,6 +347,22 @@ ordinary entry. A successful overwrite discards it. Keep the trace and
 profile fixed when comparing headers. Block entries alone cannot establish
 that an overwrite succeeded or that the experiment reduced CPU time.
 
+Use `--graph-flag-flow` with `--graph-trace` to extend the experiment
+within a block and across multiple verified transfers. This option includes
+the adjacent branch optimization. It can also run with the existing
+`--graph-lazy-flags` switch. Omitting it preserves the original policy.
+
+The generator first finds paths to a complete overwrite without a flag
+observer. It then propagates the possible incoming calculations over every
+legal edge. A mixed join keeps a tag until the next overwrite. Direct calls
+and returns may carry a calculation through the checked path. The actual
+stack word and target are still checked. A different destination, refusal
+or stop recovers the precise preceding state. Partial writes such as INC,
+carry consumers such as ADC and unrecognized helpers require concrete flags.
+Alternate roots start with concrete flags even when a backedge can bring a
+deferred value to the same block. The synthetic graph tests cover both
+the original and extended policies with and without edge accounting.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing

@@ -134,6 +134,23 @@ PROGRAMS.append([(0, '85c9 741c ffc0 ffc0 ffc0 ffc0 eb32'),
                  (32, 'eb0e'), (48, 'eb0e'), (64, '8b1e 41ffe2')])
 
 
+# The stack SUB survives a store, CALL, two transparent blocks and RET.
+# The next ADD is itself overwritten by SUB before the backedge.
+PROGRAMS.append([(0, '4883ec08 8906 e835000000 4883c408 83e901 75ec'),
+                 (64, '4c8907 eb1b'), (96, '8b1e eb1c'), (128, 'c3')])
+
+# A 16-bit writer precedes a faultable load and byte CMP. The taken arm
+# defers through a store. ADC on the other path needs concrete carry.
+PROGRAMS.append([(0, '6629d0 8b06 38d8 7217 11d0 eb13'),
+                 (32, '8907 eb1c'), (64, '31d2 eb1c')])
+
+
+# Three producers reach a pair of transparent blocks. The final CMP
+# can replace the incoming arithmetic flags after the store.
+PROGRAMS.append([(0, '39d0 721c 85d2 7418 ffc1 eb14'), (32, '8b1e eb1c'),
+                 (64, '8907 eb1c'), (96, '3b06 41ffe2')])
+
+
 def program():
     image = bytearray([0xcc] * 8192)
     rows = []
@@ -166,7 +183,7 @@ def program():
                 possible = edges[:1]
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
-        roots = (0, pcs.index(start+11)) if not j else (0,)
+        roots = (0, pcs.index(start+11)) if j in (0, 24) else (0,)
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -188,20 +205,21 @@ def generate(folder):
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
-                 'accounted', 'accounted_granted', 'accounted_lazy_offset'):
+                 'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
+        flow = 'flow' in name
         granted = name.endswith('granted')
         accounted = name.startswith('accounted')
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted))
+                                    edge_accounting=accounted, flag_flow=flow))
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
             raise ValueError('incorrect accounting mode in graph fixture')
         if accounted and ('--left;' in output or 'credit -=' not in output or 'visits +=' not in output):
             raise ValueError('missing edge adjustments')
-        if lazy:
+        if lazy or flow:
             for j in range(FLAG_BASE, FLAG_BASE + len(FLAG_CASES) + 1):
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
                 if not any(marker in body.split('L1:', 1)[0] for marker in ('deferred_add(', 'deferred_logic(')):
@@ -211,6 +229,11 @@ def generate(folder):
                     raise ValueError('mixed join missing a deferred predecessor')
         elif 'deferred_add(' in output or 'deferred_logic(' in output:
             raise ValueError('lazy flags in control dispatcher')
+        if flow:
+            for j in (24, 25):
+                body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+                if 'deferred_add(' not in body.split('L0: {', 1)[1].split('\n}', 1)[0]:
+                    raise ValueError('inactive graph flag flow')
         if granted != ('entry4 =' in output):
             raise ValueError('incorrect stack grant policy in graph fixture')
         marker = 'm.publish_scalar(8, scalar)'

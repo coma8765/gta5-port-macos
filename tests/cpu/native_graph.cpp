@@ -116,7 +116,8 @@ void accounting_paths() {
     auto check = [](const State& s, Run cfg) {
         struct Pair { Runner control, run; };
         constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
-                               {lazy_offset, accounted_lazy_offset}};
+                               {lazy_offset, accounted_lazy_offset}, {selected, flow},
+                               {accounted_lazy_offset, accounted_flow_offset}};
         for (const auto& [control, run] : pairs) {
             auto a = s, b = s;
             const auto expected = control(a,cfg);
@@ -125,7 +126,7 @@ void accounting_paths() {
             ++checks;
         }
     };
-    for (unsigned k = 0; k <= 22; ++k) {
+    for (unsigned k = 0; k <= 26; ++k) {
         auto s = seed(k);
         if (k == 11) s.r[10] = sp;
         for (unsigned n = 0; n <= 80; ++n) {
@@ -506,6 +507,82 @@ bool flag_branch(State& s, unsigned op) {
     return take[op];
 }
 
+void flag_flow_paths() {
+    for (Runner run : {flow, accounted_flow_offset}) {
+        for (unsigned variant : {0, 1, 2, 6, 13, 16, 17, 18, 19, 20, 28, 36, 39}) {
+            auto s = seed(24,variant);
+            for (unsigned n = 0; n <= 75; ++n)
+                compare(run,s,{.budget=n});
+            for (unsigned n = 0; n <= 25; ++n)
+                compare(run,s,{.budget=UINT64_MAX,.cancel_at=n});
+            compare(run,s,{.protect=true});
+            compare(run,s,{.fence=s.r[6]});
+            compare(run,s,{.service=s.pc+96});
+            compare(run,s,{.stop=s.pc+64});
+        }
+        // An external root at +11 starts with concrete flags. The normal
+        // RET route can instead carry the deferred stack adjustment.
+        auto s = seed(24);
+        auto alternate = s;
+        alternate.pc += 11;
+        alternate.r[4] -= 8;
+        for (unsigned n = 0; n <= 70; ++n) compare(run,alternate,{.budget=n});
+        for (int shift = -7; shift <= 7; ++shift) {
+            for (auto target : {uint64_t{0}, s.pc+11, code+3000, data, UINT64_MAX}) {
+                auto changed = s;
+                changed.r[7] = sp-16+shift;
+                changed.r[8] = target;
+                compare(run,changed,{});
+                compare(run,changed,{.cancel_at=3});
+            }
+        }
+        // A mixed tag passes through a successful load before the store
+        // fails. The INC path must explicitly clear a previous tag.
+        constexpr uint32_t expected_flags[]{0x97,0x46,0x06};
+        for (unsigned path = 0; path < 3; ++path) {
+            auto start = seed(26);
+            start.r[0] = path;
+            start.r[2] = path == 1 ? 0 : 1;
+            auto expected = start;
+            expected.r[1] += path == 2;
+            expected.r[3] = word(start,start.r[6],4);
+            expected.flags = expected_flags[path];
+            expected.pc += 64;
+            expected.blocks = path+3;
+            expected.retired = 2*path+4;
+            auto actual = start;
+            const auto stats = run(actual,{.protect=true});
+            require(actual == expected && stats.blocks == expected.blocks,
+                    "mixed flags did not survive a transparent block");
+            ++checks;
+        }
+        // The SUB has retired when the next load refuses. The AX result
+        // must preserve the high 48 bits even though success clobbers EAX.
+        for (auto a : {0u,1u,0x7fffu,0x8000u,0xffffu}) {
+            for (auto b : {0u,1u,0x8000u,0xffffu}) {
+                auto start = seed(25);
+                start.r[0] = 0x123456789abc0000ull | a;
+                start.r[2] = b;
+                auto expected = start;
+                flag_branch(expected,1);
+                expected.pc = start.pc+3;
+                expected.retired = 1;
+                auto actual = start;
+                const auto stats = run(actual,{.fence=start.r[6]});
+                require(actual == expected && stats.steps == 1,"lost flags before faultable load");
+                ++checks;
+                for (auto value : {0u,255u}) {
+                    put(start,start.r[6],value);
+                    start.r[3] = 1;
+                    compare(run,start,{});
+                    compare(run,start,{.protect=true});
+                    compare(run,start,{.cancel_at=1});
+                }
+            }
+        }
+    }
+}
+
 void flag_paths() {
     constexpr uint64_t values[]{0,1,15,127,128,255,32767,32768,0xffff,0x7fffffff,
                                 0x80000000,0xffffffff,INT64_MAX,1ull<<63,UINT64_MAX};
@@ -521,7 +598,7 @@ void flag_paths() {
             const bool taken = flag_branch(edge,op);
             arms |= 1u << taken;
             auto verify = [&](Run cfg, const State& expected) {
-                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
+                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
                     auto actual = s;
                     const auto stats = run(actual,cfg);
                     require(actual == expected,"flag edge differs from arithmetic oracle");
@@ -547,7 +624,7 @@ void flag_paths() {
             }
             // Compare whole paths against independent, non-graph blocks,
             // including a stale text epoch, side exit and every short cut.
-            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
+            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
                 compare(run,s,{});
                 compare(run,s,{.cancel_at=3});
                 if (b == 1 || a == b) {
@@ -559,7 +636,7 @@ void flag_paths() {
             }
             if (!taken) {
                 put(s,s.r[6],s.r[3]+1);
-                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
+                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
                     compare(run,s,{});
                     auto side = s;
                     run(side,{});
@@ -583,7 +660,7 @@ void flag_paths() {
         expected.retired = 2*(path+1);
         expected.r[1] += path == 2;
         expected.flags = join_flags[path];
-        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
+        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
             auto result = s;
             const auto stats = run(result,{.fence=s.r[6]});
             require(result == expected && (run == ordinary || stats.blocks == expected.blocks),
@@ -648,6 +725,9 @@ int main() try {
     exercise(accounted);
     exercise(accounted_granted);
     exercise(accounted_lazy_offset);
+    exercise(flow);
+    exercise(accounted_flow_offset);
+    flag_flow_paths();
     accounting_paths();
     flag_paths();
     offset_paths();

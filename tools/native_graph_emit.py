@@ -37,7 +37,7 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False):
+         edge_accounting=False, flag_flow=False):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -82,8 +82,13 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     # different dirty registers on each predecessor, including back edges.
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
-    plan_flags = None
-    if lazy_flags:
+    plan_flags = flow = None
+    if flag_flow:
+        import graph_flag_flow
+        plan_flags = flow = graph_flag_flow.Flow(graph, blocks)
+        if flow.writers:
+            yield from flow.declarations()
+    elif lazy_flags:
         import graph_flags
         plan_flags = graph_flags.plan(graph, blocks)
         if plan_flags.sources:
@@ -190,8 +195,15 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
 
         resume = finish(f'{save(pc)} {ordinary(node.pc)}')
         cancel = finish(f'return {save(pc)}')
-        recipe = plan_flags.sources.get(k) if plan_flags else None
-        overwrite = plan_flags.targets.get(k, -1) if plan_flags else -1
+        recipe, overwrite = None, -1
+        if flow:
+            resume = flow.recover(flow.incoming[k], resume)
+            cancel = flow.recover(flow.incoming[k], cancel)
+            if seq[-1][3] is not None:
+                recipe = flow.condition(k)
+        elif plan_flags:
+            recipe = plan_flags.sources.get(k)
+            overwrite = plan_flags.targets.get(k, -1)
         if overwrite >= 0:
             resume = plan_flags.exit(k, resume)
             cancel = plan_flags.exit(k, cancel)
@@ -221,14 +233,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
             # Byte validation alone cannot detect a stale helper body.
-            # Accounting spans the whole graph. Deferred flags cover the
-            # producer through the first overwrite on a selected successor.
-            flag_range = j <= overwrite or (recipe and j >= len(seq)-2)
+            # Flow and accounting can span the entire graph. The simpler
+            # policy only needs the selected producer and overwrite range.
+            flag_range = flow or j <= overwrite or (recipe and j >= len(seq)-2)
             if (distances or flag_range) and body != lower(i)[0]:
                 policy = 'accounting' if distances else 'flag'
                 raise ValueError(f'noncanonical graph {policy} helper')
             refusal = f'return {save(literal(i.address), j, fault=True)}'
-            if j <= overwrite:
+            if flow:
+                refusal = flow.recover(flow.states[k][j], refusal)
+            elif j <= overwrite:
                 refusal = plan_flags.exit(k, refusal)
             fault = finish(refusal)
             if j in removed:
@@ -255,11 +269,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                     body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
             elif j in operands:
                 body, _, _ = lower(i, operands[j])
-            if j < overwrite and not graph_flags.transparent(i, body):
-                raise ValueError('changed instruction before graph flag overwrite')
-            if recipe and j == len(seq)-2:
-                if graph_flags.producer(i, body) != recipe:
+            if flow:
+                flow.check(k, j, i, body, cc)
+                defer = (k, j) in flow.writers
+            else:
+                if j < overwrite and not graph_flags.transparent(i, body):
+                    raise ValueError('changed instruction before graph flag overwrite')
+                defer = recipe and j == len(seq)-2
+                if defer and graph_flags.producer(i, body) != recipe:
                     raise ValueError('changed deferred flag producer')
+            if defer:
                 body = [line.replace('m.add(', 'deferred_add(').replace('m.logic(', 'deferred_logic(')
                         for line in body]
             for line in body:
@@ -291,7 +310,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
-                    yield '    ' + finish('return ' + save('target', len(seq)))
+                    unknown = finish('return ' + save('target', len(seq)))
+                    yield '    ' + (flow.edge(k, None, unknown) if flow else unknown)
                 elif cc is not None:
                     test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'
                     yield f'    if ({test}) {{ {jump(out[0])} }}'
