@@ -12,6 +12,7 @@
 #include "services/atexit.hpp"
 #include "services/vorbis.hpp"
 #include "backing.hpp"
+#include "relocations.hpp"
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
@@ -211,21 +212,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool control = through >= Through::control;
     const bool voices = through >= Through::voices;
     const bool progression = through == Through::launch && bool(prep.limits.continue_submission);
-    const unsigned extra = progression + pad + initial + opened + info + copy + module + query + create +
-                           sampler + sampler_create + rack_info + voice + control + run +
-                           std::ranges::count_if(adapters, [&](const Adapter& a) {
-                               return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free &&
-                                      (prep.limits.dynamic_agc ||
-                                       (a.nid != wait_safe_nid && a.nid != services::srand_nid));
-                           });
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
-    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression,
-                                                         prep.limits.headless_audio || bool(prep.limits.audio_sink)));
+    const auto options = profile(through, prep.limits.dynamic_agc, progression,
+                                 prep.limits.headless_audio || bool(prep.limits.audio_sink));
+    auto plan = plan_typed(result.module, reader, options);
     constexpr std::array optional_progression_imports{
         std::pair{swprintf_trap, services::swprintf_binding},
         std::pair{wcscpy_trap, services::wcscpy_binding},
@@ -236,7 +231,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         std::pair{headless_audio_imports[2].second, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
         std::pair{headless_audio_imports[3].second, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
     };
-    unsigned optional_progression_bindings{};
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -244,7 +238,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         result.reason = blockers.front();
         return;
     }
-    require(plan.stateless_dependencies.size() == 17, "incomplete_dependency_set");
+    require(plan.stateless_dependencies.size() == options.native_dependencies.size(), "incomplete_dependency_set");
     auto prefix = verify_native_prefix(plan, file);
     require(plan.modules.size() == 1 && plan.initialization == std::vector{result.module},
             "unexpected_initializer");
@@ -320,9 +314,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             require(!startup.targets.contains(trap + 1) &&
                     services::progression_binding(*entry->second, trap, i), "unexpected_progression_import");
             engine->write(trap + 1, std::array<uint8_t, 1>{0xc3});
-            optional_progression_bindings += std::ranges::count_if(plan.bindings, [&](const auto& b) {
-                return services::progression_binding(b, trap, i);
-            });
         }
         for (const auto& [trap, matches] : optional_progression_imports) {
             const auto entry = startup.targets.find(trap);
@@ -330,34 +321,19 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             require(!startup.targets.contains(trap + 1) && matches(*entry->second, trap),
                     "unexpected_optional_progression_import");
             engine->write(trap + 1, std::array<uint8_t, 1>{0xc3});
-            optional_progression_bindings += std::ranges::count_if(plan.bindings, [&](const auto& binding) {
-                return matches(binding, trap);
-            });
         }
     }
-    for (const auto& b : plan.bindings) {
+    const auto counts = verify_relocated_slots(plan, startup, [&](uint64_t target) {
         prep.check();
         std::array<uint8_t, 8> bytes;
-        require(engine->memory().read(b.target, bytes) == cpu::CopyResult::ok, "slot_read_denied");
-        auto value = std::bit_cast<uint64_t>(bytes);
-        if (!b.deferred) require(value == b.value, "incorrect_relocation");
-        if (b.type == 7) {
-            ++report.lazy;
-            report.deferred += b.deferred;
-            require(startup.targets.contains(value) && startup.targets.at(value) == &b,
-                    "invalid_plt_trap");
-        } else if (b.type == 8) ++report.relative;
-        else {
-            require((b.type == 1 || b.type == 6) && b.selected && !b.deferred &&
-                    b.decision == BindingDecision::bound && b.value == b.selected->address, "invalid_eager_binding");
-            ++report.eager;
-        }
-    }
-    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra -
-                                       optional_progression_bindings;
-    require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
-            report.deferred == expected_deferred &&
-            startup.targets.at(first)->target == prefix.slot,
+        require(engine->memory().read(target, bytes) == cpu::CopyResult::ok, "slot_read_denied");
+        return std::bit_cast<uint64_t>(bytes);
+    });
+    report.relative = counts.relative;
+    report.eager = counts.eager;
+    report.lazy = counts.lazy;
+    report.deferred = counts.deferred;
+    require(startup.targets.contains(first) && startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
     engine->map(callbacks, page, 5);
@@ -397,9 +373,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         const auto& image = plan.modules.front();
         const auto& text = image.module.segments.front();
         require(text.flags == 1 && text.vaddr == 0, "unexpected_init_text");
-        DtInit init{image.bias + *image.module.init, startup.atexit->stop_pc + 5,
-                    image.bias + 0x62, image.bias, image.bias + text.filesz,
-                    verify_init_tables(image, engine->memory())};
+        const auto entry = crt::decode(plan, file, crt::Profile::native);
+        auto init = verify_init_tables(image, file, engine->memory(), image.bias + entry.init.resume);
         for (size_t i = 0; i < constructor_nids.size(); ++i) {
             const auto pc = service_base + 2 * i;
             require(!startup.targets.contains(pc + 1) && startup.targets.contains(pc) &&
@@ -411,11 +386,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         startup.dt_init = std::move(init);
         if (enter_main) {
             startup.main_call = verify_main_call(plan, file);
-            require(startup.main_call->address == image.bias + 0x18e00, "unexpected_main");
+            // These service sites remain qualified by the image digest.
+            const auto main_pc = startup.main_call->address;
             const auto frame = startup.entry.rsp - 56;
             startup.main_call->zero_fills = {
-                {image.bias + 0x18e36, frame - 25092, 4},
-                {image.bias + 0x1907c, frame - 48, 40},
+                {main_pc + 0x36, frame - 25092, 4},
+                {main_pc + 0x27c, frame - 48, 40},
             };
             if (intent) {
                 const auto it = startup.targets.find(intent_trap);
@@ -424,7 +400,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         it->second->symbol == "m87BHxt-H60#L#M" &&
                         services::game_intent_binding(*it->second, intent_trap), "unexpected_intent_import");
                 engine->write(intent_trap + 1, std::array<uint8_t, 1>{0xc3});
-                startup.main_call->intent = GameIntentCall{intent_trap, image.bias + 0x18e54,
+                startup.main_call->intent = GameIntentCall{intent_trap, main_pc + 0x54,
                                                            frame - 25120 - 8, frame - 48};
             }
             if (video) {
@@ -438,7 +414,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 // Two nested frames below main. The inner helper clears a
                 // four-byte priority before invoking the user service.
                 const auto inner_frame = main_sp - 16 - 672 - 16;
-                startup.main_call->video = VideoOutCall{video_trap, image.bias + 0x18e7e,
+                startup.main_call->video = VideoOutCall{video_trap, main_pc + 0x7e,
                     main_sp - 8, {image.bias + 0x19b92, inner_frame - 12, 4}};
                 if (user) {
                     const auto sp = inner_frame - 48 - 8;
@@ -1636,6 +1612,19 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
 }
 }
 
+static constexpr std::string_view compatibility_digest = "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3";
+
+// Routing is advisory. live() independently pins and verifies the snapshot
+// used for execution, including a second read after teardown.
+bool compatibility_image(const std::filesystem::path& source) {
+    const auto status = std::filesystem::symlink_status(source);
+    if (std::filesystem::is_directory(status)) return false;
+    if (!std::filesystem::is_regular_file(status)) throw std::runtime_error("invalid_source");
+    bool matched = false;
+    content::ImageFile(source).read([&](const auto& bytes) { matched = hash(bytes) == compatibility_digest; });
+    return matched;
+}
+
 LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits) {
     auto start = Clock::now();
     const auto limit = mode == LiveMode::launch && limits.dynamic_agc && limits.continue_submission
@@ -1650,7 +1639,7 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
         auto image = file.read([&](const auto& bytes) { before = hash(bytes); });
         try {
             prep.check();
-            require(before == "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3",
+            require(before == compatibility_digest,
                     "unsupported_source");
             auto tree = content::image_tree(std::move(image));
             // A grouped checkpoint verifies each shorter prefix in a fresh

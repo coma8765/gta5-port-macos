@@ -141,7 +141,7 @@ struct Application {
     loader::Plan plan;
     uint64_t init_return{}, next_return{};
     Application(const services::NativeObjects& objects, std::string_view defaults_nid = {},
-                bool alternate = false, bool indirect = false) {
+                bool alternate = false, bool indirect = false, bool padded = false) {
         using namespace loader;
         elf.put(24, entry);
         elf.segment(1, 1, 0x1000, 4096, 4096);
@@ -157,7 +157,8 @@ struct Application {
         else
             emit(0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50,
                      0x44, 0x8b, 0x37, 0x48, 0x89, 0xf3, 0x4c, 0x8d, 0x7f, 8});
-        const unsigned first = alternate ? 23 : 20;
+        unsigned first = alternate ? 23 : 20;
+        if (padded) emit(first++, {0x90});
         const auto resume = first + (indirect ? 6 : 5);
         init_return = bias + entry + resume;
         next_return = init_return + 8;
@@ -524,6 +525,12 @@ int main() try {
         const auto prepared = prepare_scoped_entry(*guest, variant.plan, variant.elf.bytes, objects);
         run_entry(*guest, variant, prepared);
     }
+    {
+        Application padded(objects, {}, true, true, true);
+        auto guest = cpu::unicorn();
+        const auto prepared = prepare_scoped_entry(*guest, padded.plan, padded.elf.bytes, objects);
+        run_entry(*guest, padded, prepared);
+    }
     Application app(objects);
     auto reject = [&](auto mutate, std::string_view reason) {
         auto bad = app;
@@ -539,6 +546,7 @@ int main() try {
         }
         throw std::runtime_error("unsafe preparation accepted");
     };
+    reject([](auto& a) { std::fill_n(a.elf.bytes.begin() + entry, 17, 0x90); }, "native_entry_unverified");
     reject([](auto& a) { a.elf.bytes[24]++; }, "scoped_image_mismatch");
     reject([](auto& a) { a.elf.bytes[entry + 19] = 16; }, "native_entry_unverified");
     reject([](auto& a) { a.elf.bytes[entry + 20] = 0xe9; }, "native_entry_unverified");

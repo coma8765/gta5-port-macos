@@ -1,4 +1,4 @@
-#include "loader/initializers.hpp"
+#include "runtime/native_crt.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
 #include "services/atexit.hpp"
@@ -26,87 +26,42 @@ void verify_layout(const loader::Plan& plan) {
             "native_initializers_unverified");
 }
 
-// Bounded reads of file-backed, immutable guest instructions, including
-// execute-only text. Relative offsets are signed and independent of load bias.
-std::span<const uint8_t> code(const loader::Module& m, std::span<const uint8_t> file,
-                              uint64_t pc, size_t length) {
-    for (const auto& s : m.segments) {
-        if ((s.flags & 3) != 1 || pc < s.vaddr || length > s.filesz ||
-            pc - s.vaddr > s.filesz - length) continue;
-        require(s.offset <= file.size() && s.filesz <= file.size() - s.offset,
-                "native_text_truncated");
-        return file.subspan(s.offset + (pc - s.vaddr), length);
-    }
-    throw std::runtime_error("native_text_unverified");
-}
-
-uint64_t relative(std::span<const uint8_t> instruction, uint64_t next) {
-    int32_t displacement;
-    std::memcpy(&displacement, instruction.last(4).data(), 4);
-    return next + displacement;
-}
-
 void write(cpu::Engine& engine, uint64_t address, std::span<const uint8_t> data) {
     require(engine.memory().write(address, data) == cpu::CopyResult::ok, "native_write_denied");
 }
 }
 
 static NativePrefix import_call(const loader::Mapping& image, std::span<const uint8_t> file,
-                                size_t offset) {
+                                crt::Call call) {
     const auto& m = image.module;
-    auto call = code(m, file, m.entry + offset, 5);
-    const uint64_t resume = m.entry + offset + 5;
-    const auto plt = relative(call, resume);
-    auto jump = code(m, file, plt, 6);
+    const auto plt = call.target;
+    auto jump = crt::text(m, file, plt, 6).first(6);
     require(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
-    const auto slot = relative(jump, plt + 6);
+    const auto slot = crt::relative(jump, plt + 6);
     require(std::ranges::count_if(m.relocations, [&](const auto& r) {
         return r.vaddr == slot && r.type == 7 && r.plt && !r.addend && r.symbol &&
                r.symbol < m.symbols.size() && !m.symbols[r.symbol].name.empty();
     }) == 1, "native_slot_unverified");
-    return {image.bias + slot, image.bias + resume};
+    return {image.bias + slot, image.bias + call.resume};
 }
 
-NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
+static crt::Entry native_crt(const loader::Plan& plan, std::span<const uint8_t> file) {
     verify_layout(plan);
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     require(m.elf_type == 0xfe10 && m.abi == 0x209, "native_abi_unverified");
-    code(m, file, *m.init, 1);
+    return crt::decode(plan, file, crt::Profile::native);
+}
 
-    // Narrow x86-64 startup profile. No branches, TLS references or other
-    // memory accesses before the first call except the frame and argc.
-    auto entry = code(m, file, m.entry, 50);
-    auto expect = [&](size_t offset, std::initializer_list<uint8_t> bytes) {
-        require(std::ranges::equal(entry.subspan(offset, bytes.size()), bytes),
-                "native_entry_unverified");
-    };
-    expect(0, {0x55, 0x48, 0x89, 0xe5});       // Frame pointer.
-    expect(4, {0x41, 0x57, 0x41, 0x56});       // Save R15 and R14.
-    expect(8, {0x53, 0x50});                   // Save RBX and align for CALL.
-    expect(10, {0x44, 0x8b, 0x37});            // argc = *(int32_t*)RDI
-    expect(13, {0x48, 0x89, 0xf3});            // Preserve RSI callback.
-    expect(16, {0x4c, 0x8d, 0x7f, 8});         // argv = RDI + 8
-    expect(20, {0xe8});
-    // The entry stub forwards the callback and invokes DT_INIT itself.
-    // Check ownership without treating any later call as qualified to run.
-    expect(25, {0x48, 0x89, 0xdf});
-    expect(28, {0xe8});
-    expect(33, {0x48, 0x8d, 0x3d});
-    expect(40, {0xe8});
-    expect(45, {0xe8});
-    const auto target = relative(entry, m.entry + entry.size());
-    require(target < m.entry || target >= m.entry + entry.size(), "native_init_owner_unverified");
-    const auto steps = loader::initializer_plan(plan, target);
-    require(steps.front().owner == loader::InitializerOwner::entry, "native_init_owner_unverified");
-    for (size_t end : {25, 33, 45})
-        require(relative(entry.first(end), m.entry + end) != target, "duplicate_initializer");
-    return import_call(image, file, 20);
+NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
+    const auto entry = native_crt(plan, file);
+    return import_call(plan.modules.front(), file, entry.environment);
 }
 
 NativePrefix verify_callback_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
-    const auto first = verify_native_prefix(plan, file);
-    const auto next = import_call(plan.modules.front(), file, 28);
+    const auto entry = native_crt(plan, file);
+    const auto first = import_call(plan.modules.front(), file, entry.environment);
+    const auto next = import_call(plan.modules.front(), file, entry.forward);
     require(next.slot != first.slot, "native_callback_slot_alias");
     const auto binding = std::ranges::find(plan.bindings, next.slot, &loader::Binding::target);
     require(binding != plan.bindings.end() && binding->module == plan.modules.front().name &&
@@ -116,34 +71,40 @@ NativePrefix verify_callback_prefix(const loader::Plan& plan, std::span<const ui
     return next;
 }
 
-AtexitPrefix verify_atexit_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
-    const auto first = verify_native_prefix(plan, file);
+static AtexitPrefix verify_atexit(const loader::Plan& plan, std::span<const uint8_t> file,
+                                  const crt::Entry& entry) {
+    const auto first = import_call(plan.modules.front(), file, entry.environment);
     const auto& image = plan.modules.front();
     const auto& m = image.module;
-    const auto second = import_call(image, file, 28);
-    const auto third = import_call(image, file, 40);
+    const auto second = import_call(image, file, entry.forward);
+    const auto third = import_call(image, file, entry.registration);
     require(second.slot != first.slot && second.slot == third.slot, "native_atexit_slot_mismatch");
     auto binding = std::ranges::find(plan.bindings, second.slot, &loader::Binding::target);
     require(binding != plan.bindings.end() && binding->module == image.name &&
             services::atexit_binding(*binding, binding->value), "native_atexit_unbound");
     // RIP-relative LEA forms an address without reading the callback body.
-    const auto callback = relative(code(m, file, m.entry + 33, 7), m.entry + 40);
-    code(m, file, callback, 1);
+    const auto callback = entry.callback_operand;
+    crt::text(m, file, callback, 1);
     return {second.slot, image.bias + callback, third.resume_pc, second.resume_pc};
 }
 
+AtexitPrefix verify_atexit_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
+    return verify_atexit(plan, file, native_crt(plan, file));
+}
+
 MainCall verify_main_call(const loader::Plan& plan, std::span<const uint8_t> file) {
-    verify_atexit_prefix(plan, file);
+    const auto entry = native_crt(plan, file);
+    verify_atexit(plan, file, entry);
     const auto& image = plan.modules.front();
     const auto& m = image.module;
-    auto setup = code(m, file, m.entry + 50, 13);
+    auto setup = crt::text(m, file, entry.init.resume, 13).first(13);
     // argc from R14D, argv from R15, null envp, direct relative CALL.
     constexpr uint8_t args[]{0x44, 0x89, 0xf7, 0x4c, 0x89, 0xfe, 0x31, 0xd2, 0xe8};
     require(std::ranges::equal(setup.first(sizeof args), args), "native_main_unverified");
-    const auto ret = m.entry + 63;
-    const auto target = relative(setup, ret);
+    const auto ret = entry.init.resume + setup.size();
+    const auto target = crt::relative(setup, ret);
     require(target != *m.init, "duplicate_initializer");
-    code(m, file, target, 1);
+    crt::text(m, file, target, 1);
     return {image.bias + target, image.bias + ret};
 }
 
