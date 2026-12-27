@@ -1787,6 +1787,68 @@ public:
     }
 #endif
 
+#if defined(PS5_FEXCORE) && !defined(PS5_FEX_REPLAY)
+    // Fuse only a same-register VMOVNTPS sequence with no interleaved
+    // instructions. The initial store has a register base and optional SIB,
+    // subsequent stores repeat that address expression plus a displacement.
+    // One immutable code page and one ordinary RW page bound the operation.
+    bool stream_stores(uint64_t pc) {
+        const unsigned available = 4096 - pc % 4096;
+        if (available < 9 || !shared_memory) return false;
+        const auto* op = shared_memory->text(pc);
+        if (!op || op[0] != 0xc5 || (op[1] & 0x7f) != 0x7c || op[2] != 0x2b ||
+            op[3] >= 0x40 || !executor->primary_execution() || retire || retirement_depth ||
+            gpu_failure || shared_memory->has_gpu_fences()) return false;
+        const bool sib = (op[3] & 7) == 4;
+        const unsigned base = (sib ? op[4] : op[3]) & 7;
+        if (base == 5) return false; // RIP-relative or no base
+        const unsigned prefix = 4 + sib;
+        // Keep the deadline-poll instruction and all stop addresses in
+        // the ordinary dispatcher. Never include the following SFENCE.
+        const auto cap = std::min<uint64_t>(32, (remaining - 1) & 1023);
+        unsigned count = 1, length = prefix;
+        while (count < cap && length + prefix + 1 <= available) {
+            const auto* next = op + length;
+            if (next[0] != 0xc5 || next[1] != op[1] || next[2] != 0x2b ||
+                (next[3] & 63) != op[3] || (sib && next[4] != op[4])) break;
+            const unsigned mod = next[3] >> 6;
+            const unsigned disp = mod == 1 ? 1 : 4;
+            if ((mod != 1 && mod != 2) || length + prefix + disp > available) break;
+            int32_t offset = static_cast<int8_t>(next[prefix]);
+            if (disp == 4) std::memcpy(&offset, next + prefix, 4);
+            if (offset != int32_t(count * 32)) break;
+            length += prefix + disp;
+            ++count;
+        }
+        if (count < 2 || pc > UINT64_MAX - length || checkpoint - pc < length ||
+            service_stop - pc < length) return false;
+        constexpr int regs[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+                             UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI};
+        auto* uc = engine.get();
+        uint64_t address{};
+        check(uc_reg_read(uc, regs[base], &address));
+        if (sib && ((op[4] >> 3) & 7) != 4) {
+            uint64_t index{};
+            check(uc_reg_read(uc, regs[(op[4] >> 3) & 7], &index));
+            address += index << (op[4] >> 6);
+        }
+        const unsigned size = count * 32;
+        if (address % 32 || size > 4096 - address % 4096 ||
+            !checked.ordinary_data(address, size, true) || !shared_memory->lookup(address, size, 6)) return false;
+        const int source = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
+        std::array<uint8_t, 1024> bytes;
+        check(uc_reg_read(uc, UC_X86_REG_YMM0 + source, bytes.data()));
+        for (unsigned i = 32; i < size; i += 32) std::memcpy(bytes.data() + i, bytes.data(), 32);
+        if (std::atomic_ref(cancelled).load(std::memory_order_relaxed) ||
+            checked.write(address, std::span(bytes).first(size)) != CopyResult::ok) return false;
+        const auto next = pc + length;
+        check(uc_reg_write(uc, UC_X86_REG_RIP, &next));
+        remaining -= count;
+        mark_started();
+        return true;
+    }
+#endif
+
     // AMD CLZERO implicitly addresses the cache line containing RAX (EAX
     // with address-size override). Do not read the line or modify flags.
     VectorStep clzero_step(uint64_t pc) {
@@ -1909,6 +1971,14 @@ public:
                 fallback_start = remaining;
                 reenter = false;
                 const auto start = time_fallback ? Clock::now() : Clock::time_point{};
+#ifndef PS5_FEX_REPLAY
+                if (run.decline == FexExecutor::Decline::unsupported_vex && single_fallback &&
+                    remaining > 2 && stream_stores(run.pc)) {
+                    executor->record_fallback(fallback_start - remaining, time_fallback ?
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() : 0);
+                    continue;
+                }
+#endif
                 // dispatch has already materialized RIP, including at a
                 // rejected preflight. Reuse the current context directly.
                 // The existing TCG guard and ordinary hook both stop on
