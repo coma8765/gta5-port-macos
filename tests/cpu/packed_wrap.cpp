@@ -64,9 +64,11 @@ void probe(Engine& cpu, uint64_t pc, bool wide, Source form, uint8_t opcode,
     Bytes output{};
     cpu.read(data, output);
     if (fault) {
+        const bool split = opcode==0x60 || opcode==0x61 || opcode==0x68 ||
+                           opcode==0x69 || opcode==0x6a || opcode==0xf6;
         if (result.reason == Reason::fault && result.detail == "read_unmapped" &&
             result.state.rip == pc + 9 &&
-            result.fault_address == (opcode == 0x6a || opcode == 0xf6 ? end : address)) return;
+            result.fault_address == (split ? end : address)) return;
     } else if (result.reason == Reason::service && result.trap_pc == pc + bytes.size() - 1 &&
                output == expected) return;
     std::fprintf(stderr, "opcode=%x width=%u source=%d %s rip=%llx\n",
@@ -311,6 +313,64 @@ void unpack_and_sad(Engine& cpu, uint64_t& pc, bool wide, Source form) {
     check(0xf6,{0x282,0,0x5fc,0,0x273,0,0x2e4,0});
 }
 
+template<class T>
+void unpack_narrow(Engine& cpu, uint64_t& pc, bool wide, Source form) {
+    constexpr auto n = 16 / sizeof(T);
+    using Values = std::array<T, 2*n>;
+    Values left{}, right{};
+    for (size_t i=0; i<left.size(); ++i) {
+        left[i]=T(i*17+1);
+        right[i]=T(~left[i]);
+    }
+    for (bool high : {false,true}) {
+        Values result{};
+        // Each 128-bit lane independently interleaves half of each input.
+        for (size_t base=0; base<(wide ? 2*n : n); base+=n)
+            for (size_t i=0; i<n/2; ++i) {
+                const auto start=base+(high ? n/2 : 0);
+                result[base+2*i]=left[start+i];
+                result[base+2*i+1]=right[start+i];
+            }
+        const uint8_t opcode=(high ? 0x68 : 0x60)+(sizeof(T)==2);
+        probe(cpu,pc,wide,form,opcode,std::bit_cast<Bytes>(left),
+              std::bit_cast<Bytes>(right),std::bit_cast<Bytes>(result));
+        pc+=32;
+    }
+}
+
+void unpack_signed_scale(Engine& cpu, uint64_t& pc) {
+    constexpr uint8_t program[]{
+        0xc5,0x7e,0x6f,0x0f,               // vmovdqu ymm9, [rdi]
+        0xc5,0xfc,0x10,0x47,32,            // vmovups ymm0, [rdi+32]
+        0xc4,0x41,0x35,0x69,0xd1,          // vpunpckhwd ymm10, ymm9, ymm9
+        0xc4,0x41,0x35,0x61,0xc9,          // vpunpcklwd ymm9, ymm9, ymm9
+        0xc4,0xc1,0x2d,0x72,0xe2,16,       // vpsrad ymm10, ymm10, 16
+        0xc4,0xc1,0x35,0x72,0xe1,16,       // vpsrad ymm9, ymm9, 16
+        0xc4,0x41,0x7c,0x5b,0xd2,          // vcvtdq2ps ymm10, ymm10
+        0xc4,0x41,0x7c,0x5b,0xc9,          // vcvtdq2ps ymm9, ymm9
+        0xc5,0x2c,0x59,0xd0,               // vmulps ymm10, ymm10, ymm0
+        0xc4,0x42,0x7d,0xac,0xd1,          // vfnmadd213ps ymm10, ymm0, ymm9
+        0xc4,0x42,0x7d,0xa8,0xd1,          // vfmadd213ps ymm10, ymm0, ymm9
+        0xc5,0x7c,0x2b,0x17,0xcc,          // vmovntps [rdi], ymm10; int3
+    };
+    using Floats=std::array<float,8>;
+    constexpr std::array<int16_t,16> input{1,-2,3,-4,5,6,-7,-8,INT16_MIN,9,10,11,12,13,14,INT16_MAX};
+    constexpr Floats factor{2,2,2,2,2,2,2,2};
+    // With scale 2, the two FMAs yield 3*low - 8*high.
+    constexpr Floats expected{-37,-54,65,52,-98400,-77,-82,-262103};
+    cpu.write(pc,program);
+    cpu.write(data,std::bit_cast<Bytes>(input));
+    cpu.write(data+32,std::bit_cast<Bytes>(factor));
+    const auto id=cpu.create({.rip=pc,.rdi=data});
+    const auto result=cpu.run(id,20,std::chrono::steady_clock::now()+3s);
+    Bytes actual{};
+    cpu.read(data,actual);
+    if (result.reason!=Reason::service || result.trap_pc!=pc+sizeof(program)-1 ||
+        std::bit_cast<Floats>(actual)!=expected)
+        throw std::runtime_error("signed unpack through packed FMA and streaming store");
+    pc+=96;
+}
+
 void packed_reduction(Engine& cpu, uint64_t& pc) {
     constexpr uint8_t program[]{
         0xc5,0x7e,0x6f,0x17,                // vmovdqu ymm10, [rdi]
@@ -385,6 +445,8 @@ int main(int argc, char** argv) try {
             extrema<int8_t>(*cpu, pc, wide, form, 0x38, 0x3c);
             dword_products(*cpu, pc, wide, form);
             unpack_and_sad(*cpu, pc, wide, form);
+            unpack_narrow<uint8_t>(*cpu, pc, wide, form);
+            unpack_narrow<uint16_t>(*cpu, pc, wide, form);
             for (bool add : {false, true}) {
                 probe<uint16_t>(*cpu, pc, wide, form, add ? 0xfd : 0xf9, add);
                 probe<uint8_t>(*cpu, pc + 64, wide, form, add ? 0xfc : 0xf8, add);
@@ -394,6 +456,7 @@ int main(int argc, char** argv) try {
             }
         }
     }
+    unpack_signed_scale(*cpu,pc);
     packed_reduction(*cpu,pc);
     streaming_stores(*cpu,pc);
 } catch (const std::runtime_error& error) {

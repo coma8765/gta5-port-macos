@@ -361,6 +361,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool wrapping = map == 1 && pp == 1 &&
         ((opcode >= 0xf8 && opcode <= 0xfe) || opcode == 0xd4);
+    const bool unpack_small = map == 1 && pp == 1 && (opcode & 0xf6) == 0x60; // VPUNPCKL/HBW, VPUNPCKL/HWD
     const bool unpack_low_ps = map == 1 && ((!pp && opcode == 0x14) || (pp == 1 && opcode == 0x62));
     const bool unpack_high = map == 1 && pp == 1 && opcode == 0x6a;
     const bool sad_bytes = map == 1 && pp == 1 && opcode == 0xf6;
@@ -446,7 +447,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
-        !minmax && !multiply_low && !horizontal_add && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
+        !minmax && !multiply_low && !horizontal_add && !unpack_small && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
         !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
@@ -528,6 +529,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         if (scalar_memory_move) length = pp == 2 ? 4 : 8;
         kind = streaming_store || opcode == 0x7f || opcode == 0x11 || opcode == 0x29 ? Kind::store : Kind::load;
+    } else if (unpack_small) {
+        if (opcode & 1) kind = opcode & 8 ? Kind::unpack_high_words : Kind::unpack_low_words;
+        else kind = opcode & 8 ? Kind::unpack_high_bytes : Kind::unpack_low_bytes;
     } else if (unpack_low_ps || unpack_high) {
         kind = unpack_high ? Kind::unpack_high : Kind::unpack_low;
     } else if (sad_bytes) {
@@ -842,7 +846,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if (unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1441,6 +1445,18 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
 #endif
         for (unsigned i = 0; i < length / 4; ++i) {
             switch (kind) {
+            case Kind::unpack_low_bytes:
+            case Kind::unpack_high_bytes:
+            case Kind::unpack_low_words:
+            case Kind::unpack_high_words: {
+                // Each output dword interleaves one 16-bit slice from each input.
+                const unsigned src = (i & ~3u) + ((opcode & 8) ? 2 : 0) + (i % 4) / 2;
+                const unsigned shift = (i & 1) * 16;
+                const auto a = (x[src] >> shift) & 0xffffu, b = (rhs[src] >> shift) & 0xffffu;
+                value[i] = opcode & 1 ? a | (b << 16) :
+                    (a & 255) | ((b & 255) << 8) | ((a & 0xff00) << 8) | ((b & 0xff00) << 16);
+                break;
+            }
             case Kind::unpack_low:
             case Kind::unpack_high:
                 value[i] = (i & 1 ? rhs : x)[(i & ~3u) + (unpack_high ? 2 : 0) + (i % 4) / 2];
