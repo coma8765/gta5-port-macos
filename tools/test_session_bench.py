@@ -28,7 +28,10 @@ class SessionBenchTests(unittest.TestCase):
         row = score(REPORT, LOG, 0)
         self.assertEqual((row["command_words"], row["entries"], row["blocks"], row["fex_retired"]),
                          (48, 20, 65, 345))
-        self.assertNotIn("fps", row)
+        self.assertEqual((row["observed_packets"], row["retired_submissions"],
+                          row["rendered_frames"], row["presented_frames"]), (1, 0, 0, 0))
+        self.assertIsNone(row["gpu_ms"])
+        self.assertIsNone(row["presentation_fps"])
 
     def test_requires_clean_first_graphics_boundary(self):
         with self.assertRaises(ValueError):
@@ -67,7 +70,7 @@ class SessionBenchTests(unittest.TestCase):
         new["summary"] = {k: summary(new[k]) for k in "ab"}
         self.assertEqual([r["delta_ms"] for r in compare(base, new)], [0, -3])
         for bad in (base, dict(new, context={"cpu": "other"}), dict(new, b=rows * 2),
-                    dict(new, warmup=[]), dict(new, a=[dict(r, peers=1) for r in rows]),
+                    dict(new, warmup=[]), dict(new, a=[dict(r, presentation_fps=1) for r in rows]), dict(new, a=[dict(r, peers=1) for r in rows]),
                     dict(new, a=[dict(r, command_words=24) for r in rows])):
             with self.subTest(trial=bad), self.assertRaises(ValueError):
                 compare(base, bad)

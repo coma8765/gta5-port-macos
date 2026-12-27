@@ -7,6 +7,13 @@ at this boundary. Zero submissions have retired and zero frames have been
 rendered. The process stops before dispatch. This measurement says nothing
 about frame rate, draw coverage, menu compatibility or input latency.
 
+GPU time and presentation rate are unavailable at this stop. Both fields
+are null. For a separate matched menu workload, use Metal execution
+timestamps for GPU intervals and host presentation timestamps for displayed
+frames. Count actual presentations independently of packets and offscreen
+renders. If either revision lacks a usable menu, report the comparison
+as unavailable and describe candidate compatibility separately.
+
 Use the same quiet Apple silicon Mac on AC power without rebooting. Keep
 both inputs and all logs private. Build each revision in its own directory
 with matching Release options, selected Unicorn and FEX archives and the

@@ -41,7 +41,8 @@ def score(report, log, returncode, *, warmup=False):
             min(probes, charges, fex, ticks) < 0):
         raise ValueError("invalid native execution evidence")
     return dict(command_words=report["command_words"], entries=entries, blocks=blocks,
-                fex_retired=fex, observed_packets=1, retired_submissions=0, rendered_frames=0)
+                fex_retired=fex, observed_packets=1, retired_submissions=0, rendered_frames=0,
+                presented_frames=0, gpu_ms=None, presentation_fps=None)
 
 
 def summary(rows):
@@ -149,7 +150,8 @@ def validate_series(series):
         for row in [series["warmup"][i], *rows]:
             if ("error" in row or row["exit_code"] or row["peers"] or
                     row["reason"] != "submission_ready" or row["observed_packets"] != 1 or
-                    row["retired_submissions"] or row["rendered_frames"] or
+                    row["retired_submissions"] or row["rendered_frames"] or row["presented_frames"] or
+                    row["gpu_ms"] is not None or row["presentation_fps"] is not None or
                     row["command_words"] != rows[0]["command_words"] or
                     min(row["entries"], row["blocks"], row["command_words"], row["elapsed_ms"]) <= 0 or
                     row["fex_retired"] < 0):
