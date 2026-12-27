@@ -92,6 +92,19 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
     auto overlaps = [](Address a, size_t n, Address b, size_t m) {
         return a < b ? b-a < n : a-b < m;
     };
+    // An allocation callback may close the DCB between ZPASS_DONE and
+    // RELEASE_MEM. Only the first packet of its verified successor can
+    // complete that query. Never publish a half-validated query.
+    std::optional<IndexedOcclusionQuery> pending_query;
+    auto complete_query = [&](IndexedOcclusionQuery q, std::span<const Word> r, size_t at) {
+        const Address label = q.address + 256;
+        if (r.size() < 8 || r[0] != 0xc0064900 || r[1] != 0x06200514 || r[2] != 0x40000000 ||
+            r[3] != Word(label) || r[4] != Word(label >> 32) || r[7])
+            throw Error{"unsupported_indexed_occlusion",q.offset};
+        q.release_offset = at;
+        q.release_value = r[5] | (uint64_t(r[6]) << 32);
+        plan.queries.push_back(q);
+    };
     auto words = input.words;
     for (;;) {
         if (!base || base % 4 || words.empty() || words.size() > max_submission_words-total ||
@@ -103,6 +116,11 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 throw Error{"indexed_segment_alias",total,base,words.size_bytes()};
         auto& segment = plan.segments.emplace_back(IndexedSegment{base,total,{},words.size(),words.size()});
         size_t start = 0;
+        if (pending_query) {
+            complete_query(*pending_query,words,total);
+            pending_query.reset();
+            start = 8;
+        }
         auto flush = [&](size_t end) {
             if (start == end) return;
             auto part = words.subspan(start,end-start);
@@ -136,7 +154,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             }
         };
         std::optional<ConditionalIndirect> next;
-        for (size_t i = 0; i < words.size();) {
+        for (size_t i = start; i < words.size();) {
             const auto h = words[i];
             const size_t n = h == 0x80000000 ? 1 : 2+((h>>16)&0x3fff);
             if (n > words.size()-i) throw Error{"truncated_packet",total+i};
@@ -186,11 +204,13 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 if (!draw) throw invalid;
                 const auto end = event(draw->next_offset,address+8);
                 const auto release = registers_end(end);
-                if (words.size()-release < 8) throw invalid;
-                const auto r = words.subspan(release,8);
-                if (r[0] != 0xc0064900 || r[1] != 0x06200514 || r[2] != 0x40000000 ||
-                    r[3] != Word(address+256) || r[4] != Word((address+256)>>32) || r[7])
-                    throw invalid;
+                const auto rest = words.subspan(release);
+                const auto continuation = decode_conditional_indirect(rest);
+                const IndexedOcclusionQuery query{address,total+i,total+draw->draw_offset,0,0};
+                if (continuation && rest.front() == 0xc00c3f00 && continuation->words)
+                    pending_query = query;
+                else
+                    complete_query(query,rest,total+release);
                 flush(i);
                 start = begin;
                 auto& steps = segment.queue.steps;
@@ -202,8 +222,10 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 auto* step = std::get_if<IndexedDrawStep>(&steps.back());
                 if (!step || step->indices.draw_offset != draw->draw_offset) throw invalid;
                 step->occlusion_address = address;
-                plan.queries.push_back({address,total+i,total+draw->draw_offset,total+release,
-                                        r[5] | (uint64_t(r[6]) << 32)});
+                if (pending_query) {
+                    next = continuation;
+                    break;
+                }
                 start = i = release+8;
                 continue;
             }
