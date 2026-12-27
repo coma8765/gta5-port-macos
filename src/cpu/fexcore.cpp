@@ -2126,7 +2126,10 @@ bool FexExecutor::service_bank(uint64_t rip, uint64_t epoch, ServiceBank& bank) 
 #endif
 
 #ifdef PS5_ARM_WORKER_SHADOW
-bool FexExecutor::worker_bank(uc_engine* uc, arm_native::WorkerBank& bank, bool& pending) const {
+bool FexExecutor::worker_pending() const { return impl->pending; }
+
+bool FexExecutor::worker_bank(uc_engine* uc, arm_native::WorkerBank& bank,
+                              arm_native::WorkerShadowStats& stats) const {
     // Read only register storage. Do not use transfer() or materialize(),
     // which would mutate residency, counters and the next dispatch.
     constexpr int gpr[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
@@ -2144,10 +2147,11 @@ bool FexExecutor::worker_bank(uc_engine* uc, arm_native::WorkerBank& bank, bool&
     }
     if (uc_reg_read_batch(uc, ids, values, 37) != UC_ERR_OK) return false;
     const auto& x = *impl;
-    pending = x.pending;
-    if (pending) {
-        // The checked context already owns RIP, RSP, flags and MXCSR.
+    if (x.pending) {
+        // Compare duplicate slots before overlaying the FEX-owned writes.
         const auto& state = x.thread->CurrentFrame->State;
+        stats.check_pending(bank, state.gregs[4], x.live_vectors, x.dirty_vectors,
+                            state.xmm.sse.data, state.avx_high);
         for (unsigned i = 0; i < 16; ++i) {
             if (i != 4) bank.gpr[i] = state.gregs[i];
             if (!(x.dirty_vectors & (1u << i))) continue;

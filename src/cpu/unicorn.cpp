@@ -1731,11 +1731,12 @@ public:
 #endif
         load_context(context);
 #ifdef PS5_ARM_WORKER_SHADOW
-        if (resume_shadow) {
+        // A paused setter invalidates the prior snapshot, but the active
+        // checked and lazy banks must still agree on their common slots.
+        if (resume_shadow || (worker_bank && executor->worker_pending())) {
             arm_native::WorkerBank current;
-            bool pending{};
-            if (!executor->worker_bank(engine.get(), current, pending)) ++shadow_stats.unavailable;
-            else {
+            if (!executor->worker_bank(engine.get(), current, shadow_stats)) ++shadow_stats.unavailable;
+            else if (resume_shadow) {
                 ++shadow_stats.resumes;
                 shadow_stats.restores += restoring;
                 shadow_stats.mismatches += current != *worker_bank;
@@ -2096,13 +2097,12 @@ protected:
         if (shadow_enabled && thread < threads.size()) threads[thread].shadow_valid = false;
     }
     void save_shadow(unsigned thread, const Registers& result) {
-        bool pending{};
-        if (!executor->worker_bank(engine.get(), *worker_bank, pending)) {
+        if (!executor->worker_bank(engine.get(), *worker_bank, shadow_stats)) {
             ++shadow_stats.unavailable;
             return;
         }
         ++shadow_stats.snapshots;
-        shadow_stats.pending += pending;
+        shadow_stats.pending += executor->worker_pending();
         shadow_stats.mismatches += !worker_bank->matches(result);
         threads[thread].shadow_valid = true;
     }
@@ -2524,6 +2524,10 @@ public:
     }
     ~FexEngine() override {
 #ifdef PS5_ARM_WORKER_SHADOW
+        if (shadow_enabled) std::fprintf(stderr,
+            "ARM_WORKER_COHERENCE checks=%llu vectors=%llu rsp_mismatches=%llu vector_mismatches=%llu\n",
+            shadow_stats.pending_checks, shadow_stats.clean_vectors, shadow_stats.rsp_mismatches,
+            shadow_stats.vector_mismatches);
         if (shadow_enabled) std::fprintf(stderr,
             "ARM_WORKER_SHADOW snapshots=%llu resumes=%llu restores=%llu pending=%llu unavailable=%llu mismatches=%llu\n",
             shadow_stats.snapshots, shadow_stats.resumes, shadow_stats.restores, shadow_stats.pending,

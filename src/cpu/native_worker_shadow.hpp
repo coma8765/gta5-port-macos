@@ -22,6 +22,25 @@ struct WorkerBank {
 
 struct WorkerShadowStats {
     uint64_t snapshots{}, resumes{}, restores{}, pending{}, unavailable{}, mismatches{};
+    uint64_t pending_checks{}, clean_vectors{}, rsp_mismatches{}, vector_mismatches{};
+
+    // The next lazy dispatch reuses RSP and all live vector slots. Dirty
+    // values belong to FEX alone. Unloaded slots contain arbitrary bits.
+    void check_pending(const WorkerBank& checked, uint64_t rsp, uint16_t live, uint16_t dirty,
+                       const uint64_t (&low)[16][2], const uint64_t (&high)[16][2]) {
+        ++pending_checks;
+        const bool wrong_stack = checked.gpr[4] != rsp;
+        rsp_mismatches += wrong_stack;
+        const auto before = vector_mismatches;
+        for (unsigned i = 0; i < 16; ++i) {
+            if (!(live & ~dirty & (1u << i))) continue;
+            ++clean_vectors;
+            const auto& v = checked.ymm[i];
+            vector_mismatches += v[0] != low[i][0] || v[1] != low[i][1] ||
+                                 v[2] != high[i][0] || v[3] != high[i][1];
+        }
+        mismatches += wrong_stack || before != vector_mismatches;
+    }
 };
 WorkerShadowStats worker_shadow_stats(Engine&);
 }

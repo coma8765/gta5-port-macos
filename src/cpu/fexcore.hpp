@@ -35,7 +35,8 @@ public:
     void enable_scoped_ss();
     bool enable_lazy_state();
 #ifdef PS5_ARM_WORKER_SHADOW
-    bool worker_bank(uc_engine*, arm_native::WorkerBank&, bool& pending) const;
+    bool worker_pending() const;
+    bool worker_bank(uc_engine*, arm_native::WorkerBank&, arm_native::WorkerShadowStats&) const;
 #endif
 #ifdef PS5_ARM_SERVICE_PROBE
     bool resident_arm_service() const;

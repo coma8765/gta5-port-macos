@@ -221,6 +221,15 @@ can also indicate disagreement with the public registers at exit. These
 diagnostics add register reads and cannot establish concurrent execution,
 guest memory equivalence or a speedup.
 
+With pending FEX writes, `ARM_WORKER_COHERENCE` reports `checks` of the
+duplicated stack pointer and `vectors` counting clean, live YMM slots
+compared in full. Both child entry and exit qualify, even after an owner
+write broke continuity with the previous snapshot. Dirty slots belong to
+FEX and inactive slots can contain stale values. Require `rsp_mismatches`
+and `vector_mismatches` to be zero. Each pending check with any disagreement
+adds one to the shadow mismatch total, independently of the exit and resume
+checks. Zero checks give no evidence about lazy state.
+
 ### Entering services and fallback code
 
 With the ARM experiment enabled, a continuous dispatch starts with the compact guest flags. Generated blocks pass this word to one another. If only generated blocks retire, the adapter exports CF, PF, AF, ZF, SF and OF from the word and preserves the other guest flags. Before the first handoff to checked code it materializes the FEX state. FEX then owns the arithmetic flags for the remainder of that dispatch, including retries. A failed attempt that retires nothing does not publish its speculative changes.
