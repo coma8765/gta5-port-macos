@@ -40,8 +40,20 @@ class ScopedWaveImage {
         return (z/16)*slice + (y/(128/pixel))*pitch + (x/32)*65536 + within;
     }
 
+    // SW_4KB_S, TextureSwizzleEquations.hpp equation 0x105. Within
+    // each block the low three coordinate bits interleave X,Z,Y.
+    // Four-byte elements put X0,Y0 below Z0 and shift the Y stream up
+    // one coordinate bit. This mode has no pipe/bank XOR field.
+    size_t standard4k_offset(W x, W y, W z) const {
+        auto spread = [](W a) { return (a&1) | ((a&2)<<2) | ((a&4)<<4); };
+        const W xy = pixel == 8 ? (spread(x)<<3) | (spread(y)<<5)
+                                : ((x&1)<<2) | ((y&1)<<3) | (spread(x&6)<<3) | (spread(y>>1)<<5);
+        return (z/8)*slice + (y/(64/pixel))*pitch + (x/8)*4096 + (xy | (spread(z)<<4));
+    }
+
     size_t offset(W x, W y, W z) const {
         if (!tile) return z*slice + y*pitch + x*pixel;
+        if (tile == 5) return standard4k_offset(x,y,z);
         if (tile != 0x1b) return thick_offset(x,y,z);
         // R64KBX volumes use a stack of thin layers. Equation 27 adds
         // reversed slice bits to address bits 8..11. Eight-byte texels
@@ -140,6 +152,14 @@ public:
             pitch = (row+255) & ~size_t{255};
             slice = pitch*height;
             bytes = slice*depth;
+        } else if (tile == 5) {
+            // TextureTiling.cpp ThickBlockExtent and ComputeThickLayout.
+            // Blocks are 8x16x8 at 32 bpp and 8x8x8 at 64 bpp.
+            require(store);
+            const W bh = 64/pixel;
+            pitch = size_t((width+7)/8)*4096;
+            slice = pitch*((height+bh-1)/bh);
+            bytes = slice*((depth+7)/8);
         } else {
             require((store || !d[4]) && (tile == 0x1b || (store && (tile == 0x19 || tile == 0x1a))));
             pipe_xor = W(address & 65535);

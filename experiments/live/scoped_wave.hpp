@@ -3,6 +3,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -348,6 +349,26 @@ public:
                         out[k] = flush(std::bit_cast<Word>(value));
                     }
                 };
+                auto transcendental = [&](auto fn) {
+                    // Test the source before modifying a possibly aliased register.
+                    constexpr unsigned block = 8;
+                    const bool repeats = a[0] == a[block] &&
+                        !std::memcmp(a.data(),a.data()+block,(lanes-block)*sizeof(Word));
+                    auto evaluate = [&](Word bits) { return flush(std::bit_cast<Word>(fn(fp(bits)))); };
+                    if (repeats) {
+                        for (unsigned k = 0; k < block; ++k) out[k] = evaluate(a[k]);
+                        for (unsigned k = block; k < lanes; k += block)
+                            std::copy_n(out.begin(),block,out.begin()+k);
+                    } else if (a[0] == a[1]) {
+                        for (unsigned k = 0; k < lanes; k += block) {
+                            if (!std::memcmp(a.data()+k,a.data()+k+1,(block-1)*sizeof(Word)))
+                                std::fill_n(out.begin()+k,block,evaluate(a[k]));
+                            else for (unsigned n = k; n < k+block; ++n) out[n] = evaluate(a[n]);
+                        }
+                    } else {
+                        for (unsigned k = 0; k < lanes; ++k) out[k] = evaluate(a[k]);
+                    }
+                };
                 switch (i.op) {
                 case move: out = a; break;
                 case convert:
@@ -369,8 +390,8 @@ public:
                 case multiply: arithmetic([](float x,float y,unsigned) { return x*y; }); break;
                 case minimum: arithmetic([](float x,float y,unsigned) { return std::fmin(x,y); }); break;
                 case maximum: arithmetic([](float x,float y,unsigned) { return std::fmax(x,y); }); break;
-                case logarithm: arithmetic([](float x,float,unsigned) { return std::log2(x); }); break;
-                case exponential: arithmetic([](float x,float,unsigned) { return std::exp2(x); }); break;
+                case logarithm: transcendental([](float x) { return std::log2(x); }); break;
+                case exponential: transcendental([](float x) { return std::exp2(x); }); break;
                 case reciprocal: arithmetic([](float x,float,unsigned) { return 1.f/x; }); break;
                 case rsqrt: arithmetic([](float x,float,unsigned) { return 1.f/std::sqrt(x); }); break;
                 case mad: case fused: case median: {
