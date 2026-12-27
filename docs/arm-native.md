@@ -2,6 +2,8 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
+See the [single runtime preset and gameplay budgets](arm-runtime.md) for the opt-in host worker, memory and deadline policies.
+
 ## Build and run
 
 Use only authorized input and a trusted compiler. The generated header is C++ source. It contains private instruction bytes, as do the resulting objects and executable. Keep the profile, header, build directory, plans and logs outside the repository. Never use a header supplied by an untrusted source.
@@ -24,7 +26,7 @@ cmake --build "$BUILD" --target ps5_live
 
    To experiment with less startup compilation, add `--warm-fallback-only` alongside `--warm-sites`. After selecting the usual tail, the generator drops exact PCs in the final native dispatch table, including interior resume entries. It keeps all other hints in order without backfilling. An empty result omits the embedded list. A separately supplied checked plan still applies. This option defaults off and changes only the header's hints. A native entry can still decline execution and require on-demand FEX compilation. Compare first-frame preparation and compilation, later frame peaks, dispatch counts and guest results with the original header.
 
-   If the filtered list is empty and there is no `PS5_FEX_CHECKED_PLAN`, the usual no-hints path emits neither `ARM_OFFLINE` nor `ARM_WARM`. The runtime criteria checker requires `ARM_WARM` and reports the evidence as unverified. A missing record cannot establish zero preparation time.
+   If the filtered list is empty and there is no `PS5_FEX_CHECKED_PLAN`, the default no-hints path emits neither `ARM_OFFLINE` nor `ARM_WARM`. The runtime criteria checker requires `ARM_WARM` and reports the evidence as unverified. A missing record cannot establish zero preparation time. With the runtime preset, the first live image check is timed even when there are no hints.
 
 The compiler ranks profile shapes by retired instructions. It also accepts `--raw PATH --base ADDRESS` for one executable range. It rejects contradictory bytes and overlapping supported instructions. The profile helps select code and cannot grant permission to execute it. After each code generation change the dispatcher compares all compiled spans with immutable guest text. A mismatch disables the entire program until revalidation. Unsupported operations, missing blocks, declined guards and short budgets without an interior entry resume checked execution.
 
