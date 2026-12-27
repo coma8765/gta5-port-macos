@@ -67,8 +67,13 @@ inline std::optional<ScopedChainCompute> prepare_chain_compute(cpu::Engine& engi
         // Only compute registers. An unmodelled write to graphics state
         // cannot be discarded. Whole-resource kernels start at group zero.
         auto setup = [&](uint32_t reg, uint32_t value) {
+            // AnyPS5 Command/src/Memset.cpp emits a shader checksum,
+            // RSRC3 without shared VGPRs and full thread masks. A partial
+            // mask or shared register allocation needs a different executor.
             require((reg >= 0x204 && reg <= 0x206 && !value) || (reg >= 0x207 && reg <= 0x209) ||
                     reg == 0x20c || reg == 0x20d || reg == 0x212 || reg == 0x213 ||
+                    ((reg == 0x216 || reg == 0x217) && value == UINT32_MAX) ||
+                    (reg == 0x228 && !value) || reg == 0x22a ||
                     (reg >= 0x240 && reg < 0x250));
         };
         for (size_t i = first; i < at;) {
@@ -76,7 +81,7 @@ inline std::optional<ScopedChainCompute> prepare_chain_compute(cpu::Engine& engi
             const auto packet = words.subspan(i, n);
             if (packet[0] == 0xc0036300) {
                 const auto address = packet[1] | (uint64_t(packet[2]) << 32);
-                const auto bytes = scoped_input(plan.capture, address, size_t(packet[4]) * 8);
+                const auto bytes = scoped_chain_table(plan.capture, address, size_t(packet[4]) * 8);
                 for (size_t j = 0; j < bytes.size(); j += 8) {
                     std::array<uint32_t, 2> pair;
                     std::memcpy(pair.data(), bytes.data() + j, 8);

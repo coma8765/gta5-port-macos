@@ -250,7 +250,8 @@ public:
     // pair, including HI flags, before consulting guest memory. The caller
     // snapshots the code itself while the same submission remains paused.
     std::optional<Shader::Program> verified_program(cpu::GuestMemory& memory, Shader::ProgramPair pair,
-                                                     auto&& owned, const char** failure = nullptr) const {
+                                                     auto&& owned, const char** failure = nullptr,
+                                                     std::vector<uint8_t>* verified_header = nullptr) const {
         if (failure) *failure = nullptr;
         auto reject = [&](const char* reason) {
             if (failure) *failure = reason;
@@ -271,7 +272,8 @@ public:
         if (memory.read(match->record.header, current) != cpu::CopyResult::ok)
             return reject("unreadable_shader_header");
         if (current != match->image) return reject("changed_shader_header");
-        return Shader::Program{match->record, {current.size(), match->code_size}};
+        if (verified_header) *verified_header = std::move(current);
+        return Shader::Program{match->record, {match->image.size(), match->code_size}};
     }
 
     uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,

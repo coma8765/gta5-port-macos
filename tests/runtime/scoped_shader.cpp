@@ -765,6 +765,49 @@ void protected_compute_image(cpu::Engine& engine) {
     check(!duplicates.create(engine.memory(),output,meta + 512,program,owned), "duplicate program fixture");
     rejection(duplicates,owned,"reason=ambiguous_program_pair");
     check(save() && !unlink(path), "verified indirect compute capture");
+    // A compute program may point its indirect SH packet at the registered
+    // header itself. The private probe must still consult the complete image.
+    constexpr uint64_t nested = table + 512;
+    auto embedded = pristine;
+    put(embedded,32,112ull); // relative displacement to the SH array at +144
+    embedded[92] = 10;
+    const std::array<uint32_t,20> pairs{0x20c,0,0x20d,0x12340000,
+        0x207,8,0x208,8,0x209,1,0x212,0x11223344,0x213,0xb88,0x204,0,0x205,0,0x206,0};
+    std::memcpy(embedded.data()+144,pairs.data(),sizeof(pairs));
+    engine.write(nested,embedded);
+    services::ScopedShader nested_registry;
+    check(!nested_registry.create(engine.memory(),output,nested,program,owned), "embedded SH registration");
+    submission.commands.words[1] = nested + 144;
+    submission.commands.words[4] = 10;
+    check(dump_scoped_compute_isa(engine,mappings,nested_registry,slot,submission,owned,path),
+          "verified embedded compute capture");
+    {
+        std::ifstream file(path);
+        std::string text{std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
+        check(text.find("\nsh 0000020c ") != text.npos &&
+              text.find(" 00000213 00000b88 ") != text.npos, "embedded SH control records");
+    }
+    check(!unlink(path), "remove embedded compute capture");
+    for (uint32_t other : {0xc0039f00u, 0xc0036400u}) {
+        for (bool sh_first : {false, true}) {
+            auto mixed = [&](uint32_t at, uint32_t count, const auto& registry) {
+                auto candidate = submission;
+                constexpr uint32_t sh = 0xc0036300;
+                candidate.commands.words = {sh_first ? sh : other, at, 0, 0x80000000, count,
+                                            sh_first ? other : sh, at, 0, 0x80000000, count};
+                runtime::live_profile::capture_scoped_state(engine,mappings,registry,slot,candidate,owned);
+                return candidate.resources;
+            };
+            const auto shared = mixed(table,7,shaders);
+            check(std::ranges::count_if(shared, [](const auto& r) {
+                return r.address == table && r.bytes.size() == sizeof(registers);
+            }) == 1, "standalone register table reused across packet kinds");
+            bool rejected = false;
+            try { mixed(nested + 144,10,nested_registry); }
+            catch (const gpu::Error& e) { rejected = std::string_view(e.reason) == "overlapping_submission_buffers"; }
+            check(rejected, "non-SH packet sharing embedded table");
+        }
+    }
     submission = original;
     check(save() && !save() && submission == original, "exclusive immutable diagnostic");
     struct stat info{};
