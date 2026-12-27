@@ -232,15 +232,17 @@ checks and cache prepared register pairs for one immutable submission.
 The indexed renderer verifies both stages against paused memory and
 checks the current stream, matrix, controls, texture and mask on each draw.
 
-The stage cache starts with translations for affine vertices, modulation
-and three masks. The masks use 512×512 and 512×256 images with ten mip
-levels or a 128×128 palette image with eight levels. On a cache miss,
-the decoder accepts a clip-space vertex program with two independent
-indexed fetches and a sampled fragment program with interpolated tint,
-a single clamped texel and a compressed RGBA export. Other instruction
-sequences require additional lowering. A descriptor alone cannot select
-a shader. Unsupported instructions or bindings stop the submission
-before it publishes writes.
+The indexed stage caches start empty. The vertex decoder checks either
+two clip-space fetches from an immediate descriptor or four metadata-driven
+fetches, an affine transform and linearized tint. The latter uses the common
+stream selected by the current four attribute records. Fragment validation
+tracks the sample and interpolated channels through the control branches,
+mask equations and packed RGBA export. It also accepts the simpler
+interpolated product for a single clamped texel. Only validated stage
+results are reused. The mask variants require 512×512 or 512×256 images
+with ten mip levels or a 128×128 palette image with eight levels.
+Unsupported instructions or bindings stop the submission before it
+publishes writes.
 
 Large scoped CPU copies may span adjacent direct mappings. Each operand
 must stay within one reservation and be mapped throughout. The CPU reads

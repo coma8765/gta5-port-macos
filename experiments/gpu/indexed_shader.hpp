@@ -2,6 +2,8 @@
 
 #include "gpu/shader/interpolation.hpp"
 #include "scoped_indexed.hpp"
+#include "indexed_affine.hpp"
+#include "indexed_fragment.hpp"
 
 #include <cstring>
 
@@ -19,10 +21,7 @@ inline Word decode_indexed_vertex(std::span<const Word> words) try {
         if (next() != value) throw Error{reason, pc-1};
     };
     // Reserve waves, export primitive indices, then switch EXEC to vertices.
-    constexpr Word allocation[]{
-        0x93ebff03, 0x00080008, 0x8f6a8c6b, 0x8700ff03, 0xff, 0x887c6a00,
-        0xbf900009, 0x81ea6bc0, 0x90fe6ac1, 0xf8000941, 0, 0x81ea00c0, 0xbf8cff0f, 0x90fe6ac1};
-    for (Word op : allocation) expect(op, "invalid_indexed_vertex_allocation");
+    for (Word op : indexed_vertex_allocation) expect(op, "invalid_indexed_vertex_allocation");
     expect(0xf4080406, "unsupported_indexed_vertex_descriptor");
     const auto offset = next();
     if ((offset & ~0x1f0u) != 0xfa000000)
@@ -58,21 +57,48 @@ inline Word decode_indexed_vertex(std::span<const Word> words) try {
     throw;
 }
 
-struct IndexedProgram {
-    IndexedVariant variant;
-    std::optional<Word> stream{};
+// An affine fetch reads the low five bits of the four attribute words.
+// resolve_indexed_attributes has already required one common stream and
+// validated its descriptor. Never cache that per-draw selection.
+struct IndexedVertex {
+    bool clip_space;
+    Word descriptor;
+    bool accepts_stream(Word id) const {
+        return id < 32 && (!clip_space || descriptor == id);
+    }
 };
 
-// Both supported schedules end within 32 words. Do not scan through
-// literals looking for S_ENDPGM or interpret following allocation metadata.
+inline IndexedVertex decode_indexed_fetch(std::span<const Word> words) {
+    if (!words.empty() && words.front() == 0xbfa00003) {
+        validate_indexed_affine(words);
+        return {false, 0};
+    }
+    return {true, decode_indexed_vertex(words)};
+}
+
+struct IndexedProgram {
+    IndexedVariant variant;
+    IndexedVertex vertex;
+};
+
+// Bound decoding independently of allocation padding. Only instruction
+// boundaries can terminate a stage, never a literal matching S_ENDPGM.
 inline std::vector<Word> indexed_words(std::span<const uint8_t> bytes, const char* stage) {
     if (bytes.empty() || bytes.size() % 4) throw Error{"invalid_indexed_code", bytes.size()/4, 0, 0, stage};
-    std::vector<Word> words(std::min<size_t>(32, bytes.size()/4));
+    std::vector<Word> words(std::min<size_t>(256, bytes.size()/4));
     std::memcpy(words.data(), bytes.data(), words.size()*4);
     return words;
 }
 
 inline IndexedVariant decode_indexed_fragment(std::span<const Word> words) {
+    if (words.size() >= 3 && (words[2] >> 24) == 0xf4) {
+        try {
+            return indexed_fragment::Decoder(words).decode();
+        } catch (Error& e) {
+            e.at_word("fragment",words);
+            throw;
+        }
+    }
     const auto pixel = decode_interpolation(words.first(std::min<size_t>(29, words.size())));
     if (pixel.m0_sgpr() != 16 || pixel.resource_sgpr() != 0 || pixel.sampler_sgpr() != 8)
         throw Error{"unsupported_indexed_fragment_binding", pixel.sample_offset(), 0, 0, "fragment"};
