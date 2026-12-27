@@ -93,8 +93,8 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
         return a < b ? b-a < n : a-b < m;
     };
     // An allocation callback may close the DCB between ZPASS_DONE and
-    // RELEASE_MEM. Only the first packet of its verified successor can
-    // complete that query. Never publish a half-validated query.
+    // RELEASE_MEM. A verified successor may restore register state
+    // before completing that query. Never publish a half-validated query.
     std::optional<IndexedOcclusionQuery> pending_query;
     auto complete_query = [&](IndexedOcclusionQuery q, std::span<const Word> r, size_t at) {
         const Address label = q.address + 256;
@@ -116,11 +116,6 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 throw Error{"indexed_segment_alias",total,base,words.size_bytes()};
         auto& segment = plan.segments.emplace_back(IndexedSegment{base,total,{},words.size(),words.size()});
         size_t start = 0;
-        if (pending_query) {
-            complete_query(*pending_query,words,total);
-            pending_query.reset();
-            start = 8;
-        }
         auto flush = [&](size_t end) {
             if (start == end) return;
             auto part = words.subspan(start,end-start);
@@ -153,6 +148,29 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 segment.queue.steps.push_back(std::move(step));
             }
         };
+        // Only locate the packet boundaries here. Both register spans
+        // still go through the normal reducer and table accounting.
+        auto registers_end = [&](size_t at, Error invalid) {
+            while (at < words.size()) {
+                const Word header = words[at];
+                if (header != 0xc0039f00 && header != 0xc0036300 &&
+                    header != 0xc0036400 && (header & 0xc000ffffu) != 0xc0007600)
+                    break;
+                const size_t length = 2+((header>>16)&0x3fff);
+                if (length > words.size()-at) throw invalid;
+                at += length;
+            }
+            return at;
+        };
+        if (pending_query) {
+            const size_t release = registers_end(0,{"unsupported_indexed_occlusion",pending_query->offset});
+            flush(release);
+            if (!segment.queue.steps.empty())
+                throw Error{"unsupported_indexed_occlusion",pending_query->offset};
+            complete_query(*pending_query,words.subspan(release),total+release);
+            pending_query.reset();
+            start = release+8;
+        }
         std::optional<ConditionalIndirect> next;
         for (size_t i = start; i < words.size();) {
             const auto h = words[i];
@@ -185,25 +203,11 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                         words[at+3] != Word(slot >> 32)) throw invalid;
                     return at+4;
                 };
-                // Only locate the packet boundaries here. Both register spans
-                // still go through the normal reducer and table accounting.
-                auto registers_end = [&](size_t at) {
-                    while (at < words.size()) {
-                        const Word header = words[at];
-                        if (header != 0xc0039f00 && header != 0xc0036300 &&
-                            header != 0xc0036400 && (header & 0xc000ffffu) != 0xc0007600)
-                            break;
-                        const size_t length = 2+((header>>16)&0x3fff);
-                        if (length > words.size()-at) throw invalid;
-                        at += length;
-                    }
-                    return at;
-                };
                 const auto begin = event(i+68,address);
-                const auto draw = decode_indexed_packet(words,registers_end(begin));
+                const auto draw = decode_indexed_packet(words,registers_end(begin,invalid));
                 if (!draw) throw invalid;
                 const auto end = event(draw->next_offset,address+8);
-                const auto release = registers_end(end);
+                const auto release = registers_end(end,invalid);
                 const auto rest = words.subspan(release);
                 const auto continuation = decode_conditional_indirect(rest);
                 const IndexedOcclusionQuery query{address,total+i,total+draw->draw_offset,0,0};
