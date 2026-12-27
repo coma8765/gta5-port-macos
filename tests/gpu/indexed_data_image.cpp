@@ -87,6 +87,70 @@ void r16_mip_views() {
     reject("buffer_overflow",[&]{ indexed_r16_mip((Address{1}<<48)-65536,10); });
 }
 
+void r16_nested_mips() {
+    constexpr Descriptor raw{0x12000000,0xc0d00000,0xffc0ff,0x90900204,0,0x700090,0,0};
+    constexpr Address address = 0x1200000000ull;
+    constexpr size_t bytes = 43*65536;
+    auto chain = raw;
+    chain[3] = 0x90990204;
+    const auto layout = indexed_r16_chain(chain);
+    check(layout.address == address && layout.level == 0 && layout.width == 1024 &&
+          layout.height == 1024 && layout.bytes == bytes && layout.offset(1023,1023) == bytes-2);
+    // The smaller allocation is the exact prefix of the existing 2048 layout.
+    // Compare every cell and the corners of sub-cell levels in the shared tail.
+    for (Word level=0; level<=9; ++level) {
+        auto d = raw;
+        d[3] |= level*0x11000;
+        const auto selected = indexed_r16_mip(d);
+        const auto sibling = indexed_r16_mip(address,level,layout.bytes);
+        const auto nested = indexed_r16_mip(address,level+1);
+        const Word side = 1024u >> level;
+        check(selected.address == address && selected.bytes == bytes && selected.level == level &&
+              selected.width == side && selected.height == side && sibling.width == side &&
+              sibling.height == side && sibling.level == level && sibling.bytes == bytes);
+        for (Word y=0; y<side; y+=8)
+            for (Word x=0; x<side; x+=8) {
+                const auto offset = nested.offset(x,y);
+                check(offset < bytes && selected.offset(x,y) == offset && sibling.offset(x,y) == offset);
+            }
+        check(selected.offset(side-1,side-1) == nested.offset(side-1,side-1));
+        reject("invalid_indexed_r16_mip_coordinates",[&]{ selected.offset(side,0); });
+    }
+    reject("unsupported_indexed_r16_mip",[&]{ indexed_r16_mip(chain); });
+    reject("unsupported_indexed_r16_chain",[&]{ indexed_r16_chain(raw); });
+    // Mark only level 8 in the shared tail, checking both adjacent levels
+    // and the padding against independent byte positions.
+    std::vector<uint8_t> tail(65536,0xa5);
+    const auto selected = indexed_r16_mip(address,8,bytes);
+    for (Word y=0; y<4; ++y)
+        for (Word x=0; x<4; ++x) {
+            const auto offset = selected.offset(x,y);
+            check(offset == 0x600+y*16+x*2);
+            tail.at(offset) = tail.at(offset+1) = 0x44;
+        }
+    check(std::ranges::count(tail,0xa5) == 65536-32);
+    for (Word level : {7u,9u}) {
+        const auto adjacent = indexed_r16_mip(address,level,bytes);
+        for (Word y=0; y<adjacent.height; ++y)
+            for (Word x=0; x<adjacent.width; ++x) {
+                const auto offset = adjacent.offset(x,y);
+                check(tail.at(offset) == 0xa5 && tail.at(offset+1) == 0xa5);
+            }
+    }
+    reject("invalid_indexed_r16_mip",[&]{ indexed_r16_mip(address,10,bytes); });
+    reject("invalid_indexed_r16_mip",[&]{ indexed_r16_mip(address,0,bytes-65536); });
+    for (auto [i,value] : std::array<std::pair<Word,Word>,4>{{
+             {2,0x1ffc1ff},{2,0xffc1ff},{5,0x7000a0},{5,0x700080}}}) {
+        auto bad = raw;
+        bad[i] = value;
+        reject("unsupported_indexed_r16_mip",[&]{ indexed_r16_mip(bad); });
+        bad[3] = chain[3];
+        reject("unsupported_indexed_r16_chain",[&]{ indexed_r16_chain(bad); });
+    }
+    chain[3] = 0x909a0204;
+    reject("unsupported_indexed_r16_chain",[&]{ indexed_r16_chain(chain); });
+}
+
 void small_r8() {
     // Include partial right/bottom tiles and a 4 KiB (but not 64 KiB) base.
     constexpr Word w = 131, h = 71;
@@ -204,6 +268,7 @@ void exercise(Descriptor d, IndexedDataFormat format, Word pixel, size_t size) {
 
 int main() {
     r16_mip_views();
+    r16_nested_mips();
     small_r8();
     alpha_r8();
     const auto half = image(257,129,7,0x90900204);

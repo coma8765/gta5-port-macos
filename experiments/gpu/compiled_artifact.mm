@@ -3268,18 +3268,18 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
             std::memcpy(texels.data()+slice*4,data.data()+slice*256,4);
         return sampled(MTLPixelFormatBGRA8Unorm,1,1,6,4,4,texels);
     }
-    if (d[3] == 0x909a0204) {
+    if (indexed_r16_chain_control(d[3])) {
         const auto chain = indexed_r16_chain(d);
         const auto raw = resource_range(chain.address,chain.bytes,memory);
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
                width:chain.width height:chain.height mipmapped:YES];
         desc.storageMode = MTLStorageModeShared;
         desc.usage = MTLTextureUsageShaderRead;
-        desc.mipmapLevelCount = indexed_r16_detail::positions.size();
+        desc.mipmapLevelCount = std::bit_width(chain.width)-1;
         auto texture = [device newTextureWithDescriptor:desc];
         if (!texture) fail("indexed_texture_allocation");
         for (Word i=0; i<desc.mipmapLevelCount; ++i) {
-            const auto mip = indexed_r16_mip(chain.address,i);
+            const auto mip = indexed_r16_mip(chain.address,i,chain.bytes);
             std::vector<uint8_t> pixels(size_t(mip.width)*mip.height*2);
             for (Word y=0; y<mip.height; ++y)
                 for (Word x=0; x<mip.width; ++x)

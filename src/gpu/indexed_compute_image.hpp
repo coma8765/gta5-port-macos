@@ -216,7 +216,7 @@ inline size_t linear_size(const IndexedComputeImage& image) {
             image.keys.address || image.range.address%65536 || image.range.bytes != padded)
             throw Error{"invalid_indexed_compute_texture_extent",0};
     } else if (image.layout == Layout::tiled_r16_mip) {
-        const auto v = indexed_r16_mip(image.range.address,image.level);
+        const auto v = indexed_r16_mip(image.range.address,image.level,image.range.bytes);
         if (image.volume || image.depth != 1 || image.texel_bytes != 2 || image.keys.bytes ||
             image.keys.address || v.width != image.width || v.height != image.height ||
             v.bytes != image.range.bytes)

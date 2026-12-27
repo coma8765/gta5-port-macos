@@ -1577,6 +1577,21 @@ int main() try {
                 }
             }
         }
+        // The smaller chain fits in the main snapshot. Its final byte
+        // precedes the sentinel marking the 2048 chain's base level.
+        {
+            constexpr size_t small = 43u << 16;
+            write(chain+small-1,uint8_t{0x67});
+            second = make({0xc0047600,8,pc>>8,0,0,12u<<1,0xc0087600,0x10,
+                           chain>>8,0xc0d00000,0xffc0ff,0x90990204,0,0x700090,0,0,
+                           0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                           0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+            auto result = capture_resources(*engine,mappings,second,registry);
+            check(result.missing.empty() && result.overflow.empty());
+            auto image = std::ranges::find(second.resources,chain,&gpu::Resource::address);
+            check(image!=second.resources.end() && image->bytes.size()==small &&
+                  image->bytes.back()==0x67);
+        }
         // R8_UNORM with 000R selectors uses one byte per texel. A
         // 1024-square view occupies sixteen standard 64 KiB tiles.
         {
