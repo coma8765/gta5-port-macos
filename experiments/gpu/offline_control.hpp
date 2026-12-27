@@ -126,11 +126,9 @@ class ControlInventory {
                 out << R"(,"handle":)" << p[1] << R"(,"slot":)" << p[2] << R"(,"mode":)" << p[3]
                     << R"(,"argument":)" << addr(4);
                 if (p[2] == UINT32_MAX) out << R"(,"blank":true)";
-                else if (display && display->handle == p[1] && p[2] < display->addresses.size()) {
-                    const auto surface = display->addresses[p[2]];
-                    const auto pitch = display->pitch ? display->pitch : display->width;
-                    const auto bytes = display->mode ? size_t(pitch)*display->height*4 :
-                                                       rgba_tiles(surface, display->width, display->height).size;
+                else if (display && display->handle == p[1] && display->contains(p[2])) {
+                    const auto surface = display->address(p[2]);
+                    const auto bytes = display->allocation_size();
                     out << R"(,"target":)" << surface << R"(,"bytes":)" << bytes
                         << R"(,"initial_backing":)" << std::boolalpha << !observe(surface, bytes).empty();
                 } else out << R"(,"reason":"missing_flip_registration")";

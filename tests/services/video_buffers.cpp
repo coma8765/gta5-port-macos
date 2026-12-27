@@ -149,7 +149,7 @@ int main() {
     const auto before = memory.bytes;
     check(apply({}) == 0 && !memory.writes && memory.bytes == before, "registration changed memory");
     const auto* group = buffers.lookup(1);
-    check(group && group->handle == 1 && group->addresses == std::array{second, first}, "wrong slots");
+    check(group && group->handle == 1 && group->addresses == std::vector{second, first}, "wrong slots");
     check(!buffers.lookup(0) && !buffers.lookup(2) && !VideoBuffers{}.lookup(1), "group escaped port");
     // Submit a full-size draw to slot zero of the actual, reverse-ordered group.
     auto capture = ordered_fixture::Frame{}.capture;
@@ -187,7 +187,7 @@ int main() {
 
     memory.bytes.fill(0xff);
     reject({}, "video_buffers_already_registered");
-    check(group->addresses == std::array{second, first} &&
+    check(group->addresses == std::vector{second, first} &&
           std::equal(group->attribute.begin(), group->attribute.end(), before.begin() + attributes),
           "descriptor lifetime");
 }

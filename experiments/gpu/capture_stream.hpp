@@ -127,11 +127,23 @@ public:
             if (fresh_graphics && capture.sequence != 1) record("fresh_graphics");
         }
         if (display) {
-            record("display " + std::to_string(display->handle) + " " +
-                   std::to_string(display->width) + " " + std::to_string(display->height) + " " +
-                   std::to_string(display->addresses[0]) + " " + std::to_string(display->addresses[1]) + " " +
-                   std::to_string(display->mode) + " " + std::to_string(display->pitch) + " " +
-                   std::to_string(display->format));
+            // Preserve the original record for legacy readers. The extended
+            // record carries an explicit base and a bounded descriptor count.
+            const bool legacy = !display->start && display->addresses.size() == 2;
+            std::string line = legacy ? "display" : "display_range";
+            auto append = [&](auto value) { line += " " + std::to_string(value); };
+            append(display->handle);
+            append(display->width);
+            append(display->height);
+            if (!legacy) {
+                append(display->start);
+                append(display->addresses.size());
+            }
+            for (auto address : display->addresses) append(address);
+            append(display->mode);
+            append(display->pitch);
+            append(display->format);
+            record(std::move(line));
         }
         ++count;
         pending = true;

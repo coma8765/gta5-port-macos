@@ -1,3 +1,4 @@
+#include "checkpoint/archive.hpp"
 #include "scoped_video.hpp"
 #include "scoped_readback.hpp"
 #include "services/video_attribute.hpp"
@@ -340,7 +341,7 @@ int main() try {
     map(size);
     check(call(group, reg) == 0);
     const auto* registered = video.registration(1);
-    check(registered && registered->addresses == std::array<uint64_t, 2>{base, base + size});
+    check(registered && registered->addresses == std::vector<uint64_t>{base, base + size});
     check(!video.registration(2) && !live::ScopedVideo{}.registration(1));
     services::ScopedDirect direct;
     check(!direct.dispatch(services::scoped_direct_nids[1], engine->memory(),
@@ -405,11 +406,11 @@ int main() try {
         *field |= 0xfedcba9800000000ULL;
     check(!small_call(group, wide));
     const auto* tiled = small.registration(handle);
-    check(tiled && tiled->addresses == std::array<uint64_t, 2>{start, start + tile});
+    check(tiled && tiled->addresses == std::vector<uint64_t>{start, start + tile});
     using Attribute = std::array<uint32_t, 20>;
     check(std::bit_cast<Attribute>(tiled->attribute) == Attribute{0, 0, 0, 8, 8, 0, 0, 0, 0, 0x80000000});
     check(video.registration(handle) == registered && registered->addresses ==
-          std::array<uint64_t, 2>{base, base + size});
+          std::vector<uint64_t>{base, base + size});
 
     // A retired blank has no displayed surface or pending buffer. Removing
     // the group preserves both the output status and the guest's mappings.
@@ -424,7 +425,7 @@ int main() try {
         check(call(unregister, {.rdi=handle, .rsi=high | index}) == invalid_value);
     reject(unregister, {.rdi=handle, .rsi=high | 4}, "invalid_video_buffer_index");
     check(video.registration(handle) == registered &&
-          registered->addresses == std::array<uint64_t, 2>{base, base + size});
+          registered->addresses == std::vector<uint64_t>{base, base + size});
     status(flip_status, blank);
     check(!call(unregister, {.rdi=high | handle, .rsi=high}));
     check(!video.registration(handle) && small.registration(handle) == tiled);
@@ -519,6 +520,96 @@ int main() try {
     blank[0] = 4;
     status(flip_status, blank);
     check(!call(unregister, {.rdi=handle}));
+
+    for (auto [first, count] : std::array<std::pair<uint32_t, uint32_t>, 6>{
+            {{0, 0}, {0, 17}, {16, 1}, {15, 2}, {UINT32_MAX, 1}, {1, UINT32_MAX}}}) {
+        auto invalid = reg;
+        invalid.rdx = first;
+        invalid.r8 = count;
+        reject(group, invalid, "unsupported_video_buffer_group");
+        check(video.pins().empty());
+    }
+    reg.rdx = 15;
+    reg.r8 = 1;
+    check(!call(group, reg));
+    check(video.validate_render_wait(*engine, mappings, handle, 15) == start);
+    reject_wait(handle, 16, "invalid_scoped_surface_flip");
+    check(!call(unregister, {.rdi=handle}));
+
+    // Guest slots 2..4 use three packed descriptors. A bad final descriptor
+    // must not leave a partial group or pin any of its predecessors.
+    reg.rdx = 2;
+    reg.r8 = 3;
+    auto triple = [&](uint64_t third) {
+        store(entries, std::array<uint64_t, 12>{start, 0, 0, 0, start + tile, 0, 0, 0, third});
+    };
+    triple(start + 2 * tile); // Only the first 16 KiB of this tile is mapped.
+    reject(group, reg, "video_buffer_unmapped");
+    check(!video.registration(handle) && video.pins().empty());
+    triple(start);
+    reject(group, reg, "overlapping_video_buffers");
+    check(!video.registration(handle) && video.pins().empty());
+    constexpr auto third = start + 3 * tile;
+    map_tile(third, tile);
+    triple(third);
+    check(!call(group, reg));
+    const auto pins = video.pins();
+    const std::array<uint64_t, 3> expected{start, start + tile, third};
+    check(pins.size() == expected.size());
+    for (uint32_t i = 0; i < expected.size(); ++i) {
+        check(pins[i].address == expected[i] && pins[i].size == tile);
+        check(video.validate_render_wait(*engine, mappings, handle, 2 + i) == expected[i]);
+    }
+    for (auto index : {0u, 1u, 5u, UINT32_MAX})
+        reject_wait(handle, index, "invalid_scoped_surface_flip");
+    status(output_status, display);
+    live::QueueCompletion triple_queue{5};
+    const Frame last_slot{uint32_t(handle), 4, high | 9};
+    video.validate_surface(*engine, mappings, handle, last_slot.index);
+    video.complete_graphics(triple_queue, last_slot, services::Counter::frequency(), [&] {
+        const auto offset = gpu::guest_surface_offset(gpu::rgba_tiles(third, 8, 8), 0, 0);
+        store(third + offset, std::array<uint8_t, 4>{11, 22, 33, 44});
+    });
+    live::output_scoped_flip(*engine, video, handle, last_slot.index, readback, true,
+        [&](uint32_t width, uint32_t height, const auto& rgba) {
+            check(width == 8 && height == 8 && rgba.size() == 8 * 8 * 4);
+            check(rgba[0] == 33 && rgba[1] == 22 && rgba[2] == 11 && rgba[3] == 44);
+            ++presentations;
+        });
+    check(presentations == 3 && video.retired_surface_sequence(4) == 5);
+    // Restore the guest slot (4), not its descriptor offset (2). A valid
+    // archive cannot grant ownership if the restored map lacks the surfaces.
+    char path[] = "scoped-video-XXXXXX";
+    const int fd = mkstemp(path);
+    check(fd >= 0 && ::close(fd) == 0 && unlink(path) == 0);
+    checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(video); });
+    live::ScopedVideo restored;
+    checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored); });
+    check(unlink(path) == 0);
+    restored.validate_checkpoint(*engine, mappings);
+    check(restored.retired_surface_sequence(4) == 5 && restored.pins().size() == 3 &&
+          restored.validate_render_wait(*engine, mappings, handle, 2) == start);
+    auto bad_restore = [&](const services::ScopedMap& map, std::string_view reason) {
+        try { restored.validate_checkpoint(*engine, map); }
+        catch (const std::runtime_error& error) {
+            check(error.what() == reason);
+            return;
+        }
+        throw std::runtime_error("accepted_invalid_video_checkpoint");
+    };
+    bad_restore({}, "unowned_scoped_surface");
+    restored.retire_validated_flip(1, 0, 0);
+    bad_restore(mappings, "invalid_video_checkpoint");
+
+    active[0] = 5;
+    active[6] = 9;
+    active[14] = 4;
+    status(flip_status, active);
+    reject_wait(handle, 4, "scoped_render_would_block");
+    check(video.validate_render_wait(*engine, mappings, handle, 2) == start);
+    check(call(unregister, {.rdi=handle}) == 0x80290009u);
+    video.retire_blank(services::Counter::frequency());
+    check(!call(unregister, {.rdi=handle}) && video.pins().empty());
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

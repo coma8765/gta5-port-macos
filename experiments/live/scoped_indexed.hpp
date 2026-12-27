@@ -62,7 +62,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
         width = attr[3];
         height = attr[4];
-        const gpu::OfflineDisplay display{plan.handle, width, height, group.addresses, attr[1], attr[5], attr[8]};
+        const gpu::OfflineDisplay display{plan.handle, width, height, group.addresses, attr[1], attr[5], attr[8], group.start};
         display.validate();
         surface = gpu::rgba_tiles(target, width, height);
         if (attr[1] || attr[8] || surface.size > (64u << 20))

@@ -177,18 +177,18 @@ struct ComputeStream {
     // A flip reads actual display memory, without implying a shader producer.
     void video(std::span<const Word> w, size_t at, bool diagnostic) {
         if (!clean_graphics || capture.queue_id != 1 || !display || w[1] != display->handle ||
-            w[2] >= display->addresses.size() || flip)
+            !display->contains(w[2]) || flip)
             throw Error{"unproven_display_state", at, 0, 0, "registration"};
         display->validate();
         if (active && w[2] == active->slot)
-            throw Error{"active_display_slot", at, display->addresses[w[2]], 0, "registration"};
+            throw Error{"active_display_slot", at, display->address(w[2]), 0, "registration"};
         if (w[0] == 0xc0021018) {
             if (waiting || w[3]) throw Error{"invalid_rendering_wait", at};
             waiting = w[2];
             return;
         }
         if (!waiting || *waiting != w[2] || w[3] != 1) throw Error{"unmatched_flip", at};
-        const auto surface = display->addresses[w[2]];
+        const auto surface = display->address(w[2]);
         const auto pitch = display->pitch ? display->pitch : display->width;
         const auto bytes = display->allocation_size();
         const auto backing = read(surface, bytes);

@@ -46,7 +46,7 @@ std::vector<Entry> journal(const fs::path& directory) {
     while (!data.empty()) {
         const auto start = bytes.size() - data.size();
         auto n = data.find('\n');
-        require(n <= 128, "truncated_capture_record");
+        require(n <= 128 + video_slot_count * 21, "truncated_capture_record");
         auto line = data.substr(0, n);
         data.remove_prefix(n + 1);
         auto field = [&] {
@@ -85,13 +85,20 @@ std::vector<Entry> journal(const fs::path& directory) {
             require(!pending, "suspend_before_retirement");
             auto queue = number();
             order.observe(queue, number());
-        } else if (kind == "display") {
+        } else if (kind == "display" || kind == "display_range") {
             require(pending && !entries.back().display && entries.back().ticks.empty(),
                     "unexpected_display_registration");
             auto& display = entries.back().display.emplace();
             display.handle = number();
             display.width = number();
             display.height = number();
+            Word count = 2;
+            if (kind == "display_range") {
+                display.start = number();
+                count = number();
+                require(valid_video_range(display.start, count), "invalid_display_registration");
+            }
+            display.addresses.resize(count);
             for (auto& address : display.addresses) address = number(uint64_t{});
             display.mode = number();
             display.pitch = number();
@@ -241,8 +248,10 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                     row << R"(,"display":{"handle":)" << d.handle << R"(,"width":)" << d.width
                         << R"(,"height":)" << d.height << R"(,"mode":)" << d.mode
                         << R"(,"pitch":)" << d.pitch << R"(,"format":)" << d.format
-                        << R"(,"addresses":[)" << d.addresses[0]
-                        << ',' << d.addresses[1] << "]}";
+                        << R"(,"start":)" << d.start << R"(,"addresses":[)";
+                    for (size_t i = 0; i < d.addresses.size(); ++i)
+                        row << (i ? "," : "") << d.addresses[i];
+                    row << "]}";
                 }
                 if (entry.queue == 1 && first_graphics) {
                     first_graphics = false;

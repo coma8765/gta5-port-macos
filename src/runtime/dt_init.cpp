@@ -1991,7 +1991,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!run(set_flip_binding, [&](const auto& args) {
                         const auto* registered = video_registration();
                         if (!agc.initialized() || args.rdi != command_buffer || !registered ||
-                            args.rsi != registered->handle || args.rdx >= registered->addresses.size() ||
+                            args.rsi != registered->handle || !registered->contains(args.rdx) ||
                             args.rcx != 1 || args.r8) throw std::runtime_error("invalid_post_suspend_flip");
                         return agc_set_flip(engine, args);
                     }, &call)) return event;

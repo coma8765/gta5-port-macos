@@ -573,7 +573,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             const auto* registration = session.video_registration();
             if (result.draw_inputs && registration) result.submission_registration = *registration;
             if (limits.observe_submission)
-                result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
+                result.notify_submission(limits, registration
+                    ? std::array{registration->address(0), registration->address(1)}
+                    : std::array<uint64_t, 2>{});
             if (dynamic_status.attempted) {
                 result.stage = "graphics_metadata";
                 result.reason = result.dynamic_frame && result.dynamic_frame->decoded

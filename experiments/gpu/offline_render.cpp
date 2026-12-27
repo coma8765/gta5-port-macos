@@ -74,13 +74,13 @@ OfflineReadback registered_batch(const SubmissionCapture& capture, const Offline
     const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
                                                       capture.commands.address, FramePolicy::generic);
     const auto slot = frame.flip.buffer;
-    if (slot >= display.addresses.size() || !frame.matches_flip_registration(display.handle, slot) ||
-        (frame.rendering_wait && frame.rendering_wait->index >= display.addresses.size()))
+    if (!display.contains(slot) || !frame.matches_flip_registration(display.handle, slot) ||
+        (frame.rendering_wait && !display.contains(frame.rendering_wait->index)))
         throw Error{"ordered_flip_registration_mismatch", frame.flip.offset, 0, 0, "registration"};
 
     // Use the same attachment history and final-writer proof as ordered
     // artifact replay. A sample, a clear or an arbitrary last draw is insufficient.
-    const metal::ReplayRegistration registration{display.handle, slot, display.addresses[slot],
+    const metal::ReplayRegistration registration{display.handle, slot, display.address(slot),
                                                   display.width, display.height, display.width * 4};
     const metal::OrderedFrameReplay plan(capture, registration,
         [&](const CommandEvent& draw, size_t, const FillBatch&, const metal::ReplayWrites&) {

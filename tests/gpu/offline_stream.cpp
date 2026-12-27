@@ -15,12 +15,17 @@ int main(int argc, char** argv) try {
     const bool blank = mode == "blank" || mode == "wrong-blank";
     const bool pair = blank || mode == "post-flip" || mode == "pair" || mode == "repeat" || mode == "changed" ||
                       mode == "active-write" || mode == "other-queue";
-    if (restored || mode == "compute" || pair) {
+    if (restored || mode == "compute" || mode == "triple" || pair) {
         using namespace fill_fixture;
         stream::Writer writer(argv[1]);
         auto c = fixture(false);
         c.sequence = restored ? 18 : 1;
-        const OfflineDisplay d{1, 129, 3, {0x200300000, 0x200400000}, 0, 0, 0};
+        OfflineDisplay d{1, 129, 3, {0x200300000, 0x200400000}, 0, 0, 0};
+        if (mode == "triple") {
+            d.start = 4;
+            d.addresses.push_back(0x200500000);
+        }
+        const Word first_slot = mode == "triple" ? 6 : 0;
         auto& w = c.commands.words;
         w.insert(w.begin(), {0xc0064900, 0x528, 0x60000000, 0x4000, 0, 0, 0, 0});
         c.resources.push_back({0x4000, std::vector<uint8_t>(8)});
@@ -33,8 +38,8 @@ int main(int argc, char** argv) try {
             Word(target), (16u << 16) | Word(target >> 32), 1, 0x4dfac,
             0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 255, 0, 0, 0x19, 0x103c0,
             0xc0031500, 3, 1, 1, 0x41,
-            0xc0021018, 1, 0, 0, 0xc004105c, 1, 0, 1, 1, 0});
-        auto tile = rgba_tiles(d.addresses[0], d.width, d.height);
+            0xc0021018, 1, first_slot, 0, 0xc004105c, 1, first_slot, 1, 1, 0});
+        auto tile = rgba_tiles(d.address(first_slot), d.width, d.height);
         std::vector<uint8_t> bgra(129*3*4);
         for (size_t i=0; i<bgra.size(); ++i) bgra[i] = uint8_t(i);
         Resource surface{tile.address, std::vector<uint8_t>(tile.size, 0xee)};

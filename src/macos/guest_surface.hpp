@@ -44,9 +44,9 @@ public:
                                 uint32_t handle, uint32_t index) {
         static_assert(tiled_frame_bytes == services::VideoBuffers::buffer_size);
         auto group = buffers.lookup(handle);
-        if (!group || index >= group->addresses.size())
+        if (!group || !group->contains(index))
             throw std::runtime_error("unregistered_video_buffer");
-        const auto address = group->addresses[index];
+        const auto address = group->address(index);
         if (!engine.gpu_readable(address, tiled_frame_bytes))
             throw std::runtime_error("unavailable_guest_surface");
         std::vector<uint8_t> snapshot(tiled_frame_bytes);

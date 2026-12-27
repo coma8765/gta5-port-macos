@@ -443,7 +443,7 @@ struct Batch4 {
                 prepare_flip(queues);
                 video.retire_blank(ticks);
             } else {
-                if (!group || b >= group->addresses.size()) return bad_index;
+                if (!group || !group->contains(b)) return bad_index;
                 video.validate_surface(engine, mappings, a, b);
                 prepare_flip(queues);
                 video.retire_validated_flip(b, r.rcx, ticks);
