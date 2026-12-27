@@ -1,6 +1,6 @@
 # Experimental native ARM64 dispatcher
 
-This is a research backend for the checked CPU runtime on Apple silicon. The opt-in path runs compiled guest blocks before entering FEX. It still uses the shared register bank, checked memory, and service scheduler. Measure actual fallback before deciding whether to enable it. An ordinary build has no generated program.
+This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
 ## Build and run
 
@@ -17,7 +17,7 @@ cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DFEX_ROOT="$FEX_ROOT" \
 cmake --build "$BUILD" --target ps5_live
 ```
 
-3. Use the usual [gameplay replay](fexcore.md) with a scored Unicorn reference and the same build and options for both FEX runs. Set `PS5_FEX_PRIMARY=1` and `PS5_FEX_CONTINUOUS=1` for both. Add `PS5_EXPERIMENT_ARM_NATIVE=1` to the experimental run only. Use `--counters-only` in both arms for timing. Use separate processes and new output directories. Compare with `python3 -B tools/fex_compare.py "$REFERENCE" "$CONTROL" "$EXPERIMENT"`.
+3. Use the usual [gameplay replay](fexcore.md) with a scored Unicorn reference and the same build and options for both FEX runs. Set `PS5_FEX_PRIMARY=1` and `PS5_FEX_CONTINUOUS=1` for both. Set `PS5_EXPERIMENT_ARM_NATIVE=0` for the control and `PS5_EXPERIMENT_ARM_NATIVE=1` for the experimental run. Use `--counters-only` in both arms for timing. Use separate processes and new output directories. Compare with `python3 -B tools/fex_compare.py "$REFERENCE" "$CONTROL" "$EXPERIMENT"`.
 4. Optional prewarming uses the existing `PS5_FEX_CHECKED_PLAN` with a fresh private file. The first native run records checked compiler entries on later frames that incurred at least 12 ms of compilation. The next run precompiles at most 16,384 hints against live immutable text, bound to the binary, CPU, settings and image. The file is write-once. Mismatched or damaged hints are ignored. This cannot eliminate first-run stalls or guarantee a startup limit. The offline native build is separate. Use a freshly patched FEX prefix for the experimental 128 MiB initial JIT buffer. The experiment uses the existing maximum reservation up front to avoid discarding the lookup map on growth. Each allocation emits `ARM_CODE_BUFFER`. Older prefixes still run with their original buffer growth policy.
 
 5. Optional cold-start hints can be embedded with `--warm-sites "$N0_RUN/n0-sites.tsv"` when generating a profile header. Supply the full N0 inventory from the same run. The generator verifies every reduced record against its original ID, then selects up to 4,096 late first-seen sites absent from the measured profile. This favors code crossed during loading transitions. The private list contains only guest PCs. With the ARM experiment and checked metrics enabled, preparation checks the generated program against current text, filters non-executable and writable targets, and invokes the checked compiler on live bytes. No plan file is required. With a plan, recorded hints run first. `ARM_OFFLINE` reports candidate, submitted and newly compiled counts. `ARM_WARM` includes the entire preparation. Compare cold and warm gameplay separately. These hints add startup work, may be irrelevant to another path and do not guarantee a stall limit.
@@ -376,6 +376,22 @@ ordinary entry. A successful overwrite discards it. Keep the trace and
 profile fixed when comparing headers. Block entries alone cannot establish
 that an overwrite succeeded or that the experiment reduced CPU time.
 
+Use `--graph-flag-flow` with `--graph-trace` to extend the experiment
+within a block and across multiple verified transfers. This option includes
+the adjacent branch optimization. It can also run with the existing
+`--graph-lazy-flags` switch. Omitting it preserves the original policy.
+
+The generator first finds paths to a complete overwrite without a flag
+observer. It then propagates the possible incoming calculations over every
+legal edge. A mixed join keeps a tag until the next overwrite. Direct calls
+and returns may carry a calculation through the checked path. The actual
+stack word and target are still checked. A different destination, refusal
+or stop recovers the precise preceding state. Partial writes such as INC,
+carry consumers such as ADC and unrecognized helpers require concrete flags.
+Alternate roots start with concrete flags even when a backedge can bring a
+deferred value to the same block. The synthetic graph tests cover both
+the original and extended policies with and without edge accounting.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing
@@ -406,6 +422,16 @@ The compiler determines how each block changes RSP. It tries the most frequent i
 A check obtains one writable, non-executable host allocation through the normal permission and GPU-fence checks. If it fails, execution publishes the already completed prefix and resumes ordinary code at the destination without recording a second entry. Budget, cancellation, target and service guards remain in force. Every store remains visible to subsequent accesses, including reads of aliased return words.
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
+
+### Carrying a frame range
+
+Add `--graph-frame-offsets` to `--graph-trace` and `--graph-offsets` for this offline experiment. Regenerate the private header before building the native dispatcher. The default generator keeps the original RSP policy.
+
+Each graph may carry a second checked range for operands relative to RBP. A prologue can derive the entire frame interval from its incoming RSP grant before the next block replaces that grant. Other entries bind the live RBP through the same checked writable stack path. Compatible edges preserve the frame only when the register adjustment and the destination interval agree exactly. A join can reuse one predecessor's grant and require a fresh one on another edge.
+
+A saved frame pointer can be overwritten through an alias. POP and memory loads still read the actual bytes. A restored RBP needs a fresh proof before subsequent blocks can use it. An unproved operand within the restoring block keeps its ordinary check. A failed frame probe resumes ordinary execution before the destination block, including any pending scalar and arithmetic flags. Read-only mappings can therefore still serve legal reads. No pointer outlives its graph invocation.
+
+With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
 
 ### Native data validation counts
 

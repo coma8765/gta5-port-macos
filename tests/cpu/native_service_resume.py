@@ -28,6 +28,9 @@ for mode, lazy in [('0',1), ('1',0), ('verify',1), ('1',1)]:
         # word, or the code bytes. Fallbacks and stops can use the
         # validated control word before any generated FP check.
         hit = int(lazy and k in (0,1,3,4,5,6,16,19,20,21))
+        # Case 3 changes ADD to SUB. Text validation now rejects the
+        # compiled program before a generated block can consume MXCSR.
+        uses_fp_control = hit and k in (0,1,16,19,20)
         if (resumed != hit or verified != hit * (mode == 'verify') or
-                mxcsr != hit * (k in (0,1,3,16,19,20)) or offered < hit or (not lazy and offered)):
+                mxcsr != uses_fp_control or offered < hit or (not lazy and offered)):
             raise RuntimeError(f'{mode=} {lazy=} case {k} activation {rows[k]}')

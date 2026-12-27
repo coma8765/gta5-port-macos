@@ -137,6 +137,8 @@ Record trial(Engine& cpu, bool native, Case test, const std::array<uint8_t,43>& 
     } else {
         const auto last = run(id,64,0,forever);
         check(last.reason == Reason::service,"continuation");
+        if (test == changed_text)
+            check(last.state.rax == 0x1233, "modified SUB was not executed");
         if (test == flags_set || test == flags_clear)
             check(last.state.rcx == (test == flags_set ? 0x57u : 6u),"live flags");
     }

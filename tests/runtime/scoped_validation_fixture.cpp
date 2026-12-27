@@ -41,8 +41,10 @@ Elf app(uint32_t iterations, std::string_view mode) {
         elf.put(stub + 2, int32_t(slot - stub - 6));
         return stub;
     };
-    const auto env = import(1, "bzQExy189ZI");
-    const auto on_exit = import(2, "8G2LB+A3rzg");
+    // Vary both relocation order and the CRT call site for the session test.
+    const bool indirect = mode == "indirect";
+    const auto env = import(indirect ? 2 : 1, "bzQExy189ZI");
+    const auto on_exit = import(indirect ? 1 : 2, "8G2LB+A3rzg");
     const auto missing = import(3, "BBBBBBBBBBB");
     const auto create = import(4, "6UgtwV+0zb4", true);
     const bool archive = mode == "archive";
@@ -79,7 +81,10 @@ Elf app(uint32_t iterations, std::string_view mode) {
     auto call = [&](uint64_t target) { emit({0xe8}); displacement(target); };
     emit({0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50,
           0x44, 0x8b, 0x37, 0x48, 0x89, 0xf3, 0x4c, 0x8d, 0x7f, 8});
-    call(env);
+    if (indirect) {
+        emit({0xff, 0x15});
+        displacement(0x4008);
+    } else call(env);
     emit({0x48, 0x89, 0xdf});
     call(on_exit);
     emit({0x48, 0x8d, 0x3d});
@@ -180,7 +185,7 @@ int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" &&
-        mode != "recycle" && mode != "clock" && mode != "slices" && mode != "fallback") return 2;
+        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "slices" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

@@ -30,3 +30,13 @@ endif()
 
 add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_extract_graphics.py")
+
+add_test(NAME services.trace COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/service_trace.py")
+
+if(APPLE)
+    add_executable(service_timer_fixture services/service_timer.cpp)
+    target_include_directories(service_timer_fixture PRIVATE "${PROJECT_SOURCE_DIR}/experiments/live")
+    add_test(NAME services.calibration COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/service_calibration.py" "$<TARGET_FILE:service_timer_fixture>")
+endif()

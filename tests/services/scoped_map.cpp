@@ -621,9 +621,43 @@ void memory_types(cpu::Engine& engine) {
     verify(mid,page,11,0x13);
     verify(mid+2*page,page,11,0x13);
 }
+
+void physical_overlap(cpu::Engine& engine) {
+    constexpr uint64_t slot = 0x100000, base = 0x9000000000, physical = 0x100000000, size = 65536;
+    engine.map(slot, services::ScopedDirect::page, 6);
+    services::ScopedMap maps;
+    auto map = [&](uint64_t address, uint64_t offset) {
+        const auto input = std::bit_cast<std::array<uint8_t, 8>>(address);
+        engine.write(slot, input);
+        const auto result = maps.map(engine,
+            {.rdi = slot, .rsi = size, .rdx = 3, .rcx = 0x10, .r8 = offset},
+            [](auto at, auto n) { return at >= base && at + n <= base + 3*size; },
+            [](auto at, auto n) { return at >= physical && at + n <= physical + 2*size; });
+        std::array<uint8_t, 8> output{};
+        check(engine.memory().read(slot, output) == cpu::CopyResult::ok && input == output);
+        return result;
+    };
+    check(!map(base, physical));
+    check(!map(base + size, physical + size));
+    const auto generation = maps.generation();
+    check(map(base + 2*size, physical + size/2) == 0x8002000c);
+    const auto views = maps.query_mappings();
+    check(maps.generation() == generation && maps.mapped_bytes() == 2*size && views.size() == 2);
+    for (size_t i = 0; i < views.size(); ++i) {
+        const auto& view = views[i];
+        check(view.address == base + i*size && view.physical == physical + i*size &&
+              view.size == size && view.protection == 3 && view.flags == 0x10);
+    }
+    std::array<uint8_t, 1> byte{};
+    check(engine.memory().read(base + 2*size, byte) == cpu::CopyResult::unmapped);
+}
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--physical-overlap") {
+        physical_overlap(*cpu::unicorn());
+        return 0;
+    }
     named_views(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) named_views(*cpu::fexcore());
     gpu_runs(*cpu::unicorn());

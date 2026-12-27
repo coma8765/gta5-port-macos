@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <bit>
+#if PS5_TRACE_SCOPED_MAP
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#endif
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -38,7 +40,9 @@ class ScopedMap : public SessionMapping<ScopedMap> {
     std::vector<Mapping> mappings;
     uint64_t used{};
     uint64_t active_budget = budget;
+#if PS5_TRACE_SCOPED_MAP
     unsigned traced_failures{};
+#endif
     uint64_t revision = next_mapping_generation();
     void changed() { revision = next_mapping_generation(); }
 
@@ -271,6 +275,7 @@ public:
         // from shared data, even though both need writable device backing.
         const bool gpu_only = prot == 0x30;
         const bool shared = (prot & ~0xc1u) == 0x32;
+#if PS5_TRACE_SCOPED_MAP
         // Never dereference an output slot for diagnostics. A zero address
         // means the fixed target was unavailable or not yet checked.
         const auto reject = [&](uint32_t code, const char* reason, uint64_t address = 0) {
@@ -282,39 +287,55 @@ public:
                     " physical=%" PRIx64 " size=%" PRIu64 " alignment=%" PRIu64
                     " prot=%x flags=%x used=%" PRIu64 " budget=%" PRIu64 "\n",
                     reason, code, slot, address, physical, length, alignment, prot, flags, used, active_budget);
+                if (std::string_view(reason) == "physical_overlap") {
+                    for (const auto& m : mappings) {
+                        if (!overlaps(physical, length, m.physical, m.size)) continue;
+                        const auto start = std::max(physical, m.physical);
+                        const auto end = std::min(physical + length, m.physical + m.size);
+                        std::fprintf(stderr,
+                            "SCOPED_MAP_CONFLICT address=%" PRIx64 " physical=%" PRIx64
+                            " size=%" PRIu64 " intersection_start=%" PRIx64 " intersection_size=%" PRIu64 "\n",
+                            m.address, m.physical, m.size, start, end - start);
+                    }
+                }
             }
             return code;
         };
+#define PS5_MAP_REJECT(code, ...) reject(code, __VA_ARGS__)
+#else
+#define PS5_MAP_REJECT(code, ...) (code)
+#endif
         if ((flags != fixed && flags != (fixed | no_coalesce)) ||
             (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2 && !shared && !gpu_only) ||
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
-            return reject(invalid, "arguments");
-        if (used > active_budget || length > active_budget - used) return reject(exhausted, "budget");
+            return PS5_MAP_REJECT(invalid, "arguments");
+        if (used > active_budget || length > active_budget - used) return PS5_MAP_REJECT(exhausted, "budget");
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
-            return reject(fault, "slot_read");
+            return PS5_MAP_REJECT(fault, "slot_read");
         const auto address = std::bit_cast<uint64_t>(bytes);
         if (!address || address % alignment || address >= limit || length > limit - address)
-            return reject(invalid, "address", address);
-        if (overlaps(slot, bytes.size(), address, length)) return reject(fault, "slot_overlap", address);
-        if (!reservation_contains(address, length)) return reject(exhausted, "reservation", address);
-        if (!physical_contains(physical, length)) return reject(exhausted, "allocation", address);
-        if (overlaps_virtual(address, length)) return reject(exhausted, "virtual_overlap", address);
-        if (overlaps_physical(physical, length)) return reject(exhausted, "physical_overlap", address);
+            return PS5_MAP_REJECT(invalid, "address", address);
+        if (overlaps(slot, bytes.size(), address, length)) return PS5_MAP_REJECT(fault, "slot_overlap", address);
+        if (!reservation_contains(address, length)) return PS5_MAP_REJECT(exhausted, "reservation", address);
+        if (!physical_contains(physical, length)) return PS5_MAP_REJECT(exhausted, "allocation", address);
+        if (overlaps_virtual(address, length)) return PS5_MAP_REJECT(exhausted, "virtual_overlap", address);
+        if (overlaps_physical(physical, length)) return PS5_MAP_REJECT(exhausted, "physical_overlap", address);
 
         // The fixed result is the input pointer. Validate the complete output
         // with an identical write before map(), which has no rollback API.
-        if (memory.write(slot, bytes) != cpu::CopyResult::ok) return reject(fault, "slot_write", address);
+        if (memory.write(slot, bytes) != cpu::CopyResult::ok) return PS5_MAP_REJECT(fault, "slot_write", address);
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
                 mappings.reserve(std::min<size_t>(active_budget / page, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
-                return reject(exhausted, "metadata", address);
+                return PS5_MAP_REJECT(exhausted, "metadata", address);
             }
         }
+#undef PS5_MAP_REJECT
         // Propagate engine failures so the owner discards a failed session.
         DirectView{address, length, prot}.install(engine);
         mappings.push_back({address, physical, length, prot, flags});

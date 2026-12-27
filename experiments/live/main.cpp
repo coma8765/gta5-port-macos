@@ -432,10 +432,11 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     profile::GpuLaunch launch;
     profile::RealtimeOptions realtime_config;
     try {
-        if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
+        const std::string_view mode = argc >= 3 ? argv[2] : "";
+        if (mode == "--execute-session" || mode == "--execute-scoped") {
             profile::Checkpoints options;
-            if (!options.parse(argc, argv)) {
-                std::cerr << "usage: ps5_live IMAGE --execute-scoped [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (no acceleration with checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
+            if (!options.parse(argc, argv) || (options.until_submission && window)) {
+                std::cerr << "usage: ps5_live IMAGE " << mode << " [--stop-after-first-submission] [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (no acceleration with checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
                              "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
                              "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
                              "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
@@ -446,7 +447,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             const auto plan = profile::select_cpu(options.request, caps,
                 profile::scoped_requirements(options.enabled()));
             if (int status = prepare_cpu(plan, false, true)) return status;
-            return profile::run_scoped_live(argv[1], interrupted, options, plan.backend, window);
+            return profile::run_live_session(argv[1], interrupted, options, plan.backend, window);
         }
         launch = profile::select_launch(argc, argv, LIVE_BUILD, caps);
         if (launch.realtime) realtime_config = realtime_options(argc, argv, launch, window != nullptr);
@@ -500,7 +501,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE [--auto [OPTIONS]]\n       ps5_live IMAGE --execute-scoped [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (no acceleration with checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE [--auto [OPTIONS]]\n       ps5_live IMAGE (--execute-session | --execute-scoped) [--stop-after-first-submission] [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (no acceleration with checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         std::cerr << "  --execute-launch [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--trace-menu NEW_DIR] [--benchmark-neutral] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--no-shader-prep] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "  --window IMAGE --execute-launch [--unicorn | --experimental-fexcore] --shader-library DIR [--headless-audio] [--shader-requests NEW_DIR --shader-exporter DIR] [--shader-store ABS_DIR | --no-shader-prep] [--trace-menu NEW_DIR] [--realtime-frames N]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";

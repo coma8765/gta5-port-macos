@@ -98,14 +98,22 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.${name} COMMAND ${name}_test)
     endforeach()
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
+    add_test(NAME runtime.session_launch COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/session_launch.py"
+        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+    set_tests_properties(runtime.session_launch PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
     add_test(NAME runtime.scoped_validation_live COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_validation_live.py"
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
     set_tests_properties(runtime.scoped_validation_live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
     if(PS5_FEXCORE AND frontend)
+        set(scoped_arm OFF)
+        if(PS5_ARM_NATIVE_HEADER AND "#define FEXCORE_CHECKED_VEX_V1 1" IN_LIST fex_vex)
+            set(scoped_arm ON)
+        endif()
         add_test(NAME runtime.scoped_fex COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_fex.py"
-            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}")
         set_tests_properties(runtime.scoped_fex PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420)
     endif()
 
@@ -139,6 +147,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     set_tests_properties(runtime.scoped_gpu_failure PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME runtime.scoped_apr_trace COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_apr_trace.py" "$<TARGET_FILE:scoped_apr_test>")
+    add_test(NAME services.scoped_map_trace COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/services/scoped_map_trace.py" "$<TARGET_FILE:scoped_map_test>"
+        "$<BOOL:${PS5_TRACE_SCOPED_MAP}>" "--config=$<CONFIG>")
+    set_tests_properties(services.scoped_map_trace PROPERTIES SKIP_RETURN_CODE 77)
 
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
         experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)

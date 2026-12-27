@@ -1358,7 +1358,7 @@ struct FexExecutor::Impl {
                 const auto start_ticks = detailed_timing ? mach_absolute_time() : 0;
                 ++arm->probes;
                 uint64_t n = 0;
-                if (auto b = arm->lookup(r.pc)) {
+                if (auto b = arm->validate_generation(memory) ? arm->lookup(r.pc) : nullptr) {
                     const auto missing = static_cast<uint16_t>(~(run.VectorLive | run.VectorDirty));
                     if (missing && !transfer(uc, *ctx, thread, {.vread = missing}, nullptr))
                         throw std::runtime_error("arm_native_vector_import");
@@ -1747,7 +1747,7 @@ struct FexExecutor::Impl {
             }
 #endif
 #ifdef FEXCORE_CHECKED_METRICS_V1
-            if (!arm->warm_sites().empty()) checked_plan.pending = true;
+            if (arm->has_warm_sites()) checked_plan.pending = true;
 #endif
 #else
             throw std::invalid_argument("arm_native_header_unavailable");
@@ -2278,6 +2278,17 @@ bool fexcore_primary_available() {
 #endif
 }
 
+bool generated_arm_available([[maybe_unused]] bool checked_plan) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
+#ifndef FEXCORE_CHECKED_METRICS_V1
+    if (checked_plan) return false;
+#endif
+    return fexcore_primary_available();
+#else
+    return false;
+#endif
+}
+
 bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 
 bool FexExecutor::enable_coverage(uint64_t sequence) {
@@ -2470,12 +2481,13 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
             // The optional private N0 tail is only a compilation hint. Match
             // the current program first, then decode live immutable memory
             // through the checked frontend. No guest instructions run here.
-            const auto hints = x.arm->warm_sites();
+            const auto hints = !stop() && x.arm->validate_generation(x.memory)
+                ? x.arm->warm_sites() : std::span<const uint64_t>{};
             if (!hints.empty()) {
                 prepared = true;
                 size_t submitted = 0;
                 const auto before = x.hooks.run.CompiledBlocks;
-                if (!stop() && x.arm->validate_generation(x.memory)) {
+                if (!stop()) {
                     fenv_t saved;
                     fegetenv(&saved);
                     for (auto pc : hints) {

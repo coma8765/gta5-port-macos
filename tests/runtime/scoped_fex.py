@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-live, fixture = sys.argv[1:]
+live, fixture, generated = sys.argv[1:]
 fex = "--experimental-fexcore"
 control = "--unicorn"
 blocks = "--experimental-native-blocks"
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
     run(root, "--experimental-fexcore-aot", reject="scoped_fex_aot_unsupported")
     run(root, "--experimental-rosetta", reject="scoped_rosetta_unsupported")
     for key, value in (("PS5_FEX_CONTINUOUS", "0"), ("PS5_FEX_PRIMARY", "0"),
-                       ("PS5_FEX_COVERAGE", "1"), ("PS5_EXPERIMENT_ARM_NATIVE", "1")):
+                       ("PS5_FEX_COVERAGE", "1"), ("PS5_EXPERIMENT_ARM_NATIVE", "invalid")):
         run(root, fex, reject="scoped_fex_configuration", **{key: value})
 
     baseline = run(root, control)
@@ -56,6 +56,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run(root, backend="fexcore") == baseline
     assert run(root, fex, backend="fexcore") == baseline
     assert run(root, PS5_FEX_AUTO="0") == baseline
-    assert run(root, PS5_EXPERIMENT_ARM_NATIVE="1") == baseline
+    assert run(root, PS5_EXPERIMENT_ARM_NATIVE="0", backend="fexcore") == baseline
+    if generated == "ON":
+        # The linked program belongs to a different guest. Keep checked execution.
+        assert run(root, fex, PS5_EXPERIMENT_ARM_NATIVE="1", backend="fexcore") == baseline
+    else:
+        run(root, fex, PS5_EXPERIMENT_ARM_NATIVE="1", reject="scoped_fex_configuration")
+        assert run(root, PS5_EXPERIMENT_ARM_NATIVE="1") == baseline
     assert run(root, blocks) == baseline
     assert run(root, batch) == baseline

@@ -71,6 +71,24 @@ The scoped Json2 provider supports nine allocator, parameter and initializer lif
 
 The scoped catalog additionally supplies 24 offline operations across Net, SSL, HTTP, HTTP/2 and NP Web API 2. CppWebApi initialization uses an opaque guest token and supplies no host arena or callbacks. These offline stubs keep per-session handles for pools, contexts and templates. Push registration assigns IDs without retaining callbacks. Push context creation reports unavailable. They never open sockets or send data. They provide no transport, TLS or remote response handling. Share initialization and feature toggles are offline no-ops after module load. SaveData initialization and transaction handles are session-local. Mounts and persistent storage are unsupported here.
 
+### Shared live session
+
+Select the same session for a supported image or application directory.
+
+```sh
+build/ps5_live "$SOURCE" --execute-session --extended-mappings --scoped-seconds 1800
+ctest --test-dir build -R '^runtime[.]session_launch$' --output-on-failure
+python3 -B tests/runtime/session_submissions.py build/ps5_live "$ANIMAL_WELL" "$PATHLESS"
+```
+
+The session uses the typed loader, entry-owned initialization, shared scheduler and session providers. The loader still verifies the supported CRT instruction shapes. Dispatch checks live relocations and executable continuations without comparing the service sequence or caller against a recording. The generated test varies import slots, direct and indirect CRT calls, callback registrations and worker creation. Both guests resume execution and stop at an intentionally unresolved import.
+
+By default the session continues through supported submissions and reports unsupported execution as a failure. For a headless diagnostic add `--stop-after-first-submission`. Exit zero with `submission_ready` means the runtime validated and copied the first guest command range. It stops before packet execution, retirement or presentation. A failed import or invalid submission returns nonzero. The diagnostic excludes checkpoints, capture output and windows. The older `--execute-scoped` spelling selects the same session. Use `--execute-launch` for guarded compatibility comparisons. Automatic routing is unchanged.
+
+With `--validate-runtime`, the first-submission stop reports CPU counters at sequence zero. A positive fourth field after `ARM_NATIVE` confirms generated ARM64 execution. The eighth field counts instructions retired by checked FEX. The backend name alone cannot distinguish them. The opt-in test prints these totals when available. Use a trusted program built from the guest's immutable executable segments. Including runtime stubs from a different launch configuration can invalidate the entire program.
+
+The session supports up to 1,024 live virtual reservations without increasing the mapping byte budget. Checkpoints keep the original 256 entries and count, followed by extra live entries when needed. A pending join sleeps until its claimed worker exits and completes its destructors.
+
 ### Bounded scoped startup
 
 Run the Release build on a supported application tree with the same backend qualification as the existing live launcher.

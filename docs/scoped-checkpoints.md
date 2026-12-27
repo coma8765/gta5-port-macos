@@ -90,7 +90,7 @@ queue serials have separate logical records. Monotonic times are relative
 to a common epoch. The host watchdog restarts. Real time, external file
 changes and scheduling races remain observable.
 
-When changing the runtime, update the identity in `run_scoped_live` for any
+When changing the runtime, update the identity in `run_live_session` for any
 change to the wire layout, guest ABI, configuration or semantics affecting
 the saved prefix. Give each new mutable provider a checkpoint method and add
 it to the state visitor. Adding an instruction or implementing a previously

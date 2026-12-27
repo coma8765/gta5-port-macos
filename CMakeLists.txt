@@ -7,6 +7,10 @@ include(CTest)
 find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 find_package(ZLIB REQUIRED)
 
+# ScopedMap is header-only and tracing changes its layout in every consumer.
+option(PS5_TRACE_SCOPED_MAP "Enable scoped map rejection diagnostics outside Release" OFF)
+add_compile_definitions(PS5_TRACE_SCOPED_MAP=$<AND:$<BOOL:${PS5_TRACE_SCOPED_MAP}>,$<NOT:$<CONFIG:Release>>>)
+
 set(FIXTURE_LLVM "$ENV{HOME}/Library/Android/sdk/ndk/23.1.7779620/toolchains/llvm/prebuilt/darwin-x86_64/bin"
     CACHE PATH "Directory containing LLD and LLVM tools 12.0.8")
 set(FIXTURE_DIR "${CMAKE_BINARY_DIR}/fixtures")

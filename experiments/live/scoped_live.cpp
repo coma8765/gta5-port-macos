@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "service_timer.hpp"
 #include "window_frame.hpp"
 #include "scoped_validation.hpp"
 #include "scoped_compare_progress.hpp"
@@ -60,30 +61,7 @@
 
 namespace ps5::runtime::live_profile {
 namespace {
-// Diagnostic only. Stop the clock before emitting the sample.
-struct ServiceTimer {
-    static bool active() {
-        static const bool on = [] {
-            auto* value = std::getenv("PS5_SERVICE_TIMING");
-            return value && std::string_view(value) == "1";
-        }();
-        return on;
-    }
-    const std::string& nid;
-    std::string_view module;
-    const uint64_t& completed;
-    uint64_t before, flips, start;
-    ServiceTimer(const std::string& n, std::string_view m, const uint64_t& c, uint64_t f)
-        : nid(n), module(m), completed(c), before(c), flips(f),
-          start(active() ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0) {}
-    ~ServiceTimer() {
-        if (!active()) return;
-        auto end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-        std::fprintf(stderr, "SERVICE_NS %llu %llu %.*s %s %llu %d\n",
-                     before, flips, int(module.size()), module.empty() ? "" : module.data(), nid.c_str(), end-start,
-                     int(completed > before));
-    }
-};
+using ServiceTimer = BasicServiceTimer<[] { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }>;
 
 struct Progress {
     uint64_t workers_started{}, worker_create_errors{}, workers_exited{}, worker_calls{};
@@ -702,19 +680,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                    std::bit_cast<uint64_t>(bytes) == pc;
         };
         // A PLT reference and an eager function pointer may share one trap.
-        // The first call has an exact, statically qualified slot.
-        check(live_slot(b) || (progress.calls && std::ranges::any_of(plan.bindings, live_slot)), "invalid_scoped_call");
+        check(live_slot(b) || std::ranges::any_of(plan.bindings, live_slot), "invalid_scoped_call");
         const auto& nid = progress.nid;
-        if (!progress.calls)
-            check(b.required.module == "libc.prx" && nid == "bzQExy189ZI" &&
-                  startup.init_env && pc == startup.init_env->trap_pc &&
-                  progress.caller == startup.init_env->return_pc &&
-                  (pc == init_trap || services::init_env(engine.memory(), regs, b.target, progress.caller)),
-                  "invalid_scoped_init_env");
-        if (bridge.installed(pc)) {
+        const bool environment = startup.init_env && pc == startup.init_env->trap_pc;
+        if (environment) {
+            // The CRT binding comes from the image. Validate the live frame
+            // and initializer lifecycle independently of the call count.
+            check(!initialized && !cxx.pending_initializer() && live_slot(b), "invalid_scoped_init_env");
             if (pc == init_trap)
-                check(!progress.calls && cxx.begin_initializer(engine.memory()) == process.initialize &&
+                check(cxx.begin_initializer(engine.memory()) == process.initialize &&
                       cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
+            else
+                check(services::init_env(engine.memory(), regs, b.target, progress.caller),
+                      "invalid_scoped_init_env");
+        }
+        if (bridge.installed(pc)) {
             bridge.enter(pc, regs, progress.caller);
             ++progress.calls;
             continue;
@@ -741,6 +721,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 };
                 progress.first_opcode = (capture.commands.words.front() >> 8) & 0xff;
                 progress.command_words = capture.commands.words.size();
+                if (options.until_submission) {
+                    progress.submission = compute ? "compute" : "graphics";
+                    // Report startup CPU coverage at the paused boundary.
+                    // Sequence zero precedes all retired or presented frames.
+                    if (validation) engine.profile_frame(0);
+                    return;
+                }
                 if (progress.capture_path) {
                     std::vector<ScopedDispatchState> states;
                     capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned, &states);
@@ -1211,6 +1198,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     ++progress.release_packets;
                 } else if (pc == user_trap + 206 && nid == scratch_wait_nid)
                     value = scoped_wait_reg_mem(engine, regs, stack);
+                else if (pc == user_trap + 208 && nid == patch_write_nid)
+                    value = scoped_patch_write(engine, regs);
                 else if (pc == user_trap + 210 && nid == patch_wait_nid)
                     value = scoped_patch_wait(engine, regs);
                 else if (pc == user_trap + 212 && nid == patch_release_nid)
@@ -1453,7 +1442,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 // Both condition ABIs release the mutex before sleeping.
                 // Only timed pthread waits supply an absolute deadline.
                 session.waits.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
-            } else if (reason == "scoped_lock_wait" || reason == "scoped_join_wait") {
+            } else if (reason == "scoped_join_wait") {
+                session.waits.sleep_until_ready(event, progress.caller);
+            } else if (reason == "scoped_lock_wait") {
                 session.waits.park(event, progress.caller);
             } else throw;
             continue;
@@ -1467,14 +1458,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                               progress.caller, nid, regs, value);
         session.waits.wake();
         if (thread != main_thread) ++progress.worker_calls;
-        if (!init_trap && !progress.calls) initialized = true;
+        if (environment) initialized = true;
         ++progress.calls;
     }
     throw std::runtime_error("cancelled");
 }
 }
 
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
+int run_live_session(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
                     Backend backend, Window* host) {
     Progress progress;
     progress.capture_path = options.capture;
@@ -1557,7 +1548,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (progress.stream) progress.stream->finish();
         progress.executed = engine->began_execution();
         if (options.observe) progress.report_trace();
-        progress.print("checkpoint_saved");
+        progress.print(options.until_submission ? "submission_ready" : "checkpoint_saved");
         return 0;
     } catch (const gpu::Error& error) {
         progress.executed = engine && engine->began_execution();
@@ -1576,7 +1567,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
         engine.reset();
-        return run_scoped_live(source, interrupted, retry, backend, host);
+        return run_live_session(source, interrupted, retry, backend, host);
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;

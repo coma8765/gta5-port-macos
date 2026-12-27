@@ -223,7 +223,10 @@ def verified_ret(slot, options, refusal, remaining):
 
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
-         warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False):
+         warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
+         flag_flow=False, frame_offsets=False):
+    if frame_offsets and offsets is None:
+        raise ValueError('frame offsets require graph offsets')
     # Plan the exact public entries once. A single observed interior PC
     # enables every interior boundary for cold resumes after budget cuts.
     entrypoints, split_blocks = {}, set()
@@ -290,7 +293,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
-                                          lazy_flags=lazy_flags, edge_accounting=edge_accounting)
+                                          lazy_flags=lazy_flags, edge_accounting=edge_accounting,
+                                          flag_flow=flag_flow, frame_offsets=frame_offsets)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     yield '#ifdef PS5_ARM_FIXED_PAGES'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'
@@ -412,8 +416,12 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--graph-frame-offsets', action='store_true',
+                     help='experimentally carry checked RBP ranges (requires --graph-offsets)')
     cli.add_argument('--graph-lazy-flags', action='store_true',
                      help='defer integer flags across graph edges to a full overwrite')
+    cli.add_argument('--graph-flag-flow', action='store_true',
+                     help='experimentally defer flags within and across verified graph paths')
     cli.add_argument('--graph-edge-accounting', action='store_true',
                      help='use static graph distances for instruction and block accounting')
     cli.add_argument('--graph-prefix-study', type=int, metavar='N',
@@ -436,8 +444,12 @@ def main():
         cli.error('--startup-text requires --include-startup')
     if args.graph_lazy_flags and not args.graph_trace:
         cli.error('--graph-lazy-flags requires --graph-trace')
+    if args.graph_flag_flow and not args.graph_trace:
+        cli.error('--graph-flag-flow requires --graph-trace')
     if args.graph_edge_accounting and not args.graph_trace:
         cli.error('--graph-edge-accounting requires --graph-trace')
+    if args.graph_frame_offsets and not args.graph_offsets:
+        cli.error('--graph-frame-offsets requires --graph-offsets')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -524,7 +536,8 @@ def main():
     with args.output.open('x') as f:
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
-                         lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting):
+                         lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
+                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

@@ -19,8 +19,13 @@ inline constexpr std::string_view munmap_nid = "cQke9UuBQOk";
 class ScopedVm {
 public:
     template<class A> void checkpoint(A& ar) {
-        ar(ranges, count);
+        // Preserve the original fixed prefix. Older readers reject larger
+        // counts before touching the additional live reservations.
+        constexpr size_t prefix = 256;
+        for (size_t i = 0; i < prefix; ++i) ar(ranges[i]);
+        ar(count);
         if (count > max_ranges) throw std::runtime_error("checkpoint_vm_limit");
+        for (size_t i = prefix; i < count; ++i) ar(ranges[i]);
     }
 
     static constexpr uint64_t page = 0x4000;
@@ -29,7 +34,9 @@ public:
     static constexpr uint64_t base = 0x1000000000ull;
     static constexpr uint64_t end = 0xfc00000000ull;
     static constexpr uint64_t capacity = end - base;
-    static constexpr size_t max_ranges = 256;
+    // Small independent CPU buffers can exhaust reservation metadata well
+    // before the direct mapping byte budget. Keep staged copies bounded.
+    static constexpr size_t max_ranges = 1024;
 
     bool query_range(uint64_t address, bool next, uint64_t& start, uint64_t& stop) const {
         for (size_t i = 0; i < count; ++i) {
