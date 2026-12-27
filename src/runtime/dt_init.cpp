@@ -991,7 +991,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         throw std::runtime_error("missing_live_provider");
                     if (auto operation = registry.wait(pc)) {
                         if (!startup.live_queues) throw std::runtime_error("missing_live_provider");
-                        return waits.serialized_wait(event, ret, cancel, [&] {
+                        return waits.serialized_wait(event, ret, [&] {
                             return kernel_wait(waits, *startup.live_queues, engine.memory(), *operation, event, ret);
                         });
                     }

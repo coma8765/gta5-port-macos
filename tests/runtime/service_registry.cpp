@@ -274,7 +274,7 @@ int main() {
         struct Site { uint64_t trap_pc; };
         const auto clock = binding(counter_nid, session->scoped).value;
         const auto hide = binding(hide_splash_nid, session->scoped).value;
-        std::array sites{Site{hide}, Site{clock}, Site{0}, Site{clock}};
+        std::array sites{Site{hide}, Site{clock}, Site{sleep}, Site{clock}};
         check(session->registry.select(sites.begin(), sites.end(), clock) &&
               sites.front().trap_pc == clock && sites[1].trap_pc == hide &&
               !session->registry.select(sites.begin() + 1, sites.end(), clock),

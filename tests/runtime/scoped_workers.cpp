@@ -41,10 +41,12 @@ void scaled_timer() {
 
     services::ScopedEqueue queues;
     auto sleep = event;
+    std::atomic_bool cancel{};
     runtime::Session serial(*engine, std::array{id}, 64, 16, Host::now() + 2s);
-    auto delay = [&](uint32_t us, std::stop_token stop = {}) {
+    serial.bind_cancellation(cancel);
+    auto delay = [&](uint32_t us) {
         sleep.exit.state.rdi = us;
-        return serial.waits.serialized_wait(sleep, 34, stop, [&] {
+        return serial.waits.serialized_wait(sleep, 34, [&] {
             return runtime::kernel_wait(serial.waits, queues, engine->memory(), runtime::KernelWait::sleep, sleep, 34);
         });
     };
@@ -52,10 +54,9 @@ void scaled_timer() {
     const auto began = Guest::steady_now();
     check(!delay(500) && !delay(500) && Guest::steady_now() - began >= 1ms,
           "serialized sleep lost guest deadline or skipped second delay");
-    std::stop_source cancel;
-    cancel.request_stop();
+    cancel = true;
     try {
-        delay(2000000, cancel.get_token());
+        delay(2000000);
         throw std::runtime_error("cancelled sleep completed");
     } catch (const std::runtime_error& error) {
         check(std::string_view(error.what()) == "cancelled", "wrong sleep cancellation");
@@ -421,7 +422,7 @@ int main() try {
     runtime::Session serial(*engine, std::array{parent}, 64, 16,
                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
     auto serial_receive = [&] {
-        return serial.waits.serialized_wait(idle, 46, {}, [&] {
+        return serial.waits.serialized_wait(idle, 46, [&] {
             return runtime::kernel_wait(serial.waits, queues, memory, runtime::KernelWait::queue, idle, 46);
         });
     };

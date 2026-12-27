@@ -244,9 +244,9 @@ bool ThreadWaits::delay(const Event& event, uint64_t caller, uint32_t micros) {
     timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
     return true;
 }
-Event ThreadWaits::next(std::span<const Trap> traps, std::stop_token stop) {
+Event ThreadWaits::next(std::span<const Trap> traps) {
     for (;;) {
-        if (session.cancelled() || stop.stop_requested()) throw std::runtime_error("cancelled");
+        if (session.cancelled()) throw std::runtime_error("cancelled");
         if (timers.empty()) break;
         const auto now = Clock::now();
         if (now >= session.current_deadline()) throw std::runtime_error("deadline");

@@ -1,7 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include <span>
-#include <stop_token>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -64,16 +63,15 @@ public:
     }
 
     bool delay(const Event&, uint64_t caller, uint32_t micros);
-    Event next(std::span<const Trap>, std::stop_token stop = {});
-    uint32_t serialized_wait(const Event& event, uint64_t caller, std::stop_token stop,
-                             auto&& attempt) {
+    Event next(std::span<const Trap>);
+    uint32_t serialized_wait(const Event& event, uint64_t caller, auto&& attempt) {
         // Directed handoffs keep the parent suspended. Only the current
         // import may resume here, never dispatch another guest recursively.
         const auto active = runnable_threads();
         if (active.size() != 1 || active.front() != event.thread || retries || !timers.empty() || saved_caller)
             throw std::runtime_error("invalid_serialized_wait");
         if (auto result = attempt()) return *result;
-        const auto resumed = next({}, stop);
+        const auto resumed = next({});
         validate(caller);
         if (resumed.thread != event.thread || resumed.exit.trap_pc != event.exit.trap_pc)
             throw std::runtime_error("changed_serialized_wait");
