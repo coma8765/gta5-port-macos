@@ -85,6 +85,10 @@ The session uses the typed loader, entry-owned initialization, shared scheduler 
 
 By default the session continues through supported submissions and reports unsupported execution as a failure. For a headless diagnostic add `--stop-after-first-submission`. Exit zero with `submission_ready` means the runtime validated and copied the first guest command range. It stops before packet execution, retirement or presentation. A failed import or invalid submission returns nonzero. The diagnostic excludes checkpoints, capture output and windows. The older `--execute-scoped` spelling selects the same session. Use `--execute-launch` for guarded compatibility comparisons. Automatic routing is unchanged.
 
+With `--validate-runtime`, the first-submission stop reports CPU counters at sequence zero. A positive fourth field after `ARM_NATIVE` confirms generated ARM64 execution. The eighth field counts instructions retired by checked FEX. The backend name alone cannot distinguish them. The opt-in test prints these totals when available. Use a trusted program built from the guest's immutable executable segments. Including runtime stubs from a different launch configuration can invalidate the entire program.
+
+The session supports up to 1,024 live virtual reservations without increasing the mapping byte budget. Checkpoints keep the original 256 entries and count, followed by extra live entries when needed. A pending join sleeps until its claimed worker exits and completes its destructors.
+
 ### Bounded scoped startup
 
 Run the Release build on a supported application tree with the same backend qualification as the existing live launcher.

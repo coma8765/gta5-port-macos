@@ -745,6 +745,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 progress.command_words = capture.commands.words.size();
                 if (options.until_submission) {
                     progress.submission = compute ? "compute" : "graphics";
+                    // Report startup CPU coverage at the paused boundary.
+                    // Sequence zero precedes all retired or presented frames.
+                    if (validation) engine.profile_frame(0);
                     return;
                 }
                 if (progress.capture_path) {
