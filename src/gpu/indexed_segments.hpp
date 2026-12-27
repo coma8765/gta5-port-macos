@@ -178,11 +178,34 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             if (n > words.size()-i) throw Error{"truncated_packet",total+i};
             if (plan.flip && !graphics_sync_words(words.subspan(i)))
                 throw Error{"invalid_flip_tail",total+i};
-            // Once the repeated wait confirms the same slot, the only
-            // pre-flip work left may be timestamps and a guarded metadata call.
+            // After confirmation, allow timestamps and an optional overlay
+            // batch. Do not let the general decoder admit another grid,
+            // signal or branch here. Replay verifies the display attachment
+            // of every overlay against the draw between the two waits.
             if (plan.repeated_wait && !plan.flip && h != 0xc004105c && h != 0xc0022000 &&
-                !(h == 0xc0064900 && words[i+2] == 0x60000000))
-                throw Error{"invalid_rendering_wait",total+i};
+                !(h == 0xc0064900 && words[i+2] == 0x60000000)) {
+                const Error invalid{"invalid_rendering_wait",total+i};
+                size_t at = i;
+                while (words.size()-at >= 2 && words[at] == 0xc0004600) at += 2;
+                if (at == words.size() || (words[at] != 0xc0081000 && words[at] != 0xc0065800))
+                    throw invalid;
+                const auto length = graphics_sync_words(words.subspan(at));
+                if (length > words.size()-at || !graphics_scratch_acquire(words[at+length-1]))
+                    throw invalid;
+                at = registers_end(at+length,invalid);
+                size_t overlays = 0;
+                while (const auto packet = decode_indexed_packet(words,at)) {
+                    ++overlays;
+                    at = registers_end(packet->next_offset,invalid);
+                }
+                if (!overlays || words.size()-at < 13 || words[at] != 0xc0022000 || words[at+12] != 0xc004105c)
+                    throw invalid;
+                // Revalidate all sync payloads, tables and draws through
+                // the normal reducer with the segment's physical address.
+                flush(at);
+                start = i = at;
+                continue;
+            }
             if (const auto sync = graphics_sync_words(words.subspan(i))) {
                 if (sync > words.size()-i) throw Error{"unsupported_sync",total+i};
                 i += sync;

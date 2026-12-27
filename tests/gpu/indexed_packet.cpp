@@ -700,6 +700,49 @@ void repeated_display_wait() {
     reject_growth(w,4); // First wait in parent, otherwise valid child sequence.
     reject_growth(w,again);
     reject_growth(w,again+4); // Flip must stay in the same segment.
+    Words overlay{0xc0064900,0x6000528,0x60000000,0x190000,0,0,0,0,
+                   0xc0004600,0x407,0xc0004600,0x410,0xc0004600,0x2e,0xc0004600,0x2c};
+    overlay.insert(overlay.end(),acquire.begin(),acquire.end());
+    const auto first_overlay = overlay.size();
+    for (Word k = 0; k < 3; ++k) {
+        overlay.insert(overlay.end(),{0xc0017600,0xd,k+1});
+        overlay.insert(overlay.end(),draw.begin(),draw.end());
+    }
+    overlay.insert(overlay.end(),{0xc0039f00,cx+256,0,0x80000000,12});
+    auto display = [&](const Words& tail) {
+        auto stream = w;
+        stream.insert(stream.begin()+again+4,tail.begin(),tail.end());
+        return stream;
+    };
+    const auto batch = grown(display(overlay),0);
+    check(batch.draws==5 && batch.display_metadata && batch.display_metadata->cmask==mask &&
+          batch.repeated_wait->offset==origin+again && batch.flip->offset==origin+again+16+overlay.size());
+    const auto& events = batch.segments.back().queue.steps;
+    for (size_t k = 0; k < 3; ++k) {
+        const auto& step = std::get<IndexedDrawStep>(events.at(events.size()-4+k));
+        check(step.indices.draw_offset==again+4+first_overlay+18*k+13 && !step.indices.automatic &&
+              register_value(step.registers,0x2c0d)==k+1);
+    }
+    auto invalid_overlay = overlay;
+    invalid_overlay.erase(invalid_overlay.begin()+16,invalid_overlay.begin()+first_overlay);
+    reject_growth(display(invalid_overlay),0);
+    invalid_overlay = overlay;
+    invalid_overlay[2] = 0x40000000; // Ordinary signal instead of timestamp.
+    reject_growth(display(invalid_overlay),0);
+    invalid_overlay = overlay;
+    invalid_overlay[first_overlay+1] = 0x400;
+    reject_growth(display(invalid_overlay),0);
+    for (const Words extra : {Words{0xc0031500,1,1,1,0x41},
+                              Words{0xc0002f00,1,0xc0017a00,0x20000243,0x400,0xc0012d00,3,2},
+                              Words{0xc0055000,0,0,0,0,0,0}}) {
+        invalid_overlay = overlay;
+        invalid_overlay.insert(invalid_overlay.begin()+first_overlay+18,extra.begin(),extra.end());
+        reject_growth(display(invalid_overlay),0);
+    }
+    auto unguarded = display(overlay);
+    const auto guard_at = unguarded.begin()+again+4+overlay.size();
+    unguarded.erase(guard_at,guard_at+12);
+    reject_growth(unguarded,0);
     for (auto i : {again+1,again+2,again+3}) {
         auto bad = w;
         bad[i] ^= 2;
