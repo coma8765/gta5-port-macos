@@ -5,6 +5,7 @@
 #include "scoped_indexed_compute.hpp"
 #include "scoped_compute.hpp"
 #include "scoped_feedback.hpp"
+#include "scoped_graphics.hpp"
 #include "scoped_indexed_plan.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_video.hpp"
@@ -12,7 +13,7 @@
 #include "scoped_release.hpp"
 
 namespace ps5::runtime::live_profile {
-inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
+inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
@@ -52,27 +53,33 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
             throw std::runtime_error("unsupported_indexed_compute");
         return prefix;
     });
-    video.validate_surface(engine, mappings, plan.handle, plan.index);
-    const auto& group = *video.registration(plan.handle);
-    const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
-    const auto width = attr[3], height = attr[4];
-    const auto target = group.addresses[plan.index];
-    const gpu::OfflineDisplay display{plan.handle, width, height, group.addresses, attr[1], attr[5], attr[8]};
-    display.validate();
-    const auto surface = gpu::rgba_tiles(target, width, height);
-    if (attr[1] || attr[8] || surface.size > (64u << 20))
-        throw std::runtime_error("unsupported_indexed_display");
+    uint32_t width{}, height{};
+    uint64_t target{};
+    gpu::TiledSurface surface{};
+    if (plan.handle) {
+        video.validate_surface(engine, mappings, plan.handle, plan.index);
+        const auto& group = *video.registration(plan.handle);
+        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
+        width = attr[3];
+        height = attr[4];
+        target = group.addresses[plan.index];
+        const gpu::OfflineDisplay display{plan.handle, width, height, group.addresses, attr[1], attr[5], attr[8]};
+        display.validate();
+        surface = gpu::rgba_tiles(target, width, height);
+        if (attr[1] || attr[8] || surface.size > (64u << 20))
+            throw std::runtime_error("unsupported_indexed_display");
+    }
     indexed_detail::Bank final_sh;
     OffscreenBindings pass{};
     pass.draw = plan.offscreen_draw;
     pass.dispatch = plan.offscreen_dispatch;
     const auto draws = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
         &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr);
-    if (draws.empty() || draws.size() != plan.draws.size())
+    if ((plan.handle && draws.empty()) || draws.size() != plan.draws.size())
         throw std::runtime_error("incomplete_indexed_draws");
-    const auto mask = draws.front().mask_address;
-    const auto mask_size = draws.front().mask_bytes;
     IndexedShaderLibrary programs;
+    const auto mask = draws.empty() ? 0 : draws.front().mask_address;
+    const auto mask_size = draws.empty() ? 0 : draws.front().mask_bytes;
     std::vector<gpu::ScopedIndexedDraw> inputs;
     for (const auto& draw : draws) {
         if (draw.offset != plan.draws[inputs.size()] || draw.mask_address != mask ||
@@ -102,30 +109,41 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
     for (const auto& [reg, value] : final_sh)
         (void)pending.update(reg, std::span(&value, 1));
     ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
-    if (plan.offscreen_draw)
-        stage_scoped_feedback(engine, mappings, shaders, capture, pass, journal, owned);
-    // Remaining dispatches only accept independent stores. All indexed inputs are
-    // immutable, and the journal publishes compute, attachment and sync
-    // writes together after rendering succeeds.
-    for (const auto& state : dispatches)
-        stage_scoped_compute(capture, state, journal);
-    // Fully opaque first-pass coverage is checked by Metal. Preserve tile
-    // padding and mark the fully materialized, uncompressed surface expanded
-    // (AnyPS5 Draw.cpp materializeCmaskClearOf).
-    auto linear = gpu::render_scoped_indexed(width, height, inputs);
-    std::vector<uint8_t> tiled(surface.size);
-    if (engine.memory().read(target, tiled) != cpu::CopyResult::ok)
-        throw std::runtime_error("unreadable_indexed_target");
-    gpu::write_guest_surface(surface, linear, tiled);
-    journal.stage_attachment(target, tiled);
-    journal.stage(mask, std::vector<uint8_t>(mask_size, 0xff));
-    stage_scoped_indexed_sync(plan, journal, clock_ticks);
-    const auto ticks = counter();
+    uint64_t attachment{};
+    size_t launch = 0;
+    std::vector<uint8_t> linear;
+    stage_scoped_ordered(plan, journal, clock_ticks, [&](size_t offset) {
+        if (offset == plan.offscreen_draw && plan.offscreen_draw) {
+            attachment = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass,
+                                                      journal, owned);
+        } else if (offset == plan.offscreen_dispatch && plan.offscreen_dispatch) {
+            stage_scoped_feedback_copy(journal, attachment, pass.texture_address());
+            if (!pass.sampled.empty())
+                journal.read_ordered_image(pass.texture_address(), std::span(pass.sampled).first(65536));
+        } else if (launch < dispatches.size() && dispatches[launch].offset == offset) {
+            stage_scoped_compute(capture, dispatches[launch++], journal);
+        } else if (!draws.empty() && offset == draws.back().offset) {
+            // Display draws have immutable inputs and a single attachment.
+            // Metal executes the batch in issue order before its final release.
+            linear = gpu::render_scoped_indexed(width, height, inputs);
+            std::vector<uint8_t> tiled(surface.size);
+            if (engine.memory().read(target, tiled) != cpu::CopyResult::ok)
+                throw std::runtime_error("unreadable_indexed_target");
+            gpu::write_guest_surface(surface, linear, tiled);
+            journal.stage_attachment(target, tiled);
+            journal.stage(mask, std::vector<uint8_t>(mask_size, 0xff));
+        }
+    });
+    if (launch != dispatches.size() || (plan.handle && linear.empty()))
+        throw std::runtime_error("incomplete_indexed_work");
+    const auto ticks = plan.handle ? counter() : 0;
     journal.commit();
     registers = pending;
-    video.retire_validated_flip(plan.index, plan.argument, ticks);
-    dump_scoped_flip(engine, video, plan.handle, plan.index, readback);
-    if (varied) *varied = gpu::indexed_rgb_varies(linear);
-    return plan.sync;
+    if (plan.handle) {
+        video.retire_validated_flip(plan.index, plan.argument, ticks);
+        dump_scoped_flip(engine, video, plan.handle, plan.index, readback);
+        if (varied) *varied = gpu::indexed_rgb_varies(linear);
+    }
+    return {plan.sync, plan.handle, plan.index, plan.argument};
 }
 }

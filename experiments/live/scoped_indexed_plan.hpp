@@ -56,7 +56,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
                 case SyncStep::release:
                     if (step.mask == UINT32_MAX) label = uint32_t(step.value);
                     if (step.interrupt) {
-                        require(flipped && n == p.size());
+                        require((flipped || !plan.handle) && n == p.size());
                         plan.sync.interrupt = true;
                     }
                     ++plan.sync.releases;
@@ -183,7 +183,9 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
         }
         at += n;
     }
-    require(plan.sync.interrupt && (!plan.offscreen_draw || plan.dispatches.empty()));
+    require(!awaiting_quad && (!plan.offscreen_draw || plan.dispatches.empty()));
+    if (plan.handle) require(flipped && plan.sync.interrupt);
+    else require(plan.offscreen_draw || !plan.dispatches.empty());
     if (predicate)
         for (const auto& step : plan.effects)
             if (step.kind == SyncStep::release) require(step.address != predicate);
@@ -212,20 +214,67 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
     });
 }
 
-// Use a fresh journal for this submission. Scratch initialization is a
-// shared-memory dword store. The caller owns commit and flip retirement.
-inline void stage_scoped_indexed_sync(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
-                                      auto&& clock_ticks) {
-    size_t nop = 0;
-    for (const auto& step : plan.effects) {
-        if (step.kind == SyncStep::nop) nop = step.offset;
-        else if (step.kind == SyncStep::dma ||
-                 (step.kind == SyncStep::release && step.mask == UINT32_MAX))
-            writes.stage_scratch(nop, step.address, uint32_t(step.value));
-        else if (step.kind == SyncStep::release && step.address) {
-            const uint64_t value = step.timestamp ? clock_ticks() : step.value;
-            writes.stage(step.address, std::bit_cast<std::array<uint8_t, 8>>(value));
+// Merge work and synchronization by packet offset, including batches
+// without a flip. Callbacks stage private results. Only the caller commits.
+inline void stage_scoped_ordered(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
+                                 auto&& clock_ticks, auto&& execute) {
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("invalid_scoped_operation_order");
+    };
+    size_t next = 0, nop = SIZE_MAX;
+    auto effects = std::span(plan.effects);
+    auto before = [&](size_t offset) {
+        while (!effects.empty() && effects.front().offset < offset) {
+            const auto& step = effects.front();
+            require(step.offset >= next && step.length && step.length <= offset - step.offset);
+            next = step.offset + step.length;
+            switch (step.kind) {
+            case SyncStep::nop: nop = step.offset; break;
+            case SyncStep::event: case SyncStep::wait: case SyncStep::acquire:
+                // The decoder proves waits against the preceding scratch
+                // release. Each callback completes synchronously.
+                break;
+            case SyncStep::dma: // Encoded immediate store to the NOP scratch dword.
+                writes.stage_scratch(nop, step.address, uint32_t(step.value));
+                break;
+            case SyncStep::release:
+                if (step.mask == UINT32_MAX) {
+                    writes.stage_scratch(nop, step.address, uint32_t(step.value));
+                } else {
+                    require(step.mask == UINT64_MAX);
+                    if (step.address) {
+                        const uint64_t value = step.timestamp ? clock_ticks() : step.value;
+                        writes.stage(step.address, std::bit_cast<std::array<uint8_t, 8>>(value));
+                    }
+                }
+                break;
+            default: throw std::runtime_error("unsupported_scoped_operation");
+            }
+            effects = effects.subspan(1);
         }
+        require(next <= offset && (effects.empty() || effects.front().offset != offset));
+    };
+    auto work = [&](size_t offset) {
+        require(offset < gpu::max_submission_words);
+        before(offset);
+        execute(offset);
+        next = offset + 1;
+    };
+    require(bool(plan.offscreen_draw) == bool(plan.offscreen_dispatch));
+    if (plan.offscreen_draw) {
+        work(plan.offscreen_draw);
+        work(plan.offscreen_dispatch);
     }
+    auto draws = std::span(plan.draws);
+    for (const auto dispatch : plan.dispatches) {
+        while (!draws.empty() && draws.front() < dispatch) {
+            work(draws.front());
+            draws = draws.subspan(1);
+        }
+        work(dispatch);
+    }
+    for (const auto draw : draws) work(draw);
+    before(gpu::max_submission_words);
+    require(effects.empty());
 }
 }

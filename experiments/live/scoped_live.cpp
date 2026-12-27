@@ -28,7 +28,7 @@
 #include "services/scoped_ngs2.hpp"
 #include "scoped_indexed.hpp"
 #include "scoped_image_copy.hpp"
-#include "scoped_register_sync.hpp"
+#include "scoped_queue.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -752,80 +752,78 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 const auto descriptor = compute ? regs.rsi : regs.rdi;
                 const auto& words = capture.commands.words;
-                bool release_only = words.size() % 8 == 0;
-                for (size_t i = 0; release_only && i < words.size(); i += 8)
-                    release_only = words[i] == 0xc0064900;
-                if (release_only && words.size() >= 8 && words[words.size() - 6] == 0x42000000u)
-                    release_only = false; // terminal interrupt requires graphics event delivery
-                if (release_only) {
-                    progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
+                using Work = ScopedQueueWork;
+                const auto work = scoped_queue_work(capture, video.fresh_graphics());
+                auto owned = [&](uint64_t at, uint64_t bytes, bool code) {
+                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                };
+                ScopedSyncResult result;
+                progress.submission = "graphics";
+                switch (work) {
+                case Work::releases:
+                    result.releases = execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "release_only";
-                } else if (!compute && !video.fresh_graphics() && ScopedQueueRegisters::matches(capture)) {
-                    progress.retired_releases += queue_registers.execute(
-                        engine, mappings, capture, clock_ticks, descriptor);
+                    break;
+                case Work::registers:
+                    result.releases = queue_registers.execute(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "registers_and_releases";
-                } else {
-                    ScopedSyncResult result;
-                    bool graphics = false;
-                    try {
-                        result = execute_scoped_sync(engine, mappings, capture, clock_ticks,
-                                                     descriptor, video.blank_handle());
-                    } catch (const std::runtime_error& e) {
-                        if (compute || std::string_view(e.what()) != "unsupported_scoped_submission") throw;
-                        if (auto chain = resolve_scoped_chain(engine, mappings, capture, descriptor);
-                            !chain.parents.empty()) {
-                            result = execute_segment(std::move(chain), capture, descriptor, {});
-                            graphics = true;
-                        } else if (!video.fresh_graphics() && matches_scoped_register_sync(capture)) {
-                            result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
-                                                                  descriptor, clock_ticks);
-                        } else if (!video.fresh_graphics() && matches_scoped_copy(capture)) {
-                            graphics = true;
-                            result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
-                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
-                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                });
-                        } else if (!video.fresh_graphics()) {
-                            graphics = true;
-                            result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
-                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
-                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm, readback);
-                            batch_flip(video.last_flip_argument(), video.last_flip_ticks());
-                            ++progress.indexed_flips;
-                            session.begin_scoped_flip_interval();
-                        } else {
-                            const auto units = plan_scoped_graphics(words, capture.commands.address);
-                            std::vector<ScopedDispatchState> states;
-                            capture_scoped_state(engine, mappings, shaders, descriptor, capture,
-                                [&](uint64_t at, uint64_t bytes, bool code) {
-                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, &states);
-                            ScopedWriteSet journal(engine, mappings, capture, descriptor);
-                            const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
-                            video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
-                            const auto ticks = counter.read();
-                            journal.commit();
-                            video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
-                            batch_flip(pending_flip.argument, ticks);
-                            result = pending_flip.sync;
-                            graphics = true;
-                        }
+                    break;
+                case Work::sync:
+                    result = execute_scoped_sync(engine, mappings, capture, clock_ticks, descriptor, video.blank_handle());
+                    progress.submission = "synchronization";
+                    break;
+                case Work::register_sync:
+                    result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
+                                                          descriptor, clock_ticks);
+                    progress.submission = "synchronization";
+                    break;
+                case Work::chain:
+                    result = execute_segment(resolve_scoped_chain(engine, mappings, capture, descriptor),
+                                             capture, descriptor, {});
+                    break;
+                case Work::copy:
+                    result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
+                                                 capture, descriptor, clock_ticks, owned);
+                    break;
+                case Work::indexed: {
+                    const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
+                        capture, descriptor, clock_ticks, owned, [&] { return counter.read(); },
+                        options.varied ? &varied_flip : nullptr, vm, readback);
+                    result = completed.sync;
+                    if (completed.handle) {
+                        batch_flip(video.last_flip_argument(), video.last_flip_ticks());
+                        ++progress.indexed_flips;
+                        session.begin_scoped_flip_interval();
                     }
-                    if (result.blank_flip) {
-                        const auto ticks = counter.read();
-                        video.retire_blank(ticks);
-                        batch_flip(0, ticks);
-                    }
-                    progress.retired_releases += result.releases;
-                    progress.retired_dma += result.dma;
-                    progress.retired_waits += result.waits;
-                    progress.retired_acquires += result.acquires;
-                    if (result.interrupt) {
-                        queues.trigger_graphics(progress.guest_queue, 0);
-                        schedule.notify_queues(queues);
-                    }
-                    progress.submission = graphics ? "graphics" : "synchronization";
+                    break;
+                }
+                case Work::initial: {
+                    const auto units = plan_scoped_graphics(words, capture.commands.address);
+                    std::vector<ScopedDispatchState> states;
+                    capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned, &states);
+                    ScopedWriteSet journal(engine, mappings, capture, descriptor);
+                    const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
+                    video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
+                    const auto ticks = counter.read();
+                    journal.commit();
+                    video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
+                    batch_flip(pending_flip.argument, ticks);
+                    result = pending_flip.sync;
+                    break;
+                }
+                }
+                if (result.blank_flip) {
+                    const auto ticks = counter.read();
+                    video.retire_blank(ticks);
+                    batch_flip(0, ticks);
+                }
+                progress.retired_releases += result.releases;
+                progress.retired_dma += result.dma;
+                progress.retired_waits += result.waits;
+                progress.retired_acquires += result.acquires;
+                if (result.interrupt) {
+                    queues.trigger_graphics(progress.guest_queue, 0);
+                    schedule.notify_queues(queues);
                 }
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;

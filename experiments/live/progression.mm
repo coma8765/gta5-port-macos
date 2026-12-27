@@ -4,6 +4,7 @@
 
 #include "progression.hpp"
 #include "realtime.hpp"
+#include "gpu/completion_label.hpp"
 #include "gpu/fill_dispatch.hpp"
 #include "gpu/metal/ordered_frame.hpp"
 #include "macos/guest_tiles.hpp"
@@ -184,18 +185,15 @@ ExpectedEffects effects(const FrameCommands& frame, const SubmissionCapture& cap
             continue;
         }
         const auto& sync = std::get<SyncEvent>(item);
-        if (sync.kind == SyncOp::write_data || sync.kind == SyncOp::release_mem) {
-            const auto base = capture.commands.address;
-            const auto size = capture.commands.words.size() * sizeof(Word);
-            require(size >= 4 && sync.address >= base && sync.address - base <= size - 4 && sync.bytes == 4,
-                    "completion_scratch_label_outside_dcb");
-            result.labels.push_back({sync.address, sync.offset, 4, sync.value});
-        } else if (sync.kind == SyncOp::standalone_release) {
-            const auto data_select = sync.mask >> 29;
-            const auto interrupt = (sync.mask >> 24) & 7;
-            require(interrupt == 0 && data_select <= 2, "unsupported_live_release_effect");
-            if (data_select && sync.address)
-                result.labels.push_back({sync.address, sync.offset, 4 * size_t(data_select), sync.standalone_value});
+        try {
+            if (const auto label = completion_label(sync, capture.commands))
+                result.labels.push_back({sync.address, sync.offset, label->bytes, label->value});
+        } catch (const gpu::Error& error) {
+            if (std::string_view(error.reason) == "unsupported_completion_release_payload")
+                throw std::runtime_error("unsupported_live_release_effect");
+            if (std::string_view(error.reason) == "completion_label_outside_dcb_scratch")
+                throw std::runtime_error("completion_scratch_label_outside_dcb");
+            throw std::runtime_error(error.reason);
         }
     }
     return result;

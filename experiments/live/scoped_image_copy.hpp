@@ -54,9 +54,8 @@ inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services:
     ScopedQueueRegisters pending = registers;
     ScopedQueueRegisters::register_prefix(capture, pending);
     ScopedWriteSet journal(engine, mappings, capture, descriptor);
-    std::vector<ScopedImageCopy> copies;
     size_t budget = 8u << 20;
-    for (const auto offset : plan.dispatches) {
+    stage_scoped_ordered(plan, journal, clock_ticks, [&](size_t offset) {
         const auto shader = decode_scoped_copy(capture, offset);
         const auto program = shaders.verified_program(engine.memory(),
             {0x20c, uint32_t(shader.entry >> 8), 0x20d, uint32_t(shader.entry >> 40)}, owned);
@@ -71,22 +70,17 @@ inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services:
             op.target.slice_pitch > budget || !mappings.owns_virtual(op.target.address, op.target.footprint))
             throw std::runtime_error("invalid_scoped_copy_allocation");
         budget -= op.target.slice_pitch;
-        journal.protect_image(op.source.address, op.source.slice_pitch);
-        copies.push_back(op);
         // Each launch binds exactly fourteen fresh compute user words.
         pending.update(0x240, shader.user);
-    }
-    for (const auto& op : copies) {
         const auto out = op.target.address + op.layer * op.target.slice_pitch;
         std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);
+        journal.read_ordered_image(op.source.address, source);
         if (!engine.gpu_readable(out, target.size()) ||
-            engine.memory().read(op.source.address, source) != cpu::CopyResult::ok ||
             engine.memory().read(out, target) != cpu::CopyResult::ok)
             throw std::runtime_error("unreadable_scoped_copy_image");
         apply_image_copy(op, source, target);
         journal.stage_dense_image(out, target);
-    }
-    stage_scoped_indexed_sync(plan, journal, clock_ticks);
+    });
     journal.commit();
     registers = pending;
     return plan.sync;

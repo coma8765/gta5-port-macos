@@ -57,7 +57,9 @@ inline ScopedSyncResult execute_scoped_register_sync(cpu::Engine& engine, const 
         }
     }
     if (!plan.sync.interrupt) throw std::runtime_error("unsupported_scoped_submission");
-    stage_scoped_indexed_sync(plan, journal, clock_ticks);
+    stage_scoped_ordered(plan, journal, clock_ticks, [](size_t) {
+        throw std::runtime_error("unexpected_scoped_register_work");
+    });
     journal.commit();
     registers = pending;
     return plan.sync;
