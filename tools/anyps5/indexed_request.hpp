@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu/indexed_mesh_targets.hpp"
+
 // Private first_draw adapter. The capture and linked stage storage outlive
 // both calls to Recompile, including the borrowed guest-memory views.
 namespace {
@@ -500,6 +502,7 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
                                 mesh ? ShaderStage::Mesh : ShaderStage::Vertex);
         const auto vertex = indexed_vertex(capture, pair, selected, snapshots);
         auto pixel = decode_pixel_context(selected, header_input_count(*ps.header_resource));
+        if (mesh) pixel.layerExported = ps5::gpu::indexed_mesh_pixel_layer(*draw, pixel.ancillary);
         pixel.targetExportMapping = export_mappings(selected, true);
 
         const GraphicsDrawParameters params{packet.address, packet.count, packet.width, packet.instances};
