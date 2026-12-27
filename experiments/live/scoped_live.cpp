@@ -1215,10 +1215,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     const auto us = ((period - phase) * 1000000 + scale - 1) / scale;
                     if (session.waits.delay(event, progress.caller, uint32_t(us))) continue;
                 }
-            } else if (b.required.module == "libkernel.prx" && kernel_sleep(nid)) {
-                const auto result = kernel_wait(session.waits, queues, engine.memory(), nid, event, progress.caller);
+            } else if (const auto operation = registry.wait(pc)) {
+                const bool fallback = pc >= fallback_base && pc < fallback_end;
+                if (fallback) checked_fallback_offer(pc, b);
+                const auto result = kernel_wait(session.waits, queues, engine.memory(), *operation, event, progress.caller);
                 if (!result) continue;
                 value = *result;
+                if (fallback) {
+                    session.waits.notify_queues(queues);
+                    ++progress.fallback_calls;
+                }
             } else if (b.required.module == "libkernel.prx" &&
                        std::ranges::count(services::scoped_event_flag_nids, nid)) {
                 auto result = flags.try_dispatch(nid, engine.memory(), regs, regs.fs);
@@ -1286,11 +1292,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 } else if (nid == scoped_setjmp_nid) {
                     checked_fallback_offer(pc, b);
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
-                } else if (nid == services::scoped_equeue_nids.back()) {
-                    checked_fallback_offer(pc, b);
-                    const auto result = kernel_wait(session.waits, queues, engine.memory(), nid, event, progress.caller);
-                    if (!result) continue;
-                    value = *result;
                 } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &registry, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
                 // Both AMPR completions and user events originate in the fallback providers.
                 session.waits.notify_queues(queues);

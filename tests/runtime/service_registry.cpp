@@ -100,6 +100,10 @@ struct Session {
                 result[b.value] = &bindings.emplace(b.value, b).first->second;
             }
         }
+        for (auto nid : {runtime::scoped_usleep_nid, services::scoped_equeue_nids.back()}) {
+            auto b = binding(nid, scoped);
+            result[b.value] = &bindings.emplace(b.value, b).first->second;
+        }
         for (const auto& query : services::agc_sizes) {
             auto b = binding(query.nid, scoped);
             result[b.value] = &bindings.emplace(b.value, b).first->second;
@@ -249,6 +253,11 @@ int main() {
         const auto create = binding(ngs2_create_nid, session->scoped).value;
         const auto render = binding(ngs2_system_render_nid, session->scoped).value;
         auto& registry = session->registry;
+        const auto sleep = binding(runtime::scoped_usleep_nid, session->scoped).value;
+        const auto queue = binding(scoped_equeue_nids.back(), session->scoped).value;
+        check(!registry.contains(sleep) && !registry.contains(queue) &&
+              registry.wait(sleep) == runtime::KernelWait::sleep &&
+              registry.wait(queue) == runtime::KernelWait::queue, "ordered kernel waits");
         check(!registry.contains(query) && !registry.contains(render) &&
               registry.audio(query) && registry.audio(query)->continuation() &&
               registry.audio(create) && !registry.audio(create)->continuation() &&

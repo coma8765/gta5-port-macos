@@ -989,11 +989,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (registry.has_file(pc)) return registry.invoke_file(pc, engine.memory(), args);
                     if (!startup.reuse_call || !main.continuation)
                         throw std::runtime_error("missing_live_provider");
-                    if (entry.module == "libkernel.prx" &&
-                        (kernel_sleep(entry.nid) || entry.nid == services::scoped_equeue_nids.back())) {
+                    if (auto operation = registry.wait(pc)) {
                         if (!startup.live_queues) throw std::runtime_error("missing_live_provider");
                         return waits.serialized_wait(event, ret, cancel, [&] {
-                            return kernel_wait(waits, *startup.live_queues, engine.memory(), entry.nid, event, ret);
+                            return kernel_wait(waits, *startup.live_queues, engine.memory(), *operation, event, ret);
                         });
                     }
                     return startup.reuse_call(import.operation, engine, args, main.continuation->stack_begin,

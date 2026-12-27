@@ -45,7 +45,7 @@ void scaled_timer() {
     auto delay = [&](uint32_t us, std::stop_token stop = {}) {
         sleep.exit.state.rdi = us;
         return serial.waits.serialized_wait(sleep, 34, stop, [&] {
-            return runtime::kernel_wait(serial.waits, queues, engine->memory(), scoped_usleep_nid, sleep, 34);
+            return runtime::kernel_wait(serial.waits, queues, engine->memory(), runtime::KernelWait::sleep, sleep, 34);
         });
     };
     check(!delay(0), "zero sleep failed");
@@ -407,7 +407,7 @@ int main() try {
     check(!receive(), "consume previous notification");
     for (uint64_t timeout : {500u, 30000000u}) {
         check(memory.write(request.r8, std::bit_cast<Word>(timeout)) == cpu::CopyResult::ok, "set timeout");
-        check(!runtime::kernel_wait(session.waits, queues, memory, ops.back(), idle, 45), "queue did not park");
+        check(!runtime::kernel_wait(session.waits, queues, memory, runtime::KernelWait::queue, idle, 45), "queue did not park");
         if (timeout > 500) {
             check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "timed event");
             session.waits.notify_queues(queues);
@@ -422,7 +422,7 @@ int main() try {
                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
     auto serial_receive = [&] {
         return serial.waits.serialized_wait(idle, 46, {}, [&] {
-            return runtime::kernel_wait(serial.waits, queues, memory, ops.back(), idle, 46);
+            return runtime::kernel_wait(serial.waits, queues, memory, runtime::KernelWait::queue, idle, 46);
         });
     };
     check(memory.write(request.r8, std::bit_cast<Word>(uint64_t{500})) == cpu::CopyResult::ok, "timeout");
