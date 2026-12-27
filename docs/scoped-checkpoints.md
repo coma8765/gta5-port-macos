@@ -402,7 +402,7 @@ A session can load a checkpoint before attaching this input. External
 input cannot be replayed during a failure retry or serialized, so the
 launcher rejects all checkpoint saves with a live channel.
 
-### One D-pad or Cross tap after restore
+### D-pad and Cross taps after restore
 
 From the repository root, `sh tools/test_scoped_pad_tap.sh` builds the
 standalone driver and checks it against a synthetic reader. For example,
@@ -421,6 +421,18 @@ within the channel's 32 retained changes. Read and ReadState share the
 count. Disconnected reads and failed copies do not advance the delivered
 sequence. Polls need not coincide with frames. Timestamps still come from
 the live input source.
+
+For a round trip, pass a comma-separated list such as `down,up 1`. This
+queues Down, release, Up and release on polls 1 through 4. Each action uses
+two polls, including `neutral`, which inserts two polls with no buttons
+pressed. The last release must fit by poll 32, so the driver accepts up
+to 16 taps starting at poll 1. It rejects empty entries, unknown actions
+and overflow before launching the guest.
+
+To check that both transitions reached the display, capture a Down-only
+run and a Down-then-Up run from the same state. Allow time for queued
+draws to reach presentation. A capture on the release poll may still
+show the previous selection.
 
 To compare a tap against a neutral run, restore the same compatible state,
 keep shader and mapping options identical and choose two new private paths.
