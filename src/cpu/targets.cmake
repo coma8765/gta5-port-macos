@@ -398,6 +398,7 @@ if(PS5_FEXCORE)
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_granted.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_lazy_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_bank.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_bank_granted.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_bank_lazy_offset.cpp")
             add_custom_command(OUTPUT ${graph_sources}
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
@@ -410,6 +411,7 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_lazy_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_bank.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_bank_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_bank_lazy_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"

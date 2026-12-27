@@ -36,13 +36,17 @@ class Bank:
         available = 0 if u is None else self.resident[u] | self.touched[u]
         return self.resident[v] & ~available
 
-    def validate(self, k, j, insn, body, guard):
-        # Checked operands may remove address expressions. They must not
-        # introduce a new input or change the output set.
+    @staticmethod
+    def validate(insn, original, body, guard):
+        # Compare individual writes. A cumulative mask would hide an
+        # accidental second write to a register already dirty in this block.
+        if guard and not re.fullmatch(
+                r'm\.(?:ram<[01]>|stack_ram<[01], [01]>)\(regs\[\d+\] \+ 0x[0-9a-f]+ULL, \d+\)', guard):
+            raise ValueError('unexpected graph register guard')
         used = refs('\n'.join([guard, *body]))
-        before = self.writes[k][j-1] if j else 0
-        after = before | (modified(insn, body) & ~FLAGS)
-        if used & ~self.touched[k] or after != self.writes[k][j]:
+        allowed = refs('\n'.join(original))
+        actual = modified(insn, [line.replace('regs[', 'm.r[') for line in body])
+        if used & ~allowed or (actual ^ modified(insn, original)) & ~FLAGS:
             raise ValueError('changed graph register operands')
 
     def publisher(self):

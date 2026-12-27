@@ -189,7 +189,7 @@ def generate(folder):
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
                  'accounted', 'accounted_granted', 'accounted_lazy_offset',
-                 'bank', 'accounted_bank_lazy_offset'):
+                 'bank', 'bank_granted', 'accounted_bank_lazy_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
         granted = name.endswith('granted')

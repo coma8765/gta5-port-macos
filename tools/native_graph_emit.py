@@ -271,7 +271,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 body = [line.replace('m.add(', 'deferred_add(').replace('m.logic(', 'deferred_logic(')
                         for line in body]
             if bank:
-                bank.validate(k, j, i, body, guards[j][1] if j in guards else '')
+                bank.validate(i, seq[j][1], body, guards[j][1] if j in guards else '')
             for line in body:
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().

@@ -76,7 +76,13 @@ class GraphTest(unittest.TestCase):
             self.assertIn('visits + 1, 52, true);', text)
         i, body, *_ = blocks[BASE][0]
         with self.assertRaisesRegex(ValueError, 'changed graph register operands'):
-            bank.validate(0, 0, i, body, 'regs[9]')
+            bank.validate(i, body, body, 'm.ram<0>(regs[9] + 0x0ULL, 8)')
+        with self.assertRaisesRegex(ValueError, 'unexpected graph register guard'):
+            bank.validate(i, body, body, 'm.ram<0>(++regs[5], 8)')
+        # A repeated write cannot be inferred from the cumulative mask.
+        pop, lines, *_ = blocks[BASE+6][1]
+        with self.assertRaisesRegex(ValueError, 'changed graph register operands'):
+            bank.validate(pop, lines, [s for s in lines if 'm.r[4] +=' not in s], '')
         for raw in ('regs[n]', 'm.r[16]', 'alias = m.r'):
             with self.assertRaises(ValueError):
                 graph_bank.refs(raw)

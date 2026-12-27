@@ -117,7 +117,7 @@ void accounting_paths() {
         struct Pair { Runner control, run; };
         constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
                                {lazy_offset, accounted_lazy_offset}, {selected, bank},
-                               {accounted_lazy_offset, accounted_bank_lazy_offset}};
+                               {granted, bank_granted}, {accounted_lazy_offset, accounted_bank_lazy_offset}};
         for (const auto& [control, run] : pairs) {
             auto a = s, b = s;
             const auto expected = control(a,cfg);
@@ -650,6 +650,7 @@ int main() try {
     exercise(accounted_granted);
     exercise(accounted_lazy_offset);
     exercise(bank);
+    exercise(bank_granted);
     exercise(accounted_bank_lazy_offset);
     accounting_paths();
     flag_paths();
