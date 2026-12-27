@@ -234,6 +234,16 @@ int main() try {
     const auto& b = draws[1];
     check(a.offset == f.first && b.offset == f.second);
     check(a.indices == Words{0,2,1,1,2,3} && b.indices == Words{2,1,0});
+    {
+        Fixture reordered;
+        auto& w = reordered.capture.commands.words;
+        std::rotate(w.begin()+f.first-10, w.begin()+f.first-3, w.begin()+f.first);
+        w.erase(w.begin()+f.second, w.begin()+f.second+5);
+        w.insert(w.begin()+f.second, {0xc0042700,3,indices+7*4,0,3,0});
+        const auto bound = reordered.bind();
+        check(bound.size() == 2 && bound[0].indices == a.indices && bound[1].indices == b.indices);
+        check(std::ranges::equal(bound[1].vertices, b.vertices));
+    }
     check(a.vertices.size() == 160 && a.vertices.data() == f.bytes(vertices+80).data());
     check(b.vertices.size() == 120 && b.vertices.data() == a.vertices.data()+40);
     for (const auto& d : draws) {

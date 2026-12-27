@@ -115,6 +115,18 @@ void child_draw() {
     const auto result = scoped_noop_child(capture, jump, parent);
     check(result.instances == 1 && result.shader.at(0x80) == 456 && result.user_config.at(0x241) == 5 &&
           result.user_config.at(0x242) == 17 && !result.context_pushed && parent.shader.at(0x80) == 1);
+    {
+        // Move UC and NUM_INSTANCES ahead of CX and SH, with a NOP in between.
+        auto reordered = capture;
+        auto packets = body;
+        std::rotate(packets.begin()+9, packets.begin()+19, packets.begin()+26);
+        std::rotate(packets.begin()+5, packets.begin()+7, packets.begin()+16);
+        auto& bytes = reordered.resources.at(1).bytes;
+        std::memcpy(bytes.data(), packets.data(), bytes.size());
+        const auto actual = scoped_noop_child(reordered, jump, parent);
+        check(actual.instances == result.instances && actual.shader == result.shader &&
+              actual.user_config == result.user_config);
+    }
     auto reject = [&](const gpu::SubmissionCapture& input, const ScopedChildState& inherited) {
         try { (void)scoped_noop_child(input, jump, inherited); }
         catch (const std::runtime_error&) { return; }
@@ -131,7 +143,9 @@ void child_draw() {
     mutate(1, 6, 1); // unknown NOP data
     mutate(1, 12, 0);
     mutate(1, 13, 12); // subrange of a larger table
+    mutate(1, 25, 2); // multiple instances
     mutate(1, 27, 6);
+    mutate(1, 28, 0x22); // initiator modifier
     mutate(1, 30, 3);
     mutate(2, 1, 0x64); // copy
     mutate(2, 3, 0x72); // depth enabled

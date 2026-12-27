@@ -77,6 +77,14 @@ inline constexpr bool typed_vertex_range(Word count, Word first) {
 inline constexpr bool ordered_draw_range(Word count, Word first) {
     return (first == 0 && count == 3) || typed_vertex_range(count, first);
 }
+// first, capacity and count are elements. Automatic draws have no index interval.
+struct DrawPacket {
+    Address base{}, address{}, bytes{}, predicate{};
+    Word capacity{}, first{}, count{}, width{}, instances{1}, initiator{};
+    bool automatic{}, predicated{};
+};
+
+enum class DrawSupport { automatic, mixed };
 struct RegisterFile;
 struct CommandEvent {
     CommandKind kind;
@@ -94,18 +102,20 @@ struct CommandEvent {
     Word require(Word absolute) const;
     Word first_vertex() const { return get(vertex_base_register).value_or(0); }
 
+    const DrawPacket& operands() const { return packet; }
+
     // Checks the event against its own reduction, not the identity of the input.
     bool is_reduced_draw() const {
         return kind == CommandKind::draw && !thread_dimensions && count &&
-               count == reduced_count && offset == reduced_offset && state == reduced_state;
+               count == packet.count && offset == reduced_offset && state == reduced_state;
     }
 
 private:
     // Stamp the event, not the register file. Consecutive draws with no
     // register changes intentionally share one immutable register snapshot.
     friend class CommandReducer;
+    DrawPacket packet{};
     std::size_t reduced_offset{};
-    Word reduced_count{};
     std::shared_ptr<const RegisterFile> reduced_state;
 };
 
@@ -169,11 +179,15 @@ class CommandReducer {
     std::shared_ptr<const RegisterFile> state;
     std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*,
                                           FrameCommands* frame = nullptr,
-                                          FramePolicy policy = FramePolicy::profiled);
+                                          FramePolicy policy = FramePolicy::profiled,
+                                          DrawSupport support = DrawSupport::automatic);
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
-    std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands);
+    // Mixed reduction records predicate dependencies without sampling memory.
+    // Automatic-only execution consumers retain their existing range checks.
+    std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands,
+                                             DrawSupport support = DrawSupport::automatic);
     // Consume the checked flip prefix and reduce the body from unknown
     // registers. Generic frames may omit the reset packet. Actual retained
     // state remains a separate responsibility of the execution consumer.

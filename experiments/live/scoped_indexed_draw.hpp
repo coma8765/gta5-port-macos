@@ -2,6 +2,7 @@
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_scissors.hpp"
 
+#include "gpu/draw_packet.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/tiled.hpp"
@@ -162,8 +163,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     };
     std::vector<ScopedIndexedDraw> draws;
     const std::span<const W> words = capture.commands.words;
-    A base{};
-    W capacity{}, instances{};
+    gpu::DrawState index_state{.instances = 0}; // Unknown until NUM_INSTANCES.
     size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
     bool waited = false, flipped = false, child = false;
     for (size_t i = 0; i < words.size();) {
@@ -181,6 +181,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
                 const auto reg = load<W>(table,j);
                 require(reg < 0x400);
                 bank[reg] = load<W>(table,j+4);
+                if (op == 0xc0036400 && reg == 0x243) index_state.type = bank[reg];
             }
             break;
         }
@@ -213,12 +214,14 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             if (p[1] == 12) pixel_words = n - 2;
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             break;
-        case 0xc0002f00: instances = p[1]; break;
-        case 0xc0012600: base = p[1] | (A(p[2]) << 32); break;
-        case 0xc0001300: capacity = p[1]; break;
-        case 0xc0017a00:
-            require(p[1] == 0x20000243 && (p[2] == 0x401 || (offscreen && !waited && p[2] == 0x400)));
-            uc[0x243] = p[2];
+        case 0xc0002f00: case 0xc0012600: case 0xc0001300: case 0xc0017a00:
+            require(!flipped && !child);
+            try {
+                require(index_state.update(p, i));
+            } catch (const gpu::Error&) {
+                throw std::runtime_error("unsupported_scoped_indexed_draw");
+            }
+            if (op == 0xc0017a00) uc[0x243] = index_state.type;
             break;
         case 0xc0021018:
             require(!waited && draws.empty() && p[1] == handle && p[2] == slot && !p[3]);
@@ -236,23 +239,28 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             require(!flipped && !draws.empty() && p[1] == handle && p[2] == slot && p[3] == 1);
             flipped = true;
             break;
-        case 0xc0033500: {
+        case 0xc0033500: case 0xc0042700: {
+            gpu::DrawPacket packet;
+            try {
+                packet = index_state.decode(p, i);
+            } catch (const gpu::Error&) {
+                throw std::runtime_error("unsupported_scoped_indexed_draw");
+            }
+            require(!packet.predicated && !packet.initiator && packet.instances == 1);
             if (offscreen && i == offscreen->draw) {
-                require(!waited && !child && pixel_words == 30 && instances == 1 && base &&
-                        !(base % 2) && capacity >= 6 && p[1] == 6 && !p[2] && p[3] == 6 && !p[4]);
-                offscreen->index = base;
+                require(!waited && !child && pixel_words == 30 && get(uc,0x243) == 0x400 &&
+                        packet.width == 2 && packet.count == 6 && !packet.first);
+                offscreen->index = packet.address;
                 offscreen->cx = cx;
                 offscreen->sh = sh;
                 offscreen->uc = uc;
                 break;
             }
-            require(waited && !flipped && !child && instances == 1 && base && !(base % 4));
+            require(waited && !flipped && !child && packet.width == 4);
             require(get(uc,0x242) == 4 && get(uc,0x243) == 0x401 && get(uc,0x24a) == 0);
-            const W count = p[3];
-            require(count && count % 3 == 0 && p[1] == count && !p[4] &&
-                    p[2] <= capacity && count <= capacity - p[2] && count <= indices_left);
+            const W count = packet.count;
+            require(count && count % 3 == 0 && count <= indices_left);
             indices_left -= count;
-            gpu::check_resource_range(base, 4ull*capacity);
             require(address(0x318,0x390) == target && c(0x31b) == 0 && c(0x31c) == 0xa828 &&
                     c(0x31d) == 0 && c(0x31e) == 0x48 && c(0x3b8) == 0x4dc6c000 &&
                     c(0x3b0) == (((width-1) << 14) | (height-1)));
@@ -289,7 +297,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             require(get(sh,0x8b) == 0x30010 && get(sh,0xb) == (coverage ? 0x28 : 0x20));
             draw.vertex_code = program(capture, sh, true);
             draw.fragment_code = program(capture, sh, false);
-            const auto raw = fetch(base + 4ull*p[2], 4ull*count);
+            const auto raw = fetch(packet.address, packet.bytes);
             draw.indices.resize(count);
             std::memcpy(draw.indices.data(), raw.data(), raw.size());
             std::array<W,8> vs{};
