@@ -87,14 +87,18 @@ class Plan:
         yield '  uint64_t flag_a = 0;'
         if any(len(choices) > 1 for choices in self.incoming.values()):
             yield '  unsigned flag_tag = 0;'
+        # Each helper runs after all fault checks and replaces every
+        # arithmetic flag. Keep only unrelated bits live until recovery.
         if any(r.op != 'logic' for r in self.tags):
             yield '  uint64_t flag_b = 0;'
             yield '  auto deferred_add = [&](uint64_t a, uint64_t b, unsigned bits, bool sub) {'
+            yield '    flags &= ~0x8d5u;'
             yield '    flag_a = a & mask(bits); flag_b = b & mask(bits);'
             yield '    return (sub ? flag_a - flag_b : flag_a + flag_b) & mask(bits);'
             yield '  };'
         if any(r.op == 'logic' for r in self.tags):
             yield '  auto deferred_logic = [&](uint64_t value, unsigned bits) {'
+            yield '    flags &= ~0x8d5u;'
             yield '    return flag_a = value & mask(bits);'
             yield '  };'
 
