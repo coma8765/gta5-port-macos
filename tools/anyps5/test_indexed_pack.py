@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import indexed_export_worker as worker
 import indexed_pack
 
 
@@ -188,6 +190,53 @@ class IndexedPack(unittest.TestCase):
                                count=2, grid_count=1, output=self.output,
                                first_draw=tool, spirv_val=tool, translate_stage=tool,
                                batch_stream=True, translations=indexed_pack.TranslationCache())
+
+    def test_private_worker_restart(self):
+        self.stream()
+        cache = self.root / "translations"
+        cache.mkdir(mode=0o700)
+        translator = self.root / "translator"
+        translator.write_bytes(b"A")
+        translator.chmod(0o700)
+
+        def export(name):
+            self.calls.clear()
+            self.capture_data = name.encode()
+            self.capture.write_bytes(self.capture_data)
+            self.sha = indexed_pack.capture_digest(self.capture, self.ranges)
+            requests = self.root / name
+            requests.mkdir(mode=0o700)
+            request = requests / self.sha
+            request.mkdir(mode=0o700)
+            for path, content in (("frame.ps5s", self.capture_data), ("ranges.bin", self.ranges.read_bytes()),
+                                  ("request.ready", b"2 1\n")):
+                (request / path).write_bytes(content)
+                (request / path).chmod(0o600)
+            self.output = self.root / self.sha
+            with patch.dict(os.environ, PS5_INDEXED_TRANSLATION_KEY="11"*32):
+                worker.main(["--requests", str(requests), "--store", str(self.root),
+                             "--first-draw", sys.executable, "--translate-stage", str(translator),
+                             "--spirv-val", sys.executable, "--batch-stream", "--translation-cache", str(cache)])
+                self.assertNotIn("PS5_INDEXED_TRANSLATION_KEY", os.environ)
+            self.assertTrue((request / "export.ready").is_file())
+            self.assertEqual((self.output / "pair0/vertex.metal").read_text(), "vertex")
+
+        export("first")
+        self.assertEqual(self.calls.count("translate vertex"), 2)
+        archive = cache / "translations.v1"
+        self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+        export("second")
+        self.assertEqual(self.compilers, ["--indexed-stream-batch"] * 2)
+        self.assertFalse(any(c.startswith(("validate ", "translate ")) for c in self.calls))
+        translator.write_bytes(b"B")
+        export("third")
+        self.assertEqual(self.calls.count("translate vertex"), 2)
+        prior = archive.read_bytes()
+        self.fault = "capture_sha256"
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            export("bad")
+        self.assertEqual(archive.read_bytes(), prior)
+        self.assertFalse(self.output.exists())
 
     def test_worker_reuses_only_translations(self):
         args = self.cached_batch()

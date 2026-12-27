@@ -1,5 +1,7 @@
 import contextlib
 import io
+import hmac
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -60,6 +62,29 @@ class IndexedExport(unittest.TestCase):
             worker.main(self.argv)
         self.assertEqual(exc.exception.code, 1)
         self.assertFalse(self.calls)
+
+    def test_private_translation_inputs(self):
+        self.request()
+        root = self.root / "cache"
+        root.mkdir(mode=0o700)
+        self.argv += ["--translation-cache", str(root)]
+        with patch.dict(os.environ, PS5_INDEXED_TRANSLATION_KEY="bad"):
+            self.reject()
+        archive = root / "translations.v1"
+        archive.write_bytes(bytes(128))
+        archive.chmod(0o600)
+        with patch.dict(os.environ, PS5_INDEXED_TRANSLATION_KEY="11"*32):
+            self.reject()
+        # Even authenticated older or malformed entries must obey bounds.
+        body = worker.PrivateTranslations._entry.pack(bytes(32), 1, 0xffffffff)
+        signature = hmac.digest(bytes.fromhex("11"*32), b"indexed-translations-v1" + body, "sha256")
+        archive.write_bytes(signature + body)
+        with patch.dict(os.environ, PS5_INDEXED_TRANSLATION_KEY="11"*32):
+            self.reject()
+        archive.rename(root / "target")
+        archive.symlink_to(root / "target")
+        with patch.dict(os.environ, PS5_INDEXED_TRANSLATION_KEY="11"*32):
+            self.reject()
 
     def test_serial_export(self):
         a = self.request()

@@ -76,6 +76,23 @@ the capture once and exports the requested prefixes in queue order with
 independent zero-based draw and grid ordinals. Each count may be 0–4096
 and at least one must be positive. Standalone frames keep single-pair export.
 
+For repeated indexed correctness checks across worker restarts, optionally
+give `indexed_export_worker.py` an existing owner-only `--translation-cache DIR`
+separate from the request queue and store. Use one worker per cache. Supply
+the same private random 32-byte `PS5_INDEXED_TRANSLATION_KEY` as 64 lowercase
+hex digits in each worker's environment. Keep the key outside the cache.
+The worker removes it before invoking tools. Use a fresh directory when
+rotating keys or changing external tool dependencies.
+
+On clean exit the worker atomically saves up to 256 validated MSL and ABI
+pairs totaling at most 64 MiB. The cache authenticates their contents but
+does not encrypt them. An invalid snapshot stops worker startup. Reuse
+requires matching SPIR-V, stage, validation target, flags, tool paths and
+bytes, worker and packer sources, host and environment. Use trusted tools
+with fixed dependencies. Each capture still regenerates SPIR-V, bindings
+and manifests and checks the resulting reflection. Omit the option for
+the usual process-local cache.
+
 For diagnostic recovery, set `APS5_SKIP_INVALID_INDIRECT_REGISTERS=1`
 on both the scoped runtime and the export worker. This opts extended streams
 into a limited version of the AnyPS5 invalid-list policy. Only indirect
