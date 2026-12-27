@@ -45,7 +45,9 @@ public:
     // The dispatcher handles zero and one element without calling the guest.
     void begin(cpu::GuestMemory& memory, const cpu::Registers& r, Limit limit = Limit::standard) {
         if (pending) throw std::runtime_error("invalid_sort_state");
-        constexpr size_t byte_limit = 1u << 20;
+        // The live bridge opts in with large mappings. Only the final
+        // checked permutation needs a second buffer of the same size.
+        const size_t byte_limit = limit == Limit::live ? 8u << 20 : 1u << 20;
         // The larger profile can use every representable uint16_t index.
         // Two index arrays cost at most 256 KiB and 16 merge passes bound
         // callback work even when the comparator is inconsistent.
