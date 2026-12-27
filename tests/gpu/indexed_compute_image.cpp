@@ -124,7 +124,8 @@ void repeated_grid_colors() {
     constexpr Image half{base>>8,71u<<20,0,0x91b00fac,0,0x700000,0,0};
     constexpr Image rg{base>>8,23u<<20,0,0x91b0022c,0,0x700000,0,0};
     constexpr Image full{base>>8,77u<<20,0,0x91b00fac,0,0x700000,0,0};
-    for (auto d : {color,half,rg,full}) {
+    constexpr Image standard{base>>8,71u<<20,0,0x90900fac,0,0x700000,0,0};
+    for (auto d : {color,half,rg,full,standard}) {
         check(grid_color_sample(3,d) && !grid_color_sample(10,d));
         d[1] ^= 1u<<20;
         check(!grid_color_sample(3,d));
@@ -188,6 +189,16 @@ void repeated_grid_colors() {
     fails("unsupported_plain_rgba32_image",resolve);
     slot(0,full);
     views.front().descriptor=full;
+    slot(1,standard);
+    views.back().descriptor=standard;
+    check(resolve().reads.size()==2);
+    auto wide=standard;
+    wide[2]=32; // 129 wide needs two Standard64KB blocks.
+    slot(1,wide);
+    views.back().descriptor=wide;
+    fails("missing_range",resolve);
+    slot(1,standard);
+    views.back().descriptor=standard;
     memory[3].data=memory[3].data.first(16);
     fails("missing_range",resolve);
 }
