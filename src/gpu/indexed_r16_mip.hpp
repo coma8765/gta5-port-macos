@@ -14,7 +14,21 @@ inline constexpr std::array<Position,11> positions{{
     {43,0,0}, {11,0,0}, {3,0,0}, {1,0,0},
     {0,128,0}, {0,0,64}, {0,64,0}, {0,0,32}, {0,32,0}, {0,16,16}, {0,0,24}
 }};
+// Both supported chains end at 2x2. Reverse packing puts the 1024
+// chain at exactly the same offsets as levels 1..10 of the 2048 chain.
+// The complete backing uniquely determines the table's first entry.
 inline constexpr size_t backing = (1+2+8+32+128)*65536;
+inline constexpr size_t smaller = size_t(positions[0].block)*65536;
+inline constexpr size_t first_level(size_t bytes) {
+    return bytes==backing ? 0 : bytes==smaller ? 1 : positions.size();
+}
+
+inline constexpr size_t descriptor_bytes(std::span<const Word> d) {
+    if (d.size()!=8 || (d[1]&~255u)!=0xc0d00000 || d[4] || d[6] || d[7]) return 0;
+    if (d[2]==0x1ffc1ff && d[5]==0x7000a0) return backing;
+    if (d[2]==0xffc0ff && d[5]==0x700090) return smaller;
+    return 0;
+}
 }
 
 struct IndexedR16Mip {
@@ -23,10 +37,11 @@ struct IndexedR16Mip {
     Word width, height, level;
 
     size_t offset(Word x, Word y) const {
-        if (level >= indexed_r16_detail::positions.size() || width != (2048u >> level) ||
-            height != width || bytes != indexed_r16_detail::backing || x >= width || y >= height)
+        const auto first = indexed_r16_detail::first_level(bytes);
+        if (level >= indexed_r16_detail::positions.size()-first || width != (2048u >> (first+level)) ||
+            height != width || x >= width || y >= height)
             throw Error{"invalid_indexed_r16_mip_coordinates",0,address,bytes,"resource"};
-        const auto location = indexed_r16_detail::positions[level];
+        const auto location = indexed_r16_detail::positions[first+level];
         const auto block = location.block + (y/128)*((width+255)/256) + x/256;
         x = x%256 + location.x;
         y = y%128 + location.y;
@@ -44,29 +59,34 @@ inline bool indexed_r16_mip_control(Word control) {
     return level < indexed_r16_detail::positions.size() && control == (0x90900204u | (level*0x11000));
 }
 
-inline IndexedR16Mip indexed_r16_mip(Address base, Word level) {
-    if (!base || base%65536 || level >= indexed_r16_detail::positions.size())
+inline IndexedR16Mip indexed_r16_mip(Address base, Word level, size_t bytes = indexed_r16_detail::backing) {
+    const auto first = indexed_r16_detail::first_level(bytes);
+    if (!base || base%65536 || level >= indexed_r16_detail::positions.size()-first)
         throw Error{"invalid_indexed_r16_mip",0,base,0,"resource"};
-    check_resource_range(base,indexed_r16_detail::backing);
-    return {base,indexed_r16_detail::backing,2048u>>level,2048u>>level,level};
+    check_resource_range(base,bytes);
+    const Word side = 2048u >> (first+level);
+    return {base,bytes,side,side,level};
 }
 
-// Single R001 view of a 2048-square R16_FLOAT image. MAX_MIP in word 5
-// defines the allocation independently of BASE_LEVEL == LAST_LEVEL.
+// MAX_MIP determines the complete allocation independently of the
+// single BASE_LEVEL == LAST_LEVEL exposed to compute.
 inline IndexedR16Mip indexed_r16_mip(std::span<const Word> d) {
-    if (d.size()!=8 || (d[1]&~255u)!=0xc0d00000 || d[2]!=0x1ffc1ff ||
-        !indexed_r16_mip_control(d[3]) || d[4] || d[5]!=0x7000a0 || d[6] || d[7])
+    const auto bytes = indexed_r16_detail::descriptor_bytes(d);
+    if (!bytes || !indexed_r16_mip_control(d[3]) || ((d[3]>>12)&15) > ((d[5]>>4)&15))
         throw Error{"unsupported_indexed_r16_mip",0};
     const auto base = (Address(d[0])<<8) | (Address(d[1]&255)<<40);
-    return indexed_r16_mip(base,(d[3]>>12)&15);
+    return indexed_r16_mip(base,(d[3]>>12)&15,bytes);
 }
 
-// Pixel sampling exposes levels 0..10 in one view. Keep single-level
-// compute/storage validation separate even though the backing is shared.
+inline constexpr bool indexed_r16_chain_control(Word control) {
+    return control == 0x90990204 || control == 0x909a0204;
+}
+
+// Pixel sampling exposes every level from zero through MAX_MIP.
 inline IndexedR16Mip indexed_r16_chain(std::span<const Word> d) {
-    if (d.size()!=8 || (d[1]&~255u)!=0xc0d00000 || d[2]!=0x1ffc1ff ||
-        d[3]!=0x909a0204 || d[4] || d[5]!=0x7000a0 || d[6] || d[7])
+    const auto bytes = indexed_r16_detail::descriptor_bytes(d);
+    if (!bytes || !indexed_r16_chain_control(d[3]) || ((d[3]>>16)&15)!=((d[5]>>4)&15))
         throw Error{"unsupported_indexed_r16_chain",0};
-    return indexed_r16_mip((Address(d[0])<<8) | (Address(d[1]&255)<<40),0);
+    return indexed_r16_mip((Address(d[0])<<8) | (Address(d[1]&255)<<40),0,bytes);
 }
 }
