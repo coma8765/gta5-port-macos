@@ -466,10 +466,11 @@ writes and while the most recently delivered D-pad mask and Cross bit are zero. 
 works with the default neutral controller. It neither enables logging nor
 polls the controller itself. With `--pad-stdin`, a committed indexed flip
 after a new delivery starts another six-minute interval for the session
-and shader worker, up to the requested poll. No delivery, a repeated
-ordinal, or further polls after that threshold cannot extend the interval.
-The default neutral controller retains the original limit. Compare the two captures visually for an actual selection
-change. A successful write alone cannot establish that the menu reacted.
+and its shader request wait. The export worker keeps its own request limit
+and idle timeout. Once the requested poll is reached, later flips cannot
+renew the interval. Flips without a new delivery never extend it.
+The default neutral controller retains the original limit. Compare the
+two captures visually for an actual selection change. A successful write alone cannot establish that the menu reacted.
 
 ### Interactive indexed presentation
 
@@ -480,7 +481,7 @@ execution. The window supplies the shared keyboard pad channel, so omit
 execution. The window has six minutes to reach its first committed indexed
 texture and six minutes between such flips. This interval measures guest
 progress even if macOS drops a drawable. Blank frames and offscreen work
-do not renew it. A window with a capture stop keeps its original deadline.
+do not renew it. A window with `--capture-varied-flip` keeps its original deadline.
 An expired interval cannot be renewed.
 
 With `--observe-pad-deliveries`, the window also logs D-pad and Cross

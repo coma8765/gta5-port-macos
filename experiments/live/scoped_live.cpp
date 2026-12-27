@@ -39,7 +39,9 @@
 #include "services/scoped_stat.hpp"
 #include "services/scalar_math.hpp"
 
+#include <cstdio>
 #include <iostream>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 
@@ -920,9 +922,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libScePad.prx") {
                 const auto before = delivery;
                 value = pad.dispatch(nid, engine.memory(), regs, monitor);
-                const bool edge = window && (before.directions != delivery.directions ||
-                                             before.confirm != delivery.confirm);
-                options.report_pad_delivery(std::cerr, before.ordinal, delivery, progress.indexed_flips, edge);
+                if (options.observe_pad && before.ordinal != delivery.ordinal) {
+                    const bool edge = window && (before.directions != delivery.directions ||
+                                                 before.confirm != delivery.confirm);
+                    if (edge || delivery.ordinal <= Checkpoints::max_pad_polls) {
+                        // Publish one record atomically with respect to Metal callbacks.
+                        std::ostringstream line;
+                        options.report_pad_delivery(line, before.ordinal, delivery, progress.indexed_flips, edge);
+                        std::fputs(line.str().c_str(),stderr);
+                    }
+                }
             } else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
