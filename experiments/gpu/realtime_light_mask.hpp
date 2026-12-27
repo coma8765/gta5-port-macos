@@ -7,22 +7,29 @@
 #include "gpu/shader/alpha_composite.hpp"
 #include "gpu/shader/filter.hpp"
 #include "gpu/shader/masked.hpp"
+#include "gpu/shader/red_modulation.hpp"
 
 #include <cstring>
-#include <string_view>
 
 namespace ps5::gpu {
-// Keep the existing consumer boundary until independent replay establishes
-// parity. A multiply and an empty channel alone cannot identify missing light.
-template<class Digest>
-bool is_light_pass(Word mask, Word blend, Word vertices, Address entry,
-                   std::span<const Snapshot> snapshots, Digest digest) try {
-    if (mask != 15 || blend != 0x61010008 || vertices != 6) return false;
-    constexpr std::size_t program_bytes = 141 * sizeof(Word);
-    constexpr std::string_view light_program =
-        "9c213b48c62a2866f2f9b9475da3120842a84e3364a88e5c0919a0b750a10cdd";
-    const auto code = find_resource_range(entry, program_bytes, snapshots);
-    return !code.empty() && digest(code) == light_program;
+inline bool is_light_pass(Word mask, Word blend, Word vertices, Address entry,
+                          std::span<const Snapshot> snapshots) try {
+    if (mask != 15 || vertices != 6 || entry % sizeof(Word)) return false;
+    const auto equations = decode_blend_equations(blend, 0);
+    if (!equations.enabled ||
+        equations.color != BlendEquation{BlendFactor::destination_color, BlendFactor::zero} ||
+        equations.alpha != BlendEquation{BlendFactor::one, BlendFactor::one}) return false;
+    // Registered entries can share a snapshot with other programs. Bound
+    // the decoder and require one unambiguous range through the export.
+    std::array<Word, 256> words;
+    for (const auto& snapshot : snapshots) {
+        if (entry < snapshot.address || entry - snapshot.address >= snapshot.data.size()) continue;
+        const auto count = std::min<size_t>(words.size(), (snapshot.data.size() - (entry - snapshot.address)) / sizeof(Word));
+        const auto bytes = resource_range(entry, count * sizeof(Word), snapshots);
+        std::memcpy(words.data(), bytes.data(), bytes.size());
+        return zero_red_exports_black(std::span(words).first(count));
+    }
+    return false;
 } catch (const Error&) {
     return false;
 }

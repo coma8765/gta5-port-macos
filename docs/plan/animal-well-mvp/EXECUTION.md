@@ -78,8 +78,10 @@ Use flips 1–30 for warm-up and 31–150 for the throughput measurement.
 and 963 when reached. These are headless readbacks. Keep sample and source
 files private.
 
-The ordered Metal path still limits light-mask handling to the known
-multiplicative shader and its 320 × 180 RGBA8 bindings. It follows the
+The ordered Metal path checks the multiply blend, equal-size RGBA8
+bindings and the fragment program's zero-input path. It requires a red-only
+sample, an execution-mask branch that skips nonzero shading for zero red,
+and an opaque black export on that path. It follows the
 sampled version back through an optional horizontal and vertical filter
 pair. A transparent clear followed by a decoded GBA-only alpha composite
 leaves red unwritten. In that case the multiply preserves scene RGB and
@@ -88,10 +90,10 @@ constant red fills uncovered texels using destination alpha. Opaque black
 tiles remain black even when the entire plane is dark. Unknown producer
 chains use ordinary blending.
 
-The generated Metal regression checks these cases. Before removing the
-consumer restriction, verify the private menu pair at 962 and 963, the
-flower at 1899, and an intentional blackout. A deliberate transparent
-clear with exactly the same GBA-only history is still ambiguous.
+The generated Metal regression checks these cases. For private validation
+compare menu readbacks 962 and 963, check the flower at 1899 and exercise
+an opaque blackout. A deliberately omitted red plane with the same
+transparent clear and GBA-only history remains indistinguishable.
 The intro may contain colored pixels well before the menu. The automatic input
 test ignores those earlier frames and still requires the exact menu readback.
 

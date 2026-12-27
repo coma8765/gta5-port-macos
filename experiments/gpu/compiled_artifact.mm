@@ -1809,7 +1809,7 @@ static_assert(gpu_busy_seconds(1, 4, 3, 6) == 5);
 static_assert(gpu_busy_seconds(1, 6, 2, 3) == 5);
 
 // Plan before creating pipelines because coverage must run on the producer,
-// while the consumer supplies the compatibility boundary.
+// while the consumer establishes the zero-input behavior.
 std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
                                        std::span<const OrderedArtifact> artifacts,
                                        std::span<const Snapshot> snapshots) {
@@ -1822,18 +1822,20 @@ std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
         }
         return false;
     };
+    const auto triangles = [](const CommandEvent& packet) {
+        return packet.require(0xc242) == static_cast<Word>(PrimitiveTopology::triangle_list);
+    };
     std::vector<LightMaskPass> passes;
     for (size_t i = 0; i < plan.draws.size(); ++i) {
         const auto& item = plan.draws[i];
         const auto& sample = item.sampled[0];
         const auto& draw = item.packet;
         const auto& compiled = artifacts[i].modules();
-        if (!sample || !item.versions.sampled[0] || sample->format != TiledPixelFormat::rgba8_unorm ||
-            sample->width != 320 || sample->height != 180 || item.target.format != sample->format ||
+        if (!sample || !item.versions.sampled[0] || !triangles(draw) || sample->format != TiledPixelFormat::rgba8_unorm ||
+            item.target.format != sample->format ||
             item.target.width != sample->width || item.target.height != sample->height ||
             !is_light_pass(draw.require(0xa08e) & draw.require(0xa08f), draw.require(0xa1e0),
-                           compiled.vertex_count, compiled.fragment.guest_entry, snapshots,
-                           [](auto code) { return std::string(digest(code).UTF8String); })) continue;
+                           compiled.vertex_count, compiled.fragment.guest_entry, snapshots)) continue;
         const auto& image = binding(compiled.fragment, CompiledBindingKind::sampled_image,
                                     CompiledBindingRole::guest_images, 68, draw.offset);
         if (image.count != 1) continue;
@@ -1843,7 +1845,8 @@ std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
             const auto& packet = producer.packet;
             passes.push_back({producer.target, producer.versions.before, producer.versions.after,
                 packet.require(0xa08e), packet.require(0xa08f), packet.require(0xa1e0),
-                packet.count, artifacts[index].modules().fragment.guest_entry, producer.versions.sampled[0]});
+                triangles(packet) ? packet.count : 0, artifacts[index].modules().fragment.guest_entry,
+                producer.versions.sampled[0]});
         }
         size_t assembly{};
         const auto action = light_action(passes, *item.versions.sampled[0], snapshots, transparent, &assembly);

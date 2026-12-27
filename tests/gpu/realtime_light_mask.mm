@@ -8,33 +8,47 @@
 #include <array>
 #include <initializer_list>
 #include <span>
-#include <string_view>
 
 using namespace ps5::gpu;
 
-static bool match_light_pass() {
-    uint8_t bytes[568]{};
-    const Snapshot memory[]{{0x3000, bytes}, {0x1000, bytes}};
-    unsigned calls = 0;
-    const auto identify = [&](std::span<const uint8_t> code) -> std::string_view {
-        ++calls;
-        if (code.data() != bytes + 4 || code.size() != 564) return {};
-        return "9c213b48c62a2866f2f9b9475da3120842a84e3364a88e5c0919a0b750a10cdd";
-    };
-    constexpr Word multiply = 0x61010008;
-    if (is_light_pass(14, multiply, 6, 0x1004, memory, identify) ||
-        is_light_pass(15, 0x61610504, 6, 0x1004, memory, identify) ||
-        is_light_pass(15, multiply, 12, 0x1004, memory, identify) ||
-        is_light_pass(15, multiply, 6, 0x1008, memory, identify) ||
-        is_light_pass(15, multiply, 6, UINT64_MAX, memory, identify) || calls) return false;
-    if (is_light_pass(15, multiply, 6, 0x1000, memory, identify)) return false;
-    for (auto address : {0x1004, 0x3004})
-        if (!is_light_pass(15, multiply, 6, address, memory, identify)) return false;
-    return calls == 3;
-}
-
 static Snapshot program(Address entry, std::span<const Word> words) {
     return {entry, {reinterpret_cast<const uint8_t*>(words.data()), words.size_bytes()}};
+}
+
+static bool match_light_pass() {
+    // Assembled from red_modulation.s with LLVM for gfx1010 wave64.
+    constexpr std::array<Word, 40> shader{
+        0xbe90047e, 0xbefe0a7e, 0xbe92047e, 0xbe9603ff, 0x3d800000,
+        0xbe9703ff, 0x3e000000, 0xbe9803ff, 0x3ec00000, 0x7e000280,
+        0xf0800108, 0x00400301, 0xbf8c3f70, 0x7c0c06ff, 0x3f200000,
+        0x7c0c06f9, 0x06868218, 0x7c0c06f9, 0x06868017, 0x7c382cf9,
+        0x86060003, 0xbf880001, 0x7e0002f2, 0xbefe0412, 0x08020103,
+        0x40020101, 0x3e000000, 0x1e020300, 0x100402f9, 0x068626f0,
+        0x5e000301, 0x06060501, 0xd51f0003, 0x42020501, 0xd52f0001,
+        0x0201e503, 0xbefe0410, 0xf8001c0f, 0x00000100, 0xbf810000,
+    };
+    constexpr Word multiply = 0x61010008;
+    const Snapshot memory[]{program(0x1000, shader), program(0x3000, shader)};
+    for (Address address : {0x1000, 0x3000})
+        if (!is_light_pass(15, multiply, 6, address, memory)) return false;
+    if (is_light_pass(14, multiply, 6, 0x1000, memory) ||
+        is_light_pass(15, 0x61610504, 6, 0x1000, memory) ||
+        is_light_pass(15, multiply, 12, 0x1000, memory) ||
+        is_light_pass(15, multiply, 6, 0x1004, memory) ||
+        is_light_pass(15, multiply, 6, UINT64_MAX, memory)) return false;
+    for (size_t n = 0; n < shader.size(); ++n)
+        if (zero_red_exports_black(std::span(shader).first(n))) return false;
+    const auto accepts = [&](size_t at, Word value) {
+        auto code = shader;
+        code[at] = value;
+        return zero_red_exports_black(code);
+    };
+    return accepts(4, 0x3e800000) && accepts(22, 0x7e000280) &&
+        !accepts(4, 0xbf000000) && !accepts(4, 0x7fc00000) && // negative or NaN cutoff
+        !accepts(9, 0x7e0002f2) && !accepts(10, 0xf0800208) && // nonzero seed or green
+        !accepts(11, 0x004003ff) && !accepts(11, 0x00410301) && !accepts(12, 0xbf800000) && // different resource or no wait
+        !accepts(21, 0xbf880002) && !accepts(21, 0xbf88ffff) && // bad EXECZ targets
+        !accepts(26, 0x7f800000) && !accepts(38, 0x101);
 }
 
 struct MaskFixture {
