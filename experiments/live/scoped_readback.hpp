@@ -1,11 +1,13 @@
 #pragma once
 
 #include "scoped_video.hpp"
+#include "cpu/zero_snapshot.hpp"
 #include "../gpu/offline_display.hpp"
 #include "../gpu/realtime_surface_write.hpp"
 #include "../gpu/save.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,6 +55,30 @@ class ScopedReadback {
     gpu::OfflineDisplay previous{};
     std::vector<uint8_t> scratch, last_guest, last_ppm;
     std::string last_directory;
+    bool last_zero{};
+
+    // The immutable zero pattern lets checked backends scan a single stream.
+    // Prove the entire saved allocation, including alpha and tile padding.
+    static bool all_zero(std::span<const uint8_t> bytes) {
+        const auto block = cpu::zero_snapshot();
+        while (!bytes.empty()) {
+            const auto n = std::min(block.size(), bytes.size());
+            if (std::memcmp(bytes.data(), block.data(), n)) return false;
+            bytes = bytes.subspan(n);
+        }
+        return true;
+    }
+
+    std::optional<bool> matches(cpu::GuestMemory& memory, uint64_t address) const {
+        if (!last_zero) return memory.compare_snapshot(address, last_guest);
+        const auto block = cpu::zero_snapshot();
+        for (size_t i = 0; i < last_guest.size(); i += block.size()) {
+            const auto part = block.first(std::min(block.size(), last_guest.size() - i));
+            const auto equal = memory.compare_snapshot(address + i, part);
+            if (!equal.value_or(false)) return equal;
+        }
+        return true;
+    }
 public:
     void capture(const gpu::OfflineDisplay& display, uint32_t index, std::string_view directory,
                  bool changes_only, cpu::GuestMemory& memory, auto&& save) {
@@ -68,7 +94,7 @@ public:
         // pending GPU writes require normal synchronization via memory.read.
         std::optional<bool> equal;
         if (comparable) {
-            equal = memory.compare_snapshot(address, last_guest);
+            equal = matches(memory, address);
             if (equal.value_or(false)) return;
         }
         std::vector<uint8_t> temporary;
@@ -82,6 +108,7 @@ public:
         if (changes_only) {
             last_directory = directory;
             previous = display;
+            last_zero = all_zero(guest);
             last_guest.swap(guest);
             last_ppm = std::move(ppm);
         } else {

@@ -16,6 +16,7 @@ struct ReadbackMemory final : cpu::GuestMemory {
     std::vector<uint8_t> guest;
     unsigned reads{}, comparisons{};
     bool supported{}, denied{};
+    size_t compare_limit{SIZE_MAX};
     uint64_t expected_address{};
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
         ++reads;
@@ -29,11 +30,53 @@ struct ReadbackMemory final : cpu::GuestMemory {
     }
     std::optional<bool> compare_snapshot(uint64_t address, std::span<const uint8_t> prior) override {
         ++comparisons;
-        check(address == expected_address && prior.size() == guest.size());
-        if (!supported || denied) return std::nullopt;
-        return std::ranges::equal(guest, prior);
+        const auto offset = address - expected_address;
+        check(offset <= guest.size() && prior.size() <= guest.size() - offset);
+        if (!supported || denied || offset >= compare_limit) return std::nullopt;
+        return std::ranges::equal(std::span(guest).subspan(offset, prior.size()), prior);
     }
 };
+
+void zero_readback() {
+    // Two full blocks plus one final row. Alternate addresses while checking
+    // the last visible channel, a failed save, and unsupported tail reads.
+    const gpu::OfflineDisplay display{1, 256, 513, {0x100000, 0x200000}, 1};
+    ReadbackMemory memory;
+    memory.supported = true;
+    memory.guest.resize(display.allocation_size());
+    live::ScopedReadback cache;
+    unsigned flips{}, saves{};
+    bool fail_save = false;
+    auto capture = [&] {
+        const auto index = flips++ % 2;
+        memory.expected_address = display.addresses[index];
+        cache.capture(display, index, "zero", true, memory, [&](const auto& ppm) {
+            check(ppm.back() == memory.guest[memory.guest.size() - 2]);
+            if (fail_save) throw std::runtime_error("save_failed");
+            ++saves;
+        });
+    };
+    capture();
+    capture();
+    check(saves == 1 && memory.reads == 1 && memory.comparisons == 3);
+    auto& blue = memory.guest[memory.guest.size() - 2];
+    blue = 1;
+    fail_save = true;
+    try { capture(); throw std::logic_error("save fault ignored"); }
+    catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "save_failed"); }
+    fail_save = false;
+    capture();
+    check(saves == 2 && memory.reads == 3 && memory.comparisons == 9);
+    capture();
+    check(saves == 2 && memory.reads == 3 && memory.comparisons == 10);
+    blue = 0;
+    capture();
+    check(saves == 3 && memory.reads == 4);
+    memory.compare_limit = 2 * cpu::zero_snapshot().size();
+    blue = 2;
+    capture();
+    check(saves == 4 && memory.reads == 5 && memory.comparisons == 14);
+}
 
 void readback_layout() {
     const std::string header = "P6\n3 2\n255\n";
@@ -105,6 +148,7 @@ void readback_layout() {
 
 int main() try {
     readback_layout();
+    zero_readback();
     constexpr auto open = services::video_out_open_nid;
     constexpr auto attr = services::video_attribute_nid;
     constexpr auto group = services::video_buffers_nid;
