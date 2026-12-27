@@ -35,6 +35,19 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([fixture, loop, "1000000000"], check=True)
     (limited,), disabled = run(loop, "--scoped-seconds", "1")
     assert limited["reason"] == "deadline" and not disabled, limited
+    # A scaled guest sleep must advance TSC by the requested guest duration.
+    # A longer scaled wait must still stop at the independent host deadline.
+    clock = root / "clock"
+    divisor = "--guest-clock-divisor"
+    subprocess.run([fixture, clock, "100000", "clock"], check=True)
+    (sample,), (clock_report,) = run(clock, divisor, "4", validate)
+    assert sample["reason"] == "unresolved_call", sample
+    before, after = clock_report["current"]["args"][:2]
+    assert after - before >= 1596300209 // 10, (before, after)
+    (limited,), _ = run(clock, divisor, "32", "--scoped-seconds", "1")
+    assert limited["reason"] == "deadline", limited
+    run(clock, divisor, "2", "--checkpoint-load", root / "state", status=2)
+
     checked, (report,) = run(guest, validate)
     assert checked == baseline
     assert report["category"] == "unresolved_import" and report["reason"] == "unresolved_call"

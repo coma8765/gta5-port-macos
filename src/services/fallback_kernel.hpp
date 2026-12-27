@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 
 #include "ps5/cpu.hpp"
 #include "services/counter.hpp"
@@ -65,7 +66,7 @@ public:
     // Construct once per session. An injected time source must be monotonic.
     explicit FallbackKernel(Sample now = nullptr, uint64_t thread_identity = 0)
         : main_fs(thread_identity), current_fs(thread_identity),
-          sample(now ? now : +[]() -> Counter::Time { return Counter::Clock::now(); }),
+          sample(now ? now : +[]() -> Counter::Time { return GuestClock::steady_now(); }),
           origin(sample()) {
         threads.emplace(main_fs, Thread{100000, process_mask});
     }

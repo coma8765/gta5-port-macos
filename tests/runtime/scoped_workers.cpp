@@ -13,9 +13,38 @@ namespace {
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
+
+void scaled_timer() {
+    using namespace std::chrono_literals;
+    using Host = std::chrono::steady_clock;
+    using Guest = services::GuestClock;
+    const Guest clock(4);
+    constexpr uint64_t text = 0x400000, fs = 0x410000;
+    auto engine = cpu::unicorn();
+    engine->map(text, page, 5);
+    engine->write(text, std::array<uint8_t, 1>{0xcc});
+    const auto id = engine->create({.rip=text, .fs=fs});
+    services::FallbackKernel kernel(nullptr, fs);
+    ScopedCallbacks bridge;
+    runtime::Session session(*engine, std::array{id}, 64, 16, Host::now() + 2s);
+    ScopedSchedule schedule(session, kernel, {id, fs, fs, fs + page}, bridge, fs + 320);
+    const std::array traps{runtime::Trap{text, text + 1}};
+    const auto event = schedule.next(traps);
+    services::Counter counter;
+    const auto ticks = counter.read();
+    const auto start = Host::now();
+    check(schedule.delay(event, 33, 3000) && !session.has_runnable(), "scaled timer not parked");
+    const auto resumed = schedule.next(traps);
+    check(Host::now() - start >= 12ms - 1us, "scaled sleep returned early");
+    check(counter.read() - ticks >= services::Counter::frequency() * 3 / 1000, "scaled TSC elapsed");
+    check(resumed.thread == id && !schedule.delay(resumed, 33, 3000), "scaled timer double park");
+    schedule.validate(33);
+}
 }
 
 int main() try {
+    scaled_timer();
+    check(services::GuestClock::divisor() == 1, "scaled timer leaked");
     constexpr uint64_t text = 0x400000, data = text + page, slot = data + 64;
     using Word = std::array<uint8_t, 8>;
     auto engine = cpu::unicorn();

@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 #include "ps5/cpu.hpp"
 #include <bit>
 #include <chrono>
@@ -15,7 +16,7 @@ inline constexpr std::array<std::string_view, 3> fallback_rtc_nids{
 };
 
 inline uint32_t fallback_rtc(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
-                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
+                             std::chrono::system_clock::time_point now = GuestClock::realtime_now()) {
     using namespace std::chrono;
     constexpr uint32_t bad_pointer = 0x80b50002, bad_value = 0x80b50003;
     constexpr int64_t epoch = 719162ll * 86400000000;

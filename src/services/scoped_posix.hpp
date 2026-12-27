@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 
 #include "ps5/cpu.hpp"
 
@@ -68,7 +69,7 @@ inline constexpr std::string_view scoped_gettimeofday_nid = "n88vx3C5nW8";
 inline uint32_t scoped_gettimeofday(cpu::GuestMemory& memory, uint64_t tv,
                                     uint64_t zone, uint64_t error_slot) {
     timespec now{};
-    if (::clock_gettime(CLOCK_REALTIME, &now)) return UINT32_MAX;
+    if (GuestClock::read(CLOCK_REALTIME, &now)) return UINT32_MAX;
     const std::array<int64_t, 2> time{now.tv_sec, now.tv_nsec / 1000};
     if ((tv && (tv > UINT64_MAX - 15 ||
                 memory.write(tv, std::bit_cast<std::array<uint8_t, 16>>(time)) != cpu::CopyResult::ok)) ||
@@ -126,7 +127,7 @@ class ScopedPosix {
         uint32_t depth;
         bool signalled{};
         std::optional<Clock::time_point> deadline{};
-        bool expired() const { return !signalled && deadline && Clock::now() >= *deadline; }
+        bool expired() const { return !signalled && deadline && GuestClock::steady_now() >= *deadline; }
     };
     std::vector<Waiter> waits;
     bool in_use(uint64_t slot) const {
@@ -193,7 +194,7 @@ class ScopedPosix {
                 return expired ? 60 : 0; // Guest ETIMEDOUT, with mutex reacquired.
             }
             if (kernel && nid == cond_timedwait) {
-                deadline = Clock::now() + std::chrono::microseconds(uint32_t(r.rdx));
+                deadline = GuestClock::steady_now() + std::chrono::microseconds(uint32_t(r.rdx));
             } else if (nid == cond_timedwait) {
                 // AnyPS5 7251c7a8 libkernel/Pthread/Posix/Cond.cpp, absolute
                 // realtime timespec copied once, before releasing the mutex.
@@ -202,9 +203,9 @@ class ScopedPosix {
                     memory.read(r.rdx, bytes) != cpu::CopyResult::ok) return invalid;
                 const auto [sec, ns] = std::bit_cast<std::array<int64_t, 2>>(bytes);
                 timespec now{};
-                if (sec < 0 || ns < 0 || ns >= 1000000000 || clock_gettime(CLOCK_REALTIME, &now))
+                if (sec < 0 || ns < 0 || ns >= 1000000000 || GuestClock::read(CLOCK_REALTIME, &now))
                     return invalid;
-                const auto start = Clock::now();
+                const auto start = GuestClock::steady_now();
                 // The session deadline is much shorter than one day.
                 if (sec > now.tv_sec + 86400) deadline = Clock::time_point::max();
                 else if (sec < now.tv_sec) deadline = start;

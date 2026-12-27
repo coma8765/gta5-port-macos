@@ -239,6 +239,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPlayGo playgo(tree);
     services::Random random;
     services::Counter counter;
+    // Scaled RDTSC and kernel counter imports share one session origin.
+    // The engine outlives this stack frame, including on a diagnostic stop.
+    struct TscBinding {
+        cpu::Engine& engine;
+        bool scaled;
+        ~TscBinding() { if (scaled) cpu::set_scoped_tsc(engine, nullptr, nullptr); }
+    };
+    if (options.guest_clock_divisor != 1)
+        cpu::set_scoped_tsc(engine, &counter, [](void* p) {
+            return static_cast<services::Counter*>(p)->read();
+        });
+    const TscBinding tsc{engine, options.guest_clock_divisor != 1};
     services::FallbackKernel kernel(nullptr, scoped_fs);
     services::FallbackFiles files(tree);
     services::ScopedStat file_stat(tree, files.metadata);
@@ -324,7 +336,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         schedule.notify_queues(queues);
     };
     const auto clock_ticks = [&] {
-        const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+        const auto elapsed = services::GuestClock::steady_now().time_since_epoch();
         const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
         if (progress.stream) progress.stream->clock(tick);
         return tick;
@@ -1385,6 +1397,9 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
             throw std::runtime_error("invalid_scoped_seconds");
         if (options.large_mappings && (options.enabled() || options.extended_mappings))
             throw std::runtime_error("invalid_large_mapping_options");
+        if (options.guest_clock_divisor != 1 && options.enabled())
+            throw std::runtime_error("invalid_guest_clock_checkpoint");
+        const services::GuestClock guest_clock(options.guest_clock_divisor);
         if (options.validate_runtime) progress.validation = std::make_unique<ScopedValidation>();
         auto tree = content::open_tree(source);
         const auto application = content::describe(*tree);

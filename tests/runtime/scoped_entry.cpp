@@ -36,6 +36,29 @@ void deadline_options() {
         parse({flag, bad}, 0);
 }
 
+void guest_clock_options() {
+    auto parse = [](std::vector<std::string> flags, unsigned expected) {
+        std::vector<char*> argv(3);
+        for (auto& flag : flags) argv.push_back(flag.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()) == (expected != 0),
+              "unexpected guest clock parse result");
+        if (expected) check(options.guest_clock_divisor == expected, "wrong clock divisor");
+    };
+    constexpr auto flag = "--guest-clock-divisor";
+    parse({}, 1);
+    parse({flag, "1", "--checkpoint-load", "state"}, 1);
+    parse({"--experimental-fexcore", flag, "32", "--large-mappings", "--scoped-seconds", "2"}, 32);
+    parse({flag, "4", "--unicorn"}, 4);
+    parse({flag}, 0);
+    parse({flag, "1", flag, "2"}, 0);
+    parse({flag, "2", "--checkpoint-save", "state", "--checkpoint-after-init"}, 0);
+    parse({"--checkpoint-load", "state", flag, "2"}, 0);
+    parse({flag, "2", "--checkpoint-observe-from", "1"}, 0);
+    for (const char* bad : {"", "0", "01", "33", "-1", "+2", " 3", "3 ", "3.0", "18446744073709551616"})
+        parse({flag, bad}, 0);
+}
+
 void mapping_options() {
     auto parse = [](std::vector<std::string> flags, bool valid) {
         std::vector<char*> argv(3);
@@ -397,6 +420,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 
 int main() try {
     deadline_options();
+    guest_clock_options();
     mapping_options();
     varied_flip_options();
     scoped_flip_interval();

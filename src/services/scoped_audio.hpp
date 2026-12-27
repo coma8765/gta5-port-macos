@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 #include "ps5/cpu.hpp"
 
 #include <algorithm>
@@ -88,7 +89,7 @@ public:
 
     // AnyPS5 AudioOut2Context.cpp:502-550 waits for room both before and
     // after a blocking push. Sleep only the guest thread on the scoped timer.
-    std::optional<uint32_t> blocking_push(const cpu::Registers& r, Time& wake, Time now = Clock::now()) {
+    std::optional<uint32_t> blocking_push(const cpu::Registers& r, Time& wake, Time now = GuestClock::steady_now()) {
         auto c = std::ranges::find(contexts, r.rdi, &Context::id);
         if (auto it = submitted.find(r.fs); it != submitted.end()) {
             if (it->second.context != r.rdi) throw std::runtime_error("changed_audio_push");
@@ -112,7 +113,7 @@ public:
     }
 
     uint32_t delay_us(std::string_view nid, const cpu::Registers& r) const {
-        const auto now = Clock::now();
+        const auto now = GuestClock::steady_now();
         auto until = [now](Time t) -> uint32_t {
             if (t <= now) return 0;
             return uint32_t(std::min<int64_t>(UINT32_MAX, std::chrono::ceil<Us>(t - now).count()));
@@ -163,7 +164,7 @@ public:
             if (slot == contexts.end() || next_context == UINT64_MAX)
                 throw std::runtime_error("scoped_audio_context_limit");
             if (!write(r.rcx, next_context)) return invalid;
-            *slot = {next_context++, p[4] ? p[4] : 256u, p[3] ? p[3] : 1u, Clock::now()};
+            *slot = {next_context++, p[4] ? p[4] : 256u, p[3] ? p[3] : 1u, GuestClock::steady_now()};
             return 0;
         }
         if (nid == user_create) {
@@ -206,7 +207,7 @@ public:
                 return 0;
             }
             if (nid == advance) return 0; // No device-backed advanced queue.
-            const auto now = Clock::now();
+            const auto now = GuestClock::steady_now();
             const auto queued = c->level(now);
             if (nid == level) {
                 if ((r.rsi && !write(r.rsi, queued)) ||
@@ -254,7 +255,7 @@ public:
                 frames > rate) throw std::runtime_error("unsupported_legacy_audio_buffer");
             auto slot = std::ranges::find(legacy, 0, &Legacy::frames);
             if (slot == legacy.end()) return 0x80260005u;
-            *slot = {frames, rate, channels[format], bytes, type == 0, false, Clock::now(), type};
+            *slot = {frames, rate, channels[format], bytes, type == 0, false, GuestClock::steady_now(), type};
             return uint64_t(slot - legacy.begin() + 1);
         }
         if (nid != close && nid != output && nid != volume) throw std::runtime_error("unsupported_scoped_audio");
@@ -272,7 +273,7 @@ public:
         if (nid == output) {
             if (!samples(memory, r.rsi, uint64_t(port.frames) * port.channels * port.sample_bytes))
                 return 0x80260004u;
-            if (r.rsi) port.end = std::max(port.end, Clock::now()) + Us(1000000ull * port.frames / port.rate);
+            if (r.rsi) port.end = std::max(port.end, GuestClock::steady_now()) + Us(1000000ull * port.frames / port.rate);
             return port.frames;
         }
         if (!uint8_t(r.rsi)) return 0x80260013u;

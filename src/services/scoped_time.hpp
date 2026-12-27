@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 
 #include "ps5/cpu.hpp"
 
@@ -47,7 +48,7 @@ inline uint64_t scoped_time(std::string_view nid, cpu::GuestMemory& memory,
     const auto& [seconds, universal, local, ticks, make] = scoped_time_nids;
     if (nid == ticks) {
         timespec now{};
-        if (::clock_gettime(CLOCK_REALTIME, &now)) return 0;
+        if (GuestClock::read(CLOCK_REALTIME, &now)) return 0;
         return uint64_t(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
     }
     auto fault = [&]() -> uint64_t {
@@ -59,7 +60,7 @@ inline uint64_t scoped_time(std::string_view nid, cpu::GuestMemory& memory,
     };
     using Word = std::array<uint8_t, 8>;
     if (nid == seconds) {
-        const int64_t value = std::time(nullptr);
+        const int64_t value = GuestClock::seconds_now();
         if (r.rdi && (r.rdi > UINT64_MAX - 7 ||
                       memory.write(r.rdi, std::bit_cast<Word>(value)) != cpu::CopyResult::ok))
             return fault();

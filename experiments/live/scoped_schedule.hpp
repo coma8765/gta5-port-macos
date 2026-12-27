@@ -3,6 +3,7 @@
 #include "scoped_workers.hpp"
 #include "runtime/session.hpp"
 #include "services/fallback_kernel.hpp"
+#include "services/guest_clock.hpp"
 #include "services/scoped_equeue.hpp"
 #include <atomic>
 #include <chrono>
@@ -188,7 +189,7 @@ public:
     bool delay(const Event& event, uint64_t caller, uint32_t micros) {
         if (!micros || saved_caller) return false;
         session.retire(event.thread);
-        timers.emplace(Clock::now() + std::chrono::microseconds(micros), Pending{event, caller});
+        timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
         return true;
     }
     Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr) {
@@ -198,7 +199,7 @@ public:
             const auto now = Clock::now();
             if (now >= session.current_deadline()) throw std::runtime_error("deadline");
             const auto first = timers.begin();
-            if (first->first <= now) {
+            if (first->first <= services::GuestClock::steady_at(now)) {
                 auto pending = std::move(first->second);
                 timers.erase(first);
                 session.enqueue(pending.event.thread);
@@ -206,7 +207,10 @@ public:
                 return std::move(pending.event);
             }
             if (retries || session.has_runnable()) break;
-            std::this_thread::sleep_until(std::min({first->first, session.current_deadline(),
+            // Timers use guest time. Cancellation polling and execution limits
+            // stay on the host clock, including when every worker is asleep.
+            const auto wake = services::GuestClock::host_deadline(first->first);
+            std::this_thread::sleep_until(std::min({wake, session.current_deadline(),
                                                     now + std::chrono::milliseconds(10)}));
         }
         if (!retries) {

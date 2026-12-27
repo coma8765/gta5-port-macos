@@ -48,7 +48,10 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool archive = mode == "archive";
     const bool recycle = mode == "recycle";
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
-    const auto slots = archive ? 6u : recycle ? 5u : 4u;
+    const bool clock = mode == "clock";
+    const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
+    const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
+    const auto slots = archive || clock ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
@@ -85,6 +88,18 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(init);
     elf.bytes[init] = 0xc3;
 
+    if (clock) {
+        // Expose both TSC samples to validation through the final import.
+        call(tsc);
+        emit({0x49, 0x89, 0xc4, 0xbf}); // mov r12,rax; mov edi,microseconds
+        elf.put(pc, iterations);
+        pc += 4;
+        call(sleep);
+        call(tsc);
+        emit({0x4c, 0x89, 0xe7, 0x48, 0x89, 0xc6}); // mov rdi,r12; mov rsi,rax
+        call(missing);
+        return elf;
+    }
     if (recycle) {
         // Repeatedly create a joinable worker and verify its return value
         // inside the guest before issuing the next request. The child uses
@@ -160,7 +175,7 @@ void write_image(const std::filesystem::path& path, const Elf& image) {
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
-    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" && mode != "recycle") return 2;
+    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" && mode != "recycle" && mode != "clock") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

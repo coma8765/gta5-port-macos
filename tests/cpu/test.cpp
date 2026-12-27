@@ -17,6 +17,33 @@ static void expect(bool pass, const char* error) {
 
 static constexpr uint64_t code = 0x400000;
 
+static void scoped_timestamps(Engine& cpu) {
+    uint64_t ticks = 0x87654321ffffffffull;
+    auto sample = +[](void* p) { return (*static_cast<uint64_t*>(p))++; };
+    set_scoped_tsc(cpu, &ticks, sample);
+    cpu.map(code, 4096, 5);
+    cpu.write(code, std::array<uint8_t,7>{0x0f,0x31,0xcc,0x0f,0x01,0xf9,0xcc});
+    auto read = [&](bool serial) {
+        auto id = cpu.create({.rip=code + (serial ? 3 : 0), .rax=UINT64_MAX,
+                              .rdx=UINT64_MAX, .rcx=UINT64_MAX});
+        auto out = cpu.run(id, 4, Clock::now() + 1s);
+        expect(out.reason == Reason::service && out.trap_pc == code + (serial ? 6 : 2),
+               "timestamp retirement");
+        expect(out.state.rcx == (serial ? 0 : UINT64_MAX), "timestamp auxiliary register");
+        expect(!(out.state.rax >> 32) && !(out.state.rdx >> 32), "timestamp zero extension");
+        return (out.state.rdx << 32) | out.state.rax;
+    };
+    for (bool serial : {false, true, false, true}) {
+        const auto before = ticks;
+        expect(read(serial) == before && ticks == before + 1, "shared instruction clock");
+    }
+    set_scoped_tsc(cpu, nullptr, nullptr);
+    const auto before = ticks;
+    read(false);
+    read(true);
+    expect(ticks == before, "timestamp reader release");
+}
+
 static void clzero(Engine& cpu) {
     constexpr uint64_t data = 0x100191000, page = 4096, ro = data + page;
     cpu.map(code, page, 5);
@@ -518,6 +545,8 @@ static void replace_translated_text() {
 }
 
 int main() try {
+    scoped_timestamps(*unicorn());
+    if (fexcore_primary_available()) scoped_timestamps(*fexcore());
     clzero(*unicorn());
     if (fexcore_primary_available()) clzero(*fexcore());
     paused_jump_state();
