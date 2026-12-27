@@ -2,7 +2,10 @@
 from array import array
 from dataclasses import replace
 from pathlib import Path
+import struct
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
@@ -25,6 +28,66 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_independent_accounting_distances(self):
+        # A long two-block arm and a shorter three-block arm reach a load
+        # and indirect exit. A refusal of that load counts the admission.
+        blocks, spans = inventory([(0, '85c9 741c ffc0 ffc0 ffc0 ffc0 eb32'),
+                                   (32, 'eb0e'), (48, 'eb0e'), (64, '8b1e 41ffe2')])
+        graph, = choose(blocks, spans, [0, 4, 64, None, 0, 32, 48, 64, None]*3)
+        graph = replace(graph, roots=(0,))
+        self.assertEqual(native_graph.distances(graph), ((0,0), (2,1), (2,1), (3,2), (4,2)))
+        self.assertEqual(native_graph.distances(replace(graph, roots=(0,4)))[4], (0,0))
+
+        def render(**options):
+            return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))
+
+        for mode in ({}, {'stack': True}, {'offsets': {}, 'lazy_flags': True}):
+            original = render(**mode)
+            self.assertEqual(original, render(**mode, edge_accounting=False))
+            text = render(**mode, edge_accounting=True)
+            self.assertNotIn('credit', original)
+            self.assertEqual(text.count('if (credit <'), len(graph.nodes))
+            self.assertEqual(text.count('std::atomic_ref(m.cancel)'), len(graph.nodes))
+            self.assertNotIn('--left;', text)
+            self.assertEqual(text.count('credit -= 3;'), 1)
+            self.assertEqual(text.count('visits += 1;'), 1)
+            self.assertIn('if (credit < 6)', text)
+            self.assertIn('credit - 4, visits + 3, true);', text)
+            self.assertIn('return save(target, credit - 6, visits + 3);', text)
+        blocks[BASE+4][0][1].append('credit = 0;')
+        with self.assertRaisesRegex(ValueError, 'noncanonical graph accounting helper'):
+            render(edge_accounting=True)
+
+    def test_accounting_cycles_and_unreachable(self):
+        blocks, spans = inventory([(0, 'eb00 ebfc')])
+        graph, = choose(blocks, spans, [0, 2, 0, None]*3)
+        graph = replace(graph, roots=(0,))
+        self.assertEqual(native_graph.distances(graph), ((0,0), (1,1)))
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], edge_accounting=True))
+        self.assertIn('credit -= 2; visits += 2; goto L0;', text)
+        # A graph can omit a cold direct edge. A disconnected node has no
+        # sound distance and must leave the entire graph in canonical mode.
+        first, second = graph.nodes
+        cold = replace(graph, nodes=(replace(first, successors=()), second))
+        self.assertIsNone(native_graph.distances(cold))
+        args = (blocks, spans, set(), None, [cold])
+        self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, edge_accounting=True)))
+
+    def test_accounting_cli(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            raw, trace, header = (folder / s for s in ('input', 'trace', 'output'))
+            raw.write_bytes(bytes.fromhex('eb00ebfc'))
+            trace.write_bytes(struct.pack('<QQQ', BASE, BASE+2, 0)*3)
+            cmd = [sys.executable, '-B', arm.__file__, '--raw', raw, '--base', hex(BASE),
+                   '--output', header, '--graph-edge-accounting']
+            rejected = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn('--graph-edge-accounting requires --graph-trace', rejected.stderr)
+            self.assertFalse(header.exists())
+            subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
+            self.assertIn('uint64_t credit = m.left, visits = 0;', header.read_text())
+
     def test_calls(self):
         # CALL +8, INC / RET, INC / RET. Neither the continuation nor an
         # observed unrelated return is an authorized direct CALL edge.

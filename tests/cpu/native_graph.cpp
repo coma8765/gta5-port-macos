@@ -110,6 +110,77 @@ void compare(Runner run, const State& initial, Run cfg) {
     ++checks;
 }
 
+// Compare link stats as well as state. A correct register result alone
+// can hide a missed admission, double charge or stale stack refresh count.
+void accounting_paths() {
+    auto check = [](const State& s, Run cfg) {
+        struct Pair { Runner control, run; };
+        constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
+                               {lazy_offset, accounted_lazy_offset}};
+        for (const auto& [control, run] : pairs) {
+            auto a = s, b = s;
+            const auto expected = control(a,cfg);
+            const auto actual = run(b,cfg);
+            require(a == b && expected == actual, "graph edge accounting mismatch");
+            ++checks;
+        }
+    };
+    for (unsigned k = 0; k <= 22; ++k) {
+        auto s = seed(k);
+        if (k == 11) s.r[10] = sp;
+        for (unsigned n = 0; n <= 80; ++n) {
+            check(s,{.budget=n});
+            check(s,{.budget=UINT64_MAX,.cancel_at=n});
+        }
+        check(s,{.fence=data+8});
+        check(s,{.fence=data+4100});
+        check(s,{.protect=true});
+        check(s,{.stop=s.pc+32});
+        check(s,{.service=s.pc+64});
+    }
+    auto alternate = seed(0);
+    alternate.pc += 11;
+    for (unsigned n = 0; n <= 70; ++n) check(alternate,{.budget=n});
+    // The even arm uses only 32 bytes. Its shared 40-byte grant must
+    // admit an exact fit and fall back one byte below the mapping.
+    for (unsigned span : {39, 40}) {
+        auto s = seed(7);
+        s.r[1] = 4;
+        s.r[4] = data+span;
+        check(s,{});
+        check(s,{.cancel_at=2});
+        compare(accounted_granted,s,{});
+        const auto stats = accounted_granted(s,{});
+        require(stats.regions == (span == 40) && s.retired == 14 && s.blocks == 4 &&
+                s.pc == code+7*256+160, "shared grant admission boundary");
+    }
+    auto refresh = seed(7);
+    refresh.r[1] = 4;
+    refresh.r[4] = data+8192;
+    check(refresh,{});
+    check(refresh,{.cancel_at=2});
+    // The short arm takes three blocks and four charges to the join.
+    // The longer arm takes only two blocks but seven charges.
+    for (unsigned arm = 0; arm < 2; ++arm) {
+        auto s = seed(23);
+        s.r[1] = arm;
+        const unsigned steps = arm ? 7 : 4, blocks = arm ? 2 : 3;
+        for (unsigned n = 0; n <= steps+2; ++n) check(s,{.budget=n});
+        for (Runner run : {accounted, accounted_granted, accounted_lazy_offset}) {
+            for (Run cfg : {Run{.budget=steps}, Run{.cancel_at=blocks},
+                            Run{.budget=UINT64_MAX,.fence=s.r[6]}}) {
+                compare(run,s,cfg);
+                auto result = s;
+                const auto stats = run(result,cfg);
+                require(result.pc == s.pc+64 && result.retired == steps &&
+                        result.blocks == blocks+bool(cfg.fence) && stats.regions == 1 &&
+                        stats.steps == steps && stats.blocks == result.blocks,
+                        "mismatched distance at diamond join");
+            }
+        }
+    }
+}
+
 void independent(Runner run, unsigned k) {
     auto s = seed(k);
     const auto start = s.pc;
@@ -450,7 +521,7 @@ void flag_paths() {
             const bool taken = flag_branch(edge,op);
             arms |= 1u << taken;
             auto verify = [&](Run cfg, const State& expected) {
-                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset}) {
+                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
                     auto actual = s;
                     const auto stats = run(actual,cfg);
                     require(actual == expected,"flag edge differs from arithmetic oracle");
@@ -476,7 +547,7 @@ void flag_paths() {
             }
             // Compare whole paths against independent, non-graph blocks,
             // including a stale text epoch, side exit and every short cut.
-            for (Runner run : {lazy,lazy_offset}) {
+            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
                 compare(run,s,{});
                 compare(run,s,{.cancel_at=3});
                 if (b == 1 || a == b) {
@@ -488,7 +559,7 @@ void flag_paths() {
             }
             if (!taken) {
                 put(s,s.r[6],s.r[3]+1);
-                for (Runner run : {lazy,lazy_offset}) {
+                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
                     compare(run,s,{});
                     auto side = s;
                     run(side,{});
@@ -512,7 +583,7 @@ void flag_paths() {
         expected.retired = 2*(path+1);
         expected.r[1] += path == 2;
         expected.flags = join_flags[path];
-        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset}) {
+        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
             auto result = s;
             const auto stats = run(result,{.fence=s.r[6]});
             require(result == expected && (run == ordinary || stats.blocks == expected.blocks),
@@ -574,6 +645,10 @@ int main() try {
     exercise(offset);
     exercise(lazy);
     exercise(lazy_offset);
+    exercise(accounted);
+    exercise(accounted_granted);
+    exercise(accounted_lazy_offset);
+    accounting_paths();
     flag_paths();
     offset_paths();
     scalar_paths();

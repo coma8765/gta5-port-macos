@@ -316,6 +316,21 @@ Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty re
 
 With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Keep `PS5_EXPERIMENT_ARM_NATIVE=1` for the replay. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
 
+Add `--graph-edge-accounting` to `--graph-trace` to experiment with moving
+instruction and block counter updates to graph edges. This offline option
+defaults off and works with either stack policy and deferred flags. Rebuild
+the private header and retrain its matching profile. Execution still
+requires the native experiment. Keep the selection trace fixed.
+
+The generator computes independent minimum instruction and block counts
+from all external roots to each node. A transfer updates only the differences
+between these minima and the path just taken. Every node retains its exact
+budget check and cancellation poll. Proof failures, short budgets, faults
+and exits reconstruct the counts at the original boundary. Graphs without
+bounded, reachable nodes retain the original accounting. The compiler may
+already simplify counter updates, so judge the result on linked code and
+paired gameplay timings.
+
 Add `--graph-lazy-flags` to `--graph-trace` for an experimental private
 header. This works with either stack policy. It changes only graph bodies.
 An adjacent conditional branch can compare masked integer operands or test

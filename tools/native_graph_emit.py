@@ -19,7 +19,8 @@ def fixed_read(i):
     return None
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False):
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
+         edge_accounting=False):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -73,8 +74,19 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     yield '  uint16_t loaded = 0;'
     if scalar and scalar.reg is not None:
         yield '  uint64_t scalar;'
-    yield '  uint64_t left = m.left, count = 0;'
-    yield '  auto save = [&](uint64_t pc, bool fault=false) __attribute__((always_inline)) {'
+    # At label k, actual left = credit - steps[k] and count = visits + depth[k].
+    # All external roots have both distances zero. Keep exact per-node guards.
+    distances = None
+    if edge_accounting:
+        import native_graph
+        distances = native_graph.distances(graph)
+    if distances:
+        yield '  uint64_t credit = m.left, visits = 0;'
+        args = ', uint64_t left, uint64_t count'
+    else:
+        yield '  uint64_t left = m.left, count = 0;'
+        args = ''
+    yield f'  auto save = [&](uint64_t pc{args}, bool fault=false) __attribute__((always_inline)) {{'
     yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
     yield '    m.modified |= loaded;'
     yield '    if (m.links && count) {'
@@ -113,6 +125,19 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             stmt = f'{event("reuses")} goto L{v};'
         else:
             stmt = f'goto P{v};'
+        if distances and u is not None:
+            # Shortest distances make both differences nonnegative. A full
+            # retirement guarantees credit >= steps[u] + nodes[u].steps.
+            # Thus credit can only decrease, even at UINT64_MAX or on a loop.
+            debit = distances[u][0] + nodes[u].steps - distances[v][0]
+            increment = distances[u][1] + 1 - distances[v][1]
+            if debit < 0 or increment < 0:
+                raise ValueError('invalid graph accounting distance')
+            if debit or increment:
+                adjust = f'credit -= {debit}; ' if debit else ''
+                if increment:
+                    adjust += f'visits += {increment}; '
+                stmt = '{ ' + adjust + stmt + ' }'
         if scalar and v in scalar.incoming:
             assert pending
         else:
@@ -127,16 +152,27 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         seq = blocks[node.pc]
         edges = {nodes[z].pc: z for z in node.successors}
         pending = scalar is not None and k in scalar.incoming
+        steps, depth = distances[k] if distances else (0, 0)
+
+        def save(target, done=None, *, fault=False):
+            # A fault on the first instruction still counts the admission.
+            # A rejected proof, short budget or cancellation does not.
+            args = target
+            if distances:
+                args += f', credit - {steps + (done or 0)}, visits + {depth + (done is not None)}'
+            if fault:
+                args += ', true'
+            return f'save({args});'
 
         def jump(target):
             if target in edges:
                 return ingress(k, edges[target])
             tail = f'[[clang::musttail]] return b{target}(m);' if target in blocks else 'return;'
-            stmt = finish(f'save({literal(target)}); {tail}')
+            stmt = finish(f'{save(literal(target), len(seq))} {tail}')
             return plan_flags.edge(k, None, stmt) if plan_flags else stmt
 
-        resume = finish(f'save({pc}); {ordinary(node.pc)}')
-        cancel = finish(f'return save({pc});')
+        resume = finish(f'{save(pc)} {ordinary(node.pc)}')
+        cancel = finish(f'return {save(pc)}')
         recipe = plan_flags.sources.get(k) if plan_flags else None
         overwrite = plan_flags.targets.get(k, -1) if plan_flags else -1
         if overwrite >= 0:
@@ -145,14 +181,17 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         if k in refresh:
             low, width = ranges[k]
             yield f'P{k}:'
-            yield f'  {event("probes")} if (count) {event("refreshes")}'
+            # Nonzero minimum depth proves a previous block on every ingress.
+            guard = '' if depth else ('if (visits) ' if distances else 'if (count) ')
+            yield f'  {event("probes")} {guard}{event("refreshes")}'
             yield f'  anchor = regs[4] + {literal(low)};'
             yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
             yield f'  if (!proof) {{ {event("misses")} {resume} }}'
         yield f'L{k}: {{'
-        yield f'  if (left < {len(seq)}) {{ {resume} }}'
+        balance = 'credit' if distances else 'left'
+        yield f'  if ({balance} < {steps + len(seq)}) {{ {resume} }}'
         yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
-        yield f'  m.record_entry({pc}); ++count;'
+        yield f'  m.record_entry({pc});' + ('' if distances else ' ++count;')
         removed = set()
         if stack or offsets is not None:
             guards, operands = graph_grants.bind_node(k, seq, slots, bind, fuse)
@@ -165,10 +204,13 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
             # Byte validation alone cannot detect a stale helper body.
-            # Check the producer and its entire live range before rebinding.
-            if (j <= overwrite or (recipe and j >= len(seq)-2)) and body != lower(i)[0]:
-                raise ValueError('noncanonical graph flag helper')
-            refusal = f'return save({literal(i.address)}, true);'
+            # Accounting spans the whole graph. Deferred flags cover the
+            # producer through the first overwrite on a selected successor.
+            flag_range = j <= overwrite or (recipe and j >= len(seq)-2)
+            if (distances or flag_range) and body != lower(i)[0]:
+                policy = 'accounting' if distances else 'flag'
+                raise ValueError(f'noncanonical graph {policy} helper')
+            refusal = f'return {save(literal(i.address), j, fault=True)}'
             if j <= overwrite:
                 refusal = plan_flags.exit(k, refusal)
             fault = finish(refusal)
@@ -223,7 +265,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 yield '    ' + inline + line.replace('return;', fault)
                 if compare:
                     yield '    flags = m.flags;'
-            yield '    --left;'
+            if not distances:
+                yield '    --left;'
             if j+1 == len(seq):
                 if not out:
                     for t, z in edges.items():
@@ -231,7 +274,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
-                    yield '    ' + finish('return save(target);')
+                    yield '    ' + finish('return ' + save('target', len(seq)))
                 elif cc is not None:
                     test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'
                     yield f'    if ({test}) {{ {jump(out[0])} }}'
