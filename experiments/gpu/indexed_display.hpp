@@ -41,11 +41,19 @@ inline Address indexed_display_address(const SubmissionCapture& capture,
             if (a < base ? base-a < size : a-base < bytes)
                 throw Error{"indexed_display_alias",0,a,size};
     };
+    const IndexedDrawStep* base_draw = nullptr;
     for (const auto& segment : plan.segments) {
         exclude(segment.address,segment.words*4);
         for (const auto& step : segment.queue.steps) {
             const auto* draw = std::get_if<IndexedDrawStep>(&step);
             if (!draw || segment.offset+draw->indices.draw_offset < plan.wait->offset) continue;
+            if (!base_draw) base_draw = draw;
+            if (intermediate_indexed_target(plan,segment.offset + draw->indices.draw_offset,*base_draw,*draw)) {
+                const auto target = indexed_attachment(*draw);
+                exclude(target.color.address,target.color.bytes);
+                if (target.keys.bytes) exclude(target.keys.address,target.keys.bytes);
+                continue;
+            }
             const auto layout = indexed_tiled_bgra_target_from_cx([&](Word reg) {
                 return register_value(draw->registers,0xa000+reg);
             });

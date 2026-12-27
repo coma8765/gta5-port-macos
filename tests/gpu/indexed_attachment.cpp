@@ -1,5 +1,6 @@
 #include "../../experiments/gpu/indexed_attachment.hpp"
 #include "../../experiments/gpu/indexed_execution.hpp"
+#include "../../experiments/gpu/indexed_display.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/indexed_raster.hpp"
 
@@ -165,17 +166,37 @@ void display_tail() {
     auto plan = plan_indexed_segments({w,snapshots},input.commands.address,IndexedTailPolicy::uma);
     check(plan.wait && plan.repeated_wait && plan.draws == 2);
     const auto split = plan.wait->offset;
-    enum class Fault { none, early, read, wrong_mask, other_slot };
+    enum class Fault { none, early, read, wrong_mask, other_slot, redirected };
     auto run = [&](Fault fault) {
         unsigned calls=0;
+        const bool guarded = !plan.overlay_waits.empty();
         auto render = [&](auto batch,auto memory) -> IndexedPassResult {
-            if (calls==3) {
+            if (guarded && (calls==3 || calls==4)) {
+                const bool intermediate = calls++==3;
+                check(batch.size()==1 && batch.front().segment==plan.segments.back().address &&
+                      batch.front().ordinal==(intermediate ? 2u : 3u));
+                auto surface = indexed_target(*batch.front().draw,memory);
+                check(resource_range(mask,4096,memory)[0]==0xff);
+                if (intermediate) {
+                    check(surface.address==earlier && surface.linear.front()==9 && !surface.key_bytes);
+                    if (fault==Fault::redirected)
+                        return {{{screen,std::vector<uint8_t>(65536,11)}},1,1};
+                    surface.linear.front()=11;
+                } else {
+                    check(surface.address==screen && surface.linear.front()==17 &&
+                          resource_range(earlier,4,memory)[0]==11);
+                    surface.linear.front()=23;
+                }
+                return {indexed_writeback(surface,surface.linear),1,1};
+            }
+            if (calls==(guarded ? 5u : 3u)) {
                 ++calls;
                 check(batch.size()==3);
                 for (size_t i=0;i<batch.size();++i)
-                    check(batch[i].segment==plan.segments.back().address && batch[i].ordinal==i+2);
+                    check(batch[i].segment==plan.segments.back().address && batch[i].ordinal==i+(guarded ? 4 : 2));
                 auto surface = indexed_target(*batch.front().draw,memory);
-                check(surface.linear.front()==17 && resource_range(mask,4096,memory)[0]==0xff);
+                check(surface.address==screen && surface.linear.front()==(guarded ? 23 : 17) &&
+                      resource_range(mask,4096,memory)[0]==0xff);
                 surface.linear.front()=29;
                 return {indexed_writeback(surface,surface.linear),3,3};
             }
@@ -202,8 +223,9 @@ void display_tail() {
         };
         auto out = execute_indexed_passes(input,plan.segments.front().queue,render,&plan,dispatch,
                                           fault==Fault::other_slot ? earlier : screen);
-        const bool overlays = plan.draws==5;
-        check(calls==(overlays ? 4u : 3u) && out.grids==1 && out.writes.size()==3 && out.proofs.size()==1);
+        const bool overlays = plan.draws>2;
+        check(calls==(guarded ? 6u : overlays ? 4u : 3u) && out.grids==1 && out.writes.size()==3 && out.proofs.size()==1);
+        check(out.writes[0].address==earlier && out.writes[0].bytes.front()==(guarded ? 11 : 9));
         check(out.proofs.front().segment==plan.segments.back().address);
         check(out.writes[1].address==mask && out.writes[1].bytes.front()==0xff &&
               out.writes[2].address==screen && out.writes[2].bytes.front()==(overlays ? 29 : 17));
@@ -234,22 +256,28 @@ void display_tail() {
     // renders the scene, then reloads that result for one overlay batch.
     constexpr Word child=0xa0000, predicate=0xb0000;
     const std::vector<Word> suffix(w.begin()+plan.flip->offset,w.end());
+    auto guard = [&](Word address) {
+        w.insert(w.end(),{0xc0022000,0x31100,address,0,0xc0023f01,0xc0000,0,0x0f200003,
+                          0xc0022000,0x1100,0,0});
+        input.resources.push_back({address,std::vector<uint8_t>(8)});
+    };
+    auto finish_chain = [&] {
+        acquire();
+        for (int i=0;i<3;++i) append(input,cx,0x40000);
+        guard(predicate);
+        w.insert(w.end(),suffix.begin(),suffix.end());
+        const Word count = Word(w.size()-split);
+        Resource commands{child,std::vector<uint8_t>(count*4)};
+        std::memcpy(commands.bytes.data(),w.data()+split,commands.bytes.size());
+        input.resources.push_back(std::move(commands));
+        w.resize(split);
+        w.insert(w.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,count,0,0,0,0xffffffff});
+        snapshots.clear();
+        for (auto& r : input.resources) snapshots.push_back({r.address,r.bytes});
+        plan = plan_indexed_segments({w,snapshots},input.commands.address,IndexedTailPolicy::uma);
+    };
     w.resize(plan.flip->offset);
-    acquire();
-    for (int i=0;i<3;++i) append(input,cx,0x40000);
-    w.insert(w.end(),{0xc0022000,0x31100,predicate,0,0xc0023f01,0xc0000,0,0x0f200003,
-                      0xc0022000,0x1100,0,0});
-    w.insert(w.end(),suffix.begin(),suffix.end());
-    input.resources.push_back({predicate,std::vector<uint8_t>(8)});
-    const Word count = Word(w.size()-split);
-    Resource commands{child,std::vector<uint8_t>(count*4)};
-    std::memcpy(commands.bytes.data(),w.data()+split,commands.bytes.size());
-    input.resources.push_back(std::move(commands));
-    w.resize(split);
-    w.insert(w.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,count,0,0,0,0xffffffff});
-    snapshots.clear();
-    for (auto& r : input.resources) snapshots.push_back({r.address,r.bytes});
-    plan = plan_indexed_segments({w,snapshots},input.commands.address,IndexedTailPolicy::uma);
+    finish_chain();
     check(plan.draws==5 && plan.segments.size()==2 && plan.wait->offset==split+14);
     const auto chained = input;
     run(Fault::none);
@@ -267,6 +295,55 @@ void display_tail() {
     overlay.registers=std::get<IndexedDrawStep>(plan.segments.front().queue.steps.front()).registers;
     reject_tail();
     check(input==chained);
+
+    // A false metadata guard opens an intermediate phase. The linear
+    // pass and display blend each reload their own latest acquired version.
+    input=original;
+    w.resize(w.size()-suffix.size());
+    acquire();
+    guard(predicate+16);
+    acquire();
+    const auto middle = w.size()-split+15;
+    append(input,offscreen,0x40000);
+    acquire();
+    append(input,cx,0x40000);
+    w.insert(w.end(),{0xc0064900,0x6000528,0x60000000,0x90008,0,0,0,0});
+    input.resources.push_back({0x90008,std::vector<uint8_t>(8)});
+    const auto third = w.size()+14;
+    w.insert(w.end(),{0xc0021018,1,0,0});
+    finish_chain();
+    check(plan.draws==7 && plan.segments.size()==2 && plan.guard_inputs.size()==2 &&
+          plan.before_flip && plan.before_flip->predicate==predicate && !plan.display_metadata &&
+          plan.overlay_waits.size()==1 && plan.overlay_waits.front().offset==third);
+    const auto& terminal = plan.segments.back();
+    check(std::ranges::any_of(terminal.queue.steps,[&](const auto& step) {
+        const auto* sync=std::get_if<SyncStep>(&step);
+        return sync && sync->timestamp && sync->address==0x90008 &&
+               terminal.offset+sync->offset+sync->length==third;
+    }));
+    OfflineDisplay registration{1,128,128,{screen,0xd0000},0,0,0};
+    check(indexed_display_address(input,plan,registration)==screen);
+    registration.addresses[1]=earlier;
+    try { (void)indexed_display_address(input,plan,registration); check(false); }
+    catch (const Error& e) { check(std::string_view(e.reason)=="indexed_display_alias"); }
+    const auto guarded_input=input;
+    run(Fault::none);
+    try { run(Fault::redirected); check(false); }
+    catch (const Error& e) { check(std::string_view(e.reason)=="invalid_intermediate_outputs"); }
+    plan.overlay_waits.front().index=1;
+    reject_tail();
+    plan.overlay_waits.front().index=0;
+    IndexedDrawStep* linear=nullptr;
+    for (auto& step : plan.segments.back().queue.steps)
+        if (auto* d=std::get_if<IndexedDrawStep>(&step); d && d->indices.draw_offset==middle) linear=d;
+    check(linear && indexed_attachment(*linear).color.address==earlier);
+    for (Word reserved : {screen,mask}) {
+        auto alias=offscreen;
+        alias[0x318]=reserved>>8;
+        linear->registers=draw(alias).registers;
+        reject_tail();
+    }
+    check(input==guarded_input);
 }
 
 void packed() {

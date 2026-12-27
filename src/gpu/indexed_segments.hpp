@@ -64,6 +64,10 @@ struct IndexedSegments {
     std::optional<RenderingWaitRequest> repeated_wait;
     std::optional<IndexedTiledBgraTarget> display_metadata;
 
+    // Ordered same-slot confirmations after guarded display phases.
+    // The first two waits still delimit the clear and base draw.
+    std::vector<RenderingWaitRequest> overlay_waits;
+
     void check_guard_write(Address a, size_t n, size_t offset) const {
         for (const auto& r : guard_inputs)
             if (a < r.address ? r.address - a < n : a - r.address < r.bytes)
@@ -84,6 +88,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             if (address < segment.address ? segment.address-address < size :
                 address-segment.address < segment.words*4)
                 throw Error{"indexed_guard_alias",segment.offset,address,size};
+        if (plan.guard_inputs.size() >= 128) throw Error{"indexed_guard_limit",total,address,size};
         plan.guard_inputs.push_back({address,size});
         return resource_range(address,size,input.snapshots);
     };
@@ -218,36 +223,49 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             pending_query.reset();
             measure(pending.query,pending.phase);
         }
+        // Locate only complete acquire units and indexed batches. flush()
+        // validates the payloads, scratch addresses and register tables.
+        auto overlay_acquire_end = [&](size_t at, Error invalid) {
+            while (words.size()-at >= 2 && words[at] == 0xc0004600) at += 2;
+            if (at == words.size() || (words[at] != 0xc0081000 && words[at] != 0xc0065800))
+                throw invalid;
+            const auto length = graphics_sync_words(words.subspan(at));
+            if (!length || length > words.size()-at || !graphics_scratch_acquire(words[at+length-1]))
+                throw invalid;
+            return at+length;
+        };
+        auto overlay_batch_end = [&](size_t at, Error invalid) {
+            at = registers_end(at,invalid);
+            const auto first = at;
+            while (const auto packet = decode_indexed_packet(words,at))
+                at = registers_end(packet->next_offset,invalid);
+            if (at == first) throw invalid;
+            return at;
+        };
+        bool phase_guard = false, final_overlay = false;
         for (size_t i = start; !next && i < words.size();) {
             const auto h = words[i];
             const size_t n = h == 0x80000000 ? 1 : 2+((h>>16)&0x3fff);
             if (n > words.size()-i) throw Error{"truncated_packet",total+i};
             if (plan.flip && !graphics_sync_words(words.subspan(i)))
                 throw Error{"invalid_flip_tail",total+i};
-            // After confirmation, allow timestamps and an optional overlay
-            // batch. Do not let the general decoder admit another grid,
-            // signal or branch here. Replay verifies the display attachment
-            // of every overlay against the draw between the two waits.
+            // Additional phases open with an acquired metadata guard. The
+            // final overlay instead ends at the guard preceding the flip.
+            if (!plan.overlay_waits.empty() && !plan.flip && !final_overlay && !phase_guard &&
+                (h == 0xc004105c || h == 0xc0022000))
+                throw Error{"invalid_rendering_wait",total+i};
             if (plan.repeated_wait && !plan.flip && h != 0xc004105c && h != 0xc0022000 &&
                 !(h == 0xc0064900 && words[i+2] == 0x60000000)) {
                 const Error invalid{"invalid_rendering_wait",total+i};
-                size_t at = i;
-                while (words.size()-at >= 2 && words[at] == 0xc0004600) at += 2;
-                if (at == words.size() || (words[at] != 0xc0081000 && words[at] != 0xc0065800))
-                    throw invalid;
-                const auto length = graphics_sync_words(words.subspan(at));
-                if (length > words.size()-at || !graphics_scratch_acquire(words[at+length-1]))
-                    throw invalid;
-                at = registers_end(at+length,invalid);
-                size_t overlays = 0;
-                while (const auto packet = decode_indexed_packet(words,at)) {
-                    ++overlays;
-                    at = registers_end(packet->next_offset,invalid);
+                size_t at = overlay_acquire_end(i,invalid);
+                if (at < words.size() && words[at] == 0xc0022000) {
+                    phase_guard = true;
+                } else {
+                    at = overlay_batch_end(at,invalid);
+                    if (words.size()-at < 13 || words[at] != 0xc0022000 || words[at+12] != 0xc004105c)
+                        throw invalid;
+                    final_overlay = true;
                 }
-                if (!overlays || words.size()-at < 13 || words[at] != 0xc0022000 || words[at+12] != 0xc004105c)
-                    throw invalid;
-                // Revalidate all sync payloads, tables and draws through
-                // the normal reducer with the segment's physical address.
                 flush(at);
                 start = i = at;
                 continue;
@@ -398,9 +416,11 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                     throw Error{"unsupported_indexed_predicate",total+i};
                 }
                 const bool terminal = words.size()-i > 12 && words[i+12] == 0xc004105c;
+                if (phase_guard && terminal) throw Error{"invalid_rendering_wait",total+i};
+                const bool display_guard = terminal || phase_guard;
                 if (terminal) plan.before_flip = jump;
                 if (!terminal || plan.repeated_wait) {
-                    if ((plan.wait && !(terminal && plan.repeated_wait)) ||
+                    if ((plan.wait && !(display_guard && plan.repeated_wait)) ||
                         jump.count > max_submission_words-total-words.size()-call_words ||
                         plan.guard_inputs.size() >= 128)
                         throw Error{"unsupported_indexed_predicate",total+i};
@@ -409,7 +429,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                     if (std::ranges::any_of(predicate, [](auto b) { return b != 0; })) {
                         // The child's push-clear disables pixel execution. Any
                         // local PS binding must still be complete and verified.
-                        if (!terminal && register_value(reducer.register_state(),0x2c08).has_value() !=
+                        if (!display_guard && register_value(reducer.register_state(),0x2c08).has_value() !=
                             register_value(reducer.register_state(),0x2c09).has_value())
                             throw Error{"unproven_depth_shader_state",i};
                         const auto bytes = protect(jump.child,jump.count*4);
@@ -417,10 +437,17 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                         std::memcpy(body.data(),bytes.data(),bytes.size());
                         const Submission call{body,input.snapshots};
                         auto packets = [&] {
-                            if (!terminal) return depth_pass_packets(call);
+                            if (!display_guard) return depth_pass_packets(call);
                             for (auto it = segment.queue.steps.rbegin(); it != segment.queue.steps.rend(); ++it)
-                                if (const auto* draw = std::get_if<IndexedDrawStep>(&*it))
-                                    return indexed_display_metadata_pass(call,*draw,plan.display_metadata);
+                                if (const auto* draw = std::get_if<IndexedDrawStep>(&*it)) {
+                                    const auto previous = plan.display_metadata;
+                                    auto metadata = indexed_display_metadata_pass(call,*draw,plan.display_metadata);
+                                    if (previous && (previous->color != plan.display_metadata->color ||
+                                        previous->cmask != plan.display_metadata->cmask ||
+                                        previous->cmask_bytes != plan.display_metadata->cmask_bytes))
+                                        throw Error{"invalid_display_metadata_target",total+i};
+                                    return metadata;
+                                }
                             throw Error{"missing_display_draw",total+i};
                         }();
                         for (const auto& packet : packets) {
@@ -433,10 +460,31 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                             if (packet.opcode == 0x63 || packet.opcode == 0x64)
                                 reducer.reduce({call.words.subspan(packet.offset,5),input.snapshots});
                         }
-                        if (!terminal) plan.depth_entries.emplace_back(total+i,reducer.register_state());
+                        if (!display_guard) plan.depth_entries.emplace_back(total+i,reducer.register_state());
                     }
                 }
                 start = i += 12;
+                if (phase_guard) {
+                    // A wait never substitutes for an acquire. Each batch
+                    // needs its own acquire after the guard or prior draws.
+                    const Error invalid{"invalid_rendering_wait",total+i};
+                    size_t at = registers_end(i,invalid);
+                    do {
+                        at = overlay_batch_end(overlay_acquire_end(at,invalid),invalid);
+                    } while (at < words.size() && (words[at] == 0xc0004600 ||
+                             words[at] == 0xc0081000 || words[at] == 0xc0065800));
+                    while (words.size()-at >= 8 && words[at] == 0xc0064900 &&
+                           words[at+2] == 0x60000000) at += 8;
+                    if (words.size()-at < 4 || words[at] != 0xc0021018 ||
+                        words[at+1] != plan.wait->handle || words[at+2] != plan.wait->index ||
+                        words[at+3]) throw Error{"invalid_rendering_wait",total+at};
+                    flush(at);
+                    // Each phase consumes at least one protected predicate,
+                    // bounded by the shared guard-input and call budgets.
+                    plan.overlay_waits.push_back({total+at,words[at+1],words[at+2]});
+                    phase_guard = false;
+                    start = i = at+4;
+                }
                 continue;
             } else if (h == 0xc004105c) {
                 flush(i);

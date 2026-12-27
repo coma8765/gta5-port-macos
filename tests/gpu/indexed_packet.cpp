@@ -681,7 +681,7 @@ void repeated_display_wait() {
                   0x31e,0x48,0x3b8,0x4dc6c000,0x3b0,(127<<14)|127,0x31f,mask>>8,
                   0x398,0,0x323,0,0x324,0,0x202,0xcc0020,0x8e,15};
     const Words final(context.begin(),context.end()-4);
-    const Words shader{0xc8,0x300,0xc9,0}, config{0x242,17}, taken{1,0};
+    const Words shader{0xc8,0x300,0xc9,0}, config{0x242,17}, taken{1,0,0,0,0,0};
     Words pass{0xc0031068,3,0,0,0,0xc0004600,0x2e,
                0xc0039f00,cx,0,0x80000000,14,0xc0036300,sh,0,0x80000000,2,
                0xc0036400,uc,0,0x80000000,1,0xc0002f00,1,0xc0012d00,3,2,
@@ -793,6 +793,92 @@ void repeated_display_wait() {
     const auto guard_at = unguarded.begin()+again+4+overlay.size();
     unguarded.erase(guard_at,guard_at+12);
     reject_growth(unguarded,0);
+
+    // A guarded metadata pass can separate two acquired overlay batches.
+    // Its confirmation belongs to the original display slot, even after growth.
+    check(batch.overlay_waits.empty());
+    Words phase(overlay.begin(),overlay.begin()+first_overlay);
+    const auto guard = phase.size();
+    phase.insert(phase.end(),w.begin()+again+4,w.begin()+again+16);
+    phase.insert(phase.end(),{0xc0039f00,cx+256,0,0x80000000,12});
+    const auto batches = phase.size();
+    for (Word k = 0; k < 2; ++k) {
+        phase.insert(phase.end(),acquire.begin(),acquire.end());
+        phase.insert(phase.end(),{0xc0017600,0xd,k+5});
+        phase.insert(phase.end(),draw.begin(),draw.end());
+        phase.insert(phase.end(),{0xc0039f00,cx+256,0,0x80000000,12});
+    }
+    const auto stamp = phase.size();
+    phase.insert(phase.end(),{0xc0064900,0x6000528,0x60000000,0x190008,0,0,0,0});
+    const auto confirmation = phase.size();
+    phase.insert(phase.end(),w.begin()+again,w.begin()+again+4);
+    auto complete = [&](Words middle) {
+        middle.insert(middle.end(),overlay.begin(),overlay.end());
+        return display(middle);
+    };
+    for (bool active : {false,true}) {
+        auto middle = phase;
+        middle[guard+2] = predicate+(active ? 0 : 16);
+        const auto result = grown(complete(middle),0);
+        check(result.wait && result.wait->offset==origin && result.repeated_wait &&
+              result.repeated_wait->offset==origin+again && result.overlay_waits.size()==1 &&
+              result.draws==batch.draws+2 && result.depth_entries.empty() &&
+              result.guard_inputs.size()==batch.guard_inputs.size()+(active ? 5 : 1) &&
+              result.before_flip && result.before_flip->predicate==predicate &&
+              result.display_metadata && result.display_metadata->cmask==mask &&
+              result.flip && result.flip->offset==batch.flip->offset+phase.size());
+        const auto& confirmed = result.overlay_waits.front();
+        check(confirmed.offset==origin+again+4+confirmation &&
+              confirmed.handle==result.wait->handle && confirmed.index==result.wait->index);
+    }
+    auto twice = phase;
+    twice.insert(twice.end(),phase.begin(),phase.end());
+    const auto more = grown(complete(twice),0);
+    check(more.overlay_waits.size()==2 && more.draws==batch.draws+4 &&
+          more.overlay_waits[1].offset==more.overlay_waits[0].offset+phase.size());
+    Words many;
+    for (size_t n=0; n<24; ++n) many.insert(many.end(),phase.begin(),phase.end());
+    check(grown(complete(many),0).guard_inputs.size()==125);
+    many.insert(many.end(),phase.begin(),phase.end());
+    try { (void)grown(complete(many),0); check(false); }
+    catch (const Error& e) { check(std::string_view(e.reason)=="indexed_guard_limit"); }
+    reject(complete(phase),IndexedTailPolicy::reject);
+    reject_growth(complete(phase),again+4+confirmation);
+    for (size_t field : {1,2,3}) {
+        auto wrong = phase;
+        wrong[confirmation+field] ^= 2;
+        reject(complete(wrong));
+    }
+    auto omit = [&](size_t begin,size_t end) {
+        auto missing = phase;
+        missing.erase(missing.begin()+begin,missing.begin()+end);
+        reject(complete(missing));
+    };
+    omit(guard-acquire.size(),guard);
+    omit(guard,guard+12);
+    omit(batches,batches+acquire.size());
+    omit(batches,stamp);
+    omit(confirmation,phase.size());
+    auto broken = phase;
+    broken[guard+9] = 0; // Missing predicate reset.
+    reject(complete(broken));
+    broken = phase;
+    broken[guard+2] = predicate+32; // Predicate has no snapshot.
+    reject(complete(broken));
+    broken = phase;
+    broken[guard+5] = child+4; // Taken child extends past its snapshot.
+    reject(complete(broken));
+    auto signal = phase;
+    signal[stamp+2] = 0x40000000;
+    reject(complete(signal));
+    auto grid = phase;
+    grid.insert(grid.begin()+batches+acquire.size(),{0xc0031500,1,1,1,0x41});
+    reject(complete(grid));
+    reject(display(phase)); // No final overlay.
+    auto no_guard = complete(phase);
+    const auto terminal = no_guard.begin()+again+4+phase.size()+overlay.size();
+    no_guard.erase(terminal,terminal+12);
+    reject(no_guard);
     for (auto i : {again+1,again+2,again+3}) {
         auto bad = w;
         bad[i] ^= 2;

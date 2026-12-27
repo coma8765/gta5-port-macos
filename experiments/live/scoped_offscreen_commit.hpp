@@ -135,6 +135,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         auto wait = [](const auto& w) { return std::tie(w.offset,w.handle,w.index); };
         auto flip = [](const auto& f) { return std::tie(f.offset,f.handle,f.buffer,f.mode,f.argument); };
         auto jump = [](const auto& g) { return std::tie(g.predicate,g.child,g.count); };
+        require(std::ranges::equal(submitted.overlay_waits,reduced.overlay_waits,{},wait,wait));
         require(bool(submitted.repeated_wait) == presenting &&
                 (!presenting || wait(*submitted.repeated_wait) == wait(*reduced.repeated_wait)));
         require((!reduced.wait || wait(*reduced.wait) == wait(*submitted.wait)) &&
@@ -366,7 +367,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                     require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 }
             }
-            if (presenting && segment.offset + draw->indices.draw_offset > reduced.wait->offset) {
+            if (presenting && segment.offset + draw->indices.draw_offset > reduced.wait->offset &&
+                !(display_base && gpu::intermediate_indexed_target(reduced,
+                    segment.offset + draw->indices.draw_offset,*display_base,*draw))) {
                 const auto at = segment.offset + draw->indices.draw_offset;
                 require(!pending_compute && compute_buffers.contains(display_mask.address));
                 if (at > reduced.repeated_wait->offset) {

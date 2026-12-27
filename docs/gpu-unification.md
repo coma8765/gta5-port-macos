@@ -5,6 +5,22 @@ register state and resource versions. Presentation owns the display slot,
 flip count and frame interval. An offscreen completion must leave all three
 display properties unchanged.
 
+## Guarded work before a flip
+
+An indexed display submission can reuse its selected slot several times
+before a single flip. The first two waits surround the mask clear and
+base draw. Each additional phase starts with an acquired metadata guard,
+executes one or more independently acquired draw batches, then confirms
+the same slot. Preserve every wait offset across command buffer growth.
+A wait alone cannot make pending GPU writes visible.
+
+Match each draw to the base color and mask attachments. Intermediate
+offscreen passes must use disjoint owned planes. Recheck their output
+extents before staging any writes. The final overlay loads the latest
+acquired display version and ends at the guard preceding the flip.
+The live queue decodes the stream again and compares the wait sequence
+before publishing the journal.
+
 ## Current interfaces
 
 - `CommandReducer::reduce_indexed` decodes self-contained index state,

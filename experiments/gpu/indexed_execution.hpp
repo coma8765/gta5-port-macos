@@ -9,6 +9,8 @@
 #include "indexed_attachment.hpp"
 #include <filesystem>
 #include <ranges>
+#include <map>
+#include <set>
 
 namespace ps5::gpu {
 struct IndexedExecution {
@@ -90,12 +92,21 @@ struct IndexedVersionBudget {
 struct IndexedDisplayTail {
     const GridStep* grid{};
     const IndexedDrawStep* draw{};
-    const IndexedDrawStep* overlay{};
-    size_t overlay_count{};
+    // First draw and length of each independently acquired display batch.
+    std::map<const IndexedDrawStep*,size_t> overlays;
+    std::set<const IndexedDrawStep*> intermediate;
     Snapshot color{}, mask{};
     std::array<Word,4> descriptor{};
     bool postprocess{};
 };
+
+// Offscreen targets are permitted only inside guarded intermediate
+// phases. The final batch must still match the registered display.
+inline bool intermediate_indexed_target(const IndexedSegments& plan, size_t at,
+        const IndexedDrawStep& base, const IndexedDrawStep& draw) {
+    return !plan.overlay_waits.empty() && plan.repeated_wait && at > plan.repeated_wait->offset &&
+           at < plan.overlay_waits.back().offset && !same_indexed_display_attachment(base,draw);
+}
 
 inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& input,
         const IndexedQueue& queue, const IndexedSegments& plan, Address selected,
@@ -115,7 +126,16 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
         first.handle!=plan.flip->handle || first.index!=plan.flip->buffer || plan.flip->mode!=1)
         throw invalid;
     IndexedDisplayTail tail;
-    bool acquired = false, overlay_acquired = false, overlay_closed = false;
+    auto boundary = last.offset;
+    for (const auto& wait : plan.overlay_waits) {
+        if (wait.offset <= boundary || wait.offset >= plan.flip->offset ||
+            wait.handle != first.handle || wait.index != first.index) throw invalid;
+        boundary = wait.offset;
+    }
+    bool acquired = false, overlay_acquired = false, final_overlay = false;
+    const IndexedDrawStep* batch = nullptr;
+    size_t phase = 0;
+    bool phase_drawn = false;
     size_t draws = 0;
     // Controls use logical offsets. Queue steps and shader identity retain
     // physical offsets, including when growth moves the tail into a child.
@@ -129,10 +149,20 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
             if (const auto* sync = std::get_if<SyncStep>(&step)) {
                 if (sync->offset>=segment.consumed) throw invalid;
                 const auto at = segment.offset + sync->offset;
-                if (tail.overlay) overlay_closed = true;
+                if (batch) {
+                    batch = nullptr;
+                    overlay_acquired = false;
+                }
                 if (sync->kind==SyncStep::acquire && graphics_scratch_acquire(sync->value)) {
                     if (at > first.offset && at < last.offset) acquired = true;
-                    if (at > last.offset && at < plan.flip->offset) overlay_acquired = true;
+                    if (at > last.offset && at < plan.flip->offset) {
+                        if (phase < plan.overlay_waits.size() && at > plan.overlay_waits[phase].offset) {
+                            if (!phase_drawn) throw invalid;
+                            ++phase;
+                            phase_drawn = false;
+                        }
+                        overlay_acquired = true;
+                    }
                 }
                 continue;
             }
@@ -149,10 +179,35 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
                 continue;
             }
             if (at > last.offset) {
-                if (!acquired || !overlay_acquired || !plan.before_flip || overlay_closed || at>=plan.flip->offset ||
-                    !draw || !tail.draw || !same_indexed_display_attachment(*tail.draw,*draw)) throw invalid;
-                if (!tail.overlay) tail.overlay = draw;
-                ++tail.overlay_count;
+                if (!acquired || !overlay_acquired || !plan.before_flip || at>=plan.flip->offset ||
+                    !draw || !tail.draw || (phase < plan.overlay_waits.size() &&
+                    at >= plan.overlay_waits[phase].offset)) throw invalid;
+                phase_drawn = true;
+                if (intermediate_indexed_target(plan,at,*tail.draw,*draw)) {
+                    if (indexed_geometry_route(*draw) || indexed_mesh_route(*draw) || indexed_dual_route(*draw) ||
+                        indexed_post_depth_route(*draw) || draw->occlusion_address ||
+                        (batch && !same_indexed_attachment(*batch,*draw))) throw invalid;
+                    const auto target = indexed_attachment(*draw,memory);
+                    const auto screen = indexed_display_attachment(*tail.draw,selected);
+                    for (auto plane : {target.color,target.keys}) {
+                        if (!plane.bytes) continue;
+                        for (auto reserved : {screen.color,screen.keys})
+                            if (plane.address < reserved.address ? reserved.address-plane.address < plane.bytes :
+                                plane.address-reserved.address < reserved.bytes) throw invalid;
+                        (void)resource_range(plane.address,plane.bytes,memory);
+                    }
+                    if (!batch) batch = draw;
+                    tail.intermediate.insert(draw);
+                } else {
+                    if (!same_indexed_display_attachment(*tail.draw,*draw) ||
+                        (batch && !tail.overlays.contains(batch))) throw invalid;
+                    if (!batch) {
+                        if (final_overlay) throw invalid;
+                        final_overlay = at > boundary;
+                        batch = draw;
+                    }
+                    ++tail.overlays[batch];
+                }
                 continue;
             }
             if (!acquired || at == last.offset || tail.draw) throw invalid;
@@ -166,7 +221,8 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
             acquired = false;
         }
     }
-    if (!tail.draw || !acquired || draws!=plan.draws) throw invalid;
+    if (!tail.draw || !acquired || draws!=plan.draws || phase != plan.overlay_waits.size() ||
+        (!plan.overlay_waits.empty() && !final_overlay)) throw invalid;
     const auto target = indexed_display_attachment(*tail.draw,selected);
     tail.descriptor = indexed_cmask_descriptor(*tail.grid,target.keys);
     auto reserve = [&](BufferRange plane) {
@@ -505,7 +561,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 const auto following = locate(i+1);
                 auto next = std::get_if<IndexedDrawStep>(following.step);
                 if (!next) break;
-                if (&draw == tail.overlay) {
+                if (tail.overlays.contains(&draw)) {
                     if (!same_indexed_display_attachment(draw,*next)) throw Error{"invalid_indexed_display_draw",offset};
                 } else if (!same_indexed_attachment(draw,*next)) break;
                 if (geometry) {
@@ -611,7 +667,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             }
             // The first display pass published both planes into memory. Load
             // that version for the overlay rather than restoring the snapshot.
-            if (&draw == tail.overlay && batch.size()!=tail.overlay_count)
+            if (tail.overlays.contains(&draw) && batch.size()!=tail.overlays.at(&draw))
                 throw Error{"invalid_indexed_display_draw",offset};
             std::vector<Snapshot> filtered;
             std::span<const Snapshot> visible = memory;
@@ -627,7 +683,18 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 visible = filtered;
             }
             auto pass = render(std::span<const IndexedBatchItem>(batch),visible);
-            if ((&draw == tail.draw || &draw == tail.overlay) && (pass.writes.size()!=2 ||
+            if (tail.intermediate.contains(&draw)) {
+                const auto target = indexed_attachment(draw,memory);
+                auto matches = [&](BufferRange plane) {
+                    return std::ranges::count_if(pass.writes,[&](const auto& write) {
+                        return write.address == plane.address && write.bytes.size() == plane.bytes;
+                    }) == 1;
+                };
+                if (pass.writes.size() != (target.keys.bytes ? 2u : 1u) || !matches(target.color) ||
+                    (target.keys.bytes && !matches(target.keys)))
+                    throw Error{"invalid_intermediate_outputs",offset};
+            }
+            if ((&draw == tail.draw || tail.overlays.contains(&draw)) && (pass.writes.size()!=2 ||
                 pass.writes[0].address!=tail.color.address || pass.writes[0].bytes.size()!=tail.color.data.size() ||
                 pass.writes[1].address!=tail.mask.address || pass.writes[1].bytes.size()!=tail.mask.data.size() ||
                 !std::ranges::all_of(pass.writes[1].bytes,[](uint8_t k) { return k==0xff; })))
