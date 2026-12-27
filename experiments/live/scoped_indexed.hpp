@@ -108,17 +108,20 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     for (const auto& [reg, value] : final_sh)
         (void)pending.update(reg, std::span(&value, 1));
     ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
-    uint64_t attachment{};
+    FeedbackCopy feedback{};
     size_t launch = 0;
     std::vector<uint8_t> linear;
     stage_scoped_ordered(plan, journal, clock_ticks, [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {
-            attachment = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass,
-                                                      journal, owned);
+            feedback = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass, journal, owned);
         } else if (offset == plan.offscreen_dispatch && plan.offscreen_dispatch) {
-            stage_scoped_feedback_copy(journal, attachment, pass.texture_address());
-            if (!pass.sampled.empty())
-                journal.read_ordered_image(pass.texture_address(), std::span(pass.sampled).first(65536));
+            stage_scoped_feedback_copy(journal, feedback);
+            if (!pass.sampled.empty()) {
+                if (feedback.sampled.size > pass.sampled.size())
+                    throw std::runtime_error("invalid_feedback_sample_range");
+                journal.read_ordered_image(feedback.sampled.address,
+                                           std::span(pass.sampled).first(feedback.sampled.size));
+            }
         } else if (launch < dispatches.size() && dispatches[launch].offset == offset) {
             stage_scoped_compute(capture, dispatches[launch++], journal);
         } else if (!draws.empty() && offset == draws.back().offset) {
