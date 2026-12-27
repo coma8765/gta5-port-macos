@@ -251,6 +251,16 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
         last_state = exit.state;
         if (fast) ++fast_service_returns;
         if (exit.reason == Reason::budget) {
+            if (scoped_slice_sequence) {
+                // The engine exposes a budget, not an instruction retirement
+                // count. Sample across rotating workers without a clock read.
+                const auto seq = scoped_slice_sequence++;
+                if (seq <= 32 || seq % 7 == 0)
+                    std::fprintf(stderr, "SCOPED_SLICE seq=%llu thread=%u pc=%llu quantum=%llu\n",
+                                 static_cast<unsigned long long>(seq), thread,
+                                 static_cast<unsigned long long>(exit.state.rip),
+                                 static_cast<unsigned long long>(quantum));
+            }
 #ifdef PS5_ARM_OUTER_CLOCK
             OuterClock::retry();
 #endif

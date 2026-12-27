@@ -314,6 +314,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // imports while workers run. Keep the independent wall-clock deadline.
     Session session(engine, threads, 100000, 100'000'000,
                     std::chrono::steady_clock::now() + std::chrono::seconds(options.seconds));
+    if (const char* trace = std::getenv("PS5_TRACE_SCOPED_SLICES"); trace && std::string_view(trace) == "1")
+        session.enable_scoped_slice_trace();
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
