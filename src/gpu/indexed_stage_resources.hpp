@@ -350,8 +350,14 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             const Word dimension = binding == volume_images ? 10u : binding == array_image ? 13u : 9u;
             if (!vertex && binding == array_image && image[3]==0xb0100f2e)
                 (void)indexed_unit_bgra_cube(image);
-            else if (!vertex && binding == array_image && image[3]==0xb1b803ac)
-                (void)packed_cube_view(image);
+            else if (!vertex && binding == array_image && image[3]==0xb1b803ac) {
+                try {
+                    (void)packed_cube_view(image);
+                } catch (Error& error) {
+                    error.offset = at;
+                    throw;
+                }
+            }
             else require((image[3] >> 28) == dimension, "invalid_indexed_image_layout");
             require((((image[1] >> 20) & 0x1ffu) == 5) == (binding == uint_images),
                     "invalid_indexed_image_layout");
