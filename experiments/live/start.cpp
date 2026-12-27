@@ -89,12 +89,11 @@ void provider_data(cpu::Engine& engine, const content::Tree& tree, const Prepara
 }
 
 void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t> file,
-              const Preparation& prep) {
+              const Preparation& prep, const StaticStorage& storage) {
     // Deny the entire mixed BSS/PROT_NONE page. No instruction in the
     // verified prefix requires the BSS tail. Never widen permissions.
     const auto& segments = main.module.segments;
-    require(segments.size() == 5 && segments.back().flags == 0, "unexpected_layout");
-    auto inaccessible = segments.back().vaddr & ~(page - 1);
+    auto inaccessible = storage.limit & ~(page - 1);
     for (const auto& s : segments) {
         prep.check();
         if (!s.flags) continue;
@@ -246,16 +245,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     if (prep.limits.experimental_arm64_batches) cpu::enable_arm64_batches(*engine);
     if (prep.limits.experimental_native_blocks) cpu::enable_native_blocks(*engine);
     result.stage = "mapping";
-    map_main(*engine, plan.modules.front(), file, prep);
+    const auto storage = static_storage(plan.modules.front());
+    map_main(*engine, plan.modules.front(), file, prep, storage);
     prep.check();
     if (initialize) {
         const auto& image = plan.modules.front();
-        const auto& bss = image.module.segments.at(3);
-        const auto end = image.module.segments.back().vaddr;
-        const auto base = end & ~(page - 1);
-        require(bss.flags == 6 && bss.vaddr + bss.memsz <= end &&
-                bss.vaddr + bss.memsz > base, "invalid_bss_tail");
-        engine->map_tail(image.bias + base, bss.vaddr + bss.memsz - base);
+        const auto base = storage.limit & ~(page - 1);
+        if (storage.end > base) engine->map_tail(image.bias + base, storage.end - base);
     }
     provider_data(*engine, tree, prep, registration);
     PreparedStartup startup;
@@ -1230,7 +1226,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->shader_image_slot = inner_frame - 80;
                                 startup.main_call->shader_upload = pixel_shader_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{
-                                    image.bias, image.bias + image.module.segments.back().vaddr,
+                                    image.bias, image.bias + storage.limit,
                                     top - stack_size, startup.entry.rsp - 48, image_data,
                                     allocator_site(image.bias, inner_frame - 88, services::Heap::capacity, malloc_slot),
                                     PlatformCall{Service::reallocate, user_trap + 110, image.bias + 0x192e3f,
@@ -1240,13 +1236,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                  inner_frame - 328, image.bias + 0x21f13f2, image.bias + 0x21f3efe},
                                     PlatformCall{Service::copy, user_trap + 10, image.bias + 0x1cfa5,
                                                  inner_frame + 56, 0, 0, 65536}};
-                                const auto& writable_bss = image.module.segments.at(3);
-                                if (writable_bss.flags == 6) {
-                                    auto& continuing = *startup.main_call->continuation;
-                                    continuing.static_storage_begin = image.bias + writable_bss.vaddr + writable_bss.filesz;
-                                    continuing.static_storage_end = image.bias + std::min(
-                                        writable_bss.vaddr + writable_bss.memsz, image.module.segments.back().vaddr);
-                                }
+                                auto& continuing = *startup.main_call->continuation;
+                                continuing.static_storage_begin = image.bias + storage.begin;
+                                continuing.static_storage_end = image.bias + storage.end;
                             }
                         }
                     }

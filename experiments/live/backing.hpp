@@ -6,6 +6,31 @@
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
+// The compatibility continuation needs the final writable zero-fill range.
+// Locate it by address, independent of the program header count and order.
+struct StaticStorage {
+    uint64_t begin, end, limit;
+};
+
+inline StaticStorage static_storage(const loader::Mapping& image) {
+    const loader::Segment* data = nullptr;
+    uint64_t limit = UINT64_MAX;
+    for (const auto& s : image.module.segments) {
+        if (!s.flags) {
+            limit = std::min(limit, s.vaddr);
+            continue;
+        }
+        if (s.filesz > s.memsz || s.memsz > UINT64_MAX - s.vaddr ||
+            s.vaddr + s.memsz > UINT64_MAX - (page - 1))
+            throw std::runtime_error("unexpected_layout");
+        if (!data || s.vaddr + s.memsz > data->vaddr + data->memsz) data = &s;
+    }
+    if (!data || data->flags != 6 || data->filesz == data->memsz ||
+        limit == UINT64_MAX || limit > UINT64_MAX - image.bias || data->vaddr + data->memsz > limit)
+        throw std::runtime_error("invalid_bss_tail");
+    return {data->vaddr + data->filesz, data->vaddr + data->memsz, limit};
+}
+
 // Establish the complete behavior of this definition from immutable text.
 // No guest library code is mapped or copied into the runtime stub.
 inline void verify_init_env(const loader::Module& lib, std::span<const uint8_t> bytes) {

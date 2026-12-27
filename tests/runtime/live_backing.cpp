@@ -8,6 +8,22 @@ using namespace ps5::loader;
 using namespace ps5::runtime;
 using namespace ps5::runtime::live_profile;
 
+static void storage_bounds() {
+    Mapping image{};
+    image.module.segments = {{0, 0x5310, 0, 0x100, 0}, {0, 0x3000, 0x1400, 0x22a0, 6},
+                             {0, 0, 0x1000, 0x1000, 1}};
+    const auto storage = static_storage(image);
+    if (storage.begin != 0x4400 || storage.end != 0x52a0 || storage.limit != 0x5310)
+        throw std::runtime_error("wrong static storage bounds");
+    image.module.segments.front().vaddr = 0x529f;
+    try {
+        static_storage(image);
+        throw std::logic_error("overlapping guard accepted");
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "invalid_bss_tail") throw;
+    }
+}
+
 static void init_tables() {
     using namespace ps5::cpu;
     struct Tables : GuestMemory {
@@ -187,6 +203,7 @@ static void relocated_slots(Plan plan) {
 }
 
 int main() try {
+    storage_bounds();
     init_tables();
     Module lib;
     lib.abi = 0x209;
