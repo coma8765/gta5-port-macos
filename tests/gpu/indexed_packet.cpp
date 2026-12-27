@@ -149,7 +149,7 @@ void indexed_occlusion() {
           register_value(a.registers,0x2c0d) == 11 && register_value(a.registers,0x2c0c) == 22 &&
           register_value(b.registers,0x2c0c) == 33);
     // A terminal conditional jump can separate the end registers from
-    // RELEASE_MEM. Only the first eight child words complete the query.
+    // RELEASE_MEM. The child may restore registers before completing it.
     const Words release(w.end()-8,w.end());
     auto split = [&](const Words& tail, IndexedTailPolicy policy, Address target = next, Word mode = 1) {
         Words parent(w.begin(),w.end()-8);
@@ -184,9 +184,30 @@ void indexed_occlusion() {
         wrong[index] ^= 1;
         reject([&] { split(wrong,uma); });
     }
-    auto delayed = continued;
-    delayed.insert(delayed.begin(),{0xc0017600,0xc,44});
-    reject([&] { split(delayed,uma); });
+    const Words preamble{0xc0039f00,0x80004,1,0x80000000,0,
+                         0xc0017600,0xd,44,0xc0017600,0xe,55};
+    auto restored = preamble;
+    restored.insert(restored.end(),continued.begin(),continued.end());
+    const auto prefixed = split(restored,uma);
+    check(prefixed.draws == 2 && prefixed.queries.size() == 1 && prefixed.segments.size() == 2 &&
+          prefixed.queries.front() == IndexedOcclusionQuery{result,0,85,boundary+preamble.size(),0x200000001ull});
+    const auto& after = prefixed.segments.back();
+    check(after.offset == boundary && after.queue.steps.size() == 1);
+    const auto& inherited = std::get<IndexedDrawStep>(after.queue.steps.front());
+    check(inherited.occlusion_address == 0 && inherited.indices.draw_offset == preamble.size()+8+10 &&
+          register_value(inherited.registers,0x2c0c) == 33 && register_value(inherited.registers,0x2c0d) == 44 &&
+          register_value(inherited.registers,0x2c0e) == 55);
+    for (auto index : {1,4,6,9,14}) {
+        auto wrong = restored;
+        if (index == 6 || index == 9) wrong[index] = 0x400; // Invalid SH range.
+        else wrong[index] ^= 1; // Misaligned CX, missing table, or wrong release address.
+        reject([&] { split(wrong,uma); });
+    }
+    auto premature = preamble;
+    premature.insert(premature.end(),draw.begin(),draw.end());
+    premature.insert(premature.end(),release.begin(),release.end());
+    reject([&] { split(premature,uma); });
+    reject([&] { split(preamble,uma); });
     reject([&] { split(Words(draw.begin(),draw.end()),uma); });
     reject([&] { split(Words(release.begin(),release.end()-1),uma); });
 
