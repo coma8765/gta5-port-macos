@@ -347,6 +347,22 @@ ordinary entry. A successful overwrite discards it. Keep the trace and
 profile fixed when comparing headers. Block entries alone cannot establish
 that an overwrite succeeded or that the experiment reduced CPU time.
 
+Use `--graph-flag-flow` with `--graph-trace` to extend the experiment
+within a block and across multiple verified transfers. This option includes
+the adjacent branch optimization. It can also run with the existing
+`--graph-lazy-flags` switch. Omitting it preserves the original policy.
+
+The generator first finds paths to a complete overwrite without a flag
+observer. It then propagates the possible incoming calculations over every
+legal edge. A mixed join keeps a tag until the next overwrite. Direct calls
+and returns may carry a calculation through the checked path. The actual
+stack word and target are still checked. A different destination, refusal
+or stop recovers the precise preceding state. Partial writes such as INC,
+carry consumers such as ADC and unrecognized helpers require concrete flags.
+Alternate roots start with concrete flags even when a backedge can bring a
+deferred value to the same block. The synthetic graph tests cover both
+the original and extended policies with and without edge accounting.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing
@@ -377,6 +393,16 @@ The compiler determines how each block changes RSP. It tries the most frequent i
 A check obtains one writable, non-executable host allocation through the normal permission and GPU-fence checks. If it fails, execution publishes the already completed prefix and resumes ordinary code at the destination without recording a second entry. Budget, cancellation, target and service guards remain in force. Every store remains visible to subsequent accesses, including reads of aliased return words.
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
+
+### Carrying a frame range
+
+Add `--graph-frame-offsets` to `--graph-trace` and `--graph-offsets` for this offline experiment. Regenerate the private header before building the native dispatcher. The default generator keeps the original RSP policy.
+
+Each graph may carry a second checked range for operands relative to RBP. A prologue can derive the entire frame interval from its incoming RSP grant before the next block replaces that grant. Other entries bind the live RBP through the same checked writable stack path. Compatible edges preserve the frame only when the register adjustment and the destination interval agree exactly. A join can reuse one predecessor's grant and require a fresh one on another edge.
+
+A saved frame pointer can be overwritten through an alias. POP and memory loads still read the actual bytes. A restored RBP needs a fresh proof before subsequent blocks can use it. An unproved operand within the restoring block keeps its ordinary check. A failed frame probe resumes ordinary execution before the destination block, including any pending scalar and arithmetic flags. Read-only mappings can therefore still serve legal reads. No pointer outlives its graph invocation.
+
+With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
 
 ### Native data validation counts
 
