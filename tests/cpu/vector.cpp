@@ -2327,6 +2327,51 @@ void scalar_double_extrema(bool guarded, bool maximum, bool memory) {
     trial(0, snan, 0x1f04, 0, 0, true);
 }
 
+void scalar_less_equal(bool guarded) {
+    constexpr uint32_t one = 0x3f800000, sign = 0x80000000, snan = 0x7f800001;
+    constexpr uint64_t edge = data+page-4;
+    for (bool memory : {false,true}) {
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x0f, 0xc5,0xfe,0x6f,0x57,32, 0xc5,0xfe,0x6f,0x47,64,
+            0x0f,0xae,0x57,96,
+            // VCMPLESS xmm0, xmm1, xmm2 / [rsi] with ignored high immediate bits.
+            uint8_t(memory ? 0xc4 : 0x90), uint8_t(memory ? 0xe1 : 0xc5), 0xf2,
+            0xc2, uint8_t(memory ? 0x06 : 0xc2), uint8_t(memory ? 0xe2 : 2),
+            0xc5,0xfe,0x7f,0x47,64, 0xcc});
+        if (guarded) enable_native_instruction_guard(*cpu);
+        if (memory) enable_scoped_vdivss(*cpu);
+        auto trial = [&](uint32_t lhs, uint32_t rhs, uint32_t mode, uint32_t mask,
+                         uint32_t flags, bool reject = false) {
+            constexpr Words old{0x40400000,21,22,23,24,25,26,27};
+            cpu->write(data,std::bit_cast<Ymm>(Words{lhs,snan,12,13,14,15,16,17}));
+            cpu->write(data+32,std::bit_cast<Ymm>(Words{rhs,1,2,3}));
+            cpu->write(data+64,std::bit_cast<Ymm>(old));
+            cpu->write(data+96,std::bit_cast<Ymm>(Words{mode}));
+            cpu->write(edge,std::bit_cast<std::array<uint8_t,4>>(rhs));
+            const auto id = cpu->create({.rip=code,.rdi=data,.rsi=edge});
+            const auto step = run(*cpu,id);
+            if (reject) {
+                check(step.reason == Reason::fault && step.detail == "unsupported_scoped_ss_mxcsr" &&
+                      cpu->jump_state(id).mxcsr == mode &&
+                      std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == old[0] &&
+                      read(*cpu,data+64) == std::bit_cast<Ymm>(old), "VCMPLESS unmasked exception");
+                return;
+            }
+            check(step.reason == Reason::service && cpu->jump_state(id).mxcsr == (mode | flags) &&
+                  read(*cpu,data+64) == std::bit_cast<Ymm>(Words{mask,snan,12,13}),
+                  "VCMPLESS predicate, source merge or MXCSR");
+        };
+        trial(0,one,0x1f84,UINT32_MAX,0);
+        trial(one,0,0x1f80,0,0);
+        trial(0,sign,0xff80,UINT32_MAX,0);
+        trial(0x7fc00001,one,0x1f84,0,1);
+        trial(one,snan,0x1f80,0,1);
+        trial(1,0,0x9f80,0,2);
+        trial(1,0,0x1fc0,UINT32_MAX,0);
+        trial(0,snan,0x1f00,0,0,true);
+    }
+}
+
 void xmm_compare_logic(bool guarded) {
     constexpr uint32_t one = 0x3f800000, two = 0x40000000, nan = 0x7fc00012, sign = 0x80000000;
     // Distinct first source, old destination and RHS. Upper signaling
@@ -4527,6 +4572,7 @@ int main(int argc, char** argv) try {
         packed_float_lanes(guarded);
         packed_minps(guarded);
         xmm_compare_logic(guarded);
+        scalar_less_equal(guarded);
         scalar_minmax_rhs_alias(guarded, false);
         scalar_minmax_rhs_alias(guarded, true);
         scalar_minmax_memory(guarded, false);

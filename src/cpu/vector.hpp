@@ -319,8 +319,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool scalar_extrema = scoped_vdivss && (opcode == 0x5d || opcode == 0x5f);
     const bool scalar_double = map == 1 && pp == 3 && !wide &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e || scalar_extrema);
+    const bool scalar_compare = map == 1 && pp == 2 && !wide && opcode == 0xc2;
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
-        (opcode == 0x5c || scalar_extrema || (scoped_vdivss && opcode == 0x5e) ||
+        (opcode == 0x5c || scalar_compare || scalar_extrema || (scoped_vdivss && opcode == 0x5e) ||
          ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
     const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
         (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
@@ -637,7 +638,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto operand = op[prefix + 2];
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = (float_binary && opcode == 0xc2) || extract_small || kind == Kind::insert || kind == Kind::extract || kind == Kind::extract_lane128 ||
+    const bool immediate = scalar_compare || (float_binary && opcode == 0xc2) || extract_small || kind == Kind::insert || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
                            shuffle_pd || insert_ps || insert_half || mix_ps;
@@ -651,6 +652,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     alignas(uint64_t) Vector value{}, rhs{};
     const unsigned selector = immediate ? op[size - 1] : 0;
     // Leave unmodelled XMM predicates with the original decoder.
+    if (scalar_compare && (selector & 31u) != 2) return delegate;
     if (!wide && float_binary && opcode == 0xc2 && !detail::packed_compare_supported(selector))
         return delegate;
     if (kind == Kind::from_gpr) {
@@ -788,11 +790,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     }
     // Both scalar widths select bits without rounding or FTZ. Apply DAZ
     // to both inputs and check only newly raised exceptions.
-    auto extremum = [&](auto& lanes, auto right, uint32_t status, const char* error) -> VectorStep {
+    auto compare_scalar = [&](auto& lanes, auto right, uint32_t status, const char* error) -> VectorStep {
         const auto original = status;
         prepare_scoped_ss(true, status, lanes[0], right);
         uint32_t raised{};
-        lanes[0] = detail::compare_binary(lanes[0], right, opcode, raised, 0);
+        lanes[0] = detail::compare_binary(lanes[0], right, opcode, raised, selector & 31u);
         if (raised & ~(original >> 7)) return {0, {}, error};
         if (!commit_scalar(lanes.data(), original | raised, original)) return {};
         return {next};
@@ -803,7 +805,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(UC_X86_REG_XMM0 + lhs, lanes) || !read(UC_X86_REG_MXCSR, status)) return {};
         const auto original = status;
         auto right = std::bit_cast<decltype(lanes)>(rhs)[0];
-        if (scalar_extrema) return extremum(lanes, right, status, "unsupported_double_mxcsr");
+        if (scalar_extrema) return compare_scalar(lanes, right, status, "unsupported_double_mxcsr");
         const bool modes = prepare_scoped_ss(scoped_vdivss, status, lanes[0], right);
         if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
         if (auto reason = scalar_binary64(opcode, lanes[0], right, status, accelerated))
@@ -818,7 +820,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t mxcsr{};
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
         const auto original = mxcsr;
-        if (scalar_extrema) return extremum(value, rhs[0], mxcsr, "unsupported_scoped_ss_mxcsr");
+        if (scalar_extrema || scalar_compare) return compare_scalar(value, rhs[0], mxcsr, "unsupported_scoped_ss_mxcsr");
         if (opcode == 0x5e) {
             if (!scoped_ss_controls(mxcsr)) return {0, {}, "unsupported_vdivss"};
             value[0] = scoped_divide_bits(value[0], rhs[0], mxcsr);

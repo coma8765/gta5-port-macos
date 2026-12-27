@@ -521,8 +521,8 @@ private:
             case 0x5d: case 0x5f: // scalar extrema or packed single
                 if ((op[prefix - 1] & 3) >= 2) return true;
                 [[fallthrough]];
-            case 0xc2: // VCMPPS
-                return (op[prefix - 1] & 3) == 0 || (op[prefix - 1] & 4) != 0;
+            case 0xc2: // VCMPPS or VCMPSS
+                return (op[prefix - 1] & 1) == 0 || (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2) return true; // VADDSS/VMULSS including VEX3
                 if ((op[prefix - 1] & 3) <= 1) return true; // VADDPS/PD, VMULPS/PD XMM/YMM
