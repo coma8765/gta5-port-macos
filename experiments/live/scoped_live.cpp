@@ -946,7 +946,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
                                         intent, offline.extra_save, false, dialogs.save_initialized(), stdout_address);
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
-                primary_scalar(engine, thread, pc, nid, regs))
+                primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
                 value = regs.rax;
             else if (pc == intent_trap && b.required.module == "libSceNpGameIntent.prx" &&
                      nid == services::game_intent_nid)

@@ -1118,9 +1118,21 @@ int main() try {
     stops("unsupported_float_math_arguments", [] {
         services::guest_float_math(services::FloatMathOp::asin, 2.f, 0, 0);
     });
-    for (std::string_view nid : {services::asinf_nid, "QI-x0SL8jhw"}) {
+    stops("unsupported_sinf_argument", [] { services::guest_sinf(INFINITY); });
+    stops("unsupported_cosf_argument", [] { services::guest_cosf(INFINITY); });
+    stops("unsupported_float_math_arguments", [] {
+        services::guest_float_math(services::FloatMathOp::atan, INFINITY, 0, 0);
+    });
+    stops("unsupported_float_math_arguments", [] {
+        services::guest_float_math(services::FloatMathOp::atan2, 0, INFINITY, 0);
+    });
+    constexpr std::array nan_bits{0x7fc12345u, 0xffc12345u, 0x7f812345u, 0xff812345u};
+    constexpr std::array<std::string_view,6> trig{
+        services::asinf_nid, services::fallback_math_nids[4], services::sinf_nid,
+        services::cosf_nid, services::fallback_math_nids[5], services::atanf_nid};
+    for (auto nid : trig) {
         const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
-        check(offered != libc_dep->exports.end(), "missing scalar inverse trig");
+        check(offered != libc_dep->exports.end(), "missing scalar trig");
         auto b = seed;
         b.symbol = std::string(nid) + "#A#B";
         b.required.identifier = b.selected->identity.identifier = b.symbol;
@@ -1128,12 +1140,12 @@ int main() try {
         const bool sine = nid == services::asinf_nid;
         constexpr uint64_t slot = slots + 3024;
         auto invoke = [&](uint64_t address) {
-            if (sine)
-                check(primary_scalar(*engine, math_thread, b.value, nid, {}, address), "missing asin adapter");
+            if (nid != services::fallback_math_nids[4] && nid != services::fallback_math_nids[5])
+                check(primary_scalar(*engine, math_thread, b.value, nid, {}, address), "missing trig adapter");
             else
                 check(fallback_dispatch(kernel, engine->memory(), b.value, b, {.rax=19}, nullptr,
                       engine.get(), math_thread, nullptr, 0, nullptr, nullptr, nullptr, address) == 19,
-                      "acos changed RAX");
+                      "fallback trig changed RAX");
         };
         auto check_bits = [&](uint32_t input, uint32_t expected, uint32_t error) {
             engine->write(slot, std::bit_cast<std::array<uint8_t,8>>(0x1234567800000011ull));
@@ -1141,17 +1153,71 @@ int main() try {
             invoke(slot);
             check(std::bit_cast<uint32_t>(engine->scalar_args(math_thread)[0]) == expected &&
                   load<uint64_t>(*engine, slot) == (0x1234567800000000ull | error),
-                  "inverse trig bits or thread errno");
+                  "trig bits or thread errno");
         };
+        if (!sine && nid != services::fallback_math_nids[4]) {
+            for (auto bits : nan_bits) check_bits(bits, bits | 0x00400000u, 17);
+            for (auto sign : {0u, 0x80000000u}) {
+                check_bits(sign, nid == services::cosf_nid ? 0x3f800000u : sign, 17);
+                if (nid == services::atanf_nid)
+                    check_bits(sign | 0x7f800000u, sign | 0x3fc90fdbu, 17);
+                else
+                    check_bits(sign | 0x7f800000u, 0xffc00000u, 33);
+            }
+            if (nid != services::atanf_nid) {
+                engine->set_scalar_result(math_thread, INFINITY);
+                stops("scoped_errno_write_denied", [&] { invoke(text); });
+                check(engine->scalar_args(math_thread)[0] == INFINITY, "trig published before errno write");
+            }
+            continue;
+        }
         for (float x : {-1.f, -.5f, -0.f, 0.f, .5f, 1.f})
             check_bits(std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(sine ? std::asin(x) : std::acos(x)), 17);
         for (uint32_t bits : {0x3f800001u, 0xbf800001u, 0x7f7fffffu, 0x7f800000u, 0xff800000u})
             check_bits(bits, 0xffc00000u, 33);
         for (uint32_t bits : {0x7fc12345u, 0xffc12345u, 0x7f812345u, 0xff812345u})
             check_bits(bits, bits | 0x00400000u, 33);
+        if (!sine) {
+            // Feed acosf's out-of-domain result straight into cosf through
+            // the guest register bank, retaining the original thread errno.
+            check_bits(0x3f800001u, 0xffc00000u, 33);
+            const auto cosine = std::ranges::find(libc_dep->exports, services::cosf_nid, &NativeExport::nid);
+            check(cosine != libc_dep->exports.end() &&
+                  primary_scalar(*engine, math_thread, cosine->address, cosine->nid, {}, slot) &&
+                  std::bit_cast<uint32_t>(engine->scalar_args(math_thread)[0]) == 0xffc00000u &&
+                  load<uint64_t>(*engine, slot) == 0x1234567800000021ull, "acosf to cosf domain propagation");
+        }
         engine->set_scalar_result(math_thread, 2.f);
         stops("scoped_errno_write_denied", [&] { invoke(text); });
         check(engine->scalar_args(math_thread)[0] == 2.f, "inverse trig published after errno fault");
+    }
+    {
+        const auto offer = std::ranges::find(libc_dep->exports, services::atan2f_nid, &NativeExport::nid);
+        check(offer != libc_dep->exports.end(), "missing atan2f provider");
+        auto angle = [&](uint32_t y, uint32_t x, uint32_t expected) {
+            // The isolated MOVSD fixture above seeds XMM1 from a 64-bit slot.
+            math_cpu->write(slots + 3968, std::bit_cast<std::array<uint8_t,8>>(uint64_t(x)));
+            const auto id = math_cpu->create({.rip=text, .rdi=slots+3968});
+            check(math_cpu->run(id,4,std::chrono::steady_clock::now()+std::chrono::seconds(1)).reason ==
+                  cpu::Reason::service, "atan2f argument setup");
+            math_cpu->set_scalar_result(id, std::bit_cast<float>(y));
+            check(primary_scalar(*math_cpu,id,offer->address,services::atan2f_nid,{},text), "atan2f dispatch");
+            const auto args = math_cpu->scalar_args(id);
+            check(std::bit_cast<uint32_t>(args[0]) == expected && std::bit_cast<uint32_t>(args[1]) == x,
+                  "atan2f result or XMM1 clobber");
+        };
+        for (auto bits : nan_bits) {
+            angle(bits,0x7fc77777,bits | 0x00400000u);
+            angle(0x3f800000,bits,bits | 0x00400000u);
+        }
+        for (auto sign : {0u, 0x80000000u}) {
+            angle(sign | 0x7f800000,0xff800000,sign | 0x4016cbe4); // 3*pi/4
+            angle(sign | 0x7f800000,0x7f800000,sign | 0x3f490fdb); // pi/4
+            angle(sign | 0x7f800000,0x3f800000,sign | 0x3fc90fdb); // pi/2
+            angle(sign | 0x3f800000,0x7f800000,sign);
+            angle(sign | 0x3f800000,0xff800000,sign | 0x40490fdb);
+            angle(sign,0x80000000,sign | 0x40490fdb); // signed pi
+        }
     }
     for (std::string_view nid : {"RQXLbdT2lc4", "lhpd6Wk6ccs"}) {
         auto b = seed;

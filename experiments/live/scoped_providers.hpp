@@ -414,7 +414,9 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         constexpr auto sine = std::ranges::find(adapters, sinf_nid, &Adapter::nid);
         static_assert(sine != adapters.end() && sine->module == "libc");
         if (pc != sine->trap) return false;
-        engine.set_scalar_result(thread, guest_sinf(engine.scalar_args(thread)[0]));
+        uint32_t error{};
+        const auto result = scoped_trig(engine.scalar_args(thread)[0], error, guest_sinf);
+        publish_scoped_scalar(engine, thread, result, error, errno_address);
         return true;
     }
     auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
@@ -446,7 +448,9 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
     float result;
     uint32_t error{};
     if (nid == asinf_nid) result = scoped_inverse_trig(nid, x, error);
-    else if (nid == cosf_nid) result = guest_cosf(x);
+    else if (nid == cosf_nid) result = scoped_trig(x, error, guest_cosf);
+    else if (nid == atanf_nid) result = scoped_atan(x);
+    else if (nid == atan2f_nid) result = scoped_atan(x, y);
     else if (nid == fmodf_nid) result = guest_fmodf(x, y);
     else if (nid == remainderf_nid) result = guest_remainderf(x, y);
     else if (nid == frexpf_nid) result = guest_frexpf(engine.memory(), x, regs.rdi);
