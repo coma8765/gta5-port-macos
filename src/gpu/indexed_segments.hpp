@@ -92,10 +92,11 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
     auto overlaps = [](Address a, size_t n, Address b, size_t m) {
         return a < b ? b-a < n : a-b < m;
     };
-    // An allocation callback may close the DCB between ZPASS_DONE and
-    // RELEASE_MEM. A verified successor may restore register state
-    // before completing that query. Never publish a half-validated query.
-    std::optional<IndexedOcclusionQuery> pending_query;
+    // Allocation callbacks may replace the DCB while a query is open.
+    // Carry logical offsets only. The measured step stays in its own segment.
+    enum class QueryPhase { draw, end, release };
+    struct PendingQuery { IndexedOcclusionQuery query; QueryPhase phase; };
+    std::optional<PendingQuery> pending_query;
     auto complete_query = [&](IndexedOcclusionQuery q, std::span<const Word> r, size_t at) {
         const Address label = q.address + 256;
         if (r.size() < 8 || r[0] != 0xc0064900 || r[1] != 0x06200514 || r[2] != 0x40000000 ||
@@ -162,17 +163,62 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             }
             return at;
         };
-        if (pending_query) {
-            const size_t release = registers_end(0,{"unsupported_indexed_occlusion",pending_query->offset});
-            flush(release);
-            if (!segment.queue.steps.empty())
-                throw Error{"unsupported_indexed_occlusion",pending_query->offset};
-            complete_query(*pending_query,words.subspan(release),total+release);
-            pending_query.reset();
-            start = release+8;
-        }
         std::optional<ConditionalIndirect> next;
-        for (size_t i = start; i < words.size();) {
+        auto event_end = [&](size_t at, Address slot, Error invalid) {
+            if (words.size()-at < 4 || words[at] != 0xc0024600 ||
+                words[at+1] != 0x139 || words[at+2] != Word(slot) ||
+                words[at+3] != Word(slot >> 32)) throw invalid;
+            return at+4;
+        };
+        auto measure = [&](IndexedOcclusionQuery q, QueryPhase phase) {
+            const Error invalid{"unsupported_indexed_occlusion",q.offset};
+            auto& steps = segment.queue.steps;
+            auto resume = [&](size_t at, QueryPhase wanted) {
+                // Only a terminal, unconditional, nonempty successor can
+                // continue the current phase. No intervening queue effects.
+                const auto rest = words.subspan(at);
+                const auto target = decode_conditional_indirect(rest);
+                if (!target || rest.front() != 0xc00c3f00 || !target->words) return false;
+                const auto previous = steps.size();
+                flush(at);
+                if (steps.size() != previous) throw invalid;
+                next = target;
+                pending_query = PendingQuery{q,wanted};
+                return true;
+            };
+            if (phase == QueryPhase::draw) {
+                const auto at = registers_end(start,invalid);
+                if (resume(at,phase)) return;
+                const auto draw = decode_indexed_packet(words,at);
+                if (!draw) throw invalid;
+                const auto previous = steps.size();
+                flush(draw->next_offset);
+                if (steps.size() != previous+1) throw invalid;
+                auto* step = std::get_if<IndexedDrawStep>(&steps.back());
+                if (!step || step->indices.draw_offset != draw->draw_offset) throw invalid;
+                step->occlusion_address = q.address;
+                q.draw_offset = total+draw->draw_offset;
+                start = draw->next_offset;
+                phase = QueryPhase::end;
+            }
+            if (phase == QueryPhase::end) {
+                if (resume(start,phase)) return;
+                start = event_end(start,q.address+8,invalid);
+            }
+            const auto release = registers_end(start,invalid);
+            if (resume(release,QueryPhase::release)) return;
+            const auto previous = steps.size();
+            flush(release);
+            if (steps.size() != previous) throw invalid;
+            complete_query(q,words.subspan(release),total+release);
+            start = release+8;
+        };
+        if (pending_query) {
+            const auto pending = *pending_query;
+            pending_query.reset();
+            measure(pending.query,pending.phase);
+        }
+        for (size_t i = start; !next && i < words.size();) {
             const auto h = words[i];
             const size_t n = h == 0x80000000 ? 1 : 2+((h>>16)&0x3fff);
             if (n > words.size()-i) throw Error{"truncated_packet",total+i};
@@ -220,40 +266,10 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                     address > (Address{1} << 48)-264 ||
                     std::ranges::any_of(w.subspan(4), [](Word x) { return x != 0; }))
                     throw invalid;
-                auto event = [&](size_t at, Address slot) {
-                    if (words.size()-at < 4 || words[at] != 0xc0024600 ||
-                        words[at+1] != 0x139 || words[at+2] != Word(slot) ||
-                        words[at+3] != Word(slot >> 32)) throw invalid;
-                    return at+4;
-                };
-                const auto begin = event(i+68,address);
-                const auto draw = decode_indexed_packet(words,registers_end(begin,invalid));
-                if (!draw) throw invalid;
-                const auto end = event(draw->next_offset,address+8);
-                const auto release = registers_end(end,invalid);
-                const auto rest = words.subspan(release);
-                const auto continuation = decode_conditional_indirect(rest);
-                const IndexedOcclusionQuery query{address,total+i,total+draw->draw_offset,0,0};
-                if (continuation && rest.front() == 0xc00c3f00 && continuation->words)
-                    pending_query = query;
-                else
-                    complete_query(query,rest,total+release);
                 flush(i);
-                start = begin;
-                auto& steps = segment.queue.steps;
-                const auto previous = steps.size();
-                flush(draw->next_offset);
-                start = end;
-                flush(release);
-                if (steps.size() != previous+1) throw invalid;
-                auto* step = std::get_if<IndexedDrawStep>(&steps.back());
-                if (!step || step->indices.draw_offset != draw->draw_offset) throw invalid;
-                step->occlusion_address = address;
-                if (pending_query) {
-                    next = continuation;
-                    break;
-                }
-                start = i = release+8;
+                start = event_end(i+68,address,invalid);
+                measure({address,total+i,0,0,0},QueryPhase::draw);
+                i = start;
                 continue;
             }
             // A graphics WAIT_REG_MEM64 equality tag may read a completed

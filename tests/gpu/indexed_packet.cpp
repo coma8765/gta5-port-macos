@@ -151,12 +151,15 @@ void indexed_occlusion() {
     // A terminal conditional jump can separate the end registers from
     // RELEASE_MEM. The child may restore registers before completing it.
     const Words release(w.end()-8,w.end());
-    auto split = [&](const Words& tail, IndexedTailPolicy policy, Address target = next, Word mode = 1) {
-        Words parent(w.begin(),w.end()-8);
+    auto split_at = [&](size_t at, const Words& tail, IndexedTailPolicy policy, Address target, Word mode) {
+        Words parent(w.begin(),w.begin()+at);
         parent.insert(parent.end(),{0xc00c3f00,mode,0,0,0,0,0,0,
                                     Word(target),Word(target>>32),Word(tail.size()),0,0,0});
         const Snapshot data{target,{reinterpret_cast<const uint8_t*>(tail.data()),tail.size()*4}};
         return plan_indexed_segments({parent,{&data,1}},base,policy);
+    };
+    auto split = [&](const Words& tail, IndexedTailPolicy policy, Address target = next, Word mode = 1) {
+        return split_at(w.size()-8,tail,policy,target,mode);
     };
     constexpr size_t boundary = 97+14;
     auto continued = release;
@@ -210,6 +213,53 @@ void indexed_occlusion() {
     reject([&] { split(preamble,uma); });
     reject([&] { split(Words(draw.begin(),draw.end()),uma); });
     reject([&] { split(Words(release.begin(),release.end()-1),uma); });
+
+    // Growth after the begin event and its SH restore moves the entire
+    // measured draw to the successor. Query offsets include the jump, while
+    // the child's draw packet offsets remain local to its command buffer.
+    constexpr size_t begin_end = 75, draw_boundary = begin_end + 14;
+    auto split_draw = [&](const Words& tail) { return split_at(begin_end,tail,uma,next,1); };
+    const Words suffix(w.begin()+begin_end,w.end());
+    auto with_later = suffix;
+    with_later.insert(with_later.end(),draw.begin(),draw.end());
+    const auto moved = split_draw(with_later);
+    check(moved.draws == 2 && moved.segments.size() == 2 && moved.queries.size() == 1 &&
+          moved.queries.front() == IndexedOcclusionQuery{result,0,draw_boundary+10,draw_boundary+22,0x200000001ull});
+    const auto& origin = moved.segments.front();
+    const auto& continuation = moved.segments.back();
+    check(origin.consumed == draw_boundary && origin.queue.steps.empty() &&
+          continuation.offset == draw_boundary && continuation.address == next &&
+          continuation.consumed == with_later.size() && continuation.queue.steps.size() == 2);
+    const auto& selected = std::get<IndexedDrawStep>(continuation.queue.steps.front());
+    const auto& unmeasured = std::get<IndexedDrawStep>(continuation.queue.steps.back());
+    check(selected.occlusion_address == result && selected.indices.draw_offset == 10 &&
+          register_value(selected.registers,0x2c0c) == 22 && unmeasured.occlusion_address == 0 &&
+          unmeasured.indices.draw_offset == suffix.size()+10 && register_value(unmeasured.registers,0x2c0c) == 33);
+    check(split_draw(suffix).queries == moved.queries);
+    reject([&] { split_at(begin_end,suffix,IndexedTailPolicy::reject,next,1); });
+    reject([&] { split_at(begin_end,suffix,uma,next,0x301); });
+    reject([&] { split_at(begin_end,suffix,uma,result+256,1); });
+    for (auto index : {0,10,15,16,17,18,22,23,24,25,26,29}) {
+        auto wrong = suffix;
+        wrong[index] ^= 1;
+        reject([&] { split_draw(wrong); });
+    }
+    for (const auto& [offset,count] : {std::pair{0,15},std::pair{15,4},std::pair{22,8}}) {
+        auto missing = suffix;
+        missing.erase(missing.begin()+offset,missing.begin()+offset+count);
+        reject([&] { split_draw(missing); });
+    }
+    reject([&] { split_draw({}); });
+    reject([&] { split_draw(Words(suffix.begin(),suffix.end()-1)); });
+
+    const Words after_draw(w.begin()+90,w.end());
+    const auto split_end = split_at(90,after_draw,uma,next,1);
+    check(split_end.queries.size() == 1 && split_end.draws == 1 &&
+          split_end.queries.front() == IndexedOcclusionQuery{result,0,85,111,0x200000001ull} &&
+          split_end.segments.back().queue.steps.empty());
+    auto wrong_end = after_draw;
+    wrong_end[2] ^= 8;
+    reject([&] { split_at(90,wrong_end,uma,next,1); });
 
     const auto alias = query(base);
     std::copy(alias.begin(),alias.end(),child.begin());
