@@ -466,6 +466,35 @@ shader inputs or command results. Every validation and payload read still
 runs. Report coverage separately from time and measure final frame
 performance without instrumentation.
 
+## Paused input refresh diagnostic
+
+Build with `PS5_SOURCE_SMEM_COLLECTOR=ON`, a generated ARM header or fixture,
+and `PS5_ARM_CAPTURE_REFRESH=ON`. In a detailed native run with live CPU
+timing, set `PS5_EXPERIMENT_ARM_CAPTURE_REFRESH=counts` for request counts
+or `=1` for counts and timing. Both switches default off. Compare with an
+unset run of the same binary. Use an uninstrumented build for performance.
+
+A dynamic capture reaching its end emits `ARM_CAPTURE_REFRESH`. Match
+`frame` to the live submission sequence and reject missing rows for the
+chosen dynamic window. Mask bits 0 through 4 record geometry, first draw,
+descriptor collection, sampled backings and draw inputs. Their combined
+`scope_ns` excludes provenance, metadata and reporting. All times are
+zero in counts mode. Verify equal masks and request counts between runs.
+
+* `read_ns` includes checked guest reads, validation and data transfer.
+  `requested` counts requested bytes including repeated and refused reads.
+* `visibility_ns` and `ownership_ns` cover GPU mapping checks and direct
+  memory ownership queries. Nested operations count once at the outer level.
+* `storage_ns` covers explicit staging buffer creation and resizing for
+  current inputs. It excludes general container copies and deallocation.
+
+Subtract the three access times from `scope_ns` to estimate optimistic
+headroom for a recipe preserving those operations. Subtract storage too
+if the recipe retains these allocations. The remainder still includes
+required alias checks, comparisons, unmeasured work and instrumentation.
+A cache would also incur verification and miss costs. This diagnostic
+cannot establish a speedup or authorize reuse of any previous inputs.
+
 ## Draw production diagnostic
 
 Set `PS5_EXPERIMENT_DRAW_TIMELINE=1` only for a diagnostic live launch. A

@@ -1,5 +1,8 @@
 #include "ps5/cpu.hpp"
 #include "prt_detach.hpp"
+#ifdef PS5_ARM_CAPTURE_REFRESH
+#include "arm_capture_refresh.hpp"
+#endif
 #include "../checkpoint/archive.hpp"
 #include <cstring>
 #ifdef PS5_FEXCORE
@@ -280,6 +283,9 @@ public:
     }
 
     bool gpu_readable(uint64_t address, uint64_t size, bool writable = false) const {
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        CaptureRefresh::Leaf refresh(CaptureRefresh::visibility);
+#endif
         if (!size || size > UINT64_MAX - address) return false;
         const auto end = address + size;
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
@@ -396,6 +402,9 @@ public:
     }
 
     CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        CaptureRefresh::Leaf refresh(CaptureRefresh::read, bytes.size());
+#endif
         auto result = validate(address, bytes.size(), 4);
         if (result == CopyResult::ok) engine.read(address, bytes);
         return result;

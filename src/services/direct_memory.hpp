@@ -1,6 +1,9 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#ifdef PS5_ARM_CAPTURE_REFRESH
+#include "cpu/arm_capture_refresh.hpp"
+#endif
 #include "services/libc_binding.hpp"
 
 #include <array>
@@ -89,6 +92,9 @@ public:
     // GPU registration requires an entire GPU-visible allocation owned by this
     // session. Adjacent mappings do not form one larger surface.
     bool mapped(uint64_t address, uint64_t size) const {
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        cpu::CaptureRefresh::Leaf refresh(cpu::CaptureRefresh::ownership);
+#endif
         if (!address || !size) return false;
         for (const auto& [_, allocation] : allocations) {
             if (!allocation.cpu_only && allocation.address == address && allocation.size == size)
@@ -101,6 +107,9 @@ public:
     // reserved physical offset has no virtual address until map_named
     // commits. Engine GPU permissions are an independent requirement.
     [[nodiscard]] bool gpu_contains(uint64_t address, uint64_t size) const {
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        cpu::CaptureRefresh::Leaf refresh(cpu::CaptureRefresh::ownership);
+#endif
         if (!size) return false;
         for (const auto& [_, allocation] : allocations) {
             if (allocation.cpu_only || !allocation.address || address < allocation.address) continue;
@@ -113,6 +122,9 @@ public:
     // Guest CPU ranges may start inside one live CPU-only mapping. Check
     // the offset by subtraction so a wrapped end cannot pass.
     bool cpu_contains(uint64_t address, uint64_t size) const {
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        cpu::CaptureRefresh::Leaf refresh(cpu::CaptureRefresh::ownership);
+#endif
         if (!size) return false;
         for (const auto& [_, allocation] : allocations) {
             if (allocation.cpu_only && address >= allocation.address && size <= allocation.size &&

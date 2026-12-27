@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu/arm_capture_refresh.hpp"
 #include "gpu/metal/replay_writes.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #include "runtime/bounded.hpp"
@@ -70,7 +71,7 @@ inline std::vector<TiledAttachmentBacking> capture_tiled_attachment_loads(
     std::vector<TiledAttachmentBacking> backings;
     backings.reserve(requested.size());
     for (const auto& surface : requested) {
-        auto& backing = backings.emplace_back(TiledAttachmentBacking{surface, std::vector<uint8_t>(surface.size)});
+        auto& backing = backings.emplace_back(TiledAttachmentBacking{surface, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(surface.size))});
         if (engine.memory().read(surface.address, backing.bytes) != cpu::CopyResult::ok)
             throw Error{"unreadable_initial_attachment", 0, surface.address, surface.size, "resource"};
     }

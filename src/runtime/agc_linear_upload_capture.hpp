@@ -1,4 +1,5 @@
 #pragma once
+#include "cpu/arm_capture_refresh.hpp"
 #include "gpu/fill_dispatch.hpp"
 #include "gpu/metal/replay_writes.hpp"
 #include "gpu/submission.hpp"
@@ -68,7 +69,7 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
         writable(words->address, words->words.size() * sizeof(Word), 0);
     for (const auto& existing : capture.resources)
         writable(existing.address, existing.bytes.size(), 0);
-    Resource snapshot{upload.address, std::vector<uint8_t>(upload.bytes)};
+    Resource snapshot{upload.address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(upload.bytes))};
     if (engine.memory().read(upload.address, snapshot.bytes) != cpu::CopyResult::ok)
         throw Error{"unreadable_linear_texture_upload", 0, upload.address, upload.bytes, "resource"};
     return LinearSampledBacking{*selected, std::move(snapshot)};
