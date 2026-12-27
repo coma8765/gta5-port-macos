@@ -78,6 +78,12 @@ inline uint64_t scoped_memory(std::string_view nid, Heap& heap, cpu::GuestMemory
     }
     if (fill) return guest_owned_memset(memory, heap, r.rdi, r.rsi, r.rdx);
     check(r.rsi);
+    // Permit the bounded bulk path when at least one endpoint belongs
+    // to a single live allocation. Both endpoints passed the range checks
+    // above and the transfer still checks overlap and page permissions.
+    if (nid == memcpy_nid && r.rdx > (1u << 20) &&
+        (heap.contains(r.rdi, r.rdx) || heap.contains(r.rsi, r.rdx)))
+        return guest_bulk_memcpy(memory, r.rdi, r.rsi, r.rdx);
     if (nid == memcpy_nid) return guest_memcpy(memory, r.rdi, r.rsi, r.rdx);
     return guest_memmove(memory, r.rdi, r.rsi, r.rdx);
 }

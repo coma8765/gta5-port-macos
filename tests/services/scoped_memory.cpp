@@ -48,6 +48,23 @@ int main() {
         require(nid.size() == 11 && unique.insert(nid).second, "duplicate or malformed export");
 
     Memory memory;
+    {
+        Heap arena;
+        constexpr size_t size = 2u << 20;
+        auto source = arena.malloc(size + 1), target = arena.malloc(size + 1);
+        auto copy = [&](uint64_t dst, uint64_t n) {
+            return scoped_memory(memcpy_nid, arena, memory, {.rdi = dst, .rsi = source, .rdx = n});
+        };
+        memory.bytes[source - Memory::start + size - 1] = 42;
+        require(copy(target, size) == target && memory.bytes[target - Memory::start + size - 1] == 42,
+                "bulk heap copy");
+        rejects("memcpy_overlap", [&] { copy(source + 1, size); });
+        rejects("memcpy_limit", [&] { copy(target, size + 1); });
+        rejects("invalid_scoped_memory_range", [&] { copy(target + 2, size); });
+        memory.writable = false;
+        rejects("memcpy_write_denied", [&] { copy(target, size); });
+        memory.writable = true;
+    }
     Heap heap;
     auto call = [&](std::string_view nid, uint64_t a, uint64_t b = 0, uint64_t c = 0) {
         return scoped_memory(nid, heap, memory, {.rdi = a, .rsi = b, .rdx = c});

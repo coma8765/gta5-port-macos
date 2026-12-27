@@ -132,6 +132,7 @@ int main() {
     m.denied = output + 7;
     reject(m, "thread_pad_output_unwritable", launch);
     m.denied = 0;
+    require(p.launch_entry(m, pad, output) == entry && !p.waiting(), "resolve without launching");
     require(launch() == entry && p.waiting() && m.get(output) == child, "launch entry or child");
     reject(m, "thread_pad_invalid_launch", launch);
     reject(m, "thread_pad_invalid_destroy", [&] { p.destroy(m, pad); });

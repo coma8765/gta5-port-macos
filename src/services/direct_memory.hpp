@@ -65,6 +65,7 @@ class DirectMemory {
             throw std::runtime_error("direct_output_unwritable");
     }
 
+public:
     static std::array<uint8_t, 32> read_name(cpu::GuestMemory& memory, uint64_t name) {
         std::array<uint8_t, 32> bytes{};
         for (size_t i = 0; i < bytes.size(); ++i) {
@@ -76,7 +77,6 @@ class DirectMemory {
         throw std::runtime_error("unsupported_direct_name");
     }
 
-public:
     static constexpr uint64_t base = 0x52000000;
     // Reserve enough offset space for two 4K color targets plus command
     // storage. The backing is allocated only on a supported request.
