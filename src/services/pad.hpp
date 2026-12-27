@@ -54,7 +54,7 @@ inline bool pad_set_vibration_binding(const loader::Binding& binding, uint64_t t
            runtime_function_binding(binding, trap, "libScePad.prx", pad_set_vibration_nid);
 }
 
-// One offline controller per session. Signature and success convention:
+// One virtual controller per session. Signature and success convention:
 // boykopovar/AnyPS5@18251e626141b2f8d3b6e8459270738d8a61b1d1,
 // core/libs/prx/libScePad/{include/Pad.hpp,Export.cpp}. Unsupported
 // lifecycle transitions stop here without claiming platform error codes.
@@ -129,7 +129,16 @@ public:
     uint32_t read(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, uint64_t count) const {
         require_controller(handle);
         if (!count || count > 64) throw std::runtime_error("unsupported_pad_count");
-        const auto input = source_ ? source_() : input_;
+        write(memory, address, sample_data(handle));
+        return 1;
+    }
+
+    // ReadState also needs a neutral, disconnected record for unknown
+    // handles. Such calls must not consume pending host input.
+    std::array<uint8_t, 120> sample_data(uint64_t handle) const {
+        const bool active = connected(handle);
+        Input input{};
+        if (active) input = source_ ? source_() : input_;
         std::array<uint8_t, 120> data{};
         std::memcpy(data.data(), &input.buttons, 4);
         data[4] = input.left_x;
@@ -140,11 +149,10 @@ public:
         data[9] = input.r2;
         constexpr float orientation_w = 1.0f;
         std::memcpy(data.data() + 24, &orientation_w, 4);
-        data[76] = 1; // connected
+        data[76] = active; // connected
         std::memcpy(data.data() + 80, &input.timestamp, 8);
-        data[104] = 1; // connection count
-        write(memory, address, data);
-        return 1;
+        data[104] = active; // connection count
+        return data;
     }
 
     // Virtual device outputs only. PadLightBarParam in AnyPS5

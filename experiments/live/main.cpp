@@ -446,7 +446,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             const auto plan = profile::select_cpu(options.request, caps,
                 profile::scoped_requirements(options.enabled()));
             if (int status = prepare_cpu(plan, false, true)) return status;
-            return profile::run_scoped_live(argv[1], interrupted, options, plan.backend);
+            return profile::run_scoped_live(argv[1], interrupted, options, plan.backend, window);
         }
         launch = profile::select_launch(argc, argv, LIVE_BUILD, caps);
         if (launch.realtime) realtime_config = realtime_options(argc, argv, launch, window != nullptr);
@@ -515,7 +515,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     ps5::runtime::Limits limits;
     limits.backend = launch.cpu.backend;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
-    if (window) limits.pad_input = ps5::macos::pad_source(window->pad);
+    if (window) limits.pad_input = window->pad_source();
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;
         if (runtime) {
