@@ -34,7 +34,10 @@ struct Checkpoints {
     const char* shader_requests{};
     const char* varied_capture{};
     const char* restored_display{};
-    uint64_t exports{}; // Per invocation, unlike cumulative guest submissions.
+    uint64_t exports{}, shared_flips{}; // Per invocation, unlike cumulative guest submissions.
+    bool shared_flip_due(uint64_t shared_indexed_flips_this_run) const {
+        return shared_flips && shared_indexed_flips_this_run == shared_flips;
+    }
 
     bool before_deadline{};
     bool deadline_due(std::chrono::steady_clock::time_point now,
@@ -85,6 +88,7 @@ struct Checkpoints {
                     capture_after_pad_poll = value;
                 else if (flag == "--checkpoint-after-calls" && !calls) calls = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
+                else if (flag == "--checkpoint-after-shared-flips" && !shared_flips) shared_flips = value;
                 else if (flag == "--checkpoint-after-exports" && !exports) exports = value;
                 else if (flag == "--checkpoint-before-event" && !before_event) before_event = value;
                 else if (flag == "--checkpoint-observe-from" && !observe) observe = value;
@@ -99,6 +103,7 @@ struct Checkpoints {
         // A restored display is read once before scheduling any guest work.
         if (restored_display && (!load || save || capture || varied_capture || gpu_directory ||
                                  shader_requests || pad_stdin || observe)) return false;
+        if (shared_flips && (!shader_store || capture)) return false;
         if (exports && !shader_requests) return false;
         if (shader_requests) {
             if (!shader_store || failure || capture) return false;
@@ -111,7 +116,8 @@ struct Checkpoints {
                 return false;
         }
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) ==
-            (varied || exports || before_deadline) + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+            (varied || exports || before_deadline) + !!shared_flips +
+            failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
 int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, services::Pad::Source, Window*);

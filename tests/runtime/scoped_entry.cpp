@@ -95,6 +95,41 @@ void varied_flip_options() {
     parse({flip, "--checkpoint-before-import", "abcdefghijk", save, "next"}, false);
 }
 
+void shared_flip_options() {
+    auto parse = [](std::vector<const char*> flags, bool valid) {
+        std::vector<const char*> argv(3);
+        argv.insert(argv.end(), flags.begin(), flags.end());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid,
+              "unexpected shared flip parse result");
+        return options;
+    };
+    constexpr auto flip = "--checkpoint-after-shared-flips", save = "--checkpoint-save";
+    constexpr auto store = "--shader-store", requests = "--shader-requests";
+    const auto disabled = parse({store, "/store"}, true);
+    check(!disabled.shared_flip_due(0) && !disabled.shared_flip_due(1), "implicit shared flip trigger");
+    const auto restored = parse({"--checkpoint-load", "previous", store, "/store", requests, "/requests",
+                                 flip, "2", save, "next"}, true);
+    check(restored.enabled() && restored.load && restored.save && !restored.varied &&
+          !restored.shared_flip_due(0) && !restored.shared_flip_due(1) && restored.shared_flip_due(2) &&
+          !restored.shared_flip_due(3), "wrong per-run shared flip boundary");
+    const auto maximum = parse({store, "/store", save, "next", flip, "18446744073709551615"}, true);
+    check(!maximum.shared_flip_due(0) && maximum.shared_flip_due(UINT64_MAX), "shared flip count narrowed");
+    for (auto n : {"0", "-1", "+1", "1x", "18446744073709551616"})
+        parse({store, "/store", save, "next", flip, n}, false);
+    parse({store, "/store", flip, "1"}, false);
+    parse({save, "next", flip, "1"}, false);
+    parse({store, "/store", save, "next", flip}, false);
+    for (auto other : {"--checkpoint-after-init", "--checkpoint-before-failure", "--checkpoint-before-deadline",
+                       "--checkpoint-on-varied-flip", "--pad-stdin"})
+        parse({store, "/store", save, "next", flip, "1", other}, false);
+    for (auto other : {flip, "--checkpoint-after-calls", "--checkpoint-after-submission",
+                       "--checkpoint-before-event", "--capture-submission", "--capture-varied-flip"})
+        parse({store, "/store", other, "1", save, "next", flip, "2"}, false);
+    parse({store, "/store", save, "next", flip, "1", "--checkpoint-before-import", "abcdefghijk"}, false);
+    parse({store, "/store", requests, "/requests", save, "next", flip, "1", "--checkpoint-after-exports", "1"}, false);
+}
+
 void deadline_options() {
     using namespace std::chrono_literals;
     auto parse = [](std::vector<const char*> flags, bool valid) {
@@ -595,6 +630,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 int main() try {
     mapping_options();
     varied_flip_options();
+    shared_flip_options();
     deadline_options();
     varied_capture_options();
     restored_display_options();

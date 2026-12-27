@@ -421,6 +421,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (!waiting || (options.shader_store && !options.gpu_directory)) &&
             options.deadline_due(std::chrono::steady_clock::now(), deadline);
         if (options.save && !options.failure && (near_limit || varied_flip ||
+            options.shared_flip_due(progress.shared_indexed_flips_this_run) ||
             (options.calls && progress.calls == options.calls) ||
             (options.exports && progress.retired_exports_this_run == options.exports) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||

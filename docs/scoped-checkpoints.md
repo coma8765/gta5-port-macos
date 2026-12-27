@@ -41,7 +41,7 @@ memory layout changes.
 
 Use one trigger with `--checkpoint-save`. The export limit, varied flip and
 pre-deadline save can be combined. The first boundary reached wins. Counts are positive and cumulative across
-restores except for the per-run export limit.
+restores except for the per-run export and shared flip limits.
 
 | Trigger | Boundary |
 | --- | --- |
@@ -49,11 +49,21 @@ restores except for the per-run export limit.
 | `--checkpoint-after-calls N` | Immediately after the scoped service counter reaches N, before the next scheduler selection. |
 | `--checkpoint-before-import NID` | Next matching 11-character NID. The scheduler has already selected the thread. The pending INT3 event is included, and the provider has yet to run. |
 | `--checkpoint-after-submission N` | After N successful synchronous retirements. A rejected submission or capture-only stop does not retire. |
+| `--checkpoint-after-shared-flips N` | After N new committed shared indexed flips in this invocation. Requires `--shader-store` and a dedicated save trigger. |
 | `--checkpoint-after-exports N` | After N new shader exports retire in this invocation. Requires a shader request directory and store. |
 | `--checkpoint-on-varied-flip` | First committed indexed flip with multiple active RGB colors in this invocation. |
 | `--checkpoint-before-deadline` | Save at a dispatch boundary in the last 30 seconds before the six-minute host deadline. A successful save logs `checkpoint_before_deadline=1`. A long dispatch or provider can still hit the deadline before another safe boundary. |
 | `--checkpoint-before-event N` | Before dispatch N, counting callback returns, retries and worker exits. Use the failure event printed on stderr by a prior checkpoint run. |
 | `--checkpoint-before-failure` | Discover the failing event, then automatically repeat from the original input checkpoint or startup and stop one dispatch before it. |
+
+To advance two displayed frames from a compatible checkpoint, use
+`--checkpoint-load FILE --shader-store /absolute/store --checkpoint-after-shared-flips 2 --checkpoint-save NEW_FILE`.
+You can also supply `--shader-requests /absolute/new-directory`.
+The counter starts at zero after each restore. It counts shared indexed
+flips even when the colors are uniform or unchanged. Offscreen submissions,
+fallback flips and rejected work do not count. The save occurs at the next
+resumable dispatch boundary. Check `shared_indexed_flips_this_run` in the
+result. Use this trigger alone, without `--pad-stdin` or capture-only output.
 
 Failure discovery can take two passes. It avoids persisting partially executed
 providers. The second pass checks the preceding dispatch order using a rolling
