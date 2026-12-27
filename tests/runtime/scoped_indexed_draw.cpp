@@ -1,4 +1,5 @@
 #include "scoped_indexed_shader.hpp"
+#include "indexed_fragment_cases.hpp"
 
 #include <iostream>
 #include <string>
@@ -373,7 +374,14 @@ void test_mask_draw(Mask kind) {
 int main() try {
     indexed_intervals();
     feedback_interval();
+    // Metadata-selected fetches follow each validated table index, unlike
+    // the immediate descriptor used by the clip-space program.
+    const gpu::IndexedVertex dynamic{false, 0};
+    check(dynamic.accepts_stream(0) && dynamic.accepts_stream(31) && !dynamic.accepts_stream(32));
+    reject([](Fixture& x) { x.put(metadata, 2, 0x62022); }, "invalid_attribute_metadata");
+    reject([](Fixture& x) { x.put(metadata, 1, 0x4042021); }, "invalid_attribute_metadata");
     prepared_draws();
+    gpu::indexed_fragment_cases();
     test_mask_draw({0x007fc07f, 0x90990f2e, 0x700090, 4, gpu::scoped_mip_bytes});
     test_mask_draw({0x003fc07f, 0x90990f2e, 0x700090, 6, gpu::scoped_rect_mip_bytes});
     test_mask_draw({0x001fc01f, 0x90970f2e, 0x700070, 9, gpu::scoped_small_mip_bytes});
