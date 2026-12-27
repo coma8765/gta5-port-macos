@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scoped_copy_shader.hpp"
+#include "scoped_image_copy.hpp"
 
 namespace {
 void verify_copy_program(auto check, auto reject) {
@@ -91,7 +91,8 @@ void verify_copy_program(auto check, auto reject) {
         gpu::SubmissionCapture capture{gpu::Origin::generated, 1, 1, 0x100, {0x1000, {}}, {}, {}, {}};
         auto& words = capture.commands.words;
         words = {0xc0027600,0x20c,0x40,0, 0xc0027600,0x212,9,0xb9c, 0xc0037600,0x207,8,8,1,
-                 0xc00e7600,0x240, 1,2,3,4,5,6,7,8, 0x2000,0x100000,3,0x4dfac,0x3000,0};
+                 0xc00e7600,0x240, 0x1000,0xc0b00000,(31u << 14) | 7u,0x90900204,0,0,0,0,
+                 0x2000,0x100000,3,0x4dfac,0x3000,0};
         const std::array offsets{words.size()};
         words.insert(words.end(), {0xc0031500,2,3,1,0x41});
         auto& resource = capture.resources.emplace_back();
@@ -109,6 +110,46 @@ void verify_copy_program(auto check, auto reject) {
             const auto result = decode(standalone);
             check(result.array == array && result.constants == 0x2000 && result.destination == 0x3000 &&
                   result.grid == std::array<Word,3>{2,3,1});
+        }
+        words[10] = 4; // local X size, independent of DISPATCH_DIRECT
+        reject([&] { decode(true); });
+        words[10] = 8;
+        if (array) {
+            const auto shader = decode(true);
+            auto dst = shader.source;
+            dst[0] = 0x2000;
+            dst[3] |= 4u << 28;
+            dst[4] = (1u << 16) | 3; // view starts at physical slice one
+            // 2x3 groups of 8x8 lanes cover 16x24 positions. The kernel
+            // predicates keep only 11x19 texels in the middle view layer.
+            std::array<Word,12> c{3,4,1,0,5,6,0,0,11,19,1};
+            check(validate_image_copy_dispatch(shader, c, dst) == 1);
+            const auto op = plan_image_copy(shader, c, dst);
+            const auto pitch = op.target.slice_pitch;
+            std::vector<uint8_t> src(op.source.slice_pitch,0xab), storage(4*pitch,0xcd);
+            const auto physical = op.target.address + op.layer*pitch - (uint64_t(dst[0]) << 8);
+            check(physical == 2*pitch);
+            apply_image_copy(op, src, std::span(storage).subspan(physical,pitch));
+            check(std::ranges::count(storage,0xab) == 11*19*2);
+            for (auto slice : {0,1,3})
+                check(std::ranges::count(std::span(storage).subspan(slice*pitch,pitch),0xcd) ==
+                      static_cast<std::ptrdiff_t>(pitch));
+            for (Word y = 0; y < 32; ++y)
+                for (Word x = 0; x < 32; ++x) {
+                    const bool active = x >= 3 && x < 14 && y >= 4 && y < 23;
+                    check(storage[physical+op.target.offset(x,y)] == (active ? 0xab : 0xcd));
+                }
+            // Compression metadata and additional mip levels change storage
+            // requirements even though they leave the dispatch shape intact.
+            for (auto field : {5,6}) {
+                auto unsupported = dst;
+                unsupported[field] = field == 5 ? 1u << 4 : 1u << 21;
+                check(validate_image_copy_dispatch(shader, c, unsupported) == 1);
+                reject([&] { plan_image_copy(shader, c, unsupported); });
+                auto too_wide = c;
+                too_wide[8] = 17;
+                reject([&] { validate_image_copy_dispatch(shader, too_wide, unsupported); });
+            }
         }
         // A second dispatch inherits SH registers. The planner supplies both
         // offsets, so neither launch can be silently skipped.

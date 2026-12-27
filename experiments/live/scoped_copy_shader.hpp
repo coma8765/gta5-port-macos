@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_copy_program.hpp"
+#include "scoped_copy_extent.hpp"
 #include "gpu/scalar_views.hpp"
 #include "scoped_indexed_compute.hpp"
 
@@ -36,7 +37,7 @@ inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture
     }, standalone);
     const auto& state = states[index];
     const auto& pair = programs[index];
-    require(state.threads == std::array<uint32_t,3>{8,8,1} && state.resource2 == 0xb9c &&
+    require(state.threads == copy_local_threads && state.resource2 == 0xb9c &&
             state.present[12] && state.present[13] && pair[3] <= 255);
     ScopedCopyShader result;
     result.entry = (uint64_t(pair[3]) << 40) | (uint64_t(pair[1]) << 8);
