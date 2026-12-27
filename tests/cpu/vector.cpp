@@ -3194,6 +3194,29 @@ void widen_unsigned_bytes(bool guarded) {
           "VPMOVZXBW short operand");
 }
 
+void rectangle_mask(bool guarded) {
+    auto cpu = program({
+        0xc5,0xf8,0x28,0x07,           // vmovaps xmm0, [rdi]
+        0xc5,0xf9,0x70,0xd0,0xe7,      // vpshufd xmm2, xmm0, 231
+        0xc5,0xf9,0x70,0xe0,0xc5,      // vpshufd xmm4, xmm0, 197
+        0xc5,0xf1,0xef,0xc9,           // vpxor xmm1, xmm1, xmm1
+        0xc4,0xe3,0x69,0x02,0xd9,0x0a, // vpblendd xmm3, xmm2, xmm1, 10
+        0xc4,0xe3,0x59,0x02,0xc9,0x0a, // vpblendd xmm1, xmm4, xmm1, 10
+        0xc4,0xe2,0x61,0x29,0xc9,      // vpcmpeqq xmm1, xmm3, xmm1
+        0xc5,0xf9,0x50,0xd1,           // vmovmskpd edx, xmm1
+        0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    for (unsigned mask : {0u,3u,1u,2u}) {
+        // The blend zero-extends the height and width into separate qwords.
+        cpu->write(data,std::bit_cast<Ymm>(Words{0,0,mask & 2 ? 0u : 3840u,mask & 1 ? 0u : 2160u}));
+        const auto id = cpu->create({.rip=code,.rdi=data,.rdx=UINT64_MAX});
+        const auto result = run(*cpu,id);
+        check(result.reason == Reason::service && result.state.rdx == mask,
+              "VPCMPEQQ rectangle mask");
+    }
+}
+
 void blend_dwords(bool guarded) {
     constexpr Words a{0x7f800001, 2, 3, 0x80000000, 5, 6, 7, 8};
     constexpr Words b{9, 0xffc00001, 11, 12, 13, 14, 15, 16};
@@ -4437,6 +4460,7 @@ int main(int argc, char** argv) try {
         widen_signed<int16_t, int64_t>(guarded, 0x24);
         widen_signed<int32_t, int64_t>(guarded, 0x25);
         bytes_to_dwords(guarded);
+        rectangle_mask(guarded);
         blend_dwords(guarded);
         extract_float_half(guarded);
         immediate_xmm_shifts(guarded);
