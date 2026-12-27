@@ -401,6 +401,7 @@ int main() try {
         };
         sampled(7,0x90900204,false);
         sampled(56,0x90000f2e,false);
+        sampled(130,0x90900f2e,false);
         sampled(22,0x91800204,false);
         sampled(5,0x91800204,false);
         sampled(56,0x91b00f2e,false);
@@ -1575,6 +1576,37 @@ int main() try {
                     } else check(result.overflow.empty());
                 }
             }
+        }
+        // Single-level standard BGRA8 sRGB. Both dimensions round up
+        // independently, including the padding in the final 64 KiB tile.
+        {
+            constexpr uint32_t size = 23u*6*65536;
+            write(chain+size-1,uint8_t{0x73});
+            const std::array<uint32_t,8> srgb{chain>>8,130u<<20,(671u<<14)|725u,
+                                               0x90900f2e,0,0x700000,0,0};
+            for (bool direct_image : {false,true}) {
+                auto table = extended;
+                if (!direct_image) std::ranges::copy(srgb,table.begin());
+                write(eud,table);
+                const uint32_t count = direct_image ? 12 : 30;
+                second = make({0xc0047600,8,pc>>8,0,0,count<<1});
+                auto& words = second.commands.words;
+                if (direct_image) {
+                    words.insert(words.end(),{0xc0087600,0x10});
+                    words.insert(words.end(),srgb.begin(),srgb.end());
+                } else words.insert(words.end(),{0xc0047600,0x28,eud,0,1,0x4dfac});
+                words.insert(words.end(),{0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                             0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                const auto out = capture_resources(*engine,mappings,second,registry);
+                check(out.missing.empty() && out.overflow.size()==1 && out.overflow[0].address==chain &&
+                      out.overflow[0].bytes.size()==size && out.overflow[0].bytes.back()==0x73);
+            }
+            auto table = extended;
+            std::ranges::copy(srgb,table.begin());
+            table[5] |= 0x10;
+            write(eud,table);
+            const auto bad = observe(0,30u<<1,0);
+            check(bad.size()==1 && bad[0].address==chain && bad[0].bytes==4 && !present(chain));
         }
         // A packed RGB11 cube owns six full mip chains and their DCC keys.
         {

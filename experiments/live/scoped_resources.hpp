@@ -384,7 +384,7 @@ class Snapshotter {
         fetch(ranges.address,ranges.bytes,Source::color_plane);
     }
 
-    void storage_image(Words image) {
+    void storage_image(Words image, bool graphics_sample = false) {
         if (image[3]==0xa0000f2e && ((image[1]>>20)&511)==56)
             return bgra_volume(image.first<8>());
         if (image[3]==0xd1800204 && ((image[1]>>20)&511)==7) {
@@ -449,8 +449,9 @@ class Snapshotter {
             fetch(base, layers * ((width+255)/256)*((height+255)/256)*65536);
             return;
         }
-        if (image[3] == 0x90900f2e && format == 56 && layers == 1 && !(base % 65536)) {
-            // Standard 64 KiB, BGRA8, one mip. Each block is 128 x 128.
+        if (image[3] == 0x90900f2e && (format == 56 || (graphics_sample && format == 130)) &&
+            layers == 1 && !(base % 65536)) {
+            // Standard 64 KiB BGRA8 UNORM and sRGB share 128 x 128 blocks.
             fetch(base, Address((width+127)/128)*((height+127)/128)*65536, Source::color_plane);
             return;
         }
@@ -667,7 +668,8 @@ class Snapshotter {
         else if (graphics && gpu::indexed_bgra_volume_control(d[3])) bgra_volume(d);
         else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
         else if (d[3] == 0x90000fac) linear_image(d);
-        else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
+        else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7])))
+            storage_image(d,graphics);
         else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c || (d[3] == 0x91b00204 && ((d[1]>>20)&511)==1)) sampled_tiles(d,bank);
     }
 
@@ -755,6 +757,7 @@ class Snapshotter {
                         else if (d && (gpu::indexed_float_sample_control(*d) || gpu::indexed_mip_control((*d)[3]) ||
                                        gpu::indexed_small_texture_control((*d)[3]) ||
                                        (*d)[3]==0x909a0204 || (*d)[3]==0xb0100f2e ||
+                                       ((*d)[3]==0x90900f2e && (((*d)[1]>>20)&511)==130) ||
                                        (*d)[3]==0xb1b803ac)) sampled_input(*d,0xc);
                         else if (d && gpu::indexed_unorm_array_control((*d)[3])) storage_image(*d);
                         else if (d && data_control((*d)[3])) data_image(*d);
@@ -915,7 +918,7 @@ class Snapshotter {
                     if (bank == 0xc && words <= 32 && i + 8 <= words &&
                         (d[3] == 0x90900f2e || (!(r >> 28) && data_control(d[3])))) {
                         if (auto image = image_words()) {
-                            if (d[3] == 0x90900f2e) storage_image(*image);
+                            if (d[3] == 0x90900f2e) storage_image(*image,true);
                             else data_image(*image);
                         }
                         i += 4;
