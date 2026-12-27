@@ -42,6 +42,47 @@ void deadline_options() {
         parse({flag, bad}, 0);
 }
 
+void menu_probe() {
+    auto parse = [](std::vector<std::string> flags, bool valid) {
+        std::vector<char*> argv(3);
+        for (auto& flag : flags) argv.push_back(flag.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid, "menu probe options");
+        if (valid) check(options.menu.enabled() && !options.enabled(), "menu probe selected checkpoint mode");
+        return options.menu;
+    };
+    constexpr auto flag = "--menu-probe-flips";
+    for (auto bad : {"0,2,3", "01,2,3", "1,1,3", "1,3,2", "1,2", "1,,3", "1,2,3,", "1,2,3,4",
+                     "1,2,+3", "1,2,18446744073709551616"})
+        parse({flag, bad}, false);
+    for (auto other : {flag, "--checkpoint-load", "--capture-submission", "--gpu-capture-dir"})
+        parse({flag, "1,2,3", other, "1,2,3"}, false);
+    parse({flag, "1,2,3", "--checkpoint-observe-from", "1"}, false);
+    parse({flag, "1,2,3", "--checkpoint-save", "file", "--checkpoint-after-init"}, false);
+    parse({flag, "1,2,3", "--stop-after-first-submission"}, false);
+
+    auto probe = parse({flag, "2,5,8", "--validate-runtime", "--extended-mappings"}, true);
+    auto reject = [](MenuProbe copy, uint64_t id, std::string_view reason) {
+        try { copy.select(id); }
+        catch (const std::runtime_error& e) { check(e.what() == reason, "wrong menu probe failure"); return; }
+        throw std::runtime_error("missing menu probe failure");
+    };
+    probe.delivered();
+    check(!probe.select(1) && !probe.buttons() && !probe.deliveries, "input before menu");
+    reject(probe, 3, "menu_probe_missing_surface");
+    for (auto [id, button] : {std::pair{2u, 0x40u}, std::pair{5u, 0x4000u}}) {
+        check(probe.select(id) && probe.buttons() == button, "missing press");
+        reject(probe, id + 3, "menu_probe_missing_input");
+        probe.delivered();
+        check(!probe.buttons(), "missing release");
+        reject(probe, id + 3, "menu_probe_missing_input");
+        probe.delivered();
+        probe.delivered();
+        check(!probe.buttons() && !probe.select(id + 1) && !probe.complete(), "early input");
+    }
+    check(probe.select(8) && probe.complete() && probe.deliveries == 4, "incomplete menu probe");
+}
+
 void guest_clock_options() {
     auto parse = [](std::vector<std::string> flags, unsigned expected) {
         std::vector<char*> argv(3);
@@ -471,6 +512,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 
 int main() try {
     deadline_options();
+    menu_probe();
     guest_clock_options();
     mapping_options();
     varied_flip_options();

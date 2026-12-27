@@ -98,10 +98,16 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.${name} COMMAND ${name}_test)
     endforeach()
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
+    add_test(NAME runtime.session_matrix COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tools/test_session_matrix.py")
     add_test(NAME runtime.session_launch COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/session_launch.py"
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
     set_tests_properties(runtime.session_launch PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+    add_test(NAME runtime.session_graphics COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/session_graphics.py"
+        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+    set_tests_properties(runtime.session_graphics PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 90)
     add_test(NAME runtime.scoped_validation_live COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_validation_live.py"
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")

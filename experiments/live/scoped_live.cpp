@@ -73,6 +73,7 @@ struct Progress {
     std::optional<ScopedCapture> stream;
     // Diagnostic state belongs to this host pass only, never to the archive.
     std::unique_ptr<ScopedValidation> validation;
+    MenuProbe menu;
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
@@ -121,7 +122,9 @@ struct Progress {
             reason = "scoped_execution_error";
         if (validation && reason != "checkpoint_saved")
             validation->report(std::cerr, reason, events, calls, gpu_error);
-        std::cout << std::boolalpha << "{\"executed\":" << executed
+        std::cout << "{";
+        if (menu.enabled()) std::cout << R"("menu_deliveries":)" << menu.deliveries << ',';
+        std::cout << std::boolalpha << "\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
                   << ",\"fallback_calls\":" << fallback_calls
                   << ",\"workers_started\":" << workers_started
@@ -201,6 +204,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPad pad;
     // Checkpoint replay must never consume external events or host timestamps.
     if (host && !options.enabled()) pad.bind(host->pad_source());
+    auto& menu = progress.menu;
+    if (menu.enabled()) pad.bind([&] { return window_pad_input(menu.buttons()); });
     services::ScopedUser users;
     services::ScopedWeb web;
     services::ScopedNetwork network;
@@ -358,6 +363,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto surface_flip = [&](const ScopedGraphicsResult& flip, uint64_t ticks) {
         batch_flip(flip.argument, ticks);
         session.begin_scoped_flip_interval();
+        if (menu.enabled() && !menu.select(video.retired_surface_sequence(flip.index))) return;
         output_scoped_flip(engine, video, flip.handle, flip.index, readback,
             host && !host->closed && !interrupted, [&](uint32_t width, uint32_t height, auto&& rgba) {
                 host->present(make_window_frame(width, height, rgba), ++window_sequence, 0, 0);
@@ -505,6 +511,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     while (!interrupted && !cancelled) {
         if (validation) validation->boundary();
         if (parked) resume_graphics();
+        if (menu.complete()) return;
         if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
@@ -521,6 +528,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
+        if (menu.complete()) return;
         pending.reset();
         if (!options.nid.empty() && event.exit.reason == cpu::Reason::service) {
             auto it = startup.targets.find(event.exit.trap_pc);
@@ -840,7 +848,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case Work::indexed: {
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                         capture, descriptor, clock_ticks, owned, flip_ticks,
-                        options.varied ? &varied_flip : nullptr, vm, completions);
+                        options.varied ? &varied_flip : nullptr, vm, completions, !menu.enabled());
                     result = completed.sync;
                     if (completed.handle) {
                         ++progress.indexed_flips;
@@ -1482,6 +1490,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
         registry.commit();
+        if (menu.enabled() && b.required.module == "libScePad.prx" &&
+            ((nid == services::pad_read_nid && value == 1) ||
+             (nid == services::scoped_pad_nids[1] && value == 0))) menu.delivered();
         if (validation) validation->returned(value);
         if (comparisons) comparisons->observe(progress.indexed_flips + progress.chain_flips, thread,
                                               progress.caller, nid, regs, value);
@@ -1498,8 +1509,15 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
                     Backend backend, Window* host) {
     Progress progress;
     progress.capture_path = options.capture;
+    progress.menu = options.menu;
     std::unique_ptr<cpu::Engine> engine;
     try {
+        if (options.menu.enabled()) {
+            const char* dir = std::getenv("PS5_SCOPED_READBACK_DIR");
+            const char* changes = std::getenv("PS5_SCOPED_READBACK_CHANGES");
+            if (!dir || !*dir || (changes && std::string_view(changes) == "1"))
+                throw std::runtime_error("menu_probe_requires_readback");
+        }
         if (!options.seconds || options.seconds > Checkpoints::max_seconds)
             throw std::runtime_error("invalid_scoped_seconds");
         if (options.large_mappings && (options.enabled() || options.extended_mappings))
@@ -1573,13 +1591,15 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
                     interrupted, options, hash.finish(), host);
         } catch (...) {
+            if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
             if (progress.stream) progress.stream->finish();
             throw;
         }
         if (progress.stream) progress.stream->finish();
+        if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
         progress.executed = engine->began_execution();
         if (options.observe) progress.report_trace();
-        progress.print(options.until_submission ? "submission_ready" : "checkpoint_saved");
+        progress.print(progress.menu.complete() ? "menu_probe_complete" : options.until_submission ? "submission_ready" : "checkpoint_saved");
         return 0;
     } catch (const gpu::Error& error) {
         progress.executed = engine && engine->began_execution();

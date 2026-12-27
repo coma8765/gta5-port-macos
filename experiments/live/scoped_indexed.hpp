@@ -17,7 +17,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
-        QueueCompletion& completions) {
+        QueueCompletion& completions, bool allow_specialized) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -32,6 +32,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
                          resource.bytes.size(), "resource"};
     }
     const auto plan = plan_scoped_indexed(capture);
+    if (!allow_specialized && (plan.handle || plan.offscreen_draw))
+        throw std::runtime_error("menu_probe_specialized_indexed");
     // Validate the registered entry against paused memory, then decode the
     // same immutable bytes protected by the submission write journal.
     std::vector<ScopedDispatchState> dispatches;

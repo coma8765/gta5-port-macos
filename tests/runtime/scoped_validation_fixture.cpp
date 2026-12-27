@@ -28,9 +28,9 @@ Elf app(uint32_t iterations, std::string_view mode) {
         return offset;
     };
     // Each undefined function has a lazy JUMP_SLOT and RIP-relative PLT stub.
-    auto import = [&](uint64_t index, std::string nid, bool kernel = false) {
+    auto bind = [&](uint64_t index, std::string symbol) {
         const auto sym = 0x7400 + index * 24;
-        elf.put(sym, text(nid + (kernel ? "#C#B" : "#D#A")));
+        elf.put(sym, text(symbol));
         elf.bytes[sym + 4] = 0x12;
         const auto slot = 0x4000 + (index - 1) * 8;
         const auto rela = 0x9000 + (index - 1) * 24;
@@ -40,6 +40,9 @@ Elf app(uint32_t iterations, std::string_view mode) {
         elf.put(stub, uint16_t{0x25ff});
         elf.put(stub + 2, int32_t(slot - stub - 6));
         return stub;
+    };
+    auto import = [&](uint64_t index, std::string nid, bool kernel = false) {
+        return bind(index, nid + (kernel ? "#C#B" : "#D#A"));
     };
     // Vary both relocation order and the CRT call site for the session test.
     const bool indirect = mode == "indirect";
@@ -53,21 +56,36 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool clock = mode == "clock";
     const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
-    const auto slots = archive || clock ? 6u : recycle ? 5u : 4u;
+    const bool graphics = mode == "graphics";
+    const auto allocate = graphics ? import(5, "B+vc2AO2Zrc", true) : 0;
+    const auto reserve = graphics ? import(6, "7oxv3PPCumo", true) : 0;
+    const auto map = graphics ? import(7, "L-Q3LEjIbgA", true) : 0;
+    const auto agc_init = graphics ? bind(8, "23LRUSvYu1M#E#C") : 0;
+    const auto shader = graphics ? bind(9, "f3dg2CSgRKY#E#C") : 0;
+    const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
+    const auto slots = graphics ? 10u : archive || clock ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
     elf.put(0x7804, slots + 1);
     const auto libc = text("libc");
     const auto kernel = text("libkernel");
-    const uint64_t tags[]{
+    std::vector<uint64_t> tags{
         1, text("libc.prx"), 0x61000045, (257ull << 32) + libc, 0x61000049, (0x30001ull << 32) + libc,
         1, text("libkernel.prx"), 0x61000045, (0x10101ull << 32) + kernel, 0x61000049, (0x20001ull << 32) + kernel,
-        12, init, 5, 0x7000, 10, name, 6, 0x7400, 11, 24, 4, 0x7800,
-        23, 0x9000, 2, slots * 24, 20, 7, 0, 0
     };
-    std::memcpy(elf.bytes.data() + 0x8000, tags, sizeof(tags));
-    elf.segment(2, 0, 0x8000, sizeof(tags), sizeof(tags));
+    if (graphics) {
+        const auto agc = text("libSceAgc"), driver = text("libSceAgcDriver");
+        tags.insert(tags.end(), {
+            1, text("libSceAgc.prx"), 0x61000045, (0x20101ull << 32) + agc, 0x61000049, (0x40001ull << 32) + agc,
+            1, text("libSceAgcDriver.prx"), 0x61000045, (0x30101ull << 32) + driver, 0x61000049, (0x50001ull << 32) + driver});
+    }
+    tags.insert(tags.end(), {
+        12, init, 5, 0x7000, 10, name, 6, 0x7400, 11, 24, 4, 0x7800,
+        23, 0x9000, 2, slots * 24, 20, 7, 0, 0});
+    const auto size = tags.size() * sizeof(uint64_t);
+    std::memcpy(elf.bytes.data() + 0x8000, tags.data(), size);
+    elf.segment(2, 0, 0x8000, size, size);
 
     auto pc = entry;
     auto emit = [&](std::initializer_list<uint8_t> code) {
@@ -93,6 +111,79 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(init);
     elf.bytes[init] = 0xc3;
 
+    if (graphics) {
+        // Add a separate data segment. The guest copies its own programs and
+        // packet to one explicitly reserved, shared direct-memory page.
+        elf.bytes.resize(0x10000);
+        elf.segment(1, 6, 0xc000, 0x4000, 0x4000);
+        constexpr uint64_t packet = 0xc000, physical = 0xc010, output = 0xc018;
+        constexpr uint64_t data = 0xd000, page = 0x4000, base = 0x4100000000;
+        constexpr uint64_t fail = 0x1f00;
+        elf.bytes[fail] = 0xcc;
+        elf.put(packet, base);
+        elf.put(packet + 8, 8u);
+        // The release carries both relocated program register values.
+        elf.put(data, std::array<uint32_t, 8>{0xc0064900, 0x528, 0x40000000,
+                                             0x800, uint32_t(base >> 32), 0, 0, 0});
+        emit({0xe9}); displacement(0x1600);
+        pc = 0x1600;
+        auto require_equal = [&] { emit({0x0f, 0x85}); displacement(fail); };
+        auto checked_call = [&](uint64_t target) {
+            call(target);
+            emit({0x85, 0xc0}); // test eax,eax
+            require_equal();
+        };
+        auto edi = [&](uint32_t n) { emit({0xbf}); elf.put(pc,n); pc += 4; };
+        auto esi = [&](uint32_t n) { emit({0xbe}); elf.put(pc,n); pc += 4; };
+        auto arg = [&](uint64_t at) { emit({0x48,0x8d,0x3d}); displacement(at); };
+        edi(0); esi(7);
+        checked_call(agc_init);
+        edi(page); esi(page);
+        emit({0x31,0xd2,0x48,0x8d,0x0d}); displacement(physical); // type 0, rcx=&physical
+        checked_call(allocate);
+        arg(packet); esi(page);
+        emit({0xba,0x10,0,0,0,0x31,0xc9}); // fixed reservation, default alignment
+        checked_call(reserve);
+        arg(packet); esi(page);
+        emit({0xba,0x33,0,0,0,0xb9,0x10,0,0,0,0x4c,0x8b,0x05}); displacement(physical);
+        emit({0x45,0x31,0xc9}); // r9d=0
+        checked_call(map);
+        emit({0x48,0x8b,0x3d}); displacement(packet);
+        emit({0x48,0x8d,0x35}); displacement(data);
+        emit({0xb9,0xc0,0,0,0,0xf3,0xa5}); // copy 0x300 bytes with rep movsd
+        for (uint32_t i = 0; i < 2; ++i) {
+            const auto header = 0xc100 + i * 0x100, offset = 0x100 + i * 0x100;
+            const auto reg = i ? 8u : 0x20cu; // pixel and compute program pairs
+            elf.put(header, 0x34333231u);
+            elf.put(header + 4, 0x18u);
+            elf.put(header + 32, 64ull);
+            elf.put(header + 64, 112u);
+            elf.put(header + 68, 8u);
+            elf.bytes[header + 90] = i;
+            elf.bytes[header + 92] = 2;
+            elf.put(header + 96, reg);
+            elf.put(header + 104, reg + 1);
+            elf.put(data + offset, 0x7e000280u + i); // v_mov_b32 v0, i
+            elf.put(data + offset + 4, 0xbf810000u); // s_endpgm
+            arg(output);
+            emit({0x48,0x8d,0x35}); displacement(header);
+            emit({0x48,0xba}); elf.put(pc, base + offset); pc += 8;
+            checked_call(shader);
+            emit({0x8b,0x05}); displacement(header + 100);
+            emit({0x48,0x8b,0x3d}); displacement(packet);
+            emit({0x89,0x47,uint8_t(20 + 4*i)}); // write relocated LO into release
+        }
+        arg(packet);
+        checked_call(submit);
+        emit({0x48,0x8b,0x3d}); displacement(packet);
+        emit({0x48,0xb8});
+        elf.put(pc, ((base + 0x100) >> 8) | (((base + 0x200) >> 8) << 32));
+        pc += 8;
+        emit({0x48,0x39,0x87,0,8,0,0}); // compare the published 64-bit label
+        require_equal();
+        call(missing); // only reached after both relocations and retirement
+        return elf;
+    }
     if (clock) {
         // Expose both TSC samples to validation through the final import.
         call(tsc);
@@ -185,7 +276,7 @@ int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "slices" && mode != "fallback") return 2;
+        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "graphics" && mode != "slices" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();
