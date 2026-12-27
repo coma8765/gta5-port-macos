@@ -750,9 +750,11 @@ private:
                 [[fallthrough]];
             case 0x5b:
                 return (op[prefix - 1] & 4) != 0;
-            case 0x5d: // VMINPS XMM/YMM
-                return (op[prefix - 1] & 3) == 0;
-            case 0x5f: case 0xc2: // VMAXPS/VCMPPS XMM/YMM, preserve the existing wide hook.
+            case 0x5d: case 0x5f: // Scoped VMIN/MAXSS and SD
+                if ((op[prefix - 1] & 6) == 2) return true;
+                if (opcode == 0x5d) return (op[prefix - 1] & 3) == 0;
+                [[fallthrough]];
+            case 0xc2: // VMAXPS/VCMPPS XMM/YMM, preserve the existing wide hook.
                 return (op[prefix - 1] & 4) != 0 || (op[prefix - 1] & 3) == 0;
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2) return true; // VADDSS/VMULSS including VEX3
@@ -765,7 +767,7 @@ private:
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
             case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x28: case 0x29:
             case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
-            case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x7c:
+            case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x7c: case 0x7d:
             case 0x7e: case 0x7f: case 0xc5: case 0xc6: case 0xd2: case 0xf2: case 0xd4: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
             case 0xeb: case 0xef: case 0xf4: case 0xfa: case 0xfc: case 0xfd: case 0xfe:
                 return true;

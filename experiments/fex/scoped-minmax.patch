@@ -1,0 +1,37 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -862,4 +862,5 @@
+     const bool Logic = Map == 1 && !Wide && PP <= 1 && !(C4 && (Ctrl & 128)) &&
+                        (Opcode == 0x54 || Opcode == 0x55 || Opcode == 0x56 || (Memory && Opcode == 0x57));
++    const bool VexMinMax = ScopedSS && MinMax;
+     const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
+     const bool ToFloat = Opcode == 0x2a;
+@@ -1105,4 +1106,5 @@
+       // register arithmetic, require sticky precision before native lowering.
+       if (VexFloat) Inputs = (1ULL << 16) | (1ULL << Merge);
++      if (VexMinMax) Inputs = (1ULL << 18) | (1ULL << Merge);
+       if (Memory) {
+         if (!CTX->SyscallHandler->CheckedMemoryTable() ||
+@@ -1253,5 +1255,6 @@
+       const auto& Input = MinMax ? Op->Src[1] : Source;
+       const auto Size = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+-      auto Left = [&]() { return AVX128_LoadXMMRegister(Reg.Data.GPR.GPR - X86State::REG_XMM_0, false); };
++      const auto LeftIndex = VexMinMax ? Merge : Reg.Data.GPR.GPR - X86State::REG_XMM_0;
++      auto Left = [&]() { return AVX128_LoadXMMRegister(LeftIndex, false); };
+       auto Right = [&]() { return AVX128_LoadXMMRegister(Input.Data.GPR.GPR - X86State::REG_XMM_0, false); };
+       Ref RHS {};
+@@ -1290,11 +1293,12 @@
+         return CheckedMode::Memory;
+       }
+-      // Pinned SSE compares the old destination with r/m and chooses r/m
+-      // on ties, including opposite zero signs. Compare only the low lane.
++      // Scoped VEX compares and merges from vvvv, legacy SSE from the old
++      // destination. Both choose r/m on ties, including opposite zero signs.
+       constexpr auto V = OpSize::i128Bit;
+       Ref Old = Left();
+       Ref TakeOld = Opcode == 0x5d ? _VFCMPGT(Size, Size, CheckedRHS, Old) : _VFCMPGT(Size, Size, Old, CheckedRHS);
+       Ref Selected = _VBSL(V, TakeOld, Old, CheckedRHS);
+       AVX128_StoreXMMRegister(FPIndex, _VInsElement(V, Size, 0, 0, Old, Selected), false);
++      if (VexMinMax) AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
+     } else if (UnaryFP) {
+       constexpr auto V = OpSize::i128Bit;
