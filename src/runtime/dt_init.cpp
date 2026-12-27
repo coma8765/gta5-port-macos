@@ -2037,7 +2037,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             // ordinary heap calls do not belong to the first-frame graphics sequence.
             if (dynamic_agc && (!startup.graphics || dynamic_agc_active) && returned_user_service &&
                 !joining && !waiting_parent && event.thread == main_thread &&
-                returned_dcbs == suspended_dcbs && joined_workers == parked.size() &&
+                returned_dcbs == suspended_dcbs && joined_workers == parked_count &&
                 lookup == main.launch_calls.end() && !pending_save_lookup) {
                 if (const auto object = scalar_heap_call(*main.continuation, heap, scalar_objects,
                                                         binding, event.exit, ret)) {
