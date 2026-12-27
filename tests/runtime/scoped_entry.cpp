@@ -40,6 +40,30 @@ void deadline_options() {
     for (const char* bad : {"", "0", "01", "1801", "-3", "+3", " 3", "3 ", "3s", "1.5",
                             "0x10", "18446744073709551616", "--validate-runtime"})
         parse({flag, bad}, 0);
+
+    auto candidate = [](std::vector<std::string> args, bool expected) {
+        std::vector<char*> argv(2);
+        for (auto& arg : args) argv.push_back(arg.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()), "session flags");
+        check(options.clockless_candidate("1","all") == expected, "session clockless scope");
+        for (const char* other : {"", "0", "true", "ALL", "1 "})
+            check(!options.clockless_candidate(other,"all") && !options.clockless_candidate("1",other),
+                  "session clockless spelling");
+        check(!options.clockless_candidate(nullptr,"all") && !options.clockless_candidate("1",nullptr) &&
+              !options.clockless_candidate("1","1"), "session clockless opt-in");
+    };
+    constexpr auto session = "--execute-session";
+    candidate({session}, true);
+    candidate({session, "--guest-clock-divisor", "4"}, true);
+    candidate({"--execute-scoped"}, false);
+    candidate({session, flag, "360"}, false);
+    candidate({session, flag, "1"}, false);
+    candidate({session, "--validate-runtime"}, false);
+    candidate({session, "--checkpoint-load", "state"}, false);
+    candidate({session, "--checkpoint-save", "state", "--checkpoint-after-init"}, false);
+    candidate({session, "--checkpoint-observe-from", "1"}, false);
+    check(!Checkpoints{}.clockless_candidate("1","all"), "implicit programmatic opt-in");
 }
 
 void guest_clock_options() {

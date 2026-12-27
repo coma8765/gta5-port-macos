@@ -1,4 +1,5 @@
 #include "checkpoint/archive.hpp"
+#include "cpu/native_session.hpp"
 #include "scoped_live.hpp"
 #include "service_timer.hpp"
 #include "window_frame.hpp"
@@ -308,14 +309,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     std::unordered_map<unsigned, Growth> growing;
     const auto main_thread = engine.create(startup.entry);
     const std::array threads{main_thread};
-    // Startup can generate sample buffers with tens of millions of scalar
-    // imports while workers run. Keep the independent wall-clock deadline.
+    using Clock = std::chrono::steady_clock;
+    auto limit = Clock::now() + std::chrono::seconds(options.seconds);
     std::atomic_bool cancelled{};
-    Session session(engine, threads, 100000, 100'000'000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(options.seconds));
-    if (const char* trace = std::getenv("PS5_TRACE_SCOPED_SLICES"); trace && std::string_view(trace) == "1")
-        session.enable_scoped_slice_trace();
-    session.bind_cancellation(cancelled);
     // Also interrupt a CPU slice already running on the backend.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted && !(host && host->closed))
@@ -326,6 +322,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             engine.cancel();
         }
     });
+    // Keep first-use preparation bounded. Only a matching native program
+    // can drop the launcher's implicit limit once cancellation is live.
+    if (options.clockless_candidate(std::getenv("PS5_EXPERIMENT_ARM_RUNTIME"),
+                                    std::getenv("PS5_EXPERIMENT_ARM_CLOCKLESS")) &&
+        !interrupted && !(host && host->closed) && cpu::prepare_arm_session(engine, limit)) {
+        limit = Clock::time_point::max();
+        std::clog << "ARM_SESSION_CLOCKLESS 1\n";
+    }
+    Session session(engine, threads, 100000, 100'000'000, limit);
+    if (const char* trace = std::getenv("PS5_TRACE_SCOPED_SLICES"); trace && std::string_view(trace) == "1")
+        session.enable_scoped_slice_trace();
+    session.bind_cancellation(cancelled);
     // End before the cancellation watcher joins, including on errors.
     struct FinishTiming {
         std::optional<ScopedCpuTiming>& timing;

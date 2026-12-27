@@ -2388,6 +2388,17 @@ void FexExecutor::frame(uint64_t sequence) {
 #endif
     );
 }
+#ifdef PS5_ARM_NATIVE_HEADER
+bool FexExecutor::prepare_arm_session(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
+    using Clock = std::chrono::steady_clock;
+    const auto live = [&] { return !std::atomic_ref(cancelled).load() && Clock::now() < limit; };
+    // The dispatcher can be active without a matching program. Consume the
+    // existing one-shot preparation and check the validated generation.
+    return impl->arm && impl->prepare_native && limit != Clock::time_point::max() && live() &&
+           prepare(cancelled, limit) && live() && impl->arm->validate_generation(impl->memory);
+}
+#endif
+
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     auto stop = [&] {
         return std::atomic_ref(cancelled).load() || impl->deadline_expired(limit);

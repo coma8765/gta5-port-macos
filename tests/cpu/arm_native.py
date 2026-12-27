@@ -69,6 +69,12 @@ def check(mode, timed, runtime=None):
 
 
 if __name__ == '__main__':
+    for test in ['match', 'disabled', 'optout', 'mismatch', 'cancelled']:
+        env = {k:v for k,v in os.environ.items() if not k.startswith('PS5_')}
+        env['PS5_EXPERIMENT_ARM_RUNTIME'] = '0' if test == 'disabled' else '1'
+        if test == 'optout':
+            env['PS5_EXPERIMENT_ARM_NATIVE'] = '0'
+        subprocess.run([sys.argv[1], test], env=env, input=IMAGE, check=True)
     check('0', 0)
     check('0', 0, '1')
     baseline = check('1', 1)

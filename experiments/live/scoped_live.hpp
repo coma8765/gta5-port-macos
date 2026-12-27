@@ -19,11 +19,16 @@ struct Checkpoints {
     bool extended_mappings{}, validate_runtime{}, large_mappings{};
     CpuRequest request{CpuRequest::automatic};
 
-    static constexpr uint64_t max_seconds = 1800;
-    uint64_t seconds = 360;
+    static constexpr uint64_t default_seconds = 360, max_seconds = 1800;
+    uint64_t seconds = default_seconds;
+    bool implicit_session_limit{};
     unsigned guest_clock_divisor = 1;
 
     bool enabled() const { return load || save || observe; }
+    bool clockless_candidate(const char* runtime, const char* clockless) const {
+        return implicit_session_limit && seconds == default_seconds && !enabled() && !validate_runtime &&
+               runtime && std::string_view(runtime) == "1" && clockless && std::string_view(clockless) == "all";
+    }
     bool parse(int argc, char** argv) {
         bool timeout_set = false, divisor_set = false;
         for (int i = 3; i < argc; ++i) {
@@ -90,6 +95,7 @@ struct Checkpoints {
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Checkpoints assume Unicorn with deadlines relative to the unscaled host clock.
         if (enabled() && guest_clock_divisor != 1) return false;
+        implicit_session_limit = !timeout_set && argc >= 3 && argv[2] && std::string_view(argv[2]) == "--execute-session";
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
