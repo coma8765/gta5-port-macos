@@ -90,7 +90,17 @@ int main() {
     std::memcpy(memory.bytes.data() + limit, &micros, sizeof(micros));
     auto timed = consume;
     timed.r8 = limit;
-    park(timed, 4);
+    const auto before = memory.bytes;
+    check(!flags.try_dispatch(wait, memory, timed, 4), "timed wait returned before wake");
+    const auto original_deadline = flags.deadline(4);
+    check(original_deadline && !flags.try_dispatch(wait, memory, timed, 4) &&
+          flags.deadline(4) == original_deadline && memory.bytes == before, "early retry changed wait");
+    auto changed = timed;
+    changed.rsi = 4;
+    bool rejected = false;
+    try { (void)flags.try_dispatch(wait, memory, changed, 4); }
+    catch (const std::runtime_error& e) { rejected = std::string_view(e.what()) == "changed_event_flag_wait"; }
+    check(rejected && flags.deadline(4) == original_deadline, "changed retry consumed wait");
     park(consume, 3);
     check(flags.deadline(4).has_value() && !flags.deadline(3), "wait deadline classification");
     {
@@ -110,9 +120,9 @@ int main() {
     }
     check(!call(set, {.rdi=multi, .rsi=2}) && flags.ready(4) && !flags.ready(3),
           "FIFO clear must wake only the oldest matching waiter");
-    check(!call(wait, timed, 4) && memory.word(result) == 2 && memory.word(limit) <= micros,
+    check(flags.try_dispatch(wait, memory, timed, 4) == 0 && memory.word(result) == 2 && memory.word(limit) <= micros,
           "timed result");
     check(!call(drop, {.rdi=multi}) && flags.ready(3), "delete wake");
-    check(call(wait, consume, 3) == deleted && !memory.word(result), "deleted waiter result");
+    check(flags.try_dispatch(wait, memory, consume, 3) == deleted && !memory.word(result), "deleted waiter result");
     check(call(wait, consume, 3) == missing, "delete outcome must be consumed once");
 }
