@@ -200,6 +200,15 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
 
+With the same prerequisites, `PS5_EXPERIMENT_ARM_SMEM_SITES=1` independently enables a submission-local experiment. Up to 64 successful direct program walks and 512 scalar load visits can supply instruction positions and register masks. Each draw still resolves its shader and reads current inputs. The full pass requires the same allocation slot, address, bytes, entry and user count, and declines programs capable of writing descriptor tags. Both passes charge original budgets and retain all resource checks and materialization. A failed replay falls back to the ordinary walker before publishing anything. Detailed service timing emits `ARM_SMEM_SITES` with successful direct and full replay counts and the number of non-load visits skipped. Omit the switch to disable recording and reuse.
+
+Configure the native build with `-DPS5_SOURCE_SMEM_COLLECTOR=ON`. Keep the usual ARM launch settings (`PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1 PS5_EXPERIMENT_ARM_NATIVE=1`) and add `PS5_EXPERIMENT_ARM_SMEM_SITES=1` only for the trial. The setting has no effect on an inactive native dispatcher. For a synthetic comparison in a test-enabled build, run
+
+```sh
+cmake --build "$build" --target smem_plan_test
+ctest --test-dir "$build" -R '^runtime\.smem_plan$' --repeat until-fail:2 --output-on-failure
+```
+
 ### Worker-local register checks
 
 Build with `-DPS5_ARM_WORKER_SHADOW=ON` and a native program or fixture.

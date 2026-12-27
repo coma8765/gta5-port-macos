@@ -4,8 +4,54 @@
 #include <bit>
 #include <bitset>
 #include <map>
+#include <new>
 
 namespace ps5::runtime::smem {
+// Record the visit order including revisits. No user values, descriptor
+// addresses, ranges or copied shader bytes are kept in this table.
+struct SiteTable {
+    struct Site {
+        gpu::Word pc, users;
+        std::bitset<108> outstanding;
+    };
+    struct Entry {
+        std::size_t resource, start, count, first, last, work;
+        bool tags, compared;
+    };
+    const gpu::SubmissionCapture& source;
+    std::array<Site, 512> visits;
+    std::array<Entry, 64> keys;
+    std::size_t size{}, used{};
+    bool complete{};
+
+    explicit SiteTable(const gpu::SubmissionCapture& capture) : source(capture) {}
+    const Entry* match(std::size_t index, std::size_t start, std::size_t users,
+                       const gpu::Resource& current) {
+        for (std::size_t i = 0; i < size; ++i) {
+            auto& key = keys[i];
+            if (key.resource != index || key.start != start || key.count != users) continue;
+            // Each pass has one immutable resource vector. Re-establish
+            // equality on the first use of the key in every full pass.
+            if (!key.compared) {
+                if (source.resources[index] != current) return nullptr;
+                key.compared = true;
+            }
+            return &key;
+        }
+        return nullptr;
+    }
+
+    void add(std::size_t pc, gpu::Word users, std::bitset<108> pending, gpu::Word op) {
+        auto& key = keys[size];
+        if (key.last >= visits.size()) {
+            key.last = visits.size() + 1; // never publish a truncated list
+            return;
+        }
+        visits[key.last++] = {gpu::Word(pc), users, pending};
+        key.tags |= op < 8 && (1u << (op & 7)) >= 4;
+    }
+};
+
 namespace {
 using gpu::Word;
 using gpu::Address;
@@ -82,6 +128,7 @@ struct Planner {
     std::span<const gpu::Snapshot> snapshots{};
     std::size_t pc{};
     Provenance live{};
+    SiteTable* record{};
 
     void kill(Word first, Word width = 2) {
         for (auto i = first/4; i < live.descriptors.size() && i*4 < first+width; ++i)
@@ -217,6 +264,59 @@ struct Planner {
         }
     }
 
+    void issue(Word w, std::map<std::size_t, Range>& reads) {
+        if (auto range = load(w)) reads.insert_or_assign(pc, *range);
+        if (reads.size() + out.size() > max_reads) throw Error{"planner_budget", pc};
+    }
+
+    bool replay(const SiteTable& table, const SiteTable::Entry& key) {
+        // The full walker can create value-dependent descriptor joins.
+        // Rerun it whenever any direct instruction could write a tag.
+        if ((!direct_only && key.tags) || key.work > budget.work) return false;
+        std::map<std::size_t, Range> reads;
+        try {
+            for (auto i = key.first; i < key.last; ++i) {
+                const auto& site = table.visits[i];
+                pc = site.pc;
+                live.users = site.users;
+                live.outstanding = site.outstanding;
+                issue(code[pc], reads);
+            }
+        } catch (const Error&) {
+            return false; // ordinary walk determines the exact first error
+        }
+        budget.words -= code.size();
+        budget.work -= key.work;
+        for (const auto& [at, range] : reads) out.push_back(range);
+        return true;
+    }
+
+    void borrowed(std::size_t index, std::size_t start, SiteTable& table, ProgramCopies& copies,
+                  Scratch* scratch) {
+        if (const auto* key = table.match(index, start, users.size(), code.resource)) {
+            // A failed replay must not change the walker's initial state.
+            auto trial = *this;
+            if (trial.replay(table, *key)) {
+                ++copies.site_hits;
+                copies.site_work += key->work - (key->last - key->first);
+                return;
+            }
+        } else if (direct_only && table.size < table.keys.size()) {
+            table.keys[table.size] = {index, start, users.size(), table.used, table.used, 0, false, true};
+            record = &table;
+        }
+        const auto before = budget.work;
+        walk(start/4, scratch);
+        if (record) {
+            auto& key = table.keys[table.size];
+            if (key.last <= table.visits.size()) {
+                key.work = before - budget.work;
+                table.used = key.last;
+                ++table.size;
+            }
+        }
+    }
+
     void walk(std::size_t entry, Scratch* scratch = nullptr) {
         if (users.size() > 32) throw Error{"stage_user_count_overflow", entry};
         if (code.size() > max_words || code.size() > budget.words)
@@ -261,8 +361,8 @@ struct Planner {
             const Word w = code[pc];
             unsigned length = 1;
             if (w >> 26 == 0x3d) {
-                if (auto range = load(w)) reads.insert_or_assign(pc, *range);
-                if (reads.size() + out.size() > max_reads) throw Error{"planner_budget", pc};
+                if (record) record->add(pc, live.users, live.outstanding, (w >> 18) & 255);
+                issue(w, reads);
                 length = 2;
             } else if ((w & 0xff800000) == 0xbf800000) { // SOPP
                 const Word op = (w >> 16) & 127;
@@ -302,7 +402,8 @@ Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const
 }
 
 static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr) {
+                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr,
+                       SiteTable* sites = nullptr) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
     std::vector<gpu::Snapshot> snapshots;
@@ -331,8 +432,12 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
         const auto words = resource.bytes.size() / 4;
         if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
         if (copies) {
-            Planner<RegisteredWords>{{resource}, std::span(users).first(count), budget, out,
-                                     true, direct_only, snapshots}.walk(start/4, scratch);
+            Planner<RegisteredWords> planner{{resource}, std::span(users).first(count), budget,
+                                             out, true, direct_only, snapshots};
+            if (sites) {
+                const auto index = std::size_t(&resource - capture.resources.data());
+                planner.borrowed(index, start, *sites, *copies, scratch);
+            } else planner.walk(start/4, scratch);
             ++copies->avoided;
             copies->bytes += resource.bytes.size();
         } else {
@@ -343,6 +448,29 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
     }
     if (!draws) throw Error{"missing_draw", 0};
     return out;
+}
+
+ProgramSites::ProgramSites(gpu::SubmissionCapture capture)
+    : registered(std::move(capture)), sites(new (std::nothrow) SiteTable(registered)) {}
+ProgramSites::~ProgramSites() = default;
+
+Plan ProgramSites::roots(const gpu::FrameCommands& frame, ProgramCopies& copies, bool reuse_scratch) {
+    if (sites) {
+        sites->size = sites->used = 0;
+        sites->complete = false;
+    }
+    Scratch scratch;
+    auto out = frame_plan(registered, frame, true, &copies, reuse_scratch ? &scratch : nullptr, sites.get());
+    if (sites) sites->complete = true;
+    return out;
+}
+
+Plan ProgramSites::ranges(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
+                          ProgramCopies& copies, bool reuse_scratch) {
+    if (sites) for (std::size_t i = 0; i < sites->size; ++i) sites->keys[i].compared = false;
+    Scratch scratch;
+    return frame_plan(capture, frame, false, &copies, reuse_scratch ? &scratch : nullptr,
+                      sites && sites->complete ? sites.get() : nullptr);
 }
 
 Plan plan_borrowed(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,

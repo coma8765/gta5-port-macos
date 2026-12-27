@@ -6,6 +6,7 @@
 #endif
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 namespace ps5::runtime::smem {
@@ -59,11 +60,17 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     const bool borrow = cpu::arm_native_active(engine);
     const auto* option = borrow ? std::getenv("PS5_EXPERIMENT_ARM_SMEM_SCRATCH") : nullptr;
     const bool reuse = option && std::string_view(option) == "1";
+    const auto* enable = borrow ? std::getenv("PS5_EXPERIMENT_ARM_SMEM_SITES") : nullptr;
+    std::optional<ProgramSites> sites;
+    if (enable && std::string_view(enable) == "1") sites.emplace(std::move(registered));
     ProgramCopies copies;
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::registration);
 #endif
-    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse) : roots(registered, frame);
+    const auto direct_reads = sites ? sites->roots(frame, copies, reuse)
+                            : borrow ? plan_borrowed(registered, frame, true, copies, reuse)
+                                     : roots(registered, frame);
+    const auto root_hits = copies.site_hits;
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::roots);
 #endif
@@ -71,7 +78,9 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::descriptors);
 #endif
-    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse) : plan(descriptors, frame);
+    const auto ranges = sites ? sites->ranges(descriptors, frame, copies, reuse)
+                      : borrow ? plan_borrowed(descriptors, frame, false, copies, reuse)
+                               : plan(descriptors, frame);
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::plan);
 #endif
@@ -117,6 +126,9 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     if (borrow && cpu::arm_native_service_timing(engine))
         std::fprintf(stderr, "ARM_CAPTURE frame=%u program_copies_avoided=%zu bytes_avoided=%zu\n",
                      unsigned(capture.sequence), copies.avoided, copies.bytes);
+    if (sites && cpu::arm_native_service_timing(engine))
+        std::fprintf(stderr, "ARM_SMEM_SITES frame=%u roots=%zu full=%zu work=%zu\n",
+                     unsigned(capture.sequence), root_hits, copies.site_hits - root_hits, copies.site_work);
     return {std::move(staged), ranges.size()};
 }
 }

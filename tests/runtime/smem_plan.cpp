@@ -154,11 +154,15 @@ void assembled_shaders() {
     check(plan_program(batch_shaders::mask, 0, users).empty(), "mask");
 }
 
-Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
+FrameCommands frame_for(const SubmissionCapture& capture) {
     std::vector<Snapshot> memory;
     for (auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
-                                                     capture.commands.address, FramePolicy::generic);
+    return CommandReducer{}.reduce_frame({capture.commands.words, memory},
+                                         capture.commands.address, FramePolicy::generic);
+}
+
+Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
+    const auto frame = frame_for(capture);
     Plan expected;
     try {
         expected = roots_only ? roots(capture, frame) : plan(capture, frame);
@@ -182,6 +186,138 @@ Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
     check(copies.avoided && copies.bytes >= copies.avoided * 8, "missing shader copy accounting");
     check(reused.avoided == copies.avoided && reused.bytes == copies.bytes, "scratch changed copy accounting");
     return expected;
+}
+
+void same_failure(auto reference, auto candidate, std::string_view reason) {
+    try {
+        (void)reference();
+    } catch (const Error& a) {
+        try {
+            (void)candidate();
+        } catch (const Error& b) {
+            check(reason == a.reason && reason == b.reason && a.offset == b.offset &&
+                  a.address == b.address && a.bytes == b.bytes, "site replay changed first error");
+            return;
+        }
+    }
+    throw std::runtime_error("expected a planner fault in both paths");
+}
+
+void load_sites(bool scratch) {
+    auto c = mixed_sequence::fixture(false, 1, false, true);
+    const auto at = mixed_sequence::modulation;
+    const auto set_users = [&](Word pointer) {
+        c.commands.words.insert(c.commands.words.end()-3, {0xc0037600, 0x0b, 4, pointer, 0});
+    };
+    set_users(0x90000);
+    mixed_sequence::draw(c, 2, at, 0, 1);
+    set_users(0xa0000);
+    // Both arms lead to a load. Replay must use the current pointer.
+    constexpr std::array code{0xbf840001u, 0xbf800000u, 0xf4040100u, null_offset, endpgm};
+    auto& bytes = mixed_sequence::resource(c, at).bytes;
+    check(bytes.size() > sizeof(code), "short site fixture");
+    std::memcpy(bytes.data(), code.data(), sizeof(code));
+    const auto frame = frame_for(c);
+    const Plan expected{{0x90000,8,0x90000}, {0xa0000,8,0xa0000}};
+    check(roots(c, frame) == expected && plan(c, frame) == expected, "bad site fixture");
+    ProgramCopies copies;
+    ProgramSites sites(c);
+    check(sites.ranges(c, frame, copies, scratch) == expected && !copies.site_hits, "unproved reuse");
+    check(sites.roots(frame, copies, scratch) == expected && copies.site_hits == 1 &&
+          copies.site_work == 3, "missing direct reuse");
+    check(sites.ranges(c, frame, copies, scratch) == expected && copies.site_hits == 3 &&
+          copies.site_work == 9, "missing full reuse");
+
+    // Invalidate even a changed allocation tail or a different slot. The
+    // second pass always resolves the header again before trying a hit.
+    bytes.back() ^= 1;
+    check(sites.ranges(c, frame, copies, scratch) == expected && copies.site_hits == 3, "stale tail");
+    bytes.back() ^= 1;
+    auto& slot = mixed_sequence::resource(c, at);
+    auto& other = &slot == &c.resources.front() ? c.resources.back() : c.resources.front();
+    std::swap(other, slot);
+    check(sites.ranges(c, frame, copies, scratch) == expected && copies.site_hits == 3, "stale slot");
+    std::swap(other, slot);
+    auto changed = c;
+    auto& shader = mixed_sequence::resource(changed, at).bytes;
+    const Word invalid = 0xbf82ffff;
+    std::memcpy(shader.data(), &invalid, sizeof(invalid));
+    same_failure([&] { return plan(changed, frame); },
+                 [&] { return sites.ranges(changed, frame, copies, scratch); }, "missing_fragment_end");
+    auto invalid_header = c;
+    std::erase_if(invalid_header.resources, [=](const auto& r) { return r.address == at + 65536; });
+    same_failure([&] { return plan(invalid_header, frame); },
+                 [&] { return sites.ranges(invalid_header, frame, copies, scratch); },
+                 "missing_fragment_header");
+    auto fewer = c;
+    fewer.commands.words[fewer.commands.words.size()-6] = 2;
+    const auto shorter = frame_for(fewer);
+    same_failure([&] { return plan(fewer, shorter); },
+                 [&] { return sites.ranges(fewer, shorter, copies, scratch); }, "smem_unknown_source");
+
+    auto bad = c;
+    bad.commands.words[bad.commands.words.size()-5] = 0;
+    const auto poisoned = frame_for(bad);
+    ProgramSites failed(bad);
+    same_failure([&] { return roots(bad, poisoned); },
+                 [&] { return failed.roots(poisoned, copies, scratch); }, "invalid_interval");
+    ProgramCopies after_failure;
+    check(failed.ranges(c, frame, after_failure, scratch) == expected && !after_failure.site_hits,
+          "incomplete direct pass published sites");
+    same_failure([&] { return plan(bad, poisoned); },
+                 [&] { return sites.ranges(bad, poisoned, copies, scratch); }, "invalid_interval");
+}
+
+void site_limits() {
+    for (unsigned reads : {513u, 256u}) {
+        auto c = mixed_sequence::fixture(false, 1, false, true);
+        constexpr Address address = 0x500000000ULL;
+        std::vector<Word> shader;
+        for (unsigned n = 0; n < reads; ++n)
+            shader.insert(shader.end(), {0xf4040100u, null_offset, 0xbf8cc07fu});
+        shader.push_back(endpgm);
+        mixed_sequence::program(c, address, shader);
+        const auto draws = reads == 513 ? 2u : 17u;
+        for (unsigned i = 0; i < draws; ++i) {
+            mixed_sequence::draw(c, i + 2, address, 0, 1);
+            c.commands.words.insert(c.commands.words.end()-3, {0xc0037600, 0x0b, 4, 0x90000, 0});
+        }
+        const auto frame = frame_for(c);
+        ProgramCopies copies;
+        ProgramSites sites(c);
+        if (reads == 513) {
+            check(sites.roots(frame, copies) == roots(c, frame) && !copies.site_hits,
+                  "truncated site list used");
+        } else {
+            same_failure([&] { return roots(c, frame); },
+                         [&] { return sites.roots(frame, copies); }, "planner_budget");
+            check(copies.site_hits == 15, "combined read limit bypassed");
+        }
+    }
+    for (bool revisits : {false, true}) {
+        auto c = mixed_sequence::fixture(false, 1, false, true);
+        constexpr Address address = 0x500000000ULL;
+        std::vector<Word> shader(16384, endpgm);
+        if (revisits) {
+            // The second arm clobbers a user register after the first
+            // reached END. The entire shared suffix must be charged twice.
+            shader[0] = 0xbf840001;
+            shader[1] = 0xbf820001;
+            shader[2] = 0xbe800380;
+            std::fill(shader.begin()+3, shader.end()-1, 0xbf800000);
+        }
+        mixed_sequence::program(c, address, shader);
+        mixed_sequence::draw(c, 2, address, 0, 1, 6, 0, true);
+        for (unsigned n = 0; n < 64; ++n)
+            c.commands.words.insert(c.commands.words.end(), {0xc0012d00, 6, 2});
+        const auto frame = frame_for(c);
+        ProgramCopies copies;
+        ProgramSites sites(c);
+        same_failure([&] { return roots(c, frame); },
+                     [&] { return sites.roots(frame, copies, true); },
+                     revisits ? "planner_work_budget" : "planner_code_budget");
+        check(copies.site_hits >= 30, "no successful budget charges");
+    }
 }
 
 void multiple_draws() {
@@ -240,6 +376,12 @@ void dependent_loads() {
     reject([&] { reduced(capture); });
     capture.resources.push_back(mixed_sequence::bytes(0x90000, {0x5000, 0x100000, 1, 0x4dfac}));
     check(reduced(capture) == Plan{{0x90000, 16, 0x90000}, {0x5000, 8}}, "dependent read");
+    ProgramSites sites(capture);
+    ProgramCopies copies;
+    const auto frame = frame_for(capture);
+    check(sites.roots(frame, copies) == roots(capture, frame) &&
+          sites.ranges(capture, frame, copies) == plan(capture, frame) &&
+          !copies.site_hits, "descriptor-producing program reused");
     constexpr Word vcc_lo = 106u << 25;
     program({direct, null_offset, wait, indirect, vcc_lo, endpgm});
     check(reduced(capture) == Plan{{0x90000, 16, 0x90000}, {0x5000, 16}}, "dynamic buffer extent");
@@ -284,6 +426,9 @@ int main() try {
     assembled_shaders();
     draw();
     multiple_draws();
+    load_sites(false);
+    load_sites(true);
+    site_limits();
     dependent_loads();
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
