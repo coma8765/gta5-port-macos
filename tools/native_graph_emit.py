@@ -1,4 +1,6 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
+from collections import Counter
+
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local
 
@@ -15,8 +17,23 @@ def fixed_read(i):
         return None
     addr = i.address + i.size + mem.disp
     if 0 <= addr <= LIMIT - src.size and addr % 4096 <= 4096 - src.size:
-        return f'm.fixed_read({literal(addr)})'
+        return addr
     return None
+
+
+def fixed_pages(graphs, blocks, hits):
+    """Rank pages by fixed operand frequency. Only a runtime check grants access."""
+    incoming, outgoing, score = Counter(), Counter(), Counter()
+    for (u, v), weight in hits.items():
+        outgoing[u] += weight
+        incoming[v] += weight
+    for graph in graphs:
+        for node in graph.nodes:
+            for i, *_ in blocks[node.pc]:
+                addr = fixed_read(i)
+                if addr is not None:
+                    score[addr - addr % 4096] += max(1, incoming[node.pc], outgoing[node.pc])
+    return sorted(score, key=lambda page: (-score[page], page))[:8]
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
@@ -199,7 +216,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 removed = set(bind(seq, 'false')[0]) - guards.keys()
                 for j, (i, *_) in enumerate(seq):
                     if j not in operands and (fixed := fixed_read(i)) is not None:
-                        operands[j] = fixed
+                        operands[j] = f'm.fixed_read<{literal(fixed)}>()'
         else:
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):

@@ -106,6 +106,23 @@ struct Machine {
         explicit operator uint64_t() const { return address; }
     };
     static FixedRead fixed_read(uint64_t addr) { return {addr}; }
+#ifdef PS5_ARM_FIXED_PAGES
+    // A Machine exists for one owner dispatch. Mutation of permissions,
+    // mappings and GPU fences requires a paused engine. Only successful
+    // whole-page read grants live here, never a value or a write grant.
+    mutable std::array<const uint8_t*, 8> page_grants{};
+    template<uint64_t Address>
+    struct PageRead {
+        explicit operator uint64_t() const { return Address; }
+    };
+    template<uint64_t Address>
+    static PageRead<Address> fixed_read() { return {}; }
+    template<bool Write, uint64_t Address>
+    const uint8_t* ram(PageRead<Address>, unsigned size) const;
+#else
+    template<uint64_t Address>
+    static FixedRead fixed_read() { return {Address}; }
+#endif
     template<bool Write>
     const uint8_t* ram(FixedRead access, unsigned size) const {
         static_assert(!Write);
@@ -276,6 +293,29 @@ struct Machine {
     bool cond(unsigned cc) const { return integer::cond(flags, cc); }
 };
 #include PS5_ARM_NATIVE_HEADER
+
+#if defined(PS5_ARM_FIXED_PAGES) && !defined(PS5_ARM_FIXED_READ_PLAN)
+#error "Regenerate the private ARM header with tools/arm_native.py --graph-offsets before using fixed pages"
+#elif defined(PS5_ARM_FIXED_PAGES)
+// The generated table is shared by all graphs in this program. Resolve
+// the slot from the literal at compile time so a guest cannot select it.
+template<bool Write, uint64_t Address>
+const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
+    static_assert(!Write);
+    constexpr uint64_t offset = Address % 4096, base = Address - offset;
+    constexpr size_t slot = std::find(fixed_read_pages.begin(), fixed_read_pages.end(), base)
+                          - fixed_read_pages.begin();
+    static_assert(fixed_read_pages.size() <= std::tuple_size_v<decltype(page_grants)>);
+    if constexpr (slot < fixed_read_pages.size() && Address < (uint64_t{1} << 47)) {
+        if ((size == 4 || size == 8) && size <= 4096 - offset) {
+            auto& page = page_grants[slot];
+            if (!page) page = memory.ordinary_read(base, 4096);
+            return page ? page + offset : nullptr;
+        }
+    }
+    return ram<false>(fixed_read(Address), size);
+}
+#endif
 
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
