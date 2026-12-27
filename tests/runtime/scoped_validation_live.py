@@ -1,6 +1,8 @@
 """Exercise the real scoped loader, providers and checkpoint retry with generated ELF files."""
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,14 +11,23 @@ live, fixture = sys.argv[1:]
 validate = "--validate-runtime"
 
 
-def run(image, *options, status=1):
+def run(image, *options, status=1, slice_trace=None):
+    env = os.environ.copy()
+    env.pop("PS5_TRACE_SCOPED_SLICES", None)
+    if slice_trace is not None:
+        env["PS5_TRACE_SCOPED_SLICES"] = "1"
     result = subprocess.run([live, image, "--execute-scoped", *options],
-                            capture_output=True, text=True, timeout=180)
+                            capture_output=True, text=True, timeout=180, env=env)
     outputs = [json.loads(line) for line in result.stdout.splitlines()]
     if outputs and outputs[0].get("reason") == "backend_unqualified":
         print(result.stderr[-2000:], file=sys.stderr)
         sys.exit(77)
     assert result.returncode == status, (result.returncode, outputs, result.stderr[-2000:])
+    for line in result.stderr.splitlines():
+        if line.startswith("SCOPED_SLICE "):
+            match = re.fullmatch(r"SCOPED_SLICE seq=(\d+) thread=0 pc=([1-9]\d*) quantum=100000", line)
+            assert slice_trace is not None and match, line
+            slice_trace.append(int(match.group(1)))
     reports = [json.loads(line) for line in result.stderr.splitlines()
                if line.startswith('{"type":"runtime_validation"')]
     return outputs, reports
@@ -29,6 +40,14 @@ with tempfile.TemporaryDirectory() as tmp:
     baseline, disabled = run(guest)
     assert not disabled and len(baseline) == 1
     assert baseline[0]["reason"] == "unresolved_call" and baseline[0]["service_count"] == 303, baseline
+    # This guest spins across many quanta without issuing a service.
+    spin = root / "spin"
+    subprocess.run([fixture, spin, "1500000", "slices"], check=True)
+    samples = []
+    plain = run(spin)
+    assert run(spin, slice_trace=samples) == plain
+    assert samples[:34] == [*range(1, 33), 35, 42], samples
+    assert samples[32:] == list(range(35, samples[-1] + 1, 7)), samples
     # Bound a generated service loop by the scoped wall clock. Avoid
     # assertions about elapsed time or throughput on different hosts.
     loop = root / "loop"

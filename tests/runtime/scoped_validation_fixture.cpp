@@ -153,7 +153,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     pc += 4;
     const auto loop = pc;
     emit({0x31, 0xff, 0x44, 0x89, 0xe6}); // xor edi,edi; mov esi,r12d
-    call(on_exit);
+    if (mode != "slices") call(on_exit); // CPU-only loop for budget tracing
     emit({0x41, 0xff, 0xcc, 0x0f, 0x85}); // dec r12d; jnz loop
     displacement(loop);
     if (mode == "fault") {
@@ -175,7 +175,7 @@ void write_image(const std::filesystem::path& path, const Elf& image) {
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
-    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" && mode != "recycle" && mode != "clock") return 2;
+    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" && mode != "recycle" && mode != "clock" && mode != "slices") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

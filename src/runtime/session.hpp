@@ -108,6 +108,7 @@ class Session {
     cpu::Engine& engine;
     std::vector<unsigned> runnable;
     uint64_t quantum;
+    uint64_t scoped_slice_sequence{}; // Diagnostic only. Never checkpointed.
     unsigned max_ticks;
     UploadSlices slices;
     PostJoinTiming post_join;
@@ -231,6 +232,8 @@ class Session {
     Event run_init_env(std::span<const Trap>);
 
 public:
+    void enable_scoped_slice_trace() { scoped_slice_sequence = 1; }
+
     // Only the dispatcher is active under --execute-scoped. Its providers
     // belong to the caller. The host watchdog is fresh on every invocation.
     template<class A> std::span<const unsigned> checkpoint_scoped_dispatch(A& ar) {
