@@ -292,7 +292,25 @@ struct Machine {
     }
     bool cond(unsigned cc) const { return integer::cond(flags, cc); }
 };
+struct Program {
+    std::span<const Span> text;
+    std::span<const Entry> code;
+    std::span<const uint64_t> hints{};
+};
 #include PS5_ARM_NATIVE_HEADER
+#ifndef PS5_ARM_NATIVE_REGISTRY
+static constexpr Program programs[] = {{spans, entries,
+#ifdef PS5_ARM_WARM_SITES
+    warm_sites
+#endif
+}};
+#endif
+static_assert(std::size(programs) > 0);
+static_assert([] {
+    for (auto& program : programs)
+        if (program.text.empty() || program.code.empty() || program.hints.size() > 4096) return false;
+    return true;
+}());
 
 #if defined(PS5_ARM_FIXED_PAGES) && !defined(PS5_ARM_FIXED_READ_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --graph-offsets before using fixed pages"
@@ -319,14 +337,20 @@ const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
 
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
-Dispatcher::Dispatcher() : table(std::bit_ceil(std::size(arm_native::entries) * 2)) {
+Dispatcher::Dispatcher() {
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (WindowReplay::enabled()) replay = std::make_unique<WindowReplay>();
 #endif
-    for (auto e : arm_native::entries) {
+    // Single-program callers may look up a block before execute validates it.
+    if constexpr (std::size(programs) == 1) index(programs[0]);
+}
+
+void Dispatcher::index(const Program& program) {
+    table.assign(std::bit_ceil(program.code.size() * 2), Entry{});
+    for (auto e : program.code) {
         size_t slot = hash_pc(e.pc) & (table.size()-1);
         while (table[slot].run) slot = (slot+1) & (table.size()-1);
         table[slot] = e;
@@ -342,6 +366,7 @@ void Dispatcher::report_windows(uint64_t frame) {
 #endif
 
 Block Dispatcher::lookup(uint64_t pc) const {
+    if (table.empty()) return nullptr;
     size_t slot = hash_pc(pc) & (table.size()-1);
     while (table[slot].run) {
         if (table[slot].pc == pc) return table[slot].run;
@@ -411,27 +436,17 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
 #endif
 }
 
-std::span<const uint64_t> Dispatcher::warm_sites() {
-#ifdef PS5_ARM_WARM_SITES
-    static_assert(std::size(arm_native::warm_sites) <= 4096);
-    return arm_native::warm_sites;
-#else
-    return {};
-#endif
+bool Dispatcher::has_warm_sites() {
+    return std::ranges::any_of(programs, [](const auto& p) { return !p.hints.empty(); });
 }
 
-bool Dispatcher::validate_generation(FexMemory& memory) {
-    if (generation != memory.text_epoch()) {
-        generation = memory.text_epoch();
-        valid = validate(memory);
-        if (!valid) ++rejected;
-    }
-    return valid;
+std::span<const uint64_t> Dispatcher::warm_sites() const {
+    return selected ? selected->hints : std::span<const uint64_t>{};
 }
 
-bool Dispatcher::validate(FexMemory& memory) {
-    ++validations;
-    for (auto [pc, code] : spans) {
+static bool matches(const Program& program, FexMemory& memory) {
+    for (auto [pc, code] : program.text) {
+        if (code.empty()) return false;
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
             auto* raw = memory.text(pc);
@@ -443,11 +458,37 @@ bool Dispatcher::validate(FexMemory& memory) {
     return true;
 }
 
+bool Dispatcher::validate_generation(FexMemory& memory) {
+    if (generation != memory.text_epoch()) {
+        ++validations;
+        const Program* match = nullptr;
+        for (const auto& program : programs) {
+            if (!matches(program, memory)) continue;
+            if (match) {
+                match = nullptr; // Never resolve overlapping identities by list order.
+                break;
+            }
+            match = &program;
+        }
+        if constexpr (std::size(programs) > 1) {
+            if (!match) table.clear();
+            else if (match != selected) index(*match);
+        }
+        selected = match;
+        generation = memory.text_epoch();
+        if (!match) ++rejected;
+    }
+    return selected != nullptr;
+}
+
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel) {
-    if (!validate_generation(memory)) return 0;
+    if (!b || !validate_generation(memory)) return 0;
+#ifdef PS5_ARM_NATIVE_REGISTRY
+    if (b != lookup(pc)) return 0; // Caller may hold a block from a previous generation.
+#endif
 #ifdef PS5_ARM_MEMORY_STATS
     struct Restore {
         FexMemory& owner;

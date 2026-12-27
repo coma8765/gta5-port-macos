@@ -7,6 +7,7 @@
 
 namespace ps5::cpu::arm_native {
 struct Machine;
+struct Program;
 // Internal register convention for generated blocks only. Every direct
 // edge, resume wrapper and indirect function pointer must agree.
 #if defined(__aarch64__) && defined(__clang__)
@@ -36,12 +37,12 @@ public:
 // an entry compiled into this binary and the immutable text generation.
 class Dispatcher {
     uint64_t generation{};
-    bool valid{};
+    const Program* selected{};
     std::vector<Entry> table;
     WindowCache windows;
     // Keep the layout independent of private build definitions.
     std::unique_ptr<class PrivateTrace> trace;
-    bool validate(FexMemory&);
+    void index(const Program&);
     struct Residual { uint64_t calls{}, retired{}, empty{}; };
     std::unordered_map<uint64_t, Residual> residuals;
 public:
@@ -61,7 +62,8 @@ public:
 #endif
     bool trace_links{};
     Dispatcher();
-    static std::span<const uint64_t> warm_sites();
+    static bool has_warm_sites();
+    std::span<const uint64_t> warm_sites() const;
     bool validate_generation(FexMemory&);
     ~Dispatcher();
     void fallback(uint64_t pc, uint64_t retired);
