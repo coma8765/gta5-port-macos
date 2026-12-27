@@ -1498,7 +1498,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
             auto data = read_planned_module(*tree, name, remaining);
             module(name, data);
             return data;
-        }, scoped_profile(&objects));
+        }, provider_catalog(session_providers(&objects)));
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.

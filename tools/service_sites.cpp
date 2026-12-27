@@ -1,6 +1,5 @@
 // Static x86-64 import references in the main executable. No guest execution.
-#include "profile.hpp"
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
 #include "runtime/module_read.hpp"
 #include "loader/module.hpp"
 #include <capstone/capstone.h>
@@ -56,7 +55,7 @@ int main(int argc, char** argv) try {
     services::NativeObjects objects(*libc, object_base);
     std::map<Address, std::string> routes[2];
     for (bool scoped : {false, true}) {
-        auto options = scoped ? scoped_profile(&objects) : profile(Through::launch, true, true, true);
+        auto options = provider_catalog(scoped ? session_providers(&objects) : realtime_providers);
         auto remaining = runtime::module_read_budget;
         const auto plan = loader::plan_typed(entry, [&](std::string_view path) {
             return runtime::read_planned_module(*tree, path, remaining);

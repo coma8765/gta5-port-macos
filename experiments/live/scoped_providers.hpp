@@ -47,8 +47,7 @@
 #include "services/scalar_math.hpp"
 
 namespace ps5::runtime::live_profile {
-// An independent catalog for applications with scoped module/library IDs.
-// Leave the existing launcher and its fixed object and trap layout untouched.
+// Additional object and trampoline storage owned by the session.
 inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
@@ -207,10 +206,8 @@ inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_vi
     return index < web_modules.size() && module == web_modules[index] && nid == services::scoped_web_nids[index];
 }
 
-inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects) {
+inline void offer_session_services(loader::LinkOptions& options, const services::NativeObjects* objects) {
     using namespace loader;
-    auto options = profile(Through::launch, true, true, true, /*scoped=*/true);
-    options.scoped_native = true;
     add_offline_dependencies(options);
     auto& catalog = options.native_dependencies;
     catalog.push_back({"libSceAmpr.prx", "libSceAmpr", "libSceAmpr",
@@ -375,7 +372,10 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
     }
     offer_missing_calls(options);
-    offer_progression(options, true);
+}
+
+inline void offer_extensions(loader::LinkOptions& options) {
+    using namespace loader;
     for (auto& dep : options.native_dependencies) {
         uint64_t address = web_model_end;
         for (const auto& ext : extended_imports) {
@@ -389,7 +389,6 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     }
     extend_scoped_dependencies(options);
     ScopedBatches::offer(options);
-    return options;
 }
 
 // Keep the profiled launcher's positive-base restriction separate. A

@@ -15,6 +15,34 @@ std::string version(uint16_t module, uint16_t library) {
     return std::to_string(module) + "/" + std::to_string(library);
 }
 
+// Both tag layouts select the same exact revision. Track the closest
+// mismatch for diagnostics without making selection depend on input order.
+struct Selection {
+    const NativeDependency* selected{};
+    bool offered{}, module_match{}, version_match{};
+
+    bool consider(const NativeDependency& dep, std::string_view module, std::string_view library,
+                  uint16_t module_bits, uint16_t library_bits, uint16_t abi) {
+        offered = true;
+        if (dep.module != module || dep.library != library || module.empty() || library.empty()) return true;
+        module_match = true;
+        if (dep.module_bits != module_bits || dep.library_bits != library_bits) return true;
+        version_match = true;
+        if (dep.abi != abi) return true;
+        if (selected) return false;
+        selected = &dep;
+        return true;
+    }
+
+    std::string error() const {
+        if (!module_match) return "module_mismatch";
+        if (!version_match) return "version_mismatch";
+        if (!selected) return "abi_mismatch";
+        if (selected->startup != NativeStartup::stateless) return "unsupported_native_startup";
+        return {};
+    }
+};
+
 std::string offer_pair(const Mapping& image, const NativeDependency& dep, const std::string& suffix,
                        std::set<uint64_t>& addresses, LinkOptions& out) {
     std::set<std::string> nids;
@@ -23,6 +51,7 @@ std::string offer_pair(const Mapping& image, const NativeDependency& dep, const 
         if (!nids.insert(exp.nid).second) return "ambiguous_provider";
         if (exp.kind != SymbolKind::function && exp.kind != SymbolKind::data)
             return "unknown_provider_kind";
+        if (exp.convention != native_convention(exp.kind)) return "calling_convention_mismatch";
         if (!exp.address || exp.address >= (1ull << 47) || !addresses.insert(exp.address).second)
             return "invalid_provider_address";
         for (const auto& s : image.module.segments)
@@ -54,29 +83,29 @@ std::string qualify_native(const Plan& plan, const std::vector<NativeDependency>
         if (candidate.reason == "module_read_limit") return "module_read_limit";
     }
 
-    std::set<std::string> names;
-    std::set<char> modules, libraries;
-    std::map<std::string, const NativeDependency*> suffixes;
-    std::set<uint64_t> addresses;
+    std::map<std::string, Selection> requested;
     for (const auto& dep : dependencies) {
-        if (!names.insert(dep.dependency).second) return "ambiguous_dependency";
         auto it = m.import_hints.find(dep.dependency);
         if (it == m.import_hints.end()) return "unknown_native_dependency";
         const auto& tags = it->second;
-        if (!modules.insert(tags.suffix[3]).second || !libraries.insert(tags.suffix[1]).second)
+        if (!requested[dep.dependency].consider(dep, tags.module, tags.library,
+                                                tags.module_bits, tags.library_bits, m.abi))
+            return "ambiguous_dependency";
+    }
+    if (requested.size() != m.dependencies.size()) return "missing_native_dependency";
+
+    std::set<char> modules, libraries;
+    std::map<std::string, const NativeDependency*> suffixes;
+    std::set<uint64_t> addresses;
+    for (const auto& [name, match] : requested) {
+        if (auto error = match.error(); !error.empty()) return error;
+        const auto& suffix = m.import_hints.at(name).suffix;
+        if (!modules.insert(suffix[3]).second || !libraries.insert(suffix[1]).second)
             return "ambiguous_native_tags";
-        if (dep.module.empty() || dep.library.empty() ||
-            dep.module != tags.module || dep.library != tags.library)
-            return "module_mismatch";
-        if (dep.module_bits != tags.module_bits || dep.library_bits != tags.library_bits)
-            return "version_mismatch";
-        if (dep.abi != m.abi) return "abi_mismatch";
-        if (dep.startup != NativeStartup::stateless) return "unsupported_native_startup";
-        suffixes.emplace(tags.suffix, &dep);
-        if (auto error = offer_pair(image, dep, tags.suffix, addresses, out); !error.empty())
+        suffixes.emplace(suffix, match.selected);
+        if (auto error = offer_pair(image, *match.selected, suffix, addresses, out); !error.empty())
             return error;
     }
-    if (names.size() != m.dependencies.size()) return "missing_native_dependency";
 
     for (const auto& r : m.relocations) {
         if (r.type == 8 || !r.symbol || r.symbol >= m.symbols.size()) continue;
@@ -178,7 +207,11 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
         if (!libraries.insert(tag.name).second) return "ambiguous_native_tags";
 
     using Pair = std::pair<std::string_view, std::string_view>;
-    std::map<Pair, const NativeImports::Reference*> requested;
+    struct Request {
+        const NativeImports::Reference* ref;
+        Selection match{};
+    };
+    std::map<Pair, Request> requested;
     std::map<std::string_view, uint8_t> kinds;
     for (const auto& ref : imports.symbols) {
         const auto& mod = imports.modules.at(ref.module);
@@ -188,13 +221,13 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
         auto& kind = kinds[name];
         if (kind && ref.type && kind != ref.type) return "conflicting_import_kind";
         if (ref.type) kind = ref.type;
-        requested.emplace(Pair{mod.dependency, lib.name}, &ref);
+        requested.try_emplace(Pair{mod.dependency, lib.name}, Request{&ref});
         out.imports[{image.name, ref.symbol_index}] = {
             mod.dependency, m.abi, version(mod.version, lib.version), SymbolKind::unknown, name};
     }
 
-    std::set<Pair> selected;
-    std::set<uint64_t> addresses;
+    // Select an exact revision before offering any symbols. Offline proofs
+    // still require a unique declaration across the entire catalog.
     for (const auto& dep : catalog) {
         if (dep.allow_unused && !requested.contains({dep.dependency, dep.library}) &&
             (dep.startup == NativeStartup::stateless || dep.startup == NativeStartup::offline_lazy)) {
@@ -214,15 +247,19 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
         const Pair pair{dep.dependency, dep.library};
         auto it = requested.find(pair);
         if (it == requested.end()) continue;
-        if (!selected.insert(pair).second) return "ambiguous_dependency";
-        const auto& ref = *it->second;
-        const auto& mod = imports.modules.at(ref.module);
-        const auto& lib = imports.libraries.at(ref.library);
-        if (mod.name != dep.module) return "module_mismatch";
-        if (mod.version != dep.module_bits || lib.version != dep.library_bits) return "version_mismatch";
-        if (dep.abi != m.abi) return "abi_mismatch";
-        if (dep.startup != NativeStartup::stateless) return "unsupported_native_startup";
-        const auto suffix = m.symbols.at(ref.symbol_index).name.substr(11);
+        auto& request = it->second;
+        const auto& mod = imports.modules.at(request.ref->module);
+        const auto& lib = imports.libraries.at(request.ref->library);
+        if (!request.match.consider(dep, mod.name, lib.name, mod.version, lib.version, m.abi))
+            return "ambiguous_dependency";
+    }
+
+    std::set<uint64_t> addresses;
+    for (const auto& [pair, request] : requested) {
+        if (!request.match.offered) continue; // Preserve eager and lazy missing-import policy.
+        if (auto error = request.match.error(); !error.empty()) return error;
+        const auto& dep = *request.match.selected;
+        const auto suffix = m.symbols.at(request.ref->symbol_index).name.substr(11);
         if (auto error = offer_pair(image, dep, suffix, addresses, out); !error.empty())
             return error;
         stateless.insert(dep.dependency);

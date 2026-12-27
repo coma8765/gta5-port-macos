@@ -329,11 +329,9 @@ inline void offer_progression(loader::LinkOptions& options, bool scoped = false)
     }
 }
 
-inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false,
-                                   bool progression = false, bool headless_audio = false,
-                                   bool scoped = false) {
+inline void offer_primary(loader::LinkOptions& options, Through through, bool dynamic_agc,
+                          bool progression, bool headless_audio) {
     using namespace loader;
-    LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
                    std::vector<NativeExport> exports = {}) {
         for (const auto& entry : adapters)
@@ -386,8 +384,5 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
         for (size_t i = 0; i < constructor_nids.size(); ++i)
             options.native_dependencies.back().exports.push_back(
                 {constructor_nids[i], SymbolKind::function, service_base + 2 * i});
-    if (progression && dynamic_agc && through == Through::launch && !scoped)
-        offer_progression(options);
-    return options;
 }
 }

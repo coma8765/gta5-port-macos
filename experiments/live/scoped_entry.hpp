@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
 #include "runtime/generated_startup.hpp"
@@ -44,7 +44,7 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
     using namespace loader;
     const auto& image = plan.modules.front();
     const auto& m = image.module;
-    const auto catalog = scoped_profile(&objects);
+    const auto catalog = provider_catalog(session_providers(&objects));
     std::set<uint64_t> result, writes;
     for (size_t i = 0; i < plan.bindings.size(); ++i) {
         const auto& b = plan.bindings[i];
