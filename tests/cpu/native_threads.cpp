@@ -1,4 +1,7 @@
 #include "cpu/native_threads.hpp"
+#ifdef PS5_ARM_WORKER_SHADOW
+#include "cpu/native_worker_shadow.hpp"
+#endif
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -187,7 +190,14 @@ static void run(bool enabled, bool fences) {
             after.handoffs == before.handoffs + 3 * unsigned(enabled && fences), "GPU child route");
     release_guest_host(*cpu, poll);
     release_guest_host(*cpu, load);
+#ifdef PS5_ARM_WORKER_SHADOW
+    const auto resumes = arm_native::worker_shadow_stats(*cpu).resumes;
+#endif
     step(2);
+#ifdef PS5_ARM_WORKER_SHADOW
+    require(arm_native::worker_shadow_stats(*cpu).resumes == resumes + unsigned(enabled && fences),
+            "shadow followed owner reroute");
+#endif
     require(get(data) == expected, "shared memory publication");
     for (auto i : {0, 1}) {
         constexpr unsigned count = 2000;
@@ -218,6 +228,13 @@ static void run(bool enabled, bool fences) {
     auto exit = cpu->run(loop, 1ULL << 38, limit);
     cancel.join();
     require(exit.reason == Reason::cancelled && exit.detail == "cancelled", "worker cancellation");
+#ifdef PS5_ARM_WORKER_SHADOW
+    const auto stats = arm_native::worker_shadow_stats(*cpu);
+    require(!stats.unavailable && !stats.mismatches && stats.snapshots == arm_native::thread_stats(*cpu).handoffs,
+            "worker capture accounting");
+    require(enabled ? stats.restores >= 40 && stats.resumes > 2000 : !stats.resumes,
+            "worker ownership and cross-context restore");
+#endif
 }
 
 static void retirement_exit(bool fail) {
@@ -260,6 +277,65 @@ static void retirement_exit(bool fail) {
     require(!arm_native::thread_stats(*cpu).active_workers, "fence route survived exit");
 }
 
+#ifdef PS5_ARM_WORKER_SHADOW
+static void shadow(bool enabled) {
+    setenv("PS5_EXPERIMENT_ARM_WORKER_SHADOW", enabled ? "1" : "0", 1);
+    setenv("PS5_FEX_LAZY_STATE", "1", 1);
+    setenv("PS5_FEX_BANKS", "1", 1);
+    auto cpu = fexcore();
+    enable_native_instruction_guard(*cpu);
+    constexpr uint64_t code = 0x1700000, data = code + 16384, trap = code + 128;
+    // Generated ADD/RET in the native fixture, then a sequence of service exits.
+    constexpr uint8_t image[]{
+        0xe8,16,0,0,0, 0x48,0x83,0xc6,4, 0x48,0x83,0xc7,4, 0x83,0xe9,1, 0x75,0xee,
+        0xcc,0xcc,0xcc, 0x8b,0x16, 0xe8,3,0,0,0, 0x89,7,0xc3,
+        0x83,0xfa,0,0x74,3, 1,0xd0,0xc3, 0x83,0xf0,0x55,0xc3};
+    cpu->map(code,8192,5);
+    cpu->map(data,16384,6);
+    cpu->protect_data(data,16384,6);
+    cpu->write(code,image);
+    cpu->write(trap,std::array<uint8_t,4>{0xcc,0xcc,0xcc,0xcc});
+    cpu->write(data,std::bit_cast<std::array<uint8_t,8>>(trap));
+    const auto owner=cpu->create({.rip=trap});
+    const auto child=cpu->create({.rip=code+36, .rsp=data, .fs=data+4096, .rax=4, .rdx=5});
+    const auto limit=Clock::now()+10s;
+    const auto stats=[&]{return arm_native::worker_shadow_stats(*cpu);};
+    cpu->set_double_result(child,-1.25);
+    auto result=cpu->run(child,64,limit);
+    require(result.reason==Reason::service && result.state.rax==9 && result.state.rsp==data+8 &&
+            result.state.fs==data+4096 && result.trap_pc==trap,"bad child export");
+    require(stats().pending==unsigned(enabled),"pending GPR capture");
+    // Change XMM0 while the lazy bank still owns the registers. A zero
+    // budget republishes the shadow before switching forces a real spill.
+    cpu->set_double_result(child,-3.25);
+    require(cpu->run(child,0,limit).reason==Reason::budget && !stats().resumes &&
+            stats().pending==2*unsigned(enabled),"dirty lazy vector capture");
+    require(cpu->run(owner,64,limit).reason==Reason::service,"main dispatch");
+    require(cpu->run(child,64,limit).trap_pc==trap+1 && cpu->double_arg(child,0)==-3.25,
+            "worker restore");
+    require(stats().resumes==unsigned(enabled) && stats().restores==unsigned(enabled),"restore count");
+    auto decline=[&](auto mutation) {
+        const auto before=stats().resumes;
+        mutation();
+        require(cpu->run(child,0,limit).reason==Reason::budget && stats().resumes==before,
+                "preserved stale shadow");
+        require(cpu->run(child,0,limit).reason==Reason::budget && stats().resumes==before+enabled,
+                "did not re-arm");
+    };
+    decline([&]{cpu->set_rax(child,9);});
+    decline([&]{cpu->set_r11(child,1);});
+    decline([&]{cpu->set_scalar_result(child,1.5f);});
+    decline([&]{cpu->set_double_result(child,-2.25);});
+    decline([&]{cpu->reset_thread(child,{.rip=trap, .fs=data, .rdi=111});});
+    decline([&]{release_guest_host(*cpu,child);});
+    result=cpu->run(child,64,limit);
+    require(result.reason==Reason::service && result.state.rdi==111 && result.state.fs==data,
+            "worker reset");
+    require(stats().snapshots==(enabled ? arm_native::thread_stats(*cpu).handoffs : 0) &&
+            !stats().unavailable && !stats().mismatches, "bank mismatch");
+}
+#endif
+
 int main() try {
     setenv("PS5_FEX_PRIMARY", "1", 1);
     setenv("PS5_FEX_CONTINUOUS", "1", 1);
@@ -267,6 +343,10 @@ int main() try {
     setenv("PS5_EXPERIMENT_ARM_NATIVE", "1", 1);
     require(!arm_native_active(*unicorn()), "non-native execution leakage");
     require(!arm_native_service_timing(*unicorn()), "non-native timing leakage");
+#ifdef PS5_ARM_WORKER_SHADOW
+    shadow(false);
+    shadow(true);
+#endif
     run(false, true);
     run(true, false);
     run(true, true);

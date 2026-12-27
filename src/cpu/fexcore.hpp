@@ -1,4 +1,7 @@
 #pragma once
+#ifdef PS5_ARM_WORKER_SHADOW
+#include "native_worker_shadow.hpp"
+#endif
 #include <cstdint>
 #include <memory>
 #include <chrono>
@@ -31,6 +34,9 @@ public:
     };
     void enable_scoped_ss();
     bool enable_lazy_state();
+#ifdef PS5_ARM_WORKER_SHADOW
+    bool worker_bank(uc_engine*, arm_native::WorkerBank&, bool& pending) const;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     bool resident_arm_service() const;
     struct ServiceBank {
