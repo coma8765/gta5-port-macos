@@ -8,11 +8,16 @@
 #include <stdexcept>
 #include <string_view>
 
-#ifdef PS5_INDEXED_PARITY
 namespace ps5::gpu {
-decltype(render_scoped_indexed) reference_scoped_indexed;
+static auto render_scoped_indexed(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw> draws) {
+    auto runs = prepare_indexed_runs(width, height, draws);
+    runs->append(draws.size());
+    return runs->finish();
 }
+#ifdef PS5_INDEXED_PARITY
+decltype(render_scoped_indexed) reference_scoped_indexed;
 #endif
+}
 
 using namespace ps5::gpu;
 namespace {
@@ -80,6 +85,10 @@ int main() try {
     reject_translucent({indices, tinted, identity, controls, red});
 
     const auto pixels = render(width, height, draws);
+    auto runs = prepare_indexed_runs(width, height, draws);
+    runs->append(1);
+    runs->append(1);
+    if (runs->finish() != pixels) throw std::runtime_error("indexed_split_mismatch");
 #ifndef PS5_INDEXED_PARITY
     // The clip-space program ignores the matrix, vertex colors and controls.
     const std::array direct{ScopedIndexedDraw{indices, tinted, right, near_opaque, red, {},

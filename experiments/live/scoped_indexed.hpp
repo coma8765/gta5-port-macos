@@ -1,6 +1,6 @@
 #pragma once
 #include "scoped_indexed_shader.hpp"
-#include "gpu/guest_surface_write.hpp"
+#include "ordered_color.hpp"
 #include "scoped_indexed_draw.hpp"
 #include "scoped_indexed_compute.hpp"
 #include "scoped_compute.hpp"
@@ -110,8 +110,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
     FeedbackCopy feedback{};
     size_t launch = 0;
-    std::vector<uint8_t> linear;
-    stage_scoped_ordered(plan, journal, clock_ticks, [&](size_t offset) {
+    const auto linear = stage_ordered_color(plan, journal, surface, clock_ticks, [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {
             feedback = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass, journal, owned);
         } else if (offset == plan.offscreen_dispatch && plan.offscreen_dispatch) {
@@ -124,17 +123,13 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
             }
         } else if (launch < dispatches.size() && dispatches[launch].offset == offset) {
             stage_scoped_compute(capture, dispatches[launch++], journal);
-        } else if (!draws.empty() && offset == draws.back().offset) {
-            // Display draws have immutable inputs and a single attachment.
-            // Metal executes the batch in issue order before its final release.
-            linear = gpu::render_scoped_indexed(width, height, inputs);
-            std::vector<uint8_t> tiled(surface.size);
-            if (engine.memory().read(target, tiled) != cpu::CopyResult::ok)
-                throw std::runtime_error("unreadable_indexed_target");
-            gpu::write_guest_surface(surface, linear, tiled);
-            journal.stage_attachment(target, tiled);
-            journal.stage(mask, std::vector<uint8_t>(mask_size, 0xff));
+        } else {
+            throw std::runtime_error("incomplete_indexed_work");
         }
+    }, [&] {
+        return gpu::prepare_indexed_runs(width, height, inputs);
+    }, [&] {
+        journal.stage(mask, std::vector<uint8_t>(mask_size, 0xff));
     });
     if (launch != dispatches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");

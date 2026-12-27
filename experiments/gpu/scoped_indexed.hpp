@@ -1,6 +1,8 @@
 #pragma once
 
 #include "indexed_variant.hpp"
+#include "gpu/metal/ordered_runs.hpp"
+#include <memory>
 #include "scoped_mip.hpp"
 
 #include <cstdint>
@@ -54,8 +56,7 @@ inline bool indexed_rgb_varies(std::span<const uint8_t> pixels) {
     return false;
 }
 
-// Synchronous UMA rendering of ordered triangle lists. The first draw must
-// cover every pixel opaquely. Returns owned, tightly packed BGRA8 rows.
-std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
-                                          std::span<const ScopedIndexedDraw> draws);
+// Construct after any ordered feedback has updated borrowed samples.
+std::unique_ptr<metal::OrderedRuns> prepare_indexed_runs(uint32_t width, uint32_t height,
+                                                        std::span<const ScopedIndexedDraw> draws);
 }
