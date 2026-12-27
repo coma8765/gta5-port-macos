@@ -404,6 +404,35 @@ struct Cases {
             throw std::runtime_error("VSHUFPD through packed blend, FMA and permutation");
     }
 
+    void duplicate_lanes() {
+        using Words=std::array<uint32_t,8>;
+        constexpr Words words{0x7f800001,0x80000000,3,4,0xff800001,6,7,8};
+        constexpr auto source=std::bit_cast<Lanes>(words);
+        constexpr Lanes prior{11,12,13,14};
+        struct Dup { uint8_t pp, op; Words result; };
+        constexpr Dup forms[]{
+            {3,0x12,{words[0],words[1],words[0],words[1],words[4],6,words[4],6}},
+            {2,0x12,{words[0],words[0],3,3,words[4],words[4],7,7}},
+            {2,0x16,{words[1],words[1],4,4,6,6,8,8}},
+        };
+        for (bool wide : {false,true}) for (const auto& form : forms) {
+            const auto vex=uint8_t((wide ? 0xfc : 0xf8)|form.pp);
+            const unsigned width=wide ? 32 : form.pp==3 ? 8 : 16;
+            auto expected=std::bit_cast<Lanes>(form.result);
+            if (!wide) expected[2]=expected[3]=0;
+            probe({0xc5,vex,form.op,0xc0},source,prior,scoped|4,expected,0);
+            const std::vector<uint8_t> mem{0xc4,0xe1,vex,form.op,0x44,0x0a,108};
+            probe(mem,prior,source,scoped|4,expected,0,UINT64_MAX,3,{},width);
+            probe(mem,prior,source,scoped,prior,0,UINT64_MAX,3,"read_unmapped",width,!wide);
+            probe({0xc5,uint8_t(vex^8),form.op,0xc1},prior,source,scoped,prior,0,
+                  UINT64_MAX,0,"invalid_instruction");
+        }
+        probe({0xc5,0xfe,0x6f,0xe1,   // vmovdqu ymm4,ymm1
+               0xc5,0x7f,0x12,0xc4,   // vmovddup ymm8,ymm4
+               0xc5,0x7e,0x7f,0xc0},  // vmovdqu ymm0,ymm8
+              prior,source,scoped,std::bit_cast<Lanes>(forms[0].result),0);
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -458,6 +487,7 @@ int main(int argc, char** argv) try {
     cases.extrema_packed();
     cases.merge_memory_halves();
     cases.shuffle_double();
+    cases.duplicate_lanes();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());

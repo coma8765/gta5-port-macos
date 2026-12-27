@@ -429,8 +429,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool half_move = map == 1 && pp <= 1 && (opcode == 0x12 || opcode == 0x16);
     if (half_move && (wide || (direct && pp == 1))) return {};
     const bool merge_memory = half_move && !direct;
-    const bool duplicate_float = map == 1 && !lhs &&
-        ((pp == 2 && opcode == 0x16) || (pp >= 2 && opcode == 0x12 && !wide));
+    const bool duplicate_float = map == 1 &&
+        ((pp == 2 && opcode == 0x16) || (pp >= 2 && opcode == 0x12));
+    if (duplicate_float && lhs) return {};
     const bool move_qword = map == 1 && ((pp == 2 && opcode == 0x7e) ||
         (pp == 1 && (opcode == 0xd6 || (w && (opcode == 0x6e || opcode == 0x7e)))));
     // VPBLENDD and VBLENDPS use one immediate bit per dword, VBLENDPD
@@ -659,7 +660,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::mix;
     } else if (duplicate_float) {
         kind = Kind::duplicate_float;
-        if (pp == 3) length = 8; // VMOVDDUP xmm,m64 reads just one qword.
+        if (pp == 3 && !wide) length = 8; // Only VMOVDDUP xmm,m64 reads just one qword.
     } else if (blend_immediate) {
         kind = Kind::blend_immediate;
     } else if (shuffle_ps || packed_shuffle) {
@@ -855,7 +856,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (mix_pd || merge_memory || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if ((duplicate_float && wide) || mix_pd || merge_memory || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1426,8 +1427,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 value[lane + i] = (i < 2 ? left : rhs)[lane + ((selector >> (2 * i)) & 3)];
     } else if (kind == Kind::duplicate_float) {
         if (pp == 3) {
-            value[0] = value[2] = rhs[0];
-            value[1] = value[3] = rhs[1];
+            // Duplicate the low qword of each 128-bit lane independently.
+            for (unsigned lane = 0; lane < (wide ? 8u : 4u); lane += 4) {
+                value[lane] = value[lane + 2] = rhs[lane];
+                value[lane + 1] = value[lane + 3] = rhs[lane + 1];
+            }
         } else {
             // VMOVSLDUP repeats even dwords, VMOVSHDUP repeats odd dwords.
             const unsigned select = opcode == 0x16 ? 1 : 0;
