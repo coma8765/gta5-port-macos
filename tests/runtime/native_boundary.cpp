@@ -198,6 +198,7 @@ enum class Mode {
     video, bad_video, wrong_video_site, video_budget,
     user, bad_priority, wrong_user_site, user_budget, terminal_fill,
     pad, wrong_pad_site, wrong_user_output, protected_output, bad_pad_config, pad_budget,
+    scalar_new, exhausted_new, bypass_new_plt,
     pad_info, wrong_info_output, protected_info, info_budget,
     copy, wrong_copy_source, wrong_copy_length, protected_copy,
     sysmodule, bad_sysmodule_id, ngs2_query, bad_ngs2_options, wrong_ngs2_output,
@@ -2395,8 +2396,57 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     }
 }
 
+// Replace the pad fixture's unscripted tail. Keep the real linked PLT slots,
+// service stubs and guest RETs, but give each allocation a fresh CALL site.
+void scalar_allocations(cpu::Engine& engine, MainCall& main, Mode mode) {
+    constexpr uint64_t start = 0x802215; // Return from PadOpen.
+    require(main.calls.back().return_pc == start, "unexpected pad return");
+    main.continuation = LibcContinuation{0x802000, 0x805000, 0x7ffee000, 0x7fff0000, services::Heap::base};
+    engine.map(services::Heap::base, services::Heap::capacity, 6);
+    for (auto pc : {direct::new_pc, direct::delete_pc})
+        engine.write(pc + 1, std::array<uint8_t, 1>{0xc3});
+    const auto plt = [&](uint64_t call) {
+        std::array<uint8_t, 5> bytes;
+        engine.read(call, bytes);
+        require(bytes[0] == 0xe8, "missing allocator CALL");
+        const std::array<uint8_t, 4> rel{bytes[1], bytes[2], bytes[3], bytes[4]};
+        return call + 5 + std::bit_cast<int32_t>(rel);
+    };
+    const auto allocate = mode == Mode::bypass_new_plt ? direct::new_pc : plt(0x8041f0);
+    const auto release = plt(0x804b80);
+    std::vector<uint8_t> code;
+    auto emit32 = [&](uint32_t value) {
+        const auto bytes = std::bit_cast<std::array<uint8_t, 4>>(value);
+        code.insert(code.end(), bytes.begin(), bytes.end());
+    };
+    auto call = [&](uint64_t target) {
+        code.push_back(0xe8);
+        emit32(uint32_t(target - (start + code.size() + 4)));
+    };
+    auto request = [&](uint32_t size, unsigned index) {
+        code.push_back(0xbf); // MOV EDI, size
+        emit32(size);
+        call(allocate);
+        code.insert(code.end(), {0x48, 0x89, 0x04, 0x25}); // MOV [output], RAX
+        emit32(uint32_t(info_output + index * 8));
+    };
+    request(8, 0);
+    code.insert(code.end(), {0xc6, 0x40, 7, 0x5a}); // Write the last requested byte.
+    request(mode == Mode::exhausted_new ? services::Heap::capacity : 0, 1);
+    for (unsigned i : {2u, 3u}) {
+        request(17, i);
+        code.insert(code.end(), {0xc6, 0x40, 16, 0xa5, 0x48, 0x89, 0xc7}); // Write tail, MOV RDI, RAX.
+        call(release);
+    }
+    code.insert(code.end(), {0x31, 0xff}); // DELETE nullptr
+    call(release);
+    code.insert(code.end(), {0x31, 0xc0, 0x48, 0x83, 0xc4, 8, 0xc3}); // Return zero from main.
+    engine.write(start, code);
+}
+
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false,
                bool pinned_return = false) {
+    const bool scalar = mode == Mode::scalar_new || mode == Mode::exhausted_new || mode == Mode::bypass_new_plt;
     const bool decoder_budget = mode == Mode::decoder_budget;
     if (decoder_budget) mode = Mode::join;
     const bool bad_join_stack = mode == Mode::bad_join_stack;
@@ -2436,7 +2486,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                       mode == Mode::wrong_copy_length || mode == Mode::protected_copy;
     const bool info = copy || mode == Mode::pad_info || mode == Mode::wrong_info_output ||
                       mode == Mode::protected_info || mode == Mode::info_budget;
-    const bool pad = info || mode == Mode::pad || mode == Mode::wrong_pad_site ||
+    const bool pad = scalar || info || mode == Mode::pad || mode == Mode::wrong_pad_site ||
                      mode == Mode::wrong_user_output || mode == Mode::protected_output ||
                      mode == Mode::bad_pad_config || mode == Mode::pad_budget;
     const bool user = pad || mode == Mode::user || mode == Mode::bad_priority ||
@@ -2465,6 +2515,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
     if (pad) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
+    if (scalar) {
+        libc.exports.push_back({services::operator_new_nid, loader::SymbolKind::function, direct::new_pc});
+        libc.exports.push_back({services::operator_delete_nid, loader::SymbolKind::function, direct::delete_pc});
+    }
     if (mode == Mode::surface_map) {
         libc.exports.push_back({"Ovb2dSJOAuE", loader::SymbolKind::function, direct::compare_pc});
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
@@ -2900,9 +2954,33 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         main.calls.erase(release + 1, main.calls.end());
         main.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
     }
+    if (scalar) scalar_allocations(*engine, *startup.main_call, mode);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    if (scalar) {
+        constexpr auto base = services::Heap::base;
+        const auto& r = result.exit.state;
+        if (!limits.dynamic_agc || mode == Mode::bypass_new_plt) {
+            require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+                    result.exit.trap_pc == direct::new_pc && result.return_pc == 0x80221f &&
+                    r.rdi == 8 && r.rsp == 0x7ffeff88 && !result.continued_libc_calls &&
+                    !result.allocation && !word(info_output), "unchecked scalar new returned");
+        } else if (mode == Mode::exhausted_new) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "operator_new_exhausted" &&
+                    result.continued_libc_calls == 1 && result.allocation == base &&
+                    word(info_output) == base && !word(info_output + 8), "exhausted scalar new returned");
+        } else {
+            require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
+                    r.rip == 0x80203f && r.rsp == 0x7ffeffa0 && r.fs == fs && !r.rax &&
+                    result.continued_libc_calls == 7 && !result.continued_platform_calls && !result.allocation &&
+                    word(info_output) == base && word(info_output + 8) == base + 16 &&
+                    word(info_output + 16) == base + 32 && word(info_output + 24) == base + 32 &&
+                    (word(base) >> 56) == 0x5a && (word(base + 48) & 0xff) == 0xa5,
+                    "wrong scalar allocation, reuse or main return");
+        }
+        return result.dispatches;
+    }
     if (join) {
         if (decoder_budget) {
             require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
@@ -3285,6 +3363,10 @@ int main(int argc, char** argv) try {
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
     if (argc == 3 && std::string_view(argv[2]) == "--pad") {
         check(bytes, Mode::pad);
+        check(bytes, Mode::scalar_new);
+        check(bytes, Mode::scalar_new, {.dynamic_agc = true});
+        check(bytes, Mode::exhausted_new, {.dynamic_agc = true});
+        check(bytes, Mode::bypass_new_plt, {.dynamic_agc = true});
         check(bytes, Mode::wrong_pad_site);
         auto bad = bytes;
         ++bad.at(0x11e1); // Change the guest output address without changing the verified site.

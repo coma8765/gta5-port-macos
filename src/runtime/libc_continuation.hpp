@@ -7,10 +7,37 @@
 #include "services/memory.hpp"
 #include <algorithm>
 #include <bit>
+#include <set>
 
 namespace ps5::runtime {
 inline bool continuation_stack_contains(const LibcContinuation& range, uint64_t start, uint64_t bytes) {
     return start >= range.stack_begin && start < range.stack_end && bytes <= range.stack_end - start;
+}
+
+inline bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
+    // Share the frame and reserved caller checks between live scalar imports.
+    const auto& r = exit.state;
+    return exit.reason == cpu::Reason::service && exit.trap_pc && r.rip == exit.trap_pc + 1 &&
+           r.rsp >= ranges.stack_begin && r.rsp < ranges.stack_end && (r.rsp & 15) == 8 &&
+           ret >= ranges.image_begin && ret < ranges.image_end &&
+           (!ranges.buffer_copy || ret != ranges.buffer_copy->return_pc) &&
+           (!ranges.allocator || ret != ranges.allocator->return_pc);
+}
+
+inline std::optional<PlatformCall> scalar_heap_call(const LibcContinuation& ranges,
+        const services::Heap& heap, const std::set<uint64_t>& objects, const loader::Binding& binding,
+        const cpu::Exit& exit, uint64_t ret) {
+    const auto& r = exit.state;
+    const auto pc = exit.trap_pc;
+    if (!dynamic_scalar_frame(ranges, exit, ret) || !continuation_stack_contains(ranges, r.rsp, sizeof(ret)))
+        return std::nullopt;
+    // The throwing allocator handles zero and exhaustion before returning to the guest.
+    if (services::operator_new_binding(binding, pc))
+        return PlatformCall{Service::operator_new, pc, ret, r.rsp, 0, 0, r.rdi};
+    if (services::operator_delete_binding(binding, pc) &&
+        (!r.rdi || (objects.contains(r.rdi) && heap.owns(r.rdi))))
+        return PlatformCall{Service::operator_delete, pc, ret, r.rsp, r.rdi};
+    return std::nullopt;
 }
 
 // The saved caller frame owns the formatter and stat buffers even when the
