@@ -227,7 +227,7 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
 
 void live_sort_limits() {
     using Sort = services::ScopedSort;
-    constexpr size_t count = 65536, width = 16;
+    constexpr size_t count = 65536, width = 128;
     auto engine = cpu::unicorn();
     engine->map(data, count * width, 6);
     auto& memory = engine->memory();
@@ -235,6 +235,9 @@ void live_sort_limits() {
     cpu::Registers args{.rdi=data, .rsi=count, .rdx=width, .rcx=compare};
     rejects("invalid_sort_extent", [&] { sort.begin(memory, args); });
     auto begin = [&] { sort.begin(memory, args, Sort::Limit::live); };
+    args.rsi = 3;
+    args.rdx = (count * width + 1) / 3;
+    rejects("invalid_sort_extent", begin);
     args.rsi = count + 1;
     args.rdx = 1;
     rejects("invalid_sort_extent", begin);
@@ -260,6 +263,36 @@ void live_sort_limits() {
         std::memcpy(&id, bytes.data() + i * width, sizeof(id));
         check(id == count - i - 1);
     }
+
+    // A wide payload exceeds the ordinary byte limit even at a small count.
+    args.rsi = 2341;
+    args.rdx = 564;
+    rejects("invalid_sort_extent", [&] { sort.begin(memory, args); });
+    bytes.resize(args.rsi * args.rdx);
+    for (uint32_t i=0; i<args.rsi; ++i)
+        std::memset(bytes.data() + i * args.rdx, (i % 251), args.rdx);
+    engine->write(data, bytes);
+    begin();
+    check(sort.operands() == std::pair{data, data + args.rdx});
+    check(!sort.resume(memory, 1));
+    // A callback changes only the final byte beyond the standard limit.
+    bytes.back() ^= 1;
+    engine->write(data + bytes.size() - 1, std::span(bytes).last(1));
+    rejects("sort_input_changed", [&] {
+        for (size_t i=0; i<args.rsi*16; ++i) if (sort.resume(memory, 1)) break;
+    });
+    std::vector<uint8_t> actual(bytes.size());
+    engine->read(data, actual);
+    check(actual == bytes);
+    begin();
+    sort.finish_u32_key(memory);
+    engine->read(data, actual);
+    // Every trailing payload byte must follow the stable leading key order.
+    std::vector<size_t> order(args.rsi);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) { return i%251 < j%251; });
+    for (size_t i=0; i<order.size(); ++i)
+        check(!std::memcmp(actual.data() + i*args.rdx, bytes.data() + order[i]*args.rdx, args.rdx));
 }
 
 void json_allocator() {
