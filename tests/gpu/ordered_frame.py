@@ -76,11 +76,17 @@ receipt = receipt_for(capture, [latest, early], writer)
 slot1_receipt = receipt_for(slot1_capture, [early, latest], writer)
 for result in (
     run(latest, plan=True, receipt=receipt, embedded=True),
+    run(latest, plan=True, slot=1, data=slot1_capture, hash_value=slot1_hash,
+        receipt=dict(slot1_receipt, version=2, slot_start=1, slot_addresses=[latest, early, base])),
     run(latest, plan=True, slot=1, data=slot1_capture, hash_value=slot1_hash, receipt=slot1_receipt),
 ):
     assert result.returncode == 0 and not result.stdout, result.stderr
     assert b"registration_receipt=verified" in result.stderr, result.stderr
 for changes, reason in (
+    (dict(version=2, slot_start=1), "ordered_registration_receipt_slot_mismatch"),
+    (dict(version=2, slot_start=0, slot_addresses=[latest, early, latest + 65536]),
+     "ordered_registration_receipt_slot_overlap"),
+    (dict(slot_start=1), "ordered_registration_receipt_slot_mismatch"),
     (dict(status="rejected"), "ordered_registration_receipt_unmatched"),
     (dict(slot_addresses=[early, latest]), "ordered_registration_receipt_slot_mismatch"),
     (dict(slot_addresses=[latest, latest]), "ordered_registration_receipt_slot_mismatch"),

@@ -586,6 +586,21 @@ int main() try {
     live::ScopedVideo restored;
     checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored); });
     check(unlink(path) == 0);
+    // Construct a checksummed but invalid registration. Reject the count
+    // before resizing the descriptor list or consuming any addresses.
+    checkpoint::Archive{}.save(path, {}, [&](auto& ar) {
+        uint32_t port = 1, first = 2, count = UINT32_MAX;
+        auto layout = video.registration(handle)->attribute;
+        ar(port, first, count, layout);
+    });
+    bool rejected_count = false;
+    try {
+        services::VideoBuffers::Registration invalid;
+        checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(invalid); });
+    } catch (const std::runtime_error& e) {
+        rejected_count = std::string_view(e.what()) == "invalid_video_registration_checkpoint";
+    }
+    check(unlink(path) == 0 && rejected_count);
     restored.validate_checkpoint(*engine, mappings);
     check(restored.retired_surface_sequence(4) == 5 && restored.pins().size() == 3 &&
           restored.validate_render_wait(*engine, mappings, handle, 2) == start);

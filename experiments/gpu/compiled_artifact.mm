@@ -12,6 +12,7 @@
 #include "realtime_zero.hpp"
 #include "gpu/completion_label.hpp"
 #include "gpu/tiled.hpp"
+#include "gpu/video_slots.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
 #include "gpu/metal/compiled_sampling.hpp"
@@ -1213,18 +1214,26 @@ RegistrationReceipt read_registration_receipt(NSDictionary* record, const Submis
         integer(record[@"dcb_address"], UINT64_MAX) != capture.commands.address ||
         word(record[@"dcb_words"]) != capture.commands.words.size())
         fail("ordered_registration_receipt_submission_mismatch");
-    const auto slots = array(record[@"slot_addresses"], 2);
-    if (slots.count != 2 || registration.slot >= slots.count)
+    const bool legacy = word(record[@"version"]) == 1;
+    const auto slots = array(record[@"slot_addresses"], video_slot_count);
+    const Word start = legacy ? 0 : word(record[@"slot_start"]);
+    if ((legacy && (slots.count != 2 || record[@"slot_start"])) ||
+        !valid_video_range(start, slots.count) || registration.slot < start ||
+        registration.slot - start >= slots.count)
         fail("ordered_registration_receipt_slot_mismatch");
     constexpr Address max_address = (Address{1} << 48) - 1;
-    const std::array<Address, 2> addresses{integer(slots[0], max_address), integer(slots[1], max_address)};
-    if (!addresses[0] || !addresses[1] || addresses[0] == addresses[1] ||
-        addresses[registration.slot] != registration.address)
-        fail("ordered_registration_receipt_slot_mismatch");
-    const auto first = rgba_tiles(addresses[0], registration.width, registration.height);
-    const auto second = rgba_tiles(addresses[1], registration.width, registration.height);
-    const auto [low, high] = std::minmax(first.address, second.address);
-    if (high - low < first.size) fail("ordered_registration_receipt_slot_overlap");
+    std::array<Address, video_slot_count> addresses{};
+    for (size_t i = 0; i < slots.count; ++i) {
+        const auto base = addresses[i] = integer(slots[i], max_address);
+        if (!base || (i == registration.slot - start && base != registration.address))
+            fail("ordered_registration_receipt_slot_mismatch");
+        const auto surface = rgba_tiles(base, registration.width, registration.height);
+        for (size_t j = 0; j < i; ++j) {
+            if (addresses[j] == base) fail("ordered_registration_receipt_slot_mismatch");
+            const auto [low, high] = std::minmax(base, addresses[j]);
+            if (high - low < surface.size) fail("ordered_registration_receipt_slot_overlap");
+        }
+    }
     bool after_suspend = false;
     if (record[@"queue_initial_state"] || record[@"suspend_after_sequence"]) {
         if (![@"after_suspend" isEqual:record[@"queue_initial_state"]] ||
@@ -2270,7 +2279,9 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         if (capture.origin == Origin::live && !plan_only && !diagnostic_prefix &&
             !validate_storage_only && !has_receipt)
             fail("missing_ordered_registration_receipt");
-        if (word(registered[@"version"]) != 1 || ![digest(bytes) isEqual:registered[@"capture_sha256"]])
+        const auto version = word(registered[@"version"]);
+        if ((version != 1 && !(has_receipt && version == 2)) ||
+            ![digest(bytes) isEqual:registered[@"capture_sha256"]])
             fail("ordered_registration_capture_mismatch");
         const ReplayRegistration registration{word(registered[@"handle"]), word(registered[@"slot"]),
             integer(registered[@"address"], (Address{1} << 48) - 1), word(registered[@"width"]),

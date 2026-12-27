@@ -213,6 +213,9 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
   pairs and inline data for extra ranges. CRCs detect accidental corruption.
   Limits include 65,536 submissions, a 16 MiB journal, 4096 ranges per list
   and a 128 MiB resource read budget per submission.
+* Ordered replay registration receipts keep version 1 for the original pair.
+  Version 2 adds `slot_start` and uses the length of `slot_addresses` as
+  the count. The selected slot is an absolute guest index in either version.
 * Capture follows known direct and indirect bindings, registered shader headers
   and code, vertex and index ranges, texture and target layouts, DMA and labels.
   Predicated indirect commands, known CMASK layouts and supported depth,
