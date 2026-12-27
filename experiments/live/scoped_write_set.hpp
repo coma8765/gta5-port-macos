@@ -229,6 +229,35 @@ public:
         immutable.push_back({address, bytes});
     }
 
+    // Immutable SMEM and texture inputs, or a private initial image for a
+    // store. A later store must also pass append's full alias and stale checks.
+    void read_wave_range(uint64_t address, std::span<uint8_t> data, bool output) {
+        if (output) {
+            check_target(address, data.size());
+            if (closed || overlaps(address, data.size(), commands.address, command_bytes()))
+                throw std::runtime_error("invalid_scoped_wave_output");
+            for (const auto& r : immutable)
+                if (overlaps(address, data.size(), r.address, r.bytes))
+                    throw std::runtime_error("scoped_write_input_alias");
+            for (const auto& w : writes)
+                if (overlaps(address, data.size(), w.address, w.size))
+                    throw std::runtime_error("partial_scoped_write_overlap");
+        } else protect_draw_input(address, data.size());
+        if (engine.memory().read(address, data) != cpu::CopyResult::ok)
+            throw std::runtime_error("unreadable_scoped_wave_range");
+    }
+
+    // Linear images can be smaller than a tile. Keep their own exact
+    // extent, but charge them against the same exclusive dense-store budget.
+    void stage_wave_image(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        if (data.empty() || data.size() > (4u << 20) || data.size() > (8u << 20) - dense_bytes ||
+            address % 256)
+            throw std::runtime_error("invalid_scoped_wave_image");
+        dense_bytes += data.size();
+        append(address, data, false, true);
+    }
+
     size_t size() const { return writes.size(); }
     size_t bytes() const { return pending.size() + owned_bytes; }
 

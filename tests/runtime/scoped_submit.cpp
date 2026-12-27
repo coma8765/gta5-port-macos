@@ -47,7 +47,10 @@ void test_suspend_point(cpu::GuestMemory& memory) {
 }
 }
 
+#include "scoped_wave_image_test.hpp"
+
 int main() try {
+    test_wave_image();
     runtime::live_profile::test_scoped_copy_plan();
     constexpr uint64_t page = 0x4000, slot = 0x100000, descriptor = slot + 16;
     constexpr uint64_t base = 0x9000000000, commands = base + page - 8;

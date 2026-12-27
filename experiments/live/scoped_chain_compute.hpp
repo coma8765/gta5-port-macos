@@ -1,7 +1,7 @@
 #pragma once
 
 #include "scoped_chain.hpp"
-#include "scoped_compute.hpp"
+#include "scoped_wave_dispatch.hpp"
 #include "scoped_gpu_failure.hpp"
 #include "scoped_release.hpp"
 
@@ -11,6 +11,7 @@ struct ScopedChainCompute {
     gpu::SubmissionCapture capture;
     size_t first{};
     ScopedDispatchState dispatch{};
+    ScopedWaveProgram program{};
 };
 
 // A self-contained prefix has barriers, compute SH state, a direct dispatch
@@ -67,6 +68,7 @@ inline std::optional<ScopedChainCompute> prepare_chain_compute(cpu::Engine& engi
         // Only compute registers. An unmodelled write to graphics state
         // cannot be discarded. Whole-resource kernels start at group zero.
         auto setup = [&](uint32_t reg, uint32_t value) {
+            plan.program.observe(reg, value);
             // AnyPS5 Command/src/Memset.cpp emits a shader checksum,
             // RSRC3 without shared VGPRs and full thread masks. A partial
             // mask or shared register allocation needs a different executor.

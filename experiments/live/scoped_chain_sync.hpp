@@ -182,7 +182,7 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
     if (compute) {
         while (next < before_compute) stage(effects[next++]);
         words = terminal.subspan(compute->dispatch.offset);
-        try { stage_scoped_compute(compute->capture, compute->dispatch, journal); }
+        try { stage_chain_dispatch(compute->capture, compute->dispatch, compute->program, journal); }
         catch (...) { trace(__LINE__); throw; }
     }
     for (const auto& item : draws) {
