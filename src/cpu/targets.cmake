@@ -312,6 +312,13 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_service_xmm COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/native_service_xmm.py" "$<TARGET_FILE:native_service_xmm_test>")
             set_tests_properties(cpu.native_service_xmm PROPERTIES TIMEOUT 30)
+            add_executable(native_service_unary_test tests/cpu/native_service_unary.cpp)
+            target_include_directories(native_service_unary_test PRIVATE src)
+            target_link_libraries(native_service_unary_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(native_service_unary_test)
+            add_test(NAME cpu.native_service_unary COMMAND native_service_unary_test)
+            set_tests_properties(cpu.native_service_unary PROPERTIES TIMEOUT 30 ENVIRONMENT
+                "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_LAZY_STATE=1;PS5_FEX_BANKS=1;PS5_FEX_GPU_PAGES=1;PS5_FEX_TIMING=0;PS5_SERVICE_PROFILE=0")
             add_executable(native_service_calls_test tests/cpu/native_service_calls.cpp)
             target_compile_definitions(ps5_cpu PRIVATE PS5_ARM_NATIVE_READ_STATS)
             include("${PROJECT_SOURCE_DIR}/tests/cpu/host_spans.cmake")

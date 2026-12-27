@@ -624,13 +624,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return ArmServiceShadow::Progress{elapsed, fast_service_returns, main_services, continued_calls};
     };
 #endif
+#ifdef PS5_ARM_NATIVE_SERVICES
+    auto* const unary = profile.resident_unary(bool(scalar_trace));
+#endif
     auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
-                                    const char* bad_return) {
+                                    const char* bad_return, bool rax_preserved = false) {
         // Launch suspends the caller at its trap. Only _Release can
         // enable that caller's RET after the worker owns its arguments.
         if (waiting_parent && waiting_parent->thread == event.thread) return true;
         if (joining && joining->thread == event.thread) return true;
-        profile.set_rax(event.thread, status);
+        if (!rax_preserved) profile.set_rax(event.thread, status);
         last_state.rax = status;
         // Only a verified ordinary service may request this shortcut. The
         // separate submission path continues to execute its guest RET.
@@ -671,7 +674,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                finish_platform_call(site.return_pc, before, invoke(before), bad_return);
 #endif
     };
-    auto run_scalar = [&](Service service, uint64_t operation, auto& scalar_io, auto run) -> std::optional<bool> {
+    auto run_scalar = [&](Service service, uint64_t operation, auto& scalar_io, auto run,
+                          [[maybe_unused]] bool* preserved = nullptr) -> std::optional<bool> {
         switch (service) {
         case Service::scalar_math: {
             const auto& [op, match] = math_bindings.at(operation);
@@ -714,6 +718,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::cosf: {
             const bool sine = service == Service::sinf;
             return run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
+#ifdef PS5_ARM_NATIVE_SERVICES
+                if (preserved && unary && event.thread == main_thread &&
+                    unary->try_unary32(event.thread, args.rax, sine ? services::guest_sinf : services::guest_cosf)) {
+                    *preserved = true;
+                    return args.rax;
+                }
+#endif
                 const auto value = scalar_io.scalar_args(event.thread)[0];
                 if (scalar_trace && sine)
                     scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), true, value, 0);
@@ -800,12 +811,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 throw std::runtime_error("invalid_live_scalar_call");
             if (!platform_budget(ret)) return false;
             profile.validated(service);
+            bool preserved = false;
             const auto complete_scalar = [&](auto, auto invoke) {
 #ifdef PS5_ARM_OUTER_CLOCK
-                const auto ok = finish_platform_call(ret, before, OuterClock::payload(invoke, before), "invalid_live_scalar_return");
+                const auto status = OuterClock::payload(invoke, before);
 #else
-                const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
+                const auto status = invoke(before);
 #endif
+                const auto ok = finish_platform_call(ret, before, status, "invalid_live_scalar_return", preserved);
                 if (ok) ++continued_calls;
                 return ok;
             };
@@ -820,7 +833,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return result;
             }
 #endif
-            return run_scalar(service, import.operation, profile, complete_scalar);
+            return run_scalar(service, import.operation, profile, complete_scalar, &preserved);
         }
         if ((service == Service::random || service == Service::port_info ||
              service == Service::sampler_gain) && !suspended_dcbs) return std::nullopt;

@@ -52,6 +52,7 @@ public:
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
+    bool try_pending_unary32(uint64_t rax, float (*operation)(float));
     bool read_pending_xmm(int reg, void* value);
     bool write_pending_xmm(int reg, const void* value);
 #endif

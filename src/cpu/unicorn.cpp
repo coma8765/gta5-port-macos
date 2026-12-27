@@ -2289,11 +2289,14 @@ protected:
         threads[thread].shadow_valid = true;
     }
 #endif
-#ifdef PS5_ARM_SERVICE_PROBE
     bool resident_owner(unsigned thread) const {
         return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
                resident == threads[thread].saved.get();
     }
+    bool unary_owner(unsigned thread) const {
+        return !retirement_depth && resident_owner(thread);
+    }
+#ifdef PS5_ARM_SERVICE_PROBE
     bool service_controls(uint32_t& flags, uint32_t& mxcsr) const {
         // Register-only queries on the matched resident. No guest memory
         // access, vector materialization, callback or deadline check.
@@ -2672,6 +2675,14 @@ public:
         return current.matches_gprs(stopped.state) && current == o.bank;
     }
 #endif
+    bool try_unary32(unsigned thread, uint64_t rax, float (*operation)(float)) override {
+        if (!use_hosts || !paused_at_service || first_child == UINT_MAX || thread != first_child - 1 ||
+            !unary_owner(thread) || !native.try_pending_unary32(rax, operation)) return false;
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
+        return true;
+    }
     uint64_t service_text_epoch() const override {
         return use_hosts && service_text_ready() ? pages.text_epoch() : 0;
     }

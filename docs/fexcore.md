@@ -706,6 +706,16 @@ fallback run in both modes. No service timing is required to use the index.
 With profiling also enabled, `SERVICE_INDEX_ACTIVE` marks the first successful
 indexed dynamic call in the session.
 
+With native ARM execution, lazy state and `PS5_FEX_TIMING=0`, set
+`PS5_EXPERIMENT_ARM_RESIDENT_UNARY=1` to try dynamic `sinf` and `cosf`
+on the paused main thread's resident XMM0 lane. Both argument registers
+must be live and RAX must match the service exit. The original host math
+helper runs once and updates only the low float on success. All guest
+operand checks, cancellation, budgets and checked returns remain in place.
+Scalar traces, service profiling and detailed native timers use the ordinary
+transfers. The option defaults off. The signed `cpu.native_service_unary`
+fixture checks the handoff and fallback paths.
+
 See the [private N0 diagnostic](fex-n0.md) for ordered block traces and function ranking.
 
 ### Profile-guided checked regions

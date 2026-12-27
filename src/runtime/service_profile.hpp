@@ -1,6 +1,9 @@
 #pragma once
 #include "runtime/dynamic_import.hpp"
 #include "ps5/cpu.hpp"
+#ifdef PS5_ARM_NATIVE_SERVICES
+#include "cpu/native_service_text.hpp"
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -63,6 +66,13 @@ public:
     // Only a live ARM backend with detailed timers supplies this clock.
     explicit ServiceProfile(cpu::Engine& cpu, const Clock::duration* measured = nullptr)
         : engine_time(measured), enabled(legacy || measured), engine(cpu) {}
+#ifdef PS5_ARM_NATIVE_SERVICES
+    cpu::NativeServiceText* resident_unary(bool traced) const {
+        if (enabled || traced || !service_option("PS5_EXPERIMENT_ARM_RESIDENT_UNARY") ||
+            cpu::arm_native_service_timing(engine)) return nullptr;
+        return cpu::native_service_text(engine);
+    }
+#endif
     void validated(Service service) {
         if (!current || !engine_time) return;
         resolved = service; // Payload imports can resolve to scratch patches.

@@ -2203,6 +2203,25 @@ bool FexExecutor::write_pending(int reg, uint64_t value) {
 }
 
 #ifdef PS5_ARM_NATIVE_HEADER
+bool FexExecutor::try_pending_unary32(uint64_t rax, float (*operation)(float)) {
+    auto& x = *impl;
+    // Ordinary scalar_args reads both XMM0 and XMM1. If either would
+    // materialize the bank, leave that transition to the ordinary path.
+    if (!x.arm || !x.pending || (x.live_vectors & 3) != 3 || x.detailed_timing || !operation)
+        return false;
+    auto& state = x.thread->CurrentFrame->State;
+    if (state.gregs[0] != rax) return false;
+    // The caller supplies a pure unary helper. Commit only after it returns,
+    // preserving the rest of XMM0 and the live upper half of YMM0.
+    auto& lanes = state.xmm.sse.data[0];
+    float input;
+    std::memcpy(&input, &lanes, sizeof(input));
+    const float result = operation(input);
+    std::memcpy(&lanes, &result, sizeof(result));
+    x.dirty_vectors |= 1;
+    return true;
+}
+
 // CheckedEngine has matched the paused resident context. A different
 // context, a fallback or a checkpoint materializes its banks first.
 bool FexExecutor::read_pending_xmm(int reg, void* value) {

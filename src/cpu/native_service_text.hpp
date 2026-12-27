@@ -21,6 +21,9 @@ struct NativeServiceText {
         return false;
     }
 #endif
+    // Internal pure host functions only. A miss neither invokes the function
+    // nor changes the register bank. A hit preserves the specified RAX.
+    virtual bool try_unary32(unsigned, uint64_t, float (*)(float)) { return false; }
     virtual uint64_t service_text_epoch() const = 0;
     virtual bool read_service_text(uint64_t address, std::span<uint8_t> bytes) = 0;
     // Copy from a paused service exit only. No permission, synchronization or
