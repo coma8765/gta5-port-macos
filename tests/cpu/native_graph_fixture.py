@@ -188,12 +188,13 @@ def generate(folder):
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
-                 'accounted', 'accounted_lazy_offset'):
+                 'accounted', 'accounted_granted', 'accounted_lazy_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
+        granted = name.endswith('granted')
         accounted = name.startswith('accounted')
         header = f'native_graph_{name}.hpp'
-        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
+        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
                                     edge_accounting=accounted))
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
@@ -210,8 +211,8 @@ def generate(folder):
                     raise ValueError('mixed join missing a deferred predecessor')
         elif 'deferred_add(' in output or 'deferred_logic(' in output:
             raise ValueError('lazy flags in control dispatcher')
-        if name == 'granted' and 'entry4 =' not in output:
-            raise ValueError('fixture missing graph stack grant')
+        if granted != ('entry4 =' in output):
+            raise ValueError('incorrect stack grant policy in graph fixture')
         marker = 'm.publish_scalar(8, scalar)'
         if name.endswith('offset'):
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]

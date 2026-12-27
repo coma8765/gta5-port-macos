@@ -35,6 +35,7 @@ Stats offset(State&, Run);
 Stats lazy(State&, Run);
 Stats lazy_offset(State&, Run);
 Stats accounted(State&, Run);
+Stats accounted_granted(State&, Run);
 Stats accounted_lazy_offset(State&, Run);
 
 #ifdef RUN_GRAPH

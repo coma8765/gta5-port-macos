@@ -114,8 +114,10 @@ void compare(Runner run, const State& initial, Run cfg) {
 // can hide a missed admission, double charge or stale stack refresh count.
 void accounting_paths() {
     auto check = [](const State& s, Run cfg) {
-        for (Runner run : {accounted, accounted_lazy_offset}) {
-            const auto control = run == accounted ? selected : lazy_offset;
+        struct Pair { Runner control, run; };
+        constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
+                               {lazy_offset, accounted_lazy_offset}};
+        for (const auto& [control, run] : pairs) {
             auto a = s, b = s;
             const auto expected = control(a,cfg);
             const auto actual = run(b,cfg);
@@ -139,6 +141,19 @@ void accounting_paths() {
     auto alternate = seed(0);
     alternate.pc += 11;
     for (unsigned n = 0; n <= 70; ++n) check(alternate,{.budget=n});
+    // The even arm uses only 32 bytes. Its shared 40-byte grant must
+    // admit an exact fit and fall back one byte below the mapping.
+    for (unsigned span : {39, 40}) {
+        auto s = seed(7);
+        s.r[1] = 4;
+        s.r[4] = data+span;
+        check(s,{});
+        check(s,{.cancel_at=2});
+        compare(accounted_granted,s,{});
+        const auto stats = accounted_granted(s,{});
+        require(stats.regions == (span == 40) && s.retired == 14 && s.blocks == 4 &&
+                s.pc == code+7*256+160, "shared grant admission boundary");
+    }
     auto refresh = seed(7);
     refresh.r[1] = 4;
     refresh.r[4] = data+8192;
@@ -151,7 +166,7 @@ void accounting_paths() {
         s.r[1] = arm;
         const unsigned steps = arm ? 7 : 4, blocks = arm ? 2 : 3;
         for (unsigned n = 0; n <= steps+2; ++n) check(s,{.budget=n});
-        for (Runner run : {accounted, accounted_lazy_offset}) {
+        for (Runner run : {accounted, accounted_granted, accounted_lazy_offset}) {
             for (Run cfg : {Run{.budget=steps}, Run{.cancel_at=blocks},
                             Run{.budget=UINT64_MAX,.fence=s.r[6]}}) {
                 compare(run,s,cfg);
@@ -631,6 +646,7 @@ int main() try {
     exercise(lazy);
     exercise(lazy_offset);
     exercise(accounted);
+    exercise(accounted_granted);
     exercise(accounted_lazy_offset);
     accounting_paths();
     flag_paths();
