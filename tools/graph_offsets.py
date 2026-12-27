@@ -1,4 +1,4 @@
-"""Share one checked RSP range across compatible edges of an ARM graph.
+"""Share checked stack and optional frame ranges across compatible ARM graph edges.
 
 The graph supplies legal edges. Their profile weights affect only which
 inconsistent stack adjustments require a fresh proof. Never cache values
@@ -18,27 +18,27 @@ class Plan:
     slots: dict[tuple[int, int], str]
 
 
-def _block(seq, fuse):
-    # Every block starts at its own current RSP. RBP qualifies only when
-    # derived from that RSP within this block, never from a previous entry.
+def _block(seq, fuse, root=4):
+    # Partition by provenance. RBP operands already derived from this
+    # block's incoming RSP belong exclusively to the original RSP proof.
     state = _ENTRY
     before = []
     for i, body, _, _ in seq:
         before.append(state)
         state = _apply(state, _effect(i, body))
-    sp = state[0]
-    delta = sp[1] if sp and sp[0] == 4 else None
+    end = state[root-4]
+    delta = end[1] if end and end[0] == root else None
     groups = []
     for group in fuse(seq, stack_singles=True):
         base = group['base']
-        if base not in (4, 5):
+        if base not in (4, 5) or (root == 5 and base != 5):
             continue
         # Keep the block's normal fused guard intact unless every access
         # in the group can use this one contiguous host allocation.
         uses = []
         for j, disp, _, width in group['uses']:
             fact = before[j][base-4]
-            if fact is None or fact[0] != 4:
+            if fact is None or fact[0] != root:
                 break
             uses.append((j, fact[1]+disp, width))
         else:
@@ -49,26 +49,27 @@ def _block(seq, fuse):
     return delta, _compact(groups)
 
 
-def plan(graph, blocks, fuse, hits=None):
+def plan(graph, blocks, fuse, hits=None, *, frame=False):
     """Return entry-relative ranges, proof-preserving edges and direct slots.
 
     On an external entry or non-carry edge to v in ranges, the caller must
-    check [anchor, anchor+width) for RW, anchor = live RSP + ranges[v][0]
-    modulo 2**64. Failure resumes ordinary checked code at v before entry.
+    prove [anchor, anchor+width) for RW using the live RSP (RBP for a
+    frame) plus ranges[v][0] modulo 2**64. Failure resumes ordinary
+    checked code at v before entry.
     """
     if hits is None:
         hits = {}
     n = len(graph.nodes)
     changes, accesses, bounds = [], [], []
     for node in graph.nodes:
-        delta, groups = _block(blocks[node.pc], fuse)
+        delta, groups = _block(blocks[node.pc], fuse, 5 if frame else 4)
         changes.append(delta)
         accesses.append(groups)
         bounds.append((min(g[0] for g in groups), max(g[1] for g in groups))
                       if groups else None)
 
-    # Weighted union with signed offsets. D[v] = RSP at v relative to
-    # its component's arbitrary origin. No measured SP is ever assumed.
+    # Weighted union with signed offsets. D[v] is the entry register at v
+    # relative to its component's arbitrary origin. Never assume its value.
     parent = list(range(n))
     distance = [0]*n
 
@@ -124,6 +125,7 @@ def plan(graph, blocks, fuse, hits=None):
                 live.add(u)
                 todo.append(u)
 
+    prefix = 'frame_' if frame else ''
     ranges, slots = {}, {}
     for u in sorted(live):
         root, shift = find(u)
@@ -135,6 +137,34 @@ def plan(graph, blocks, fuse, hits=None):
                 offset = disp - low
                 if not 0 < width <= hi-lo or not 0 <= offset <= hi-lo-width:
                     raise ValueError('invalid graph stack offset')
-                slots[u, j] = (f'm.operand<false>(anchor + {literal(offset)}, '
-                               f'proof, {offset}, {width}, true)')
+                slots[u, j] = (f'm.operand<false>({prefix}anchor + {literal(offset)}, '
+                               f'{prefix}proof, {offset}, {width}, true)')
     return Plan(ranges, carry, slots)
+
+
+def from_stack(graph, blocks, stack, frame):
+    """Find frame refreshes proved by the predecessor's live stack range.
+
+    A prologue can set RBP from RSP and then shift or replace RSP. Use
+    the source anchor before any target rebase. A POP or aliased memory
+    load never establishes this relation, even on a predicted return.
+    """
+    direct = {}
+    for u, node in enumerate(graph.nodes):
+        if u not in stack.ranges:
+            continue
+        state = _ENTRY
+        for i, body, *_ in blocks[node.pc]:
+            state = _apply(state, _effect(i, body))
+        bp = state[1]
+        if not bp or bp[0] != 4:
+            continue
+        start, size = stack.ranges[u]
+        for v in node.successors:
+            if v not in frame.ranges or (u, v) in frame.carry:
+                continue
+            low, width = frame.ranges[v]
+            offset = bp[1] + low - start
+            if 0 <= offset <= size - width:
+                direct[u, v] = offset
+    return direct

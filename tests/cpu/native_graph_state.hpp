@@ -39,6 +39,8 @@ Stats accounted_granted(State&, Run);
 Stats accounted_lazy_offset(State&, Run);
 Stats flow(State&, Run);
 Stats accounted_flow_offset(State&, Run);
+Stats accounted_frame_lazy_offset(State&, Run);
+Stats accounted_frame_flow_offset(State&, Run);
 
 #ifdef RUN_GRAPH
 #include "native_graph_image.hpp"
