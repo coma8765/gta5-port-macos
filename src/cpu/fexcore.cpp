@@ -2125,6 +2125,40 @@ bool FexExecutor::service_bank(uint64_t rip, uint64_t epoch, ServiceBank& bank) 
 }
 #endif
 
+#ifdef PS5_ARM_WORKER_SHADOW
+bool FexExecutor::worker_bank(uc_engine* uc, arm_native::WorkerBank& bank, bool& pending) const {
+    // Read only register storage. Do not use transfer() or materialize(),
+    // which would mutate residency, counters and the next dispatch.
+    constexpr int gpr[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+                        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+                        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+                        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+    int ids[37]{UC_X86_REG_RIP, UC_X86_REG_FS_BASE, UC_X86_REG_EFLAGS,
+                UC_X86_REG_MXCSR, UC_X86_REG_FPCW};
+    void* values[37]{&bank.rip, &bank.fs, &bank.flags, &bank.mxcsr, &bank.fpcw};
+    for (unsigned i = 0; i < 16; ++i) {
+        ids[5 + i] = gpr[i];
+        values[5 + i] = &bank.gpr[i];
+        ids[21 + i] = UC_X86_REG_YMM0 + i;
+        values[21 + i] = bank.ymm[i];
+    }
+    if (uc_reg_read_batch(uc, ids, values, 37) != UC_ERR_OK) return false;
+    const auto& x = *impl;
+    pending = x.pending;
+    if (pending) {
+        // The checked context already owns RIP, RSP, flags and MXCSR.
+        const auto& state = x.thread->CurrentFrame->State;
+        for (unsigned i = 0; i < 16; ++i) {
+            if (i != 4) bank.gpr[i] = state.gregs[i];
+            if (!(x.dirty_vectors & (1u << i))) continue;
+            std::memcpy(bank.ymm[i], state.xmm.sse.data[i], 16);
+            std::memcpy(bank.ymm[i] + 2, state.avx_high[i], 16);
+        }
+    }
+    return true;
+}
+#endif
+
 bool FexExecutor::enable_lazy_state() {
     const auto* mode = std::getenv("PS5_FEX_LAZY_STATE");
     impl->lazy_state = impl->primary_execution && mode && std::string_view(mode) == "1";

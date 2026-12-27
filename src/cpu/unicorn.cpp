@@ -461,6 +461,11 @@ protected:
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{}, worker_fences{};
     arm_native::Worker* fence_host{};
+#ifdef PS5_ARM_WORKER_SHADOW
+    bool shadow_enabled{};
+    arm_native::WorkerBank* worker_bank{};
+    arm_native::WorkerShadowStats shadow_stats{};
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     uint64_t service_mutations{};
 #endif
@@ -483,6 +488,9 @@ private:
         Context saved;
         uint64_t service_stop{};
         bool at_service{};
+#ifdef PS5_ARM_WORKER_SHADOW
+        bool shadow_valid{};
+#endif
     };
     std::vector<Thread> threads;
     // While resident, the engine owns this thread's registers. All other
@@ -1488,6 +1496,9 @@ private:
 
 public:
     void reset_thread(unsigned thread, Registers regs) override {
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
         auto& slot = threads.at(thread);
         initialize_thread(regs);
         check(uc_context_save(engine.get(), slot.saved.get()));
@@ -1521,12 +1532,18 @@ public:
         const auto* op = checked.immutable_text(engine.get(), ret_instruction);
         if (!op || *op != 0xc3 || ret_instruction == entry)
             throw std::runtime_error("invalid_service_ret");
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
         write_register(context, UC_X86_REG_RAX, &value);
         write_register(context, UC_X86_REG_RIP, &ret_instruction);
         t.at_service = false;
     }
 
     void set_rax(unsigned thread, uint64_t value) override {
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
         auto* context = threads.at(thread).saved.get();
 #ifdef UC_X86_RESIDENT_RAX
         if (resident == context) {
@@ -1562,6 +1579,9 @@ public:
     }
 
     void set_scalar_result(unsigned thread, float value) override {
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
         auto* context = threads.at(thread).saved.get();
         std::array<float, 4> lanes{};
         read_register(context, UC_X86_REG_XMM0, lanes.data());
@@ -1577,6 +1597,9 @@ public:
     }
 
     void set_double_result(unsigned thread, double value) override {
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
         auto* context = threads.at(thread).saved.get();
         std::array<uint64_t, 2> xmm{};
         read_register(context, UC_X86_REG_XMM0, xmm.data());
@@ -1585,6 +1608,9 @@ public:
     }
 
     void set_r11(unsigned thread, uint64_t value) override {
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
         write_register(threads.at(thread).saved.get(), UC_X86_REG_R11, &value);
     }
 
@@ -1699,7 +1725,23 @@ public:
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
+#ifdef PS5_ARM_WORKER_SHADOW
+        const bool resume_shadow = worker_bank && std::exchange(t.shadow_valid, false);
+        const bool restoring = resident != context;
+#endif
         load_context(context);
+#ifdef PS5_ARM_WORKER_SHADOW
+        if (resume_shadow) {
+            arm_native::WorkerBank current;
+            bool pending{};
+            if (!executor->worker_bank(engine.get(), current, pending)) ++shadow_stats.unavailable;
+            else {
+                ++shadow_stats.resumes;
+                shadow_stats.restores += restoring;
+                shadow_stats.mismatches += current != *worker_bank;
+            }
+        }
+#endif
         remaining = budget;
         if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
         if (deadline_expired(limit)) return {Reason::cancelled, state(), "deadline"};
@@ -2047,6 +2089,24 @@ protected:
         return !gpu_failure && !pending_access(address, size);
     }
     bool worker_gpu_pending() const { return bool(retire); }
+#ifdef PS5_ARM_WORKER_SHADOW
+    // A paused service can change the register image. An owner-routed
+    // quantum, reset or host release also breaks the observation chain.
+    void discard_shadow(unsigned thread) {
+        if (shadow_enabled && thread < threads.size()) threads[thread].shadow_valid = false;
+    }
+    void save_shadow(unsigned thread, const Registers& result) {
+        bool pending{};
+        if (!executor->worker_bank(engine.get(), *worker_bank, pending)) {
+            ++shadow_stats.unavailable;
+            return;
+        }
+        ++shadow_stats.snapshots;
+        shadow_stats.pending += pending;
+        shadow_stats.mismatches += !worker_bank->matches(result);
+        threads[thread].shadow_valid = true;
+    }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     bool resident_owner(unsigned thread) const {
         return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
@@ -2325,6 +2385,10 @@ public:
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
         enable_host_spans();
+#ifdef PS5_ARM_WORKER_SHADOW
+        const auto* shadow = std::getenv("PS5_EXPERIMENT_ARM_WORKER_SHADOW");
+        shadow_enabled = use_hosts && shadow && std::string_view(shadow) == "1";
+#endif
         const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
         worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
@@ -2348,6 +2412,9 @@ public:
         return id;
     }
     arm_native::Stats thread_stats() const { return stats; }
+#ifdef PS5_ARM_WORKER_SHADOW
+    arm_native::WorkerShadowStats worker_shadow_stats() const { return shadow_stats; }
+#endif
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_read_hits() const { return text_reads; }
     uint64_t span_hits() const { return host_span_hits(); }
@@ -2449,10 +2516,19 @@ public:
         auto it = hosts.find(thread);
         if (it == hosts.end() || !it->second) return;
         // No quantum is in flight. Keep the role for a later explicit enqueue.
+#ifdef PS5_ARM_WORKER_SHADOW
+        discard_shadow(thread);
+#endif
         it->second.reset();
         --stats.active_workers;
     }
     ~FexEngine() override {
+#ifdef PS5_ARM_WORKER_SHADOW
+        if (shadow_enabled) std::fprintf(stderr,
+            "ARM_WORKER_SHADOW snapshots=%llu resumes=%llu restores=%llu pending=%llu unavailable=%llu mismatches=%llu\n",
+            shadow_stats.snapshots, shadow_stats.resumes, shadow_stats.restores, shadow_stats.pending,
+            shadow_stats.unavailable, shadow_stats.mismatches);
+#endif
         if (use_hosts) std::fprintf(stderr, "ARM_NATIVE_THREADS workers=%u handoffs=%llu gpu_owner_runs=%llu\n",
                                     stats.workers, stats.handoffs, stats.gpu_owner_runs);
     }
@@ -2499,7 +2575,25 @@ public:
                 }
                 ++stats.handoffs;
                 Exit result;
-                auto job = [&] { result = run_owned(thread, budget, limit, stop); };
+                auto job = [&] {
+#ifdef PS5_ARM_WORKER_SHADOW
+                    if (shadow_enabled) {
+                        // One Worker owns exactly one host thread until release.
+                        // The owner cannot dispatch while this worker is parked
+                        // to borrow a synchronous GPU callback.
+                        static thread_local arm_native::WorkerBank bank;
+                        struct Reset {
+                            arm_native::WorkerBank*& slot;
+                            ~Reset() { slot = nullptr; }
+                        } reset{worker_bank};
+                        worker_bank = &bank;
+                        result = run_owned(thread, budget, limit, stop);
+                        save_shadow(thread, result.state);
+                        return;
+                    }
+#endif
+                    result = run_owned(thread, budget, limit, stop);
+                };
                 if (pending_gpu) {
                     // Only a real retirement borrows the caller. Clear the route
                     // even when the quantum throws or leaves the fence pending.
@@ -2514,6 +2608,9 @@ public:
                 }
                 return result;
             }
+#ifdef PS5_ARM_WORKER_SHADOW
+            discard_shadow(thread);
+#endif
             ++stats.gpu_owner_runs;
         }
 #endif
@@ -2598,6 +2695,11 @@ unsigned create_constructor(Engine& engine, Registers regs) {
 }
 
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_WORKER_SHADOW
+arm_native::WorkerShadowStats arm_native::worker_shadow_stats(Engine& engine) {
+    return dynamic_cast<FexEngine&>(engine).worker_shadow_stats();
+}
+#endif
 arm_native::Stats arm_native::thread_stats(Engine& engine) {
     return dynamic_cast<FexEngine&>(engine).thread_stats();
 }

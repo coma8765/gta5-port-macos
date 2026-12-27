@@ -200,6 +200,27 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
 
+### Worker-local register checks
+
+Build with `-DPS5_ARM_WORKER_SHADOW=ON` and a native program or fixture.
+Set `PS5_EXPERIMENT_ARM_WORKER_SHADOW=1` alongside primary native execution.
+Both switches default to off. The signed `cpu.native_threads` fixture checks
+the runtime switch, context switches, service writes, GPU fences and host reuse.
+
+Each child host keeps a thread-local copy of its last returned GPRs, YMMs,
+RIP, FS base, EFLAGS, MXCSR and x87 control word, including pending FEX writes.
+On the next eligible handoff it compares that copy with the active context
+before execution. Register writes by the owner, resets, host release and
+owner-routed child quanta break the chain. The checked engine retains exclusive
+ownership. The copy never restores registers or affects guest decisions.
+
+At shutdown `ARM_WORKER_SHADOW` reports successful `snapshots`, those with
+`pending` state, eligible `resumes` and the subset requiring context `restores`.
+Require nonzero coverage and zero `unavailable` and `mismatches`. A mismatch
+can also indicate disagreement with the public registers at exit. These
+diagnostics add register reads and cannot establish concurrent execution,
+guest memory equivalence or a speedup.
+
 ### Entering services and fallback code
 
 With the ARM experiment enabled, a continuous dispatch starts with the compact guest flags. Generated blocks pass this word to one another. If only generated blocks retire, the adapter exports CF, PF, AF, ZF, SF and OF from the word and preserves the other guest flags. Before the first handoff to checked code it materializes the FEX state. FEX then owns the arithmetic flags for the remainder of that dispatch, including retries. A failed attempt that retires nothing does not publish its speculative changes.
