@@ -500,8 +500,10 @@ struct RunTiming {
             << R"(,"gpu_split":)" << (t.split ? "true" : "false")
             << R"(,"prefix_encode_us":)" << t.prefix_encode_us
             << R"(,"gpu_overlap_us":)" << t.gpu_overlap_us
-            << R"(,"readback_us":)" << t.readback_us
-            << R"(,"unicorn_us":)" << c.unicorn_us << R"(,"dispatches":)" << c.dispatches
+            << R"(,"readback_us":)" << t.readback_us;
+        if (c.unicorn_us) out << R"(,"unicorn_us":)" << *c.unicorn_us;
+        else out << R"(,"cpu_timing":"upper_only")";
+        out << R"(,"dispatches":)" << c.dispatches
             << R"(,"fast_service_returns":)" << c.fast_service_returns
             << R"(,"capture_us":)" << c.capture_us << R"(,"snapshot_us":)" << c.snapshot_us
             << R"(,"provenance_us":)" << c.provenance_us << R"(,"geometry_us":)" << c.geometry_us

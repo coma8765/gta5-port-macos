@@ -88,15 +88,21 @@ def stats(values):
                 max_ms=xs[-1] / 1e6)
 
 
-def measure(lines, first, last, rows=False):
+def measure(lines, first, last, rows=False, *, upper_only=False):
     require(1 <= first <= last, 'invalid measurement range')
     lag = previous_ret = previous_end = None
     pending = count = deferred = 0
     samples = []
     for count, (f, z) in enumerate(pairs(lines), 1):
-        seq, mode, r, s, t, j, e, cpu = numbers(f, 'sequence', 'frame_lag', 'resume_ns',
-                                               'submit_ns', 'guest_ret_ns', 'join_ns',
-                                               'retire_ns', 'unicorn_us')
+        seq, mode, r, s, t, j, e = numbers(f, 'sequence', 'frame_lag', 'resume_ns',
+                                          'submit_ns', 'guest_ret_ns', 'join_ns', 'retire_ns')
+        if upper_only:
+            require(f.get('cpu_timing') == 'upper_only' and 'unicorn_us' not in f,
+                    'expected upper-only CPU timing')
+        else:
+            require('cpu_timing' not in f, 'unexpected CPU timing mode')
+            cpu, = numbers(f, 'unicorn_us')
+            require(cpu * 1000 <= s - r, 'engine duration exceeds submission interval')
         require(seq == count <= last and mode in (0, 1), 'wrong sequence or lag')
         if count == 1:
             lag, previous_ret, previous_end = mode, r, r
@@ -113,11 +119,11 @@ def measure(lines, first, last, rows=False):
         pending = excluded if cross else 0
         completion = max(t, e)
         wall, spacing = t - r, completion - previous_end
-        require(host_credit < wall and excluded < spacing and cpu * 1000 <= s - r,
-                'inconsistent interval duration')
+        require(host_credit < wall and excluded < spacing, 'inconsistent interval duration')
         if count >= first:
             deferred += int(cross)
-            samples.append(dict(cpu_ns=cpu * 1000, host_ns=wall - host_credit, spacing_ns=spacing - excluded,
+            engine = {} if upper_only else dict(cpu_ns=cpu * 1000)
+            samples.append(dict(**engine, host_ns=wall - host_credit, spacing_ns=spacing - excluded,
                                 return_wall_ns=wall, completion_wall_ns=spacing,
                                 host_excluded_ns=host_credit, spacing_excluded_ns=excluded))
         previous_ret, previous_end = t, completion
