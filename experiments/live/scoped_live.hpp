@@ -11,7 +11,7 @@ struct Checkpoints {
     const char *load{}, *save{}, *capture{}, *gpu_directory{};
     std::string_view nid;
     uint64_t calls{}, submissions{}, before_event{};
-    bool initialized{}, failure{}, varied{};
+    bool initialized{}, failure{}, varied{}, until_submission{};
     uint64_t observe{}, expected_prefix{};
     bool extended_mappings{}, validate_runtime{}, large_mappings{};
     CpuRequest request{CpuRequest::automatic};
@@ -29,6 +29,10 @@ struct Checkpoints {
                 if (request != CpuRequest::automatic)
                     throw std::invalid_argument("multiple_cpu_selectors");
                 request = *cpu;
+                continue;
+            }
+            if (flag == "--stop-after-first-submission" && !until_submission) {
+                until_submission = true;
                 continue;
             }
             if (flag == "--validate-runtime" && !validate_runtime) { validate_runtime = true; continue; }
@@ -72,6 +76,7 @@ struct Checkpoints {
                 else return false;
             }
         }
+        if (until_submission && (enabled() || capture || gpu_directory)) return false;
         // Neither archive size profile covers the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Checkpoints assume Unicorn with deadlines relative to the unscaled host clock.
@@ -80,5 +85,5 @@ struct Checkpoints {
     }
 };
 struct Window;
-int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*);
+int run_live_session(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*);
 }
