@@ -31,6 +31,7 @@
 #include "scoped_queue.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
+#include "startup_mapping.hpp"
 #include "services/scoped_batch.hpp"
 #include "services/batch11.hpp"
 #include "services/scoped_query.hpp"
@@ -183,16 +184,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const content::Application& application, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
     using scoped_detail::check;
-    services::ScopedVm vm;
+    services::ReservedMemory address_space(options.large_mappings, options.extended_mappings);
+    auto& [vm, direct, mappings] = address_space;
     ScopedBatches batches;
     auto& mapper = std::get<services::Batch4>(batches.handlers);
-    auto direct = options.large_mappings ? services::ScopedDirect::large() : services::ScopedDirect{};
-    auto mappings = options.large_mappings ? services::ScopedMap::large()
-                                           : services::ScopedMap(options.extended_mappings);
     const auto map_direct = [&](const cpu::Registers& args) {
-        const auto result = mappings.map(engine, args,
-            [&](auto start, auto size) { return !mapper.overlaps_amm(start, size) && vm.contains(start, size); },
-            [&](auto start, auto size) { return direct.contains(start, size); });
+        const auto result = address_space.map(engine, args, mapper);
         progress.mapped_bytes = mappings.mapped_bytes();
         if (result && !progress.map_result) {
             progress.rejected_at_bytes = progress.mapped_bytes;
@@ -265,8 +262,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     uint64_t pad_parent{};
     services::Ngs2 ngs2;
     services::Heap heap;
-    engine.map(heap.base, heap.capacity, 6);
-    engine.map(heap.secondary_base, heap.secondary_capacity, 6);
+    map_startup_heap(engine, StartupHeap::extended);
     heap.enable_secondary_arena();
     services::NativeLibc libc;
     std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
@@ -1311,8 +1307,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
                 value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
             else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
-                value = mapper.overlaps_amm(regs.rdi, regs.rsi) || mappings.overlaps_virtual(regs.rdi, regs.rsi)
-                    ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
+                value = address_space.unreserve(regs.rdi, regs.rsi, mapper);
             else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
                 value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
             else if (services::direct_map_binding(b, pc)) {

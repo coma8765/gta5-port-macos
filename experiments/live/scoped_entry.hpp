@@ -1,6 +1,7 @@
 #pragma once
 
 #include "provider_catalog.hpp"
+#include "startup_mapping.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
 #include "runtime/generated_startup.hpp"
@@ -184,10 +185,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     for (const auto& s : m.segments) {
         if (!s.flags || !s.memsz) continue;
         const auto start = image.bias + s.vaddr, end = start + s.memsz;
-        const auto size = ((end == tail ? end : end + page - 1) & ~(page - 1)) - start;
-        if (size) engine.map(start, size, s.flags);
-        if (end == tail) engine.map_tail(start + size, end % page);
-        if (s.filesz) engine.write(start, elf.subspan(s.offset, s.filesz));
+        const auto extent = (end == tail ? end : (end + page - 1) & ~(page - 1)) - start;
+        map_startup_segment(engine, start, s, elf, extent);
     }
 
     objects.map(engine);

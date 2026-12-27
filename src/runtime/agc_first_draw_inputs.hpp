@@ -50,7 +50,6 @@ inline void validate_authority(cpu::Engine& engine, const services::DirectMemory
     const auto dcb_bytes = authority.top - authority.bottom;
     if (bytes > gpu::max_submission_bytes || dcb_bytes > gpu::max_submission_bytes ||
         !direct.mapped(authority.bottom, dcb_bytes) ||
-        !direct.gpu_contains(authority.bottom, dcb_bytes) ||
         !engine.gpu_readable(authority.bottom, dcb_bytes))
         throw gpu::Error{"unverified_dcb", 0, authority.bottom, bytes, "metadata"};
 
@@ -98,7 +97,7 @@ inline void capture_phase_prefix(cpu::Engine& engine, const services::DirectMemo
     const auto error = [&] {
         return gpu::Error{"unverified_fragment_phase_prefix", plan.draw_offset, address, bytes, "resource"};
     };
-    if (!direct.gpu_contains(address, bytes) || !engine.gpu_readable(address, bytes))
+    if (!direct.gpu_readable(engine, address, bytes))
         throw error();
     for (const auto& range : protected_ranges)
         if (overlaps(address, bytes, range.address, range.bytes)) throw error();
@@ -214,8 +213,7 @@ inline gpu::SubmissionCapture capture_impl(
                              "resource"};
         scalar_plan.ranges.push_back({dependency.address, dependency.bytes, contained});
         if (contained) {
-            if (!direct.gpu_contains(dependency.address, dependency.bytes) ||
-                !engine.gpu_readable(dependency.address, dependency.bytes))
+            if (!direct.gpu_readable(engine, dependency.address, dependency.bytes))
                 throw gpu::Error{"unowned_draw_input", 0, dependency.address, dependency.bytes,
                                  "resource"};
             continue;
@@ -224,8 +222,7 @@ inline gpu::SubmissionCapture capture_impl(
                 return item.address == dependency.address && item.bytes == dependency.bytes;
             }))
             continue;
-        if (!direct.gpu_contains(dependency.address, dependency.bytes) ||
-            !engine.gpu_readable(dependency.address, dependency.bytes))
+        if (!direct.gpu_readable(engine, dependency.address, dependency.bytes))
             throw gpu::Error{"unowned_draw_input", 0, dependency.address, dependency.bytes,
                              "resource"};
         pending.push_back({dependency.address, dependency.bytes});

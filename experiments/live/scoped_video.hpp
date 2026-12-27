@@ -72,7 +72,7 @@ public:
         const uint64_t size = attr[1] ? (attr[5] ? attr[5] : width) * height * 4
                                      : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
         const auto address = group->addresses[index];
-        if (!size || !mappings.owns_virtual(address, size) || !engine.gpu_readable(address, size))
+        if (!size || !mappings.gpu_readable(engine, address, size))
             throw std::runtime_error("unowned_scoped_surface");
     }
     // The synchronous queue has no outstanding presentation ticket.
@@ -197,7 +197,7 @@ public:
             return buffers.register_buffers(memory, port, uint32_t(r.rdi), uint32_t(r.rsi), uint32_t(r.rdx),
                                             r.rcx, uint32_t(r.r8), r.r9,
                                             uint32_t(category), option, [&](uint64_t address, uint64_t size) {
-                return mappings.owns_virtual(address, size) && engine.gpu_readable(address, size);
+                return mappings.gpu_readable(engine, address, size);
             }, services::VideoBuffers::Policy::scoped);
         }
         throw std::runtime_error("invalid_scoped_video_call");

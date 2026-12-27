@@ -200,7 +200,7 @@ gpu::SubmissionCapture materialize(cpu::Engine& engine, const services::DirectMe
             protection.check(g.span);
             if (std::ranges::find(protection.roots, address) != protection.roots.end() && root != address)
                 fail("smem_protected_overlap", g.span);
-            if (!direct.gpu_contains(address, bytes) || !engine.gpu_readable(address, bytes))
+            if (!direct.gpu_readable(engine, address, bytes))
                 fail("smem_range_not_visible", g.span);
         }
         layout.push_back({address, bytes});

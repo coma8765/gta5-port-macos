@@ -38,7 +38,7 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     };
     if (capture.origin != gpu::Origin::live || (capture.queue_id != 1 && !compute) || !capture.sequence ||
         words.empty() || words.size() > gpu::max_submission_words || base % 4 ||
-        !mappings.owns_virtual(base, bytes) || !engine.gpu_readable(base, bytes) ||
+        !mappings.gpu_readable(engine, base, bytes) ||
         (descriptor && overlaps(base, bytes, descriptor, 16)))
         throw std::runtime_error("unsupported_scoped_submission");
     auto& memory = engine.memory();
@@ -51,8 +51,8 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     auto stage = [&](const SyncStep& step, size_t width) {
         const auto address = step.address;
         ReleaseWrite entry{address, step.value, {}, step.timestamp};
-        if (!address || address % width || !mappings.owns_virtual(address, width) ||
-            !engine.gpu_readable(address, width) || !engine.gpu_writable(address, width) ||
+        if (!address || address % width || !mappings.gpu_writable(engine, address, width) ||
+            !engine.gpu_readable(address, width) ||
             (descriptor && overlaps(address, width, descriptor, 16)) ||
             (width == 8 && overlaps(address, width, base, bytes)) ||
             memory.read(address, std::span(entry.before).first(width)) != cpu::CopyResult::ok)
