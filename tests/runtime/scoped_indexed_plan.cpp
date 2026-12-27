@@ -461,6 +461,38 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    // A consumer must see the latest complete version, even when neither
+    // producer has reached guest memory. Offset 65536 begins tile two.
+    {
+        const auto dst = gpu::color_tiles(image + 2*tile, 256, 128, gpu::TiledPixelFormat::rg16_float);
+        std::vector<uint8_t> source(dst.size), mask(dst.size), observed(dst.size);
+        const std::array<uint8_t,4> off{};
+        mask[tile] = 255;
+        source[1] = 0x34;
+        const auto latest = feedback_pixels(dst, source, mask, off, {0.5f,0.f}, 1u<<21);
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage(image, std::span(pixels).first(dst.size));
+        journal.stage(image, latest);
+        stage_scoped_feedback_copy(journal, {image, dst});
+        journal.read_ordered_image(dst.address, observed);
+        check(observed[1] == 0x34 && observed[tile+1] == 0x38 && observed[tile+5] == 0);
+        auto pristine = [&] {
+            for (auto address : {uint64_t(image), dst.address}) {
+                engine->read(address, observed);
+                check(std::ranges::all_of(observed, [](auto b) { return !b; }));
+            }
+        };
+        pristine();
+        ScopedWriteSet partial(*engine, mappings, capture, descriptor);
+        partial.stage_dense_image(image, block);
+        fails("partial_scoped_image_dependency", [&] { stage_scoped_feedback_copy(partial, {image, dst}); });
+        pristine();
+        ScopedWriteSet alias(*engine, mappings, capture, descriptor);
+        alias.protect_draw_input(dst.address + tile, 4);
+        alias.stage_dense_image(image, latest);
+        fails("scoped_write_input_alias", [&] { stage_scoped_feedback_copy(alias, {image, dst}); });
+        pristine();
+    }
     // Forward a draw result to compute and then to both display draws.
     // The false conditional jump adds no work. Scratch stores and timestamps
     // must be interleaved with the callbacks, even without a display.
