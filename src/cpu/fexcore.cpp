@@ -713,6 +713,7 @@ struct FexExecutor::Impl {
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
     std::unique_ptr<arm_native::Dispatcher> arm;
+    bool prepare_native{};
     uint64_t fex_retired{};
     uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
     unsigned long long xmm_reads{}, xmm_writes{}, xmm_misses{};
@@ -1747,7 +1748,11 @@ struct FexExecutor::Impl {
             }
 #endif
 #ifdef FEXCORE_CHECKED_METRICS_V1
-            if (arm->has_warm_sites()) checked_plan.pending = true;
+            // An empty filtered hint list still needs a timed image check.
+            // Use the same one-shot preparation as an explicit checked plan.
+            const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
+            prepare_native = runtime && std::string_view(runtime) == "1";
+            if (prepare_native || arm->has_warm_sites()) checked_plan.pending = true;
 #endif
 #else
             throw std::invalid_argument("arm_native_header_unavailable");
@@ -2483,6 +2488,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
             // through the checked frontend. No guest instructions run here.
             const auto hints = !stop() && x.arm->validate_generation(x.memory)
                 ? x.arm->warm_sites() : std::span<const uint64_t>{};
+            // Recheck caller cancellation and timeout after validation even
+            // when the program has no hints or the live image did not match.
+            prepared = prepared || x.prepare_native;
             if (!hints.empty()) {
                 prepared = true;
                 size_t submitted = 0;
