@@ -2,6 +2,7 @@
 #include "scoped_live.hpp"
 #include "scoped_validation.hpp"
 #include "scoped_compare_progress.hpp"
+#include "scoped_cpu_timing.hpp"
 #include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
 #include "scoped_submit.hpp"
@@ -47,6 +48,7 @@
 #include "services/scalar_math.hpp"
 
 #include <iostream>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -181,6 +183,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const content::Application& application, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
     using scoped_detail::check;
+    std::optional<ScopedCpuTiming> timing;
+    if (ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
+    auto complete_service = [&] {
+        ++progress.calls;
+        if (timing) timing->completed();
+    };
     services::ScopedVm vm;
     ScopedBatches batches;
     auto& mapper = std::get<services::Batch4>(batches.handlers);
@@ -322,6 +330,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (interrupted) engine.cancel();
     });
+    // End before the cancellation watcher joins, including on errors.
+    struct FinishTiming {
+        std::optional<ScopedCpuTiming>& timing;
+        ~FinishTiming() { timing.reset(); }
+    } finish_timing{timing};
+    if (timing) session.measure_engine_time(timing->engine);
     const auto& image = plan.modules.front();
     ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
                             initial, scoped_errno_address);
@@ -381,6 +395,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             video.retire_validated_flip(flip.index, flip.argument, ticks);
             batch_flip(flip.argument, ticks);
             ++progress.chain_flips;
+            if (timing) timing->chain_flip();
             session.begin_scoped_flip_interval();
             dump_scoped_flip(engine, video, flip.handle, flip.index, readback);
         } else {
@@ -472,7 +487,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
-        auto event = pending ? std::move(*pending) : schedule.next(allowed, &interrupted);
+        auto next = [&] { return schedule.next(allowed, &interrupted); };
+        auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
         pending.reset();
@@ -536,7 +552,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             engine.set_rax(thread, result);
             schedule.wake();
             if (thread != main_thread) ++progress.worker_calls;
-            ++progress.calls;
+            complete_service();
             continue;
         }
         if (pc == ScopedJsonInit::stop(json_stub)) {
@@ -545,7 +561,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (!json_init.resume(engine, thread, regs, context.worker.bottom, context.worker.top, json)) continue;
             schedule.wake();
             if (thread != main_thread) ++progress.worker_calls;
-            ++progress.calls;
+            complete_service();
             continue;
         }
         if (pc == ScopedQsort::stop(sort_stub)) {
@@ -554,7 +570,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (!sorts.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
             schedule.wake();
             if (thread != main_thread) ++progress.worker_calls;
-            ++progress.calls;
+            complete_service();
             continue;
         }
         if (pc == ScopedBsearch::stop(search_stub)) {
@@ -562,7 +578,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (!searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
             schedule.wake();
             if (thread != main_thread) ++progress.worker_calls;
-            ++progress.calls;
+            complete_service();
             continue;
         }
         // Keep TLS and the join claim live until all guest destructors return.
@@ -665,7 +681,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 check(!progress.calls && cxx.begin_initializer(engine.memory()) == process.initialize &&
                       cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
             bridge.enter(pc, regs, progress.caller);
-            ++progress.calls;
+            complete_service();
             continue;
         }
         uint64_t value;
@@ -770,6 +786,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
                             batch_flip(video.last_flip_argument(), video.last_flip_ticks());
                             ++progress.indexed_flips;
+                            if (timing) timing->indexed_flip();
                             session.begin_scoped_flip_interval();
                         } else {
                             const auto units = plan_scoped_graphics(words, capture.commands.address);
@@ -1204,7 +1221,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                        b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, worker_op)) {
                 if (worker_op == scoped_worker_nids[3]) {
                     finish_thread(regs.rdi, true);
-                    ++progress.calls;
+                    complete_service();
                     if (thread != main_thread) ++progress.worker_calls;
                     continue;
                 }
@@ -1384,7 +1401,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         schedule.wake();
         if (thread != main_thread) ++progress.worker_calls;
         if (!init_trap && !progress.calls) initialized = true;
-        ++progress.calls;
+        complete_service();
     }
     throw std::runtime_error("cancelled");
 }

@@ -41,6 +41,27 @@ continuous execution. The `FEXCORE_CHECKED_VEX_MOVE_HIGH_V1` marker in
 move semantics. Older binaries can leave stale bits in YMM registers.
 Run the [vector memory and unmap tests](fex-memory.md#verification) when upgrading.
 
+### Scoped CPU timing
+
+Set `PS5_EXPERIMENT_SCOPED_CPU_TIMING=1` for a diagnostic run with either
+scoped backend. All other values leave timing off. Stderr carries cumulative
+`SCOPED_CPU` JSON records at service milestones (`progress`), committed
+display flips (`indexed` or `chain`) and on exit (`summary`), including a
+failed guest run. The generated tests are `runtime.scoped_validation_live`
+and `runtime.scoped_fex`.
+
+The monotonic `elapsed_ns` clock covers scoped execution after loading and
+engine construction. `dispatch_ns` includes scheduling, waits, retries and
+the engine. `engine_ns` counts completed engine runs inside that interval.
+Use `dispatch_ns` once for the combined cost. `residual_ns` is elapsed time
+outside dispatch, including services and graphics work. No GPU execution
+time is subtracted. These intervals include time when the host thread is idle.
+
+Compare differences between consecutive verified gameplay flips in one
+run. A checkpoint can restore service and flip counts while timing starts
+fresh. A flip, a varied image or a terminal summary alone cannot establish
+gameplay or a frame rate. Timing and logging add overhead.
+
 ## Build and selection
 
 Use the normal Release CPU prerequisites and the same private collector as
