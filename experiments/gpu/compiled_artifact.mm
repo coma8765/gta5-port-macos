@@ -3228,13 +3228,29 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         return texture;
     };
     if (d[3] == 0xb1b803ac) {
-        // Only mip zero is selected. The backing includes the other
-        // levels, so detile all faces with the verified native slice pitch.
+        // The sampled cube exposes levels 0..8 as a six-layer 2D array.
+        // Preserve guest-authored lower levels, including the packed tail.
         const auto view = indexed_packed_cube(d,memory);
-        const auto linear = indexed_storage_linear(view);
-        const size_t row = size_t(view.width)*view.texel_bytes;
-        return sampled(MTLPixelFormatRG11B10Float,view.width,view.height,view.depth,
-                       row,row*view.height,linear);
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+                     width:view.width height:view.height mipmapped:YES];
+        desc.textureType = MTLTextureType2DArray;
+        desc.arrayLength = view.depth;
+        desc.mipmapLevelCount = 1 + ((d[3] >> 16) & 15);
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) fail("indexed_texture_allocation");
+        for (Word level=0; level<desc.mipmapLevelCount; ++level) {
+            const Word width = view.width >> level, height = view.height >> level;
+            const size_t row = size_t(width)*view.texel_bytes, slice = row*height;
+            const auto linear = indexed_packed_cube_level(view,level);
+            if (!slice || linear.size()!=slice*view.depth) fail("indexed_texture_shape");
+            for (Word face=0; face<view.depth; ++face)
+                [texture replaceRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:level slice:face
+                    withBytes:linear.data()+slice*face bytesPerRow:row bytesPerImage:slice];
+        }
+        mipmapped = true;
+        return texture;
     }
     if (d[3] == 0xb0100f2e) {
         const auto layout = indexed_unit_bgra_cube(d);
