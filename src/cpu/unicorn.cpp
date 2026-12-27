@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include "prt_detach.hpp"
 #include "../checkpoint/archive.hpp"
 #include <cstring>
 #ifdef PS5_FEXCORE
@@ -1365,19 +1366,32 @@ public:
         protect_pages(address, size, 6, CheckedMemory::gpu_read_only);
     }
 
-    void set_prt_ranges(std::span<const PrtRange> ranges) override {
+private:
+    // The one mapping excluded during preflight must be fully replaced
+    // by a sparse range. All other CPU mappings remain hard conflicts.
+    bool validate_prt_ranges(std::span<const PrtRange> ranges, uint64_t cut = 0, uint64_t bytes = 0) const {
         constexpr uint64_t limit = 0xfc00000000ULL, page = 16 * 1024;
         if (ranges.size() > 65536) throw std::invalid_argument("invalid_prt_range");
         uint64_t previous{};
+        bool covered = !bytes;
         for (const auto& [address, size] : ranges) {
-            const auto it = checked.mappings.upper_bound(address);
             if (!address || !size || (address | size) % page || address < previous ||
-                address >= limit || size > limit - address ||
-                (it != checked.mappings.end() && it->second.start < address + size))
+                address >= limit || size > limit - address)
                 throw std::invalid_argument("invalid_prt_range");
             previous = address + size;
+            auto it = checked.mappings.upper_bound(address);
+            if (bytes && address <= cut && cut + bytes <= previous &&
+                it != checked.mappings.end() && it->second.start == cut && it->first == cut + bytes) {
+                covered = true;
+                ++it;
+            }
+            if (it != checked.mappings.end() && it->second.start < previous)
+                throw std::invalid_argument("invalid_prt_range");
         }
-        std::vector<PrtRange> replacement(ranges.begin(), ranges.end());
+        return covered;
+    }
+
+    void publish_prt(std::vector<PrtRange>& replacement) noexcept {
         checked.prt.swap(replacement);
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         checked.clear_grants();
@@ -1386,6 +1400,48 @@ public:
         ++service_mutations;
 #endif
     }
+
+public:
+    void set_prt_ranges(std::span<const PrtRange> ranges) override {
+        validate_prt_ranges(ranges);
+        std::vector<PrtRange> replacement(ranges.begin(), ranges.end());
+        publish_prt(replacement);
+    }
+
+#ifdef PS5_FEXCORE
+    bool detach_prt(uint64_t address, uint64_t size, std::span<const PrtRange> ranges) {
+        if (!shared_memory || retire || gpu_failure || retirement_depth || shared_memory->has_gpu_fences() ||
+            !address || !size || (address | size) % (16 * 1024) ||
+            !checked.ordinary_data(address, size, true) || !gpu_writable(address, size)) return false;
+        const auto region = checked.mappings.upper_bound(address);
+        const auto end = address + size;
+        if (region->second.start != address || region->first != end ||
+            !shared_memory->lookup(address, size, 6)) return false;
+
+        // A protection change may have merged multiple Unicorn mappings in
+        // our checked view. Avoid any multi-region unmap or backend split.
+        uc_mem_region* regions{};
+        uint32_t count{};
+        if (uc_mem_regions(engine.get(), &regions, &count) != UC_ERR_OK) return false;
+        const bool single = std::ranges::any_of(std::span(regions, count), [&](const auto& r) {
+            return r.begin == address && r.end == end - 1 && r.perms == (UC_PROT_READ | UC_PROT_WRITE);
+        });
+        uc_free(regions);
+        if (!single || !validate_prt_ranges(ranges, address, size)) return false;
+        std::vector<PrtRange> replacement(ranges.begin(), ranges.end());
+
+        // No guest execution or callbacks can refill these caches between
+        // preflight and detach. All fallible flushes must precede removal.
+        check(uc_ctl_flush_tlb(engine.get()));
+        check(uc_ctl_flush_tb(engine.get()));
+        if (executor) executor->invalidate_jump_pages();
+        shared_memory->unmap_data(address, size, [&] { check(uc_mem_unmap(engine.get(), address, size)); });
+        checked.mappings.erase(region);
+        checked.invalidate_text();
+        publish_prt(replacement);
+        return true;
+    }
+#endif
 
     bool gpu_readable(uint64_t address, uint64_t size) const override {
         return checked.gpu_readable(address, size);
@@ -2733,6 +2789,13 @@ unsigned translated_memory_guards_for_test(const Engine& engine) {
 
 unsigned translated_span_edges_for_test(const Engine& engine) {
     return dynamic_cast<const CheckedEngine&>(engine).translated_span_edges();
+}
+
+bool try_detach_prt(Engine& engine, uint64_t address, uint64_t size, std::span<const PrtRange> ranges) {
+#ifdef PS5_FEXCORE
+    if (auto* backend = dynamic_cast<FexEngine*>(&engine)) return backend->detach_prt(address, size, ranges);
+#endif
+    return false;
 }
 
 void enable_native_blocks(Engine& engine) {

@@ -1,3 +1,4 @@
+#include "cpu/prt_detach.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_query.hpp"
 #include "services/batch1.hpp"
@@ -191,12 +192,61 @@ struct PlanEngine final : cpu::Engine {
     bool began_execution() const override { return false; }
     void cancel() override { check(false); }
 };
-void sparse_release_limits(cpu::Engine& engine, bool large) {
+
+void whole_prt_release(cpu::Engine& engine, bool accelerated) {
+    using namespace cpu;
+    constexpr uint64_t page = services::ScopedDirect::page, base = 0x100000;
+    constexpr auto size = 3*page, conflict = base + size + page;
+    constexpr std::array old{PrtRange{base-page, page}};
+    constexpr std::array next{PrtRange{base-page, page+size}};
+    auto& memory = engine.memory();
+    engine.set_prt_ranges(old);
+    engine.map(base, size, 6);
+    engine.protect_data(base, size, 6);
+    std::vector<uint8_t> data(size, 0xa7), bytes(size);
+    check(memory.write(base, data) == CopyResult::ok);
+    check(!try_detach_prt(engine, base, size, old));
+    check(!try_detach_prt(engine, base, page, std::array{PrtRange{base, page}}));
+    if (!accelerated) {
+        check(!try_detach_prt(engine, base, size, next));
+        check(memory.read(base, bytes) == CopyResult::ok && bytes == data);
+        return;
+    }
+
+    bool retired = false;
+    check(engine.defer_gpu_writes(std::array{GpuWriteRange{base, 8}}, [&] { retired = true; }));
+    const bool deferred = !try_detach_prt(engine, base, size, next) && !retired;
+    engine.finish_gpu_writes();
+    check(deferred && retired);
+    // A later conflicting range must not publish an earlier valid replacement.
+    engine.map(conflict, page, 6);
+    bool failed = false;
+    try {
+        (void)try_detach_prt(engine, base, size, std::array{next[0], PrtRange{conflict, page}});
+    } catch (const std::invalid_argument& e) {
+        failed = std::string_view(e.what()) == "invalid_prt_range";
+    }
+    check(failed && engine.gpu_readable(base-page, page) && engine.gpu_writable(base, size));
+    check(memory.read(base, bytes) == CopyResult::ok && bytes == data);
+
+    check(try_detach_prt(engine, base, size, next));
+    check(memory.read(base, bytes) == CopyResult::unmapped);
+    check(engine.gpu_readable(base-page, page+size) && !engine.gpu_writable(base, 1));
+    std::fill(bytes.begin(), bytes.end(), 0xff);
+    engine.read(base, bytes);
+    check(bytes == std::vector<uint8_t>(size));
+    engine.set_prt_ranges(old);
+    engine.map(base, size, 6);
+    engine.protect_data(base, size, 6);
+    check(memory.read(base, data) == CopyResult::ok && data == bytes);
+}
+
+void sparse_release_limits(cpu::Engine& engine, bool large, bool whole = false) {
     using namespace services;
     constexpr uint64_t page = ScopedDirect::page, mib = 1ull << 20;
     constexpr uint64_t slot = 0x100000, buffer = slot + 128, commands = slot + 512;
     constexpr auto total = 512*mib + page, chunk = mib/4, size = 3*chunk-page;
-    constexpr auto backing = size + 2*page;
+    const auto backing = whole ? size : size + 2*page;
     const auto cap = (large ? 512 : 256)*mib;
     engine.map(slot, page, 6);
     auto& memory = engine.memory();
@@ -234,13 +284,12 @@ void sparse_release_limits(cpu::Engine& engine, bool large) {
     check(cumulative.stage({28, base+cap, page}, base, total) == exhausted);
     check(logical.mapped_bytes() == total);
 
-
     // Exercise actual rollback on data, zero and short data chunks.
     restart();
     check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=base, .rdx=backing}));
     check(!call(Batch4::AllocatePrt, {.rdi=buffer, .rsi=base, .rdx=backing, .rcx=12, .r8=0xf2}));
     check(!call(Batch4::Submit, {.rdi=commands, .rsi=64}));
-    const auto first = base + page, conflict = base + backing + page;
+    const auto first = whole ? base : base + page, conflict = base + backing + page;
     std::vector<uint8_t> data(size, 0);
     std::fill_n(data.begin(), chunk, 0x35);
     std::fill(data.begin()+2*chunk, data.end(), 0x92);
@@ -334,10 +383,13 @@ void memory_types(cpu::Engine& engine) {
 }
 
 int main() try {
+    whole_prt_release(*cpu::unicorn(), false);
+    if (cpu::fexcore_primary_available()) whole_prt_release(*cpu::fexcore(), true);
     for (bool large : {false, true}) {
         sparse_release_limits(*cpu::unicorn(), large);
         if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), large);
     }
+    if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), true, true);
     sparse_memory(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) sparse_memory(*cpu::fexcore());
     memory_types(*cpu::unicorn());
