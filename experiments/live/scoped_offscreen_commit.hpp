@@ -262,7 +262,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     gpu::IndexedGridHazards hazards;
     std::vector<gpu::BufferRange> eud_inputs, specialized_inputs;
     std::set<Address> compute_images, small_tiles, compute_buffers, tiled_colors, tiled_keys;
-    const auto current_fill = chained || scanout ? std::nullopt :
+    const auto current_fill = scanout ? std::nullopt :
+        chained ? gpu::indexed_batch_fill(reduced,previous_fill) :
         gpu::indexed_batch_fill(reduced.segments.front().queue,previous_fill);
     bool pending = false, pending_compute = false, drawn = false;
     const gpu::IndexedDrawStep* display_base = nullptr;

@@ -8,6 +8,7 @@
 #include "indexed_grid.hpp"
 #include "indexed_attachment.hpp"
 #include <filesystem>
+#include <ranges>
 
 namespace ps5::gpu {
 struct IndexedExecution {
@@ -159,23 +160,42 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
 // One contiguous geometry batch may inherit an exact clear from the
 // preceding submission. The consuming queue cannot contain a grid or
 // a second encoder. The journal repeats this check on its own reduction.
-inline std::optional<BufferRange> indexed_batch_fill(const IndexedQueue& queue,
+template<class Queues>
+inline std::optional<BufferRange> indexed_batch_fill_queues(const Queues& queues,
         std::optional<BufferRange> previous) {
     if (!previous) return {};
     const IndexedDrawStep* first = nullptr;
     bool closed = false;
-    for (const auto& step : queue.steps) {
-        if (std::holds_alternative<GridStep>(step)) return {};
-        if (const auto* draw = std::get_if<IndexedDrawStep>(&step)) {
-            if (closed || draw->occlusion_address || !indexed_geometry_route(*draw) ||
-                (first && !same_indexed_attachment(*first,*draw))) return {};
-            if (!first) first = draw;
-        } else if (first) closed = true;
+    for (const IndexedQueue& queue : queues) {
+        for (const auto& step : queue.steps) {
+            if (std::holds_alternative<GridStep>(step)) return {};
+            if (const auto* draw = std::get_if<IndexedDrawStep>(&step)) {
+                if (closed || draw->occlusion_address || !indexed_geometry_route(*draw) ||
+                    (first && !same_indexed_attachment(*first,*draw))) return {};
+                if (!first) first = draw;
+            } else if (first) closed = true;
+        }
     }
     if (!first) return {};
     const auto db = indexed_geometry_layout(*first).depth;
     if (db.htile.address != previous->address || db.htile.bytes != previous->bytes) return {};
     return previous;
+}
+
+inline std::optional<BufferRange> indexed_batch_fill(const IndexedQueue& queue,
+        std::optional<BufferRange> previous) {
+    return indexed_batch_fill_queues(std::span(&queue,1),previous);
+}
+
+// A command-buffer boundary alone does not close the geometry encoder.
+// Retain the first attachment and any intervening barrier across segments.
+inline std::optional<BufferRange> indexed_batch_fill(const IndexedSegments& plan,
+        std::optional<BufferRange> previous) {
+    if (!previous || plan.wait || plan.flip || plan.before_flip || plan.existing_display ||
+        plan.repeated_wait || !plan.copies.empty() || plan.skipped_context_pairs) return {};
+    for (const auto& segment : plan.segments)
+        if (segment.queue.skipped_context_pairs) return {};
+    return indexed_batch_fill_queues(std::views::transform(plan.segments,&IndexedSegment::queue),previous);
 }
 
 // All shader snapshots borrow the initial
@@ -255,7 +275,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     auto locate = [&](size_t i) {
         return chained ? chain[i] : Located{input.commands.address,&queue.steps[i]};
     };
-    const auto current_fill = chained || display_address ? std::nullopt : indexed_batch_fill(queue,previous_fill);
+    const auto current_fill = display_address ? std::nullopt :
+        chained ? indexed_batch_fill(*plan,previous_fill) : indexed_batch_fill(queue,previous_fill);
     IndexedDisplayTail tail;
     if (display_address || (plan && plan->repeated_wait)) {
         if (!plan || !dispatch) throw Error{"invalid_indexed_display_tail",0};
