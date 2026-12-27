@@ -682,9 +682,61 @@ int main() try {
         check(nested.resources.size() == 3 && exact(nested, pred, uint64_t{0}) &&
               exact(nested, child, uc_packet) && exact(nested, uc, config));
 
+        // No compute state is required to present or signal a release.
+        using namespace runtime::live_profile;
+        constexpr std::array<uint32_t, 10> display{
+            0xc0021018, 7, 2, 0, 0xc004105c, 7, 2, 1, 13, 1};
+        for (auto select : {0u, immediate, 0x42000000u}) {
+            std::array<uint32_t, 18> stream{};
+            std::ranges::copy(display, stream.begin());
+            std::ranges::copy(release(select, labels, payload), stream.begin() + display.size());
+            store(labels, sentinel);
+            auto capture = capture_releases(stream, select ? stream.size() : display.size());
+            check(scoped_queue_work(capture, true) == ScopedQueueWork::initial);
+            std::vector<ScopedDispatchState> states;
+            capture_scoped_state(*engine, mappings, shaders, desc, capture, owned, &states);
+            check(states.empty());
+            const auto units = plan_scoped_graphics(capture.commands.words, dcb);
+            ScopedWriteSet journal(*engine, mappings, capture, desc);
+            const auto frame = stage_scoped_graphics(capture, units, states, journal, [] { return tick; });
+            check(frame.handle == 7 && frame.index == 2 && frame.argument == (1ull << 32) + 13 &&
+                  frame.sync.interrupt == (select == 0x42000000u) && frame.sync.releases == !!select);
+            auto read_label = [&] {
+                std::array<uint8_t, 8> bytes{};
+                engine->read(labels, bytes);
+                return std::bit_cast<uint64_t>(bytes);
+            };
+            check(read_label() == sentinel);
+            journal.commit();
+            check(read_label() == (select ? payload : sentinel));
+        }
+        // A zero predicate skips a potential write. A nonzero high word
+        // must reach the unsupported release and prevent publication.
+        for (uint64_t predicate : {0ull, 1ull << 32}) {
+            std::array<uint32_t, 22> stream{};
+            std::ranges::copy(jump, stream.begin());
+            stream[7] = 0x0f200008;
+            std::ranges::copy(display, stream.begin() + jump.size());
+            store(pred, predicate);
+            store(child, release(immediate, labels, payload));
+            store(labels, sentinel);
+            auto capture = capture_releases(stream, stream.size());
+            capture_state(capture);
+            const auto units = plan_scoped_graphics(capture.commands.words, dcb);
+            ScopedWriteSet journal(*engine, mappings, capture, desc);
+            bool rejected = false;
+            try {
+                const auto frame = stage_scoped_graphics(capture, units, {}, journal, [] { return tick; });
+                check(frame.handle == 7 && !frame.sync.releases && !frame.sync.interrupt);
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()) != "unsupported_scoped_child_draw") throw;
+                rejected = true;
+            }
+            check(rejected == bool(predicate) && !journal.size());
+        }
+
         // Register a generated scalar broadcast, then drive two dispatches
         // through the paused capture, graphics planner and journal together.
-        using namespace runtime::live_profile;
         constexpr uint64_t scalar = base + 0x2800, dst = base + 0x3000;
         constexpr uint32_t value = 0x13579bdf, vcc = 106;
         constexpr std::array<uint32_t, 9> kernel{
@@ -773,7 +825,7 @@ int main() try {
             engine->read(base, bytes);
             return bytes;
         };
-        for (uint32_t example : {4u, 3u, 2u, 1u}) {
+        for (uint32_t example : {4u, 3u, 2u, 1u, 0u}) {
             const auto y = example == 2 ? 2u : 1u;
             std::array<uint32_t, 43> stream{
                 0xc0036300, uint32_t(sh), uint32_t(sh >> 32), 0x80000000, 6,
@@ -782,6 +834,7 @@ int main() try {
                 0xc0031500, 1, 1, 1, 0x41, 0xc0031500, 1, y, 1, 0x41,
                 0xc0021018, 7, 2, 0, 0xc004105c, 7, 2, 1, 13, 0,
                 0xc0064900, 0x528, 0x42000000, uint32_t(labels), uint32_t(labels >> 32), 77, 0, 0};
+            if (!example) stream[37] = immediate; // compute with no interrupt
             if (example == 4) {
                 std::rotate(stream.begin() + 20, stream.begin() + 25, stream.begin() + 35);
             } else if (example == 3) {
@@ -797,7 +850,7 @@ int main() try {
             auto expected = page_bytes();
             ScopedWriteSet writes(*engine, mappings, capture, desc);
             auto stage = [&] { return stage_scoped_graphics(capture, units, states, writes, [] { return tick; }); };
-            if (example != 1) {
+            if (example > 1) {
                 bool failed = false;
                 try { (void)stage(); }
                 catch (const std::runtime_error& e) {
@@ -808,7 +861,7 @@ int main() try {
             }
             const auto staged_frame = stage();
             check(staged_frame.handle == 7 && staged_frame.index == 2 && staged_frame.argument == 13 &&
-                  staged_frame.sync.interrupt && staged_frame.sync.releases == 1 && page_bytes() == expected);
+                  staged_frame.sync.interrupt == bool(example) && staged_frame.sync.releases == 1 && page_bytes() == expected);
             writes.commit();
             std::array<uint32_t, 64> filled;
             filled.fill(value);

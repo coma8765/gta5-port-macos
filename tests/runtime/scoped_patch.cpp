@@ -127,6 +127,48 @@ void child_draw() {
         check(actual.instances == result.instances && actual.shader == result.shader &&
               actual.user_config == result.user_config);
     }
+    auto execute = [&](const Words& packets) {
+        auto input = capture;
+        auto& bytes = input.resources.at(1).bytes;
+        bytes.resize(packets.size() * sizeof(W));
+        std::memcpy(bytes.data(), packets.data(), bytes.size());
+        input.commands.words[7] = 0x0f200000 | W(packets.size());
+        return scoped_noop_child(input, scoped_predicated_jump(input.commands.words), parent);
+    };
+    // Inherit topology and instance state. Omit event, UC and SH packets.
+    parent.user_config[0x242] = 4;
+    parent.instances = 2;
+    Words varied{0xc0031068, 3, 0, 0, 0,
+                 0xc0039f00, 0x4000, 0, 0x80000000, W(cx.size()/2),
+                 0xc0012d00, 6, 2, 0xc0002f00, 3, 0xc0012d00, 9, 2,
+                 0xc0011068, 2, 0};
+    const auto repeated = execute(varied);
+    check(repeated.instances == 3 && repeated.shader == parent.shader &&
+          repeated.user_config == parent.user_config && !repeated.context_pushed);
+    // Override the color ROP while the color mode remains disabled.
+    auto direct = varied;
+    direct.insert(direct.begin() + 10, {0xc0016900, 0x202, 0, 0xc0017900, 0x242, 17,
+                                        0xc0017600, 0x80, 456});
+    const auto changed = execute(direct);
+    check(changed.shader.at(0x80) == 456 && changed.user_config.at(0x242) == 17);
+    auto reject_body = [&](const Words& packets) {
+        try { (void)execute(packets); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("unproven_child_accepted");
+    };
+    for (auto reg : {0x2e5u, 0x2e6u}) {
+        auto streamout = varied;
+        streamout.insert(streamout.begin() + 10, {0xc0016900, reg, 1});
+        reject_body(streamout);
+    }
+    auto unbalanced = varied;
+    unbalanced.resize(unbalanced.size() - 3);
+    reject_body(unbalanced);
+    // Enabling depth for just the second draw must invalidate the proof,
+    // even if a later write restores the disabled state before the pop.
+    varied.insert(varied.begin() + 18, {0xc0016900, 0x200, 0x70});
+    varied.insert(varied.begin() + 15, {0xc0016900, 0x200, 0x72});
+    reject_body(varied);
     auto reject = [&](const gpu::SubmissionCapture& input, const ScopedChildState& inherited) {
         try { (void)scoped_noop_child(input, jump, inherited); }
         catch (const std::runtime_error&) { return; }
@@ -143,8 +185,8 @@ void child_draw() {
     mutate(1, 6, 1); // unknown NOP data
     mutate(1, 12, 0);
     mutate(1, 13, 12); // subrange of a larger table
-    mutate(1, 25, 2); // multiple instances
-    mutate(1, 27, 6);
+    mutate(1, 25, 0); // invalid instance count
+    mutate(1, 27, 0);
     mutate(1, 28, 0x22); // initiator modifier
     mutate(1, 30, 3);
     mutate(2, 1, 0x64); // copy
@@ -154,7 +196,8 @@ void child_draw() {
     mutate(2, 15, 101); // depth base
     mutate(2, 25, 1); // stencil high base
     mutate(3, 0, 8); // bound pixel shader
-    mutate(4, 1, 4);
+    mutate(3, 0, 0xc8); // incomplete primitive program pair
+    mutate(4, 1, UINT32_MAX);
     parent.context_pushed = true;
     reject(capture, parent);
     parent.context_pushed = false;
