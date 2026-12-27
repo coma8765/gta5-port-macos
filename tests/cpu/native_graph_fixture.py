@@ -134,6 +134,21 @@ PROGRAMS.append([(0, '85c9 741c ffc0 ffc0 ffc0 ffc0 eb32'),
                  (32, 'eb0e'), (48, 'eb0e'), (64, '8b1e 41ffe2')])
 
 
+# Derive a local frame from the checked RSP interval. An arbitrary store
+# can replace the saved RBP before POP. The two subsequent blocks must
+# bind their operands from that live value and share only the new proof.
+PROGRAMS.append([(0, '55 4889e5 4883ec08 48890424 eb12'),
+                 (32, '8945f8 488b45f8 4c8906 eb14'),
+                 (64, '4883c408 5d eb19'),
+                 (96, '8955f8 eb1b'), (128, '8b45f8 01f8 eb19')])
+
+
+# Both destinations need the freshly loaded frame. A failed bind must
+# publish the pending scalar and the CMP flags before retrying the store.
+PROGRAMS.append([(0, '488b2e c57a1007 39d0 7415 c57a1145f8 01f8 eb2c'),
+                 (32, 'c57a1145fc 29d0 eb17'), (64, '8b45f8 eb1b')])
+
+
 def program():
     image = bytearray([0xcc] * 8192)
     rows = []
@@ -188,7 +203,8 @@ def generate(folder):
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
-                 'accounted', 'accounted_granted', 'accounted_lazy_offset'):
+                 'accounted', 'accounted_granted', 'accounted_lazy_offset',
+                 'accounted_frame_lazy_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
         granted = name.endswith('granted')
@@ -196,7 +212,9 @@ def generate(folder):
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted))
+                                    edge_accounting=accounted, frame_offsets='frame' in name))
+        if ('frame_proof = proof +' in output) != ('frame' in name):
+            raise ValueError('incorrect frame derivation mode')
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
             raise ValueError('incorrect accounting mode in graph fixture')
         if accounted and ('--left;' in output or 'credit -=' not in output or 'visits +=' not in output):

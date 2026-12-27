@@ -7,14 +7,14 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 from graph_grants import bind_node
-from graph_offsets import plan
+from graph_offsets import from_stack, plan
 from native_graph import Block, Graph
 
 SP = '488b0424'
 BP = '488b4500'
 
 
-def build(*nodes, roots=(0,), weights=()):
+def build(*nodes, roots=(0,), weights=(), frames=False):
     def pc(k):
         return 0x100000 + 256*k
     blocks = {}
@@ -28,10 +28,50 @@ def build(*nodes, roots=(0,), weights=()):
     graph = Graph(roots, tuple(vertices))
     hits = Counter({(pc(u), pc(v)): n for u, v, n in weights})
     result = plan(graph, blocks, arm.fuse, hits) if hits else plan(graph, blocks, arm.fuse)
+    if frames:
+        frame = plan(graph, blocks, arm.fuse, hits, frame=True)
+        return result, frame, from_stack(graph, blocks, result, frame)
     return result, list(blocks.values())
 
 
 class GraphOffsetsTest(unittest.TestCase):
+    def test_frame_from_source_before_rebase(self):
+        # PUSH RBP, MOV RBP,RSP, replace RSP. Only the old proof is valid.
+        stack, frame, direct = build(('554889e54889c4', (1,)), (SP+BP, ()), frames=True)
+        self.assertFalse(stack.carry or frame.carry)
+        self.assertEqual(direct, {(0, 1): 0})
+        self.assertEqual(frame.ranges, {1: (0, 8)})
+        self.assertIn('frame_proof', frame.slots[1, 1])
+        self.assertFalse(frame.slots.keys() & stack.slots.keys())
+        # Crossing the admitted high end by one byte needs a fresh grant.
+        _, _, direct = build(('554889e5', (1,)), ('488b4501', ()), frames=True)
+        self.assertFalse(direct)
+
+    def test_restored_frames_do_not_inherit_authority(self):
+        for change in ('5d', '4088c5', '6689c5', '89c5', '488b2e', 'c5fa2ce8'):
+            with self.subTest(change=change):
+                _, frame, direct = build((BP+change+BP, (1,)), (BP, ()), frames=True)
+                self.assertFalse(frame.carry or direct)
+                self.assertEqual(set(frame.slots), {(0, 0), (1, 0)})
+
+    def test_frame_join_and_loop(self):
+        _, frame, _ = build((BP, (1, 2)), ('4883ed08', (3,)), ('4883ed10', (3,)),
+                            (BP, ()), roots=(0, 3), frames=True,
+                            weights=[(0, 1, 50), (0, 2, 50), (1, 3, 8), (2, 3, 9)])
+        # The incompatible arm has no use before its refresh.
+        self.assertEqual(frame.carry, {(0, 2), (2, 3)})
+        self.assertNotIn(1, frame.ranges)
+        self.assertEqual(frame.ranges[0], (-16, 24))
+        _, frame, _ = build((BP+'4883ed08', (1,)), (BP+'4883c508', (0,)), frames=True)
+        self.assertEqual(frame.carry, {(0, 1), (1, 0)})
+        self.assertEqual(frame.ranges, {0: (-8, 16), 1: (0, 16)})
+        _, frame, _ = build((BP+'4883ed08', (0,)), frames=True)
+        self.assertFalse(frame.carry)
+
+    def test_frames_need_offset_mode(self):
+        with self.assertRaisesRegex(ValueError, 'require graph offsets'):
+            list(arm.emit({}, [], set(), frame_offsets=True))
+
     def test_call_with_multiple_entries(self):
         p, _ = build(('e800000000', (1,)), ('c3', (2,)), (SP, ()), roots=(0, 1, 2))
         self.assertEqual(p.ranges, {0: (-8, 16), 1: (0, 16), 2: (-8, 16)})

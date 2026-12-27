@@ -595,6 +595,67 @@ void flag_paths() {
     }
 }
 
+void frame_paths() {
+    constexpr auto run = accounted_frame_lazy_offset;
+    auto loop = seed(0);
+    const auto carried = run(loop,{});
+    require(carried.probes == 2 && !carried.refreshes && !carried.misses &&
+            carried.blocks == 25 && carried.steps == 68, "frame proof was not carried through the loop");
+
+    auto s = seed(24);
+    s.r[6] = sp-8;
+    s.r[8] = data+4608;
+    const auto initial = s;
+    compare(run,initial,{});
+    const auto stats = run(s,{});
+    require(stats.probes == 2 && stats.refreshes == 1 && !stats.misses &&
+            stats.blocks == 5 && stats.steps == 17 && s.retired == 17 &&
+            s.r[4] == sp && s.r[5] == initial.r[8] && word(s,sp-8) == initial.r[8] &&
+            word(s,data+4600,4) == 0x12345678 && word(s,data+592,4) == word(initial,data+592,4) &&
+            s.r[0] == uint32_t(0x12345678 + initial.r[7]), "aliased frame restore");
+    for (Run cfg : {Run{.protect=true},Run{.fence=data+4600}}) {
+        s = initial;
+        compare(run,s,cfg);
+        const auto miss = run(s,cfg);
+        require(miss.probes == 2 && miss.refreshes == 1 && miss.misses == 1 &&
+                miss.blocks == 3 && miss.steps == 12 && s.blocks == 4 && s.retired == 12 &&
+                s.pc == initial.pc+96 && s.r[4] == sp && s.r[5] == initial.r[8] &&
+                word(s,data+4600,4) == word(initial,data+4600,4), "frame miss replayed prefix");
+    }
+    for (bool taken : {false,true}) {
+        auto entry = seed(25);
+        entry.r[7] = data+720;
+        put(entry,entry.r[6],data+4608);
+        if (taken) entry.r[0] = entry.r[2];
+        for (Run cfg : {Run{.protect=true},Run{.fence=data+4600}}) {
+            compare(run,entry,cfg);
+            s = entry;
+            const auto miss = run(s,cfg);
+            require(miss.misses == 1 && miss.blocks == 1 && s.retired == 4 &&
+                    s.pc == entry.pc+(taken ? 32 : 11) && s.modified == 0x100 &&
+                    s.lo[8][0] == word(entry,entry.r[7],4) && cleared(s,8) &&
+                    bool(s.flags & 0x40) == taken, "lost scalar or flags on frame miss");
+        }
+        for (unsigned b = 0; b <= 10; ++b) compare(run,entry,{.budget=b});
+        for (unsigned n = 1; n <= 4; ++n) compare(run,entry,{.cancel_at=n});
+    }
+    // Every partial overlap of the saved word must use the actual POP.
+    for (int delta = -8; delta <= 8; ++delta) {
+        for (uint64_t value : std::array<uint64_t,8>{
+                data+4, data+8, data+4102, data+8196, code+8, sp, 0, UINT64_MAX}) {
+            s = initial;
+            s.r[6] += delta;
+            s.r[8] = value;
+            for (unsigned b = 0; b <= 18; ++b) compare(run,s,{.budget=b});
+            for (unsigned n = 0; n <= 6; ++n) compare(run,s,{.cancel_at=n});
+            compare(run,s,{.protect=true});
+            compare(run,s,{.fence=data+4100});
+            compare(run,s,{.service=s.pc+64});
+            compare(run,s,{.stop=s.pc+96});
+        }
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -648,6 +709,8 @@ int main() try {
     exercise(accounted);
     exercise(accounted_granted);
     exercise(accounted_lazy_offset);
+    exercise(accounted_frame_lazy_offset);
+    frame_paths();
     accounting_paths();
     flag_paths();
     offset_paths();

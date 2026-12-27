@@ -378,6 +378,16 @@ A check obtains one writable, non-executable host allocation through the normal 
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
 
+### Carrying a frame range
+
+Add `--graph-frame-offsets` to `--graph-trace` and `--graph-offsets` for this offline experiment. Regenerate the private header before building the native dispatcher. The default generator keeps the original RSP policy.
+
+Each graph may carry a second checked range for operands relative to RBP. A prologue can derive the entire frame interval from its incoming RSP grant before the next block replaces that grant. Other entries bind the live RBP through the same checked writable stack path. Compatible edges preserve the frame only when the register adjustment and the destination interval agree exactly. A join can reuse one predecessor's grant and require a fresh one on another edge.
+
+A saved frame pointer can be overwritten through an alias. POP and memory loads still read the actual bytes. A restored RBP needs a fresh proof before subsequent blocks can use it. An unproved operand within the restoring block keeps its ordinary check. A failed frame probe resumes ordinary execution before the destination block, including any pending scalar and arithmetic flags. Read-only mappings can therefore still serve legal reads. No pointer outlives its graph invocation.
+
+With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
+
 ### Native data validation counts
 
 For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.

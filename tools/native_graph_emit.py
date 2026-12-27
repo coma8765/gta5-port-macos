@@ -37,7 +37,9 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False):
+         edge_accounting=False, frame_offsets=False):
+    if frame_offsets and offsets is None:
+        raise ValueError('frame offsets require graph offsets')
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -56,6 +58,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
     probes, slots = [], {}
     ranges, carry = {}, set()
+    frame, derived = None, {}
+    frame_misses = set()
     scalar = None
     if stack or offsets is not None:
         import graph_grants
@@ -67,6 +71,18 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 raise ValueError('select only one graph stack policy')
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
+            if frame_offsets:
+                frame = graph_offsets.plan(graph, blocks, fuse, offsets, frame=True)
+                if slots.keys() & frame.slots.keys():
+                    raise ValueError('conflicting graph stack proofs')
+                slots = {**slots, **frame.slots}
+                derived = graph_offsets.from_stack(graph, blocks, plan, frame)
+                # A separate miss label preserves the target's accounting,
+                # deferred flags and pending scalar before ordinary resume.
+                for u in (None, *range(len(nodes))):
+                    for v in (graph.roots if u is None else nodes[u].successors):
+                        if v in frame.ranges and (u, v) not in frame.carry and (u, v) not in derived:
+                            frame_misses.add(v)
             import graph_scalar
             scalar = graph_scalar.plan(graph, blocks, offsets)
     for key, expr in probes:
@@ -120,6 +136,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     refresh.intersection_update(ranges)
     if ranges:
         yield '  uint64_t anchor; uint8_t* proof;'
+    if frame and frame.ranges:
+        yield '  uint64_t frame_anchor; uint8_t* frame_proof;'
 
     def event(field):
         return f'm.offset_event<&Dispatcher::Links::offset_{field}>();'
@@ -142,6 +160,23 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             stmt = f'{event("reuses")} goto L{v};'
         else:
             stmt = f'goto P{v};'
+        if frame and v in frame.ranges:
+            if (u, v) in frame.carry:
+                setup = event('reuses')
+            elif (u, v) in derived:
+                # Bind before P can overwrite the predecessor's RSP grant.
+                off = derived[u, v]
+                setup = (f'{event("reuses")} frame_anchor = anchor + {literal(off)}; '
+                         f'frame_proof = proof + {off};')
+            else:
+                # Use the live value after all preceding guest writes and
+                # POPs. A failed speculative RW grant has no guest effect.
+                low, width = frame.ranges[v]
+                count = event('probes') + (event('refreshes') if u is not None else '')
+                setup = (f'{count} frame_anchor = regs[5] + {literal(low)}; '
+                         f'frame_proof = m.stack_ram<true, true>(frame_anchor, {width}); '
+                         f'if (!frame_proof) goto F{v};')
+            stmt = '{ ' + setup + ' ' + stmt + ' }'
         if distances and u is not None:
             # Shortest distances make both differences nonnegative. A full
             # retirement guarantees credit >= steps[u] + nodes[u].steps.
@@ -195,6 +230,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         if overwrite >= 0:
             resume = plan_flags.exit(k, resume)
             cancel = plan_flags.exit(k, cancel)
+        if k in frame_misses:
+            yield f'F{k}: {{ {event("misses")} {resume} }}'
         if k in refresh:
             low, width = ranges[k]
             yield f'P{k}:'
@@ -224,8 +261,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             # Accounting spans the whole graph. Deferred flags cover the
             # producer through the first overwrite on a selected successor.
             flag_range = j <= overwrite or (recipe and j >= len(seq)-2)
-            if (distances or flag_range) and body != lower(i)[0]:
-                policy = 'accounting' if distances else 'flag'
+            if (distances or flag_range or frame_offsets) and body != lower(i)[0]:
+                policy = 'accounting' if distances else 'flag' if flag_range else 'frame'
                 raise ValueError(f'noncanonical graph {policy} helper')
             refusal = f'return {save(literal(i.address), j, fault=True)}'
             if j <= overwrite:
