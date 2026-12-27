@@ -17,6 +17,11 @@ uint64_t ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
 
+void log_receipt(const WindowReceipt& receipt) {
+    std::fprintf(stderr,"WINDOW presented_seq=%u poll=%llu indexed_flip=%llu shared=%u\n",
+                 receipt.sequence, receipt.poll, receipt.indexed_flip, unsigned(receipt.shared));
+}
+
 struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     CAMetalLayer* layer = [CAMetalLayer layer];
     id<MTLCommandQueue> queue;
@@ -70,13 +75,13 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         auto owner = shared_from_this();
         dispatch_async(encoder, ^{
             @autoreleasepool {
-                if (!owner->encode(frame)) dispatch_semaphore_signal(owner->slots);
+                if (!owner->encode(frame,seq)) dispatch_semaphore_signal(owner->slots);
             }
         });
         enqueue_ns += ns() - begin;
     }
 
-    bool encode(const DisplayFrame& frame) {
+    bool encode(const DisplayFrame& frame, uint32_t seq) {
         const auto begin = ns();
         if (frame.blank ? (frame.buffer || frame.texture || frame.offset || frame.width || frame.height)
                         : (!frame.width || !frame.height || bool(frame.buffer) == bool(frame.texture))) {
@@ -121,8 +126,11 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         [render endEncoding];
         auto owner = shared_from_this();
         auto lease = frame.texture ? frame.texture : frame.buffer;
+        const auto receipt = WindowReceipt::for_texture(frame,seq);
         [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-            if (d.presentedTime > 0 && ++owner->shown == 1) {
+            const auto time = d.presentedTime;
+            if (receipt && receipt->presented(time)) log_receipt(*receipt);
+            if (time > 0 && ++owner->shown == 1) {
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                     std::fputs("WINDOW first_presented=1\n", stderr);
                 });
@@ -131,7 +139,9 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         [command addCompletedHandler:^(id<MTLCommandBuffer> c) {
             // ARC retains the Metal object, the lease also prevents pool reuse.
             (void)lease;
-            if (c.status != MTLCommandBufferStatusCompleted) ++owner->failed;
+            const bool success = c.status == MTLCommandBufferStatusCompleted;
+            if (receipt && receipt->completed(success)) log_receipt(*receipt);
+            if (!success) ++owner->failed;
             else {
                 ++owner->completed;
                 if (c.GPUEndTime > c.GPUStartTime) {

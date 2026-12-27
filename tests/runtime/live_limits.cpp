@@ -553,7 +553,41 @@ void gameplay_policies() {
     }
 }
 
+void window_receipts() {
+    using namespace ps5::runtime::live_profile;
+    DisplayFrame frame{};
+    frame.indexed_flip = 5;
+    frame.blank = true;
+    if (WindowReceipt::for_texture(frame,1)) throw std::logic_error("blank frame receipt");
+    frame.blank = false;
+    frame.buffer = std::make_shared<int>(1);
+    if (WindowReceipt::for_texture(frame,2)) throw std::logic_error("buffer frame receipt");
+    frame.texture = std::move(frame.buffer);
+    frame.indexed_flip = 0;
+    if (WindowReceipt::for_texture(frame,3)) throw std::logic_error("unsolicited texture receipt");
+    frame.indexed_flip = 6;
+    auto first = WindowReceipt::for_texture(frame,4);
+    frame.poll = 7;
+    frame.indexed_flip = 8;
+    frame.shared = true;
+    auto second = WindowReceipt::for_texture(frame,5);
+    if (!first || !second || frame.texture.use_count() != 1 ||
+        first->sequence != 4 || first->poll || first->indexed_flip != 6 || first->shared ||
+        second->sequence != 5 || second->poll != 7 || second->indexed_flip != 8 || !second->shared)
+        throw std::logic_error("receipt did not isolate frame metadata");
+    if (first->completed(true) || second->presented(1) ||
+        !first->presented(1) || !second->completed(true) ||
+        first->presented(1) || second->completed(true))
+        throw std::logic_error("presentation receipt order or duplication");
+    WindowReceipt failed(frame,6), dropped(frame,7), late_failure(frame,8), late_drop(frame,9);
+    if (failed.completed(false) || failed.presented(1) || dropped.presented(0) || dropped.completed(true) ||
+        late_failure.presented(1) || late_failure.completed(false) || late_drop.completed(true) ||
+        late_drop.presented(-1))
+        throw std::logic_error("failed or dropped frame receipt");
+}
+
 int main() {
+    window_receipts();
     gameplay_policies();
     gpu_selection();
     cpu_gpu_selection();

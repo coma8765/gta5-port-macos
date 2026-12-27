@@ -30,7 +30,36 @@ struct DisplayFrame {
     uint32_t width{}, height{};
     std::shared_ptr<const void> texture{};
     bool blank{};
+    // A nonzero indexed flip requests a receipt for this texture.
+    uint64_t poll{}, indexed_flip{};
+    bool shared{};
 };
+
+// The drawable and command buffer may finish in either order. Only the
+// second successful callback emits, without retaining the frame's lease.
+struct WindowReceipt {
+    const uint32_t sequence;
+    const uint64_t poll, indexed_flip;
+    const bool shared;
+
+    WindowReceipt(const DisplayFrame& frame, uint32_t seq)
+        : sequence(seq), poll(frame.poll), indexed_flip(frame.indexed_flip), shared(frame.shared) {}
+    static std::shared_ptr<WindowReceipt> for_texture(const DisplayFrame& frame, uint32_t seq) {
+        if (!frame.indexed_flip || !frame.texture || frame.buffer || frame.blank) return {};
+        return std::make_shared<WindowReceipt>(frame,seq);
+    }
+    bool presented(double time) { return arrive(time > 0 ? displayed : failed); }
+    bool completed(bool success) { return arrive(success ? rendered : failed); }
+
+private:
+    static constexpr unsigned displayed = 1, rendered = 2, failed = 4;
+    std::atomic<unsigned> flags{};
+    bool arrive(unsigned flag) {
+        const auto before = flags.fetch_or(flag);
+        return !(before & flag) && (before | flag) == (displayed | rendered);
+    }
+};
+
 struct Window {
     std::shared_ptr<macos::PadChannel> pad = std::make_shared<macos::PadChannel>();
     enum class Audio { muted, buffering, playing, unavailable };
