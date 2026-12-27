@@ -1,4 +1,5 @@
 #include "backing.hpp"
+#include "relocations.hpp"
 #include "init.hpp"
 
 #include <iostream>
@@ -72,6 +73,60 @@ static void init_tables() {
     rejects("init_table_read_denied");
 }
 
+static void relocated_slots(Plan plan) {
+    auto& image = plan.modules.emplace_back();
+    image.bias = 0x1000;
+    image.module.relocation_counts = {{1, 2}, {6, 3}, {7, 3}, {8, 1}};
+    plan.bindings.reserve(plan.bindings.size() + 2);
+    auto& relative = plan.bindings.emplace_back();
+    relative.target = 0x2000;
+    relative.type = 8;
+    relative.decision = BindingDecision::relative;
+    relative.addend = -8;
+    relative.value = image.bias - 8;
+    auto& deferred = plan.bindings.emplace_back();
+    deferred.target = 0x2008;
+    deferred.type = 7;
+    deferred.deferred = true;
+    deferred.decision = BindingDecision::deferred;
+
+    PreparedStartup startup;
+    std::map<uint64_t, uint64_t> slots;
+    for (const auto& b : plan.bindings) {
+        const auto value = b.deferred ? 0x71000000 : b.value;
+        slots.emplace(b.target, value);
+        if (b.type == 7) startup.targets.emplace(value, &b);
+    }
+    auto verify = [&] {
+        return verify_relocated_slots(plan, startup, [&](uint64_t target) { return slots.at(target); });
+    };
+    const auto counts = verify();
+    if (counts.relative != 1 || counts.eager != 5 || counts.lazy != 3 || counts.deferred != 1)
+        throw std::runtime_error("wrong relocation counts");
+    auto rejects = [&](std::string_view reason) {
+        try {
+            verify();
+        } catch (const std::runtime_error& error) {
+            if (error.what() == reason) return;
+            throw;
+        }
+        throw std::runtime_error("invalid relocation accepted");
+    };
+    ++image.module.relocation_counts.at(8);
+    rejects("unexpected_binding_set");
+    --image.module.relocation_counts.at(8);
+    deferred.decision = BindingDecision::bound;
+    rejects("invalid_deferred_call");
+    deferred.decision = BindingDecision::deferred;
+    slots.at(deferred.target) = 0x70000001;
+    rejects("invalid_plt_trap");
+    slots.at(deferred.target) = 0x71000000;
+    ++slots.at(0x2000);
+    rejects("incorrect_relocation");
+    ++relative.value;
+    rejects("invalid_relative_binding");
+}
+
 int main() try {
     init_tables();
     Module lib;
@@ -143,6 +198,7 @@ int main() try {
     for (const auto& b : plan.bindings)
         if (b.type == 7) startup.targets.emplace(b.value, &b);
     verify_eager_backing(plan, startup);
+    relocated_slots(plan);
 
     auto rejects = [&](std::string_view expected) {
         try {

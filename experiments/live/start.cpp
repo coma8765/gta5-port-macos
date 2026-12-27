@@ -12,6 +12,7 @@
 #include "services/atexit.hpp"
 #include "services/vorbis.hpp"
 #include "backing.hpp"
+#include "relocations.hpp"
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
@@ -210,21 +211,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool control = through >= Through::control;
     const bool voices = through >= Through::voices;
     const bool progression = through == Through::launch && bool(prep.limits.continue_submission);
-    const unsigned extra = progression + pad + initial + opened + info + copy + module + query + create +
-                           sampler + sampler_create + rack_info + voice + control + run +
-                           std::ranges::count_if(adapters, [&](const Adapter& a) {
-                               return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free &&
-                                      (prep.limits.dynamic_agc ||
-                                       (a.nid != wait_safe_nid && a.nid != services::srand_nid));
-                           });
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
-    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression,
-                                                         prep.limits.headless_audio || bool(prep.limits.audio_sink)));
+    const auto options = profile(through, prep.limits.dynamic_agc, progression,
+                                 prep.limits.headless_audio || bool(prep.limits.audio_sink));
+    auto plan = plan_typed(result.module, reader, options);
     constexpr std::array optional_progression_imports{
         std::pair{swprintf_trap, services::swprintf_binding},
         std::pair{wcscpy_trap, services::wcscpy_binding},
@@ -235,7 +230,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         std::pair{headless_audio_imports[2].second, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
         std::pair{headless_audio_imports[3].second, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
     };
-    unsigned optional_progression_bindings{};
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -243,7 +237,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         result.reason = blockers.front();
         return;
     }
-    require(plan.stateless_dependencies.size() == 17, "incomplete_dependency_set");
+    require(plan.stateless_dependencies.size() == options.native_dependencies.size(), "incomplete_dependency_set");
     auto prefix = verify_native_prefix(plan, file);
     require(plan.modules.size() == 1 && plan.initialization == std::vector{result.module},
             "unexpected_initializer");
@@ -319,9 +313,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             require(!startup.targets.contains(trap + 1) &&
                     services::progression_binding(*entry->second, trap, i), "unexpected_progression_import");
             engine->write(trap + 1, std::array<uint8_t, 1>{0xc3});
-            optional_progression_bindings += std::ranges::count_if(plan.bindings, [&](const auto& b) {
-                return services::progression_binding(b, trap, i);
-            });
         }
         for (const auto& [trap, matches] : optional_progression_imports) {
             const auto entry = startup.targets.find(trap);
@@ -329,34 +320,19 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             require(!startup.targets.contains(trap + 1) && matches(*entry->second, trap),
                     "unexpected_optional_progression_import");
             engine->write(trap + 1, std::array<uint8_t, 1>{0xc3});
-            optional_progression_bindings += std::ranges::count_if(plan.bindings, [&](const auto& binding) {
-                return matches(binding, trap);
-            });
         }
     }
-    for (const auto& b : plan.bindings) {
+    const auto counts = verify_relocated_slots(plan, startup, [&](uint64_t target) {
         prep.check();
         std::array<uint8_t, 8> bytes;
-        require(engine->memory().read(b.target, bytes) == cpu::CopyResult::ok, "slot_read_denied");
-        auto value = std::bit_cast<uint64_t>(bytes);
-        if (!b.deferred) require(value == b.value, "incorrect_relocation");
-        if (b.type == 7) {
-            ++report.lazy;
-            report.deferred += b.deferred;
-            require(startup.targets.contains(value) && startup.targets.at(value) == &b,
-                    "invalid_plt_trap");
-        } else if (b.type == 8) ++report.relative;
-        else {
-            require((b.type == 1 || b.type == 6) && b.selected && !b.deferred &&
-                    b.decision == BindingDecision::bound && b.value == b.selected->address, "invalid_eager_binding");
-            ++report.eager;
-        }
-    }
-    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra -
-                                       optional_progression_bindings;
-    require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
-            report.deferred == expected_deferred &&
-            startup.targets.at(first)->target == prefix.slot,
+        require(engine->memory().read(target, bytes) == cpu::CopyResult::ok, "slot_read_denied");
+        return std::bit_cast<uint64_t>(bytes);
+    });
+    report.relative = counts.relative;
+    report.eager = counts.eager;
+    report.lazy = counts.lazy;
+    report.deferred = counts.deferred;
+    require(startup.targets.contains(first) && startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
     engine->map(callbacks, page, 5);
