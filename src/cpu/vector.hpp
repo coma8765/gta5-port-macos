@@ -336,13 +336,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool float_xor = map == 1 && wide && !pp && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
     const bool aligned_integer_move = map == 1 && wide && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
-    const bool aligned_move = aligned_integer_move ||
+    const bool aligned_xmm_load = map == 1 && !wide && !pp && opcode == 0x28 && !direct;
+    const bool aligned_move = aligned_integer_move || aligned_xmm_load ||
         (map == 1 && wide && pp == 0 && (opcode == 0x28 || opcode == 0x29));
     const bool move = aligned_move || (map == 1 &&
         (((pp == 0 || (wide && pp == 1)) && (opcode == 0x10 || opcode == 0x11)) ||
          (pp == 2 && (opcode == 0x6f || opcode == 0x7f))));
     // Unicorn can leave the old YMM high half after a VEX.128 load.
-    const bool checked_move = move && (wide || (sib && pp == 2) ||
+    const bool checked_move = move && (wide || aligned_xmm_load || (sib && pp == 2) ||
                                        (!direct && !pp && opcode == 0x10));
     const bool permute32 = map == 2 && pp == 1 && !w && wide && (opcode == 0x16 || opcode == 0x36);
     // Immediate VPERMQ and VPERMPD rearrange identical 64-bit lanes.
@@ -733,7 +734,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto* d = op.data() + prefix + 2 + sib;
         if (displacement == 1) address += static_cast<int8_t>(*d);
         if (displacement == 4) address += std::bit_cast<int32_t>(std::array{d[0], d[1], d[2], d[3]});
-        if (aligned_move && address % 32)
+        if (aligned_move && address % length)
             return {0, address, aligned_integer_move ? "unaligned_vmovdqa" : "unaligned_vmovaps"};
         if (mask_move) {
             Vector mask{};

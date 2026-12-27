@@ -579,7 +579,8 @@ private:
             // the reserved vvvv=1111, L=0 memory encoding. VMOVLPS (pp=0)
             // still needs the checked store in vector_step.
             if (op[2] == 0x13 && (op[1] & 0x7f) == 0x79 && op[3] < 0xc0) return true;
-            if (op[2] == 0x10 && (op[1] & 7) == 0 && op[3] < 0xc0) return false;
+            // VEX.128 VMOVUPS and VMOVAPS memory loads clear YMM[255:128].
+            if ((op[2] == 0x10 || op[2] == 0x28) && (op[1] & 7) == 0 && op[3] < 0xc0) return false;
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
                 if (pp >= 2) return op[3] < 0xc0 || (op[1] & 4);

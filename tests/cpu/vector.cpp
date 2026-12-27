@@ -548,6 +548,32 @@ void aligned_xmm_load(bool guarded) {
     Ymm vex{};
     std::copy_n(input.begin(),16,vex.begin());
     check(read(*cpu,data+96) == vex,"VMOVAPS must clear upper YMM");
+
+    // VEX3 load to a high register at the final aligned XMM of the page.
+    auto high = program({
+        0xc5,0x7c,0x10,0x07,      // vmovups ymm8, [rdi]
+        0xc4,0x61,0x78,0x28,0x02, // vmovaps xmm8, [rdx]
+        0xc5,0x7c,0x11,0x47,32,   // vmovups [rdi+32], ymm8
+        0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*high);
+    high->write(data,sentinel);
+    constexpr auto end = data+page;
+    high->write(end-16,std::span(input).first(16));
+    auto start = [&](uint64_t from) { return high->create({.rip=code,.rdi=data,.rdx=from}); };
+    const auto tid = start(end-16);
+    const auto step = run(*high,tid,2);
+    check(step.reason == Reason::budget && step.state.rip == code+9 &&
+          run(*high,tid).reason == Reason::service && read(*high,data+32) == vex,
+          "VMOVAPS high register, exact width or resume");
+    for (auto address : {end-17,end}) {
+        high->write(data+32,sentinel);
+        const auto fault = run(*high,start(address));
+        check(fault.reason == Reason::fault && fault.state.rip == code+4 &&
+              fault.fault_address == address && read(*high,data+32) == sentinel &&
+              fault.detail == (address == end ? "read_unmapped" : "unaligned_vmovaps"),
+              "VMOVAPS XMM load fault");
+    }
 }
 
 void displacements() {
@@ -4298,6 +4324,7 @@ void unsupported() {
     invalid({0xc4, 0xe2, 0x71, 0x31, 0x02, 0xcc}); // VPMOVZXBD reserved vvvv
     invalid({0xc4, 0xe2, 0x75, 0x31, 0xc0, 0xcc}); // VPMOVZXBD YMM reserved vvvv
     invalid({0xc5, 0xf6, 0x6f, 0x02, 0xcc});       // VMOVDQU reserved vvvv
+    invalid({0xc5, 0xf0, 0x28, 0x02, 0xcc});       // VMOVAPS XMM load reserved vvvv
     invalid({0xc5, 0xf5, 0x6f, 0xc2, 0xcc});       // VMOVDQA load reserved vvvv
     invalid({0xc5, 0xf5, 0x7f, 0xc2, 0xcc});       // VMOVDQA store reserved vvvv
     invalid({0xc5, 0xf1, 0x6e, 0x02, 0xcc});       // VMOVD m32 reserved vvvv
