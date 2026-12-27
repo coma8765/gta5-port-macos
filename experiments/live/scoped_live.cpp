@@ -1,6 +1,7 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
 #include "scoped_validation.hpp"
+#include "scoped_compare_progress.hpp"
 #include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
 #include "scoped_submit.hpp"
@@ -439,6 +440,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("checkpoint_trigger_passed");
     }
     auto* const validation = progress.validation.get();
+    auto comparisons = ScopedCompareProgress::open();
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
@@ -1357,6 +1359,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
         if (validation) validation->returned(value);
+        if (comparisons) comparisons->observe(progress.indexed_flips + progress.chain_flips, thread,
+                                              progress.caller, nid, regs, value);
         schedule.wake();
         if (thread != main_thread) ++progress.worker_calls;
         if (!init_trap && !progress.calls) initialized = true;
