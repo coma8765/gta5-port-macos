@@ -474,7 +474,11 @@ after a new delivery starts another six-minute interval for the session
 and its shader request wait. The export worker keeps its own request limit
 and idle timeout. Once the requested poll is reached, later flips cannot
 renew the interval. Flips without a new delivery never extend it.
-The default neutral controller retains the original limit. Compare the
+Interactive windows and scripted pad captures credit time spent on
+synchronous shader export and replay only after the submission retires.
+This credit is capped at 24 minutes per six-minute interval. It cannot
+revive a deadline, reset CPU dispatch limits or extend a stalled export.
+Checkpoint saves and the default neutral controller retain the original limit. Compare the
 two captures visually for an actual selection change. A successful write alone cannot establish that the menu reacted.
 
 ### Interactive indexed presentation

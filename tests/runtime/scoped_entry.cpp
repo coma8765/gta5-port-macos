@@ -275,6 +275,70 @@ void scoped_flip_deadline() {
     check(budget.after_flip(options,false,5,last,flip+3min) == last, "capture exceeded poll budget");
 }
 
+void scoped_retirement_deadline() {
+    using namespace std::chrono_literals;
+    using Time = ScopedFlipDeadline::Time;
+    const auto start = Time{} + 1h;
+    const auto limit = start + 6min;
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        Checkpoints options;
+        options.varied_capture = (mask & 1) ? "output" : nullptr;
+        options.pad_stdin = (mask & 2) != 0;
+        options.capture_after_pad_poll = (mask & 4) ? 2 : 0;
+        ScopedFlipDeadline budget;
+        check(budget.after_retirement(options, false, limit, start + 1min, 375ms) ==
+                  (mask == 7 ? limit + 375ms : limit), "wrong scripted retirement eligibility");
+    }
+
+    for (bool interactive : {false, true}) {
+        ScopedFlipDeadline budget;
+        Checkpoints options;
+        if (!interactive) {
+            options.varied_capture = "output";
+            options.pad_stdin = true;
+            options.capture_after_pad_poll = 2;
+        }
+        options.save = "state";
+        check(budget.after_retirement(options, interactive, limit, start, 1min) == limit,
+              "checkpoint gained retirement credit");
+        options.save = nullptr;
+        for (auto now : {limit, limit + 1s})
+            check(budget.after_retirement(options, interactive, limit, now, 1min) == limit,
+                  "retirement revived expired interval");
+        for (auto pause : {0s, -1s})
+            check(budget.after_retirement(options, interactive, limit, start, pause) == limit,
+                  "nonpositive pause changed deadline");
+
+        auto current = limit;
+        for (int i = 1; i <= 5; ++i) {
+            current = budget.after_retirement(options, interactive, current, start + i * 5min, 5min);
+            check(current == limit + (i == 5 ? 24min : i * 5min), "wrong cumulative pause credit");
+        }
+        const auto flip = start + 26min;
+        if (!interactive) {
+            check(budget.after_flip(options, false, 0, current, flip) == current &&
+                  budget.after_retirement(options, false, current, flip, 1s) == current,
+                  "undelivered poll reset retirement budget");
+        }
+        const auto renewed = budget.after_flip(options, interactive, interactive ? 0 : 1, current, flip);
+        check(renewed == flip + 6min, "presentation failed to renew interval");
+        const auto capped = budget.after_retirement(options, interactive, renewed, flip + 1s, 30min);
+        check(capped == renewed + 24min, "renewed interval missing fresh retirement cap");
+        if (!interactive) {
+            check(budget.after_flip(options, false, 1, capped, flip + 2s) == capped &&
+                  budget.after_retirement(options, false, capped, flip + 2s, 1s) == capped,
+                  "duplicate poll reset retirement budget");
+            const auto last = budget.after_flip(options, false, 2, capped, capped - 1min);
+            check(last == capped + 5min, "second delivery failed to renew interval");
+            const auto final_cap = budget.after_retirement(options, false, last, capped, 24min);
+            check(final_cap == last + 24min &&
+                  budget.after_flip(options, false, 3, final_cap, final_cap - 1min) == final_cap &&
+                  budget.after_retirement(options, false, final_cap, final_cap - 1min, 1s) == final_cap,
+                  "poll beyond capture target reset retirement budget");
+        }
+    }
+}
+
 void scoped_flip_interval() {
     using Clock = std::chrono::steady_clock;
     constexpr uint64_t pc = 0x100000;
@@ -298,6 +362,9 @@ void scoped_flip_interval() {
     check(!session.ticks() && session.current_deadline() == deadline + std::chrono::minutes(1),
           "interactive flip did not update deadline");
     next(pc + 2);
+    session.account_scoped_host_pause(deadline + std::chrono::minutes(2));
+    check(session.current_deadline() == deadline + std::chrono::minutes(2) && session.ticks() == 1,
+          "host credit changed dispatch budget or failed to extend deadline");
     const auto stop = session.dispatch(traps);
     check(stop.exit.reason == cpu::Reason::cancelled && stop.exit.detail == "dispatch_limit" &&
           stop.exit.state.rip == pc + 3 && session.ticks() == 1, "unrenewed flip interval exceeded budget");
@@ -681,6 +748,7 @@ int main() try {
     varied_capture_options();
     restored_display_options();
     scoped_flip_deadline();
+    scoped_retirement_deadline();
     scoped_flip_interval();
     scoped_defaults();
     const auto objects = backing();

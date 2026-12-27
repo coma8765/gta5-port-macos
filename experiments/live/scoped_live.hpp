@@ -1,5 +1,6 @@
 #pragma once
 #include "services/pad.hpp"
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -130,6 +131,22 @@ public:
     using Time = std::chrono::steady_clock::time_point;
     static constexpr auto interval = std::chrono::minutes(6);
 
+private:
+    Time::duration credited{};
+public:
+    // Only finished, retired host work can return time to this interval.
+    // Even a stream of export-only submissions has a finite wall limit.
+    Time after_retirement(const Checkpoints& options, bool interactive, Time current,
+                          Time now, Time::duration pause) {
+        const bool scripted = options.pad_stdin && options.varied_capture && options.capture_after_pad_poll;
+        if (options.save || !(interactive || scripted) || now >= current || pause <= Time::duration::zero())
+            return current;
+        const auto credit = std::min(pause,4*interval-credited);
+        if (current > Time::max()-credit) return current;
+        credited += credit;
+        return current + credit;
+    }
+
     Time after_flip(const Checkpoints& options, bool interactive, uint64_t poll,
                     Time current, Time now) {
         if (now >= current || options.save) return current;
@@ -140,6 +157,7 @@ public:
                 last_poll >= options.capture_after_pad_poll) return current;
             last_poll = poll;
         } else if (!interactive) return current;
+        credited = {};
         return now + interval;
     }
 };

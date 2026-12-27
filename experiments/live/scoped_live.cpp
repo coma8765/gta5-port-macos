@@ -744,7 +744,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (!deferred) {
                     ++progress.retired_submissions;
                     if (!compute) history.retire();
-                    if (requests) progress.retired_exports_this_run = requests->completed;
+                    if (requests) {
+                        progress.retired_exports_this_run = requests->completed;
+                        const auto pause = requests->take_pause();
+                        if (pause > std::chrono::nanoseconds::zero()) {
+                            requests->deadline = flip_deadline.after_retirement(options,window && !window->closed,
+                                session.current_deadline(),std::chrono::steady_clock::now(),pause);
+                            session.account_scoped_host_pause(requests->deadline);
+                        }
+                    }
                     if (progress.stream) progress.stream->retire();
                     // A texture alone cannot authorize presentation. Both execution
                     // paths have now committed guest writes and retired the flip.

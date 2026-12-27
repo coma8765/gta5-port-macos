@@ -382,6 +382,10 @@ public:
     // flips. A caller without an interactive budget retains the deadline.
     // The checkpoint stores this interval's ticks. Lifetime call and event
     // counts belong to the scoped dispatcher and continue monotonically.
+    // Host-only shader work does not retire a flip or reset CPU ticks.
+    void account_scoped_host_pause(std::chrono::steady_clock::time_point next) {
+        if (next > deadline) deadline = next;
+    }
     void begin_scoped_flip_interval() { elapsed = 0; }
     void begin_scoped_flip_interval(std::chrono::steady_clock::time_point next_deadline) {
         begin_scoped_flip_interval();

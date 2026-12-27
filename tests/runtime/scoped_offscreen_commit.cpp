@@ -98,6 +98,7 @@ void replay_clock() {
     }
     check(failed && renders == 3 && samples == 3 && guest.read(time) == 12*hz);
     check(requests.completed == 0 && deferrals == 1);
+    check(requests.take_pause() == 5s && requests.take_pause() == 0s);
 }
 }
 

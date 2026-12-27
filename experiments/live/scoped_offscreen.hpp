@@ -14,6 +14,7 @@
 #include "scoped_chain_commit.hpp"
 
 #include <cstdio>
+#include <utility>
 #include <filesystem>
 #include <functional>
 #include <string_view>
@@ -87,7 +88,11 @@ struct ScopedShaderRequests {
     using Time = services::Counter::Time;
     std::function<void(Time,Time)> defer_counter_waits{};
 
+    Time::duration pending_pause{};
+    Time::duration take_pause() { return std::exchange(pending_pause,Time::duration{}); }
+
     void exclude_pause(Time begin, Time end) {
+        if (end > begin) pending_pause += end-begin;
         guest_counter.exclude_host_pause(begin,end);
         if (defer_counter_waits) defer_counter_waits(begin,end);
     }
