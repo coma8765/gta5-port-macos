@@ -474,6 +474,13 @@ Use `--shader-store ABS_DIR --shader-requests NEW_ABS_DIR` with
 must already exist. The runtime creates the private request directory.
 Start one worker in a second shell with the same two absolute paths.
 
+Use a fresh shader store after changing the compiler or shader request
+adapter. The indexed identity covers the captured commands and resources.
+An older pack can match that identity even if the adapter previously omitted
+a fragment input. For example, a layered color lookup table needs the
+rasterized slice in the fragment ancillary input. Regenerate those packs
+and restore a checkpoint from before the affected draw to verify the change.
+
 The scoped guest performance counter excludes the interval from publishing
 a new compiler input through successful export while all guest threads are
 paused. Checkpoints preserve the adjusted counter origin. Existing packs
