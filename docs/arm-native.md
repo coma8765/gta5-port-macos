@@ -316,6 +316,22 @@ Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty re
 
 With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Keep `PS5_EXPERIMENT_ARM_NATIVE=1` for the replay. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
 
+Add `--graph-lazy-flags` to `--graph-trace` for an experimental private
+header. This works with either stack policy. It changes only graph bodies.
+An adjacent conditional branch can compare masked integer operands or test
+a result directly when at least one local successor overwrites all arithmetic
+flags before using them. Supported producers are CMP, TEST, ADD, SUB, AND,
+OR and XOR. Unsupported conditions, partial writes and unknown instructions
+keep the ordinary flag calculation.
+
+The graph captures operands before updating an aliased destination. It
+reconstructs flags on the other branch if needed and on a budget cut,
+cancellation, failed stack proof or instruction fault up to and including
+the overwrite. Mixed joins distinguish the incoming calculation from an
+ordinary entry. A successful overwrite discards it. Keep the trace and
+profile fixed when comparing headers. Block entries alone cannot establish
+that an overwrite succeeded or that the experiment reduced CPU time.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing
