@@ -278,6 +278,33 @@ static void retirement_exit(bool fail) {
 }
 
 #ifdef PS5_ARM_WORKER_SHADOW
+// Inject disagreement in isolated copies only. No fault hooks in the engine.
+static void coherence() {
+    arm_native::WorkerBank checked{};
+    checked.gpr[4] = 16;
+    checked.ymm[15][3] = 1;
+    uint64_t low[16][2]{}, high[16][2]{};
+    high[15][1] = 1;
+    low[0][0] = 1;   // live dirty
+    high[1][1] = 2;  // not live
+    arm_native::WorkerShadowStats stats;
+    auto observe = [&](uint64_t rsp) { stats.check_pending(checked, rsp, 0x8005, 1, low, high); };
+    observe(16);
+    require(!stats.mismatches && stats.clean_vectors == 2, "wrong live-vector mask");
+    observe(8);
+    require(stats.mismatches == 1 && stats.rsp_mismatches == 1 && !stats.vector_mismatches,
+            "missed duplicate RSP");
+    high[15][1] ^= 1;
+    observe(16);
+    require(stats.mismatches == 2 && stats.vector_mismatches == 1, "missed high YMM");
+    low[2][0] ^= 1;
+    low[2][1] ^= 1;
+    observe(8);
+    require(stats.pending_checks == 4 && stats.clean_vectors == 8 && stats.mismatches == 3 &&
+            stats.rsp_mismatches == 2 && stats.vector_mismatches == 3,
+            "wrong per-observation or per-vector count");
+}
+
 static void shadow(bool enabled) {
     setenv("PS5_EXPERIMENT_ARM_WORKER_SHADOW", enabled ? "1" : "0", 1);
     setenv("PS5_FEX_LAZY_STATE", "1", 1);
@@ -305,11 +332,17 @@ static void shadow(bool enabled) {
     require(result.reason==Reason::service && result.state.rax==9 && result.state.rsp==data+8 &&
             result.state.fs==data+4096 && result.trap_pc==trap,"bad child export");
     require(stats().pending==unsigned(enabled),"pending GPR capture");
+    require(stats().pending_checks == unsigned(enabled) && stats().clean_vectors == 16*unsigned(enabled),
+            "initial live bank");
     // Change XMM0 while the lazy bank still owns the registers. A zero
     // budget republishes the shadow before switching forces a real spill.
     cpu->set_double_result(child,-3.25);
     require(cpu->run(child,0,limit).reason==Reason::budget && !stats().resumes &&
             stats().pending==2*unsigned(enabled),"dirty lazy vector capture");
+    // The owner write broke snapshot continuity. The zero-budget entry and
+    // return must still check RSP and the remaining 15 clean vector slots.
+    require(stats().pending_checks == 3*unsigned(enabled) && stats().clean_vectors == 46*unsigned(enabled) &&
+            !stats().rsp_mismatches && !stats().vector_mismatches, "pending after owner write");
     require(cpu->run(owner,64,limit).reason==Reason::service,"main dispatch");
     require(cpu->run(child,64,limit).trap_pc==trap+1 && cpu->double_arg(child,0)==-3.25,
             "worker restore");
@@ -344,6 +377,7 @@ int main() try {
     require(!arm_native_active(*unicorn()), "non-native execution leakage");
     require(!arm_native_service_timing(*unicorn()), "non-native timing leakage");
 #ifdef PS5_ARM_WORKER_SHADOW
+    coherence();
     shadow(false);
     shadow(true);
 #endif
