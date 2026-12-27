@@ -5,7 +5,6 @@
 #include "services/libc_binding.hpp"
 
 #include <algorithm>
-#include <functional>
 #include <span>
 #include <array>
 #include <bit>
@@ -694,12 +693,10 @@ public:
     }
 
     static constexpr uint32_t grain = 256;
-    using AudioSink = std::function<void(std::span<const int16_t>)>;
-    void set_audio_sink(AudioSink sink) { audio_sink_ = std::move(sink); }
 
-    // Render on the guest thread. The host sink must consume or copy this
-    // 48 kHz interleaved stereo grain before returning.
-    void render_audio(cpu::GuestMemory& memory, const DirectMemory& direct) {
+    // Produce one interleaved stereo grain on the guest thread. Only the
+    // host cursor advances here, independently of guest render calls.
+    std::array<int16_t, grain * 2> render_audio(cpu::GuestMemory& memory, const DirectMemory& direct) {
         std::array<float, grain * 2> mix{};
         const auto* rack = lookup_rack(sampler_handle);
         for (size_t i = 0; rack && i < rack->voices; ++i) {
@@ -715,16 +712,13 @@ public:
             sample.host_q14 += uint64_t(step) * grain;
             if (sample.looping) sample.host_q14 %= uint64_t(sample.block_frames) << 14;
         }
-        if (audio_sink_) {
-            std::array<int16_t, grain * 2> output;
-            for (size_t i = 0; i < output.size(); ++i)
-                output[i] = static_cast<int16_t>(std::lround(std::clamp(mix[i], -32768.f, 32767.f)));
-            audio_sink_(output);
-        }
+        std::array<int16_t, grain * 2> output;
+        for (size_t i = 0; i < output.size(); ++i)
+            output[i] = static_cast<int16_t>(std::lround(std::clamp(mix[i], -32768.f, 32767.f)));
+        return output;
     }
 
 private:
-    AudioSink audio_sink_;
     struct PanWork { std::array<float, 8> angles; float unit; uint32_t speakers; };
     static_assert(sizeof(PanWork) == 40);
     static size_t pan_layout(uint64_t speakers) {

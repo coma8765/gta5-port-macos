@@ -213,7 +213,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool registration = through >= Through::callbacks;
     const auto options = provider_catalog({
         .through = through, .dynamic_agc = prep.limits.dynamic_agc, .progression = progression,
-        .headless_audio = prep.limits.headless_audio || bool(prep.limits.audio_sink)});
+        .headless_audio = prep.limits.audio_enabled()});
     auto plan = plan_typed(result.module, reader, options);
     constexpr std::array optional_progression_imports{
         std::pair{swprintf_trap, services::swprintf_binding},

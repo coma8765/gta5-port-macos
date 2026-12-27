@@ -26,7 +26,6 @@
 #include "scoped_chain_draw.hpp"
 #include "scoped_chain_sync.hpp"
 #include "scoped_readback.hpp"
-#include "services/scoped_ngs2.hpp"
 #include "scoped_indexed.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_queue.hpp"
@@ -1407,9 +1406,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = modules.supports(regs.rdi) ? modules.load(regs.rdi) : np.load(regs.rdi);
                     break;
                 }
-            } else if (b.required.module == "libSceNgs2.prx")
-                value = services::scoped_ngs2(ngs2, modules.loaded(0x0b), b, pc, engine.memory(), regs,
-                    mappings, nid == services::ngs2_pan_init_nid ? engine.scalar_args(thread)[0] : 0);
+            } else if (const auto* sound = registry.audio(pc))
+                value = sound->invoke(ngs2, modules.loaded(0x0b), engine.memory(), regs,
+                    mappings, sound->service == Service::pan_init ? engine.scalar_args(thread)[0] : 0);
             else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
             else throw std::runtime_error("unsupported_scoped_service");

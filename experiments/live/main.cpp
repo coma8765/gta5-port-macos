@@ -590,8 +590,9 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     if (window && !limits.headless_audio) {
         audio.emplace(*window);
         if (audio->ready()) {
-            limits.audio_room = [&] { return audio->room(); };
-            limits.audio_sink = [&](std::span<const int16_t> pcm) { audio->submit(pcm); };
+            limits.audio_sink = {
+                .room = [&] { return audio->room(); },
+                .submit = [&](std::span<const int16_t> pcm) { audio->submit(pcm); }};
         } else limits.headless_audio = true;
     }
     auto report = ps5::runtime::live(argv[1], mode, limits);

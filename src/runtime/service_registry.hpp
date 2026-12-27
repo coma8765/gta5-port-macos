@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/audio_provider.hpp"
 #include "services/compare.hpp"
 #include "services/counter.hpp"
 #include "services/format.hpp"
@@ -37,6 +38,8 @@ class ServiceRegistry {
     };
     struct Handler { Op op; size_t index{}; };
     std::map<uint64_t, Handler> handlers;
+    // Stateful audio calls must never participate in independent call reordering.
+    std::map<uint64_t, const AudioCall*> audio_calls;
     std::variant<std::monostate, services::Random, services::Counter,
                  services::SystemStatus, services::GameIntent> pending;
 public:
@@ -45,6 +48,10 @@ public:
         : random(r), counter(c), system(s), intent(i) {
         for (const auto& [pc, binding] : targets) {
             if (!binding) continue;
+            if (binding->required.module == "libSceNgs2.prx") {
+                if (auto call = AudioCall::resolve(*binding, pc)) audio_calls.emplace(pc, call);
+                continue;
+            }
             if (auto handler = resolve(*binding, pc)) handlers.emplace(pc, *handler);
         }
     }
@@ -57,6 +64,11 @@ public:
                 services::resolved_function_binding(b, pc, entry.module, entry.nid))
                 return Handler{entry.op};
         return {};
+    }
+
+    const AudioCall* audio(uint64_t pc) const {
+        const auto it = audio_calls.find(pc);
+        return it == audio_calls.end() ? nullptr : it->second;
     }
 
     bool contains(uint64_t pc) const { return handlers.contains(pc); }

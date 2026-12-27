@@ -621,8 +621,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             const bool clockless = (option == "1" || (option == "all" && deadline == Clock::time_point::max())) &&
                                    cpu::arm_native_active(engine);
             session.set_frame_budget(slice.dispatches, slice.timeout, limits.extended_cpu_after_submission, clockless);
-            if (limits.headless_audio) session.enable_headless_audio();
-            else if (limits.audio_sink) session.bind_audio(limits.audio_sink);
+            if (limits.audio_enabled()) session.enable_headless_audio();
             session.stop_after_dcb_return = limits.stop_after_submission_return;
             const auto* requested = std::getenv("PS5_EXPERIMENT_ARM_SHARE_INPUTS");
             const bool share_inputs = requested && std::string_view(requested) == "1" &&
@@ -631,8 +630,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 // Capture, display ownership and queue reuse cannot pass the
                 // preceding submission, even with disjoint guest accesses.
                 engine.finish_gpu_writes();
-                if (!limits.headless_audio && limits.audio_sink && limits.audio_room)
-                    session.pump_audio(limits.audio_room());
+                if (!limits.headless_audio) session.pump_audio(limits.audio_sink);
                 if (limits.profile_live_cpu) {
                     engine.profile_frame(sequence);
 #ifdef PS5_ARM_PROFILE_AFTER
