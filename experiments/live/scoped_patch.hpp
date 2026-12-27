@@ -77,6 +77,23 @@ inline uint64_t scoped_patch_dma_src(cpu::Engine& engine, const cpu::Registers& 
     return patch_detail::dma(engine, args, 2);
 }
 
+inline uint64_t scoped_patch_write(cpu::Engine& engine, const cpu::Registers& args) {
+    const auto words = patch_detail::read<4>(engine, args.rdi);
+    const auto count = (words[0] >> 16) & 0x3fffu;
+    // Match append_write_data's DCB encoding. The count includes two address
+    // words and at least one payload word. Only the address pair is replaced.
+    constexpr uint32_t destination = (1u << 30) | (15u << 8);
+    constexpr uint32_t confirm = 1u << 20;
+    constexpr uint32_t allowed = destination | (1u << 16) | confirm | (3u << 25);
+    if ((words[0] & 0xc000ffffu) != 0xc0003700u || count < 3 ||
+        (words[1] & ~allowed) || (!(words[1] & destination) && (words[1] & confirm)) ||
+        !engine.gpu_readable(args.rdi, (count + 2) * 4))
+        throw std::runtime_error("invalid_agc_write_packet");
+    if (args.rsi % 4)
+        throw std::runtime_error("invalid_agc_patch_label");
+    return patch_detail::store(engine, args.rdi + 8, args.rsi);
+}
+
 inline uint64_t scoped_patch_wait(cpu::Engine& engine, const cpu::Registers& args) {
     const auto tag = patch_detail::read<4>(engine, args.rdi)[2] & 0xffff0000u;
     auto patch = [&]<size_t N>(const std::array<uint32_t, N>& p) {

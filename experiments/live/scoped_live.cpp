@@ -1217,6 +1217,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     ++progress.release_packets;
                 } else if (pc == user_trap + 206 && nid == scratch_wait_nid)
                     value = scoped_wait_reg_mem(engine, regs, stack);
+                else if (pc == user_trap + 208 && nid == patch_write_nid)
+                    value = scoped_patch_write(engine, regs);
                 else if (pc == user_trap + 210 && nid == patch_wait_nid)
                     value = scoped_patch_wait(engine, regs);
                 else if (pc == user_trap + 212 && nid == patch_release_nid)
