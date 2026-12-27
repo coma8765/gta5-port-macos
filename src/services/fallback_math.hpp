@@ -1,5 +1,6 @@
 #pragma once
 #include "services/scalar_math.hpp"
+#include <optional>
 
 namespace ps5::services {
 // NIDs from ps5rs 6122a08e libc.txt. AnyPS5 7251c7a8 libc/src/Math.cpp
@@ -27,8 +28,48 @@ inline float scoped_inverse_trig(std::string_view nid, float x, uint32_t& error)
     return nid == asinf_nid ? std::asin(x) : std::acos(x);
 }
 
+// AnyPS5 7251c7a8 Math.cpp:2723-2825. Only infinity sets EDOM.
+// Model x - x directly to retain the guest NaN payload on ARM.
+inline float scoped_trig(float x, uint32_t& error, auto finite) {
+    const auto bits = std::bit_cast<uint32_t>(x);
+    const auto magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return std::bit_cast<float>(bits | 0x00400000u);
+    if (magnitude == 0x7f800000u) {
+        error = 33;
+        return std::bit_cast<float>(0xffc00000u);
+    }
+    const float result = finite(x);
+    if (!std::isfinite(result)) throw std::runtime_error("unsupported_float_math_result");
+    return result;
+}
+
+// Math.cpp:4119-4228. atan2f(y,x) gives the first NaN precedence.
+// Infinities have defined angles and signed zero follows the first operand.
+inline float scoped_atan(float y, std::optional<float> x = {}) {
+    // Rounded single-precision reference angles. Some host libms return
+    // the preceding float for atan(infinity) or atan2(finite,-infinity).
+    constexpr uint32_t half_pi = 0x3fc90fdbu, pi = 0x40490fdbu;
+    constexpr uint32_t quarter_pi = 0x3f490fdbu, three_quarters = 0x4016cbe4u;
+    constexpr uint32_t infinity = 0x7f800000u;
+    const auto first = std::bit_cast<uint32_t>(y);
+    const auto ay = first & 0x7fffffffu;
+    auto angle = [first](uint32_t bits) { return std::bit_cast<float>(bits | (first & 0x80000000u)); };
+    if (ay > infinity) return std::bit_cast<float>(first | 0x00400000u);
+    if (!x || std::bit_cast<uint32_t>(*x) == 0x3f800000u)
+        return ay >= 0x4c800000u ? angle(half_pi) : std::atan(y);
+    const auto second = std::bit_cast<uint32_t>(*x);
+    const auto ax = second & 0x7fffffffu;
+    if (ax > infinity) return std::bit_cast<float>(second | 0x00400000u);
+    if (ax == infinity && ay == infinity) return angle(second >> 31 ? three_quarters : quarter_pi);
+    if (!ay || ax == infinity) return angle(second >> 31 ? pi : 0);
+    if (!ax || ay == infinity) return angle(half_pi);
+    return std::atan2(y, *x);
+}
+
 inline float fallback_math(std::string_view nid, float x, uint32_t* error = nullptr) {
     if (error && nid == fallback_math_nids[4]) return scoped_inverse_trig(nid, x, *error);
+    if (error && nid == fallback_math_nids[5])
+        return scoped_trig(x, *error, [](float value) { return std::tan(value); });
     if (nid == fallback_math_nids[0] || nid == fallback_math_nids[1]) {
         // AnyPS5 7251c7a8 Math.cpp LogfMsun/Log9Reduce and FloatingPoint.cpp
         // _Feraise. Both classify signed inputs before checking for NaNs.
