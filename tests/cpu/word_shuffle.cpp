@@ -78,6 +78,36 @@ struct Cases {
         probe({0xc5, uint8_t(vex ^ 8), 0x70, 0xc0, 0x1b}, {}, {}, {}, width, false, true);
     }
 
+    void blend(bool wide) {
+        const unsigned width = wide ? 32 : 16;
+        const uint8_t vex = wide ? 0x7d : 0x79;
+        const Words left{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+        const Words right{-1,-2,-3,-4,-5,-6,-7,-8,-9,-10,-11,-12,-13,-14,-15,-16};
+        const auto a = std::bit_cast<Bytes>(left), b = std::bit_cast<Bytes>(right);
+        for (uint8_t mask : {0xaa, 0x81, 0x42, 0, 255}) {
+            Words expected{};
+            for (unsigned i = 0; i < width/2; ++i)
+                expected[i] = mask & (1u << (i%8)) ? right[i] : left[i];
+            const auto result = std::bit_cast<Bytes>(expected);
+            // Destination aliases the first operand. Source ends at a guard page.
+            probe({0x48,0x8d,0x9e,0,0xff,0xff,0xff,  // lea rbx, [rsi-256]
+                   0xc4,0xe3,vex,0x0e,0x83,0,1,0,0,mask}, a,b,result,width);
+            // Alias the second operand instead, with WIG=1.
+            probe({0xc5,0xfe,0x6f,0x0e,  // vmovdqu ymm1, [rsi]
+                   0xc4,0xe3,uint8_t(vex ^ 0x88),0x0e,0xc0,mask}, b,a,result,32);
+            // Even an all-zero mask must read the full vector.
+            probe({0xc4,0x83,uint8_t(vex | 0x80),0x0e,0x44,0x48,0xf8,mask}, a,b,{},width,true);
+        }
+        if (wide) {
+            const Words result{-2,2,-4,4,-6,6,-8,8,-10,10,-12,12,-14,14,-16,16};
+            probe({0xc5,0xfe,0x6f,0x0e,             // vmovdqu ymm1, [rsi]
+                   0xc5,0xf5,0x72,0xd1,0x10,        // vpsrld ymm1, ymm1, 16
+                   0xc4,0xe3,0x75,0x0e,0xc8,0xaa,   // vpblendw ymm1, ymm1, ymm0, 0xaa
+                   0xc4,0xe3,0x7d,0x0e,0xc1,0x55},  // vpblendw ymm0, ymm0, ymm1, 0x55
+                  a,b,std::bit_cast<Bytes>(result),32);
+        }
+    }
+
     void pack(bool wide) {
         const uint8_t vex = wide ? 0xfd : 0xf9;
         const Dwords left{1,-2,32768,-32769,5,6,7,8}, right{-9,10,11,12,13,-14,-15,16};
@@ -109,6 +139,7 @@ int main(int argc, char** argv) try {
         cases.shuffle(wide, false);
         cases.shuffle(wide, true);
         cases.pack(wide);
+        cases.blend(wide);
     }
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
