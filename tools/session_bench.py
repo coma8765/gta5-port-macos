@@ -184,6 +184,7 @@ def main():
     parser.add_argument("b", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--wait", type=int, default=0, help="seconds to wait for an exclusive host lock")
     parser.add_argument("--baseline", type=Path, help="earlier results.json")
     args = parser.parse_args()
     if args.runs < 2 or not full_revision(args.revision):
@@ -191,8 +192,8 @@ def main():
     build = args.build.resolve()
     binary = build / "ps5_live"
     sources = [args.a.resolve(strict=True), args.b.resolve(strict=True)]
-    args.output.mkdir(mode=0o700)
-    with bench.host_lock() as lease:
+    with bench.host_lock(wait=args.wait) as lease:
+        args.output.mkdir(mode=0o700)
         conditions = context(build, sources)
         if conditions["inputs"][0] == conditions["inputs"][1]:
             raise ValueError("two different inputs required")

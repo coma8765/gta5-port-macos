@@ -34,7 +34,8 @@ python3 -B tools/session_bench.py "$TRIAL_BUILD" "$TRIAL_COMMIT" \
   "$A" "$B" "$PRIVATE/trial" --baseline "$PRIVATE/base/results.json"
 ```
 
-The driver holds the shared benchmark system's exclusive lock. It checks
+The driver holds the shared benchmark system's exclusive lock. Use
+`--wait N` to wait up to N seconds for the lock. The driver checks
 for other runners before launch and samples process load every five seconds.
 Brief overlaps and other workloads can escape detection. Inspect the load
 and thermal records before drawing conclusions. Coordinate an idle window
