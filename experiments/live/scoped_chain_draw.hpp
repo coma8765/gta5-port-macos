@@ -309,7 +309,8 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         auto read = [&](uint64_t at, size_t bytes) {
             return state.read(address, at, bytes, guest);
         };
-        stage_chain_effect(cx, sh, uc, vs, ps, read, surface, [&](bool clear) { return image.writable(clear); });
+        stage_chain_effect(cx, sh, uc, vs, ps, read, surface,
+            [&](bool clear) { return image.writable(clear); }, journal);
     }
     state.last_target = address;
 }

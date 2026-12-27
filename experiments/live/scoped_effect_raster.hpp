@@ -2,6 +2,7 @@
 #include "scoped_effect_vertex.hpp"
 #include "scoped_effect_pixel.hpp"
 #include "scoped_texel.hpp"
+#include "scoped_write_set.hpp"
 #include "../gpu/realtime_surface_write.hpp"
 #include <algorithm>
 #include <map>
@@ -13,7 +14,7 @@ namespace ps5::runtime::live_profile::scoped_detail {
 // color and a depth plane varying along Y only.
 inline void raster_effect_to(const std::array<ScopedEffectVertex,3>& vertices, const EffectPixel& pixel,
         const std::map<uint32_t,uint32_t>& cx, auto&& input, gpu::TiledSurface surface,
-        auto&& writable) {
+        auto&& writable, const ScopedWriteSet* journal = nullptr) {
     auto require = [](bool valid) {
         if (!valid) throw std::runtime_error("unsupported_scoped_effect_raster");
     };
@@ -43,6 +44,7 @@ inline void raster_effect_to(const std::array<ScopedEffectVertex,3>& vertices, c
     // Keep an owning result alive when the input provider copies. The
     // chain provider instead lends the preceding draw's staged pixels.
     decltype(input(uint64_t{}, size_t{})) texture{};
+    bool transparent_blend = false;
     if (pixel.textured) {
         // Identity normalized UVs and matching geometry place every sample
         // at a texel center, also for linear filtering. Swizzle is identical.
@@ -51,6 +53,7 @@ inline void raster_effect_to(const std::array<ScopedEffectVertex,3>& vertices, c
                 image.address != surface.address);
         texture = input(image.address, image.size);
         require(texture.size() == image.size);
+        transparent_blend = blend && journal && journal->is_zero_capture(image.address, texture);
     }
     // The program packs color with V_CVT_PKRTZ_F16_F32 before blending.
     // Values outside the normalized range are not supported by this path.
@@ -67,6 +70,10 @@ inline void raster_effect_to(const std::array<ScopedEffectVertex,3>& vertices, c
         factor[i] = color[i] * pixel.factor[i];
         solid[i] = texel_unorm8(std::bit_cast<uint32_t>(export_channel(factor[i])));
     }
+    // With validated finite factors and premultiplied ADD, transparent
+    // black yields 0 + dst * 1 for every covered channel. Preserve any
+    // deferred destination. Both surfaces still undergo commit checks.
+    if (transparent_blend) return;
     const auto& offsets = gpu::realtime_detail::tile_offsets<4,128>();
     const auto pitch = (surface.width + 127) / 128;
     auto covered = [&](uint32_t y) {

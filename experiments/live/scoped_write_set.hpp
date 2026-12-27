@@ -310,6 +310,13 @@ public:
         closed = false;
         return result;
     }
+    // A prior pass may have replaced an initially zero image. Only accept
+    // the exact immutable span still borrowed from this complete capture.
+    bool is_zero_capture(uint64_t address, std::span<const uint8_t> source) const {
+        const auto it = captured.find(address);
+        return it != captured.end() && !it->second.data && source.size() == it->second.bytes &&
+               source.data() == zero_surface(source.size()).data();
+    }
     // Retain command, alias, and budget checks even when publication is
     // redundant. An empty owned output is legal only for this exact case.
     void stage_unchanged_zero(uint64_t address) {
