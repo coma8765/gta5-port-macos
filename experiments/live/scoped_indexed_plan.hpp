@@ -237,8 +237,8 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
 
 // Merge work and synchronization by packet offset, including batches
 // without a flip. Callbacks stage private results. Only the caller commits.
-inline void stage_scoped_ordered(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
-                                 auto&& clock_ticks, auto&& execute) {
+inline void stage_scoped_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
+                              auto&& clock_ticks, auto&& execute, auto&& render) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("invalid_scoped_operation_order");
     };
@@ -287,15 +287,36 @@ inline void stage_scoped_ordered(const ScopedIndexedPlan& plan, ScopedWriteSet& 
         work(plan.offscreen_dispatch);
     }
     auto draws = std::span(plan.draws);
-    for (const auto dispatch : plan.dispatches) {
-        while (!draws.empty() && draws.front() < dispatch) {
-            work(draws.front());
-            draws = draws.subspan(1);
+    // Only coalesce consecutive draws with no intervening effect or launch.
+    // Finish each run before evaluating the next timestamp or dependency.
+    auto render_before = [&](size_t limit) {
+        while (!draws.empty() && draws.front() < limit) {
+            before(draws.front());
+            const auto end = effects.empty() ? limit : std::min(limit, effects.front().offset);
+            size_t count = 0;
+            while (count < draws.size() && draws[count] < end) {
+                require(draws[count] >= next);
+                next = draws[count++] + 1;
+            }
+            render(draws.first(count));
+            draws = draws.subspan(count);
         }
+    };
+    for (const auto dispatch : plan.dispatches) {
+        require(dispatch < gpu::max_submission_words);
+        render_before(dispatch);
         work(dispatch);
     }
-    for (const auto draw : draws) work(draw);
+    render_before(gpu::max_submission_words);
+    require(draws.empty());
     before(gpu::max_submission_words);
     require(effects.empty());
+}
+
+inline void stage_scoped_ordered(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
+                                 auto&& clock_ticks, auto&& execute) {
+    stage_scoped_runs(plan, writes, clock_ticks, execute, [&](auto draws) {
+        for (auto offset : draws) execute(offset);
+    });
 }
 }

@@ -1,5 +1,8 @@
 #pragma once
 #include "color_batch.hpp"
+#include "ordered_runs.hpp"
+
+#include <memory>
 
 namespace ps5::gpu::metal {
 // Providers retain validated resources and lend uniforms only until draw
@@ -96,42 +99,101 @@ public:
     }
 };
 
-// Render validated layers with an independently checked base pass. Submit
-// overlays only after the caller accepts that pass. Retained stream storage
-// and the target are local to this invocation, even for a shared queue.
-template<class Draw>
-std::vector<uint8_t> render_color_layers(id<MTLCommandQueue> queue, MTLPixelFormat format,
-                                        unsigned width, unsigned height, std::span<const Draw> draws,
-                                        auto&& encode, auto&& check_base) {
-    if (draws.empty()) throw std::runtime_error("missing_color_layer");
-    auto target = color_texture(queue.device, format, width, height, MTLTextureUsageRenderTarget);
-    if (!target) throw std::runtime_error("batch_texture");
+// A single attachment can span multiple synchronous runs separated by
+// compute or synchronization. Never resume a failed or retired submission.
+class OrderedColorLayers {
+    id<MTLCommandQueue> queue;
+    id<MTLTexture> target;
     ColorStreams streams;
-    auto submit = [&](std::span<const Draw> group, MTLLoadAction load) {
-        @autoreleasepool {
-            OrderedPasses batch([queue commandBuffer], streams);
-            if (!batch.commands) throw std::runtime_error("batch_commands");
-            batch.execute(group.size(), [&](size_t i) {
-                @autoreleasepool {
-                    encode(batch, target, group[i], load);
-                    return 0;
+    std::vector<uint8_t> base;
+    enum { empty, ready, closed } state = empty;
+
+public:
+    OrderedColorLayers(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned width, unsigned height)
+        : queue(q), target(color_texture(q.device, format, width, height, MTLTextureUsageRenderTarget)) {
+        if (!target) throw std::runtime_error("batch_texture");
+    }
+    OrderedColorLayers(const OrderedColorLayers&) = delete;
+
+    template<class Draw>
+    void append(std::span<const Draw> draws, auto&& encode, auto&& check_base) {
+        if (state == closed || draws.empty()) throw std::runtime_error("invalid_color_layers");
+        const bool first = state == empty;
+        state = closed;
+        auto submit = [&](std::span<const Draw> group, MTLLoadAction load) {
+            @autoreleasepool {
+                OrderedPasses batch([queue commandBuffer], streams);
+                if (!batch.commands) throw std::runtime_error("batch_commands");
+                batch.execute(group.size(), [&](size_t i) {
+                    @autoreleasepool {
+                        encode(batch, target, group[i], load);
+                        return 0;
+                    }
+                });
+                if (!complete(batch.commands)) throw std::runtime_error("batch_execution");
+            }
+        };
+        if (first) {
+            submit(draws.first(1), MTLLoadActionClear);
+            base = read_color8(target);
+            check_base(base);
+            draws = draws.subspan(1);
+        }
+        if (!draws.empty()) std::vector<uint8_t>().swap(base);
+        while (!draws.empty()) {
+            const auto count = std::min<size_t>(32, draws.size());
+            submit(draws.first(count), MTLLoadActionLoad);
+            draws = draws.subspan(count);
+        }
+        state = ready;
+    }
+
+    std::vector<uint8_t> finish() {
+        if (state != ready) throw std::runtime_error("missing_color_layer");
+        state = closed;
+        if (!base.empty()) return std::move(base);
+        return read_color8(target);
+    }
+};
+
+// Keep the Metal objects and the cursor behind a C++ interface. Providers
+// supply only validated bindings, an encoder and a base coverage check.
+template<class Draw, class Encode, class Check>
+std::unique_ptr<OrderedRuns> prepare_color_runs(id<MTLCommandQueue> queue, MTLPixelFormat format,
+        unsigned width, unsigned height, std::span<const Draw> draws, Encode encode, Check check) {
+    struct Runs final : OrderedRuns {
+        OrderedColorLayers layers;
+        std::span<const Draw> remaining;
+        Encode encode;
+        Check check;
+
+        Runs(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned w, unsigned h,
+             std::span<const Draw> draws, Encode encode, Check check)
+            : layers(q, format, w, h), remaining(draws), encode(encode), check(check) {}
+
+        void append(size_t count) override {
+            if (!count || count > remaining.size()) throw std::runtime_error("invalid_color_run");
+            @autoreleasepool {
+                @try {
+                    layers.append(remaining.first(count), encode, check);
+                    remaining = remaining.subspan(count);
+                } @catch (NSException*) {
+                    throw std::runtime_error("ordered_metal_exception");
                 }
-            });
-            if (!complete(batch.commands)) throw std::runtime_error("batch_execution");
+            }
+        }
+
+        std::vector<uint8_t> finish() override {
+            if (!remaining.empty()) throw std::runtime_error("incomplete_color_runs");
+            @autoreleasepool {
+                @try {
+                    return layers.finish();
+                } @catch (NSException*) {
+                    throw std::runtime_error("ordered_metal_exception");
+                }
+            }
         }
     };
-    submit(draws.first(1), MTLLoadActionClear);
-    {
-        auto pixels = read_color8(target);
-        check_base(pixels);
-        if (draws.size() == 1) return pixels;
-    }
-    draws = draws.subspan(1);
-    while (!draws.empty()) {
-        const auto count = std::min<size_t>(32, draws.size());
-        submit(draws.first(count), MTLLoadActionLoad);
-        draws = draws.subspan(count);
-    }
-    return read_color8(target);
+    return std::make_unique<Runs>(queue, format, width, height, draws, encode, check);
 }
 }

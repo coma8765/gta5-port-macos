@@ -8,6 +8,7 @@
 #import <Metal/Metal.h>
 
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 
 namespace ps5::gpu {
@@ -274,14 +275,14 @@ struct Pipeline : metal::ColorQueue {
 };
 }
 
-std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
-                                          std::span<const ScopedIndexedDraw> draws) {
+std::unique_ptr<metal::OrderedRuns> prepare_indexed_runs(uint32_t width, uint32_t height,
+                                                        std::span<const ScopedIndexedDraw> draws) {
     validate(width, height, draws);
     @autoreleasepool {
         @try {
             static const Pipeline pipeline;
-            return metal::render_color_layers(pipeline.queue, MTLPixelFormatBGRA8Unorm,
-                width, height, draws, pipeline, [](std::span<const uint8_t> pixels) {
+            return metal::prepare_color_runs(pipeline.queue, MTLPixelFormatBGRA8Unorm,
+                width, height, draws, std::cref(pipeline), [](std::span<const uint8_t> pixels) {
                     for (size_t a = 3; a < pixels.size(); a += 4)
                         require(pixels[a] == 255, "incomplete_indexed_coverage");
                 });

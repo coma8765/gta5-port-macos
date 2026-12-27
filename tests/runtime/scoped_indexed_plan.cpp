@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include "scoped_chain_draw.hpp"
+#include "ordered_color.hpp"
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -493,6 +494,50 @@ int main() try {
         fails("scoped_write_input_alias", [&] { stage_scoped_feedback_copy(alias, {image, dst}); });
         pristine();
     }
+    // Two adjacent draws, a timestamp, a draw, compute and a final draw.
+    // A failed second run must leave no guest output and never retry.
+    for (bool reject_run : {true, false}) {
+        struct Layers final : gpu::metal::OrderedRuns {
+            std::string& trace;
+            bool reject;
+            Layers(std::string& trace, bool reject) : trace(trace), reject(reject) {}
+            void append(size_t n) override {
+                trace += std::to_string(n);
+                if (reject && n == 1) throw std::runtime_error("rejected_layer");
+            }
+            std::vector<uint8_t> finish() override {
+                trace += 'F';
+                return std::vector<uint8_t>(8, 0x27);
+            }
+        };
+        ScopedIndexedPlan mixed{.handle=1, .dispatches={32}, .draws={1,7,24,40},
+            .effects={{SyncStep::release,14,8,label,0,UINT64_MAX,true}}};
+        std::string trace;
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        const auto surface = gpu::rgba_tiles(image,2,1);
+        engine->write(image,block);
+        auto stage = [&] {
+            const auto result = stage_ordered_color(mixed, journal, surface,
+                [&] { trace += 'T'; return uint64_t{11}; },
+                [&](size_t at) { check(at == 32); trace += 'C'; },
+                [&] { trace += 'P'; return std::make_unique<Layers>(trace,reject_run); },
+                [&] { trace += 'M'; });
+            check(result == std::vector<uint8_t>(8,0x27));
+        };
+        if (reject_run) {
+            fails("rejected_layer",stage);
+            check(trace == "P2T1");
+        } else {
+            stage();
+            check(trace == "P2T1C1FM" && snapshot() == expected);
+            journal.commit();
+            engine->write(base,expected);
+        }
+        std::vector<uint8_t> actual(tile);
+        engine->read(image,actual);
+        check(actual.front() == (reject_run ? 0xa5 : 0x27) && actual.back() == 0xa5);
+        engine->write(image,std::vector<uint8_t>(tile));
+    }
     // Forward a draw result to compute and then to both display draws.
     // The false conditional jump adds no work. Scratch stores and timestamps
     // must be interleaved with the callbacks, even without a display.
@@ -508,10 +553,11 @@ int main() try {
         std::vector<uint8_t> data(tile);
         auto linear = std::vector<uint8_t>(block.begin(), block.end());
         linear.back() ^= 1; // Pixel (127,127) ends at byte 0xf0ff in the tiled image.
-        stage_scoped_ordered(ordered, journal, [&] {
+        auto clock = [&] {
             check(display && executed.size() == 2);
             return uint64_t{11};
-        }, [&](size_t offset) {
+        };
+        auto execute = [&](size_t offset) {
             executed.push_back(offset);
             if (offset == ordered.offscreen_draw) {
                 check(journal.size() == 0);
@@ -525,7 +571,18 @@ int main() try {
                 journal.read_ordered_image(image + tile, data);
                 check(data.front() == 0xa5 && data[0xf0ff] == 0xa4 && data.back() == 0xa5);
             }
-        });
+        };
+        if (display) {
+            stage_scoped_runs(ordered, journal, clock, execute, [&](auto offsets) {
+                for (auto offset : offsets) execute(offset);
+            });
+        } else {
+            auto unavailable = []() -> std::unique_ptr<gpu::metal::OrderedRuns> {
+                throw std::runtime_error("unexpected_display_renderer");
+            };
+            check(stage_ordered_color(ordered, journal, {}, clock, execute, unavailable,
+                                      [] { check(false); }).empty());
+        }
         std::vector<size_t> wanted{ordered.offscreen_draw, ordered.offscreen_dispatch};
         wanted.insert(wanted.end(), ordered.draws.begin(), ordered.draws.end());
         check(executed == wanted && journal.size() == (display ? 9 : 4) && snapshot() == expected);
