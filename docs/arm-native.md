@@ -642,6 +642,46 @@ required. The threshold counts describe this diagnostic only. Per-dispatch
 and per-handler clock reads and logging affect the result. Repeat performance
 measurements with the option off.
 
+To measure the upper CPU bound with fewer clock reads, use the same native
+host timing build with `PS5_FEX_TIMING=0` and
+`PS5_EXPERIMENT_ARM_OUTER_UPPER=1`. Leave both the boundary option and
+`PS5_SERVICE_PROFILE` off. Detailed service timing and boundary timing
+require per-quantum timestamps. Legacy service profiling adds per-call
+clocks. All three conflict with this mode. Select the matching checker explicitly.
+
+```sh
+python3 -IB tools/arm_outer_clock.py "$PRIVATE/stderr.log" --first "$FIRST" --last "$LAST" --rows --upper-only
+```
+
+`ARM_UPPER` counts dispatches, quanta, retries and checked requests without
+clocking each dispatch or quantum. The timer still separates handler bodies,
+capture, publication and wait. Everything else from session start, including
+dispatch and transitions, stays in `runtime_ns`. Adding the launch prefix
+gives `cpu_upper_ns`. The same return boundaries, final drain and verified
+device deduction apply. `RT_FRAME` marks `cpu_timing` as `upper_only` and
+omits `unicorn_us`. There is no lower estimate in this mode. Use the ordinary
+mode for tooling that requires per-quantum time. Compare both modes on the
+same signed executable before attributing a timing difference to profiling.
+
+To subdivide `dispatch` and `other`, leave the upper-only option off. Set
+`PS5_EXPERIMENT_ARM_OUTER_BOUNDARIES=1` and pass `--boundaries` to the
+checker. This reuses the same timestamps and requires an `ARM_BOUNDARIES`
+row per frame. Start the log at launch and run through the terminal drain.
+The checker verifies both partitions on every frame before filtering.
+
+* Dispatch entry ends at the first engine quantum. Exit begins after the
+  last quantum. The `ret_` fields cover dispatches requesting a checked
+  service return, including refusals. `retry` covers gaps between quanta.
+* `to_scalar`, `to_dynamic` and `to_handler` span dispatch exit to scalar,
+  dynamic and remaining callback entries respectively. `from_handler` spans
+  callback exit to dispatch entry. `resume_gap` spans a checked request's
+  dispatch exit to the next dispatch. Only adjacent boundaries qualify.
+  Interrupted and unmatched intervals remain in the respective `rest` fields.
+* `fast` counts actual checked returns and must agree with `RT_FRAME`.
+  `fast_ns` is a subset of `engine_ns` excluding nested publications.
+  Never add it to engine time. None of these intervals establishes how much
+  work can safely be removed. The diagnostic adds bookkeeping and logging.
+
 ### Sampled non-stack window replay
 
 Use a separate Release evaluation directory with the usual checked FEX and

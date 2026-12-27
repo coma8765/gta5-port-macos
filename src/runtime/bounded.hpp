@@ -158,7 +158,8 @@ DynamicFrameMetadata route_dynamic_frame_metadata(const gpu::SubmissionCapture&,
 struct LiveCpuTiming {
     // Present from the second submission onward. Excludes consumer work.
     std::optional<uint64_t> guest_and_services_us;
-    uint64_t unicorn_us{};
+    // Absent when the owner measures only the inclusive runtime bound.
+    std::optional<uint64_t> unicorn_us;
     unsigned dispatches{};
     unsigned fast_service_returns{};
     uint64_t capture_us{}, snapshot_us{}, provenance_us{}, geometry_us{}, first_draw_us{};

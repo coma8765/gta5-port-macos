@@ -296,7 +296,8 @@ void ThreadWaits::sleep_on_queue(const Event& e, uint64_t caller) {
 Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
                         ServiceIndex* index) {
 #ifdef PS5_ARM_OUTER_CLOCK
-    OuterClock::Scope dispatch_scope(OuterClock::dispatch);
+    OuterClock::Scope dispatch_scope(OuterClock::dispatch, checked_return
+        ? OuterClock::Kind::checked : OuterClock::Kind::regular);
 #endif
     if (index && !allowed.empty()) throw std::invalid_argument("multiple_service_allowlists");
     using cpu::Reason;
@@ -329,7 +330,7 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
             const auto finished = Clock::now();
             *measured_engine_time += finished - started;
 #ifdef PS5_ARM_OUTER_CLOCK
-            engine_scope.finish(OuterClock::ns(finished));
+            engine_scope.finish(OuterClock::ns(finished), fast.has_value());
 #endif
         }
         last_state = exit.state;

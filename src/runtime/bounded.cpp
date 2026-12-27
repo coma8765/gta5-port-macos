@@ -616,7 +616,20 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         const auto* host_timing = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING");
         const bool measure_outer = live_progression && limits.profile_live_cpu && host_timing &&
             std::string_view(host_timing) == "1" && cpu::arm_native_active(engine);
-        OuterClock outer(measure_outer, measure_outer ? OuterClock::ns(Clock::now()) : 0);
+        const auto* boundaries = measure_outer ? std::getenv("PS5_EXPERIMENT_ARM_OUTER_BOUNDARIES") : nullptr;
+        const auto* upper = measure_outer ? std::getenv("PS5_EXPERIMENT_ARM_OUTER_UPPER") : nullptr;
+        const bool upper_only = upper && std::string_view(upper) == "1";
+        const bool detail = boundaries && std::string_view(boundaries) == "1";
+        // The service profiler consumes the per-quantum clock. Never silently
+        // disable an incompatible diagnostic or report fabricated engine time.
+        const auto* legacy = upper_only ? std::getenv("PS5_SERVICE_PROFILE") : nullptr;
+        if (upper_only && (detail || cpu::arm_native_service_timing(engine) ||
+                           (legacy && std::string_view(legacy) == "1")))
+            throw std::runtime_error("arm_upper_incompatible_timing");
+        OuterClock outer(measure_outer, measure_outer ? OuterClock::ns(Clock::now()) : 0,
+                         detail, upper_only);
+#else
+        constexpr bool upper_only = false;
 #endif
         if (!result.in_initializer && limits.upload_slices) {
             const auto slice_cap = UploadSlices::max_timeout(live_progression);
@@ -631,7 +644,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         unsigned prior_fast_service_returns{};
         if (live_progression) {
             if (limits.fast_live_service_ret) session.enable_fast_service_ret();
-            if (limits.profile_live_cpu) session.measure_engine_time(engine_time);
+            if (limits.profile_live_cpu && !upper_only) session.measure_engine_time(engine_time);
             // Renew only after a verified submission. Whole-launch mode must
             // already have been admitted by the owner of the startup deadline.
             const auto slice = limits.interactive_loading ? loading_slice :
@@ -665,7 +678,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
 #endif
                     auto& timing = result.live_cpu_timing.emplace();
                     if (prior_completion) timing.guest_and_services_us = elapsed_microseconds(Clock::now() - *prior_completion);
-                    timing.unicorn_us = elapsed_microseconds(engine_time);
+                    if (!upper_only) timing.unicorn_us = elapsed_microseconds(engine_time);
                     timing.dispatches = session.ticks() - prior_ticks;
                     timing.fast_service_returns = session.fast_service_ret_count() - prior_fast_service_returns;
                 }
