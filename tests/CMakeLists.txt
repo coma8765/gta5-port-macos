@@ -30,3 +30,6 @@ endif()
 
 add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_extract_graphics.py")
+
+add_test(NAME services.trace COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/service_trace.py")
