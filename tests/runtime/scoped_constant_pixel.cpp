@@ -1,3 +1,4 @@
+#include "scoped_feedback_fragment.hpp"
 #include "scoped_constant_pixel.hpp"
 #include "scoped_linear_copy.hpp"
 #include <cstring>
@@ -21,6 +22,62 @@ void rejects(std::string_view reason, auto run) {
     throw std::logic_error("expected rejection");
 }
 
+// Generate a different schedule with reverse scalar loads, swapped mask
+// bindings, independent interpolation and add order, and full waits.
+void fragment_program() {
+    using W = uint32_t;
+    std::vector<W> code{0xbefc031e};
+    auto emit = [&](W op, W extra) { code.push_back(op); code.push_back(extra); };
+    for (W slot : {2u,1u,0u})
+        emit(0xf408000e | ((32+4*slot)<<6), 0xfa000000 | (slot<<4));
+    code.push_back(0xbf8c0000);
+    emit(0xf4240714, 0xfa000000);
+    emit(0xbe9e047e, 0xbefe0a7e);
+    for (W axis : {1u,0u}) {
+        const W p1 = 0xc8000000 | ((4+axis)<<18) | (axis<<8);
+        emit(p1,p1 | 0x10001);
+    }
+    for (W mask : {1u,0u})
+        emit(0xf0800108, ((8+mask)<<21) | ((2+2*mask)<<16) | ((6+mask)<<8) | 4);
+    emit(0xf09c0f08, 0xc00004);
+    emit(0xbf8c0000, 0x7c060ef0);
+    code.push_back(0xbf8c0000);
+    emit(0x7c060cf9,0x068680f0);
+    code.push_back(0xbf8c0000);
+    for (W src : {2u,3u})
+        emit(0x200000f9 | ((6-src)<<17) | (src<<9), 0x06862680);
+    code.push_back(0xbf8c0000);
+    emit(0x020a38f9,0x86860680);
+    emit(0xd5010002,0x3a80);
+    code.push_back(0x5e060704);
+    for (W axis : {1u,0u})
+        emit(0x060000f9 | (axis<<17) | ((axis ? 2u : 5u)<<9), 0x06062600 | axis);
+    emit(0x5e000300,0xbefe041e);
+    emit(0xf8001c0f,0x300);
+    code.push_back(0xbf810000);
+    auto run = [&] {
+        const std::span bytes(reinterpret_cast<const uint8_t*>(code.data()),code.size()*sizeof(W));
+        if (decode_feedback_fragment(bytes) != std::array<unsigned,2>{1,0})
+            throw std::logic_error("incorrect mask order");
+    };
+    run();
+    constexpr auto error = "unsupported_feedback_fragment";
+    for (auto& op : code) {
+        op ^= 1;
+        rejects(error, run);
+        op ^= 1;
+    }
+    code.insert(code.begin(), 0xbfa00001);
+    code.push_back(0xdeadbeef);
+    run();
+    code.resize(code.size()-2);
+    while (!code.empty()) {
+        rejects(error, run);
+        code.pop_back();
+    }
+    rejects(error, run);
+}
+
 void copy_binding() {
     constexpr uint64_t target = 0x100020000ull, base = 0x100030000ull;
     std::array<uint32_t,14> user{
@@ -30,10 +87,10 @@ void copy_binding() {
                                0, 0x700000, 0, 0};
     std::array<uint32_t,12> args{0,0,0,0,0,0,0,0,128,128,1,0xabcdef};
     std::array<uint32_t,3> grid{16,16,1};
-    auto verify = [&] { validate_linear_copy(user, args, dst, grid, target, base); };
+    auto verify = [&] { validate_linear_copy(user, args, dst, grid, target, base, 128, 128); };
     verify();
     constexpr auto error = "invalid_scoped_linear_copy";
-    rejects(error, [&] { validate_linear_copy(std::span(user).first(13), args, dst, grid, target, base); });
+    rejects(error, [&] { validate_linear_copy(std::span(user).first(13), args, dst, grid, target, base, 128, 128); });
     for (auto* word : {&user[3], &user[12], &dst[0], &dst[3], &dst[6], &grid[0], &grid[1],
                        &grid[2], &args[0], &args[1], &args[4], &args[5], &args[8], &args[9], &args[10]}) {
         *word ^= 1;
@@ -49,8 +106,25 @@ void copy_binding() {
     user[12] = uint32_t(base + 65532);
     rejects(error, verify);
     user[12] = 0x2000;
+    user[2] = dst[2] = 0x1fc03f;
+    grid[0] = 32;
+    args[8] = 256;
+    // Two adjacent starting tiles overlap for a two-tile surface.
+    rejects(error, [&] { validate_linear_copy(user, args, dst, grid, target, base, 256, 128); });
+    constexpr auto wide_base = base + 65536;
+    dst[0] = uint32_t(wide_base >> 8);
+    auto wide = [&] { validate_linear_copy(user, args, dst, grid, target, wide_base, 256, 128); };
+    wide();
+    for (auto* word : {&user[2], &dst[2], &grid[0], &args[8]}) {
+        *word ^= 1;
+        rejects(error, wide);
+        *word ^= 1;
+    }
+    user[2] = dst[2] = 0x1fc01f;
+    grid[0] = 16;
+    args[8] = 128;
     dst[0] = user[0];
-    rejects(error, [&] { validate_linear_copy(user, args, dst, grid, target, target); });
+    rejects(error, [&] { validate_linear_copy(user, args, dst, grid, target, target, 128, 128); });
 }
 
 void pixel_binding() {
@@ -65,7 +139,10 @@ void pixel_binding() {
     verify();
     constexpr auto error = "unsupported_constant_pixel_binding";
     rejects(error, [&] { validate_constant_descriptors(user, std::span(table).first(11)); });
-    for (auto* word : {&user[2], &user[10], &user[19], &user[28]}) {
+    user[2] ^= 1;
+    rejects("unsupported_feedback_inputs", verify);
+    user[2] ^= 1;
+    for (auto* word : {&user[10], &user[19], &user[28]}) {
         *word ^= 1;
         rejects(error, verify);
         *word ^= 1;
@@ -75,6 +152,20 @@ void pixel_binding() {
         rejects("unsupported_compiled_sampler", verify);
         *word ^= 1;
     }
+    user[2] = 0x1fc03f;
+    user[8] = 0x900;
+    user[9] = 0xc3800001;
+    user[10] = user[2];
+    user[11] = 0x91b00fac;
+    user[17] |= 2;
+    const auto bindings = validate_constant_descriptors(user, table);
+    if (bindings.base.width != 256 || bindings.base.height != 128 ||
+        bindings.masks[0].address != (1ull << 40) + 0x90000 || bindings.masks[0].bytes != 131072 ||
+        bindings.masks[1].address != (2ull << 40) + 0x42000 || bindings.masks[1].bytes != 4)
+        throw std::logic_error("incorrect feedback descriptors");
+    user[10] = 0x1fc01f;
+    rejects(error, verify);
+    user[10] = user[2];
     table[10] = 2;
     rejects("buffer_bounds", verify);
 }
@@ -180,6 +271,14 @@ void tiled_feedback() {
     auto rows = feedback_pixels(wide, pair, off, off, {}, resource);
     if (rows[513] != 0x34 || rows[515] != 0x38 || feedback_tile(wide, rows) != pair)
         throw std::logic_error("second tile mismatch");
+    Bytes red_mask(wide.size), green_mask(wide.size);
+    red_mask[65536] = 128;
+    green_mask[0] = 255;
+    green_mask[65536] = 127;
+    rows = feedback_pixels(wide, pair, red_mask, green_mask, {0.5f,0.25f}, resource);
+    if (rows[1] || rows[3] != 0x34 || rows[513] != 0x3a || rows[515] != 0x38 || rows[517])
+        throw std::logic_error("incorrect nonuniform masks");
+    rejects(error, [&] { feedback_pixels(wide, pair, source, green_mask, {}, resource); });
     rejects(error, [&] { feedback_pixels(surface, source, on, std::span(padded).first(8), {}, resource); });
     rejects(error, [&] { feedback_pixels(surface, source, on, on, {}, resource & ~(1u<<21)); });
     rejects(error, [&] { feedback_pixels(surface, std::span(source).first(65535), on, on, {}, resource); });
@@ -195,6 +294,7 @@ void tiled_feedback() {
 }
 
 int main() {
+    fragment_program();
     copy_binding();
     pixel_binding();
     registered_float_mode();
