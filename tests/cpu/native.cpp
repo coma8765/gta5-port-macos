@@ -40,7 +40,8 @@ static void service_return(const std::vector<uint8_t>& bytes, bool shifted) {
         return std::nullopt;
     }, options);
     if (!plan.blockers.empty()) throw std::runtime_error(plan.blockers.front());
-    const auto prefix = verify_native_prefix(plan, bytes);
+    const auto process = verify_native_process(plan, bytes);
+    const auto prefix = process.environment;
     const auto& image = plan.modules.front();
     require(image.module.entry == (shifted ? 0x9020 : 0x2000) &&
             plan.bindings.size() == (shifted ? 3 : 2), "unexpected native probe layout");
@@ -61,9 +62,9 @@ static void service_return(const std::vector<uint8_t>& bytes, bool shifted) {
     engine->map(callbacks, 4096, 5);
     engine->write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
     engine->map(0x7ffee000, 8192, 6);
-    const auto fs = native_tls(*engine, plan, 0x60000000);
+    const auto fs = install_native_tls(*engine, plan.modules.front(), main_thread_fs, process.tls);
     const std::array<std::string, 2> args{"alpha", "beta"};
-    startup.entry = native_entry(*engine, plan, bytes, args, 0x7fff0000, fs, callbacks, callbacks + 1);
+    startup.entry = native_entry(*engine, process, args, 0x7fff0000, fs, callbacks, callbacks + 1);
 
     Result result;
     run_prepared(*engine, startup, result, {},
@@ -85,7 +86,8 @@ int main(int argc, char** argv) try {
         return 0;
     }
     auto plan = loader::plan("eboot.bin", [&](auto) { return bytes; });
-    auto prefix = verify_native_prefix(plan, bytes);
+    const auto process = verify_native_process(plan, bytes);
+    const auto prefix = process.environment;
     // Pinned LLD link map and independent disassembly of native.py.
     require(prefix.slot == 0x806220 && prefix.resume_pc == 0x802019 &&
             plan.bindings.size() == 1 && plan.bindings.front().deferred &&
@@ -102,41 +104,47 @@ int main(int argc, char** argv) try {
         offset = std::bit_cast<decltype(offset)>(std::bit_cast<uint32_t>(offset) - 5u);
         std::copy(offset.begin(), offset.end(), padded.begin() + 0x1005 + end - 4);
     }
-    const auto moved = verify_native_prefix(plan, padded);
-    require(moved.slot == prefix.slot && moved.resume_pc == prefix.resume_pc + 5,
+    const auto moved = verify_native_process(plan, padded);
+    require(moved.environment.slot == prefix.slot && moved.environment.resume_pc == prefix.resume_pc + 5 &&
+            moved.init_return == process.init_return + 5,
             "shifted native entry lost call site");
     padded[0x1004] = 0xeb;
-    rejects("native_entry_unverified", [&] { verify_native_prefix(plan, padded); });
+    rejects("native_entry_unverified", [&] { verify_native_process(plan, padded); });
     auto bad = bytes;
     bad[0x1000 + 34] = 0x8b; // A GOT load cannot qualify an address-only callback.
-    rejects("native_entry_unverified", [&] { verify_native_prefix(plan, bad); });
+    rejects("native_entry_unverified", [&] { verify_native_process(plan, bad); });
+    require(verify_native_process(plan, bad, {.callback_load = true}).environment.slot == prefix.slot,
+            "callback load required unrelated capabilities");
+    bad = bytes;
+    bad[24] ^= 1;
+    rejects("native_image_mismatch", [&] { verify_native_process(plan, bad); });
     bad = bytes;
     bad[0x100a] = 0xcc;
-    rejects("native_entry_unverified", [&] { verify_native_prefix(plan, bad); });
+    rejects("native_entry_unverified", [&] { verify_native_process(plan, bad); });
     bad = bytes;
     bad[0x102e] ^= 1;
-    rejects("native_init_owner_unverified", [&] { verify_native_prefix(plan, bad); });
+    rejects("native_init_owner_unverified", [&] { verify_native_process(plan, bad); });
     bad = bytes;
     bad[0x1112] ^= 1;
-    rejects("native_slot_unverified", [&] { verify_native_prefix(plan, bad); });
-    rejects("native_text_truncated", [&] { verify_native_prefix(plan, std::span(bytes).first(4096)); });
+    rejects("native_slot_unverified", [&] { verify_native_process(plan, bad); });
+    rejects("native_text_truncated", [&] { verify_native_process(plan, std::span(bytes).first(4096)); });
     bad = bytes;
     // Retarget the callback forwarding CALL to the same DT_INIT as the final CALL.
     auto delta = std::bit_cast<std::array<uint8_t, 4>>(int32_t(*main.init - main.entry - 33));
     std::copy(delta.begin(), delta.end(), bad.begin() + 0x101d);
-    rejects("duplicate_initializer", [&] { verify_native_prefix(plan, bad); });
+    rejects("duplicate_initializer", [&] { verify_native_process(plan, bad); });
     plan.initialization.clear();
-    rejects("incomplete_initialization", [&] { verify_native_prefix(plan, bytes); });
+    rejects("incomplete_initialization", [&] { verify_native_process(plan, bytes); });
     plan.initialization.push_back("eboot.bin");
     main.init_array_size = 8;
-    rejects("native_initializers_unverified", [&] { verify_native_prefix(plan, bytes); });
+    rejects("native_initializers_unverified", [&] { verify_native_process(plan, bytes); });
     main.init_array_size = 0;
 
     auto engine = cpu::unicorn();
     main.tls = loader::Segment{};
-    rejects("native_tls_template_unverified", [&] { native_tls(*engine, plan, 0x60000000); });
+    rejects("native_tls_template_unverified", [&] { verify_native_process(plan, bytes); });
     main.tls.reset();
-    const auto fs = native_tls(*engine, plan, 0x60000000);
+    const auto fs = install_native_tls(*engine, plan.modules.front(), main_thread_fs, process.tls);
     for (const auto& s : main.segments) {
         auto address = 0x800000 + s.vaddr;
         engine->map(address & ~4095ull, 4096, s.flags);
@@ -149,7 +157,7 @@ int main(int argc, char** argv) try {
     engine->map(0x7ffee000, 8192, 6);
     const std::array<std::string, 2> args{"alpha", "beta"};
     auto prepare = [&](auto argv, uint64_t tcb = 0x60000000) {
-        return native_entry(*engine, plan, bytes, argv, 0x7fff0000, tcb, 0x70000000, 0x70000001);
+        return native_entry(*engine, process, argv, 0x7fff0000, tcb, 0x70000000, 0x70000001);
     };
     engine->write(prefix.slot, std::bit_cast<Word>(uint64_t{0x70000003}));
     rejects("native_target_invalid", [&] { prepare(args); });

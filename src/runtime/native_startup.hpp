@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/post_join.hpp"
+#include "runtime/native_crt.hpp"
+#include "runtime/native_tls.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -14,12 +16,22 @@ namespace ps5::runtime {
 // Each verifier qualifies a specific prefix of the entry stub. DT_INIT
 // belongs to the entry stub, never to the runtime's constructor dispatch.
 struct NativePrefix {
-    uint64_t slot;      // Absolute guest address of the selected JUMP_SLOT.
+    uint64_t slot;      // Absolute guest address of the selected import slot.
     uint64_t resume_pc; // Caller return address, distinct from INT3 resume RIP.
 };
 
-// Read-only. Does not establish dependency availability or backend eligibility.
-NativePrefix verify_native_prefix(const loader::Plan&, std::span<const uint8_t> file);
+inline constexpr uint64_t main_thread_fs = 0x60000000;
+// Borrows the validated mapping through relocation and thread setup.
+struct NativeProcess {
+    const loader::Mapping& image;
+    NativePrefix environment;
+    uint64_t entry_pc, init_return;
+    NativeTls tls;
+};
+
+// Validate against the immutable image before mapping. DT_INIT is guest-owned.
+NativeProcess verify_native_process(const loader::Plan&, std::span<const uint8_t> file,
+                                    crt::Capabilities = {});
 
 // Require the callback forwarding call to use its own lazy import.
 NativePrefix verify_callback_prefix(const loader::Plan&, std::span<const uint8_t> file);
@@ -320,13 +332,16 @@ inline uint64_t first_decoder_entry(const SampleDecoder& decoder) { return decod
 
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 
-// Single thread, no guest TLS templates. Reserve a fresh page for the TCB.
-uint64_t native_tls(cpu::Engine&, const loader::Plan&, uint64_t base);
+// After relocation, install the callback stops, relocated TLS and initial stack.
+struct PreparedStartup;
+void install_native_process(cpu::Engine&, const NativeProcess&,
+                            uint64_t stack_top, uint64_t stack_size, uint64_t callbacks,
+                            PreparedStartup&);
 
 // Caller owns the immutable file, mapped and relocated plan, two writable
 // stack pages below stack_top and distinct RX stop traps for both callbacks.
 // This function prepares registers only. No context is created or dispatched.
-cpu::Registers native_entry(cpu::Engine&, const loader::Plan&, std::span<const uint8_t> file,
+cpu::Registers native_entry(cpu::Engine&, const NativeProcess&,
                             std::span<const std::string> argv, uint64_t stack_top, uint64_t fs,
                             uint64_t return_trap, uint64_t exit_callback,
                             std::vector<uint64_t>* argument_record = nullptr);

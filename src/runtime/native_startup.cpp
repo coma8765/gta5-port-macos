@@ -1,6 +1,7 @@
-#include "runtime/native_crt.hpp"
+#include "loader/native_image.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
+#include "runtime/generated_startup.hpp"
 #include "services/atexit.hpp"
 
 #include <algorithm>
@@ -18,10 +19,10 @@ void require(bool valid, const char* reason) {
     if (!valid) throw std::runtime_error(reason);
 }
 
-void verify_layout(const loader::Plan& plan) {
+void verify_layout(const loader::Plan& plan, crt::Capabilities capabilities) {
     require(plan.modules.size() == 1, "native_dependency_startup_unverified");
     const auto& m = plan.modules.front().module;
-    require(!m.tls, "native_tls_template_unverified");
+    require(!m.tls || capabilities.tls_template, "native_tls_template_unverified");
     require(m.init && !m.unsupported_preinit && !m.init_array_size,
             "native_initializers_unverified");
 }
@@ -32,30 +33,50 @@ void write(cpu::Engine& engine, uint64_t address, std::span<const uint8_t> data)
 }
 
 static NativePrefix import_call(const loader::Mapping& image, std::span<const uint8_t> file,
-                                crt::Call call) {
+                                crt::Call call, bool indirect = false, bool eager = false) {
     const auto& m = image.module;
-    const auto plt = call.target;
-    auto jump = crt::text(m, file, plt, 6).first(6);
-    require(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
-    const auto slot = crt::relative(jump, plt + 6);
+    auto slot = call.target;
+    if (!indirect) {
+        auto jump = crt::text(m, file, slot, 6).first(6);
+        require(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
+        slot = crt::relative(jump, slot + 6);
+    }
+    require(slot <= UINT64_MAX - image.bias, "native_text_unverified");
     require(std::ranges::count_if(m.relocations, [&](const auto& r) {
-        return r.vaddr == slot && r.type == 7 && r.plt && !r.addend && r.symbol &&
+        return r.vaddr == slot && ((r.type == 7 && r.plt) || (eager && r.type == 6 && !r.plt)) &&
+               !r.addend && r.symbol &&
                r.symbol < m.symbols.size() && !m.symbols[r.symbol].name.empty();
     }) == 1, "native_slot_unverified");
     return {image.bias + slot, image.bias + call.resume};
 }
 
-static crt::Entry native_crt(const loader::Plan& plan, std::span<const uint8_t> file) {
-    verify_layout(plan);
+static crt::Entry native_crt(const loader::Plan& plan, std::span<const uint8_t> file,
+                             crt::Capabilities capabilities = {}) {
+    verify_layout(plan, capabilities);
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     require(m.elf_type == 0xfe10 && m.abi == 0x209, "native_abi_unverified");
-    return crt::decode(plan, file, crt::Profile::native);
+    require(loader::native_image(m) && m.elf_offset <= file.size() && file.size() - m.elf_offset >= 64,
+            "native_image_mismatch");
+    const auto header = file.data() + m.elf_offset;
+    require(!std::memcmp(header, "\x7f" "ELF", 4) &&
+            !std::memcmp(header + 7, &m.abi, 2) && !std::memcmp(header + 16, &m.elf_type, 2) &&
+            !std::memcmp(header + 24, &m.entry, 8), "native_image_mismatch");
+    const auto entry = crt::decode(plan, file, capabilities);
+    require(m.entry_size == file.size(), "native_image_mismatch");
+    return entry;
 }
 
-NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
-    const auto entry = native_crt(plan, file);
-    return import_call(plan.modules.front(), file, entry.environment);
+NativeProcess verify_native_process(const loader::Plan& plan, std::span<const uint8_t> file,
+                                    crt::Capabilities capabilities) {
+    if (auto blockers = startup_blockers(plan); !blockers.empty())
+        throw std::runtime_error(blockers.front());
+    const auto entry = native_crt(plan, file, capabilities);
+    const auto& image = plan.modules.front();
+    const auto prefix = import_call(image, file, entry.environment, entry.indirect_environment,
+                                    capabilities.eager_environment);
+    return {image, prefix, image.bias + image.module.entry, image.bias + entry.init.resume,
+            native_tls_layout(image, main_thread_fs)};
 }
 
 NativePrefix verify_callback_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
@@ -108,21 +129,23 @@ MainCall verify_main_call(const loader::Plan& plan, std::span<const uint8_t> fil
     return {image.bias + target, image.bias + ret};
 }
 
-uint64_t native_tls(cpu::Engine& engine, const loader::Plan& plan, uint64_t base) {
-    verify_layout(plan);
-    require(base && !(base % page) && base <= (1ull << 47) - page, "native_tls_address");
-    engine.map(base, page, 6);
-    write(engine, base, std::bit_cast<Word>(base));
-    return base;
+void install_native_process(cpu::Engine& engine, const NativeProcess& process,
+                            uint64_t top, uint64_t size, uint64_t callbacks, PreparedStartup& startup) {
+    const auto& image = process.image;
+    require(size >= 2 * page && size <= top && !(size % page), "native_stack_invalid");
+    engine.map(callbacks, page, 5);
+    engine.write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
+    engine.map(top - size, size, 6);
+    const auto fs = install_native_tls(engine, image, main_thread_fs, process.tls);
+    startup.entry = native_entry(engine, process, std::span(&image.name, 1), top, fs,
+                                 callbacks, callbacks + 1, &startup.argument_record);
 }
 
-cpu::Registers native_entry(cpu::Engine& engine, const loader::Plan& plan,
-                            std::span<const uint8_t> file, std::span<const std::string> argv,
+cpu::Registers native_entry(cpu::Engine& engine, const NativeProcess& process,
+                            std::span<const std::string> argv,
                             uint64_t top, uint64_t fs, uint64_t return_trap, uint64_t exit_callback,
                             std::vector<uint64_t>* argument_record) {
-    if (auto blockers = startup_blockers(plan); !blockers.empty())
-        throw std::runtime_error(blockers.front());
-    const auto prefix = verify_native_prefix(plan, file);
+    const auto prefix = process.environment;
     Word slot{};
     require(engine.memory().read(prefix.slot, slot) == cpu::CopyResult::ok,
             "native_slot_unreadable");
@@ -142,6 +165,8 @@ cpu::Registers native_entry(cpu::Engine& engine, const loader::Plan& plan,
     require(!argv.empty() && argv.size() <= native_argument_limit, "native_argument_limit");
     // One page for strings, the argument record and the synthetic return
     // slot. Keep the lower page free for the guest's own call frames.
+    // AnyPS5 7251c7a8 core/relinker/relinker/tests/test_linux_entry_argv.py
+    // RDI points to argc and inline argv. RSI holds the exit callback.
     std::array<uint8_t, page> data{};
     std::vector<uint64_t> words{argv.size()};
     size_t cursor = page;
@@ -158,10 +183,9 @@ cpu::Registers native_entry(cpu::Engine& engine, const loader::Plan& plan,
     std::memcpy(data.data() + offset, words.data(), bytes);
     std::memcpy(data.data() + offset - 8, &return_trap, 8);
     write(engine, top - page, data);
-    const auto& image = plan.modules.front();
     if (argument_record) *argument_record = std::move(words);
     const auto args = top - page + offset;
-    return {.rip = image.bias + image.module.entry, .rsp = args - 8,
+    return {.rip = process.entry_pc, .rsp = args - 8,
             .fs = fs, .rdi = args, .rsi = exit_callback};
 }
 }

@@ -17,7 +17,6 @@
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
-#include "runtime/startup.hpp"
 #include "ps5/content.hpp"
 #include "ps5/cpu.hpp"
 
@@ -226,15 +225,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     };
     result.stage = "static_check";
     prep.check();
-    auto blockers = startup_blockers(plan);
-    if (!blockers.empty()) {
-        result.reason = blockers.front();
-        return;
-    }
+    const auto process = verify_native_process(plan, file);
+    const auto prefix = process.environment;
     require(plan.stateless_dependencies.size() == options.native_dependencies.size(), "incomplete_dependency_set");
-    auto prefix = verify_native_prefix(plan, file);
-    require(plan.modules.size() == 1 && plan.initialization == std::vector{result.module},
-            "unexpected_initializer");
     prep.check();
     auto engine = prep.limits.experimental_fexcore
         ? cpu::fexcore(prep.limits.experimental_fexcore_aot) : cpu::unicorn();
@@ -268,7 +261,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     if (through == Through::launch && prep.limits.dynamic_agc) {
         static_assert(services::Heap::secondary_base >=
                       services::DirectMemory::base + services::DirectMemory::capacity);
-        static_assert(services::Heap::secondary_base + services::Heap::secondary_capacity <= 0x60000000);
+        static_assert(services::Heap::secondary_base + services::Heap::secondary_capacity <= main_thread_fs);
         engine->map(services::Heap::secondary_base, services::Heap::secondary_capacity, 6);
         startup.secondary_heap_mapped = true;
     }
@@ -326,16 +319,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     require(startup.targets.contains(first) && startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
-    engine->map(callbacks, page, 5);
-    engine->write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
     // Continuing gameplay enters nested guest functions with large by-value
     // stack frames. Keep entry addresses fixed and reserve more room below them.
     constexpr size_t continuing_stack_size = 1024 * 1024;
     const auto stack_size = progression ? continuing_stack_size : (initialize ? 64 : 2) * page;
-    engine->map(top - stack_size, stack_size, 6);
-    auto fs = native_tls(*engine, plan, 0x60000000);
-    startup.entry = native_entry(*engine, plan, file, std::array{result.module}, top,
-                                 fs, callbacks, callbacks + 1, &startup.argument_record);
+    install_native_process(*engine, process, top, stack_size, callbacks, startup);
     NativePrefix next{};
     if (registration) {
         const auto verified = verify_atexit_prefix(plan, file);
@@ -361,10 +349,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     }
     if (initialize) {
         const auto& image = plan.modules.front();
-        const auto& text = image.module.segments.front();
-        require(text.flags == 1 && text.vaddr == 0, "unexpected_init_text");
-        const auto entry = crt::decode(plan, file, crt::Profile::native);
-        auto init = verify_init_tables(image, file, engine->memory(), image.bias + entry.init.resume);
+        auto init = verify_init_tables(image, file, engine->memory(), process.init_return);
         for (size_t i = 0; i < constructor_nids.size(); ++i) {
             const auto pc = service_base + 2 * i;
             require(!startup.targets.contains(pc + 1) && startup.targets.contains(pc) &&
@@ -375,6 +360,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         }
         startup.dt_init = std::move(init);
         if (enter_main) {
+            const auto& text = image.module.segments.front();
+            require(text.flags == 1 && text.vaddr == 0, "unexpected_init_text");
             startup.main_call = verify_main_call(plan, file);
             startup.main_call->stack_begin = top - stack_size;
             // These service sites remain qualified by the image digest.

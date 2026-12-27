@@ -41,12 +41,18 @@ struct Entry {
     uint64_t callback_operand;
     bool indirect_environment{};
 };
-enum class Profile { native, scoped };
+// Additional ABI forms require support from the caller's service and TLS setup.
+struct Capabilities {
+    bool indirect_environment{};
+    bool eager_environment{};
+    bool callback_load{};
+    bool tls_template{};
+};
 
 // Walk a straight-line CRT sequence, accepting equivalent MOV encodings,
 // an optional ENDBR64 and up to 16 single-byte NOPs at instruction boundaries.
 // No scanning past unknown instructions or following branches.
-inline Entry decode(const loader::Plan& plan, std::span<const uint8_t> file, Profile profile) {
+inline Entry decode(const loader::Plan& plan, std::span<const uint8_t> file, Capabilities capabilities) {
     const auto& m = plan.modules.front().module;
     auto bytes = text(m, file, m.entry, 50);
     bytes = bytes.first(std::min<size_t>(bytes.size(), 50 + 4 + 3 + 1 + 16));
@@ -96,12 +102,12 @@ inline Entry decode(const loader::Plan& plan, std::span<const uint8_t> file, Pro
     expect({0x4c, 0x8d, 0x7f, 8}, {0x4c, 0x8d, 0xbf, 8, 0, 0, 0}); // argv
     Entry entry{};
     skip_padding();
-    entry.indirect_environment = profile == Profile::scoped && match({0xff, 0x15});
+    entry.indirect_environment = capabilities.indirect_environment && match({0xff, 0x15});
     if (!entry.indirect_environment) expect({0xe8});
     entry.environment = {operand(), pc};
     expect({0x48, 0x89, 0xdf}, {0x48, 0x8b, 0xfb}); // RDI = RBX
     entry.forward = call();
-    if (profile == Profile::scoped)
+    if (capabilities.callback_load)
         expect({0x48, 0x8d, 0x3d}, {0x48, 0x8b, 0x3d});
     else
         expect({0x48, 0x8d, 0x3d});

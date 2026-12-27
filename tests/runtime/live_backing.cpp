@@ -97,6 +97,21 @@ static void init_tables() {
         }
         throw std::runtime_error("invalid initializer table accepted");
     };
+    // Shift all ELF virtual addresses while preserving absolute guest PCs.
+    // Neither the loop displacements nor the relocated table bytes change.
+    auto shifted = image;
+    constexpr uint64_t delta = 0x8000;
+    shifted.bias -= delta;
+    shifted.module.entry += delta;
+    *shifted.module.init += delta;
+    for (auto& segment : shifted.module.segments) segment.vaddr += delta;
+    for (auto& r : shifted.module.relocations) r.vaddr += delta;
+    std::ranges::reverse(shifted.module.segments);
+    const auto moved = verify_init_tables(shifted, file, tables, base + 0x200);
+    if (moved.text_begin != base || moved.text_end != base + 0x1000 ||
+        moved.address != base + init || moved.targets != expected)
+        throw std::runtime_error("initializer depends on text layout");
+
     image.bias = base + 1;
     rejects("invalid_init_layout");
     image.bias = UINT64_MAX - 7;
