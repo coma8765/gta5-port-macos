@@ -353,6 +353,57 @@ struct Cases {
         }
     }
 
+    void shuffle_double() {
+        constexpr Lanes a{0x7ff0000000000001,sign,3,4}, b{5,6,7,8};
+        for (bool wide : {false,true}) {
+            const auto width=wide ? 32u : 16u;
+            const auto vex=uint8_t(wide ? 0xfd : 0xf9);
+            for (uint8_t mask : {0x02,0xfd,0xf6,0x09}) {
+                const Lanes expected{a[mask&1],b[(mask>>1)&1],
+                    wide ? a[2+((mask>>2)&1)] : 0,wide ? b[2+((mask>>3)&1)] : 0};
+                probe({0xc5,vex,0xc6,0xc1,mask},a,b,scoped,expected,0);
+                probe({0xc4,0xe1,vex,0xc6,0x44,0x0a,108,mask},a,b,scoped,
+                      expected,0,UINT64_MAX,3,{},width);
+            }
+            probe({0xc5,vex,0xc6,0x06,2},a,b,scoped,a,0,UINT64_MAX,3,"read_unmapped",width);
+            // VPERMILPD immediate takes both qwords from one source.
+            probe({0xc4,0xe3,uint8_t(vex&0x7f),0x05,0xc1,6},a,b,scoped,
+                  {5,6,wide ? 8u : 0u,wide ? 7u : 0u},0);
+        }
+
+        using Values=std::array<float,8>;
+        constexpr Values left{1,2,3,4,5,6,7,8}, right{9,10,11,12,13,14,15,16};
+        constexpr uint8_t program[]{
+            0xc5,0xfe,0x6f,0x1f,            // vmovdqu ymm3,[rdi]
+            0xc5,0xfe,0x6f,0x57,32,         // vmovdqu ymm2,[rdi+32]
+            0xc5,0xe5,0xc6,0xf2,2,          // vshufpd ymm6,ymm3,ymm2,2
+            0xc5,0xc8,0xc6,0xf6,0x1b,       // vshufps xmm6,xmm6,xmm6,27
+            0xc4,0xe3,0x49,0x0c,0xf2,5,     // vblendps xmm6,xmm6,xmm2,5
+            0xc4,0xe2,0x7d,0x19,0xfe,       // vbroadcastsd ymm7,xmm6
+            0xc4,0xe3,0x6d,0x18,0xd6,1,     // vinsertf128 ymm2,ymm2,xmm6,1
+            0xc5,0xfb,0x12,0xf6,            // vmovddup xmm6,xmm6
+            0xc4,0xe3,0x6d,0x0c,0xd6,0xaa,  // vblendps ymm2,ymm2,ymm6,170
+            0xc4,0xe2,0x65,0xb8,0xd7,       // vfmadd231ps ymm2,ymm3,ymm7
+            0xc5,0xfe,0x7f,0x17,            // vmovdqu [rdi],ymm2
+            0xc4,0xe3,0xfd,0x01,0xc2,0x55,  // vpermpd ymm0,ymm2,85
+            0xc5,0xfe,0x7f,0x47,32,0xcc,    // vmovdqu [rdi+32],ymm0; int3
+        };
+        const auto pc=next;
+        next+=128;
+        cpu.write(pc,program);
+        cpu.write(data,std::bit_cast<Bytes>(left));
+        cpu.write(data+32,std::bit_cast<Bytes>(right));
+        const auto id=cpu.create({.rip=pc,.rdi=data});
+        const auto result=cpu.run(id,24,std::chrono::steady_clock::now()+3s);
+        Bytes sum{}, permuted{};
+        cpu.read(data,sum);
+        cpu.read(data+32,permuted);
+        if (result.reason!=Reason::service || result.trap_pc!=pc+sizeof(program)-1 ||
+            std::bit_cast<Values>(sum)!=Values{18,33,38,55,54,66,74,88} ||
+            std::bit_cast<Values>(permuted)!=Values{38,55,38,55,38,55,38,55})
+            throw std::runtime_error("VSHUFPD through packed blend, FMA and permutation");
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -406,6 +457,7 @@ int main(int argc, char** argv) try {
     cases.divide_packed();
     cases.extrema_packed();
     cases.merge_memory_halves();
+    cases.shuffle_double();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
