@@ -59,11 +59,14 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     const bool borrow = cpu::arm_native_active(engine);
     const auto* option = borrow ? std::getenv("PS5_EXPERIMENT_ARM_SMEM_SCRATCH") : nullptr;
     const bool reuse = option && std::string_view(option) == "1";
+    const auto* memo = borrow ? std::getenv("PS5_EXPERIMENT_ARM_SMEM_MEMO") : nullptr;
+    PlanReuse stats;
+    auto* plans = memo && std::string_view(memo) == "1" ? &stats : nullptr;
     ProgramCopies copies;
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::registration);
 #endif
-    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse) : roots(registered, frame);
+    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse, plans) : roots(registered, frame);
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::roots);
 #endif
@@ -71,7 +74,7 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::descriptors);
 #endif
-    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse) : plan(descriptors, frame);
+    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse, plans) : plan(descriptors, frame);
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::plan);
 #endif
@@ -114,9 +117,13 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.report(unsigned(capture.sequence));
 #endif
-    if (borrow && cpu::arm_native_service_timing(engine))
+    if (borrow && cpu::arm_native_service_timing(engine)) {
         std::fprintf(stderr, "ARM_CAPTURE frame=%u program_copies_avoided=%zu bytes_avoided=%zu\n",
                      unsigned(capture.sequence), copies.avoided, copies.bytes);
+        if (plans)
+            std::fprintf(stderr, "ARM_SMEM_MEMO frame=%u draws=%zu hits=%zu walked=%zu saved=%zu\n",
+                         unsigned(capture.sequence), stats.draws, stats.hits, stats.walked, stats.saved);
+    }
     return {std::move(staged), ranges.size()};
 }
 }

@@ -200,6 +200,10 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
 
+With the same prerequisites, `PS5_EXPERIMENT_ARM_SMEM_MEMO=1` independently enables matching up to 64 successful draw plans within one immutable capture pass. Each draw must still resolve its shader, entry and user register file. Matching requires the same registered allocation, entry, user count and values of every user input the prior walk read. A hit replays the ranges in order and charges the original work and code budgets. A limit runs the original walk to preserve exact errors. Direct and dependent passes start empty. Both materializations still validate authority and refresh live bytes.
+
+Detailed native service timing emits `ARM_SMEM_MEMO` with aggregate draw attempts across both passes, hits, planner steps walked and steps saved per successful collection. These counts measure planner work only. They exclude resource lookup, command reduction, validation, data transfer and publication. Leave the switch unset to walk each draw.
+
 ### Worker-local register checks
 
 Build with `-DPS5_ARM_WORKER_SHADOW=ON` and a native program or fixture.

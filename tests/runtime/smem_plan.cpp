@@ -5,6 +5,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -26,7 +27,7 @@ void reject(auto operation, std::string_view expected = {}) {
         if (!expected.empty() && expected != e.reason) throw;
         return;
     }
-    throw std::runtime_error("invalid scalar program accepted");
+    throw std::runtime_error("invalid scalar program accepted " + std::string(expected));
 }
 
 template<unsigned N>
@@ -154,7 +155,7 @@ void assembled_shaders() {
     check(plan_program(batch_shaders::mask, 0, users).empty(), "mask");
 }
 
-Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
+Plan reduced(const SubmissionCapture& capture, bool roots_only = false, PlanReuse* stats = nullptr) {
     std::vector<Snapshot> memory;
     for (auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
@@ -163,10 +164,11 @@ Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
     try {
         expected = roots_only ? roots(capture, frame) : plan(capture, frame);
     } catch (const Error& baseline) {
-        for (bool reuse : {false, true}) {
+        for (bool reuse : {false, true}) for (bool memo : {false, true}) {
+            PlanReuse counters;
             ProgramCopies copies;
             try {
-                (void)plan_borrowed(capture, frame, roots_only, copies, reuse);
+                (void)plan_borrowed(capture, frame, roots_only, copies, reuse, memo ? &counters : nullptr);
                 throw std::runtime_error("borrowed planner accepted invalid capture");
             } catch (const Error& actual) {
                 check(std::string_view(actual.reason) == baseline.reason && actual.offset == baseline.offset &&
@@ -181,6 +183,14 @@ Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
     check(plan_borrowed(capture, frame, roots_only, reused, true) == expected, "scratch plan mismatch");
     check(copies.avoided && copies.bytes >= copies.avoided * 8, "missing shader copy accounting");
     check(reused.avoided == copies.avoided && reused.bytes == copies.bytes, "scratch changed copy accounting");
+    for (bool scratch : {false, true}) {
+        PlanReuse counters;
+        ProgramCopies actual;
+        check(plan_borrowed(capture, frame, roots_only, actual, scratch, &counters) == expected &&
+              copies.avoided == actual.avoided && copies.bytes == actual.bytes &&
+              counters.draws == copies.avoided, "memo changed plan or accounting");
+        if (stats && scratch) *stats = counters;
+    }
     return expected;
 }
 
@@ -214,6 +224,36 @@ void multiple_draws() {
     reject([&] { reduced(c, true); }, "missing_fragment_end");
 }
 
+void memo_limits() {
+    auto repeat = [](const std::vector<Word>& code, unsigned n) {
+        auto c = mixed_sequence::fixture(false, 1, false, true);
+        constexpr Address fresh = 0x500000000ULL;
+        mixed_sequence::program(c, fresh, code);
+        auto& w = c.commands.words;
+        w.insert(w.end(), {0xc0027600, 8, Word(fresh >> 8), Word(fresh >> 40), 0xc0017600, 0x1d, 0});
+        for (unsigned i = 0; i < n; ++i) w.insert(w.end(), {0xc0012d00, 6, 2});
+        return c;
+    };
+    PlanReuse empty;
+    (void)reduced(repeat({endpgm, endpgm}, 4), true, &empty);
+    check(empty.hits == 3 && empty.saved == 3, "zero-range plans");
+    reject([&] { reduced(repeat(std::vector<Word>(16384, endpgm), 64)); }, "planner_code_budget");
+
+    // Reach the long suffix twice, first through a jump, then after a kill.
+    // The work limit is tighter than the code limit for this control flow.
+    std::vector<Word> join{0xbf840001, 0xbf820001, 0xbe880380};
+    join.resize(8192, 0xbf800000);
+    join.push_back(endpgm);
+    reject([&] { reduced(repeat(join, 65)); }, "planner_work_budget");
+
+    std::vector<Word> loads;
+    for (unsigned i = 0; i < 64; ++i) loads.insert(loads.end(), {0xf4080808, null_offset, 0xbf8cc07f});
+    loads.push_back(endpgm);
+    check(reduced(repeat(loads, 64), true).size() == 4096, "exact read limit");
+    reject([&] { reduced(repeat(loads, 65), true); }, "planner_budget");
+    reject([&] { reduced(repeat(loads, 64)); }, "planner_budget");
+}
+
 void dependent_loads() {
     auto capture = mixed_sequence::fixture(false, 1, false, true);
     // Replace the s[16:17] input with a raw pointer to a descriptor table.
@@ -240,6 +280,28 @@ void dependent_loads() {
     reject([&] { reduced(capture); });
     capture.resources.push_back(mixed_sequence::bytes(0x90000, {0x5000, 0x100000, 1, 0x4dfac}));
     check(reduced(capture) == Plan{{0x90000, 16, 0x90000}, {0x5000, 8}}, "dependent read");
+    auto repeated = capture;
+    auto& commands = repeated.commands.words;
+    auto again = [&](Word reg, Word value) {
+        commands.insert(commands.end(), {0xc0017600, reg, value, 0xc0012d00, 6, 2});
+    };
+    again(0x0c, 7); // unused SGPR
+    again(0x1c, 0x91000); // changed pointer
+    again(0x1c, 0x90000); // first plan again, after output growth
+    repeated.resources.push_back(mixed_sequence::bytes(0x91000, {0x6000, 0x100000, 1, 0x4dfac}));
+    PlanReuse stats;
+    auto first = reduced(repeated, false, &stats);
+    check(first.size() == 8 && first[5].address == 0x6000 && first[7].address == 0x5000 &&
+          stats.draws == 4 && stats.hits == 2 && stats.walked == 8 && stats.saved == 8,
+          "plan dependency or step accounting");
+    repeated.resources.back() = mixed_sequence::bytes(0x91000, {0x7000, 0x100000, 1, 0x4dfac});
+    check(reduced(repeated, false, &stats)[5].address == 0x7000, "stale descriptor bytes");
+    check(reduced(repeated, true, &stats).size() == 4, "full plan reused for roots");
+    again(0x1c, 1);
+    reject([&] { reduced(repeated); }, "invalid_interval");
+    commands.resize(commands.size()-6);
+    again(0x0b, 2); // s[16:17] no longer available
+    reject([&] { reduced(repeated); }, "smem_unknown_source");
     constexpr Word vcc_lo = 106u << 25;
     program({direct, null_offset, wait, indirect, vcc_lo, endpgm});
     check(reduced(capture) == Plan{{0x90000, 16, 0x90000}, {0x5000, 16}}, "dynamic buffer extent");
@@ -284,6 +346,7 @@ int main() try {
     assembled_shaders();
     draw();
     multiple_draws();
+    memo_limits();
     dependent_loads();
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';

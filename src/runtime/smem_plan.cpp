@@ -82,6 +82,7 @@ struct Planner {
     std::span<const gpu::Snapshot> snapshots{};
     std::size_t pc{};
     Provenance live{};
+    Word* observed{};
 
     void kill(Word first, Word width = 2) {
         for (auto i = first/4; i < live.descriptors.size() && i*4 < first+width; ++i)
@@ -91,6 +92,7 @@ struct Planner {
     Word user(Word i) const {
         if (i >= users.size() || !(live.users & (1u << i)))
             throw Error{"smem_unknown_source", pc};
+        if (observed) *observed |= Word{1} << i;
         return users[i];
     }
     Word extension() const {
@@ -292,6 +294,60 @@ struct Planner {
         for (const auto& [at, range] : reads) out.push_back(range);
     }
 };
+
+// One immutable capture and one pass only. Code and descriptor reads use
+// that same snapshot throughout. All other data dependencies on the draw
+// go through user(), including offsets and every input of a descriptor.
+struct DrawPlan {
+    const gpu::Resource* resource;
+    std::size_t entry;
+    std::array<Word, 32> inputs;
+    Word count, observed;
+    std::size_t first, ranges, steps;
+
+    bool matches(const Planner<RegisteredWords>& draw, std::size_t start) const {
+        if (&draw.code.resource != resource || start != entry || draw.users.size() != count)
+            return false;
+        for (Word mask = observed; mask; mask &= mask - 1) {
+            const auto i = std::countr_zero(mask);
+            if (inputs[i] != draw.users[i]) return false;
+        }
+        return true;
+    }
+};
+
+struct PassPlans {
+    std::vector<DrawPlan> entries;
+    void run(Planner<RegisteredWords> draw, std::size_t entry, Scratch* scratch,
+             const std::array<Word, 32>& users, PlanReuse& stats) {
+        auto& budget = draw.budget;
+        auto& out = draw.out;
+        ++stats.draws;
+        for (const auto& prior : entries) {
+            if (!prior.matches(draw, entry)) continue;
+            // Walk again at a limit for exact error ordering and location.
+            // The caller already checked the full allocation word budget.
+            if (prior.steps > budget.work || prior.ranges > max_reads - out.size()) break;
+            budget.words -= draw.code.size();
+            budget.work -= prior.steps;
+            for (std::size_t i = 0; i < prior.ranges; ++i) {
+                const auto range = out[prior.first + i];
+                out.push_back(range);
+            }
+            ++stats.hits;
+            stats.saved += prior.steps;
+            return;
+        }
+        const auto first = out.size(), before = budget.work;
+        Word observed = 0;
+        draw.observed = &observed;
+        draw.walk(entry, scratch);
+        stats.walked += before - budget.work;
+        if (entries.size() < 64)
+            entries.push_back({&draw.code.resource, entry, users, Word(draw.users.size()), observed,
+                               first, out.size() - first, before - budget.work});
+    }
+};
 }
 
 Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const Word> users) {
@@ -302,13 +358,15 @@ Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const
 }
 
 static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr) {
+                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr,
+                       PlanReuse* reuse = nullptr) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
     std::vector<gpu::Snapshot> snapshots;
     for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
     Plan out;
     Budget budget;
+    PassPlans plans;
     std::size_t draws = 0;
     for (const auto& event : frame.events) {
         const auto* draw = std::get_if<gpu::CommandEvent>(&event);
@@ -331,8 +389,10 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
         const auto words = resource.bytes.size() / 4;
         if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
         if (copies) {
-            Planner<RegisteredWords>{{resource}, std::span(users).first(count), budget, out,
-                                     true, direct_only, snapshots}.walk(start/4, scratch);
+            Planner<RegisteredWords> planner{{resource}, std::span(users).first(count), budget,
+                                             out, true, direct_only, snapshots};
+            if (reuse) plans.run(planner, start/4, scratch, users, *reuse);
+            else planner.walk(start/4, scratch);
             ++copies->avoided;
             copies->bytes += resource.bytes.size();
         } else {
@@ -346,9 +406,9 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
 }
 
 Plan plan_borrowed(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                   bool direct_only, ProgramCopies& copies, bool reuse_scratch) {
+                   bool direct_only, ProgramCopies& copies, bool reuse_scratch, PlanReuse* reuse) {
     Scratch scratch;
-    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr);
+    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr, reuse);
 }
 
 Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {
