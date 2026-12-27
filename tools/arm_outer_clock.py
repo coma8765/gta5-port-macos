@@ -21,6 +21,18 @@ SPLIT = ['frame'] + DISPATCH + OTHER + ['checked', 'fast', 'fast_ns']
 BOUNDARY = re.compile('ARM_BOUNDARIES ' + ' '.join(key + r'=([0-9]{1,19})' for key in SPLIT))
 
 
+def gameplay_budget(samples):
+    """Score both limits on the same drained return, including unclassified CPU time."""
+    cpu, host_limit = 10_000_000, 16_000_000
+    cpu_pass = sum(s['cpu_upper_ns'] <= cpu for s in samples)
+    host_pass = sum(s['host_ns'] <= host_limit for s in samples)
+    missed = [s['frame'] for s in samples
+              if s['cpu_upper_ns'] > cpu or s['host_ns'] > host_limit]
+    return dict(cpu_limit_ns=cpu, host_limit_ns=host_limit, cpu_pass=cpu_pass,
+                host_pass=host_pass, joint_pass=len(samples) - len(missed),
+                first_miss=missed[0] if missed else None, passed=bool(samples) and not missed)
+
+
 def check_split(f, c, b):
     require = host.require
     for keys, total in [(DISPATCH, 'dispatch_ns'), (OTHER, 'other_ns')]:
@@ -128,6 +140,7 @@ def measure(lines, first, last, rows=False, boundaries=False, *, upper_only=Fals
                             return_wall_ns=wall['return_wall_ns']))
 
     result = dict(diagnostic_only=True, first=first, last=last, count=len(samples),
+                  gameplay_budget=gameplay_budget(samples),
                   frame_lag=base['frame_lag'],
                   metrics={key[:-3]: host.stats(r[key] for r in samples)
                            for key in samples[0] if key.endswith('_ns')},

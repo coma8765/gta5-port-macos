@@ -34,6 +34,18 @@ def log(*samples):
 
 
 class OuterClock(unittest.TestCase):
+    def test_gameplay_limits(self):
+        rows = [dict(frame=seq, cpu_upper_ns=cpu, host_ns=service)
+                for seq, (cpu, service) in enumerate(((10_000_000, 16_000_000),
+                                                       (10_000_001, 16_000_000),
+                                                       (10_000_000, 16_000_001)), 15)]
+        self.assertTrue(outer.gameplay_budget(rows[:1])['passed'])
+        self.assertFalse(outer.gameplay_budget([])['passed'])
+        self.assertEqual(outer.gameplay_budget(rows[1:])['joint_pass'], 0)
+        self.assertEqual(outer.gameplay_budget(rows),
+                         dict(cpu_limit_ns=10_000_000, host_limit_ns=16_000_000,
+                              cpu_pass=2, host_pass=2, joint_pass=1, first_miss=16, passed=False))
+
     def test_upper_only(self):
         a = sample(lag=1, cross=True)
         b = sample(2, 1, False, a[0])
@@ -46,6 +58,8 @@ class OuterClock(unittest.TestCase):
             data.append('ARM_UPPER ' + ' '.join(f'{k}={clock[k]}' for k in outer.UPPER_FIELDS) + '\n')
             data.extend(lines((frame, z)))
         result = outer.measure(data, 1, 2, rows=True, upper_only=True)
+        self.assertEqual(result['gameplay_budget'], full['gameplay_budget'])
+        self.assertEqual(result['gameplay_budget']['joint_pass'], 2)
         self.assertEqual(result['cpu_timing'], 'upper_only')
         self.assertEqual(result['totals']['checked'], 4)
         self.assertEqual(result['totals']['fast'], 2)
