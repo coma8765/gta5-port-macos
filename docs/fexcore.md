@@ -43,6 +43,29 @@ cmake -S . -B "$PRIVATE/build" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$PRIVATE/build" --target ps5_live --parallel 2
 ```
 
+To embed multiple programs in one executable, use a fresh build directory
+and replace the single header option with a quoted list of absolute paths.
+
+```sh
+cmake -S . -B "$PRIVATE/multi" -DCMAKE_BUILD_TYPE=Release \
+  -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
+  -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON -DPS5_CPU_AUTO_PGO=OFF \
+  -DPS5_ARM_NATIVE_HEADERS="$PRIVATE/a.hpp;$PRIVATE/b.hpp"
+cmake --build "$PRIVATE/multi" --target ps5_live --parallel 2
+```
+
+Each session checks every candidate against immutable executable bytes
+before using its entry table or warm hints. Exactly one program must match.
+After a text change the dispatcher checks again. If two profiles cover the
+same executable, combine their inputs before generating a header. Listing
+both headers can create an ambiguous match and force checked fallback.
+A missing PC in the selected program also falls back, even if another
+program contains that PC. No headers are loaded at runtime.
+
+Use the original single-header option for `PS5_ARM_FIXED_PAGES`, which
+specializes one page table at compile time. The plural option cannot be
+combined with the single-header option or the generated test fixture.
+
 To cover a missing block, regenerate from an expanded profile or replace
 `--profile "$REDUCED" --blocks 6000` with `--raw "$TEXT" --base "$PC"`
 for a known executable byte range starting at its loaded guest address.
