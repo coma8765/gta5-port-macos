@@ -183,6 +183,17 @@ inline DccCaptureRanges packed_mip_planes(Address base, Address keys, Word layer
     return {base,bytes,keys,bytes/256};
 }
 
+// R11G11B10_FLOAT cube, R64KB_X, mip zero of nine, all six faces.
+// The packed storage image uses the same physical planes with uint selectors.
+inline DccCaptureRanges packed_cube_view(std::span<const Word> d) {
+    if (d.size()!=8 || (d[1] & ~255u)!=0xc2400000 || d[2]!=0x3fc03f ||
+        d[3]!=0xb1b803ac || d[4]!=5 || d[5]!=0x700080 || (d[6]&0xffffff)!=0x6b0000)
+        throw Error{"unsupported_indexed_cube_layout",0};
+    const Address base = (Address(d[0]) << 8) | (Address(d[1] & 255) << 40);
+    const Address keys = (Address(d[7]) << 16) | (Address(d[6] >> 24) << 8);
+    return packed_mip_planes(base,keys,6);
+}
+
 inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
     if (slot >= 8) throw Error{"invalid_dcc_slot", 0};
     const Word stride = 15 * slot;

@@ -293,6 +293,16 @@ inline IndexedComputeImage indexed_sampled_packed_view(const std::array<Word,8>&
     return indexed_storage_detail::resolve(d,memory,true);
 }
 
+inline IndexedComputeImage indexed_packed_cube(std::span<const Word> d,
+                                                std::span<const Snapshot> memory) {
+    const auto r = packed_cube_view(d);
+    IndexedComputeImage image{{r.address,r.bytes},{},256,256,6,4,false,{r.key_address,r.key_bytes}};
+    image.bytes = resource_range(r.address,r.bytes,memory);
+    image.metadata = resource_range(r.key_address,r.key_bytes,memory);
+    indexed_storage_detail::check_keys(image);
+    return image;
+}
+
 inline std::vector<uint8_t> indexed_storage_linear(const IndexedComputeImage& image) {
     using namespace indexed_storage_detail;
     const auto size = linear_size(image);
