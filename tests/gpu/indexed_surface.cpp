@@ -156,6 +156,25 @@ Image sampled(Word w, Word h, Word format, Word control) {
     return d;
 }
 
+void standard_srgb() {
+    const auto d = sampled(129,129,130,0x90900f2e);
+    std::vector<uint8_t> data(4*65536);
+    const std::array<uint8_t,4> texel{19,47,113,193};
+    std::memcpy(data.data()+3*65536, texel.data(), 4);
+    const std::array memory{Snapshot{source,data}};
+    const auto view = indexed_texture(d,memory);
+    check(view.format == IndexedSurfaceFormat::bgra8_srgb && !view.target &&
+          view.bytes == data.size() && view.linear.size() == 129*129*4 &&
+          !std::memcmp(view.linear.data()+view.linear.size()-4,texel.data(),4));
+    const std::array truncated{Snapshot{source,std::span(data).first(data.size()-1)}};
+    reject("missing_range",[&] { indexed_texture(d,truncated); });
+    for (auto i : {1u,2u,3u,4u,5u,6u,7u}) {
+        auto bad = d;
+        bad[i] ^= i == 1 ? 1u<<29 : i == 2 ? 1u<<13 : 1u;
+        reject("unsupported_indexed_texture",[&] { indexed_texture(bad,memory); });
+    }
+}
+
 void sampled_256() {
     // Three blocks per row, two rows, including partial tiles on both axes.
     constexpr Word width = 17, height = 9;
@@ -714,6 +733,7 @@ void packed_roundtrip() {
 int main() {
     unorm_dcc_targets();
     standard_to_linear();
+    standard_srgb();
     sampled_256();
     linear_r8_target();
     linear_r32_sample();

@@ -111,10 +111,11 @@ private:
         });
     }
 
-    IndexedSurface(TiledSurface layout, std::span<const Snapshot> memory)
+    IndexedSurface(TiledSurface layout, std::span<const Snapshot> memory,
+                   IndexedSurfaceFormat sampled = IndexedSurfaceFormat::bgra8_unorm)
         : address(layout.address), width(layout.width), height(layout.height),
           format(layout.format == TiledPixelFormat::rg16_float ? IndexedSurfaceFormat::rg16_float :
-                 IndexedSurfaceFormat::bgra8_unorm), bytes(layout.size),
+                 sampled), bytes(layout.size),
           key_address(0), key_bytes(0), target(false) {
         const auto data = resource_range(address, bytes, memory);
         detile(data, [&](Word x, Word y) {
@@ -353,14 +354,16 @@ inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const
         return {ranges,dims,IndexedSurfaceFormat::rg16_unorm,std::nullopt,memory,false};
     }
     if (d[3] == 0x91b0022c) return {tiled_image_geometry(d, TiledFormatPolicy::compiled), memory};
-    if ((d[1] & ~0xc00000ffu) != (56u << 20) || (d[2] & ~0x0fffcfffu) ||
+    if ((format != 56 && format != 130) || (d[1] & ~0xdff000ffu) || (d[2] & ~0x0fffcfffu) ||
         d[3] != 0x90900f2e || d[4] || d[5] != 0x700000 || d[6] || d[7])
         throw Error{"unsupported_indexed_texture", 0};
     // BGRA selectors are carried by the host format. color_tiles supplies
     // the common 32-bit 64 KiB block extent only, not the R_X equation.
     const auto tiles = rgba_tiles((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
                                   1 + (d[1] >> 30) + ((d[2] & 4095) << 2), 1 + (d[2] >> 14));
-    return {tiles, memory};
+    // AnyPS5 TextureFormat.cpp maps 130 to RGBA8_SRGB. The BGRA view
+    // implements the T# selectors and converts only RGB during sampling.
+    return {tiles, memory, format == 130 ? IndexedSurfaceFormat::bgra8_srgb : IndexedSurfaceFormat::bgra8_unorm};
 }
 
 // Only for shader bindings proven to use a direct T# at fragment s[0:7].
