@@ -30,7 +30,7 @@ def signal(request, name):
     os.close(fd)
 
 
-def export(args, request):
+def export(args, request, translations):
     files = {entry.name for entry in request.iterdir()}
     if files - {"request.ready", "frame.ps5s", "ranges.bin"}:
         raise ValueError("unexpected shader request file")
@@ -54,7 +54,7 @@ def export(args, request):
     indexed_pack.pack(argparse.Namespace(
         capture=frame, ranges=ranges, sha256=request.name, output=args.store / request.name,
         count=draws, grid_count=grids, first_draw=args.first_draw, spirv_val=args.spirv_val,
-        translate_stage=args.translate_stage, batch_stream=args.batch_stream))
+        translate_stage=args.translate_stage, batch_stream=args.batch_stream, translations=translations))
 
 
 def serve(args):
@@ -65,6 +65,7 @@ def serve(args):
         if not tool.is_absolute() or not tool.is_file() or not os.access(tool, os.X_OK):
             raise ValueError("expected absolute executable tool paths")
     completed = set()
+    translations = indexed_pack.TranslationCache()
     deadline = time.monotonic() + args.idle_timeout
     while len(completed) < args.limit:
         # The live producer creates this directory and renames request.ready last.
@@ -81,7 +82,7 @@ def serve(args):
                 if any(os.path.lexists(request / name) for name in ("export.ready", "export.failed")):
                     raise ValueError("shader request already answered")
                 try:
-                    export(args, request)
+                    export(args, request, translations)
                 except Exception:
                     signal(request, "export.failed")
                     raise

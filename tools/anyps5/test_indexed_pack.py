@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +20,8 @@ class IndexedPack(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.capture = self.root / "saved ; capture.ps5s"
-        self.capture.write_bytes(b"generated capture")
+        self.capture_data = b"generated capture"
+        self.capture.write_bytes(self.capture_data)
         self.output = self.root / "new pack"
         self.sha = hashlib.sha256(self.capture.read_bytes()).hexdigest()
         tool = str(Path(sys.executable).absolute())
@@ -65,7 +67,7 @@ class IndexedPack(unittest.TestCase):
             self.assertEqual(snapshot.parent, cwd)
             self.assertEqual(snapshot.stat().st_mode & 0o777, 0o400)
             self.assertNotEqual(snapshot, self.capture)
-            self.assertEqual(snapshot.read_bytes(), b"generated capture")
+            self.assertEqual(snapshot.read_bytes(), self.capture_data)
             self.assertEqual(pair.name, "pair" + ordinal)
             self.calls.append(pair.name)
             pair.mkdir()
@@ -178,6 +180,115 @@ class IndexedPack(unittest.TestCase):
                 path = self.snapshots[self.fault]
                 path.chmod(0o600)
                 path.write_bytes(bytes(path.stat().st_size))
+
+    def cached_batch(self):
+        self.stream()
+        tool = Path(sys.executable).absolute()
+        return SimpleNamespace(capture=self.capture, ranges=self.ranges, sha256=self.sha,
+                               count=2, grid_count=1, output=self.output,
+                               first_draw=tool, spirv_val=tool, translate_stage=tool,
+                               batch_stream=True, translations=indexed_pack.TranslationCache())
+
+    def test_worker_reuses_only_translations(self):
+        args = self.cached_batch()
+        indexed_pack.pack(args)
+        self.assertEqual(sum(c.startswith("translate ") for c in self.calls), 5)
+        (self.output / "pair0/vertex.metal").write_text("changed after publication")
+        self.calls.clear()
+        self.capture_data = b"next capture"
+        self.capture.write_bytes(self.capture_data)
+        args.sha256 = self.sha = indexed_pack.capture_digest(self.capture, self.ranges)
+        args.output = self.output = self.root / "new capture"
+        indexed_pack.pack(args)
+        self.assertEqual(self.compilers, ["--indexed-stream-batch"] * 2)
+        self.assertFalse(any(c.startswith(("validate ", "translate ")) for c in self.calls))
+        self.assertEqual((self.output / "pair0/vertex.metal").read_text(), "vertex")
+        for name, stage in (("pair0", "vertex"), ("pair1", "fragment"), ("grid0", "compute")):
+            folder = self.output / name
+            meta = json.loads((folder / (stage+".json")).read_bytes())
+            self.assertEqual(meta["capture_sha256"], self.sha)
+            for path, sha in json.loads((folder / "manifest.json").read_bytes()).items():
+                self.assertEqual(indexed_pack.digest(folder / path), sha)
+
+        args.output = self.output = self.root / "invalid"
+        for self.fault in ("capture", "module", "draw", "spirv_sha256"):
+            with self.assertRaises(ValueError):
+                indexed_pack.pack(args)
+            self.assertFalse(self.output.exists())
+        self.fault = ""
+        self.bad_grid = dict(buffer_active=[1])
+        with self.assertRaisesRegex(ValueError, "invalid grid activity"):
+            indexed_pack.pack(args)
+        self.assertFalse(self.output.exists())
+
+    def test_failed_pair_not_cached_and_hit_rechecks_reflection(self):
+        args = self.cached_batch()
+        self.vertex_array()
+        self.vertex_resources[0]["count"] = 1
+        with self.assertRaises(ValueError):
+            indexed_pack.pack(args)
+        self.assertFalse(self.output.exists())
+        self.vertex_array()
+        self.calls.clear()
+        indexed_pack.pack(args)
+        self.assertEqual(self.calls.count("translate vertex"), 2)
+        # Still an array, hence identical translation flags, but the new
+        # guest layout no longer agrees with the cached Metal reflection.
+        self.calls.clear()
+        args.output = self.output = self.root / "mismatched reflection"
+        self.vertex_bindings[0].update(count=1, image_samplers=[0],
+                                       guest_descriptor=self.vertex_bindings[0]["guest_descriptor"][:8])
+        with self.assertRaisesRegex(ValueError, "ABI mismatch"):
+            indexed_pack.pack(args)
+        self.assertNotIn("translate vertex", self.calls)
+        self.assertFalse(self.output.exists())
+
+    def test_worker_translation_identity(self):
+        args = self.cached_batch()
+        args.translate_stage = self.root / "translator"
+        args.translate_stage.write_bytes(b"tool A")
+        args.translate_stage.chmod(0o700)
+        indexed_pack.pack(args)
+        self.calls.clear()
+        args.output = self.output = self.root / "replacement"
+        args.translate_stage.write_bytes(b"tool B")
+        indexed_pack.pack(args)
+        self.assertEqual(sum(c.startswith("translate ") for c in self.calls), 5)
+        self.calls.clear()
+        args.output = self.output = self.root / "mixed mesh"
+        self.mesh = True
+        indexed_pack.pack(args)
+        # Same fragment SPIR-V, different Vulkan target for pair0.
+        self.assertEqual(self.calls.count("validate fragment"), 1)
+        self.assertEqual(self.calls.count("translate fragment"), 1)
+        self.calls.clear()
+        args.output = self.output = self.root / "array"
+        self.mesh = False
+        self.vertex_array()
+        indexed_pack.pack(args)
+        self.assertEqual(self.calls.count("translate vertex"), 2)
+        self.assertNotIn("translate fragment", self.calls)
+
+    def test_worker_cache_budgets(self):
+        metal, abi = self.root / "test.metal", self.root / "test.abi.json"
+        for count, size in [(2, 100), (100, 4)]:
+            cache = indexed_pack.TranslationCache(count, size)
+            def put(key, data=b"x"):
+                metal.write_bytes(data)
+                abi.write_bytes(b"a")
+                cache.remember(key, metal, abi)
+                metal.unlink()
+                abi.unlink()
+            put("a")
+            put("b")
+            self.assertTrue(cache.restore("a", metal, abi))
+            put("c")
+            self.assertFalse(cache.restore("b", metal, abi))
+            put("too large", bytes(size))
+            self.assertFalse(cache.restore("too large", metal, abi))
+            self.assertTrue(cache.restore("a", metal, abi))
+            with self.assertRaises(FileExistsError):
+                cache.restore("c", metal, abi)
 
     def test_native_barycentric_link(self):
         port = dict(location=1, scalar="float", width=32, components=4, per_vertex=False, flat=False)

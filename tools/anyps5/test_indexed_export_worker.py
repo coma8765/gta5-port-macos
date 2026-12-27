@@ -24,6 +24,7 @@ class IndexedExport(unittest.TestCase):
                      "--first-draw", tool, "--translate-stage", tool, "--spirv-val", tool,
                      "--idle-timeout", "1"]
         self.calls = []
+        self.translations = []
         for name in ("build_pair", "build_grid"):
             mock = patch.object(indexed_pack, name, side_effect=self.build)
             mock.start()
@@ -34,6 +35,7 @@ class IndexedExport(unittest.TestCase):
         self.assertFalse((args.capture.parent / "export.ready").exists())
         self.assertEqual(indexed_pack.capture_digest(snapshot, ranges), args.sha256)
         self.calls.append((args.sha256, folder.name, ordinal))
+        self.translations.append(args.translations)
         if args.batch_stream and ranges is not None:
             self.assertTrue(folder.is_dir())
         else:
@@ -70,6 +72,14 @@ class IndexedExport(unittest.TestCase):
             self.assertFalse((item / "export.failed").exists())
             self.assertTrue((self.store / item.name / "pair0").is_dir())
         self.assertTrue((self.store / b.name / "grid0").is_dir())
+        self.assertEqual(len(set(self.translations)), 1)
+        self.requests = self.root / "next-requests"
+        self.store = self.root / "next-store"
+        self.store.mkdir(mode=0o700)
+        self.argv[1], self.argv[3] = str(self.requests), str(self.store)
+        self.request()
+        worker.main(self.argv)
+        self.assertIsNot(self.translations[0], self.translations[-1])
 
     def batch(self, counts, expected):
         plain = self.request()

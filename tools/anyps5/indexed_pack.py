@@ -1,6 +1,7 @@
 """Compile indexed draws and optional compute grids from one verified PS5S capture."""
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -45,6 +46,56 @@ def artifact(path):
     if path.is_symlink() or not path.is_file() or not path.stat().st_size:
         raise ValueError(f"missing or invalid artifact {path.name}")
     return path
+
+
+class TranslationCache:
+    """One serial worker's immutable Metal/ABI outputs, never guest bindings."""
+
+    def __init__(self, max_entries=256, max_bytes=64 << 20):
+        self._entries = OrderedDict()
+        self._bytes = 0
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+
+    def restore(self, key, metal, abi):
+        if key not in self._entries:
+            return False
+        self._entries.move_to_end(key)
+        for path, data in zip((metal, abi), self._entries[key]):
+            with path.open("xb") as out:
+                out.write(data)
+        return True
+
+    def remember(self, key, metal, abi):
+        if key in self._entries or not self._max_entries:
+            return
+        if metal.stat().st_size + abi.stat().st_size > self._max_bytes:
+            return
+        data = metal.read_bytes(), abi.read_bytes()
+        size = sum(map(len, data))
+        if size > self._max_bytes:
+            return
+        while len(self._entries) >= self._max_entries or self._bytes + size > self._max_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self._bytes -= sum(map(len, evicted))
+        self._entries[key] = data
+        self._bytes += size
+
+
+def translate(run, args, spv, module, target, flags):
+    stage = module["stage"]
+    metal, abi = spv.with_suffix(".metal"), spv.with_suffix(".abi.json")
+    cache = getattr(args, "translations", None)
+    if cache is not None:
+        # Caller just authenticated the emitted SPIR-V against this digest.
+        key = (args.tool_identity, module["spirv_sha256"], stage, target, tuple(flags))
+        if cache.restore(key, metal, abi):
+            return abi, None
+    run(args.spirv_val, "--target-env", target, spv)
+    run(args.translate_stage, spv, stage, metal, abi, *flags)
+    if digest(artifact(spv)) != module["spirv_sha256"]:
+        raise ValueError("SPIR-V changed during translation")
+    return abi, (key, metal, abi) if cache is not None else None
 
 
 def array_image(stage, items, *, abi=False, check_plain=False):
@@ -350,6 +401,7 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
         raise ValueError("mesh requires stream provenance")
     vertex = vertex_abi = None
     stages = ("mesh", "fragment") if mesh else STAGES
+    pending = []
     for stage in stages:
         spv = artifact(pair / (stage + ".spv"))
         module = json.loads(artifact(pair / (stage + ".json")).read_bytes())
@@ -366,16 +418,16 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
                 raise ValueError(f"pair{ordinal} {stage} stream draw mismatch")
         activity = check_fragment_activity(module)
         array = array_image(stage, module.get("bindings", []), check_plain=activity)
-        run(args.spirv_val, "--target-env", "vulkan1.2" if mesh else "vulkan1.1", spv)
-        abi = pair / (stage + ".abi.json")
         extra = ["--simd32-vertex"] if stage == "vertex" else []
         if array and (4 if stage == "vertex" else 69) in array:
             extra.append("--indexed-array-image")
         if not mesh and any(b.get("role") in (6, 7) for b in module.get("bindings", [])):
             extra.append("--indexed-auxiliary")
         flags = [] if stage == "mesh" else ["--scalar-regions"]
-        run(args.translate_stage, spv, stage, pair / (stage + ".metal"), abi,
-            "--inline-precise", *flags, *extra)
+        abi, entry = translate(run, args, spv, module, "vulkan1.2" if mesh else "vulkan1.1",
+                               ["--inline-precise", *flags, *extra])
+        if entry:
+            pending.append(entry)
         reflection = json.loads(artifact(abi).read_bytes())
         if (not isinstance(reflection, dict) or reflection.get("entry_point") != stage + "_main" or
                 array_image(stage, reflection.get("resources", []), abi=True, check_plain=activity) != array):
@@ -405,6 +457,8 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
                 raise ValueError(f"pair{ordinal} invalid mesh reflection")
 
     seal(pair, {name.replace("vertex.", "mesh.") for name in ARTIFACTS} if mesh else ARTIFACTS)
+    for entry in pending:
+        args.translations.remember(*entry)
 
 
 def seal(directory, expected):
@@ -559,16 +613,16 @@ def build_grid(run, args, snapshot, grid, ordinal, ranges):
             type(dispatch.get("ordinal")) is not int or dispatch["ordinal"] != ordinal or
             not grid_size(dispatch.get("groups")) or not grid_size(dispatch.get("local"))):
         raise ValueError("grid dispatch mismatch")
-    run(args.spirv_val, "--target-env", "vulkan1.1", spv)
     check_grid_activity(dispatch, module.get("bindings"))
-    abi = grid / "compute.abi.json"
-    run(args.translate_stage, spv, "compute", grid / "compute.metal", abi)
+    abi, entry = translate(run, args, spv, module, "vulkan1.1", [])
     reflection = json.loads(artifact(abi).read_bytes())
     if (not isinstance(reflection, dict) or reflection.get("entry_point") != "compute_main" or
             not grid_size(reflection.get("local")) or not isinstance(reflection.get("resources"), list)):
         raise ValueError("grid ABI mismatch")
     check_grid_images(module["bindings"], reflection["resources"])
     seal(grid, {"compute.json", "compute.spv", "compute.metal", "compute.abi.json"})
+    if entry:
+        args.translations.remember(*entry)
 
 
 def pack(args):
@@ -579,6 +633,8 @@ def pack(args):
     for tool in (args.first_draw, args.spirv_val, args.translate_stage):
         if not tool.is_absolute() or not tool.is_file() or not os.access(tool, os.X_OK):
             raise ValueError(f"expected absolute executable path for {tool}")
+    if getattr(args, "translations", None) is not None:
+        args.tool_identity = tuple((tool, digest(tool)) for tool in (args.spirv_val, args.translate_stage))
     if not args.capture.is_file():
         raise ValueError("expected a regular capture file")
     if args.ranges is not None and not args.ranges.is_file():
