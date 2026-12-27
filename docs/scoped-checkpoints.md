@@ -549,7 +549,19 @@ are unchanged.
 since this launch. Its subset `direct_indexed_flips_this_run` counts
 direct display batches. None of these counts measures visible content.
 `specialized_indexed_flips_this_run` counts successful presentations
-through the compatibility renderer since launch. To verify shared coverage,
-require at least one shared presentation and zero specialized presentations.
+through the compatibility renderer since launch.
+
+`specialized_indexed_attempts_this_run` counts every invocation of that
+renderer, including failures during validation. Each attempt has one cause.
+
+* `specialized_indexed_no_store_this_run` counts submissions without a configured shader store.
+* `specialized_indexed_unmatched_this_run` counts submissions that matched neither shared routing hint with a store configured.
+* `specialized_indexed_declined_this_run` counts direct submissions where the shared path returned no result because inputs or the matching pack were missing.
+
+A shared execution error stops the submission without a compatibility attempt.
+`specialized_indexed_failures_this_run` equals attempts minus specialized flips.
+These diagnostics start at zero on restore. To verify shared indexed coverage,
+require at least one shared presentation and zero specialized attempts.
+Check every invocation, including the failure report before any retry.
 For a resumed session, compare the sum of shared and specialized counts with
 the increase in `indexed_flips`. Direct batches are already included in shared.

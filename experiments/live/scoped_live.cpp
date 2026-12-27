@@ -79,10 +79,7 @@ struct Progress {
     uint64_t retired_dma{}, retired_waits{}, retired_acquires{}, indexed_flips{};
     // Diagnostics for this invocation only. Restored flips do not count as
     // evidence that a pack was selected by the current launcher.
-    uint64_t shared_indexed_flips_this_run{}, direct_indexed_flips_this_run{};
-    // Direct is a subset of shared. Specialized counts only successful
-    // presentations through the compatibility renderer.
-    uint64_t specialized_indexed_flips_this_run{};
+    ScopedIndexedRoutes indexed_routes;
     uint64_t retired_exports_this_run{};
     bool varied_flip{};
     uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
@@ -140,9 +137,14 @@ struct Progress {
                   << ",\"retired_dma\":" << retired_dma << ",\"retired_waits\":" << retired_waits
                   << ",\"retired_acquires\":" << retired_acquires
                   << ",\"indexed_flips\":" << indexed_flips
-                  << ",\"shared_indexed_flips_this_run\":" << shared_indexed_flips_this_run
-                  << ",\"direct_indexed_flips_this_run\":" << direct_indexed_flips_this_run
-                  << ",\"specialized_indexed_flips_this_run\":" << specialized_indexed_flips_this_run
+                  << ",\"shared_indexed_flips_this_run\":" << indexed_routes.shared_flips
+                  << ",\"direct_indexed_flips_this_run\":" << indexed_routes.direct_flips
+                  << ",\"specialized_indexed_flips_this_run\":" << indexed_routes.specialized_flips
+                  << ",\"specialized_indexed_attempts_this_run\":" << indexed_routes.attempts()
+                  << ",\"specialized_indexed_failures_this_run\":" << indexed_routes.failures()
+                  << ",\"specialized_indexed_no_store_this_run\":" << indexed_routes.no_store
+                  << ",\"specialized_indexed_unmatched_this_run\":" << indexed_routes.unmatched
+                  << ",\"specialized_indexed_declined_this_run\":" << indexed_routes.declined
                   << ",\"retired_exports_this_run\":" << retired_exports_this_run
                   << ",\"varied_flip_detected\":" << (varied_flip ? "true" : "false")
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
@@ -170,7 +172,7 @@ uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
     return 0;
 }
 
-void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
+void execute(cpu::Engine& engine, const loader::Plan& plan, const ScopedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity,
@@ -425,7 +427,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (!waiting || (options.shader_store && !options.gpu_directory)) &&
             options.deadline_due(std::chrono::steady_clock::now(), deadline);
         if (options.save && !options.failure && (near_limit || varied_flip ||
-            options.shared_flip_due(progress.shared_indexed_flips_this_run) ||
+            options.shared_flip_due(progress.indexed_routes.shared_flips) ||
             (options.calls && progress.calls == options.calls) ||
             (options.exports && progress.retired_exports_this_run == options.exports) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
@@ -571,7 +573,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& nid = progress.nid;
         if (!progress.calls)
             check(b.required.module == "libc.prx" && nid == "bzQExy189ZI" &&
-                  progress.caller == startup.entry.rip + 25 &&
+                  progress.caller == startup.init_env_return_pc &&
                   (pc == init_trap || services::init_env(engine.memory(), regs, b.target, progress.caller)),
                   "invalid_scoped_init_env");
         if (bridge.installed(pc)) {
@@ -686,27 +688,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 capture, descriptor, clock_ticks, owned_shader);
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
-                            std::optional<ScopedSyncResult> shared;
-                            if (options.shader_store && (offscreen_indexed(words) || direct_indexed_display(words)))
-                                shared = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
+                            auto shared = [&](bool& flipped) {
+                                return execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
                                     capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store,
-                                    [&] { return counter.read(); }, presented, options.varied ? &varied_flip : nullptr,
+                                    [&] { return counter.read(); }, flipped, options.varied ? &varied_flip : nullptr,
                                     window ? &display_request : nullptr, options.gpu_directory,
                                     requests ? &*requests : nullptr,
                                     waiting ? std::nullopt : previous_fill);
-                            if (shared) result = *shared;
-                            else {
-                                result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
+                            };
+                            auto specialized = [&] {
+                                return execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                                     capture, descriptor, clock_ticks, owned_shader, [&] { return counter.read(); },
                                     options.varied ? &varied_flip : nullptr, vm, window ? &display_request : nullptr);
-                                presented = true;
-                            }
+                            };
+                            result = progress.indexed_routes.execute(options.shader_store, words, presented, shared, specialized);
                             if (presented) {
                                 ++progress.indexed_flips;
-                                if (shared) {
-                                    ++progress.shared_indexed_flips_this_run;
-                                    if (direct_indexed_display(words)) ++progress.direct_indexed_flips_this_run;
-                                } else ++progress.specialized_indexed_flips_this_run;
                                 session.begin_scoped_flip_interval();
                             }
                         } else {

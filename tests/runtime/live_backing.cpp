@@ -1,4 +1,5 @@
 #include "backing.hpp"
+#include "relocations.hpp"
 #include "init.hpp"
 
 #include <iostream>
@@ -22,26 +23,58 @@ static void init_tables() {
         }
     } tables;
 
-    constexpr uint64_t base = 0x40000000;
+    constexpr uint64_t base = 0x40000000, entry = 0x180, init = 0x40, table = 0x3000;
     Mapping image;
     image.bias = base;
-    image.module.init = 0x10;
-    image.module.entry = 0x70;
-    image.module.segments = {{0, 0, 0x1000, 0x2000, 1}};
-    auto& words = tables.words;
-    words[base + 0x2252640] = base + 0x70;
-    words[base + 0x2253310] = UINT64_MAX;
-    std::vector<uint64_t> expected;
-    for (unsigned i = 0; i < 144; ++i) {
-        words[base + 0x2253318 + 8 * i] = base + 0x100 + i;
-        expected.push_back(base + 0x100 + 143 - i);
-    }
-    if (verify_init_tables(image, tables) != expected)
-        throw std::runtime_error("wrong initializer order");
+    image.module.init = init;
+    image.module.entry = entry;
+    image.module.segments = {{0x100, 0, 0x1000, 0x2000, 1}, {0x1100, table, 0x100, 0x200, 6}};
+    std::vector<uint8_t> file(0x1200);
+    auto code = std::span(file).subspan(0x100 + init);
+    auto emit = [&](size_t at, std::initializer_list<uint8_t> opcode) {
+        std::ranges::copy(opcode, code.begin() + at);
+    };
+    auto rip = [&](size_t at, uint64_t address) {
+        const uint32_t displacement = address - (init + at + 7);
+        std::ranges::copy(std::bit_cast<std::array<uint8_t, 4>>(displacement), code.begin() + at + 3);
+    };
+    emit(7, {0x48, 0x8d, 0x1d});
+    rip(7, entry);
+    emit(14, {0x48, 0x3b, 0x1d});
+    rip(14, table + 0x80);
+    emit(21, {0x73, 30});
+    emit(23, {0x4c, 0x8d, 0x35});
+    rip(23, entry);
+    emit(53, {0x48, 0x8d, 0x1d});
+    emit(60, {0xeb, 6});
+    emit(64, {0x48, 0x83, 0xc3, 0xf8});
+    emit(68, {0x48, 0x8b, 0x03});
+    emit(76, {0x48, 0x83, 0xf8, 0xff});
+    emit(80, {0x74, 4});
+    emit(82, {0xff, 0xd0});
+    emit(84, {0xeb, 0xea});
 
+    auto& words = tables.words;
+    words[base + table + 0x80] = base + entry;
+    words[base + table] = UINT64_MAX;
+    auto verify = [&] { return verify_init_tables(image, file, tables, base + 0x200); };
+    std::vector<uint64_t> expected;
+    for (unsigned count = 0; count <= 3; ++count) {
+        const auto last = table + count * 8;
+        rip(53, last);
+        if (count) {
+            image.module.relocations.push_back({last, 0, 8, 0, false});
+            words[base + last] = base + 0x300 + count;
+            expected.insert(expected.begin(), words.at(base + last));
+        }
+        const auto result = verify();
+        if (result.targets != expected || result.indirect_call != base + init + 82 ||
+            result.address != base + init || result.return_pc != base + 0x200)
+            throw std::runtime_error("wrong initializer layout");
+    }
     auto rejects = [&](std::string_view reason) {
         try {
-            verify_init_tables(image, tables);
+            verify();
         } catch (const std::runtime_error& error) {
             if (reason == error.what()) return;
             throw;
@@ -53,23 +86,89 @@ static void init_tables() {
     image.bias = UINT64_MAX - 7;
     rejects("invalid_init_layout");
     image.bias = base;
-    words[base + 0x2252640] += 8;
+    for (auto at : {7, 15, 21, 23, 54, 60, 67, 68, 79, 80, 83, 85}) {
+        code[at] ^= 1;
+        rejects("invalid_init_instruction");
+        code[at] ^= 1;
+    }
+    for (auto last : {table + 1, table + 0x100, table - 8}) {
+        rip(53, last);
+        rejects("invalid_init_layout");
+    }
+    rip(53, table + 24);
+    words[base + table + 0x80] += 8;
     rejects("unexpected_init_range");
-    words[base + 0x2252640] -= 8;
-    words[base + 0x2253310] = 0;
+    words[base + table + 0x80] -= 8;
+    words[base + table] = base + 0x300;
     rejects("invalid_init_sentinel");
-    words[base + 0x2253310] = UINT64_MAX;
+    words[base + table] = UINT64_MAX;
     for (auto flags : {4, 7}) {
         image.module.segments.front().flags = flags;
-        rejects("invalid_init_target");
+        rejects("invalid_init_layout");
     }
     image.module.segments.front().flags = 1;
-    for (auto pc : std::array<uint64_t, 4>{0, UINT64_MAX, base - 1, base + 0x1000}) {
-        words[base + 0x2253318] = pc;
+    words[base + table + 8] = UINT64_MAX;
+    rejects("invalid_init_sentinel");
+    for (auto pc : std::array<uint64_t, 3>{0, base - 1, base + 0x1000}) {
+        words[base + table + 8] = pc;
         rejects("invalid_init_target");
     }
-    words.erase(base + 0x2253790);
+    words.erase(base + table + 24);
     rejects("init_table_read_denied");
+}
+
+static void relocated_slots(Plan plan) {
+    auto& image = plan.modules.emplace_back();
+    image.bias = 0x1000;
+    image.module.relocation_counts = {{1, 2}, {6, 3}, {7, 3}, {8, 1}};
+    plan.bindings.reserve(plan.bindings.size() + 2);
+    auto& relative = plan.bindings.emplace_back();
+    relative.target = 0x2000;
+    relative.type = 8;
+    relative.decision = BindingDecision::relative;
+    relative.addend = -8;
+    relative.value = image.bias - 8;
+    auto& deferred = plan.bindings.emplace_back();
+    deferred.target = 0x2008;
+    deferred.type = 7;
+    deferred.deferred = true;
+    deferred.decision = BindingDecision::deferred;
+
+    PreparedStartup startup;
+    std::map<uint64_t, uint64_t> slots;
+    for (const auto& b : plan.bindings) {
+        const auto value = b.deferred ? 0x71000000 : b.value;
+        slots.emplace(b.target, value);
+        if (b.type == 7) startup.targets.emplace(value, &b);
+    }
+    auto verify = [&] {
+        return verify_relocated_slots(plan, startup, [&](uint64_t target) { return slots.at(target); });
+    };
+    const auto counts = verify();
+    if (counts.relative != 1 || counts.eager != 5 || counts.lazy != 3 || counts.deferred != 1)
+        throw std::runtime_error("wrong relocation counts");
+    auto rejects = [&](std::string_view reason) {
+        try {
+            verify();
+        } catch (const std::runtime_error& error) {
+            if (error.what() == reason) return;
+            throw;
+        }
+        throw std::runtime_error("invalid relocation accepted");
+    };
+    ++image.module.relocation_counts.at(8);
+    rejects("unexpected_binding_set");
+    --image.module.relocation_counts.at(8);
+    deferred.decision = BindingDecision::bound;
+    rejects("invalid_deferred_call");
+    deferred.decision = BindingDecision::deferred;
+    slots.at(deferred.target) = 0x70000001;
+    rejects("invalid_plt_trap");
+    slots.at(deferred.target) = 0x71000000;
+    ++slots.at(0x2000);
+    rejects("incorrect_relocation");
+    ++relative.value;
+    rejects("invalid_relative_binding");
 }
 
 int main() try {
@@ -143,6 +242,7 @@ int main() try {
     for (const auto& b : plan.bindings)
         if (b.type == 7) startup.targets.emplace(b.value, &b);
     verify_eager_backing(plan, startup);
+    relocated_slots(plan);
 
     auto rejects = [&](std::string_view expected) {
         try {
