@@ -535,6 +535,10 @@ protected:
     uint64_t service_mutations{};
 #endif
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
+#ifdef PS5_ARM_SERVICE_RESUME
+    FexExecutor::Controls offered_controls{}, checked_controls{};
+    void clear_controls() { offered_controls = checked_controls = {}; }
+#endif
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
 #endif
@@ -617,6 +621,9 @@ private:
 
     void spill_resident() {
         if (!resident) return;
+#ifdef PS5_ARM_SERVICE_RESUME
+        clear_controls();
+#endif
 #ifdef PS5_FEXCORE
         if (lazy) lazy->materialize(engine.get());
 #endif
@@ -645,6 +652,10 @@ private:
     }
 
     void write_register(uc_context* context, int reg, const void* value) {
+#ifdef PS5_ARM_SERVICE_RESUME
+        if (reg == UC_X86_REG_RIP || reg == UC_X86_REG_EFLAGS || reg == UC_X86_REG_MXCSR ||
+            reg == UC_X86_REG_RSP) clear_controls();
+#endif
 #ifdef PS5_FEXCORE
         if (lazy && resident == context && reg != UC_X86_REG_RIP) {
             if (reg == UC_X86_REG_RAX || reg == UC_X86_REG_R11) {
@@ -1975,6 +1986,12 @@ public:
         const bool restoring = resident != context;
 #endif
         load_context(context);
+#ifdef PS5_ARM_SERVICE_RESUME
+        // Consume before any budget, stop, cancellation or deadline exit.
+        // A context change above has already invalidated both handoffs.
+        auto continuation = checked_controls;
+        clear_controls();
+#endif
 #ifdef PS5_ARM_WORKER_SHADOW
         // A paused setter invalidates the prior snapshot, but the active
         // checked and lazy banks must still agree on their common slots.
@@ -2028,7 +2045,12 @@ public:
             } else if constexpr (PrimaryFex) {
                 FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline,
                                      bool(retire), exits_seen == 0};
+#ifdef PS5_ARM_SERVICE_RESUME
+                auto boundary = executor->dispatch(engine.get(), run, continuation);
+                if (boundary == FexExecutor::Boundary::service) offered_controls = continuation;
+#else
                 auto boundary = executor->dispatch(engine.get(), run);
+#endif
                 if (exits_seen && reenter && boundary == FexExecutor::Boundary::fallback)
                     executor->observe_reentry(reentry_pc, remaining - run.remaining);
                 if (remaining != run.remaining) mark_started();
@@ -2378,11 +2400,13 @@ protected:
         threads[thread].shadow_valid = true;
     }
 #endif
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     bool resident_owner(unsigned thread) const {
         return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
                resident == threads[thread].saved.get();
     }
+#endif
+#ifdef PS5_ARM_SERVICE_PROBE
     bool service_controls(uint32_t& flags, uint32_t& mxcsr) const {
         // Register-only queries on the matched resident. No guest memory
         // access, vector materialization, callback or deadline check.
@@ -2816,6 +2840,12 @@ public:
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
         if (fence_host) return std::nullopt;
+#ifdef PS5_ARM_SERVICE_RESUME
+        const auto candidate = offered_controls;
+        clear_controls();
+        const bool matching = candidate.pc && paused_at_service && candidate.pc == trap.state.rip &&
+                              use_hosts && thread < first_child && resident_owner(thread);
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         auto& o = observation;
         const bool observed = o.phase == Observation::ready && paused_at_service && thread == o.thread &&
@@ -2824,14 +2854,19 @@ public:
 #endif
         paused_at_service = false;
         if (thread >= first_child && hosts.contains(thread)) return std::nullopt;
-#ifdef PS5_ARM_SERVICE_PROBE
         auto result = CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
+#ifdef PS5_ARM_SERVICE_RESUME
+        // The checked C3 validator has reread the live slot and committed
+        // RIP and RSP. C3 preserves EFLAGS and MXCSR. A decline must never
+        // offer the old controls to the ordinary fallback.
+        if (matching && result)
+            checked_controls = {result->state.rip, candidate.flags, candidate.mxcsr};
+#endif
+#ifdef PS5_ARM_SERVICE_PROBE
         if (observed && result && budget && unspent() == budget - 1 && o.same_return(*result))
             o.phase = Observation::committed;
-        return result;
-#else
-        return CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
 #endif
+        return result;
     }
 #endif
 #endif

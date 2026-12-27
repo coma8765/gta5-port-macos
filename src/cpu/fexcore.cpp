@@ -687,6 +687,10 @@ struct FexExecutor::Impl {
     std::optional<uint64_t> coverage_after;
     // Only the single resident context may own deferred register banks.
     bool lazy_state{}, pending{};
+#ifdef PS5_ARM_SERVICE_RESUME
+    bool resume_services{}, verify_services{};
+    uint64_t offered{}, resumed{}, verified{}, reused_mxcsr{};
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     bool native_service{};
     uint64_t service_rip{}, service_epoch{}, service_charges{};
@@ -1161,7 +1165,11 @@ struct FexExecutor::Impl {
     // serializes publication of mappings, code writes, and guest execution.
     // Never dispatch a private fragment through the guest-address context.
     template<bool WideDeadline>
-    Boundary continuous(uc_engine* uc, Run& r, uint32_t flags) {
+    Boundary continuous(uc_engine* uc, Run& r, uint32_t flags
+#ifdef PS5_ARM_SERVICE_RESUME
+                        , Controls* handoff = nullptr, uint32_t entry_mxcsr = 0
+#endif
+                        ) {
         auto& run = hooks.run;
         auto& frame = *thread->CurrentFrame;
         auto& cpu = frame.State;
@@ -1231,6 +1239,15 @@ struct FexExecutor::Impl {
                     }
                     if (!transfer(uc, *ctx, thread, outputs, &out))
                         throw std::runtime_error("fex_guest_export");
+#if defined(PS5_ARM_SERVICE_RESUME) && defined(FEXCORE_CHECKED_VEX_V1)
+                    // Publish the exact compact flag export only for a wholly
+                    // native service edge with the entire bank still resident.
+                    if (handoff && boundary == Boundary::service && r.primary && pending &&
+                        compact && resume_native && fp_enabled && live_vectors == 0xffff) {
+                        *handoff = {r.pc, out.published_flags(compact_flags), fp.mxcsr};
+                        ++offered;
+                    }
+#endif
                 }
             }
             const auto elapsed = detailed_timing ? now() - start : 0;
@@ -1358,6 +1375,13 @@ struct FexExecutor::Impl {
                     if (!fp_checked) {
                         uint64_t fpcr{};
                         asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+#ifdef PS5_ARM_SERVICE_RESUME
+                        // Recheck host FPCR even after a matched service.
+                        if (compact && entry_mxcsr) {
+                            fp.mxcsr = entry_mxcsr;
+                            ++reused_mxcsr;
+                        }
+#endif
                         if (!fp.mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &fp.mxcsr) != UC_ERR_OK)
                             throw std::runtime_error("arm_native_mxcsr");
                         fp_checked = true;
@@ -1716,6 +1740,12 @@ struct FexExecutor::Impl {
             if (std::string_view(arm_mode) != "1" || !continuous_requested() || ahead)
                 throw std::invalid_argument("arm_native_requires_checked_jit");
             arm = std::make_unique<arm_native::Dispatcher>();
+#ifdef PS5_ARM_SERVICE_RESUME
+            if (const auto* mode = std::getenv("PS5_EXPERIMENT_ARM_SERVICE_RESUME")) {
+                verify_services = std::string_view(mode) == "verify";
+                resume_services = verify_services || std::string_view(mode) == "1";
+            }
+#endif
 #ifdef FEXCORE_CHECKED_METRICS_V1
             if (!arm->warm_sites().empty()) checked_plan.pending = true;
 #endif
@@ -1946,6 +1976,11 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+#ifdef PS5_ARM_SERVICE_RESUME
+        if (resume_services)
+            std::fprintf(stderr, "ARM_RESUME_CONTROLS offered=%llu resumed=%llu verified=%llu mxcsr=%llu\n",
+                         offered, resumed, verified, reused_mxcsr);
+#endif
         if (deadline_500x)
             std::fprintf(stderr, "FEX_DEADLINE_500X interval=%llu polls=%llu skipped=%llu\n",
                          static_cast<unsigned long long>(deadline_interval), deadline_reads, deadline_skips);
@@ -2587,6 +2622,15 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
 }
 
 FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
+#ifdef PS5_ARM_SERVICE_RESUME
+    Controls unused;
+    return dispatch(uc, r, unused);
+}
+
+FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& handoff) {
+    const auto carried = handoff;
+    handoff = {};
+#endif
     auto& x = *impl;
 #ifdef PS5_ARM_SERVICE_PROBE
     x.native_service = false;
@@ -2599,6 +2643,23 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     bool have_mxcsr = false, changed_fp = false;
     constexpr int ids[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS};
     void* inputs[]{&r.pc, &flags};
+#ifdef PS5_ARM_SERVICE_RESUME
+    const bool reuse = carried.pc && x.resume_services && x.pending && x.live_vectors == 0xffff &&
+                       x.deadline_500x && r.primary && !x.profit;
+    if (reuse) {
+        if (x.verify_services) {
+            constexpr int check[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS, UC_X86_REG_MXCSR};
+            void* values[]{&r.pc, &flags, &mxcsr};
+            if (uc_reg_read_batch(uc, check, values, 3) != UC_ERR_OK ||
+                r.pc != carried.pc || flags != carried.flags || mxcsr != carried.mxcsr)
+                throw std::runtime_error("arm_service_resume_mismatch");
+            ++x.verified;
+        }
+        r.pc = carried.pc;
+        flags = carried.flags;
+        ++x.resumed;
+    } else
+#endif
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (x.hooks.guest && x.profit && r.primary) {
         // Most measured entries are retained. Decide before reconstructing
@@ -2614,6 +2675,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (x.hooks.guest) {
+#ifdef PS5_ARM_SERVICE_RESUME
+        if (x.resume_services && x.deadline_500x)
+            return x.continuous<true>(uc, r, flags, &handoff, reuse ? carried.mxcsr : 0);
+#endif
         if (x.deadline_500x) [[unlikely]] return x.continuous<true>(uc, r, flags);
         return x.continuous<false>(uc, r, flags);
     }
