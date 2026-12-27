@@ -20,6 +20,7 @@
 #include "gpu/storage_guard.hpp"
 #include "gpu/first_draw_inputs.hpp"
 #include "gpu/metal/ordered_frame.hpp"
+#include "gpu/metal/ordered_passes.hpp"
 #include "gpu/metal/observed_batch.hpp"
 
 #include <iostream>
@@ -968,24 +969,12 @@ std::optional<MTLClearColor> immediate_flip_clear(const metal::OrderedFrameRepla
     return MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
 }
 
-id<MTLRenderCommandEncoder> begin_compiled_render(id<MTLCommandBuffer> commands, id<MTLTexture> target,
-                                                 id<MTLBuffer> visibility, size_t offset) {
-    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = target;
-    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.visibilityResultBuffer = visibility;
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) throw Error{"compiled_metal_render_encoder", offset, 0, 0, "renderer"};
-    return encoder;
-}
-
-void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const CommandEvent& draw,
+void encode_draw(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder, const CommandEvent& draw,
                  const PreparedPipeline& prepared, const StageResources& vertex_resources,
-                 const StageResources& fragment_resources, id<MTLTexture> target_texture,
+                 const StageResources& fragment_resources,
                  std::span<const id<MTLTexture>> sampled_textures, CompiledSampler sampling,
                  id<MTLBuffer> visibility = nil, ReplayCache* cache = nullptr,
-                 id<MTLRenderCommandEncoder> open_pass = nil,
+                 DrawUploads* uploads = nullptr,
                  id<MTLRenderPipelineState> coverage = nil) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
@@ -995,30 +984,23 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
     const size_t vertex_prefix = size_t(raster.first_vertex) * vertices.stride;
     if (vertex_prefix > 16u * 1024 * 1024 || vertices.bytes.size() > 16u * 1024 * 1024 - vertex_prefix)
         throw reject("compiled_vertex_upload_budget");
-    auto* uploads = open_pass && cache ? &cache->uploads : nullptr;
     const auto [vertex_data, vertex_offset] = uploads ?
         uploads->copy(device, vertices.bytes, vertex_prefix) :
         DrawUploads::standalone(device, vertices.bytes, vertex_prefix);
     if (!sampler || !vertex_data) throw reject("compiled_metal_draw_resources");
-    auto encoder = open_pass ? open_pass : begin_compiled_render(commands, target_texture, visibility, draw.offset);
-    [encoder setRenderPipelineState:pipeline];
+    const auto topology = metal::bind_raster(encoder, pipeline, raster, visibility);
     [encoder setVertexBuffer:vertex_data offset:vertex_offset atIndex:3];
     bind_stage(device, encoder, vertex_resources, true, draw.offset, uploads);
     bind_stage(device, encoder, fragment_resources, false, draw.offset, uploads);
     for (NSUInteger slot = 0; slot < sampled_textures.size(); ++slot)
         [encoder setFragmentTexture:sampled_textures[slot] atIndex:slot];
     [encoder setFragmentSamplerState:sampler atIndex:0];
-    [encoder setViewport:MTLViewport{raster.x,raster.y,raster.width,raster.height,0,1}];
-    [encoder setScissorRect:MTLScissorRect{raster.left,raster.top,raster.scissor_width,raster.scissor_height}];
-    if (visibility) [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
-    const auto topology = raster.topology == PrimitiveTopology::line_list ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
     if (coverage) {
         [encoder setRenderPipelineState:coverage];
         [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
         [encoder setRenderPipelineState:pipeline];
     }
     [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
-    if (!open_pass) [encoder endEncoding];
 }
 
 }
@@ -1169,8 +1151,13 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         auto visibility = [device newBufferWithLength:sizeof(uint64_t) options:MTLResourceStorageModeShared];
         if (!visibility) throw reject("compiled_metal_visibility_allocation");
         *static_cast<uint64_t*>(visibility.contents) = 0;
-        encode_draw(device, commands, draw, prepared, vertex_resources, fragment_resources,
-                    target_texture, std::span{&sampled_texture, 1}, sampling.sampler, visibility);
+        metal::ColorStreams streams;
+        metal::OrderedPasses passes(commands, streams);
+        auto render = passes.begin(target_texture, false, {}, visibility);
+        if (!render) throw reject("compiled_metal_render_encoder");
+        encode_draw(device, render, draw, prepared, vertex_resources, fragment_resources,
+                    std::span{&sampled_texture, 1}, sampling.sampler, visibility);
+        passes.close();
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) throw reject("compiled_metal_execution_failed");
@@ -1994,7 +1981,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         if (retain) cache.sampled_bytes.try_emplace(address, bytes.begin(), bytes.end());
     }
     if (!cache.zero_texture) throw reject("compiled_metal_texture_allocation");
-    auto commands = [cache.queue commandBuffer];
+    metal::ColorStreams streams;
+    metal::OrderedPasses passes([cache.queue commandBuffer], streams);
+    auto& commands = passes.commands;
     if (!commands) throw reject("compiled_metal_command_buffer_failed");
     if (!initial_attachments.empty()) {
         auto blit = [commands blitCommandEncoder];
@@ -2052,70 +2041,48 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         ReplayClock::time_point commit{};
         ~Prefix() { if (buffer) [buffer waitUntilCompleted]; }
     } prefix;
-    // The completion-only realtime path creates a fresh encoder at every
-    // existing boundary. Reuse only the immutable pass settings within this
-    // command buffer, changing the texture after the prior encoder ends.
-    MTLRenderPassDescriptor* realtime_pass = nil;
-    MTLRenderPassColorAttachmentDescriptor* realtime_color = nil;
-    if (completion && cache.optimized) {
-        realtime_pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        realtime_color = realtime_pass.colorAttachments[0];
-        realtime_color.loadAction = MTLLoadActionLoad;
-        realtime_color.storeAction = MTLStoreActionStore;
-    }
-    auto group = plan.groups.begin();
-    id<MTLRenderCommandEncoder> open_pass = nil;
-    Address open_target{};
-    const auto close_pass = [&] {
-        [open_pass endEncoding];
-        open_pass = nil;
-        open_target = 0;
-    };
-    for (size_t i = 0; i <= plan.draws.size(); ++i) {
-        // A replacement clear cannot outlive this fill-to-draw boundary.
-        std::optional<MTLClearColor> clear;
-        if (group != plan.groups.end() && group->prior_draws == i) {
-            close_pass();
-            if (encoder.group(group->first, group->count, completion != nullptr))
-                throw reject("compiled_ordered_fill_failed", plan.fills.step(group->first).offset);
-            auto blit = [commands blitCommandEncoder];
-            if (!blit) throw reject("compiled_metal_blit_failed");
-            for (const auto& [address, index] : group->last_step) {
-                const auto tex = textures.find(address);
-                if (tex == textures.end()) continue;
-                const auto step = plan.fills.step(index);
-                const auto& surface = plan.textures.at(address);
-                surface.check_clear(step.extent, step.expected);
-                const auto pitch = surface.row_bytes();
-                // The required buffer-to-texture source row alignment applies
-                // even though the tile-invariant clear makes row ordering free.
-                if (pitch % 256) throw reject("unsupported_ordered_clear_pitch", step.offset);
-                auto source = encoder.destinations().at(step.slot).buffer;
-                // Retain the actual compute output, including guest padding.
-                // Replace only the initialization blit into the next attachment.
-                if (completion && cache.optimized && surface == plan.flip_target &&
-                    source.length == surface.size && tex->second.pixelFormat == MTLPixelFormatRGBA8Unorm) {
-                    clear = immediate_flip_clear(plan, i, surface, step);
-                    if (clear) continue;
-                }
-                [blit copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:pitch
-                      sourceBytesPerImage:pitch * surface.height sourceSize:MTLSizeMake(surface.width,surface.height,1)
-                      toTexture:tex->second destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    std::optional<MTLClearColor> clear;
+    auto fill_group = [&](const auto& group, size_t i) {
+        if (encoder.group(group.first, group.count, completion != nullptr))
+            throw reject("compiled_ordered_fill_failed", plan.fills.step(group.first).offset);
+        auto blit = [commands blitCommandEncoder];
+        if (!blit) throw reject("compiled_metal_blit_failed");
+        for (const auto& [address, index] : group.last_step) {
+            const auto tex = textures.find(address);
+            if (tex == textures.end()) continue;
+            const auto step = plan.fills.step(index);
+            const auto& surface = plan.textures.at(address);
+            surface.check_clear(step.extent, step.expected);
+            const auto pitch = surface.row_bytes();
+            // The required buffer-to-texture source row alignment applies
+            // even though the tile-invariant clear makes row ordering free.
+            if (pitch % 256) throw reject("unsupported_ordered_clear_pitch", step.offset);
+            auto source = encoder.destinations().at(step.slot).buffer;
+            // Retain the actual compute output, including guest padding.
+            // Replace only the initialization blit into the next attachment.
+            if (completion && cache.optimized && surface == plan.flip_target &&
+                source.length == surface.size && tex->second.pixelFormat == MTLPixelFormatRGBA8Unorm) {
+                clear = immediate_flip_clear(plan, i, surface, step);
+                if (clear) continue;
             }
-            [blit endEncoding];
-            ++group;
-            if (split && i == 0) {
-                auto tail = [cache.queue commandBuffer];
-                if (!tail) throw reject("compiled_metal_command_buffer_failed");
-                prefix.commit = ReplayClock::now();
-                [commands commit];
-                prefix.buffer = commands;
-                if (!encoder.continue_on(tail)) throw reject("compiled_fill_continuation_failed");
-                commands = tail;
-                prepare_draws();
-            }
+            [blit copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:pitch
+                  sourceBytesPerImage:pitch * surface.height sourceSize:MTLSizeMake(surface.width,surface.height,1)
+                  toTexture:tex->second destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
         }
-        if (i == plan.draws.size()) break;
+        [blit endEncoding];
+        if (split && i == 0) {
+            auto tail = [cache.queue commandBuffer];
+            if (!tail) throw reject("compiled_metal_command_buffer_failed");
+            prefix.commit = ReplayClock::now();
+            [commands commit];
+            prefix.buffer = commands;
+            if (!encoder.continue_on(tail)) throw reject("compiled_fill_continuation_failed");
+            commands = tail;
+            prepare_draws();
+        }
+        return 0;
+    };
+    passes.execute(plan.draws.size(), plan.groups, fill_group, [&](size_t i) {
         const auto& draw = plan.draws[i];
         const auto& ready = prepared[i];
         const auto& image = binding(artifacts[i].modules().fragment, CompiledBindingKind::sampled_image,
@@ -2127,36 +2094,16 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             samples[slot] = address ? textures.at(address) : cache.zero_texture;
         }
         const auto target = textures.at(draw.target.address);
-        // Consecutive draws to the same attachment cannot sample it: the
-        // ordered plan rejects attachment feedback before encoding.
-        if (completion && (!open_pass || open_target != draw.target.address)) {
-            close_pass();
-            if (clear) {
-                // A one-use descriptor keeps the cached load action untouched.
-                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                auto color = pass.colorAttachments[0];
-                color.texture = target;
-                color.loadAction = MTLLoadActionClear;
-                color.clearColor = *clear;
-                color.storeAction = MTLStoreActionStore;
-                open_pass = [commands renderCommandEncoderWithDescriptor:pass];
-                if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
-            } else if (realtime_color) {
-                realtime_color.texture = target;
-                open_pass = [commands renderCommandEncoderWithDescriptor:realtime_pass];
-                if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
-            } else {
-                open_pass = begin_compiled_render(commands, target, nil, draw.packet.offset);
-            }
-            open_target = draw.target.address;
-        }
+        // Consume a replacement clear exactly once, at the proven boundary.
+        auto render = passes.begin(target, completion != nullptr, std::exchange(clear, {}));
+        if (!render) throw reject("compiled_metal_render_encoder", draw.packet.offset);
         if (observer && ready.fragment.buffer_count >= 2)
             (*observer)(capture.sequence, i, draw.packet.offset, ready.fragment.buffers[1]);
-        encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
-                    target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass,
-                    ready.coverage);
-    }
-    close_pass();
+        encode_draw(device, render, draw.packet, ready.graphics, ready.vertex, ready.fragment,
+                    std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache,
+                    completion ? &cache.uploads : nullptr, ready.coverage);
+        return 0;
+    });
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
     // The packed image remains available as native RGBA. The independently
     // leased tiled buffer replaces the host swizzle only for full-width tiles.

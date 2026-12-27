@@ -2,7 +2,7 @@
 #include "scoped_mip.hpp"
 #include <cmath>
 #include "gpu/metal/metal_blend.hpp"
-#include "gpu/metal/color_batch.hpp"
+#include "gpu/metal/ordered_passes.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -241,7 +241,7 @@ struct Pipeline : metal::ColorQueue {
         require(filtering != nil, "indexed_sampler_unavailable");
     }
 
-    void operator()(metal::ColorBatch& batch, id<MTLTexture> target,
+    void operator()(metal::OrderedPasses& passes, id<MTLTexture> target,
                     const ScopedIndexedDraw& draw, MTLLoadAction load) const {
         const auto layout = indexed_binding_layout(draw.variant);
         const bool mask = layout.coverage != 0;
@@ -268,8 +268,8 @@ struct Pipeline : metal::ColorQueue {
         const RasterState raster{0, 0, double(target.width), double(target.height),
                                  0, 0, Word(target.width), Word(target.height),
                                  BlendMode::source_over, Word(draw.indices.size())};
-        require(batch.draw(target, pipeline, load, raster, bind,
-                           draw.vertices, draw.indices), "indexed_encoder_unavailable");
+        require(passes.draw({target, pipeline, load, raster, bind, draw.vertices, draw.indices}),
+                "indexed_encoder_unavailable");
     }
 };
 }

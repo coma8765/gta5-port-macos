@@ -54,24 +54,19 @@ class ColorBatch {
     ColorStreams& streams;
     size_t next{};
 public:
-    id<MTLCommandBuffer> const commands;
-    ColorBatch(id<MTLCommandQueue> queue, ColorStreams& storage)
-        : streams(storage), commands([queue commandBuffer]) {}
+    explicit ColorBatch(ColorStreams& storage) : streams(storage) {}
 
-    bool draw(id<MTLTexture> target, id<MTLRenderPipelineState> pipeline, MTLLoadAction load,
-              const RasterState& raster, const Bindings& bindings, std::span<const uint8_t> vertices,
-              std::span<const uint32_t> indices = {}, id<MTLBuffer> visibility = nil) {
-        Geometry geometry{vertices};
+    bool upload(id<MTLDevice> device, Geometry& geometry, std::span<const uint32_t> indices) {
+        const auto vertices = geometry.vertices;
         if (vertices.size() >= 4096) {
-            geometry.vertex_buffer = streams.upload(commands.device, next++, vertices);
+            geometry.vertex_buffer = streams.upload(device, next++, vertices);
             if (!geometry.vertex_buffer) return false;
         }
         if (!indices.empty()) {
-            if (indices.size() != raster.vertex_count) return false;
-            geometry.index_buffer = streams.upload(commands.device, next++, indices);
+            geometry.index_buffer = streams.upload(device, next++, indices);
             if (!geometry.index_buffer) return false;
         }
-        return encode_color_pass(commands, target, pipeline, load, raster, geometry, visibility, bindings);
+        return true;
     }
 };
 
@@ -101,41 +96,5 @@ inline id<MTLTexture> sampled_color8(id<MTLDevice> device, MTLPixelFormat format
         if (!upload_color8(image, level, bytes, 4 * std::max(1u, width >> level))) return nil;
     }
     return image;
-}
-
-// Render validated layers with an independently checked base pass. Submit
-// overlays only after the caller accepts that pass. Retained stream storage
-// and the target are local to this invocation, even for a shared queue.
-template<class Draw>
-std::vector<uint8_t> render_color_layers(id<MTLCommandQueue> queue, MTLPixelFormat format,
-                                        unsigned width, unsigned height, std::span<const Draw> draws,
-                                        auto&& encode, auto&& check_base) {
-    if (draws.empty()) throw std::runtime_error("missing_color_layer");
-    auto target = color_texture(queue.device, format, width, height, MTLTextureUsageRenderTarget);
-    if (!target) throw std::runtime_error("batch_texture");
-    ColorStreams streams;
-    auto submit = [&](std::span<const Draw> group, MTLLoadAction load) {
-        @autoreleasepool {
-            ColorBatch batch(queue, streams);
-            if (!batch.commands) throw std::runtime_error("batch_commands");
-            for (const auto& draw : group) @autoreleasepool {
-                encode(batch, target, draw, load);
-            }
-            if (!complete(batch.commands)) throw std::runtime_error("batch_execution");
-        }
-    };
-    submit(draws.first(1), MTLLoadActionClear);
-    {
-        auto pixels = read_color8(target);
-        check_base(pixels);
-        if (draws.size() == 1) return pixels;
-    }
-    draws = draws.subspan(1);
-    while (!draws.empty()) {
-        const auto count = std::min<size_t>(32, draws.size());
-        submit(draws.first(count), MTLLoadActionLoad);
-        draws = draws.subspan(count);
-    }
-    return read_color8(target);
 }
 }
