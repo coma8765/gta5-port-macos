@@ -34,7 +34,25 @@ Set `PS5_SERVICE_TIMING=1` for `ps5_live --execute-scoped` to log service attemp
 
 Run `python3 -B tools/service_trace.py "$PRIVATE/stderr.log"` on one run to get a JSON report. Flip count zero is startup. Each subsequent count becomes a complete interval only when the next count appears. The final count is an unfinished tail. The reducer rejects skipped or decreasing counts, missing startup and traces without a complete interval.
 
-Only complete intervals with at least 5,000,000 ns count as violations. Sums include all attempts at their entry flip and remain estimates until cross-boundary and deferred work are accounted for.
+Only complete intervals with at least 5,000,000 ns count as violations. Sums include all attempts at their entry flip. The report sets `certification_allowed` to false even for zero violations. Do not certify the target or rank exclusive costs from these estimates.
+
+### Service CPU calibration
+
+Build `service_timer_fixture` on macOS and run `ctest --test-dir build -R '^services[.](trace|calibration)$' --output-on-failure`. The fixture drives the live timer with synthetic thread CPU clocks. The independent ledger subtracts successive per-thread snapshots at flips and sums those differences once. All values below are generated nanoseconds. Each row is a complete interval.
+
+| Case | Ledger | SERVICE_NS | Explanation |
+| --- | ---: | ---: | --- |
+| Nested handlers | 12 | 19 | The inclusive outer span already includes the inner 7. |
+| Retry | 24 | 24 | Both attempts count, even with the same prior completion count. |
+| Crossing, first interval | 17 | 36 | The entry flip receives the entire span. |
+| Crossing, next interval | 42 | 23 | The first interval took 19 from this one. |
+| Deferred worker | 60 | 29 | The calling thread misses 31 on the worker. |
+| Callback resume | 78 | 37 | Host continuation work after dispatch adds 41 outside the timer. |
+| Graphics resume | 90 | 43 | The reducer ignores 47 in a separate `REWIND_NS` record. |
+
+The indexed and chain paths increment the flip count before `surface_flip` returns. A total across both intervals hides that error. The callback case models untimed host work such as `ScopedBsearch::resume`, thread exit and bridge returns. The graphics case models `resume_graphics` outside dispatch. Guest callback execution, GPU elapsed time and waits are outside the ledger.
+
+Nesting and worker handoff are synthetic coverage checks. They establish timer limitations without assuming a live nested dispatch or treating all asynchronous presentation as service CPU. The fixture does not measure either game's workload. Update each diagnostic discrepancy to zero when its accounting fix lands and verify coverage on private runs before enabling certification.
 
 Set `PS5_TRACE_GPU_FAILURE=1` for `ps5_live --execute-scoped` to trace rejected PM4 packets during initial or resumed graphics chain staging. A `GPU_FAILURE` line identifies the sequence, segment, validation site and zero-based dword offset. The preview includes up to 24 preceding packets and eight starting at the failure. Only recognized control and register packets include operands, up to 24 words per packet including the header. The suffix lists up to 256 packet headers with offsets and declared lengths. `remaining` counts words left when decoding stops. Keep traces private because control operands can contain guest addresses. Successful submissions emit no diagnostic.
 
