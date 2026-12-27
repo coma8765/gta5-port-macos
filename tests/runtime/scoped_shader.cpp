@@ -3,6 +3,9 @@
 #include "scoped_texel.hpp"
 #include "scoped_extra_inputs.hpp"
 #include "scoped_shader_image.hpp"
+#include "scoped_compute_diagnostic.hpp"
+#include <fstream>
+#include <sys/stat.h>
 #include "services/heap.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_map.hpp"
@@ -681,6 +684,51 @@ void protected_compute_image(cpu::Engine& engine) {
     check(verified && verified->record.header == meta && verified->record.code == program &&
           verified->record.type == 0 && verified->sizes.header == 304 && verified->sizes.code == 512,
           "compute shader program proof");
+
+    // Use a generated, already registered program. The diagnostic must not
+    // follow the user pointer or consume any commands after the dispatch.
+    using runtime::live_profile::dump_scoped_compute_isa;
+    gpu::SubmissionCapture submission;
+    submission.origin = gpu::Origin::live;
+    submission.queue_id = submission.sequence = 1;
+    submission.commands = {0x310000, {
+        0xc0037600, 0x207, 8, 8, 1,
+        0xc0027600, 0x20c, pair[1], pair[3],
+        0xc0027600, 0x212, 0x11223344, 0xb98,
+        0xc0027600, 0x240, 0xdeadcafe, 4,
+        0xc0031500, 2, 3, 1, 0x41,
+        0xc0023f00, 0, 0, 0}};
+    const auto original = submission;
+    char path[] = "scoped-isa-XXXXXX";
+    const auto fd = mkstemp(path);
+    check(fd >= 0 && !close(fd) && !unlink(path), "diagnostic path");
+    struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
+    unsigned reads = 0;
+    auto denied_code = [&](uint64_t, uint64_t, bool code) { ++reads; return !code; };
+    check(!dump_scoped_compute_isa(engine,mappings,shaders,slot,submission,denied_code,nullptr) && !reads,
+          "disabled compute diagnostic touched guest");
+    check(!dump_scoped_compute_isa(engine,mappings,shaders,slot,submission,denied_code,path) && reads,
+          "unowned diagnostic program");
+    auto save = [&] { return dump_scoped_compute_isa(engine,mappings,shaders,slot,submission,owned,path); };
+    submission.commands.words[8] ^= 1;
+    check(!save(), "unregistered compute pair");
+    submission = original;
+    submission.commands.words.insert(submission.commands.words.begin(), {0xc0036300,0x50000,0,0x80000000,2});
+    check(!save(), "unowned indirect register table");
+    submission = original;
+    check(!dump_scoped_compute_isa(engine,mappings,shaders,program,submission,owned,path),
+          "diagnostic alias with submit descriptor");
+    check(save() && !save() && submission == original, "exclusive immutable diagnostic");
+    struct stat info{};
+    check(!stat(path,&info) && !(info.st_mode & 077) && info.st_size < 4096, "diagnostic permissions");
+    std::ifstream stream(path);
+    std::string text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    check(text.starts_with("SCOPED_COMPUTE_V1\n") &&
+          text.find("dispatch 00000002 00000003 00000001 00000041") != std::string::npos &&
+          text.find("threads 00000008 00000008 00000001") != std::string::npos &&
+          text.find("resources 11223344 00000b98") != std::string::npos && text.find("user deadcafe 00000004 --------") != std::string::npos &&
+          text.find("bytes 00000200 00000200\nisa 00000000") != std::string::npos && text.find("c0023f00") == std::string::npos,
+          "invalid diagnostic content");
 }
 }
 

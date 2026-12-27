@@ -20,6 +20,7 @@
 #include "scoped_driver.hpp"
 #include "scoped_shader_image.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_compute_diagnostic.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_chain_draw.hpp"
 #include "scoped_chain_sync.hpp"
@@ -354,7 +355,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                uint64_t descriptor, ScopedChainState state) {
         ScopedWriteSet journal(engine, mappings, capture, descriptor);
         auto pending_registers = queue_registers;
-        const auto flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
+        ScopedGraphicsResult flip;
+        try {
+            flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
             [&](auto packets, ScopedWriteSet& writes, uint32_t, uint32_t) {
                 stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
                     packets, writes, [&](uint64_t at, uint64_t bytes, bool code) {
@@ -366,6 +369,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 state.render_handle = handle;
                 state.render_index = index;
             });
+        } catch (const std::runtime_error&) {
+            dump_scoped_compute_isa(engine, mappings, shaders, descriptor, capture,
+                [&](uint64_t at, uint64_t bytes, bool code) {
+                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                });
+            throw;
+        }
         state.stage(journal);
         if (flip.handle) {
             video.validate_surface(engine, mappings, flip.handle, flip.index);
