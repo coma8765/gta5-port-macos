@@ -598,6 +598,45 @@ void sampling() {
     array_module.bindings = m.bindings;
     array_module.bindings[1].guest_descriptor[3] = array_users[7];
     reject(array_module,draw_for(array_users,false),memory,"invalid_indexed_image_layout");
+
+    // A packed float cube uses the fragment array binding, with six faces
+    // and nine levels of DCC backing. Generate matching SH and reflection
+    // for each variation so malformed layouts reach the layout validator.
+    constexpr Address color = 0x140000000ull, keys = color + 0x400000;
+    constexpr std::array<Word,8> cube{
+        Word(color >> 8), (3u << 30) | (36u << 20), (255u << 14) | (255u >> 2),
+        0xb1b803ac, 5, 0x700080, 0x6b0000, Word(keys >> 16)};
+    auto cube_binding = [&](const auto& sharp, Word binding, std::string_view error) {
+        auto inputs = users;
+        std::copy(sharp.begin(), sharp.end(), inputs.begin()+4);
+        auto pixel = module_for(inputs, 1, false);
+        pixel.bindings = m.bindings;
+        auto& view = pixel.bindings[1];
+        view.binding = binding;
+        view.image_shape = binding == 69 ? 2 : 1;
+        view.guest_descriptor.assign(sharp.begin(), sharp.end());
+        const auto step = draw_for(inputs, false);
+        if (!error.empty()) {
+            reject(pixel, step, memory, error);
+            return;
+        }
+        const auto result = resolve_indexed_stage_resources(pixel, step, memory);
+        check(result.images.size() == 1 && result.images.front() == sharp &&
+              result.samplers == resolved.samplers);
+    };
+    cube_binding(cube, 69, {});
+    cube_binding(cube, 68, "invalid_indexed_image_layout");
+    for (const auto word : {1, 2, 4, 5, 6}) {
+        auto invalid = cube;
+        invalid[word] ^= word == 1 ? 1u << 20 : 1u;
+        cube_binding(invalid, 69, "unsupported_indexed_cube_layout");
+    }
+    auto wrong_control = cube;
+    wrong_control[3] ^= 1;
+    cube_binding(wrong_control, 69, "invalid_indexed_image_layout");
+    auto alias = cube;
+    alias[7] = Word(color >> 16);
+    cube_binding(alias, 69, "invalid_dcc_range");
     auto bad = m;
     bad.bindings[1].guest_descriptor[7] = 1;
     reject(bad, draw, memory, "indexed_descriptor_mismatch");
