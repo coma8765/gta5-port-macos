@@ -597,6 +597,14 @@ static void check_scoped_native(const fs::path& root) {
     files.erase("sce_module/audio.prx");
     check(build(files, full).blockers.at(0) == "ambiguous_dependency");
     files.erase("audio.prx");
+    files["fakelib/audio.sprx"] = {1,2,3,4,5,6,7,8};
+    auto alias = build(files, full);
+    check(alias.blockers.empty() && alias.modules.size() == 1);
+    check(build(files, empty).blockers.front() == "eboot.bin:unsupported_wrapper:fakelib/audio.sprx");
+    files["audio.prx"] = files.at("fakelib/audio.sprx");
+    check(build(files, full).blockers.front() == "ambiguous_dependency");
+    files.erase("audio.prx");
+    files.erase("fakelib/audio.sprx");
     check(build(files, empty).blockers.at(0) == "eboot.bin:missing_dependency:audio.prx");
 }
 

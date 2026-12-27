@@ -114,6 +114,30 @@ struct Memory final : cpu::GuestMemory {
 }
 
 int main() {
+    {
+        Fixture f;
+        auto elf = std::move(f.file);
+        constexpr size_t base = 96, data = 0x300;
+        f.file.assign(data + elf.size(), 0);
+        f.put(0, 0x1d3d154f);
+        f.file[13] = 2;
+        f.put(16, f.file.size());
+        f.put(24, 2);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto record = 32 + 32 * i;
+            const auto size = i ? elf.size() - process : process;
+            f.put(record, 0x2804 | (i << 20));
+            f.put(record + 8, data + i * process);
+            f.put(record + 16, size);
+            f.put(record + 24, size);
+        }
+        std::memcpy(f.file.data() + base, elf.data(), 64 + 5 * 56);
+        std::memcpy(f.file.data() + data, elf.data(), elf.size());
+        auto plan = f.plan();
+        check(services::scoped_process(plan, f.file).initialize == plan.modules.front().bias + text);
+        f.put(base + header + 8, process + 8);
+        reject("scoped_process_backing_mismatch", [&] { services::scoped_process(plan, f.file); });
+    }
     for (auto extra : {0, 65536}) {
         Fixture f(extra);
         auto plan = f.plan();
