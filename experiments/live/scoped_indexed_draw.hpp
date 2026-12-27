@@ -98,6 +98,12 @@ struct OffscreenBindings {
     size_t draw{}, dispatch{};
     uint64_t index{};
     indexed_detail::Bank cx, sh, uc;
+    std::vector<uint8_t> sampled;
+
+    uint64_t texture_address() const {
+        return (uint64_t(indexed_detail::get(sh, 12)) << 8) |
+               (uint64_t(indexed_detail::get(sh, 13) & 255) << 40);
+    }
 };
 
 // Only resolves draw inputs. The caller must verify stage semantics, queue
@@ -110,8 +116,9 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     using namespace indexed_detail;
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_submission(capture, gpu::Layout::disjoint);
-    require(capture.queue_id == 1 && handle && slot < 2);
-    const auto surface = gpu::rgba_tiles(target, width, height);
+    require(capture.queue_id == 1 && slot < 2 &&
+            (handle || ((!dispatches.empty() || offscreen) && !slot && !target && !width && !height)));
+    const auto surface = handle ? gpu::rgba_tiles(target, width, height) : gpu::TiledSurface{};
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     auto fetch = [&](A address, size_t bytes) {
@@ -127,7 +134,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         for (auto buf : {&capture.commands, &capture.vertex, &capture.fragment})
             check(buf->address, buf->words.size()*4);
     };
-    disjoint(target, surface.size);
+    if (handle) disjoint(target, surface.size);
     Bank cx, sh, uc;
     W pixel_words = 0;
     cx.insert(initial_scissors.begin(), initial_scissors.end());
@@ -199,7 +206,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             if (op == 0xc0017a00) uc[0x243] = index_state.type;
             break;
         case 0xc0021018:
-            require(!waited && draws.empty() && p[1] == handle && p[2] == slot && !p[3]);
+            require(handle && !waited && draws.empty() && p[1] == handle && p[2] == slot && !p[3]);
             waited = true;
             break;
         case 0xc0022000: {
@@ -299,7 +306,17 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
                         get(sh,22) == 0x6f00000 && !get(sh,23));
                 const auto bytes = small ? gpu::scoped_small_mip_bytes :
                                    rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes;
-                draw.texture = fetch(A(image[0]) << 8, bytes);
+                const auto base = A(image[0]) << 8;
+                if (small && offscreen && base == offscreen->texture_address()) {
+                    // Keep one stable allocation for every draw using this
+                    // texture. The ordered copy supplies mip zero before Metal.
+                    if (offscreen->sampled.empty()) {
+                        const auto tail = fetch(base + 65536, bytes - 65536);
+                        offscreen->sampled.resize(bytes);
+                        std::ranges::copy(tail, offscreen->sampled.begin() + 65536);
+                    }
+                    draw.texture = offscreen->sampled;
+                } else draw.texture = fetch(base, bytes);
                 draw.coverage = uniform(28, small ? 9 : rectangular ? 6 : 4);
                 draw.fragment_uniform = uniform(24,2);
             } else {
@@ -321,7 +338,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         }
         i += n;
     }
-    require(flipped && dispatches.empty());
+    require(flipped == bool(handle) && dispatches.empty());
     for (const auto& [reg,value] : initial_scissors) require(c(reg) == value);
     if (final_sh) *final_sh = std::move(sh);
     return draws;

@@ -78,7 +78,7 @@ inline bool matches_scoped_copy(const gpu::SubmissionCapture& capture) {
 }
 
 // The caller still verifies each indirect table, kernel and resource before
-// staging the ordered shared-memory writes with stage_scoped_indexed_sync.
+// staging the ordered shared-memory writes with stage_scoped_ordered.
 inline ScopedIndexedPlan plan_scoped_copy(const gpu::SubmissionCapture& capture) {
     gpu::validate_submission(capture);
     ScopedIndexedPlan plan;

@@ -11,7 +11,7 @@ namespace ps5::runtime::live_profile {
 // One ordered dependency: an offscreen fragment pass reads the old tiled
 // texture and writes a linear attachment. The copy shader reads the new
 // attachment and updates the sampled texture before any display draw.
-inline void stage_scoped_feedback(cpu::Engine& engine, const services::ScopedMap& mappings,
+inline uint64_t stage_scoped_feedback_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, const gpu::SubmissionCapture& capture,
         const OffscreenBindings& pass, ScopedWriteSet& journal, auto&& owned) {
     auto authenticate = [&](services::Shader::ProgramPair pair, size_t length, std::string_view digest) {
@@ -43,7 +43,7 @@ inline void stage_scoped_feedback(cpu::Engine& engine, const services::ScopedMap
         if (!address || size > 65536 || !mappings.owns_virtual(address, size) ||
             !engine.gpu_readable(address, size))
             throw std::runtime_error("unowned_feedback_input");
-        if (immutable) journal.protect_image(address, size);
+        if (immutable) journal.protect_draw_input(address, size);
         std::vector<uint8_t> bytes(size);
         if (engine.memory().read(address, bytes) != cpu::CopyResult::ok)
             throw std::runtime_error("unreadable_feedback_input");
@@ -59,7 +59,7 @@ inline void stage_scoped_feedback(cpu::Engine& engine, const services::ScopedMap
     std::array<uint32_t,12> table;
     words(pixel[28] | (uint64_t(pixel[29]) << 32), table);
     validate_constant_descriptors(pixel, table);
-    const auto base = (uint64_t(pixel[0]) << 8) | (uint64_t(pixel[1] & 255) << 40);
+    const auto base = pass.texture_address();
     const auto cb = gpu::Float4Buffer(std::span(table).last<4>(), 1);
     std::array<float,2> values;
     const auto scalars = read(cb.address(), sizeof(values));
@@ -81,6 +81,12 @@ inline void stage_scoped_feedback(cpu::Engine& engine, const services::ScopedMap
     for (size_t i = 0; i < linear.size(); i += texel.size())
         std::memcpy(linear.data()+i, texel.data(), texel.size());
     journal.stage_dense_image(target, linear);
+    return target;
+}
+
+inline void stage_scoped_feedback_copy(ScopedWriteSet& journal, uint64_t target, uint64_t base) {
+    std::vector<uint8_t> linear(65536);
+    journal.read_ordered_image(target, linear);
     // The full-tile integer copy preserves every bit. The swizzle is a
     // permutation of identical texels, so no read of stale target memory.
     journal.stage_dense_image(base, linear);

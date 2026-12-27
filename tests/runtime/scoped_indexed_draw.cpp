@@ -262,6 +262,20 @@ void test_mask_draw(Mask kind) {
     check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() == kind.bytes);
     check(std::ranges::equal(d.fragment_uniform, f.bytes(mask_controls)));
     check(std::ranges::equal(d.coverage, f.bytes(coverage)));
+    if (kind.bytes == gpu::scoped_small_mip_bytes) {
+        OffscreenBindings pass{};
+        pass.sh = {{12, mip_texture >> 8}, {13, 0xc8200000}};
+        auto& resource = f.capture.resources.back();
+        check(resource.address == mip_texture);
+        resource.address += 65536;
+        resource.bytes.resize(65536);
+        const auto bound = scoped_indexed_draws(f.capture, handle, slot, target, width, height,
+                                                 nullptr, {}, &pass);
+        check(pass.sampled.size() == kind.bytes && bound.back().texture.data() == pass.sampled.data());
+        std::fill_n(pass.sampled.begin(), 65536, 0xab);
+        check(bound.back().texture[65535] == 0xab &&
+              std::ranges::equal(bound.back().texture.subspan(65536), resource.bytes));
+    }
     // A valid descriptor for the other shape must not select this uniform.
     reject([&](Fixture& x) {
         const auto at = bind_mask_inputs(x, kind);

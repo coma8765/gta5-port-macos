@@ -1,5 +1,5 @@
 #pragma once
-#include "../../experiments/live/scoped_copy_plan.hpp"
+#include "../../experiments/live/scoped_queue.hpp"
 
 namespace ps5::runtime::live_profile {
 inline void test_scoped_copy_plan() {
@@ -43,6 +43,7 @@ inline void test_scoped_copy_plan() {
     w.insert(w.end(), {0xc0064900, 0x6000528, 0x60000000, label + 8, high, 0, 0, 0,
                        0xc0064900, 0x6000528, 0x40000000, label + 16, high, 9, 0, 0});
     require(w.size() == 445 && matches_scoped_copy(capture));
+    for (bool fresh : {false, true}) require(scoped_queue_work(capture, fresh) == ScopedQueueWork::copy);
     auto plan = plan_scoped_copy(capture);
     require(plan.dispatches == std::vector<size_t>{126, 207, 288, 369});
     require(plan.draws.empty() && !plan.handle && !plan.sync.interrupt &&

@@ -52,6 +52,19 @@ int main() try {
     auto make = [=](std::vector<uint32_t> words) {
         return gpu::SubmissionCapture{gpu::Origin::live, 1, 1, 0x7000, {base+8192, std::move(words)}, {}, {}, {}};
     };
+    // The offscreen copy supplies the base level of the next draw. Only
+    // the upper mips should enter the immutable resource list.
+    {
+        auto input = make({0xc0027600, 12, texture >> 8, 0xc8200000,
+                           0xc0033500, 6, 0, 6, 0, 0xc0031500, 16, 16, 1, 0x41,
+                           0xc0087600, 12, texture >> 8, 0xc8200000, 0x001fc01f, 0x90970f2e,
+                           0, 0x700070, 0, 0, 0xc0012d00, 3, 2});
+        ScopedResourceState state;
+        const auto proof = resource_detail::Snapshotter(*engine, mappings, input, shaders, state, nullptr)
+                               .indexed_dependencies(4, 9);
+        check(proof.missing.empty() && input.resources.size() == 1);
+        check(input.resources.front().address == texture + 65536 && input.resources.front().bytes.size() == 65536);
+    }
     // A banked GE_INDEX_TYPE controls both offset and byte extent.
     for (auto [type, width] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{0, 2}, {1, 4}, {2, 1}}}) {
         auto draw = make({0xc0012600, indices, 0, 0xc0017a00, 0x20000243, 0x400 | type,

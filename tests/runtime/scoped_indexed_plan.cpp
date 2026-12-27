@@ -1,4 +1,4 @@
-#include "scoped_indexed_plan.hpp"
+#include "scoped_queue.hpp"
 
 #include <algorithm>
 #include "scoped_chain_draw.hpp"
@@ -99,6 +99,7 @@ int main() try {
     w.insert(w.end(), {0xc004105c, 4, 1, 1, 7, 9,
                        0xc0064900, 0x528, 0x40000000, label + 8, 0, 31, 2, 0,
                        0xc0064900, 0x528, 0x42000000, label + 16, 0, 42, 0, 0});
+    for (bool fresh : {false, true}) check(scoped_queue_work(capture, fresh) == ScopedQueueWork::indexed);
     const auto plan = plan_scoped_indexed(capture);
     check(plan.handle == 4 && plan.index == 1 && plan.argument == (9ull << 32 | 7) &&
           plan.draws == offsets && plan.sync.releases == 4 && plan.sync.acquires == 1 &&
@@ -164,6 +165,15 @@ int main() try {
             malformed.commands.words[pos] = 0;
             reject(malformed);
         }
+        auto offscreen = mixed;
+        offscreen.commands.words.resize(2 * prefix.size());
+        const auto stores = plan_scoped_indexed(offscreen);
+        check(!stores.handle && !stores.sync.interrupt && stores.dispatches == checked.dispatches);
+        auto completed = offscreen;
+        completed.commands.words.insert(completed.commands.words.end(), w.end() - 8, w.end());
+        check(plan_scoped_indexed(completed).sync.interrupt);
+        offscreen.commands.words.pop_back();
+        reject(offscreen);
         auto late = capture;
         late.commands.words.insert(late.commands.words.begin() + offsets.front() + 5,
                                    prefix.begin(), prefix.end());
@@ -197,6 +207,7 @@ int main() try {
         bad.commands.words[16] = 0xc0039f00; // missing first SH table
         reject(bad);
     }
+    gpu::SubmissionCapture feedback;
     {
         std::vector<uint32_t> prefix{0xc01e7600, 0xc};
         prefix.resize(32, 0xc0031500);
@@ -241,7 +252,16 @@ int main() try {
         duplicate.commands.words.insert(duplicate.commands.words.begin() + prefix.size(),
                                          prefix.begin(), prefix.end());
         reject(duplicate);
-        b.words.resize(dispatch + 4);
+        feedback = mixed;
+        feedback.commands.address = base + 0x4000;
+        for (auto start : {pad, prefix.size() + nop})
+            for (auto pos : {14, 20, 28, 31})
+                feedback.commands.words[start + pos] = uint32_t(feedback.commands.address + (start + 1) * 4);
+        b.words.resize(dispatch + 5);
+        const auto offscreen = plan_scoped_indexed(mixed);
+        check(!offscreen.handle && !offscreen.sync.interrupt && offscreen.draws.empty() &&
+              offscreen.offscreen_draw == 47 && offscreen.offscreen_dispatch == dispatch);
+        b.words.pop_back();
         reject(mixed);
     }
     auto mutate = [&](size_t at, uint32_t value) {
@@ -297,6 +317,63 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    // Forward a draw result to compute and then to both display draws.
+    // The false conditional jump adds no work. Scratch stores and timestamps
+    // must be interleaved with the callbacks, even without a display.
+    for (bool display : {false, true}) {
+        auto input = feedback;
+        if (!display) input.commands.words.resize(plan_scoped_indexed(input).offscreen_dispatch + 5);
+        check(scoped_queue_work(input, true) == ScopedQueueWork::indexed);
+        const auto ordered = plan_scoped_indexed(input);
+        engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(input.commands.words.data()),
+                                               input.commands.words.size() * 4});
+        ScopedWriteSet journal(*engine, mappings, input, descriptor);
+        std::vector<size_t> executed;
+        std::vector<uint8_t> data(tile);
+        stage_scoped_ordered(ordered, journal, [&] {
+            check(display && executed.size() == 2);
+            return uint64_t{11};
+        }, [&](size_t offset) {
+            executed.push_back(offset);
+            if (offset == ordered.offscreen_draw) {
+                check(journal.size() == 0);
+                journal.stage_dense_image(image, block);
+            } else if (offset == ordered.offscreen_dispatch) {
+                check(journal.size() == 3);
+                journal.read_ordered_image(image, data);
+                check(std::ranges::equal(data, block));
+                data.back() ^= 1;
+                journal.stage_dense_image(image + tile, data);
+            } else {
+                check(journal.size() == 7);
+                journal.read_ordered_image(image + tile, data);
+                check(data.front() == 0xa5 && data.back() == 0xa4);
+            }
+        });
+        std::vector<size_t> wanted{ordered.offscreen_draw, ordered.offscreen_dispatch};
+        wanted.insert(wanted.end(), ordered.draws.begin(), ordered.draws.end());
+        check(executed == wanted && journal.size() == (display ? 9 : 4) && snapshot() == expected);
+        engine->read(image + tile, data);
+        check(data.back() == 0);
+        if (!display) {
+            journal.commit();
+            engine->read(image + tile, data);
+            check(data.back() == 0xa4);
+            engine->write(image, std::vector<uint8_t>(tile * 2));
+        }
+    }
+    {
+        auto malformed = plan;
+        auto stage = [&] {
+            ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+            stage_scoped_ordered(malformed, journal, [] { return uint64_t{10}; }, [](size_t) {});
+        };
+        malformed.draws.push_back(offsets.back());
+        fails("invalid_scoped_operation_order", stage);
+        malformed = plan;
+        malformed.effects.back().kind = SyncStep::blank_flip;
+        fails("unsupported_scoped_operation", stage);
+    }
     // A GPU-only tile can participate in a mixed submission without ever
     // becoming visible to CPU services. Include the final padding byte.
     {
@@ -668,7 +745,7 @@ int main() try {
     }
     {
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);
-        stage_scoped_indexed_sync(plan, journal, [] { return uint64_t{10}; });
+        stage_scoped_ordered(plan, journal, [] { return uint64_t{10}; }, [](size_t) {});
         journal.stage_attachment(image, block);
         std::vector<uint8_t> prior(tile);
         engine->read(image, prior);
@@ -681,7 +758,7 @@ int main() try {
     }
     ScopedWriteSet writes(*engine, mappings, capture, descriptor);
     unsigned samples = 0;
-    stage_scoped_indexed_sync(plan, writes, [&] { return uint64_t{55} + samples++; });
+    stage_scoped_ordered(plan, writes, [&] { return uint64_t{55} + samples++; }, [](size_t) {});
     check(writes.size() == 5 && samples == 1 && snapshot() == expected);
     writes.stage_attachment(image, pixels);
     writes.commit();

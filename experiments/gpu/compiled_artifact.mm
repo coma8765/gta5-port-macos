@@ -10,6 +10,7 @@
 #include "realtime_tiled_readback.hpp"
 #include "realtime_upload.hpp"
 #include "realtime_zero.hpp"
+#include "gpu/completion_label.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
@@ -1644,24 +1645,9 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
 std::vector<OrderedReplayLabel> resolve_completion_labels(const OrderedFrameReplay& plan, const SubmissionCapture& capture) {
     std::vector<OrderedReplayLabel> labels;
     for (const auto& event : plan.memory_writes) {
-        Address value = event.value;
-        std::size_t count = event.bytes;
-        if (event.kind == SyncOp::standalone_release) {
-            const auto select = event.mask >> 29;
-            if (((event.mask >> 24) & 7) || select > 2)
-                throw Error{"unsupported_completion_release_payload", event.offset, event.address, 0, "packet"};
-            if (!select || !event.address) continue;
-            count = select == 1 ? 4 : 8;
-            value = event.standalone_value;
-        } else {
-            const auto command_bytes = capture.commands.words.size() * sizeof(Word);
-            if (count != 4 || command_bytes < count || event.address < capture.commands.address ||
-                event.address - capture.commands.address > command_bytes - count)
-                throw Error{"completion_label_outside_dcb_scratch", event.offset, event.address, count, "packet"};
-        }
-        if (!count || count > sizeof(value) || !event.address || event.address % count)
-            throw Error{"unsupported_completion_label", event.offset, event.address, count, "packet"};
-        check_resource_range(event.address, count);
+        const auto label = completion_label(event, capture.commands);
+        if (!label) continue;
+        const auto [count, value] = *label;
         const auto overlaps = [&](const FillBatch::StepInfo& step) {
             return fill_overlaps(step.extent, event.address, count);
         };
@@ -1852,6 +1838,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     };
     const auto initial = timing ? sample_clocks() : HostTiming::Calibration{};
     const auto encode_start = ReplayClock::now();
+    // Pixel-only replay also publishes output and must validate all effects.
+    auto labels = resolve_completion_labels(plan, capture);
     std::optional<ReplayCache> ephemeral;
     if (!retained) retained = &ephemeral.emplace();
     auto& cache = *retained;
@@ -1937,9 +1925,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                        !plan.groups.empty() && plan.groups.front().prior_draws == 0;
     if (!split) prepare_draws();
 
-    std::vector<OrderedReplayLabel> labels;
     if (completion_dir || completion) {
-        labels = resolve_completion_labels(plan, capture);
         for (const auto& input : initial_attachments) {
             const auto writer = plan.final_writers.find(input.surface.address);
             if (writer != plan.final_writers.end())

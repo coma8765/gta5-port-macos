@@ -255,6 +255,27 @@ public:
         immutable.push_back({address, bytes});
     }
 
+    // A copy can consume an entire earlier image without publishing it to
+    // guest memory. Never fill a partial dependency from a stale snapshot.
+    void read_ordered_image(uint64_t address, std::span<uint8_t> data) {
+        const auto n = data.size();
+        if (closed || !address || !n || address > UINT64_MAX - n ||
+            !mappings.owns_virtual(address, n) || !engine.gpu_readable(address, n) ||
+            overlaps(address, n, commands.address, command_bytes()))
+            throw std::runtime_error("invalid_scoped_image_input");
+        for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+            if (!overlaps(address, n, it->address, it->size)) continue;
+            if (address != it->address || n != it->size)
+                throw std::runtime_error("partial_scoped_image_dependency");
+            const auto bytes = unchanged(*it) ? snapshot(*it) : output(*it);
+            std::memcpy(data.data(), bytes.data(), n);
+            return;
+        }
+        immutable.push_back({address, n});
+        if (!read_target(address, data))
+            throw std::runtime_error("unreadable_scoped_copy_image");
+    }
+
     // Immutable SMEM and texture inputs, or a private initial image for a
     // store. A later store must also pass append's full alias and stale checks.
     void read_wave_range(uint64_t address, std::span<uint8_t> data, bool output) {

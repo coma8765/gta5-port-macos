@@ -454,6 +454,12 @@ void gpu_runs(cpu::Engine& engine) {
         rejects([&]{ writes.protect_draw_input(at-1,2); },"invalid_scoped_draw_input");
     writes.protect_draw_input(first,tile);
     writes.stage(target,color);
+    writes.read_ordered_image(target,bytes);
+    check(bytes==color);
+    engine.read(target,bytes);
+    check(bytes!=color);
+    rejects([&]{ writes.read_ordered_image(target+1,bytes); },"partial_scoped_image_dependency");
+    rejects([&]{ writes.read_ordered_image(target-1,bytes); },"invalid_scoped_image_input");
     writes.stage(other,color);
     writes.commit();
     check(maps.release_direct(engine,direct,middle-page,2*page)==busy);

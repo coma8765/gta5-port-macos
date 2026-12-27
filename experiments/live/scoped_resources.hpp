@@ -61,6 +61,7 @@ class Snapshotter {
     bool indexed_inputs = false;
     bool copy_inputs = false;
     size_t feedback_draw{}, feedback_copy{};
+    Address feedback_texture{};
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
     std::set<Address> active_buffers;
@@ -351,8 +352,13 @@ class Snapshotter {
                             fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
                         else if (gpu::scoped_rect_mip_descriptor(*image))
                             fetch(Address(d[0]) << 8, gpu::scoped_rect_mip_bytes);
-                        else if (gpu::scoped_small_mip_descriptor(*image))
-                            fetch(Address(d[0]) << 8, gpu::scoped_small_mip_bytes);
+                        else if (gpu::scoped_small_mip_descriptor(*image)) {
+                            // The feedback copy replaces mip zero. Only the tail
+                            // is an immutable input to subsequent display draws.
+                            const auto base = Address(d[0]) << 8;
+                            const auto skip = base == feedback_texture ? 65536u : 0u;
+                            fetch(base + skip, gpu::scoped_small_mip_bytes - skip);
+                        }
                     }
                     i += 4;
                 } else if (d[3] == 0x90100fac) {
@@ -492,6 +498,8 @@ class Snapshotter {
         if (feedback_draw && p.data() == submission.commands.words.data() + feedback_draw) {
             program(state, 8);
             program(state, 0xc8);
+            if (auto pixel = at<2>(state.sh, 12))
+                feedback_texture = (pointer(*pixel) & 0xffffffffffull) << 8;
             return;
         }
         if (feedback_copy && p.data() == submission.commands.words.data() + feedback_copy) {
