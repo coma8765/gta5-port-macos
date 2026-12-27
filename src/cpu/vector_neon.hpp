@@ -14,12 +14,14 @@ enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, 
                       insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
                       shuffle_pairs, unpack_low_qword, bit_or, greater_signed, shuffle_bytes,
                       minmax, multiply_low, horizontal_add, equal_words, extract_small, pack_unsigned_words, add_words, multiply_even,
-                      equal_bytes, add_qwords, subtract_bytes, subtract_words, subtract_qwords, equal_qwords };
+                      equal_bytes, add_qwords, subtract_bytes, subtract_words, subtract_qwords, equal_qwords,
+                      unpack_low_bytes, unpack_high_bytes, unpack_low_words, unpack_high_words };
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 inline bool packed_binary(VectorKind kind) {
     using enum VectorKind;
     switch (kind) {
+    case unpack_low_bytes: case unpack_high_bytes: case unpack_low_words: case unpack_high_words:
     case unpack_low: case unpack_high: case sad_bytes:
     case xor_bits: case equal: case equal_bytes: case equal_qwords: case equal_words: case add: case minimum: case maximum:
     case add_bytes: case add_words: case add_qwords: case subtract_bytes: case subtract_words: case subtract_qwords:
@@ -47,6 +49,18 @@ inline bool packed_neon(VectorKind kind, Packed& dst, const Packed& left, const 
         return vreinterpretq_s32_u32(vminq_u32(b, vdupq_n_u32(32)));
     };
     switch (kind) {
+    case unpack_low_bytes: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u8(vzip1q_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b)));
+    });
+    case unpack_high_bytes: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u8(vzip2q_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b)));
+    });
+    case unpack_low_words: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u16(vzip1q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b)));
+    });
+    case unpack_high_words: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u16(vzip2q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b)));
+    });
     case unpack_low: return apply([](auto a, auto b) { return vzip1q_u32(a, b); });
     case unpack_high: return apply([](auto a, auto b) { return vzip2q_u32(a, b); });
     case sad_bytes: return apply([](auto a, auto b) {
