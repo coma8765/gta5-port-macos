@@ -21,10 +21,24 @@ class ScopedWaveMemory {
         uint32_t mask;
         ScopedWaveImage image;
         std::vector<uint8_t> data;
-        std::vector<uint64_t> texels;
+        std::vector<uint64_t> texels, written;
     };
+    // First accesses only. The checked dispatcher rejects zero scalar
+    // addresses, so address zero denotes an image binding by index.
+    struct Access { uint64_t address; size_t bytes_or_index; };
+    using Scalars = std::map<std::pair<uint64_t,size_t>,std::array<uint32_t,16>>;
+public:
+    class Snapshot {
+        friend class ScopedWaveMemory;
+        Scalars scalars;
+        std::vector<Access> order;
+        std::vector<Binding> images;
+    };
+private:
     ScopedWriteSet& journal;
-    std::map<std::pair<uint64_t,size_t>,std::array<uint32_t,16>> scalars;
+    bool recording;
+    std::vector<Access> order;
+    Scalars scalars;
     std::vector<Binding> images;
     size_t bytes{}, accesses{};
     uint64_t failed_read{};
@@ -56,14 +70,16 @@ class ScopedWaveMemory {
         }
         std::vector<uint8_t> data(n);
         journal.read_wave_range(image.address, data, store);
-        images.push_back({last, store, dmask, std::move(image), std::move(data), {}});
+        images.push_back({last, store, dmask, std::move(image), std::move(data), {}, {}});
+        if (recording) order.push_back({0,images.size()-1});
         bytes += n;
         binding_failed = false;
         return images.back();
     }
 
 public:
-    explicit ScopedWaveMemory(ScopedWriteSet& writes) : journal(writes) {}
+    explicit ScopedWaveMemory(ScopedWriteSet& writes, bool record = false)
+        : journal(writes), recording(record) {}
 
     void scalar(uint64_t address, std::span<uint32_t> out) {
         const auto n = out.size_bytes();
@@ -77,6 +93,7 @@ public:
             std::array<uint32_t,16> value{};
             journal.read_wave_range(address, {reinterpret_cast<uint8_t*>(value.data()), n}, false);
             it = scalars.emplace(key, value).first;
+            if (recording) order.push_back({address,n});
             read_size = 0;
         }
         std::copy_n(it->second.begin(), out.size(), out.begin());
@@ -97,13 +114,60 @@ public:
             if (index / 64 >= b.texels.size() || (b.texels[index / 64] & bit))
                 throw std::runtime_error("unsupported_scoped_wave_scatter");
             b.texels[index / 64] |= bit;
+            if (recording && b.written.empty()) b.written.resize((b.data.size()+255)/256);
         }
-        b.image.access(b.data, coordinates, data);
+        b.image.access(b.data, coordinates, data, b.written);
     }
 
     void stage() {
         for (const auto& b : images)
             if (b.store && !b.texels.empty()) journal.stage_wave_image(b.image.address, b.data);
+    }
+
+    Snapshot save() && {
+        Snapshot out;
+        out.scalars = std::move(scalars);
+        out.order = std::move(order);
+        out.images = std::move(images);
+        return out;
+    }
+
+    // Replay reads in first-access order. On a changed pointer or predicate,
+    // never follow later references from the old path. On a miss, the
+    // interpreter can reuse the already checked prefix on this paused queue.
+    bool replay(const Snapshot& saved) {
+        for (const auto& entry : saved.order) {
+            if (entry.address) {
+                std::array<uint32_t,16> words{};
+                scalar(entry.address,std::span(words).first(entry.bytes_or_index/4));
+                if (words != saved.scalars.at({entry.address,entry.bytes_or_index})) return false;
+            } else {
+                const auto& old = saved.images[entry.bytes_or_index];
+                auto& now = bind(old.store,old.descriptor,old.mask);
+                if (!old.store && now.data != old.data) return false;
+            }
+        }
+        // Only now may the old values be used. Keep each output's fresh
+        // padding and untouched texels, then journal even identical writes.
+        for (size_t i = 0; i < saved.images.size(); ++i) {
+            const auto& old = saved.images[i];
+            if (old.written.empty()) continue;
+            auto& now = images[i];
+            if (now.data != old.data) {
+                for (size_t j = 0; j < old.written.size(); ++j) {
+                    uint64_t bits = old.written[j];
+                    while (bits) {
+                        const unsigned first = std::countr_zero(bits);
+                        const unsigned count = std::countr_one(bits >> first);
+                        const size_t offset = j*256 + first*4;
+                        std::memcpy(now.data.data()+offset,old.data.data()+offset,count*4);
+                        bits = first+count == 64 ? 0 : bits & (UINT64_MAX << (first+count));
+                    }
+                }
+            }
+            journal.stage_wave_image(now.image.address,now.data);
+        }
+        return true;
     }
 
     void diagnose(uint32_t sequence) const noexcept {

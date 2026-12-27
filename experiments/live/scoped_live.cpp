@@ -205,6 +205,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedVideo video;
     ScopedReadback readback;
     ScopedQueueRegisters queue_registers;
+    ScopedWaveCache wave_cache;
     services::ScopedAudio audio;
     services::ScopedAjm ajm;
     services::ScopedPad pad;
@@ -374,7 +375,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     state.render_target = video.validate_render_wait(engine, mappings, handle, index);
                     state.render_handle = handle;
                     state.render_index = index;
-                }, compute ? &*compute : nullptr);
+                }, compute ? &*compute : nullptr, &wave_cache);
             state.stage(journal);
         } catch (...) {
             dump_scoped_compute_isa(engine, mappings, shaders, descriptor, capture, owned);
