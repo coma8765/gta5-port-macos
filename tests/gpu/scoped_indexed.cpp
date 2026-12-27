@@ -80,6 +80,13 @@ int main() try {
     reject_translucent({indices, tinted, identity, controls, red});
 
     const auto pixels = render(width, height, draws);
+#ifndef PS5_INDEXED_PARITY
+    // The clip-space program ignores the matrix, vertex colors and controls.
+    const std::array direct{ScopedIndexedDraw{indices, tinted, right, near_opaque, red, {},
+                                              IndexedVariant::interpolated, true}, draws[1]};
+    if (render(width, height, direct) != pixels)
+        throw std::runtime_error("indexed_clip_interpolation");
+#endif
     if (!indexed_rgb_varies(pixels)) throw std::runtime_error("missed two-color flip");
     if (pixels.size() != width * height * 4) throw std::runtime_error("indexed_extent");
     for (size_t i = 0; i < width * height; ++i) {
@@ -100,7 +107,30 @@ int main() try {
         Vertex{.uv={1,0,1,0.5f}, .x= 1, .y= 1, .color=green}});
     const auto coverage = bytes(std::array<float, 16>{0, 0, 0.5f, 0.5f, 0, 0.5f});
     auto settings = bytes(std::array<float, 8>{1, 1, 0, 1});
-    const std::array masked{draws[0], ScopedIndexedDraw{indices, quad, identity, settings, mask, coverage}};
+    const std::array masked{draws[0],
+        ScopedIndexedDraw{indices, quad, identity, settings, mask, coverage, IndexedVariant::coverage}};
+    auto reject_binding = [&](ScopedIndexedDraw draw, std::string_view expected) {
+        const std::array candidate{draws[0], draw};
+        try {
+            (void)render_scoped_indexed(width, height, candidate);
+        } catch (const std::runtime_error& e) {
+            if (e.what() == expected) return;
+            throw;
+        }
+        throw std::runtime_error("accepted_invalid_indexed_binding");
+    };
+    auto bad = masked[1];
+    bad.matrix = {};
+    reject_binding(bad, "invalid_indexed_matrix_binding");
+    bad = masked[1];
+    bad.controls = {};
+    reject_binding(bad, "invalid_indexed_controls_binding");
+    bad = masked[1];
+    bad.coverage = {};
+    reject_binding(bad, "invalid_indexed_coverage_binding");
+    bad = masked[1];
+    bad.rgba = {};
+    reject_binding(bad, "invalid_indexed_texture_binding");
     const auto blended = render(width, height, masked);
     if (blended.size() != pixels.size()) throw std::runtime_error("indexed_mask_extent");
     for (size_t i = 0; i < width * height; ++i) {
@@ -134,7 +164,11 @@ int main() try {
         0,0,0,0, -1,0.5f,0.25f,0, 0,0,0.5f,0.125f,0.375f});
     settings = bytes(std::array<float, 8>{1, 1, 0, 2});
     const std::array rectangular{draws[0],
-        ScopedIndexedDraw{indices, translucent, identity, settings, rect, shape}};
+        ScopedIndexedDraw{indices, translucent, identity, settings, rect, shape, IndexedVariant::tint}};
+    // All bindings are valid for tint, but cannot select it for a coverage program.
+    bad = rectangular[1];
+    bad.variant = IndexedVariant::coverage;
+    reject_binding(bad, "invalid_indexed_coverage_binding");
     const auto result = render(width, height, rectangular);
     if (result.size() != pixels.size()) throw std::runtime_error("indexed_rect_extent");
     // Contrast 2 about 0.25 produces RGB (0,0.75,0.25) over opaque red.
@@ -162,7 +196,8 @@ int main() try {
         0,0,0,0, 0,0,0,0, 0,1,0,0, 1,0,0,0, 0,0,0,0, 0,0,1,0, 2,0.25f});
     std::vector<uint8_t> small(scoped_small_mip_bytes);
     settings = bytes(std::array<float, 8>{1, 1, 0, 1});
-    const std::array phased{draws[0], ScopedIndexedDraw{indices, fixed_uv, identity, settings, small, palette}};
+    const std::array phased{draws[0],
+        ScopedIndexedDraw{indices, fixed_uv, identity, settings, small, palette, IndexedVariant::gradient}};
     auto check_palette = [&](uint8_t sample_red, uint8_t sample_green, int green_out, int blue_out) {
         for (size_t i = 0; i < small.size(); i += 4) {
             small[i] = 255;

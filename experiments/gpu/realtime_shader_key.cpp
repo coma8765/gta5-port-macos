@@ -1,4 +1,5 @@
 #include "realtime_shader_key.hpp"
+#include "shader_preparation.hpp"
 #include "realtime_shader_relocation.hpp"
 #include <fcntl.h>
 #include <sstream>
@@ -13,7 +14,6 @@
 #include <bit>
 #include <cstdlib>
 #include <string_view>
-#include <map>
 
 namespace ps5::gpu {
 namespace {
@@ -68,7 +68,7 @@ size_t reviewed_table(const fragment_resource::RegisteredEntry& entry) {
     return 0;
 }
 
-void append_program(std::vector<uint8_t>& bytes, const SubmissionCapture& capture,
+ShaderAllocation resolve_program(const SubmissionCapture& capture,
                     fragment_resource::Binding program, bool vertex, bool prefilter) {
     const auto stage = vertex ? fragment_resource::Stage::primitive : fragment_resource::Stage::pixel;
     const Resource* header = nullptr;
@@ -81,15 +81,8 @@ void append_program(std::vector<uint8_t>& bytes, const SubmissionCapture& captur
         allocation = *candidate;
     }
     if (!header) throw Error{"missing_realtime_shader_header", program.offset};
-    const auto code = std::ranges::find(capture.resources, allocation.address, &Resource::address);
-    const auto entry = program.entry();
-    if (code == capture.resources.end() || code->bytes.size() != allocation.size ||
-        entry < allocation.address || allocation.size < 8 || entry - allocation.address > allocation.size - 8)
-        throw Error{"invalid_realtime_shader_code", program.offset, allocation.address, allocation.size, "resource"};
-    append(bytes, program.entry());
-    append(bytes, header->address);
-    append(bytes, header->bytes);
-    append(bytes, code->bytes);
+    return shader_allocation(capture, *header, allocation.address, allocation.size, program.entry(),
+                             program.offset, "invalid_realtime_shader_code");
 }
 
 size_t append_users(std::vector<uint8_t>& bytes, const CommandEvent& draw, Word count_reg) {
@@ -111,7 +104,7 @@ struct RealtimeShaderKeys::State {
         std::optional<bool> descriptor_fetch;
         std::optional<size_t> table_bytes;
     };
-    std::map<std::array<Word, 4>, Prefix> prefixes;
+    ShaderPreparation<Prefix> prefixes;
     std::vector<uint8_t> bytes;
     bool prefilter{};
 };
@@ -132,17 +125,22 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
         commands[draw.offset + 2] != 2)
         throw Error{"unsupported_draw", draw.offset};
     const std::array programs{draw.require(0x2cc8), draw.require(0x2cc9), draw.require(0x2c08), draw.require(0x2c09)};
-    auto prefix = prefixes.find(programs);
-    if (prefix == prefixes.end()) {
+    auto& prefix = prefixes.prepare(programs, [&](Word slot, Word low, Word high) {
+        return resolve_program(capture, {low, high, draw.offset}, slot == 0xc8, prefilter);
+    }, [&](const ShaderAllocation& vertex, const ShaderAllocation& fragment) {
         bytes.clear();
         append(bytes, 2);
-        append_program(bytes, capture, {programs[0], programs[1], draw.offset}, true, prefilter);
-        append_program(bytes, capture, {programs[2], programs[3], draw.offset}, false, prefilter);
+        for (const auto* program : {&vertex, &fragment}) {
+            append(bytes, program->entry);
+            append(bytes, program->header.address);
+            append(bytes, program->header.bytes);
+            append(bytes, program->code.bytes);
+        }
         CC_SHA256_CTX hash;
         CC_SHA256_Init(&hash);
         CC_SHA256_Update(&hash, bytes.data(), static_cast<CC_LONG>(bytes.size()));
-        prefix = prefixes.emplace(programs, State::Prefix{hash, {}, {}}).first;
-    }
+        return State::Prefix{hash, {}, {}};
+    });
 
     bytes.clear();
     const auto vertex_users = append_users(bytes, draw, 0x2c8b);
@@ -181,7 +179,7 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
         // only to fetch the indexed V# records. Selectors {0,1} prove
         // the exact 32 bytes included above cover both indirect reads.
         // Keep unsupported programs on the ordinary range-only path.
-        auto& fetch = prefix->second.descriptor_fetch;
+        auto& fetch = prefix.descriptor_fetch;
         if (!fetch.has_value()) {
             try {
                 (void)resolve_primitive_vertex(capture, draw);
@@ -190,7 +188,7 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
                 fetch = false;
             }
         }
-        auto hash = prefix->second.hash;
+        auto hash = prefix.hash;
         // A u64 sentinel outside the u32 user-word domain replaces only
         // the pointer low word in the secondary hash. The primary digest
         // still includes all user words, including both pointer halves.
@@ -205,7 +203,7 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
         if (*fetch && vertex_users == 12 && realtime_relocation::packed_selectors(selectors)) {
             relocate(1 + 8);
             if (srt_bytes) {
-                auto& required = prefix->second.table_bytes;
+                auto& required = prefix.table_bytes;
                 if (!required) required = reviewed_table(fragment_resource::lookup(capture,
                     {programs[2], programs[3], draw.offset}, false, prefilter));
                 if (realtime_relocation::covers_table(*required, srt_bytes, draw.require(0x2c0b)))
@@ -222,7 +220,7 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
     append(bytes, draw.count);
 
     std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest;
-    auto hash = prefix->second.hash;
+    auto hash = prefix.hash;
     CC_SHA256_Update(&hash, bytes.data(), static_cast<CC_LONG>(bytes.size()));
     CC_SHA256_Final(digest.data(), &hash);
     return digest_hex(digest);

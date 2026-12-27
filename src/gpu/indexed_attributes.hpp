@@ -14,6 +14,7 @@ struct IndexedAttributes {
     std::size_t selected_bytes{};
     Word stride{}, capacity{}, first{}, last{};
     std::array<Word, 4> offsets{};
+    Word stream_id{};
 };
 
 // Capture only. The caller supplies effective triangle-list indices and SH
@@ -66,15 +67,15 @@ IndexedAttributes resolve_indexed_attributes(std::span<const Word> user,
     constexpr Word formats[]{77, 64, 64, 56}; // float4, float2, float2, unorm8x4
     constexpr Word selectors[]{3, 1, 1, 3};
     constexpr Word offsets[]{0, 16, 24, 32};
-    const Word stream_id = meta[0] & 31;
+    out.stream_id = meta[0] & 31;
     for (std::size_t i = 0; i < meta.size(); ++i) {
         out.offsets[i] = (meta[i] >> 14) & 4095;
-        if ((meta[i] & 31) != stream_id || ((meta[i] >> 5) & 3) != selectors[i] ||
+        if ((meta[i] & 31) != out.stream_id || ((meta[i] >> 5) & 3) != selectors[i] ||
             ((meta[i] >> 7) & 127) != formats[i] || out.offsets[i] != offsets[i] || (meta[i] & forbidden))
             throw Error{"invalid_attribute_metadata", i, out.metadata, 16, "resource"};
     }
 
-    const Address descriptor = out.table + 16 * stream_id;
+    const Address descriptor = out.table + 16 * out.stream_id;
     check(descriptor, 16);
     const auto v = quad(descriptor);
     out.stream = v[0] | (Address(v[1] & 0xffff) << 32);

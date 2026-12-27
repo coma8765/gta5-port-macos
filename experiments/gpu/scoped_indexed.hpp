@@ -1,6 +1,10 @@
 #pragma once
 
+#include "indexed_variant.hpp"
+#include "scoped_mip.hpp"
+
 #include <cstdint>
+#include <stdexcept>
 #include <span>
 #include <vector>
 
@@ -11,7 +15,34 @@ struct ScopedIndexedDraw {
     std::span<const uint32_t> indices;
     std::span<const uint8_t> vertices, matrix, controls, rgba;
     std::span<const uint8_t> coverage{};
+    IndexedVariant variant = IndexedVariant::modulation;
+    bool clip_space = false;
 };
+
+// The program selects the layout. Bindings must match even on a cache hit.
+struct IndexedBindingLayout {
+    std::size_t controls, coverage, texture;
+    unsigned width, height;
+};
+
+inline IndexedBindingLayout indexed_binding_layout(IndexedVariant variant) {
+    switch (variant) {
+    case IndexedVariant::interpolated:
+    case IndexedVariant::modulation: return {16, 0, 4, 1, 1};
+    case IndexedVariant::coverage: return {32, 64, scoped_mip_bytes, 512, 512};
+    case IndexedVariant::tint: return {32, 96, scoped_rect_mip_bytes, 512, 256};
+    case IndexedVariant::gradient: return {32, 144, scoped_small_mip_bytes, 128, 128};
+    }
+    throw std::runtime_error("unsupported_indexed_variant");
+}
+
+inline void validate_indexed_bindings(const ScopedIndexedDraw& draw) {
+    const auto layout = indexed_binding_layout(draw.variant);
+    if (draw.matrix.size() != 64) throw std::runtime_error("invalid_indexed_matrix_binding");
+    if (draw.controls.size() != layout.controls) throw std::runtime_error("invalid_indexed_controls_binding");
+    if (draw.coverage.size() != layout.coverage) throw std::runtime_error("invalid_indexed_coverage_binding");
+    if (draw.rgba.size() != layout.texture) throw std::runtime_error("invalid_indexed_texture_binding");
+}
 
 // Inspect only active BGRA pixels. Alpha changes and tile padding cannot
 // establish color variation. A hit still needs visual inspection.
