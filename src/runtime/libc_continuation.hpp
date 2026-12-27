@@ -24,12 +24,25 @@ inline bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit
            (!ranges.allocator || ret != ranges.allocator->return_pc);
 }
 
-inline std::optional<PlatformCall> scalar_heap_call(const LibcContinuation& ranges,
+// The interval from submit return to suspension and the ordered frame
+// prelude belong to the graphics protocol. A CPU-only session has neither.
+struct LiveHeapPhase {
+    bool graphics, recording;
+    unsigned returned, suspended;
+    size_t parked, joined;
+
+    bool available() const {
+        return (!graphics || recording) && returned == suspended && parked == joined;
+    }
+};
+
+inline std::optional<PlatformCall> scalar_heap_call(const LiveHeapPhase& phase, const LibcContinuation& ranges,
         const services::Heap& heap, const std::set<uint64_t>& objects, const loader::Binding& binding,
         const cpu::Exit& exit, uint64_t ret) {
     const auto& r = exit.state;
     const auto pc = exit.trap_pc;
-    if (!dynamic_scalar_frame(ranges, exit, ret) || !continuation_stack_contains(ranges, r.rsp, sizeof(ret)))
+    if (!phase.available() || !dynamic_scalar_frame(ranges, exit, ret) ||
+        !continuation_stack_contains(ranges, r.rsp, sizeof(ret)))
         return std::nullopt;
     // The throwing allocator handles zero and exhaustion before returning to the guest.
     if (services::operator_new_binding(binding, pc))

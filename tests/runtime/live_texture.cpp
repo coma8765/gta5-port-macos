@@ -809,12 +809,24 @@ void scalar_heap_calls() {
         b.decision = loader::BindingDecision::bound;
         return b;
     };
+    LiveHeapPhase phase{true, true, 3, 3, 2, 2};
     auto select = [&](const loader::Binding& b, uint64_t caller = 0x802345) {
-        return scalar_heap_call(ranges, heap, objects, b, exit, caller);
+        return scalar_heap_call(phase, ranges, heap, objects, b, exit, caller);
     };
     auto alloc = binding(services::operator_new_nid);
     auto release = binding(services::operator_delete_nid);
     auto& r = exit.state;
+    r.rdi = 8;
+    phase.recording = false;
+    check(!select(alloc), "allocation in frame prelude");
+    phase.recording = true;
+    ++phase.returned;
+    check(!select(alloc), "allocation between submit and suspension");
+    ++phase.suspended;
+    ++phase.parked;
+    check(!select(alloc), "allocation with outstanding worker");
+    ++phase.joined;
+    check(select(alloc).value().length == r.rdi, "missing allocation during dynamic recording");
     for (auto size : std::array<uint64_t, 6>{0, 1, 8, 65, services::Heap::capacity, UINT64_MAX}) {
         r.rdi = size;
         const auto call = select(alloc);
@@ -831,7 +843,7 @@ void scalar_heap_calls() {
         r.rsp -= 8;
         auto reserved = ranges;
         reserved.allocator = PlatformCall{Service::callback_allocate, pc, ret, r.rsp, 0};
-        check(!scalar_heap_call(reserved, heap, objects, b, exit, ret), "reserved allocator callback");
+        check(!scalar_heap_call(phase, reserved, heap, objects, b, exit, ret), "reserved allocator callback");
         b.deferred = true;
         check(!select(b), "deferred heap binding");
         b.deferred = false;

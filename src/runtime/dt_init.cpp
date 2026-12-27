@@ -2035,12 +2035,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             // The ordered frame prelude has priority. During dynamic recording,
             // ordinary heap calls do not belong to the first-frame graphics sequence.
-            if (dynamic_agc && (!startup.graphics || dynamic_agc_active) && returned_user_service &&
-                !joining && !waiting_parent && event.thread == main_thread &&
-                returned_dcbs == suspended_dcbs && joined_workers == parked_count &&
+            if (dynamic_agc && !joining && !waiting_parent && event.thread == main_thread &&
                 lookup == main.launch_calls.end() && !pending_save_lookup) {
-                if (const auto object = scalar_heap_call(*main.continuation, heap, scalar_objects,
-                                                        binding, event.exit, ret)) {
+                const LiveHeapPhase phase{startup.graphics.has_value(), dynamic_agc_active, returned_dcbs,
+                                          suspended_dcbs, parked_count, joined_workers};
+                if (const auto object = scalar_heap_call(phase, *main.continuation, heap, scalar_objects,
+                                                         binding, event.exit, ret)) {
                     if (reserved_register_copy(main, ret) ||
                         !service_call(engine, init, direct_calls, ret, binding.target)) return event;
                     const bool allocate = object->service == Service::operator_new;
@@ -2064,6 +2064,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         }
                     }
                     ++continued_calls;
+                    if (post_join.joined.slices)
+                        post_join.returned(PostJoinTiming::Class::libc, main_services, StatePhase::none, elapsed, slices.count);
                     continue;
                 }
             }
