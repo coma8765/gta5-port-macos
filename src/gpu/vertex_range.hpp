@@ -46,7 +46,7 @@ inline VertexRange plan_vertex_range(std::span<const Word> words, Word count, Wo
         if (!typed_vertex_range(count, first) || capacity != (count == 6 ? 6 : stream_capacity))
             throw Error{"invalid_vertex_shape", 0, descriptor_address, 0, "resource"};
     }
-    if (!count || first > capacity || count > capacity - first)
+    if (!generic_draw_range(count, first) || first > capacity || count > capacity - first)
         throw Error{"invalid_vertex_shape", 0, descriptor_address, 0, "resource"};
     const Address allocation_bytes = Address(capacity) * 32;
     check_resource_range(base, allocation_bytes);

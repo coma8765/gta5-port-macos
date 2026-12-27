@@ -134,7 +134,9 @@ bool valid_fragment_size(BatchFragment profile, PrimitiveRoute route, size_t cou
 
 std::array<float,2> validate_draw(const BatchDraw& d, BatchFragment profile,
                                   const BatchImage& target, size_t i) try {
-    validate_raster(d.raster, target.width, target.height, i);
+    // Already packed to the active slice. Only the list shape, arithmetic
+    // and exact byte count matter here, independent of capture policy.
+    validate_raster(d.raster, target.width, target.height, i, FramePolicy::generic);
     validate_write_mask(d.write_mask, i);
     if (d.vertex.size() != primitive_words || !valid_fragment_size(profile, d.route, d.fragment.size(), i))
         throw Error{"invalid_batch_shader", i};

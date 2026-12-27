@@ -42,8 +42,8 @@ public:
     PrimitiveViews(const CommandEvent& command, std::span<const Snapshot> resources,
                    FramePolicy frame_policy = FramePolicy::profiled)
         : draw(command), memory(resources), policy(frame_policy) {
-        if (draw.kind != CommandKind::draw ||
-            (policy == FramePolicy::profiled && !typed_vertex_range(draw.count, draw.first_vertex())))
+        const auto valid = policy == FramePolicy::generic ? generic_draw_range : typed_vertex_range;
+        if (draw.kind != CommandKind::draw || !valid(draw.count, draw.first_vertex()))
             throw Error{"unsupported_draw", draw.offset};
     }
 

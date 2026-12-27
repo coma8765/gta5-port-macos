@@ -91,8 +91,7 @@ private:
 
     void append(const ps5::gpu::SubmissionCapture& capture, const Event& cmd, Memory memory,
                 ps5::gpu::SurfaceHistory& history,
-                ps5::gpu::FramePolicy policy = ps5::gpu::FramePolicy::profiled,
-                ps5::gpu::WindowOffset initial = ps5::gpu::WindowOffset::unknown) {
+                ps5::gpu::FramePolicy policy, ps5::gpu::WindowOffset initial) {
         using namespace ps5::gpu;
         if (draws.size() >= 128) throw Error{"batch_draw_limit", cmd.offset};
         const Word write_mask = resolve_write_mask(cmd);
@@ -104,7 +103,11 @@ private:
         const auto profile = fragment.profile;
         const auto sampled = draw_surfaces(cmd, profile);
         versions.push_back(history.draw(sampled, target, cmd.offset));
-        const auto raster = resolve_raster(cmd, target.width, target.height, initial);
+        auto raster = resolve_raster(cmd, target.width, target.height, initial, policy);
+        if (raster.blend_equations) {
+            raster.blend = batch_blend_mode(cmd.require(0xa1e0), cmd.offset);
+            raster.blend_equations.reset();
+        }
         const PrimitiveViews inputs(cmd, memory, policy);
         const auto view = inputs.checked_vertices();
         auto& owned = storage.emplace_back();

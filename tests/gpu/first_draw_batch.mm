@@ -134,6 +134,38 @@ void transparent_equal_surfaces_still_report_coverage(BatchRenderer& renderer) {
           "transparent control changed pixels");
 }
 
+void shifted_slice(BatchRenderer& renderer, const std::vector<uint8_t>& expected) {
+    auto capture = generated();
+    constexpr Word first = 5, count = 9;
+    using mixed_sequence::resource;
+    using mixed_sequence::bytes;
+    const auto offset = first_draw_inputs(capture).draw_offset;
+    resource(capture, 0x41800) = bytes(0x41800, {0x242, 4, 0x24a, first});
+    capture.commands.words.at(offset + 1) = count;
+    const auto capacity = [&](Word records) {
+        resource(capture, 0x10000) = bytes(0x10000, {0x1000000, 0x200000, records, 0x4dfac,
+                                                    0x1000010, 0x200000, records, 0x38fac});
+    };
+    // Only the selected range is captured. A degenerate triangle precedes
+    // the original quad so both the offset and full count matter.
+    auto& vertices = resource(capture, 0x1000000);
+    vertices.address += first * 32;
+    vertices.bytes.insert(vertices.bytes.begin(), 3 * 32, 0);
+    capacity(first + count);
+    const ObservedBatch batch(capture, ObservedBatch::Mode::first_draw);
+    std::vector<uint8_t> actual;
+    check(batch.run(renderer, actual) == 0 && actual == expected, "shifted vertex slice changed pixels");
+
+    capacity(first + count - 1);
+    try {
+        ObservedBatch bad(capture, ObservedBatch::Mode::first_draw);
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "invalid_vertex_shape", "wrong vertex capacity diagnostic");
+        return;
+    }
+    throw std::runtime_error("first draw exceeded descriptor capacity");
+}
+
 int visibility_and_repeat(BatchRenderer& renderer) {
     const auto capture = generated();
     const ObservedBatch batch(capture, ObservedBatch::Mode::first_draw);
@@ -158,6 +190,7 @@ int visibility_and_repeat(BatchRenderer& renderer) {
     }
     check(visible, "first-draw visibility was not observed");
     check(visible_by_query, "Metal visibility query did not observe coverage");
+    shifted_slice(renderer, first);
     return 0;
 }
 

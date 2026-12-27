@@ -3,6 +3,7 @@
 #include "scoped_capture.hpp"
 #include "gpu/capture_draw_inputs.hpp"
 #include "gpu/metal/replay_writes.hpp"
+#include "gpu/raster.hpp"
 #include "gpu/tiled.hpp"
 #include "runtime/agc_attachment_capture.hpp"
 #include "runtime/smem_plan.hpp"
@@ -32,6 +33,9 @@ inline AutomaticInputs plan_automatic_inputs(gpu::SubmissionCapture& capture, ui
         }
         const auto& cmd = std::get<CommandEvent>(event);
         if (cmd.kind != CommandKind::draw) continue;
+        // Reject incomplete lists before following any vertex pointers.
+        validate_primitive_list(static_cast<PrimitiveTopology>(cmd.require(0xc242)), cmd.count,
+                                cmd.first_vertex(), cmd.offset, FramePolicy::generic);
         const auto target = tiled_target(cmd, TiledFormatPolicy::compiled);
         outputs[target.address] = std::max(outputs[target.address], target.size);
     }
