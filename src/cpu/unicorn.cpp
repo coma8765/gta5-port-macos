@@ -538,6 +538,7 @@ private:
             }
         case 2:
             switch (opcode) {
+            case 0x29: return (op[2] & 3) == 1; // VPCMPEQQ
             case 0x2c: case 0x2e: return (op[2] & 3) == 1; // VMASKMOVPS
             case 0x00: case 0x16: case 0x18: case 0x19: case 0x1a:
             case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:

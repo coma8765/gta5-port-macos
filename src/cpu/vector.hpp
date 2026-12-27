@@ -372,7 +372,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool equal_bytes = map == 1 && pp == 1 && opcode == 0x74;
     const bool compare_words = pp == 1 && ((map == 2 && (opcode == 0x3a || opcode == 0x3e)) ||
         (map == 1 && (opcode == 0x75 || (!wide && opcode == 0x65))));
-    const bool compare_qwords = map == 2 && pp == 1 && opcode == 0x37;
+    const bool compare_qwords = map == 2 && pp == 1 && (opcode == 0x29 || opcode == 0x37);
     // VPEXTRW 0F C5 reverses the ModRM operands and only accepts registers.
     const bool extract_small = pp == 1 && !wide && !lhs &&
         ((map == 3 && !w && (opcode == 0x14 || opcode == 0x15)) ||
@@ -506,7 +506,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (equal_bytes) {
         kind = Kind::equal_bytes;
     } else if (compare_qwords) {
-        kind = Kind::greater_signed;
+        kind = opcode == 0x29 ? Kind::equal_words : Kind::greater_signed;
     } else if (compare_words) {
         kind = opcode == 0x3a ? Kind::min_words : opcode == 0x3e ? Kind::max_words :
                opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
@@ -1018,15 +1018,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         value = std::bit_cast<Vector>(words);
         if (!wide) std::fill(value.begin() + 4, value.end(), 0);
     } else if (compare_qwords) {
-        // VPCMPGTQ (VEX.66.0F38.WIG 37) compares signed lanes, including
-        // their high dwords. Unused result lanes stay clear for VEX.128.
+        // VPCMPEQQ and VPCMPGTQ compare full qwords. Read both sources
+        // before replacing an aliased destination, clearing unused lanes.
         using Qwords = std::array<int64_t, 4>;
         Qwords left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         const auto right = std::bit_cast<Qwords>(rhs);
         std::array<uint64_t, 4> result{};
-        for (unsigned i = 0; i < length / 8; ++i)
-            result[i] = left[i] > right[i] ? UINT64_MAX : 0;
+        for (unsigned i = 0; i < length / 8; ++i) {
+            const bool match = kind == Kind::equal_words ? left[i] == right[i] : left[i] > right[i];
+            result[i] = match ? UINT64_MAX : 0;
+        }
         value = std::bit_cast<Vector>(result);
     } else if (compare_words || add_words) {
         Vector left{};

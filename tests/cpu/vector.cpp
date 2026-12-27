@@ -330,6 +330,42 @@ void packed_differential() {
     }
 }
 
+void equal_qword_compare(bool guarded) {
+    using Qwords = std::array<uint64_t,4>;
+    constexpr auto ones = UINT64_MAX;
+    constexpr Qwords left{0,1,0x8000000000000000ull,ones}, right{0,0x100000001ull,0,ones};
+    for (bool wide : {false,true}) {
+        const uint8_t vex = wide ? 0x35 : 0x31;
+        auto cpu = program({
+            0xc5,0x7e,0x6f,0x0f,         // vmovdqu ymm9, [rdi]
+            0xc5,0xfe,0x6f,0x47,32,      // vmovdqu ymm0, [rdi+32]
+            0xc5,0x7e,0x6f,0x07,         // seed ymm8
+            0xc4,0x62,vex,0x29,0xc0,     // vpcmpeqq v8, v9, v0
+            0xc5,0x7e,0x7f,0x47,64,
+            0xc4,0x62,uint8_t(vex|0x80),0x29,0x4c,0xce,0xe8, // vpcmpeqq v9, v9, [rsi+8*rcx-24]
+            0xc5,0x7e,0x7f,0x4f,96,0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data,std::bit_cast<Ymm>(left));
+        cpu->write(data+32,std::bit_cast<Ymm>(right));
+        const auto size = wide ? 32u : 16u;
+        const auto edge = data+page-size;
+        const auto bytes = std::bit_cast<Ymm>(right);
+        cpu->write(edge,std::span(bytes).first(size));
+        auto launch = [&](uint64_t address) {
+            return cpu->create({.rip=code,.rdi=data,.rsi=address-16,.rcx=5});
+        };
+        const auto expected = std::bit_cast<Ymm>(Qwords{ones,0,0,wide ? ones : 0});
+        const auto result = run(*cpu,launch(edge));
+        check(result.reason == Reason::service && read(*cpu,data+64) == expected &&
+              read(*cpu,data+96) == expected,"VPCMPEQQ lanes, upper clearing or indexed memory");
+        const auto fault = run(*cpu,launch(edge+1));
+        check(fault.reason == Reason::fault && fault.state.rip == code+23 &&
+              fault.detail == "read_unmapped" && fault.fault_address == edge+1,
+              "VPCMPEQQ indexed short operand");
+    }
+}
+
 void signed_qword_compare(bool guarded) {
     using Signed = std::array<int64_t, 4>;
     auto cpu = program({
@@ -4449,6 +4485,7 @@ int main(int argc, char** argv) try {
         packed_byte_equality(guarded);
         stack_xor(guarded);
         variable_qword_shifts(guarded);
+        equal_qword_compare(guarded);
         signed_qword_compare(guarded);
         duplicate_registers(guarded);
         permute_dwords(guarded);
