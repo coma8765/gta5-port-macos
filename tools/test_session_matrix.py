@@ -32,7 +32,7 @@ class MatrixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
             cache = build / ".cpu-qualification"
-            args = ["--build", tmp, "--output", str(build / "results")]
+            args = ["--build", tmp, "--shader-library", tmp, "--output", str(build / "results")]
             samples = ("menu.ppm", "navigation.ppm", "confirmation.ppm")
             for guest, offset in (("animal", 1), ("pathless", 10)):
                 root = build / guest
@@ -50,6 +50,7 @@ class MatrixTests(unittest.TestCase):
                 live, source, mode, option, targets = command[:5]
                 self.assertEqual((live, mode, option, targets),
                                  (build / "ps5_live", "--execute-session", "--menu-probe-flips", "10,20,30"))
+                self.assertEqual(command[5:7], ["--shader-library", build])
                 runs.append(source.name)
                 stderr.write(report(cache.exists()).encode())
                 cache.mkdir(exist_ok=True)
@@ -66,9 +67,9 @@ class MatrixTests(unittest.TestCase):
                                ("reason", "submission_ready"), ("worker_create_errors", 1)):
                 with self.subTest(key=key), patch.dict(result, {key: value}), \
                         patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
-                    launch(build / "ps5_live", root, (10, 20, 30), expected, build / key, True)
+                    launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / key, True)
             with patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
-                launch(build / "ps5_live", root, (10, 20, 30), expected[::-1], build / "wrong", True)
+                launch(build / "ps5_live", build, root, (10, 20, 30), expected[::-1], build / "wrong", True)
             for bad in (b"P6\n2 1\n255\n" + bytes(6), b"P6\n2 1\n255\n" + bytes(5),
                         (root / samples[0]).read_bytes()):
                 (root / samples[2]).write_bytes(bad)

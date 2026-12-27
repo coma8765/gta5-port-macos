@@ -32,8 +32,8 @@ Both builds must contain ps5_inventory_probe and ps5_live. The comparison checks
 
 ## Check menu restarts on the common session path
 
-Use an isolated Apple silicon Release build with checked FEX and two trusted
-generated programs. The dispatcher checks immutable text before using either
+Use an isolated Apple silicon Release build with checked FEX, a prepared
+shader library shared by both runs and two trusted generated programs. The dispatcher checks immutable text before using either
 program. Leave the CPU selector automatic. Run the generated controls first
 in a separate test build, since live controls populate the qualification cache.
 
@@ -43,7 +43,7 @@ cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=ON \
   -DPS5_FEX_CHECKED_IR=ON -DPS5_ARM_NATIVE_HEADER= \
   "-DPS5_ARM_NATIVE_HEADERS=$FIRST_HEADER;$SECOND_HEADER"
 cmake --build "$BUILD" --parallel 2 --target ps5_live scoped_validation_fixture
-python3 -B tools/session_matrix.py --build "$BUILD" --output "$NEW_PRIVATE_DIRECTORY" \
+python3 -B tools/session_matrix.py --build "$BUILD" --shader-library "$LIB" --output "$NEW_PRIVATE_DIRECTORY" \
   --animal "$AW" --animal-reference "$AW_REVIEWED" --animal-flips "$AW_FLIPS" \
   --pathless "$TP" --pathless-reference "$TP_REVIEWED" --pathless-flips "$TP_FLIPS"
 ```

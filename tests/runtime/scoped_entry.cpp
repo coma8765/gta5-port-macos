@@ -61,7 +61,7 @@ void menu_probe() {
     parse({flag, "1,2,3", "--checkpoint-save", "file", "--checkpoint-after-init"}, false);
     parse({flag, "1,2,3", "--stop-after-first-submission"}, false);
 
-    auto probe = parse({flag, "2,5,8", "--validate-runtime", "--extended-mappings"}, true);
+    auto probe = parse({flag, "2,5,8", "--shader-library", "library", "--validate-runtime", "--extended-mappings"}, true);
     auto reject = [](MenuProbe copy, uint64_t id, std::string_view reason) {
         try { copy.select(id); }
         catch (const std::runtime_error& e) { check(e.what() == reason, "wrong menu probe failure"); return; }

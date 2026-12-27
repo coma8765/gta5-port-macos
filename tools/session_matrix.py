@@ -59,12 +59,12 @@ def evidence(log, warm, sequence):
     return dict(native_charges=charges, native_blocks=blocks, fex_retired=retired)
 
 
-def launch(live, source, targets, expected, directory, warm):
+def launch(live, library, source, targets, expected, directory, warm):
     directory.mkdir(mode=0o700)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
     env["PS5_SCOPED_READBACK_DIR"] = str(directory.resolve())
     command = [live, source, "--execute-session", "--menu-probe-flips", ",".join(map(str, targets)),
-               "--validate-runtime", "--extended-mappings", "--scoped-seconds", "1800"]
+               "--shader-library", library, "--validate-runtime", "--extended-mappings", "--scoped-seconds", "1800"]
     log = directory / "session.log"
     with log.open("wb") as err:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=err, timeout=1920, env=env)
@@ -82,7 +82,7 @@ def launch(live, source, targets, expected, directory, warm):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("build", "animal", "pathless", "animal-reference", "pathless-reference", "output"):
+    for key in ("build", "shader-library", "animal", "pathless", "animal-reference", "pathless-reference", "output"):
         parser.add_argument("--" + key, required=True, type=Path)
     for key in ("animal-flips", "pathless-flips"):
         parser.add_argument("--" + key, required=True, type=flips)
@@ -96,7 +96,7 @@ def main(argv=None):
     args.output.mkdir(mode=0o700)
     for number, guest in enumerate((first, second, first) * 2, 1):
         warm = number > 3
-        counts = launch(args.build / "ps5_live", *guest, args.output / str(number), warm)
+        counts = launch(args.build / "ps5_live", args.shader_library, *guest, args.output / str(number), warm)
         # Only CPU qualification persists. Preserve each fresh result and reuse the third.
         if number < 3:
             archive = Path(tempfile.mkdtemp(prefix=".cold-", dir=args.build))
