@@ -206,6 +206,21 @@ reads the staged linear attachment and retiles it before later sampling.
 The registered pixel header must agree with the active float mode and
 enable DX10 clamp. Both writes remain pending until the submission succeeds.
 
+For ordered frames with automatic draws, supply `--shader-library DIR`
+to `--execute-session`. Add `--shader-requests NEW_DIR --shader-exporter DIR`
+for on-demand compilation and optionally `--shader-store ABS_PRIVATE_DIR`
+for a persistent cache. Keep these directories private and outside the
+repository. The library opens only on the first supported automatic frame.
+Use the same shader mode when saving and loading checkpoints. This mode
+also records the graphics suspend serial needed to accept a reset-free flip.
+
+The queue recognizes a nonblank flip with automatic draws after a reset
+or immediately after a graphics suspend. Ordered replay requires registered
+programs, a supported primitive stream, verified scalar inputs and a tiled
+display target. Linear RGBA8 samples come from paused guest mappings.
+A rejected draw, missing binding or invalid completion stops publication
+of the entire frame, including its labels and flip.
+
 The indexed renderer and realtime shader library share relocated header
 checks and cache prepared register pairs for one immutable submission.
 The indexed renderer verifies both stages against paused memory and

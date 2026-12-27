@@ -463,6 +463,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
+        if (options.render) ar(suspended_serial);
         if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
             throw std::runtime_error("checkpoint_amm_window");
         services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
@@ -1536,6 +1537,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             hash.string("PS5STATE/4/scoped-abi2/services42-shared-heap/unicorn-2.1.4/x86_64");
+            if (options.render) hash.string("ordered-draw-suspend-v1");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
