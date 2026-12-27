@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/submission.hpp"
+#include "runtime/agc_submission.hpp"
 #include "scoped_indirect.hpp"
 #include "scoped_image_store.hpp"
 #include "scoped_extra_inputs.hpp"
@@ -75,8 +75,10 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
     using Words = std::span<const uint32_t>;
     using Shader = services::Shader;
     enum class Kind { table, sh_table, child, predicate, header, code, constant };
+    const auto generation = mappings.generation();
     const Words root = capture.commands.words;
-    if (!capture.resources.empty() || root.empty() || root.size() > gpu::max_submission_words)
+    if (!capture.resources.empty() || !capture.vertex.words.empty() || !capture.fragment.words.empty() ||
+        root.empty() || root.size() > gpu::max_submission_words)
         throw std::runtime_error("invalid_scoped_capture");
     std::vector<gpu::BufferRange> ranges;
     std::vector<Kind> kinds;
@@ -86,8 +88,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         if (!at || at % 4 || !n || at > UINT64_MAX - n ||
             (descriptor && (at >= descriptor ? at - descriptor < 16 : descriptor - at < n)))
             throw std::runtime_error("invalid_scoped_resource");
-        if (kind != Kind::header && kind != Kind::code &&
-            (!mappings.owns_virtual(at, n) || !engine.gpu_readable(at, n)))
+        if (kind != Kind::header && kind != Kind::code && !mappings.gpu_readable(engine, at, n))
             throw std::runtime_error("unowned_scoped_resource");
         gpu::Resource incoming{at, std::move(verified_header)};
         if (kind == Kind::header && incoming.bytes.size() != n)
@@ -160,7 +161,9 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
             present[reg - 0x240] = true;
         }
     };
+    bool graphics_bound = false;
     auto bind = [&](Shader::ProgramPair pair) {
+        if (pair[0] != 0x20c) graphics_bound = true;
         if (probe) {
             if (pair[0] != 0x20c) throw std::runtime_error("non_compute_probe");
             probe->pair = pair;
@@ -205,7 +208,17 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 stream = stream.subspan(size);
                 continue;
             }
-            if (probe && op == 0x15 && (!kernel || h != 0xc0031500))
+            if (op == 0x10 && ((h >> 2) & 0x3f) == 9) {
+                graphics_bound = false;
+                kernel = nullptr;
+                present.fill(false);
+                threads.fill(0);
+                resource2 = 0;
+            }
+            if ((op == 0x24 || op == 0x25 || op == 0x27 || op == 0x2c || op == 0x2d ||
+                 op == 0x35 || op == 0x38) && !graphics_bound)
+                throw std::runtime_error("unverified_scoped_draw");
+            if ((op == 0x15 || op == 0x16) && (!kernel || (probe && h != 0xc0031500)))
                 throw std::runtime_error("unverified_scoped_dispatch");
             if (op == 0x20 && !child && stream.size() >= 12) {
                 const auto jump = scoped_predicated_jump(stream.first(12));
@@ -213,7 +226,8 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 auto body = words(jump.child, jump.count, Kind::child);
                 validate_scoped_jump_child(body);
                 self(self, body, true);
-                // The child may or may not change the compute state.
+                // A conditional child cannot establish a later binding.
+                graphics_bound = false;
                 kernel = nullptr;
                 present.fill(false);
                 threads.fill(0);
@@ -225,7 +239,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 throw std::runtime_error("unsupported_scoped_jump");
             const auto p = stream.first(size);
             stream = stream.subspan(size);
-            if (op == 0x15 && kernel) {
+            if (op == 0x15) {
                 // These snapshots may feed execution only if no write aliases them.
                 if (!child && dispatches) {
                     if (states.size() >= gpu::max_submission_resources)
@@ -302,7 +316,21 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         }
     };
     scan(scan, root, false);
-    capture.resources.swap(staged);
+    // Probes inspect a diagnostic prefix. For a submission, verify the
+    // command snapshot again after the last resource read and before either
+    // output is committed. Each staged extent passed validate_ranges above.
+    if (!probe) {
+        if (generation != mappings.generation() ||
+            !mappings.gpu_readable(engine, capture.commands.address, root.size_bytes()))
+            throw std::runtime_error("unowned_dcb_range");
+        capture.resources.swap(staged);
+        try {
+            validate_agc_submission(engine, capture, descriptor);
+        } catch (...) {
+            capture.resources.swap(staged);
+            throw;
+        }
+    } else capture.resources.swap(staged);
     if (dispatches) dispatches->swap(states);
 }
 }

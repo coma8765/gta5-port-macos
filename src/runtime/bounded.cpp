@@ -8,6 +8,7 @@
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
 #include "runtime/agc_buffers.hpp"
+#include "runtime/agc_submit.hpp"
 #include "runtime/agc_attachment_capture.hpp"
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
@@ -422,33 +423,34 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
                                               dynamic_agc_state, recording,
                                               capture.sequence > 1 && prior_suspend() == capture.sequence - 1,
                                               linear_upload, timing, optimize_capture, &dynamic_frame_cache);
-    PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
+    const bool registered = PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
-    return {};
+    return {.verified = registered, .authority_reason = "missing_registered_resources"};
 }
 
-void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRecording* recording) const {
+bool PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRecording* recording) const {
     if (capture.origin != gpu::Origin::live || !command_buffer || capture.commands.address != command_base)
-        return;
+        return false;
     std::array<uint64_t, 4> descriptor{};
     if (engine.memory().read(command_buffer,
             {reinterpret_cast<uint8_t*>(descriptor.data()), sizeof(descriptor)}) != cpu::CopyResult::ok)
-        return;
+        return false;
     // The submit call may follow the last draw without another checked callback.
-    if (!published_draws.ready(engine, command_base) || !vertex_capture.pixels_retained(engine)) return;
+    if (!published_draws.ready(engine, command_base) || !vertex_capture.pixels_retained(engine)) return false;
     const auto [bottom, top, up, down] = descriptor;
     if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
-        up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
+        up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return false;
     auto submitted = [&](const StreamDispatch& dispatch) {
         return dispatch.submitted(command_buffer, bottom, up);
     };
     if ((published_draws.compute.packet && !submitted(published_draws.compute)) ||
         !std::ranges::all_of(published_draws.completed_cycles, submitted) ||
-        !published_draws.pixels_submitted(engine, command_buffer, bottom, capture.commands.words)) return;
+        !published_draws.pixels_submitted(engine, command_buffer, bottom, capture.commands.words)) return false;
     const bool registered = capture_agc_resources(engine, shaders, capture, down, top);
     vertex_capture.append(engine, direct_memory, capture, down, top);
     if (recording) recording->stage(engine, direct_memory, capture, top, registered);
+    return registered;
 }
 
 namespace {
@@ -530,19 +532,31 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         auto* timing = result.live_cpu_timing ? &*result.live_cpu_timing : nullptr;
         CaptureTimer capture_timer(timing, &LiveCpuTiming::capture_us);
         try {
+            const bool agc = startup.origin == gpu::Origin::live &&
+                submit_dcb_binding(*site->binding, site->trap_pc);
+            const auto descriptor = result.exit.state.rdi;
             uint64_t begin{};
-            {
+            auto staged = [&] {
                 CaptureTimer timer(timing, &LiveCpuTiming::snapshot_us);
                 if (session.draw_timeline) begin = DrawTimeline::now();
-                result.snapshot_attempt(engine.memory(), startup.origin,
-                    site->trap_pc, sequence, site->ranges(result.exit.state));
-            }
-            if (session.draw_timeline) session.report_draw_timeline(*result.submission, begin);
-            DrawInputRecording* recording = nullptr;
-            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
-                recording = &result.draw_inputs.emplace();
+                const auto ranges = site->ranges(result.exit.state);
+                if (agc)
+                    return snapshot_agc_submission(engine, site->trap_pc, sequence, ranges, descriptor,
+                                                   session.submission_mappings(), session.agc_initialized());
+                return snapshot_submission(engine.memory(), startup.origin, site->trap_pc, sequence, ranges);
+            }();
+            std::optional<DrawInputRecording> inputs;
+            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live) inputs.emplace();
             const auto dynamic_status = session.capture_register_resources(
-                *result.submission, recording, timing, limits.optimize_live_capture);
+                staged, inputs ? &*inputs : nullptr, timing, limits.optimize_live_capture);
+            if ((agc || dynamic_status.attempted) && !dynamic_status.verified) {
+                result.reason = dynamic_status.authority_reason;
+                return;
+            }
+            if (agc) validate_agc_submission(engine, staged, descriptor);
+            result.submission.emplace(std::move(staged));
+            if (inputs) result.draw_inputs.emplace() = std::move(*inputs);
+            if (session.draw_timeline) session.report_draw_timeline(*result.submission, begin);
             if (dynamic_status.attempted) {
                 CaptureTimer timer(timing, &LiveCpuTiming::metadata_us);
                 publish_dynamic_frame_metadata(
@@ -557,7 +571,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 }
             }
             const auto* registration = session.video_registration();
-            if (recording && registration) result.submission_registration = *registration;
+            if (result.draw_inputs && registration) result.submission_registration = *registration;
             if (limits.observe_submission)
                 result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
             if (dynamic_status.attempted) {
@@ -572,6 +586,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.reason = "submission_decoded";
         } catch (const gpu::Error& error) {
             result.graphics_error = error;
+            if (!result.submission && sequence) result.graphics_error->draw_index = sequence - 1;
             result.reason = error.reason;
         }
     };

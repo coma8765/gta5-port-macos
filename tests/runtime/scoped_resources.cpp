@@ -1,4 +1,5 @@
-#include "scoped_resources.hpp"
+#include "scoped_stream.hpp"
+#include <fstream>
 #include <iostream>
 
 using namespace ps5;
@@ -47,6 +48,35 @@ int main() try {
     write(header, blob);
     write(code, uint32_t(0xbf810000));
     services::ScopedShader shaders;
+    {
+        namespace fs = std::filesystem;
+        char dir[] = "agc-stream-XXXXXX";
+        check(mkdtemp(dir));
+        const auto path = fs::path(dir) / "events";
+        ScopedCapture stream(path.c_str());
+        gpu::SubmissionCapture raw{gpu::Origin::live, 1, 1, slot, {base, {0x80000000}}};
+        write(base, uint32_t{0x80000000});
+        stream.stage(*engine, slot, mappings, shaders, raw, nullptr);
+        stream.clock(123);
+        check(!fs::exists(path / "1"));
+        stream.publish();
+        stream.retire();
+        check(fs::exists(path / "1" / "frame.ps5s"));
+        raw.sequence = 2;
+        write(base, uint32_t{0xffff1000});
+        try {
+            stream.stage(*engine, slot, mappings, shaders, raw, nullptr);
+            check(false);
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "stale_agc_commands");
+        }
+        stream.finish();
+        std::ifstream file(path / gpu::stream::index_name);
+        const std::string index{std::istreambuf_iterator<char>(file), {}};
+        check(index.find("clock 123\nretire 1\nend 1 ") != std::string::npos &&
+              !fs::exists(path / "2"));
+        fs::remove_all(dir);
+    }
     check(!shaders.create(engine->memory(), slot+8, header, code, [](auto...) { return true; }));
 
     auto make = [=](std::vector<uint32_t> words) {
