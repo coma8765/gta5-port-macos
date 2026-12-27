@@ -31,15 +31,23 @@ class InterruptedCommit final : public cpu::Engine {
         }
     } proxy;
     cpu::Engine& engine;
+    uint64_t device;
 public:
-    explicit InterruptedCommit(cpu::Engine& engine) : proxy(engine.memory()), engine(engine) {}
+    explicit InterruptedCommit(cpu::Engine& engine, uint64_t device=0)
+        : proxy(engine.memory()), engine(engine), device(device) {}
     unsigned calls() const { return proxy.calls; }
     cpu::GuestMemory& memory() override { return proxy; }
     bool gpu_readable(uint64_t at, uint64_t n) const override { return engine.gpu_readable(at,n); }
     bool gpu_writable(uint64_t at, uint64_t n) const override { return engine.gpu_writable(at,n); }
     void map(uint64_t,uint64_t,unsigned) override { check(false); }
-    void read(uint64_t,std::span<uint8_t>) override { check(false); }
-    void write(uint64_t,std::span<const uint8_t>) override { check(false); }
+    void read(uint64_t at,std::span<uint8_t> bytes) override {
+        check(device && at == device && bytes.size() == 65536);
+        engine.read(at,bytes);
+    }
+    void write(uint64_t at,std::span<const uint8_t> bytes) override {
+        check(device && at == device && bytes.size() == 65536);
+        engine.write(at,bytes);
+    }
     unsigned create(cpu::Registers) override { throw std::runtime_error("unexpected_create"); }
     void set_r11(unsigned,uint64_t) override { check(false); }
     cpu::Exit run(unsigned,uint64_t,std::chrono::steady_clock::time_point,uint64_t) override {
@@ -261,6 +269,56 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    // A GPU-only tile can participate in a mixed submission without ever
+    // becoming visible to CPU services. Include the final padding byte.
+    {
+        constexpr uint64_t device=base+extent+2*tile;
+        engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(device));
+        check(!mappings.map(*engine,{.rdi=slot,.rsi=tile,.rdx=0x30,.rcx=0x10,.r8=extent+2*tile},all,all));
+        std::vector<uint8_t> prior(tile,0x58), actual(tile);
+        engine->write(device,prior);
+        auto denied=[&] {
+            check(engine->memory().read(device,actual)==cpu::CopyResult::protected_access);
+            check(engine->memory().write(device,block)==cpu::CopyResult::protected_access);
+        };
+        denied();
+        ScopedWriteSet stale(*engine,mappings,capture,descriptor);
+        stale.stage(label,block.first(8));
+        check(std::ranges::equal(stale.capture_chain_surface(device,tile),prior));
+        stale.stage_owned_chain_surface(device,std::vector<uint8_t>(tile,0x37));
+        engine->write(device+tile-1,std::array<uint8_t,1>{0x21});
+        prior.back()=0x21;
+        fails("stale_scoped_write_target",[&]{ stale.commit(); });
+        engine->read(device,actual);
+        check(actual==prior);
+        InterruptedCommit interrupted(*engine,device);
+        ScopedWriteSet mixed(interrupted,mappings,capture,descriptor);
+        mixed.stage_chain_surface(device,block);
+        mixed.stage(label,block.first(8));
+        mixed.stage_chain_surface(image,block);
+        fails("scoped_write_failed",[&]{ mixed.commit(); });
+        engine->read(device,actual);
+        check(interrupted.calls()==6 && actual==prior);
+        engine->read(image,actual);
+        check(std::ranges::all_of(actual,[](auto x){ return x==0; }));
+        ScopedWriteSet journal(*engine,mappings,capture,descriptor);
+        journal.read_wave_range(device,actual,true);
+        check(actual==prior);
+        journal.stage_strided_fill(device,tile/256,256,block.first(4));
+        journal.commit();
+        engine->read(device,actual);
+        for (size_t i=0;i<tile;++i) check(actual[i]==(i%256<4 ? block[0] : prior[i]));
+        denied();
+        ScopedWriteSet alias(*engine,mappings,capture,descriptor);
+        alias.read_wave_range(device,actual,false);
+        fails("scoped_write_input_alias",[&]{ alias.stage(device,block.first(4)); });
+        ScopedWriteSet revoked(*engine,mappings,capture,descriptor);
+        revoked.stage_chain_surface(device,block);
+        engine->protect_data(device,tile,4);
+        fails("invalid_scoped_write_target",[&]{ revoked.commit(); });
+        engine->protect_gpu_only(device,tile);
+        denied();
+    }
     // A verified zero base may avoid materializing the first triangle.
     // A full transparent overwrite cancels it, a partial clear must not.
     for (unsigned mode = 0; mode < 5; ++mode) {

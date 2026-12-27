@@ -143,6 +143,39 @@ void guest(Engine& cpu) {
     reject([&] { cpu.unmap_data(UINT64_MAX - page + 1, page); });
     check(run(16).state.rax == 7, "failed unmap invalidated guest");
 
+    // Revoke a warm page while retaining privileged GPU backing. No
+    // translated loads, stores, or cached indirect targets may survive.
+    reject([&] { cpu.protect_gpu_only(middle, page); });
+    reject([&] { cpu.protect_gpu_only(base, 4 * gpu); });
+    cpu.map(base + 4 * gpu, gpu, 0);
+    reject([&] { cpu.protect_gpu_only(base + 4 * gpu, gpu); });
+    reject([&] { cpu.protect_data(base + 4 * gpu, gpu, 6); });
+    cpu.protect_gpu_only(middle,gpu);
+    check(cpu.gpu_readable(base,3*gpu) && cpu.gpu_writable(base,3*gpu), "gpu-only split");
+    Word visible{};
+    cpu.write(middle,std::bit_cast<Word>(code + 48));
+    cpu.read(middle,visible);
+    check(std::bit_cast<uint64_t>(visible) == code + 48, "lost privileged access");
+    check(cpu.memory().read(middle,visible) == CopyResult::protected_access &&
+          cpu.memory().write(middle,Word{}) == CopyResult::protected_access &&
+          cpu.memory().write(middle-1,Word{9}) == CopyResult::protected_access &&
+          cpu.memory().read(middle-1,visible) == CopyResult::protected_access, "guest data access");
+    for (auto offset : {0,8,16}) {
+        auto e = run(offset);
+        check(e.reason == Reason::fault && e.fault_address == middle && e.state.rip == code+offset,
+              "gpu-only operand did not fault");
+    }
+    auto id = cpu.create({.rip=middle});
+    auto exec = cpu.run(id,64,std::chrono::steady_clock::now()+3s);
+    check(exec.reason == Reason::fault && exec.fault_address == middle, "gpu-only execution");
+    cpu.protect_data(middle,gpu,6);
+    check(run(16).state.rax == 9 && run(8,code+32).reason == Reason::service,
+          "restored access or stale indirect target");
+    cpu.protect_gpu_only(base, gpu);
+    cpu.unmap_data(base, gpu);
+    cpu.map(base,gpu,6);
+    cpu.protect_data(base,3*gpu,6);
+
     int pubs = 0;
     check(cpu.defer_gpu_writes(std::array{GpuWriteRange{middle, 8}}, [&] {
         ++pubs;

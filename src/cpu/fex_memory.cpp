@@ -100,7 +100,7 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
         const auto& r = last->second;
         const auto stop = std::min(end, last->first);
         const auto slice = r.permissions.subspan((pos - r.start) / page, (stop - pos) / page);
-        if (!std::ranges::all_of(slice, [](uint8_t f) { return f == 4 || f == 6; }))
+        if (!std::ranges::all_of(slice, [](uint8_t f) { return f == 4 || f == 6 || f == gpu_only; }))
             throw std::invalid_argument("invalid_data_unmap");
         pos = stop;
     }
@@ -134,7 +134,7 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
 }
 
 void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
-    if (!size || (address | size) % page || size > UINT64_MAX - address || (elf != 4 && elf != 6))
+    if (!size || (address | size) % page || size > UINT64_MAX - address || (elf != 4 && elf != 6 && elf != gpu_only))
         throw std::invalid_argument("invalid_data_protection");
     const auto end = address + size;
     const auto first = regions.upper_bound(address);
@@ -158,7 +158,7 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
                 region.uniform = (lo == region.permissions.begin() && hi == region.permissions.end()) ||
                                  (region.uniform && region.permissions.front() == elf);
                 std::fill(lo, hi, static_cast<uint8_t>(elf));
-            } else if (!std::all_of(lo, hi, [](auto f) { return f == 4 || f == 6; }))
+            } else if (!std::all_of(lo, hi, [](auto f) { return f == 4 || f == 6 || f == gpu_only; }))
                 throw std::invalid_argument("invalid_data_range");
             pos = next;
         }

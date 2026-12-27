@@ -74,7 +74,7 @@ class CheckedMemory final : public GuestMemory {
     friend class CheckedEngine;
     Engine& engine;
     // Values 0 and 1 retain the existing one-byte checkpoint encoding.
-    enum GpuAccess : uint8_t { gpu_none, gpu_match_cpu, gpu_read_only };
+    enum GpuAccess : uint8_t { gpu_none, gpu_match_cpu, gpu_read_only, gpu_only };
     struct Mapping { uint64_t start; unsigned flags; GpuAccess gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
@@ -255,7 +255,8 @@ public:
     }
 
     static bool gpu_allowed(const Mapping& mapping, bool writable) {
-        return writable ? mapping.gpu == gpu_match_cpu && mapping.flags == 6 : mapping.gpu != gpu_none;
+        return writable ? mapping.gpu == gpu_only || (mapping.gpu == gpu_match_cpu && mapping.flags == 6)
+                        : mapping.gpu != gpu_none;
     }
 
     // A newly backed page takes precedence while a paused AMM transaction
@@ -339,7 +340,8 @@ public:
         invalidate_text();
         constexpr uint64_t page = 16 * 1024;
         auto data = [](unsigned f) { return f == 4 || f == 6; };
-        if (!data(flags) || !size || size > UINT64_MAX - address || (address | size) % page)
+        if ((gpu == gpu_only ? flags != 0 : !data(flags)) || !size ||
+            size > UINT64_MAX - address || (address | size) % page)
             throw std::invalid_argument("invalid_data_protection");
         const auto end = address + size;
         const auto first = mappings.upper_bound(address);
@@ -348,7 +350,7 @@ public:
             // A partial tail cannot participate even if Unicorn backs it
             // with an entire physical page. Exclude guard and code pages.
             if (last == mappings.end() || last->second.start > cursor ||
-                last->first % 4096 || !data(last->second.flags))
+                last->first % 4096 || (!data(last->second.flags) && last->second.gpu != gpu_only))
                 throw std::invalid_argument("invalid_data_range");
             cursor = last->first;
         }
@@ -365,7 +367,7 @@ public:
         auto protect = [&](auto it, unsigned f) {
             const auto begin = std::max(address, it->second.start);
             const auto length = std::min(end, it->first) - begin;
-            return uc_mem_protect(uc, begin, length, f == 4 ? UC_PROT_READ : UC_PROT_READ | UC_PROT_WRITE);
+            return uc_mem_protect(uc, begin, length, !f ? UC_PROT_NONE : f == 4 ? UC_PROT_READ : UC_PROT_READ | UC_PROT_WRITE);
         };
         for (auto it = first; it != last; ++it) {
             if (it->second.flags == flags) continue;
@@ -1388,13 +1390,17 @@ private:
 #endif
 #ifdef PS5_FEXCORE
         if (executor) executor->invalidate_jump_pages();
-        if (shared_memory) shared_memory->protect(address, size, flags);
+        if (shared_memory) shared_memory->protect(address, size, gpu == CheckedMemory::gpu_only ? FexMemory::gpu_only : flags);
 #endif
     }
 
 public:
     void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
         protect_pages(address, size, flags, CheckedMemory::gpu_match_cpu);
+    }
+
+    void protect_gpu_only(uint64_t address, uint64_t size) override {
+        protect_pages(address, size, 0, CheckedMemory::gpu_only);
     }
 
     void protect_gpu_readonly(uint64_t address, uint64_t size) override {
@@ -2310,10 +2316,12 @@ public:
         finish_gpu_writes();
         // Only ordinary data may be removed. GPU-visible fragments must
         // remain aligned for protect_data during checkpoint restoration.
-        if (!size || (address | size) % 4096 || !checked.ordinary_data(address, size, false))
-            throw std::invalid_argument("invalid_data_unmap");
         auto& layout = checked.mappings;
         const auto region = layout.upper_bound(address);
+        if (!size || (address | size) % 4096 || region == layout.end() ||
+            region->second.start > address || size > region->first - address ||
+            (region->second.gpu != CheckedMemory::gpu_only && !checked.ordinary_data(address, size, false)))
+            throw std::invalid_argument("invalid_data_unmap");
         const auto original = region->second;
         if (original.gpu && (address | size) % (16 * 1024))
             throw std::invalid_argument("invalid_data_unmap");

@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -33,6 +36,7 @@ class ScopedMap {
     std::vector<Mapping> mappings;
     uint64_t used{};
     uint64_t active_budget = budget;
+    unsigned traced_failures{};
 
     static bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
         return n && m && (a <= b ? b - a < n : a - b < m);
@@ -252,38 +256,66 @@ public:
         const auto slot = r.rdi, length = r.rsi, physical = r.r8, alignment = r.r9 ? r.r9 : page;
         const auto prot = uint32_t(r.rdx), flags = uint32_t(r.rcx);
         constexpr uint32_t fixed = 0x10, no_coalesce = 0x400000;
-        // Only expose shared writable data for full CPU and GPU read/write.
+        // A GPU-only mapping grants no guest CPU access. Keep that separate
+        // from shared data, even though both need writable device backing.
+        const bool gpu_only = prot == 0x30;
         const bool shared = (prot & ~0xc1u) == 0x32;
+        // Never dereference an output slot for diagnostics. A zero address
+        // means the fixed target was unavailable or not yet checked.
+        const auto reject = [&](uint32_t code, const char* reason, uint64_t address = 0) {
+            const auto* option = std::getenv("PS5_TRACE_SCOPED_MAP");
+            if (option && std::string_view(option) == "1" && traced_failures < 16) {
+                ++traced_failures;
+                std::fprintf(stderr,
+                    "SCOPED_MAP_FAILURE reason=%s result=%08x slot=%" PRIx64 " address=%" PRIx64
+                    " physical=%" PRIx64 " size=%" PRIu64 " alignment=%" PRIu64
+                    " prot=%x flags=%x used=%" PRIu64 " budget=%" PRIu64 "\n",
+                    reason, code, slot, address, physical, length, alignment, prot, flags, used, active_budget);
+            }
+            return code;
+        };
         if ((flags != fixed && flags != (fixed | no_coalesce)) ||
-            (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2 && !shared) ||
+            (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2 && !shared && !gpu_only) ||
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
-            return invalid;
-        if (used > active_budget || length > active_budget - used) return exhausted;
+            return reject(invalid, "arguments");
+        if (used > active_budget || length > active_budget - used) return reject(exhausted, "budget");
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
-            return fault;
+            return reject(fault, "slot_read");
         const auto address = std::bit_cast<uint64_t>(bytes);
-        if (!address || address % alignment || address >= limit || length > limit - address) return invalid;
-        if (overlaps(slot, bytes.size(), address, length)) return fault;
-        if (!reservation_contains(address, length) || !physical_contains(physical, length) ||
-            overlaps_virtual(address, length) || overlaps_physical(physical, length)) return exhausted;
+        if (!address || address % alignment || address >= limit || length > limit - address)
+            return reject(invalid, "address", address);
+        if (overlaps(slot, bytes.size(), address, length)) return reject(fault, "slot_overlap", address);
+        if (!reservation_contains(address, length)) return reject(exhausted, "reservation", address);
+        if (!physical_contains(physical, length)) return reject(exhausted, "allocation", address);
+        if (overlaps_virtual(address, length)) return reject(exhausted, "virtual_overlap", address);
+        if (overlaps_physical(physical, length)) return reject(exhausted, "physical_overlap", address);
 
         // The fixed result is the input pointer. Validate the complete output
         // with an identical write before map(), which has no rollback API.
-        if (memory.write(slot, bytes) != cpu::CopyResult::ok) return fault;
+        if (memory.write(slot, bytes) != cpu::CopyResult::ok) return reject(fault, "slot_write", address);
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
                 mappings.reserve(std::min<size_t>(active_budget / page, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
-                return exhausted;
+                return reject(exhausted, "metadata", address);
             }
         }
         // Propagate engine failures so the owner discards a failed session.
-        engine.map(address, length, (prot & 2) ? 6 : 4);
-        if (shared) engine.protect_data(address, length, 6);
+        engine.map(address, length, (prot & 2) || gpu_only ? 6 : 4);
+        if (gpu_only) {
+            // Install final permissions before publishing the mapping. A
+            // backend lacking GPU-only support must leave no CPU-visible view.
+            try {
+                engine.protect_gpu_only(address, length);
+            } catch (...) {
+                engine.unmap_data(address, length);
+                throw;
+            }
+        } else if (shared) engine.protect_data(address, length, 6);
         mappings.push_back({address, physical, length, prot, flags});
         used += length;
         return 0;
