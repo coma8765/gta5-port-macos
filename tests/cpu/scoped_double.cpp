@@ -330,6 +330,29 @@ struct Cases {
               a,b,scoped,b,1);
     }
 
+    void merge_memory_halves() {
+        // The m64 operand ends on a page boundary. A preceding scalar load
+        // leaves a nonzero destination that must be replaced by XMM1's zero.
+        constexpr uint64_t payload=0x1234567887654321ull;
+        cpu.write(end-8-1784+148,std::bit_cast<std::array<uint8_t,4>>(1.75f));
+        probe({
+            0x4c,0x8d,0xb6,0x08,0xf9,0xff,0xff,        // lea r14,[rsi-1784]
+            0xc5,0xf0,0x57,0xc9,                       // vxorps xmm1,xmm1,xmm1
+            0xc4,0xc1,0x7a,0x10,0x86,0x94,0,0,0,      // vmovss xmm0,[r14+148]
+            0xc4,0xc1,0x70,0x16,0x86,0xf8,0x06,0,0,   // vmovhps xmm0,xmm1,[r14+1784]
+        },{1,2,3,4},{payload,5,6,7},scoped,{0,payload},0);
+
+        constexpr Lanes src{0x7ff0000000000001,sign,3,4}, prior{payload,8,9,10};
+        for (uint8_t prefix : {0,1}) for (uint8_t opcode : {0x12,0x16}) {
+            // WIG=1, xmm1,xmm0,[rdx+rcx+108]. Spill all 256 bits to check upper clearing.
+            std::vector<uint8_t> op{0xc4,0xe1,uint8_t(0xf8|prefix),opcode,0x4c,0x0a,108,
+                                    0xc5,0xfd,0x6f,0xc1};
+            const Lanes expected=opcode==0x16 ? Lanes{src[0],payload} : Lanes{payload,src[1]};
+            probe(op,src,prior,scoped|4,expected,0,UINT64_MAX,3,{},8);
+            probe(op,src,prior,scoped,src,0,UINT64_MAX,3,"read_unmapped",8);
+        }
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -382,6 +405,7 @@ int main(int argc, char** argv) try {
     cases.blend_double();
     cases.divide_packed();
     cases.extrema_packed();
+    cases.merge_memory_halves();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
