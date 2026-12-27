@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace ps5::services {
@@ -17,9 +18,14 @@ inline void archive_probe(cpu::GuestMemory& memory, std::string_view path, uint6
         auto* flag = std::getenv("PS5_VERIFY_ARCHIVE_READ");
         return flag && std::string_view(flag) == "1";
     }();
-    if (!enabled || bytes.empty() || !path.ends_with(".rpf")) return;
+    if (!enabled || bytes.empty()) return;
     static thread_local bool reported = false;
     if (reported) return;
+    static const std::string suffix = [] {
+        const auto* filter = std::getenv("PS5_VERIFY_ARCHIVE_SUFFIX");
+        return std::string(filter ? filter : "");
+    }();
+    if (!path.ends_with(suffix)) return;
     std::array<uint8_t, 4096> scratch;
     for (size_t i = 0; i < bytes.size();) {
         auto part = std::span(scratch).first(std::min(scratch.size(), bytes.size() - i));

@@ -5,6 +5,7 @@
 #include "services/scoped_agc.hpp"
 #include "loader/initializers.hpp"
 #include "runtime/generated_startup.hpp"
+#include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
 
 #include <cstdlib>
@@ -40,42 +41,73 @@ inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, con
     return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
 }
 
-// A checked CRT subset. Both LEA and a GOT load can supply the second
-// registration argument. Its value is still the service handler's concern.
-inline void entry_contract(const loader::Plan& plan, std::span<const uint8_t> elf) {
-    const auto& m = plan.modules.front().module;
+// Decode only the straight-line CRT prefix. Equivalent MOV and LEA forms
+// preserve the argument record, saved callback and stack alignment.
+inline NativePrefix entry_contract(const loader::Plan& plan, std::span<const uint8_t> elf) {
+    const auto& image = plan.modules.front();
+    const auto& m = image.module;
     auto code = [&](uint64_t pc, size_t size) {
         for (const auto& s : m.segments)
             if ((s.flags & 3) == 1 && pc >= s.vaddr && size <= s.filesz &&
-                pc - s.vaddr <= s.filesz - size)
-                return elf.subspan(s.offset + pc - s.vaddr, size);
+                pc - s.vaddr <= s.filesz - size && s.offset <= elf.size() && s.filesz <= elf.size() - s.offset)
+                return elf.subspan(s.offset + (pc - s.vaddr), size);
         throw std::runtime_error("native_text_unverified");
     };
-    const auto entry = code(m.entry, 50);
-    auto expect = [&](size_t at, std::initializer_list<uint8_t> op) {
-        check(std::ranges::equal(entry.subspan(at, op.size()), op), "native_entry_unverified");
+    auto pc = m.entry;
+    auto take = [&](std::initializer_list<uint8_t> op) {
+        if (!std::ranges::equal(code(pc, op.size()), op)) return false;
+        pc += op.size();
+        return true;
     };
-    expect(0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50});
-    expect(10, {0x44, 0x8b, 0x37, 0x48, 0x89, 0xf3, 0x4c, 0x8d, 0x7f, 8, 0xe8});
-    expect(25, {0x48, 0x89, 0xdf, 0xe8});
-    check(entry[33] == 0x48 && (entry[34] == 0x8b || entry[34] == 0x8d) && entry[35] == 0x3d,
-          "native_entry_unverified");
-    expect(40, {0xe8});
-    expect(45, {0xe8});
-    auto target = [&](size_t end) {
+    auto expect = [&](std::initializer_list<uint8_t> op) {
+        check(take(op), "native_entry_unverified");
+    };
+    auto relative = [&](uint64_t at) {
         int32_t delta;
-        std::memcpy(&delta, entry.data() + end - 4, 4);
-        return m.entry + end + delta;
+        std::memcpy(&delta, code(at, 4).data(), 4);
+        const auto target = int64_t(at + 4) + delta;
+        check(target >= 0, "native_text_unverified");
+        return uint64_t(target);
     };
-    const auto init = target(50);
-    check(init < m.entry || init >= m.entry + entry.size(), "native_init_owner_unverified");
+    auto displacement = [&] {
+        const auto target = relative(pc);
+        pc += 4;
+        return target;
+    };
+    expect({0x55});
+    if (!take({0x48, 0x89, 0xe5})) expect({0x48, 0x8b, 0xec}); // rbp = rsp
+    expect({0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x44, 0x8b, 0x37});
+    if (!take({0x48, 0x89, 0xf3})) expect({0x48, 0x8b, 0xde}); // rbx = rsi
+    if (!take({0x4c, 0x8d, 0x7f, 8})) expect({0x4c, 0x8d, 0xbf, 8, 0, 0, 0});
+    const bool via_plt = take({0xe8});
+    if (!via_plt) expect({0xff, 0x15}); // call [rip + disp32]
+    const auto first = displacement();
+    const auto resume = pc;
+    if (!take({0x48, 0x89, 0xdf})) expect({0x48, 0x8b, 0xfb}); // rdi = rbx
+    expect({0xe8});
+    const auto second = displacement();
+    if (!take({0x48, 0x8b, 0x3d})) expect({0x48, 0x8d, 0x3d});
+    pc += 4; // Callback value is verified by the registration handler.
+    expect({0xe8});
+    const auto third = displacement();
+    expect({0xe8});
+    const auto init = displacement();
+    code(m.entry, pc - m.entry); // Require one file-backed executable segment.
+    check(init < m.entry || init >= pc, "native_init_owner_unverified");
     code(init, 1);
-    for (size_t end : {25, 33, 45}) {
-        check(target(end) != init, "duplicate_initializer");
-        code(target(end), 1);
+    for (auto target : {second, third}) {
+        check(target != init, "duplicate_initializer");
+        code(target, 1);
     }
     check(loader::initializer_plan(plan, init).front().owner == loader::InitializerOwner::entry,
           "native_init_owner_unverified");
+    if (via_plt) {
+        check(first != init, "duplicate_initializer");
+        const auto jump = code(first, 6);
+        check(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
+    }
+    const auto slot = via_plt ? relative(first + 2) : first;
+    return {image.bias + slot, image.bias + resume};
 }
 
 // Only an offer from the active catalog can grant a return instruction.
@@ -230,8 +262,13 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         budget -= rounded - start;
         reserve(start, rounded);
     }
-    scoped_detail::entry_contract(plan, elf);
+    const auto prefix = scoped_detail::entry_contract(plan, elf);
     const auto returns = scoped_detail::callable(plan, objects);
+    const auto init = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
+    check(init != plan.bindings.end() && (init->type == 7 || init->type == 6) &&
+          !init->deferred && init->required.module == "libc.prx" && init->symbol.starts_with("bzQExy189ZI#") &&
+          init->required.kind == loader::SymbolKind::function && returns.contains(init->value),
+          "invalid_scoped_init_env");
     const bool needs_defaults = returns.contains(user_trap + 68) || returns.contains(user_trap + 70);
     if (needs_defaults) {
         // Defaults::map uses a descriptor, gap and five data/guard pairs.
@@ -263,6 +300,10 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     auto verified = objects.addresses();
     verified.push_back(guard);
     relocate(engine, plan, startup, verified);
+    // Multiple slots may share one trap. Keep the exact CRT slot for the
+    // first-call check even when another alias appears later in the plan.
+    startup.targets.at(init->value) = &*init;
+    startup.init_env = InitEnv{init->value, prefix.resume_pc};
     for (const auto pc : returns) {
         check(startup.targets.contains(pc) && !startup.targets.contains(pc + 1) && pc % page != page - 1,
               "scoped_trap_collision");

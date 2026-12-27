@@ -653,11 +653,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                    std::bit_cast<uint64_t>(bytes) == pc;
         };
         // A PLT reference and an eager function pointer may share one trap.
-        check(live_slot(b) || std::ranges::any_of(plan.bindings, live_slot), "invalid_scoped_call");
+        // The first call has an exact, statically qualified slot.
+        check(live_slot(b) || (progress.calls && std::ranges::any_of(plan.bindings, live_slot)), "invalid_scoped_call");
         const auto& nid = progress.nid;
         if (!progress.calls)
             check(b.required.module == "libc.prx" && nid == "bzQExy189ZI" &&
-                  progress.caller == startup.entry.rip + 25 &&
+                  startup.init_env && pc == startup.init_env->trap_pc &&
+                  progress.caller == startup.init_env->return_pc &&
                   (pc == init_trap || services::init_env(engine.memory(), regs, b.target, progress.caller)),
                   "invalid_scoped_init_env");
         if (bridge.installed(pc)) {
