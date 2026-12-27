@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scoped_shader_key.hpp"
+#include "scoped_copy_program.hpp"
 #include "gpu/scalar_views.hpp"
 #include "scoped_indexed_compute.hpp"
 
@@ -15,32 +15,13 @@ struct ScopedCopyShader {
     size_t code_bytes{};
 };
 
-// This only decodes the immutable register stream. The caller verifies
-// registration, synchronization, image layouts and all live memory ranges.
-inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture, size_t dispatch_offset) {
+// Both callers prove the enclosing packet order and synchronization. The
+// standalone planner restricts indirect tables to the compute register bank.
+inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture,
+        std::span<const size_t> offsets, size_t dispatch_offset, bool standalone, auto&& verify) {
     auto require = [](bool valid) {
         if (!valid) throw std::runtime_error("invalid_scoped_copy_state");
     };
-    const std::span<const uint32_t> words = capture.commands.words;
-    require(dispatch_offset < words.size());
-    std::vector<size_t> offsets;
-    for (size_t at = 0; at < words.size();) {
-        const auto header = words[at];
-        const size_t n = 2 + ((header >> 16) & 0x3fff);
-        require(header >> 30 == 3 && n <= words.size() - at);
-        if (header == 0xc0031500) {
-            require(offsets.size() < gpu::max_submission_resources);
-            offsets.push_back(at);
-        } else if ((header & 0xffff) != 0x7600 && header != 0xc0036300) {
-            // Only synchronization packets may intervene between SH writes.
-            switch (header) {
-            case 0xc0004600: case 0xc0081000: case 0xc0055000: case 0xc0064900:
-            case 0xc0027904: case 0xc0053c00: case 0xc0017904: case 0xc0065800: break;
-            default: require(false);
-            }
-        }
-        at += n;
-    }
     const auto target = std::ranges::find(offsets, dispatch_offset);
     require(target != offsets.end());
     const auto index = size_t(target - offsets.begin());
@@ -52,7 +33,7 @@ inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture
     const auto states = capture_indexed_compute(capture, offsets, [&](auto pair) {
         programs.push_back(pair);
         return std::array<uint32_t, scoped_extra_words>{};
-    }, true);
+    }, standalone);
     const auto& state = states[index];
     const auto& pair = programs[index];
     require(state.threads == std::array<uint32_t,3>{8,8,1} && state.resource2 == 0xb9c &&
@@ -62,14 +43,14 @@ inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture
     const auto code = std::ranges::find(capture.resources, result.entry, &gpu::Resource::address);
     require(result.entry && code != capture.resources.end());
     result.code_bytes = code->bytes.size();
-    require(result.code_bytes == 384 || result.code_bytes == 336);
-    const auto key = scoped_shader_key(code->bytes);
-    // GFX1010 IMAGE_LOAD 2D, followed by IMAGE_STORE 2D_ARRAY or 2D.
-    result.array = result.code_bytes == 384;
-    if (key != (result.array ? "589f5fe3b7d8ea84098d460280118247d68041b14d3462d08e783cb5b31693f7"
-                            : scoped_copy_2d_key))
-        throw std::runtime_error("unsupported_scoped_copy_shader");
+    const auto program = verify(pair);
+    if (!program || program->record.code != result.entry || program->sizes.code != result.code_bytes)
+        throw std::runtime_error("unverified_scoped_copy_shader");
+    // Wave64 allocates vector registers in units of four.
+    const auto vgprs = 4 * (1 + (state.resource1 & 63));
+    result.array = scoped_copy_is_array(code->bytes, vgprs);
 
+    const auto& words = capture.commands.words;
     std::copy_n(words.begin() + dispatch_offset + 1, 3, result.grid.begin());
     std::copy_n(state.user.begin(), 8, result.source.begin());
     std::copy_n(state.user.begin(), result.user.size(), result.user.begin());
@@ -81,5 +62,17 @@ inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture
     require(result.destination && !(result.destination & 3));
     gpu::check_resource_range(result.destination, 32);
     return result;
+}
+
+// A feedback pass has a single interleaved dispatch. Standalone submissions
+// supply their complete list so the register folder can track inherited state.
+inline ScopedCopyShader verified_scoped_copy(cpu::Engine& engine, const services::ScopedShader& shaders,
+        const gpu::SubmissionCapture& capture, size_t offset, auto&& owned,
+        std::span<const size_t> standalone = {}) {
+    const std::array single{offset};
+    return decode_scoped_copy(capture, standalone.empty() ? std::span<const size_t>(single) : standalone,
+        offset, !standalone.empty(), [&](auto pair) {
+            return shaders.verified_program(engine.memory(), pair, owned);
+        });
 }
 }

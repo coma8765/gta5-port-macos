@@ -1,9 +1,10 @@
 #pragma once
 
 #include "gpu/scalar_views.hpp"
+#include "scoped_copy_extent.hpp"
 
 namespace ps5::runtime::live_profile {
-// Caller proves shader identity and 8x8x1 threads, then supplies snapshots
+// Caller proves copy semantics and 8x8x1 threads, then supplies snapshots
 // from the two scalar pointers. This specialization copies an entire linear
 // attachment back to its sampled image. The caller applies the guest
 // tile layout to the completed linear output before publication.
@@ -44,8 +45,7 @@ inline void validate_linear_copy(std::span<const uint32_t> user14,
 
     // Only these origin and extent lanes feed the 2D shader. In particular
     // the final dword of the 48-byte scalar load is unconstrained.
-    require(!constants12[0] && !constants12[1] && !constants12[4] && !constants12[5] &&
-            constants12[8] == 128 && constants12[9] == 128 && constants12[10] == 1 &&
-            grid3[0] == 16 && grid3[1] == 16 && grid3[2] == 1);
+    validate_copy_extent(constants12, grid3, 128, 128, 128, 128, 1, false, "invalid_scoped_linear_copy");
+    require(constants12[8] == 128 && constants12[9] == 128);
 }
 }
