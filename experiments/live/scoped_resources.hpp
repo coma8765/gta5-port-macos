@@ -525,7 +525,7 @@ class Snapshotter {
         try {
             if (!indexed_inputs && (image[6] & (1u << 21)))
                 packed.emplace(gpu::dcc_sampled_layout(image));
-            else if ((bank == 0x8c || bank == 0xc) && format == 77)
+            else if ((bank == 0x8c || bank == 0xc || bank == 0x240) && format == 77)
                 plain = gpu::indexed_plain_rgba32_image(image);
             else plain = gpu::tiled_image_geometry(image, gpu::TiledFormatPolicy::compiled);
         } catch (const gpu::Error&) {

@@ -574,6 +574,30 @@ int main() try {
         capture(0x180028,0x700000);
         capture(0x48,0x700080);
     }
+    // Compute s[0:7] can sample the same uncompressed RGBA32_FLOAT tile.
+    // A short user bank cannot complete a T# from stale upper registers.
+    {
+        auto capture = [&](uint32_t words, uint32_t mip) {
+            auto frame = make({0xc0017600,0x213,words<<1,
+                               0xc0087600,0x240,texture>>8,77u<<20,0,0x91b00fac,0,mip,0,0,
+                               0xc0031500,1,1,1,0x41});
+            const auto ranges = capture_resources(*engine,mappings,frame,shaders);
+            check(ranges.overflow.empty());
+            if (words < 8) {
+                check(frame.resources.empty() && ranges.missing.empty());
+            } else if (mip != 0x700000) {
+                check(frame.resources.empty() && ranges.missing.size() == 1 &&
+                      ranges.missing[0].address == texture && ranges.missing[0].bytes == 4);
+            } else {
+                check(ranges.missing.empty() && frame.resources.size() == 1);
+                const auto& tile = frame.resources.front();
+                check(tile.address == texture && tile.bytes.size() == 65536 && tile.bytes[0] == 61);
+            }
+        };
+        capture(14,0x700000);
+        capture(7,0x700000);
+        capture(14,0x700080);
+    }
     // Keep both metadata planes separate from the corresponding color.
     {
         constexpr uint32_t source_keys = base + 0x50000, target_keys = base + 0x60000;
