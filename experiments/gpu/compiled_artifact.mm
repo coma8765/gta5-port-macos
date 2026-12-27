@@ -3216,6 +3216,13 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                              width:width height:height mipmapped:NO];
         desc.storageMode = MTLStorageModeShared;
         desc.usage = MTLTextureUsageShaderRead;
+        // The T# selects zero for RGB and the single UNORM channel for
+        // alpha. Preserve the guest R8 bytes without expanding the texture.
+        if (d[3] == 0x90900800) {
+            if (format != MTLPixelFormatR8Unorm || array) fail("indexed_texture_shape");
+            desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero,
+                MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleRed);
+        }
         if (array) {
             desc.textureType = MTLTextureType2DArray;
             desc.arrayLength = layers;
