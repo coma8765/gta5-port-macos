@@ -41,6 +41,7 @@
 #include "scoped_schedule.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/module_read.hpp"
+#include "runtime/service_registry.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
 #include "services/game_intent.hpp"
@@ -239,6 +240,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPlayGo playgo(tree);
     services::Random random;
     services::Counter counter;
+    ServiceRegistry registry{random, counter, system, intent, startup.targets};
     // Scaled RDTSC and kernel counter imports share one session origin.
     // The engine outlives this stack frame, including on a diagnostic stop.
     struct TscBinding {
@@ -965,9 +967,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
                 value = regs.rax;
-            else if (pc == intent_trap && b.required.module == "libSceNpGameIntent.prx" &&
-                     nid == services::game_intent_nid)
-                value = intent.initialize(engine.memory(), regs.rdi);
+            else if (registry.contains(pc))
+                value = registry.invoke(pc, engine.memory(), regs);
             else if (b.required.module == "libSceGameUpdate.prx")
                 value = updates.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceNpManager.prx")
@@ -1072,8 +1073,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
                 value = scoped_detail::protect_image(engine, plan, regs);
-            else if (const auto query = services::agc_size_query(b, pc))
-                value = services::agc_size(*query, regs);
             else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid) {
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
                 if (!value) progress.agc_version = uint32_t(regs.rsi);
@@ -1359,25 +1358,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
-            else if (pc == wcscpy_trap && b.required.module == "libc.prx" && nid == services::wcscpy_nid)
-                value = services::fallback_libc(nid, engine.memory(), regs);
-            else if (pc == swprintf_trap && b.required.module == "libc.prx" && nid == services::swprintf_nid)
-                value = services::guest_swprintf(engine.memory(), regs);
-            else if (pc == srand_trap && b.required.module == "libc.prx" && nid == services::srand_nid) {
-                random.seed(uint32_t(regs.rdi));
-                value = regs.rax;
-            } else if (b.required.module == "libc.prx" && nid == services::rand_nid)
-                value = random.next();
-            else if (services::strlcpy_binding(b, pc))
-                value = services::guest_strlcpy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
-            else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
-                value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
             else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
                 value = services::scoped_memcmp(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
-            else if (b.required.module == "libkernel.prx" && nid == services::counter_frequency_nid)
-                value = counter.frequency();
-            else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
-                value = counter.read();
             else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid)) {
                 if (nid == services::qsort_nid && regs.rsi >= 2) {
                     check(ScopedThreadExit::executable(image, regs.rcx), "invalid_qsort_target");
@@ -1399,10 +1381,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = regs.rax;
             } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
                 value = regs.rax;
-            else if (b.required.module == "libSceSystemService.prx" && nid == services::hide_splash_nid)
-                value = system.hide_splash();
-            else if (b.required.module == "libSceSystemService.prx" && nid == services::system_status_nid)
-                value = system.get(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
                 value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
             } else if (services::save_dialog_initialize_binding(b, pc) || services::save_dialog_update_binding(b, pc))
@@ -1441,6 +1419,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
+        registry.commit();
         if (validation) validation->returned(value);
         if (comparisons) comparisons->observe(progress.indexed_flips + progress.chain_flips, thread,
                                               progress.caller, nid, regs, value);

@@ -41,7 +41,11 @@ build/ps5_inventory_probe --startup "$SOURCE"
 python3 -B tests/provider_inventories.py build/ps5_inventory_probe "$ANIMAL_WELL" "$PATHLESS"
 ```
 
-The optional test needs the original Animal Well input and the patched The Pathless modules with application metadata. It reads the coverage CSV only in the test and compares shared identities across both inputs. Keep reports and inputs local. The interactive coverage columns measure the fixed trap layout separately. Handler dispatch remains specific to the active runtime.
+The optional test needs the original Animal Well input and the patched The Pathless modules with application metadata. It reads the coverage CSV only in the test and compares shared identities across both inputs. Keep reports and inputs local. The interactive coverage columns measure the fixed trap layout separately.
+
+Both launchers build a [session registry](../../../src/runtime/service_registry.hpp) from resolved function bindings. It handles random numbers, string comparison and copying, wide string formatting and copying, counter queries, splash and system status, game intent initialization and AGC size queries. Mutable provider state commits after return validation. Guest output buffers retain the individual service's checked write semantics.
+
+The staged launcher accepts independent registered calls in any order within an adjacent group. It still checks caller frames and live slots. Other operations retain their existing dispatch and stage boundaries. The generated native boundary test reverses the registration order for frequency and status. The registry test exercises both catalogs, failed calls and isolated sessions.
 
 ### Adaptation and limits
 
