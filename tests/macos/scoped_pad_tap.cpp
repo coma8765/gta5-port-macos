@@ -24,9 +24,14 @@ int main(int argc, char** argv) {
     runtime::live_profile::Checkpoints options;
     assert(options.parse(argc, argv) && options.pad_stdin && options.load && options.extended_mappings);
     assert(std::string_view(argv[2]) == "--execute-scoped");
-    const auto expected = std::stoul(argv[1]);
     const auto press = std::stoul(options.load);
-    assert(options.observe_pad && options.capture_after_pad_poll == press + 1);
+    std::array<uint32_t,35> expected{};
+    std::istringstream masks(argv[1]);
+    auto next = press;
+    for (std::string mask; std::getline(masks,mask,','); next += 2)
+        expected.at(next) = std::stoul(mask);
+    const auto release = next - 1;
+    assert(options.observe_pad && options.capture_after_pad_poll == release);
     auto source = macos::pad_source(STDIN_FILENO);
     assert(source);
     services::ScopedPad pad;
@@ -59,10 +64,10 @@ int main(int argc, char** argv) {
         assert(delivery.ordinal == i - 1);
         if (i % 2) assert(call(services::pad_read_nid) == 1);
         else assert(call(state) == 0);
-        assert(out.buttons == (i == press ? expected : 0));
+        assert(out.buttons == expected[i]);
         assert(delivery.ordinal == i && delivery.directions == (out.buttons & 0xf0u));
         assert(delivery.confirm == bool(out.buttons & 0x4000u));
-        assert(options.pad_capture_ready(delivery) == (i >= press + 1));
+        assert(options.pad_capture_ready(delivery) == (i >= release));
         if (i <= 32)
             expected_trace << "pad_delivery=" << i << " directions=" << (out.buttons & 0xf0u)
                            << " indexed_flips=7 confirm=" << unsigned(bool(out.buttons & 0x4000u)) << '\n';
