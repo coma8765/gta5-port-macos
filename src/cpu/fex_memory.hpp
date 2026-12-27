@@ -146,7 +146,13 @@ public:
     uint64_t mapped_bytes() const { return live_bytes; }
     FexMemory(const FexMemory&) = delete;
     FexMemory& operator=(const FexMemory&) = delete;
+private:
+    uint8_t* map_region(uint64_t address, uint64_t size, unsigned flags);
+public:
     uint8_t* map(uint64_t address, uint64_t size, unsigned elf);
+    uint8_t* map_gpu_only(uint64_t address, uint64_t size) {
+        return map_region(address, size, gpu_only);
+    }
     // Rollback only, before the backing was accepted by uc_mem_map_ptr.
     void discard_unpublished(uint64_t address, uint64_t size);
     // Paused owner only. Stage fragments before calling the backing consumer.

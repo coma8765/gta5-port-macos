@@ -116,6 +116,63 @@ void shared_views() {
           !memory.lookup(base + 2 * page, 1, 4), "multiple allocations retained");
 }
 
+void device_storage(Engine& cpu) {
+    cpu.map(code,page,5);
+    cpu.write(code,std::array<uint8_t,4>{0x48,0x8b,0x07,0xcc});
+    cpu.write(code+8,std::array<uint8_t,4>{0x48,0x89,0x07,0xcc});
+    auto run = [&](uint64_t pc, uint64_t at) {
+        auto id = cpu.create({.rip=pc,.rax=13,.rdi=at});
+        return cpu.run(id,64,std::chrono::steady_clock::now()+3s);
+    };
+    reject([&] { cpu.map_gpu_only(base,page); });
+    cpu.map_gpu_only(base,3*gpu);
+    cpu.map_gpu_only(base+3*gpu,gpu);
+    cpu.map(base+4*gpu,gpu,6);
+    cpu.protect_data(base+4*gpu,gpu,6);
+    check(cpu.gpu_writable(base,5*gpu),"mixed visibility");
+    for (auto overlap : {base,base+gpu,base+3*gpu}) {
+        bool denied = false;
+        try { cpu.map(overlap,page,6); }
+        catch (const std::runtime_error&) { denied = true; }
+        check(denied,"device overlap");
+    }
+    Word data{1,2,3,4,5,6,7,8}, got{};
+    for (auto boundary : {base+3*gpu,base+4*gpu}) {
+        cpu.write(boundary-4,data);
+        cpu.read(boundary-4,got);
+        check(got==data && cpu.memory().read(boundary-4,got)==CopyResult::protected_access,
+              "crossing device access");
+    }
+    for (auto pc : {code,code+8,base}) {
+        const auto e = run(pc,base);
+        check(e.reason==Reason::fault && e.fault_address==base && e.state.rip==pc,
+              "CPU accessed device backing");
+    }
+    unsigned retired = 0;
+    check(cpu.defer_gpu_writes(std::array{GpuWriteRange{base,8}},[&] {
+        ++retired;
+        cpu.write(base,data);
+    }),"device fence rejected");
+    cpu.read(base,got);
+    check(retired==1 && got==data,"device synchronization");
+    cpu.unmap_data(base+gpu,gpu);
+    check(!cpu.gpu_readable(base+gpu,1),"device hole");
+    cpu.map_gpu_only(base+gpu,gpu);
+    cpu.read(base+gpu,got);
+    check(got==Word{},"device remap not zero");
+    cpu.read(base+3*gpu-4,got);
+    check(got==data,"device suffix shifted");
+    // Attach three independently owned regions at once, then split.
+    cpu.protect_data(base,3*gpu,6);
+    check(run(code,base).state.rax==std::bit_cast<uint64_t>(data),"device materialization");
+    cpu.protect_gpu_only(base+gpu,gpu);
+    check(run(code,base+gpu).reason==Reason::fault,"device reprotection");
+    cpu.unmap_data(base+gpu,gpu);
+    cpu.unmap_data(base+3*gpu,gpu);
+    cpu.map(base+3*gpu,gpu,6);
+    check(run(code,base+3*gpu).state.rax==0,"stale backing after CPU reuse");
+}
+
 void guest(Engine& cpu) {
     constexpr auto middle = base + gpu;
     cpu.map(code, page, 5);
@@ -208,6 +265,8 @@ void guest(Engine& cpu) {
 int main() try {
     budget_and_residency();
     shared_views();
+    device_storage(*unicorn());
+    device_storage(*fexcore());
     guest(*unicorn());
     guest(*fexcore());
 } catch (const std::runtime_error& e) {

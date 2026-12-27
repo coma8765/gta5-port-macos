@@ -75,7 +75,16 @@ class CheckedMemory final : public GuestMemory {
     Engine& engine;
     // Values 0 and 1 retain the existing one-byte checkpoint encoding.
     enum GpuAccess : uint8_t { gpu_none, gpu_match_cpu, gpu_read_only, gpu_only };
-    struct Mapping { uint64_t start; unsigned flags; GpuAccess gpu{}; };
+    struct Mapping {
+        uint64_t start;
+        unsigned flags;
+        GpuAccess gpu{};
+        // Borrowed from FexMemory only while this entire mapping has
+        // no Unicorn view. Always null for guard pages and CPU data.
+        uint8_t* device{};
+    };
+    // Conservative envelope to avoid extra lookups for ordinary accesses.
+    uint64_t device_begin{UINT64_MAX}, device_end{};
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
     // Unbacked texture pages are absent from both CPU backends. The AMM
@@ -318,6 +327,40 @@ public:
         return true;
     }
 
+    bool device_page(uint64_t address) const {
+        if (address < device_begin || address >= device_end) return false;
+        const auto it = mappings.upper_bound(address);
+        return it != mappings.end() && it->second.start <= address && it->second.device;
+    }
+
+    // Privileged access only, after synchronization. A span may include
+    // ordinary pages and multiple adjacent independent device allocations.
+    template<bool write>
+    void transfer(uc_engine* uc, uint64_t address, auto* data, size_t bytes) const {
+        auto ordinary = [&](size_t n) {
+            if constexpr (write) check(uc_mem_write(uc,address,data,n));
+            else check(uc_mem_read(uc,address,data,n));
+            address += n;
+            data += n;
+        };
+        if (bytes > UINT64_MAX-address) throw std::invalid_argument("invalid_memory_range");
+        const auto end = address+bytes;
+        if (address < device_end && end > device_begin) {
+            for (auto it = mappings.upper_bound(address); it != mappings.end() && it->second.start < end; ++it) {
+                const auto& m = it->second;
+                if (!m.device) continue;
+                if (address < m.start) ordinary(m.start-address);
+                const auto n = std::min(end,it->first)-address;
+                auto* ptr = m.device+(address-m.start);
+                if constexpr (write) std::memmove(ptr,data,n);
+                else std::memmove(data,ptr,n);
+                address += n;
+                data += n;
+            }
+        }
+        if (address != end) ordinary(end-address);
+    }
+
     bool read_prt(uc_engine* uc, uint64_t address, std::span<uint8_t> bytes) const {
         if (prt.empty() || address >= prt.back().address + prt.back().size ||
             bytes.size() > UINT64_MAX - address || address + bytes.size() <= prt.front().address) return false;
@@ -327,7 +370,7 @@ public:
         return walk_gpu(address, address + bytes.size(), false, mappings.upper_bound(address),
                         [&](uint64_t pos, uint64_t size, bool backed) {
             auto* dst = bytes.data() + (pos - address);
-            if (backed) check(uc_mem_read(uc, pos, dst, size));
+            if (backed) transfer<false>(uc,pos,dst,size);
             else std::memset(dst, 0, size);
         });
     }
@@ -353,6 +396,16 @@ public:
                 last->first % 4096 || (!data(last->second.flags) && last->second.gpu != gpu_only))
                 throw std::invalid_argument("invalid_data_range");
             cursor = last->first;
+        }
+
+        // A protection change can split or join intervals. Attach the
+        // complete affected allocations first, still with zero CPU rights.
+        // Failure leaves any already attached pages equally inaccessible.
+        for (auto it = first; it != last; ++it) {
+            auto& m = it->second;
+            if (!m.device) continue;
+            check(uc_mem_map_ptr(uc,m.start,it->first-m.start,UC_PROT_NONE,m.device));
+            m.device = nullptr;
         }
 
         // Allocate all replacement nodes before changing backend permissions.
@@ -1233,6 +1286,7 @@ public:
     void map_tail(uint64_t address, uint64_t size) override {
         if (tail_end || address % 4096 || address > UINT64_MAX - 4096 || !size || size >= 4096)
             throw std::invalid_argument("invalid_tail");
+        if (checked.device_page(address)) throw std::invalid_argument("invalid_tail");
         tail_end = address + size;
         check(uc_mem_map(engine.get(), address, 4096, UC_PROT_READ | UC_PROT_WRITE));
         uc_hook hook;
@@ -1269,6 +1323,38 @@ public:
 #endif
     }
 
+    void map_gpu_only(uint64_t address, uint64_t size) override {
+#ifdef PS5_FEXCORE
+        if (shared_memory) {
+            if (!size || (address | size) % 16384 || size > UINT64_MAX-address)
+                throw std::invalid_argument("invalid_mapping");
+            finish_gpu_writes();
+            auto& layout = checked.mappings;
+            const auto end = address+size;
+            const auto first = layout.upper_bound(address);
+            if (first != layout.end() && first->second.start < end)
+                throw std::runtime_error("overlapping_guest_mapping");
+            // No CPU access means no Unicorn memory region is needed.
+            // FexMemory owns exactly this allocation and charges the usual
+            // budget. Its ordinary lookup rejects the device-only tag.
+            auto* bytes = shared_memory->map_gpu_only(address,size);
+            try {
+                layout.emplace_hint(first,end,CheckedMemory::Mapping{address,0,CheckedMemory::gpu_only,bytes});
+            } catch (...) {
+                shared_memory->discard_unpublished(address,size);
+                throw;
+            }
+            checked.device_begin = std::min(checked.device_begin,address);
+            checked.device_end = std::max(checked.device_end,end);
+#ifdef PS5_ARM_SERVICE_PROBE
+            ++service_mutations;
+#endif
+            return;
+        }
+#endif
+        Engine::map_gpu_only(address,size);
+    }
+
     bool defer_gpu_writes(std::span<const GpuWriteRange> ranges, std::function<void()> callback) override {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (retire || !callback || ranges.empty()) return false;
@@ -1276,7 +1362,7 @@ public:
         std::optional<GpuWriteRange> next_ticket;
         for (const auto& range : ranges) {
             if (range.virtual_ticket) {
-                if (next_ticket || range.size != 8 || range.address % 8) return false;
+                if (next_ticket || range.size != 8 || range.address % 8 || checked.device_page(range.address)) return false;
                 next_ticket = range;
             }
             if (!gpu_writable(range.address, range.size)) return false;
@@ -1529,7 +1615,7 @@ private:
             }
         }
 #endif
-        check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
+        checked.transfer<true>(engine.get(),address,bytes.data(),bytes.size());
     }
 
 public:
@@ -1568,7 +1654,7 @@ public:
         if (use_hosts) ++backend_reads;
 #endif
 #endif
-        check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
+        checked.transfer<false>(engine.get(),address,bytes.data(),bytes.size());
     }
 
 private:
@@ -2069,9 +2155,12 @@ public:
 #endif
         switch (result) {
         case UC_ERR_OK: break;
-        case UC_ERR_READ_UNMAPPED: return {Reason::fault, regs, "read_unmapped", 0, fault_address};
-        case UC_ERR_WRITE_UNMAPPED: return {Reason::fault, regs, "write_unmapped", 0, fault_address};
-        case UC_ERR_FETCH_UNMAPPED: return {Reason::fault, regs, "execute_unmapped", 0, fault_address};
+        case UC_ERR_READ_UNMAPPED:
+            return {Reason::fault, regs, fault_address && checked.device_page(*fault_address) ? "read_protected" : "read_unmapped", 0, fault_address};
+        case UC_ERR_WRITE_UNMAPPED:
+            return {Reason::fault, regs, fault_address && checked.device_page(*fault_address) ? "write_protected" : "write_unmapped", 0, fault_address};
+        case UC_ERR_FETCH_UNMAPPED:
+            return {Reason::fault, regs, fault_address && checked.device_page(*fault_address) ? "execute_protected" : "execute_unmapped", 0, fault_address};
         case UC_ERR_READ_PROT: return {Reason::fault, regs, "read_protected", 0, fault_address};
         case UC_ERR_WRITE_PROT: return {Reason::fault, regs, "write_protected", 0, fault_address};
         case UC_ERR_FETCH_PROT: return {Reason::fault, regs, "execute_protected", 0, fault_address};
@@ -2332,8 +2421,11 @@ public:
         decltype(checked.mappings) fragments;
         if (original.start < address) fragments.emplace(address, original);
         if (end < region->first)
-            fragments.emplace(region->first, CheckedMemory::Mapping{end, original.flags, original.gpu});
-        auto detach = [&] { check(uc_mem_unmap(engine.get(), address, size)); };
+            fragments.emplace(region->first, CheckedMemory::Mapping{end, original.flags, original.gpu,
+                original.device ? original.device+(end-original.start) : nullptr});
+        auto detach = [&] {
+            if (!original.device) check(uc_mem_unmap(engine.get(), address, size));
+        };
 #ifdef PS5_FEXCORE
         if (shared_memory) {
             if (executor) executor->invalidate_jump_pages();

@@ -315,17 +315,12 @@ public:
             }
         }
         // Propagate engine failures so the owner discards a failed session.
-        engine.map(address, length, (prot & 2) || gpu_only ? 6 : 4);
         if (gpu_only) {
-            // Install final permissions before publishing the mapping. A
-            // backend lacking GPU-only support must leave no CPU-visible view.
-            try {
-                engine.protect_gpu_only(address, length);
-            } catch (...) {
-                engine.unmap_data(address, length);
-                throw;
-            }
-        } else if (shared) engine.protect_data(address, length, 6);
+            engine.map_gpu_only(address, length);
+        } else {
+            engine.map(address, length, (prot & 2) ? 6 : 4);
+            if (shared) engine.protect_data(address, length, 6);
+        }
         mappings.push_back({address, physical, length, prot, flags});
         used += length;
         return 0;

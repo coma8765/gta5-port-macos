@@ -64,7 +64,12 @@ FexMemory::Region::Region(const Region& source, uint64_t address, uint64_t end)
       bytes(source.bytes + (address - source.start)), uniform(source.uniform) {}
 
 uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
-    if (!size || (address | size) % page || size > UINT64_MAX - address || elf > 7)
+    if (elf > 7) throw std::invalid_argument("invalid_mapping");
+    return map_region(address, size, elf);
+}
+
+uint8_t* FexMemory::map_region(uint64_t address, uint64_t size, unsigned elf) {
+    if (!size || (address | size) % page || size > UINT64_MAX - address)
         throw std::invalid_argument("invalid_mapping");
     auto next = regions.upper_bound(address);
     if (next != regions.end() && next->second.start < address + size)

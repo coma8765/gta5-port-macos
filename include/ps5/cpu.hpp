@@ -139,6 +139,18 @@ struct Engine {
     virtual void protect_gpu_only(uint64_t, uint64_t) {
         throw std::runtime_error("unsupported_data_protection");
     }
+    // Map fresh device storage while paused. Backends may avoid creating
+    // a guest CPU view until its permissions are actually changed.
+    virtual void map_gpu_only(uint64_t address, uint64_t size) {
+        if (!size || (address | size) % 16384 || size > UINT64_MAX - address)
+            throw std::invalid_argument("invalid_mapping");
+        map(address, size, 6);
+        try { protect_gpu_only(address, size); }
+        catch (...) {
+            unmap_data(address, size);
+            throw;
+        }
+    }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
 // Neither creates another logical guest thread.
