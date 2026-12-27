@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/native_startup.hpp"
 #include "runtime/graphics.hpp"
+#include "services/scoped_equeue.hpp"
 #include <functional>
 #include "ps5/loader.hpp"
 
@@ -64,6 +65,8 @@ struct PreparedStartup {
     std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
     bool secondary_heap_mapped{};
     // Owned by the live launcher. No tree, file token or port crosses sessions.
+    std::shared_ptr<services::ScopedEqueue> live_queues;
+    std::function<uint32_t(cpu::Engine&, const cpu::Registers&)> shader_half_call;
     std::function<uint64_t(size_t, cpu::Engine&, const cpu::Registers&, uint64_t, uint64_t, bool)> reuse_call;
 };
 

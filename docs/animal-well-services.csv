@@ -1,30 +1,12 @@
 action,function,module,library,nid,interactive_bound,interactive_route,scoped_bound,scoped_route,call_sites,jump_sites
-review scoped handler,_Mtx_destroy,libc.prx,libc,5Lf51jvohTQ,0,missing,1,primary,1,0
-implement,_Thrd_detach,libc.prx,libc,L7f7zYwBvZA,0,missing,0,missing,1,0
-review scoped handler,sceAgcDriverAgrSubmitDcb,libSceAgcDriver.prx,libSceAgcDriver,AhGvpITrf4M,0,missing,1,fallback,1,0
-review scoped handler,sceAgcDriverSubmitAcb,libSceAgcDriver.prx,libSceAgcDriver,gSRnr79F8tQ,0,missing,1,fallback,1,0
-review scoped handler,sceAgcFuseShaderHalves,libSceAgc.prx,libSceAgc,fd5Bp5tGTgo,0,missing,1,primary,1,0
-review scoped handler,sceAgcDriverAddEqEvent,libSceAgcDriver.prx,libSceAgcDriver,w2rJhmD+dsE,0,missing,1,fallback,0,2
-review scoped handler,sceAgcDriverDeleteEqEvent,libSceAgcDriver.prx,libSceAgcDriver,DL2RXaXOy88,0,missing,1,fallback,0,2
-implement,sceAgcCbMemsetExclusive,libSceAgc.prx,libSceAgc,6nths4DHNrs,0,missing,0,missing,0,1
-implement,sceAgcDriverAgrSubmitMultiDcbs,libSceAgcDriver.prx,libSceAgcDriver,'+T8Xo6LtFJI,0,missing,0,missing,0,1
-implement,sceAgcDriverSubmitMultiAcbs,libSceAgcDriver.prx,libSceAgcDriver,HF3YllT3mXU,0,missing,0,missing,0,1
-implement,sceAgcDriverSubmitMultiDcbs,libSceAgcDriver.prx,libSceAgcDriver,6UzEidRZwkg,0,missing,0,missing,0,1
-implement,sceAgcGetDefaultCxStateFlat,libSceAgc.prx,libSceAgc,AAeX-U5-P3M,0,missing,0,missing,0,1
-implement,sceAgcUpdateInterpolantMapping,libSceAgc.prx,libSceAgc,vieBRwlh1Lw,0,missing,0,missing,0,0
-review error or exit path,__stack_chk_fail,libkernel.prx,libkernel,Ou3iL1abvng,0,missing,1,primary,1697,0
-review error or exit path,_Assert,libc.prx,libc,'-QgqOT5u2Vk,0,missing,0,missing,62,0
-review error or exit path,_ZSt16_Throw_Cpp_errori,libc.prx,libc,W0j6vCxh9Pc,0,missing,0,missing,5,0
-review error or exit path,_ZSt9terminatev,libc.prx,libc,qYhnoevd9bI,0,missing,1,terminal,2,0
-review error or exit path,_ZSt14_Throw_C_errori,libc.prx,libc,bRujIheWlB0,0,missing,1,primary,1,0
-review error or exit path,catchReturnFromMain,libc.prx,libc,XKRegsFpEpk,0,missing,1,terminal,1,0
-review error or exit path,exit,libc.prx,libc,uMei1W9uyNo,0,missing,1,terminal,1,0
+bound,__stack_chk_fail,libkernel.prx,libkernel,Ou3iL1abvng,1,terminal,1,primary,1697,0
 bound,memcpy,libc.prx,libc,Q3VBxCXhUHs,1,primary,1,primary,976,2
 bound,powf,libc.prx,libc,1D0H2KNjshE,1,primary,1,primary,171,0
 bound,memset,libc.prx,libc,8zTFvBIAIN8,1,primary,1,primary,170,0
 bound,sinf,libc.prx,libc,Q4rRL34CEeE,1,primary,1,primary,116,0
 bound,swprintf,libc.prx,libc,nJz16JE1txM,1,primary,1,primary,80,0
 bound,free,libc.prx,libc,tIhsqj0qsFE,1,primary,1,primary,68,0
+bound,_Assert,libc.prx,libc,'-QgqOT5u2Vk,1,terminal,0,missing,62,0
 bound,cosf,libc.prx,libc,'-P6FNMzk2Kc,1,primary,1,primary,22,0
 bound,rand,libc.prx,libc,cpCOXWMgha0,1,primary,1,primary,21,0
 bound,malloc,libc.prx,libc,gQX+4GDQjpM,1,primary,1,primary,16,0
@@ -38,6 +20,7 @@ bound,__cxa_guard_acquire,libc.prx,libc,3GPpjQdAMTw,1,primary,1,primary,6,0
 bound,__cxa_guard_release,libc.prx,libc,9rAeANT2tyE,1,primary,1,primary,6,0
 bound,fseek,libc.prx,libc,rQFVBXp-Cxg,1,local,1,fallback,6,0
 bound,realloc,libc.prx,libc,Y7aJ1uydPMo,1,primary,1,primary,6,0
+bound,_ZSt16_Throw_Cpp_errori,libc.prx,libc,W0j6vCxh9Pc,1,terminal,0,missing,5,0
 bound,cos,libc.prx,libc,2WE3BTYVwKM,1,primary,1,primary,5,0
 bound,memcmp,libc.prx,libc,DfivPArhucg,1,primary,1,primary,5,0
 bound,memmove,libc.prx,libc,'+P6FRGH4LfA,1,local,1,primary,5,0
@@ -67,6 +50,7 @@ bound,_ZNSt4_Pad7_LaunchEPP7pthread,libc.prx,libc,xZqiZvmcp9k,1,primary,1,primar
 bound,_ZNSt4_Pad8_ReleaseEv,libc.prx,libc,a-z7wxuYO2E,1,primary,1,primary,2,0
 bound,_ZNSt4_PadC2Ev,libc.prx,libc,dGYo9mE8K2A,1,primary,1,primary,2,0
 bound,_ZNSt4_PadD2Ev,libc.prx,libc,gjLRZgfb3i0,1,primary,1,primary,2,0
+bound,_ZSt9terminatev,libc.prx,libc,qYhnoevd9bI,1,terminal,1,terminal,2,0
 bound,_ZdlPv,libc.prx,libc,z+P+xCnWLBk,1,primary,1,primary,2,0
 bound,_Znwm,libc.prx,libc,fJnpuVVBbKk,1,primary,1,primary,2,0
 bound,__cxa_atexit,libc.prx,libc,tsvEmnenz48,1,primary,1,primary,2,0
@@ -96,15 +80,20 @@ bound,sceAgcCbBranch,libSceAgc.prx,libSceAgc,w1KFAHVqpaU,1,local,1,fallback,1,1
 bound,sceAgcDcbMemSemaphore,libSceAgc.prx,libSceAgc,G0jrLdvEqDw,1,local,1,fallback,1,1
 bound,sceAgcDcbSetWorkloadsActive,libSceAgc.prx,libSceAgc,LFSPFmGc9Hg,1,adapted,1,adapted,1,1
 bound,sceAgcDcbWriteData,libSceAgc.prx,libSceAgc,i1jyy49AjXU,1,primary,1,primary,1,1
+bound,_Mtx_destroy,libc.prx,libc,5Lf51jvohTQ,1,adapted,1,primary,1,0
 bound,_Mtx_init,libc.prx,libc,YaHc3GS7y7g,1,primary,1,primary,1,0
 bound,_Mtx_lock,libc.prx,libc,iS4aWbUonl0,1,primary,1,primary,1,0
 bound,_Mtx_unlock,libc.prx,libc,gTuXQwP9rrs,1,primary,1,primary,1,0
+bound,_Thrd_detach,libc.prx,libc,L7f7zYwBvZA,1,adapted,0,missing,1,0
 bound,_Thrd_id,libc.prx,libc,np6xXcXEnXE,1,primary,1,primary,1,0
 bound,_Thrd_join,libc.prx,libc,YvmY5Jf0VYU,1,primary,1,primary,1,0
+bound,_ZSt14_Throw_C_errori,libc.prx,libc,bRujIheWlB0,1,terminal,1,primary,1,0
 bound,_init_env,libc.prx,libc,bzQExy189ZI,1,primary,1,primary,1,0
 bound,asinf,libc.prx,libc,GZWjF-YIFFk,1,primary,1,primary,1,0
 bound,atanf,libc.prx,libc,weDug8QD-lE,1,primary,1,primary,1,0
 bound,bcmp,libc.prx,libc,5TjaJwkLWxE,1,adapted,1,adapted,1,0
+bound,catchReturnFromMain,libc.prx,libc,XKRegsFpEpk,1,terminal,1,terminal,1,0
+bound,exit,libc.prx,libc,uMei1W9uyNo,1,terminal,1,terminal,1,0
 bound,exp,libc.prx,libc,NVadfnzQhHQ,1,primary,1,primary,1,0
 bound,exp2f,libc.prx,libc,wuAQt-j+p4o,1,primary,1,primary,1,0
 bound,feof,libc.prx,libc,LxcEU+ICu8U,1,local,1,fallback,1,0
@@ -117,11 +106,14 @@ bound,remainderf,libc.prx,libc,eS+MVq+Lltw,1,primary,1,primary,1,0
 bound,sceAgcDcbDrawIndexIndirectMulti,libSceAgc.prx,libSceAgc,ypVBz4uPKcQ,1,local,1,fallback,1,0
 bound,sceAgcDcbDrawIndirectMulti,libSceAgc.prx,libSceAgc,kUlvghKs-mA,1,local,1,fallback,1,0
 bound,sceAgcDebugRaiseException,libSceAgc.prx,libSceAgc,T6xuVw0KUJo,1,adapted,1,adapted,1,0
+bound,sceAgcDriverAgrSubmitDcb,libSceAgcDriver.prx,libSceAgcDriver,AhGvpITrf4M,1,adapted,1,fallback,1,0
 bound,sceAgcDriverGetEqEventType,libSceAgcDriver.prx,libSceAgcDriver,5CdQTZIQPxM,1,local,1,fallback,1,0
 bound,sceAgcDriverIsCaptureInProgress,libSceAgcDriver.prx,libSceAgcDriver,Ddwk4gLT5j0,1,local,1,fallback,1,0
 bound,sceAgcDriverIsSubmitValidationEnabled,libSceAgcDriver.prx,libSceAgcDriver,qspAL8bgcBY,1,adapted,1,adapted,1,0
 bound,sceAgcDriverIsTraceInProgress,libSceAgcDriver.prx,libSceAgcDriver,'+TN0oRTBxJQ,1,local,1,fallback,1,0
+bound,sceAgcDriverSubmitAcb,libSceAgcDriver.prx,libSceAgcDriver,gSRnr79F8tQ,1,adapted,1,fallback,1,0
 bound,sceAgcDriverSubmitDcb,libSceAgcDriver.prx,libSceAgcDriver,UglJIZjGssM,1,primary,1,primary,1,0
+bound,sceAgcFuseShaderHalves,libSceAgc.prx,libSceAgc,fd5Bp5tGTgo,1,local,1,primary,1,0
 bound,sceAgcGetIsTrinityMode,libSceAgc.prx,libSceAgc,BfBDZGbti7A,1,primary,1,primary,1,0
 bound,sceAgcGetRegisterDefaults2,libSceAgc.prx,libSceAgc,2JtWUUiYBXs,1,primary,1,primary,1,0
 bound,sceAgcGetRegisterDefaults2Internal,libSceAgc.prx,libSceAgc,wRbq6ZjNop4,1,primary,1,primary,1,0
@@ -194,6 +186,8 @@ bound,sceAgcBranchPatchSetElseTarget,libSceAgc.prx,libSceAgc,rP5xLdOf26k,1,adapt
 bound,sceAgcBranchPatchSetThenTarget,libSceAgc.prx,libSceAgc,7Wa3aeJgeVU,1,adapted,1,adapted,0,2
 bound,sceAgcCbBranchGetSize,libSceAgc.prx,libSceAgc,uZW-mqsxkrM,1,adapted,1,adapted,0,2
 bound,sceAgcDcbPrimeUtcl2,libSceAgc.prx,libSceAgc,jt3pl7EN17o,1,local,1,fallback,0,2
+bound,sceAgcDriverAddEqEvent,libSceAgcDriver.prx,libSceAgcDriver,w2rJhmD+dsE,1,local,1,fallback,0,2
+bound,sceAgcDriverDeleteEqEvent,libSceAgcDriver.prx,libSceAgcDriver,DL2RXaXOy88,1,local,1,fallback,0,2
 bound,sceAgcDriverTriggerCapture,libSceAgcDriver.prx,libSceAgcDriver,Xq5WmbwPTnQ,1,local,1,fallback,0,2
 bound,sceAgcGetDataPacketPayloadAddress,libSceAgc.prx,libSceAgc,V++UgBtQhn0,1,primary,1,primary,0,2
 bound,sceAgcJumpPatchSetTarget,libSceAgc.prx,libSceAgc,Ikfdt-rIqCE,1,adapted,1,adapted,0,2
@@ -242,6 +236,7 @@ bound,sceAgcAsyncWriteDataPatchSetDst,libSceAgc.prx,libSceAgc,EJBA4dbmvfg,1,adap
 bound,sceAgcCbCondWrite,libSceAgc.prx,libSceAgc,7toV+elXqNM,1,local,1,fallback,0,1
 bound,sceAgcCbCondWriteGetSize,libSceAgc.prx,libSceAgc,FuVbkyKlf+s,1,adapted,1,adapted,0,1
 bound,sceAgcCbDispatchGetSize,libSceAgc.prx,libSceAgc,Abendgtz+3o,1,adapted,1,adapted,0,1
+bound,sceAgcCbMemsetExclusive,libSceAgc.prx,libSceAgc,6nths4DHNrs,1,local,0,missing,0,1
 bound,sceAgcCbNop,libSceAgc.prx,libSceAgc,LtTouSCZjHM,1,primary,1,primary,0,1
 bound,sceAgcCbNopGetSize,libSceAgc.prx,libSceAgc,t7PlZ9nt5Lc,1,adapted,1,adapted,0,1
 bound,sceAgcCbQueueEndOfPipeActionGetSize,libSceAgc.prx,libSceAgc,hL7C0IRpWZI,1,adapted,1,adapted,0,1
@@ -332,6 +327,7 @@ bound,sceAgcDcbWaitUntilSafeForRendering,libSceAgc.prx,libSceAgc,MWiElSNE8j8,1,p
 bound,sceAgcDcbWriteDataGetSize,libSceAgc.prx,libSceAgc,p9tI+yTvx68,1,adapted,1,adapted,0,1
 bound,sceAgcDmaDataPatchSetDstAddressOrOffset,libSceAgc.prx,libSceAgc,IxYiarKlXxM,1,local,1,fallback,0,1
 bound,sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate,libSceAgc.prx,libSceAgc,cdDRpqcFGbU,1,local,1,fallback,0,1
+bound,sceAgcDriverAgrSubmitMultiDcbs,libSceAgcDriver.prx,libSceAgcDriver,'+T8Xo6LtFJI,1,adapted,0,missing,0,1
 bound,sceAgcDriverFindResourcesPublic,libSceAgcDriver.prx,libSceAgcDriver,5l3IfCFJxBs,1,adapted,1,adapted,0,1
 bound,sceAgcDriverGetDefaultOwner,libSceAgcDriver.prx,libSceAgcDriver,F0ZXt5q0ZTA,1,primary,1,primary,0,1
 bound,sceAgcDriverGetEqContextId,libSceAgcDriver.prx,libSceAgcDriver,Zw7uUVPulbw,1,local,1,fallback,0,1
@@ -358,11 +354,14 @@ bound,sceAgcDriverSetResourceUserData,libSceAgcDriver.prx,libSceAgcDriver,VOMSpd
 bound,sceAgcDriverSetSubmitValidationConfig,libSceAgcDriver.prx,libSceAgcDriver,chJWZcNSzjk,1,adapted,1,adapted,0,1
 bound,sceAgcDriverSetSubmitValidationMode,libSceAgcDriver.prx,libSceAgcDriver,'+iAOE3jCnkk,1,adapted,1,adapted,0,1
 bound,sceAgcDriverSetValidationErrorOutputFrequency,libSceAgcDriver.prx,libSceAgcDriver,8F5j7U-Bq6s,1,adapted,1,adapted,0,1
+bound,sceAgcDriverSubmitMultiAcbs,libSceAgcDriver.prx,libSceAgcDriver,HF3YllT3mXU,1,adapted,0,missing,0,1
+bound,sceAgcDriverSubmitMultiDcbs,libSceAgcDriver.prx,libSceAgcDriver,6UzEidRZwkg,1,adapted,0,missing,0,1
 bound,sceAgcDriverUnregisterAllResourcesForOwner,libSceAgcDriver.prx,libSceAgcDriver,SCoAN5fYlUM,1,adapted,1,adapted,0,1
 bound,sceAgcDriverUnregisterOwnerAndResources,libSceAgcDriver.prx,libSceAgcDriver,ZLJk9r2+2Aw,1,adapted,1,adapted,0,1
 bound,sceAgcDriverUnregisterResource,libSceAgcDriver.prx,libSceAgcDriver,pWLG7WOpVcw,1,adapted,1,adapted,0,1
 bound,sceAgcDriverUnregisterWorkloadStream,libSceAgcDriver.prx,libSceAgcDriver,n5ElQVYsU1A,1,adapted,1,adapted,0,1
 bound,sceAgcGetDataPacketPayloadRange,libSceAgc.prx,libSceAgc,s+VGAMDQ0AQ,1,adapted,1,adapted,0,1
+bound,sceAgcGetDefaultCxStateFlat,libSceAgc.prx,libSceAgc,AAeX-U5-P3M,1,local,0,missing,0,1
 bound,sceAgcGetPacketSize,libSceAgc.prx,libSceAgc,Lkf86B98qPc,1,local,1,fallback,0,1
 bound,sceAgcQueueEndOfPipeActionPatchAddress,libSceAgc.prx,libSceAgc,0fWWK5uG9rQ,1,primary,1,primary,0,1
 bound,sceAgcQueueEndOfPipeActionPatchData,libSceAgc.prx,libSceAgc,MlEw1feXcjg,1,local,1,fallback,0,1
@@ -405,3 +404,4 @@ bound,sceAgcDcbDrawIndirect,libSceAgc.prx,libSceAgc,1q1titRBL6o,1,local,1,fallba
 bound,sceAgcGetFusedShaderSize,libSceAgc.prx,libSceAgc,dolOmWH+huQ,1,local,1,fallback,0,0
 bound,sceAgcGetGsOversubscription,libSceAgc.prx,libSceAgc,NKIzURsgV7I,1,adapted,1,adapted,0,0
 bound,sceAgcGetGsPrimPayload,libSceAgc.prx,libSceAgc,ICkECTBxrMw,1,adapted,1,adapted,0,0
+bound,sceAgcUpdateInterpolantMapping,libSceAgc.prx,libSceAgc,vieBRwlh1Lw,1,local,0,missing,0,0

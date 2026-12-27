@@ -249,7 +249,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     PreparedStartup startup;
     startup.origin = gpu::Origin::live;
     if (progression && prep.limits.dynamic_agc) {
-        startup.reuse_call = [providers = std::make_shared<LiveReuse>(tree)](
+        auto providers = std::make_shared<LiveReuse>(tree);
+        startup.live_queues = {providers, &providers->queues};
+        startup.shader_half_call = [providers](cpu::Engine& engine, const cpu::Registers& r) {
+            return providers->halves.create(engine, r);
+        };
+        startup.reuse_call = [providers](
             size_t i, cpu::Engine& engine, const cpu::Registers& r, uint64_t bottom, uint64_t top, bool port) {
             return providers->call(services::progression_imports.at(i), engine, r, {bottom, top}, port);
         };

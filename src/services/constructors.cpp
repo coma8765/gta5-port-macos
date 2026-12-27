@@ -6,11 +6,28 @@
 #include <cmath>
 
 namespace ps5::services {
-uint32_t ConstructorServices::mutex(cpu::GuestMemory& memory, unsigned thread, uint64_t address, bool unlock) {
+static uint64_t mutex_handle(cpu::GuestMemory& memory, uint64_t address) {
     std::array<uint8_t, 8> bytes{};
     if (!address || memory.read(address, bytes) != cpu::CopyResult::ok)
         throw std::runtime_error("mutex_read_denied");
-    const auto handle = std::bit_cast<uint64_t>(bytes);
+    return std::bit_cast<uint64_t>(bytes);
+}
+
+void ConstructorServices::destroy_mutex(cpu::GuestMemory& memory, uint64_t address) {
+    constexpr uint64_t destroyed = 0x420000000000ull; // ScopedCxxSync marker
+    const auto handle = mutex_handle(memory, address);
+    if (!handle || handle == destroyed) return;
+    if (handle > mutexes.size() || mutexes[handle - 1].slot != address)
+        throw std::runtime_error("invalid_mutex_handle");
+    auto& mutex = mutexes[handle - 1];
+    if (mutex.owner) throw std::runtime_error("mutex_locked");
+    if (memory.write(address, std::bit_cast<std::array<uint8_t, 8>>(destroyed)) != cpu::CopyResult::ok)
+        throw std::runtime_error("mutex_write_denied");
+    mutex.slot = 0; // Do not recycle an ID that the guest might still hold.
+}
+
+uint32_t ConstructorServices::mutex(cpu::GuestMemory& memory, unsigned thread, uint64_t address, bool unlock) {
+    const auto handle = mutex_handle(memory, address);
     if (!handle || handle > mutexes.size() || mutexes[handle - 1].slot != address)
         throw std::runtime_error("invalid_mutex_handle");
 

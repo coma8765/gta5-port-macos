@@ -116,6 +116,26 @@ static void constructor_service_checks() {
     mutex(services, 1, 0x3ff8, true);
     mutex(services, 1, 0x3ff0, true);
     if (word(0x3ff8) != 1 || word(0x3ff0) != 2) throw std::runtime_error("changed mutex slot");
+    auto destroy = [&](std::string_view expected = {}) {
+        try {
+            services.destroy_mutex(engine->memory(), 0x3ff8);
+        } catch (const std::runtime_error& e) {
+            if (expected != e.what()) throw;
+            return;
+        }
+        if (!expected.empty()) throw std::runtime_error("invalid destruction accepted");
+    };
+    mutex(services, 0, 0x3ff8, false);
+    destroy("mutex_locked");
+    mutex(services, 0, 0x3ff8, true);
+    destroy();
+    destroy();
+    mutex(services, 0, 0x3ff8, false, "invalid_mutex_handle");
+    engine->write(0x3ff8, std::bit_cast<Word>(uint64_t{1}));
+    destroy("invalid_mutex_handle");
+    call("YaHc3GS7y7g", 0x3ff8, 2, 0, 0);
+    mutex(services, 0, 0x3ff8, false);
+    mutex(services, 0, 0x3ff8, true);
     call("tsvEmnenz48", 0, 1, 2, 0, "invalid_destructor");
     call("tsvEmnenz48", 0x1000, 1, 2, 0);
     call("1D0H2KNjshE", 0, 0, 0, 0, "unsupported_powf_arguments");

@@ -63,9 +63,9 @@ inline uint32_t mapping(uint32_t input, const std::vector<uint32_t>& outputs, bo
 // to the renderer and is not represented by this register array.
 inline uint64_t scoped_interp(cpu::Engine& engine, std::string_view nid,
                               const cpu::Registers& r, ScopedStackBounds) {
-    const bool split = nid == interpolant_nid;
-    const bool create = split || nid == scoped_interp_nids[0];
-    if (!create && nid != scoped_interp_nids[1]) throw std::runtime_error("unsupported_scoped_interp");
+    const bool split = nid == interpolant_nid || nid == "vieBRwlh1Lw";
+    const bool create = nid == interpolant_nid || nid == scoped_interp_nids[0];
+    if (!create && !split && nid != scoped_interp_nids[1]) throw std::runtime_error("unsupported_scoped_interp");
     if (!r.rdi || (!create && !r.rdx)) throw std::runtime_error("invalid_scoped_interp");
     auto& memory = engine.memory();
     auto read = [&](uint64_t at, void* data, size_t bytes) {
