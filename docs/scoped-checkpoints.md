@@ -416,7 +416,10 @@ build-pad-test/scoped_pad_tap down 3 build/ps5_live "$GAME" --execute-scoped \
 Choose `up`, `down`, `left`, `right` or `confirm` (alias `cross`) and a one-based press poll from 1
 through 31. The driver preloads the shared channel before replacing itself
 with the launcher. In this example polls 1 and 2 are neutral, poll 3 is
-Down, and poll 4 and all later polls are neutral. The release must fit
+Down, and poll 4 and all later polls are neutral. As in the interactive
+window, directional taps send both the D-pad button and full left-stick
+deflection in the same direction. Releases recenter the stick. Confirm
+and neutral leave both sticks centered. The release must fit
 within the channel's 32 retained changes. Read and ReadState share the
 count. Disconnected reads and failed copies do not advance the delivered
 sequence. Polls need not coincide with frames. Timestamps still come from

@@ -11,10 +11,12 @@ using namespace ps5;
 
 struct Output : cpu::GuestMemory {
     uint32_t buttons{};
+    std::array<uint8_t,6> axes{};
     cpu::CopyResult read(uint64_t, std::span<uint8_t>) override { return cpu::CopyResult::unmapped; }
     cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (address != 1) return cpu::CopyResult::protected_access;
-        assert(bytes.size() == 120 && bytes[4] == 128 && bytes[5] == 128);
+        assert(bytes.size() == 120);
+        std::copy_n(bytes.begin()+4, axes.size(), axes.begin());
         std::memcpy(&buttons, bytes.data(), sizeof(buttons));
         return cpu::CopyResult::ok;
     }
@@ -65,6 +67,14 @@ int main(int argc, char** argv) {
         if (i % 2) assert(call(services::pad_read_nid) == 1);
         else assert(call(state) == 0);
         assert(out.buttons == expected[i]);
+        // Window arrows also deflect the left stick. Releases, Cross and
+        // neutral polls leave both sticks centered and triggers at rest.
+        std::array<uint8_t,6> axes{128,128,128,128,0,0};
+        if (expected[i] == 128) axes[0] = 0;
+        if (expected[i] == 32) axes[0] = 255;
+        if (expected[i] == 16) axes[1] = 0;
+        if (expected[i] == 64) axes[1] = 255;
+        assert(out.axes == axes);
         assert(delivery.ordinal == i && delivery.directions == (out.buttons & 0xf0u));
         assert(delivery.confirm == bool(out.buttons & 0x4000u));
         assert(options.pad_capture_ready(delivery) == (i >= release));

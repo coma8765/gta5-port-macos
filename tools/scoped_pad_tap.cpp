@@ -2,6 +2,7 @@
 #include "macos/guest_keyboard.hpp"
 #include "macos/pad_channel.hpp"
 #include "scoped_live.hpp"
+#include "window.hpp"
 
 #include <charconv>
 #include <cstdio>
@@ -69,7 +70,9 @@ int main(int argc, char** argv) {
     }
     for (unsigned i = 1; i < poll; ++i) channel->publish({}, false);
     GuestKeyboard keyboard;
-    keyboard.observe([&](auto input, bool reset, bool motion) { channel->publish(input, reset, motion); });
+    keyboard.observe([&](auto input, bool reset, bool motion) {
+        channel->publish(ps5::runtime::live_profile::window_pad_input(input.buttons), reset, motion);
+    });
     for (auto key : keys) {
         if (!key) {
             // Keep the same live source, poll schedule and release slot as a tap.
