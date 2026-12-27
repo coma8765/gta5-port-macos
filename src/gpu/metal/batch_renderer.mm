@@ -498,27 +498,26 @@ struct BatchRenderer::Resources {
     int draw(id<MTLCommandBuffer> commands, const Key& key, const BatchDraw& d, id<MTLBuffer> buffer,
              id<MTLBuffer> visibility) {
         const auto pipeline = shaders.at(key).pipelines[attachment_index(d)];
-        const auto bind = [&](id<MTLRenderCommandEncoder> encoder) {
-            struct Uniforms {
-                std::array<float,2> viewport;
-                std::array<int32_t,2> dimensions;
-            } uniforms{d.viewport, d.texture_dimensions};
-            static_assert(sizeof(Uniforms) == 16);
-            [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-            [encoder setFragmentTexture:textures.at(d.source) atIndex:0];
-            [encoder setFragmentSamplerState:sampler atIndex:0];
-            if (key.profile == BatchFragment::alpha_composite) {
-                [encoder setFragmentTexture:textures.at(d.extra_sources[0]) atIndex:1];
-                [encoder setFragmentTexture:textures.at(d.extra_sources[1]) atIndex:2];
-            } else if (is_filter(key.profile)) {
-                [encoder setFragmentBytes:&d.filter_step length:sizeof(float) atIndex:0];
-            } else if (key.profile == BatchFragment::modulated || uses_graph(key.profile)) {
-                [encoder setFragmentBytes:d.modulation.data() length:2*sizeof(float) atIndex:0];
-                [encoder setFragmentBytes:&d.modulation[2] length:sizeof(float) atIndex:1];
-                if (key.profile == BatchFragment::color)
-                    [encoder setFragmentBytes:d.color.data() length:4*sizeof(float) atIndex:2];
-            }
-        };
+        struct Uniforms {
+            std::array<float,2> viewport;
+            std::array<int32_t,2> dimensions;
+        } uniforms{d.viewport, d.texture_dimensions};
+        static_assert(sizeof(Uniforms) == 16);
+        metal::Bindings bind;
+        bind.vertex = {&uniforms, sizeof(uniforms)};
+        bind.images[0] = textures.at(d.source);
+        bind.sampler = sampler;
+        if (key.profile == BatchFragment::alpha_composite) {
+            bind.images[1] = textures.at(d.extra_sources[0]);
+            bind.images[2] = textures.at(d.extra_sources[1]);
+        } else if (is_filter(key.profile)) {
+            bind.fragments[0] = {&d.filter_step, sizeof(float)};
+        } else if (key.profile == BatchFragment::modulated || uses_graph(key.profile)) {
+            bind.fragments[0] = {d.modulation.data(), 2*sizeof(float)};
+            bind.fragments[1] = {&d.modulation[2], sizeof(float)};
+            if (key.profile == BatchFragment::color)
+                bind.fragments[2] = {d.color.data(), 4*sizeof(float)};
+        }
         if (!metal::encode_color_pass(commands, textures.at(d.target), pipeline, MTLLoadActionLoad,
                                      d.raster, {d.vertices, buffer}, visibility, bind))
             return fail("batch_encoder");

@@ -261,16 +261,16 @@ struct Pipeline {
             [image replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
                        withBytes:draw.rgba.data() bytesPerRow:4];
         }
-        const auto bind = [&](id<MTLRenderCommandEncoder> encoder) {
-            if (mask) {
-                [encoder setFragmentSamplerState:filtering atIndex:0];
-                const auto params = mask_parameters(draw.coverage);
-                [encoder setFragmentBytes:&params length:sizeof(params) atIndex:1];
-            }
-            [encoder setVertexBytes:draw.matrix.data() length:draw.matrix.size() atIndex:1];
-            [encoder setFragmentBytes:draw.controls.data() length:draw.controls.size() atIndex:0];
-            [encoder setFragmentTexture:image atIndex:0];
-        };
+        metal::Bindings bind;
+        bind.vertex = {draw.matrix.data(), draw.matrix.size()};
+        bind.fragments[0] = {draw.controls.data(), draw.controls.size()};
+        bind.images[0] = image;
+        MaskParameters params;
+        if (mask) {
+            bind.sampler = filtering;
+            params = mask_parameters(draw.coverage);
+            bind.fragments[1] = {&params, sizeof(params)};
+        }
         const RasterState raster{0, 0, double(target.width), double(target.height),
                                  0, 0, Word(target.width), Word(target.height),
                                  BlendMode::source_over, Word(draw.indices.size())};

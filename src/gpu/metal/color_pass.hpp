@@ -1,5 +1,8 @@
 #pragma once
 #include "gpu/raster.hpp"
+#include <array>
+#include <span>
+#include <vector>
 
 #import <Metal/Metal.h>
 
@@ -11,6 +14,19 @@ struct Geometry {
     std::span<const uint8_t> vertices;
     id<MTLBuffer> vertex_buffer = nil;
     id<MTLBuffer> index_buffer = nil;
+};
+
+// Borrow uniform bytes only until encode_color_pass returns. Metal copies
+// them into the command buffer, which retains texture and sampler resources.
+struct Uniform {
+    const void* data{};
+    size_t size{};
+};
+struct Bindings {
+    Uniform vertex;
+    std::array<Uniform, 3> fragments{};
+    std::array<id<MTLTexture>, 3> images{};
+    id<MTLSamplerState> sampler = nil;
 };
 
 inline id<MTLTexture> color_texture(id<MTLDevice> device, MTLPixelFormat format,
@@ -28,7 +44,7 @@ inline id<MTLTexture> color_texture(id<MTLDevice> device, MTLPixelFormat format,
 inline bool encode_color_pass(id<MTLCommandBuffer> commands, id<MTLTexture> target,
                               id<MTLRenderPipelineState> pipeline, MTLLoadAction load,
                               const RasterState& raster, const Geometry& geometry,
-                              id<MTLBuffer> visibility, auto&& bind) {
+                              id<MTLBuffer> visibility, const Bindings& bindings) {
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     auto color = pass.colorAttachments[0];
     color.texture = target;
@@ -44,7 +60,14 @@ inline bool encode_color_pass(id<MTLCommandBuffer> commands, id<MTLTexture> targ
     [encoder setScissorRect:MTLScissorRect{raster.left, raster.top, raster.scissor_width, raster.scissor_height}];
     if (geometry.vertex_buffer) [encoder setVertexBuffer:geometry.vertex_buffer offset:0 atIndex:0];
     else [encoder setVertexBytes:geometry.vertices.data() length:geometry.vertices.size() atIndex:0];
-    bind(encoder);
+    [encoder setVertexBytes:bindings.vertex.data length:bindings.vertex.size atIndex:1];
+    for (size_t i = 0; i < bindings.fragments.size(); ++i) {
+        const auto& value = bindings.fragments[i];
+        if (value.size) [encoder setFragmentBytes:value.data length:value.size atIndex:i];
+    }
+    for (size_t i = 0; i < bindings.images.size(); ++i)
+        if (bindings.images[i]) [encoder setFragmentTexture:bindings.images[i] atIndex:i];
+    if (bindings.sampler) [encoder setFragmentSamplerState:bindings.sampler atIndex:0];
     const auto primitive = raster.topology == PrimitiveTopology::line_list
         ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
     if (geometry.index_buffer)
