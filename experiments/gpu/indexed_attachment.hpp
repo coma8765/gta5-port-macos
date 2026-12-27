@@ -35,7 +35,7 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
                                           : indexed_plain_float_target(get,slot);
         out = {{layout.address,layout.size},{},layout.width,layout.height,false};
         out.tiled_plain = true;
-    } else if (info == 0x10008004 || info == 0x10008014) {
+    } else if (info == 0x10008004 || info == 0x10008014 || info == 0x10008828 || info == 0x10008e28) {
         const auto planes = dcc_capture_ranges(get,slot);
         const auto dims = *get(0x3b0+slot);
         out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},

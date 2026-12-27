@@ -20,7 +20,8 @@ void check(bool ok) {
 }
 
 Context target(Word info, Word width, Word height) {
-    const bool dcc = info == 0x10008024 || info == 0x10040730 || info == 0x10040738 || info == 0x10040718;
+    const bool dcc = info == 0x10008024 || info == 0x10040730 || info == 0x10040738 ||
+                     info == 0x10040718 || info == 0x10008828 || info == 0x10008e28;
     return {{0x318,Word(color >> 8)}, {0x390,Word(color >> 40)},
             {0x31b,0}, {0x31c,info}, {0x31d,0}, {0x31e,dcc ? 0x180028u : 0x48u},
             {0x3b0,((width-1) << 14) | (height-1)}, {0x3b8,dcc ? 0x4dc6c000u : 0x4dc00000u},
@@ -344,6 +345,50 @@ void display_tail() {
         reject_tail();
     }
     check(input==guarded_input);
+}
+
+void bgra_dcc() {
+    constexpr Word unorm = 0x10008828, srgb = 0x10008e28;
+    const std::vector<uint8_t> pixels(2*65536,0xad), metadata(4096,0x20);
+    const std::array memory{Snapshot{color,pixels},Snapshot{keys,metadata}};
+    for (Word info : {unorm,srgb}) {
+        auto cx = target(info,129,2);
+        cx[0x323] = 0x44332211;
+        cx[0x324] = 0;
+        const auto step = draw(cx);
+        const auto a = indexed_attachment(step,memory);
+        const auto surface = indexed_target(step,memory);
+        check(surface.format == (info == unorm ? IndexedSurfaceFormat::bgra8_unorm :
+                                                 IndexedSurfaceFormat::bgra8_srgb));
+        check(a.width == 129 && a.height == 2 && a.width == surface.width && a.height == surface.height &&
+              a.color.address == color && a.color.address == surface.address &&
+              a.color.bytes == pixels.size() && a.color.bytes == surface.bytes &&
+              a.keys.address == keys && a.keys.address == surface.key_address &&
+              a.keys.bytes == metadata.size() && a.keys.bytes == surface.key_bytes);
+        // This renderer requires a separate acquire even for identical BGRA DCC draws.
+        check(!same_indexed_attachment(step,step));
+        check(!same_indexed_attachment(step,draw(cx,0x50000)));
+        auto changed = [&](Word reg, Word value) {
+            auto other = cx;
+            other[reg] = value;
+            return draw(other);
+        };
+        check(!same_indexed_attachment(step,changed(0x31c,info == unorm ? srgb : unorm)));
+        reject(changed(0x31e,0x48),"unsupported_dcc_capture");
+        reject(draw(cx,color+a.color.bytes-2),"indexed_index_alias");
+        reject(draw(cx,keys+a.keys.bytes-2),"indexed_index_alias");
+
+        // Change one channel in the second tile after resolving a register clear.
+        auto linear = surface.linear;
+        check(linear.size() == 129*2*4 && linear[0] == 0x11 && linear[128*4+2] == 0x33);
+        linear[128*4+2] = 0x72;
+        const auto writes = indexed_writeback(surface,linear);
+        check(writes.size() == 2 && writes[0].address == a.color.address &&
+              writes[0].bytes.size() == a.color.bytes && writes[0].bytes[65536+2] == 0x72 &&
+              writes[1].address == a.keys.address && writes[1].bytes == std::vector<uint8_t>(a.keys.bytes,0xff));
+        const std::array after{Snapshot{color,writes[0].bytes},Snapshot{keys,writes[1].bytes}};
+        check(indexed_target(step,after).linear == linear);
+    }
 }
 
 void packed() {
@@ -1374,6 +1419,7 @@ int main() {
     stencil_continuation();
     dense();
     plain_tiles();
+    bgra_dcc();
     packed();
     wide();
     mesh_targets();
