@@ -5,6 +5,8 @@
 #include <functional>
 #include "ps5/loader.hpp"
 
+namespace ps5::content { struct Tree; }
+
 namespace ps5::runtime {
 struct Constructor {
     uint64_t address;
@@ -65,6 +67,7 @@ struct PreparedStartup {
     std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
     bool secondary_heap_mapped{};
     // Owned by the live launcher. No tree, file token or port crosses sessions.
+    const content::Tree* content_tree{}; // Borrowed until dispatch returns.
     std::shared_ptr<services::ScopedEqueue> live_queues;
     std::function<uint32_t(cpu::Engine&, const cpu::Registers&)> shader_half_call;
     std::function<uint64_t(size_t, cpu::Engine&, const cpu::Registers&, uint64_t, uint64_t, bool)> reuse_call;

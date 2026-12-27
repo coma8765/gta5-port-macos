@@ -218,8 +218,11 @@ def run(probe, fixtures, tmp):
         (app/"empty").mkdir()
         for reverse in (False, True):
             path = tmp/("unexpected.dat" if reverse else "test.ffpfsc")
-            path.write_bytes(pack(app, reverse))
+            image = pack(app, reverse)
+            path.write_bytes(image)
             subprocess.run([probe, path, app], check=True, timeout=10)
+            if image != path.read_bytes() or image != pack(app, reverse):
+                raise ValueError("guest file operations changed a fixture")
     for bad, reason in {
         "free": "exfat_free_cluster", "free_root": "exfat_free_cluster",
         "free_bitmap": "exfat_free_cluster", "short_bitmap": "exfat_bitmap",

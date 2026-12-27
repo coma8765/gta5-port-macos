@@ -1382,9 +1382,9 @@ int main() try {
             return {7, 8};
         }
     } tree;
-    services::FallbackFiles files(tree);
+    services::GuestFiles files(tree);
     services::ScopedEqueue queues;
-    services::ScopedApr apr(tree, files.metadata, &queues);
+    services::ScopedApr apr(files, &queues);
     engine->map(scoped_errno_address, page, 6);
     auto apr_call = [&](std::string_view nid, cpu::Registers regs) {
         auto b = seed;
@@ -1394,7 +1394,7 @@ int main() try {
         check(it != fallback_offers.end(), "missing APR offer");
         b.value = fallback_base + 2 * (it - fallback_offers.begin());
         b.selected = Provider{b.required, ProviderSource::runtime, b.value};
-        return fallback_dispatch(kernel, engine->memory(), b.value, b, regs, &files, engine.get(),
+        return fallback_dispatch(kernel, engine->memory(), b.value, b, regs, nullptr, engine.get(),
                                  0, nullptr, 0, nullptr, &apr, &queues);
     };
     const auto err = apr_call("9BcDykPmo1I", {});

@@ -655,7 +655,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     };
 #endif
     services::Random random;
-    ServiceRegistry registry{random, counter, system_status, game_intent, startup.targets};
+    std::optional<services::GuestFiles> guest_files;
+    if (startup.content_tree) guest_files.emplace(*startup.content_tree, cancel);
+    ServiceRegistry registry{random, counter, system_status, game_intent, startup.targets,
+                             guest_files ? &*guest_files : nullptr};
     auto invoke_registered = [&](const cpu::Registers& args) {
         return registry.invoke(event.exit.trap_pc, engine.memory(), args);
     };
@@ -785,6 +788,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         for (const auto& [pc, binding] : startup.targets) {
             if (!binding) continue;
             auto import = dynamic_import(*binding, pc);
+            if (registry.has_file(pc) && services::kernel_stat_binding(*binding, pc))
+                import = {binding, Service::save_stat, 0, true};
             // Dedicated frame, save, and audio handlers get the first look.
             import.ordinary = import.matches &&
                 (!startup.graphics || pc != startup.graphics->trap_pc) &&
@@ -792,7 +797,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 (!main.continuing_save_mount || pc != main.continuing_save_mount->trap_pc) &&
                 binding->required.module != "libSceNgs2.prx" &&
                 binding->required.module != "libScePad.prx" &&
-                !services::save_unmount_binding(*binding, pc) &&
+                import.service != Service::save_stat && !services::save_unmount_binding(*binding, pc) &&
                 std::ranges::none_of(main.update_upload, [pc](const auto& call) { return call.trap_pc == pc; });
             dynamic_imports.emplace(pc, import);
         }
@@ -961,6 +966,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::shader:
             if (!startup.shader_half_call || !agc.initialized()) return std::nullopt;
             return run([&](const auto& args) { return startup.shader_half_call(engine, args); });
+        case Service::save_stat:
+            // Pending checked save lookups are consumed before dynamic dispatch.
+            return run([&](const auto& args) { return registry.invoke_file(pc, engine.memory(), args); });
         case Service::progression_fallback:
             return run([&](const auto& args) -> uint64_t {
                 const auto& entry = services::progression_imports.at(import.operation);
@@ -977,6 +985,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         if (startup.live_queues) startup.live_queues->trigger_graphics(queue, 0);
                     });
                 if (entry.group == services::ProviderGroup::reuse) {
+                    if (registry.has_file(pc)) return registry.invoke_file(pc, engine.memory(), args);
                     if (!startup.reuse_call || !main.continuation)
                         throw std::runtime_error("missing_live_provider");
                     return startup.reuse_call(import.operation, engine, args, main.continuation->stack_begin,

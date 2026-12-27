@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/audio_provider.hpp"
 #include "services/compare.hpp"
+#include "services/guest_files.hpp"
 #include "services/counter.hpp"
 #include "services/format.hpp"
 #include "services/progression.hpp"
@@ -19,6 +20,9 @@ class ServiceRegistry {
     services::Counter& counter;
     services::SystemStatus& system;
     services::GameIntent& intent;
+
+    services::GuestFiles* files;
+    std::map<uint64_t, std::string_view> file_handlers;
 
     enum class Op { seed, next, copy, compare, wide_copy, wide_format, ticks,
                     frequency, hide, status, initialize, size };
@@ -44,13 +48,20 @@ class ServiceRegistry {
                  services::SystemStatus, services::GameIntent> pending;
 public:
     ServiceRegistry(services::Random& r, services::Counter& c, services::SystemStatus& s,
-                    services::GameIntent& i, const std::map<uint64_t, const loader::Binding*>& targets)
-        : random(r), counter(c), system(s), intent(i) {
+                    services::GameIntent& i, const std::map<uint64_t, const loader::Binding*>& targets,
+                    services::GuestFiles* content = nullptr)
+        : random(r), counter(c), system(s), intent(i), files(content) {
         for (const auto& [pc, binding] : targets) {
             if (!binding) continue;
             if (binding->required.module == "libSceNgs2.prx") {
                 if (auto call = AudioCall::resolve(*binding, pc)) audio_calls.emplace(pc, call);
                 continue;
+            }
+            if (files && pc && pc != UINT64_MAX && binding->required.module) {
+                const auto nid = std::string_view(binding->symbol).substr(0, 11);
+                const auto& module = *binding->required.module;
+                if (services::file_import(module, nid) && services::resolved_function_binding(*binding, pc, module, nid))
+                    file_handlers.emplace(pc, nid);
             }
             if (auto handler = resolve(*binding, pc)) handlers.emplace(pc, *handler);
         }
@@ -69,6 +80,17 @@ public:
     const AudioCall* audio(uint64_t pc) const {
         const auto it = audio_calls.find(pc);
         return it == audio_calls.end() ? nullptr : it->second;
+    }
+
+    // File operations are ordered, including across aliases and streams.
+    // Run at the checked I/O boundary only. Like guest memory writes, I/O
+    // is immediate and a rejected return terminates the session.
+    bool has_file(uint64_t pc) const { return file_handlers.contains(pc); }
+    uint64_t invoke_file(uint64_t pc, cpu::GuestMemory& memory, const cpu::Registers& r,
+                         std::string_view temporary = {}) {
+        const auto it = file_handlers.find(pc);
+        if (it == file_handlers.end()) throw std::runtime_error("unknown_service_handler");
+        return files->dispatch(it->second, memory, r, temporary);
     }
 
     bool contains(uint64_t pc) const { return handlers.contains(pc); }

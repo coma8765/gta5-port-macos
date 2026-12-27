@@ -1,7 +1,7 @@
 #include "checkpoint/archive.hpp"
 #include "services/heap.hpp"
 #include "services/random.hpp"
-#include "services/fallback_files.hpp"
+#include "services/guest_files.hpp"
 
 using namespace ps5;
 
@@ -13,6 +13,8 @@ void check(bool ok, int line = __builtin_LINE()) {
 constexpr uint64_t length = (1ull << 32) + 17;
 struct Tree final : content::Tree {
     mutable unsigned stats{};
+    mutable std::stop_source cancel;
+    bool interrupt_read{};
     bool fail{}, truncated{};
     std::vector<content::Entry> list(std::string_view path) const override {
         if (path.empty()) return {{"dir", 0, true}, {"huge", UINT64_MAX}};
@@ -32,6 +34,7 @@ struct Tree final : content::Tree {
         check(path == "dir/data" && offset < length && n <= length - offset);
         check(n > 0 && n <= (1u << 20));
         if (fail) throw std::runtime_error("read");
+        if (interrupt_read) cancel.request_stop();
         content::Bytes data(n - truncated);
         for (size_t i = 0; i < data.size(); ++i)
             data[i] = uint8_t((offset + i) ^ ((offset + i) >> 32));
@@ -62,7 +65,7 @@ struct Memory final : cpu::GuestMemory {
 int main() {
     Tree tree;
     Memory memory;
-    services::FallbackFiles files(tree), other(tree);
+    services::GuestFiles files(tree), other(tree);
     const auto& [op, rd, pr, sk, cl, dents, entries] = services::fallback_file_nids;
     auto call = [&](std::string_view nid, uint64_t a, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
         return files.dispatch(nid, memory, {.rdi = a, .rsi = b, .rdx = c, .rcx = d});
@@ -162,7 +165,7 @@ int main() {
         char path[] = "providers-XXXXXX";
         int tmp = mkstemp(path);
         check(tmp >= 0 && close(tmp) == 0 && unlink(path) == 0);
-        services::FallbackFiles resumed(tree);
+        services::GuestFiles resumed(tree);
         services::Heap heap, restored;
         services::Random random, next;
         heap.enable_secondary_arena();
@@ -223,6 +226,19 @@ int main() {
     for (unsigned i = 0; i < 64; ++i) check(call(op, base) <= INT32_MAX);
     check(call(op, base) == err + 24);
     check(call(rd, fd, out, 1) == io + 9);
+    // A stop during the source read must win before guest copy-out.
+    services::GuestFiles interrupted(tree, tree.cancel.get_token());
+    const auto handle = interrupted.dispatch(op, memory, {.rdi = base});
+    check(handle == 3);
+    tree.interrupt_read = true;
+    memory.data[4096] = 42;
+    try {
+        interrupted.dispatch(rd, memory, {.rdi = handle, .rsi = out, .rdx = 1});
+        check(false);
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "cancelled");
+    }
+    check(memory.data[4096] == 42);
     try { call("unsupported", fd); }
     catch (const std::runtime_error&) { return 0; }
     return 1;
