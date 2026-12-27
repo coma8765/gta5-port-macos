@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 #include "ps5/cpu.hpp"
 #include "services/counter.hpp"
 #include "services/fallback_rtc.hpp"
@@ -185,7 +186,7 @@ struct Batch1 {
             if (it != waits.end()) {
                 if (handle != it->handle || need != it->need || r.rdx != it->timeout)
                     throw std::runtime_error("changed_semaphore_wait");
-                const auto now = Clock::now();
+                const auto now = GuestClock::steady_now();
                 if (!it->status && (!it->until || now < *it->until)) return std::nullopt;
                 const auto w = *it;
                 waits.erase(it);
@@ -206,7 +207,7 @@ struct Batch1 {
                 sem.count += need;
             }
             if (!waits.empty()) {
-                const auto now = Clock::now();
+                const auto now = GuestClock::steady_now();
                 for (auto& w : waits) {
                     if (w.handle != handle || w.status) continue;
                     if (w.until && now >= *w.until) w.status = expired;
@@ -226,7 +227,7 @@ struct Batch1 {
             if (!read(m, r.rdx, us)) return fault;
             if (!us) return expired;
             if (!store(m, r.rdx, us)) return fault;
-            w.until = Clock::now() + std::chrono::microseconds(us);
+            w.until = GuestClock::steady_now() + std::chrono::microseconds(us);
         }
         if (waits.size() >= 65) return base+12;
         const auto pos = sem.priority ? std::ranges::find_if(waits, [&](auto& other) {
@@ -275,7 +276,7 @@ struct Batch1 {
             t = sys_seconds{seconds{int64_t(r.rsi)}};
         } else {
             if (!r.rdi) return bad;
-            t = floor<microseconds>(system_clock::now()) + minutes{int32_t(r.rsi)};
+            t = floor<microseconds>(GuestClock::realtime_now()) + minutes{int32_t(r.rsi)};
         }
         const auto date = floor<days>(t);
         if (date < sys_days{year{1}/1/1} || date >= sys_days{year{10000}/1/1}) return range;
@@ -296,7 +297,7 @@ struct Batch1 {
         if (id == "ejekcaNQNq0") {
             timespec now{};
             if (!r.rdi) return fault;
-            if (clock_gettime(CLOCK_REALTIME, &now)) throw std::runtime_error("clock_unavailable");
+            if (GuestClock::read(CLOCK_REALTIME, &now)) throw std::runtime_error("clock_unavailable");
             return store(m,r.rdi,std::array<int64_t,2>{now.tv_sec,now.tv_nsec/1000}) ? 0 : fault;
         }
         if (id == "bDEVVP4bTjQ" || id == "BtqmpTRXHgk" || id == "8lfvnRMqwEM" || id == "zO9UL3qIINQ")

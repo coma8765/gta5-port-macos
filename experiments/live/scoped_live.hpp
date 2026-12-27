@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 #include <atomic>
 #include <charconv>
 #include <cstdint>
@@ -15,10 +16,11 @@ struct Checkpoints {
 
     static constexpr uint64_t max_seconds = 1800;
     uint64_t seconds = 360;
+    unsigned guest_clock_divisor = 1;
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
-        bool selected = false, timeout_set = false;
+        bool selected = false, timeout_set = false, divisor_set = false;
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
             if (flag == "--experimental-fexcore" || flag == "--unicorn") {
@@ -57,6 +59,10 @@ struct Checkpoints {
                     if (timeout_set || arg.front() == '0' || value > max_seconds) return false;
                     timeout_set = true;
                     seconds = value;
+                } else if (flag == "--guest-clock-divisor") {
+                    if (divisor_set || arg.front() == '0' || value > services::GuestClock::max_divisor) return false;
+                    divisor_set = true;
+                    guest_clock_divisor = static_cast<unsigned>(value);
                 } else if (flag == "--checkpoint-after-calls" && !calls) calls = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
                 else if (flag == "--checkpoint-before-event" && !before_event) before_event = value;
@@ -66,8 +72,8 @@ struct Checkpoints {
         }
         // Neither archive size profile covers the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
-        // The archive wire format only covers the Unicorn engine.
-        if (fexcore && enabled()) return false;
+        // Checkpoints assume Unicorn with deadlines relative to the unscaled host clock.
+        if (enabled() && (fexcore || guest_clock_divisor != 1)) return false;
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };

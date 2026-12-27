@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 
 #include "services/libc_binding.hpp"
 
@@ -33,11 +34,11 @@ public:
     using Clock = std::chrono::steady_clock;
     using Time = std::chrono::time_point<Clock, std::chrono::nanoseconds>;
 
-    explicit Counter(Time start = Clock::now()) : origin(start) {}
+    explicit Counter(Time start = GuestClock::steady_now()) : origin(start) {}
 
     static constexpr uint64_t frequency() { return 1'596'300'209; }
 
-    uint64_t read(Time now = Clock::now()) {
+    uint64_t read(Time now = GuestClock::steady_now()) {
         if (now <= origin) return last;
         // Unsigned subtraction also covers synthetic samples spanning the
         // signed clock's entire range. Scale the fraction separately so the

@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 
 #include "ps5/cpu.hpp"
 #include <algorithm>
@@ -111,7 +112,7 @@ public:
         queue.splice(queue.end(), requeued);
         if (events.empty()) {
             if (!r.r8) return std::nullopt;
-            const auto now = Clock::now();
+            const auto now = GuestClock::steady_now();
             const auto until = previous ? previous.mapped().until :
                 now + std::chrono::microseconds(std::bit_cast<uint32_t>(timeout));
             if (until > now) {

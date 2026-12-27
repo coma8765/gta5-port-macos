@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 #include "services/scoped_web.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -351,7 +352,7 @@ public:
             default: return fail(22);
             }
             timespec now{};
-            if (clock_gettime(clock,&now)) return fail(22);
+            if (GuestClock::read(clock,&now)) return fail(22);
             return put(m,r.rsi,std::array<int64_t,2>{now.tv_sec,id==13 ? 0 : now.tv_nsec}) ? 0 : fail(14);
         }
         if (p == 7) return uint32_t(getpid());

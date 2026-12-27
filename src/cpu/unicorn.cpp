@@ -1037,6 +1037,30 @@ private:
         static_cast<CheckedEngine*>(arg)->halt(Reason::fault, "unsupported_syscall");
     }
 
+    void* tsc_context{};
+    uint64_t (*tsc_read)(void*){};
+    std::array<uc_hook, 2> tsc_hooks{};
+
+    // Checked FEX declines these instructions to Unicorn, which checks
+    // capabilities and privilege before consulting the instruction hooks.
+    template<bool serial>
+    static int timestamp(uc_engine* uc, void* arg) noexcept {
+        auto& self = *static_cast<CheckedEngine*>(arg);
+        if (!self.tsc_read) return 0;
+        try {
+            uc_x86_msr aux{0xc0000103, 0}; // IA32_TSC_AUX
+            if constexpr (serial) check(uc_reg_read(uc, UC_X86_REG_MSR, &aux));
+            const uint64_t tick = self.tsc_read(self.tsc_context);
+            uint64_t low = uint32_t(tick), high = tick >> 32, id = uint32_t(aux.value);
+            int registers[]{UC_X86_REG_RAX, UC_X86_REG_RDX, UC_X86_REG_RCX};
+            void* values[]{&low, &high, &id};
+            check(uc_reg_write_batch(uc, registers, values, serial ? 3 : 2));
+        } catch (...) {
+            self.halt(Reason::fault, "scoped_tsc_failed");
+        }
+        return 1;
+    }
+
     static bool invalid_access(uc_engine*, uc_mem_type, uint64_t address, int, int64_t, void* arg) {
         static_cast<CheckedEngine*>(arg)->fault_address = address;
         return false; // Never map or retry an access from the fault handler.
@@ -1983,6 +2007,21 @@ public:
 
     void enable_loop_batching() { batch_complement_copy = true; }
 
+    void set_scoped_tsc(void* context, uint64_t (*read)(void*)) {
+        if (read) {
+            if (began_execution()) throw std::logic_error("late_scoped_tsc");
+            // Publish the reader only after both hooks are installed.
+            if (!tsc_hooks[0])
+                check(uc_hook_add(engine.get(), &tsc_hooks[0], UC_HOOK_INSN,
+                                  reinterpret_cast<void*>(timestamp<false>), this, 1, 0, UC_X86_INS_RDTSC));
+            if (!tsc_hooks[1])
+                check(uc_hook_add(engine.get(), &tsc_hooks[1], UC_HOOK_INSN,
+                                  reinterpret_cast<void*>(timestamp<true>), this, 1, 0, UC_X86_INS_RDTSCP));
+        }
+        tsc_read = read;
+        tsc_context = read ? context : nullptr;
+    }
+
     void enable_scoped_vdivss() {
         if (began_execution()) throw std::logic_error("late_scoped_vdivss");
         scoped_vdivss = true;
@@ -2812,6 +2851,10 @@ void enable_loop_batching(Engine& engine) {
 
 void enable_native_instruction_guard(Engine& engine) {
     if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) backend->enable_native_instruction_guard();
+}
+
+void set_scoped_tsc(Engine& engine, void* context, uint64_t (*read)(void*)) {
+    dynamic_cast<CheckedEngine&>(engine).set_scoped_tsc(context, read);
 }
 
 void enable_scoped_vdivss(Engine& engine) {

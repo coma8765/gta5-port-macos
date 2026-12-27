@@ -155,4 +155,7 @@ void enable_loop_batching(Engine&);
 void enable_native_instruction_guard(Engine&);
 // Enable scoped SIMD handling in Unicorn and the checked FEX fallback before execution.
 void enable_scoped_vdivss(Engine&);
+// Install before execution. Clear with (nullptr, nullptr) while paused
+// before destroying the caller-owned clock context.
+void set_scoped_tsc(Engine&, void* context, uint64_t (*read)(void*));
 }

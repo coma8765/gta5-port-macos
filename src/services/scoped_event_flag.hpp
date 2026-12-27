@@ -1,4 +1,5 @@
 #pragma once
+#include "services/guest_clock.hpp"
 
 #include "ps5/cpu.hpp"
 #include <algorithm>
@@ -89,7 +90,7 @@ class ScopedEventFlag {
         if (it->handle != request.handle || it->mask != request.mask || it->mode != request.mode ||
             it->output != request.output || it->timeout != request.timeout)
             throw std::runtime_error("changed_event_flag_wait");
-        const auto now = Clock::now();
+        const auto now = GuestClock::steady_now();
         if (!it->status) {
             if (!it->elapsed(now)) return std::nullopt;
             it->status = expired;
@@ -116,7 +117,7 @@ public:
         const auto mode = request.mode;
         if (!request.mask || !(mode & 3) || (mode & 3) == 3 || (mode & 0x30) == 0x30) return invalid;
         if (!(flag.attr & 0x20) && std::ranges::any_of(waits, [&](auto& w) {
-                return w.handle == r.rdi && !w.status && !w.elapsed(Clock::now());
+                return w.handle == r.rdi && !w.status && !w.elapsed(GuestClock::steady_now());
             })) return report(m, r.rcx, 0, denied);
         if (!matches(flag.bits, request)) return report(m, r.rcx, flag.bits, base + 16);
         if (report(m, r.rcx, flag.bits, 0)) return fault;
@@ -125,7 +126,7 @@ public:
     }
     bool ready(uint64_t fs) const {
         auto it = std::ranges::find(waits, fs, &Wait::fs);
-        return it != waits.end() && (it->status || it->elapsed(Clock::now()));
+        return it != waits.end() && (it->status || it->elapsed(GuestClock::steady_now()));
     }
     Deadline deadline(uint64_t fs) const {
         auto it = std::ranges::find(waits, fs, &Wait::fs);
@@ -151,7 +152,7 @@ public:
         auto it = flags.find(r.rdi);
         if (it == flags.end()) return missing;
         auto& flag = it->second;
-        const auto now = Clock::now();
+        const auto now = GuestClock::steady_now();
         const auto before = flag.bits;
         if (nid == ids[2]) flag.bits |= r.rsi;
         bool busy = false;
