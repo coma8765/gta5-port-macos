@@ -12,12 +12,32 @@ TIMES = 'prefix_ns engine_ns dispatch_ns handler_ns capture_ns publication_ns wa
 COUNTS = 'calls quanta retries handlers captures publications waits'.split()
 FIELDS = ['frame', 'valid'] + TIMES + COUNTS
 MARKER = re.compile('ARM_OUTER ' + ' '.join(key + r'=([0-9]{1,19})' for key in FIELDS))
+DISPATCH = 'enter_ns leave_ns ret_enter_ns ret_leave_ns retry_ns dispatch_rest_ns'.split()
+OTHER = 'to_scalar_ns to_dynamic_ns to_handler_ns from_handler_ns resume_gap_ns other_rest_ns'.split()
+SPLIT = ['frame'] + DISPATCH + OTHER + ['checked', 'fast', 'fast_ns']
+BOUNDARY = re.compile('ARM_BOUNDARIES ' + ' '.join(key + r'=([0-9]{1,19})' for key in SPLIT))
 
 
-def measure(lines, first, last, rows=False):
+def check_split(f, c, b):
+    require = host.require
+    for keys, total in [(DISPATCH, 'dispatch_ns'), (OTHER, 'other_ns')]:
+        require(sum(b[key] for key in keys) == c[total], 'unbalanced ' + total)
+    # The submission RET after capture is never a fast service return.
+    fast, = host.numbers(f, 'fast_service_returns')
+    require(fast == b['fast'] <= b['checked'] <= min(c['calls'], c['handlers']),
+            'inconsistent checked returns')
+    require(b['fast_ns'] <= c['engine_ns'], 'fast return exceeds engine time')
+    for count, keys in [(fast, ['fast_ns']), (c['retries'], ['retry_ns']),
+                        (b['checked'], ['ret_enter_ns', 'ret_leave_ns', 'resume_gap_ns']),
+                        (c['calls'] - b['checked'], ['enter_ns', 'leave_ns']),
+                        (c['handlers'], OTHER[:4])]:
+        require(count or not any(b[k] for k in keys), 'boundary time without visits')
+
+
+def measure(lines, first, last, rows=False, boundaries=False):
     require = host.require
     require(1 <= first <= last, 'invalid measurement range')
-    frames, clocks = [], []
+    frames, clocks, details = [], [], []
 
     def observe():
         for line in lines:
@@ -29,6 +49,13 @@ def measure(lines, first, last, rows=False):
                 require(clock['valid'] == 1 and clock['frame'] == len(clocks) + 1 <= last,
                         'invalid or stale outer clock')
                 clocks.append(clock)
+            elif line.lstrip().startswith('ARM_BOUNDARIES'):
+                match = BOUNDARY.fullmatch(line.rstrip('\n'))
+                require(match is not None, 'malformed boundary clock')
+                b = dict(zip(SPLIT, map(int, match.groups())))
+                host.numbers(b, *SPLIT)
+                require(b['frame'] == len(details) + 1 == len(clocks), 'misplaced boundary clock')
+                details.append(b)
             elif line.startswith('RT_FRAME '):
                 # host.measure validates the same input, including duplicate fields.
                 frames.append(json.loads(line.partition(' ')[2]))
@@ -36,6 +63,8 @@ def measure(lines, first, last, rows=False):
 
     base = host.measure(observe(), 1, last, rows=True)
     require(len(frames) == len(clocks) == last, 'missing outer clock')
+    if boundaries or details:
+        require(len(details) == last, 'missing boundary clock')
     samples = []
     pending = []
     carry = 0
@@ -62,6 +91,10 @@ def measure(lines, first, last, rows=False):
         maximum = sum(p['retire_ns'] - p['join_ns'] for p in due)
         excluded = wall['host_excluded_ns']
         require(excluded <= minimum <= c['wait_ns'] <= maximum, 'inconsistent renderer wait')
+        if details:
+            b = details[seq - 1]
+            check_split(f, c, b)
+            c.update(b)
         if seq < first:
             continue
         # Only the platform/dynamic callback bodies are identifiable as payload.
@@ -81,7 +114,8 @@ def measure(lines, first, last, rows=False):
                   frame_lag=base['frame_lag'],
                   metrics={key[:-3]: host.stats(r[key] for r in samples)
                            for key in samples[0] if key.endswith('_ns')},
-                  totals={key: sum(r[key] for r in samples) for key in COUNTS},
+                  totals={key: sum(r[key] for r in samples)
+                          for key in COUNTS + (['checked', 'fast'] if details else [])},
                   within_16ms={key[:-3]: sum(r[key] <= 16000000 for r in samples)
                                for key in ('cpu_lower_ns', 'cpu_upper_ns', 'cpu_with_handlers_ns')},
                   within_20ms={key[:-3]: sum(r[key] <= 20000000 for r in samples)
@@ -97,10 +131,11 @@ def main():
     parser.add_argument('--first', type=int, default=1)
     parser.add_argument('--last', type=int, required=True, help='expected final sequence')
     parser.add_argument('--rows', action='store_true')
+    parser.add_argument('--boundaries', action='store_true', help='require ARM_BOUNDARIES records')
     args = parser.parse_args()
     try:
         with args.log.open(encoding='utf-8') as lines:
-            print(json.dumps(measure(lines, args.first, args.last, args.rows), indent=2))
+            print(json.dumps(measure(lines, args.first, args.last, args.rows, args.boundaries), indent=2))
     except (OSError, ValueError, RecursionError) as exc:
         parser.error(str(exc))
 

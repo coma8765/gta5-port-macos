@@ -659,6 +659,25 @@ required. The threshold counts describe this diagnostic only. Per-dispatch
 and per-handler clock reads and logging affect the result. Repeat performance
 measurements with the option off.
 
+To subdivide `dispatch` and `other` in one such diagnostic, set
+`PS5_EXPERIMENT_ARM_OUTER_BOUNDARIES=1` and pass `--boundaries` to the
+checker. This reuses the same timestamps and requires an `ARM_BOUNDARIES`
+row per frame. Start the log at launch and run through the terminal drain.
+The checker verifies both partitions on every frame before filtering.
+
+* Dispatch entry ends at the first engine quantum. Exit begins after the
+  last quantum. The `ret_` fields cover dispatches requesting a checked
+  service return, including refusals. `retry` covers gaps between quanta.
+* `to_scalar`, `to_dynamic` and `to_handler` span dispatch exit to scalar,
+  dynamic and remaining callback entries respectively. `from_handler` spans
+  callback exit to dispatch entry. `resume_gap` spans a checked request's
+  dispatch exit to the next dispatch. Only adjacent boundaries qualify.
+  Interrupted and unmatched intervals remain in the respective `rest` fields.
+* `fast` counts actual checked returns and must agree with `RT_FRAME`.
+  `fast_ns` is a subset of `engine_ns` excluding nested publications.
+  Never add it to engine time. None of these intervals establishes how much
+  work can safely be removed. The diagnostic adds bookkeeping and logging.
+
 ### Sampled non-stack window replay
 
 Use a separate Release evaluation directory with the usual checked FEX and

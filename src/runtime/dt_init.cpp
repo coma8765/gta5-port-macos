@@ -802,7 +802,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             profile.validated(service);
             const auto complete_scalar = [&](auto, auto invoke) {
 #ifdef PS5_ARM_OUTER_CLOCK
-                const auto ok = finish_platform_call(ret, before, OuterClock::payload(invoke, before), "invalid_live_scalar_return");
+                const auto ok = finish_platform_call(ret, before,
+                    OuterClock::payload(invoke, before, OuterClock::Kind::scalar), "invalid_live_scalar_return");
 #else
                 const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
 #endif
@@ -839,7 +840,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         auto run = [&](auto invoke) {
             return platform_budget(ret) &&
 #ifdef PS5_ARM_OUTER_CLOCK
-                   finish_platform_call(ret, before, OuterClock::payload(invoke, before), "invalid_dynamic_agc_return");
+                   finish_platform_call(ret, before, OuterClock::payload(invoke, before, OuterClock::Kind::dynamic),
+                                        "invalid_dynamic_agc_return");
 #else
                    finish_platform_call(ret, before, invoke(before), "invalid_dynamic_agc_return");
 #endif

@@ -34,6 +34,34 @@ def log(*samples):
 
 
 class OuterClock(unittest.TestCase):
+    def test_boundaries(self):
+        def detail(s, **changes):
+            f, z, c = s
+            data = log((dict(f, fast_service_returns=1), z, c))
+            b = dict(frame=c['frame'], enter_ns=100, leave_ns=200, ret_enter_ns=300,
+                     ret_leave_ns=190, retry_ns=210, dispatch_rest_ns=0, to_scalar_ns=5,
+                     to_dynamic_ns=6, to_handler_ns=0, from_handler_ns=7, resume_gap_ns=8,
+                     other_rest_ns=c['other_ns'] - 26, checked=2, fast=1, fast_ns=1000)
+            b.update(changes)
+            data.insert(1, 'ARM_BOUNDARIES ' + ' '.join(f'{k}={v}' for k, v in b.items()) + '\n')
+            return data
+
+        a = sample(lag=1, cross=True)
+        b = sample(2, 1, False, a[0])
+        data = detail(a) + detail(b)
+        report = outer.measure(data, 1, 2, rows=True, boundaries=True)
+        self.assertEqual(report['totals']['checked'], 4)
+        self.assertEqual(report['totals']['fast'], 2)
+        self.assertEqual(report['rows'][1]['to_dynamic_ns'], 6)
+        for bad in [log(a, b), detail(a) + log(b), data[:2] + data[1:],
+                    [data[1], data[0]] + data[2:], data[:1] + [' ' + data[1]] + data[2:]]:
+            with self.assertRaises(ValueError):
+                outer.measure(bad, 1, 2, boundaries=True)
+        for key, value in [('frame', 2), ('enter_ns', 99), ('other_rest_ns', 0),
+                           ('checked', 0), ('checked', 3), ('fast', 0), ('fast_ns', 13001)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                outer.measure(detail(a, **{key: value}) + detail(b), 2, 2)
+
     def test_draw_snapshot_summary(self):
         frames = log(sample())
         summary = 'ARM_DRAW_SNAPSHOTS deferred=1 shared=1 bytes=42 shared_bytes=42\n'

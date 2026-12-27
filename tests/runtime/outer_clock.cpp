@@ -8,7 +8,59 @@ static void check(bool ok) {
     if (!ok) throw std::runtime_error("outer clock mismatch");
 }
 
+static void boundaries() {
+    using Kind = Timer::Kind;
+    Timer clock(true, 0, true);
+    Timer::Scope call(Timer::dispatch, 1);
+    Timer::Scope a(Timer::engine, 4);
+    a.finish(6);
+    Timer::retry();
+    Timer::Scope b(Timer::engine, 10);
+    b.finish(11);
+    call.finish(13);
+    Timer::Scope math(Timer::handler, 18, Kind::scalar);
+    math.finish(20);
+    Timer::Scope ret(Timer::dispatch, 26, Kind::checked);
+    Timer::Scope c(Timer::engine, 33);
+    Timer::Scope publication(Timer::publication, 34);
+    publication.finish(44);
+    c.finish(45, true);
+    ret.finish(53);
+    Timer::Scope next(Timer::dispatch, 62);
+    Timer::Scope d(Timer::engine, 63);
+    d.finish(64);
+    next.finish(65);
+    Timer::Scope imports(Timer::handler, 75, Kind::dynamic);
+    imports.finish(76);
+    // A requested return can fall back to a normal engine run.
+    Timer::Scope fallback(Timer::dispatch, 77, Kind::checked);
+    Timer::Scope e(Timer::engine, 78);
+    e.finish(79);
+    fallback.finish(80);
+    Timer::Scope interrupted(Timer::publication, 81);
+    interrupted.finish(82);
+    Timer::Scope split(Timer::handler, 84, Kind::dynamic);
+    split.finish(85);
+    auto row = clock.close(1, 0, 86);
+    const auto& v = row.boundaries;
+    check(row.valid && row.retries == 1 && v.checked == 2 && v.fast == 1 && v.fast_ns == 2);
+    check(row.elapsed[Timer::engine] == 7 && row.elapsed[Timer::publication] == 11);
+    check(v.enter == 4 && v.leave == 3 && v.ret_enter == 8 && v.ret_leave == 9 &&
+          v.retry == 4 && !v.dispatch_rest && row.elapsed[Timer::dispatch] == 28);
+    check(v.to_scalar == 5 && v.to_dynamic == 10 && !v.to_handler && v.from_handler == 7 &&
+          v.resume == 9 && v.other_rest == 5 && row.elapsed[Timer::other] == 36);
+    auto idle = clock.close(2, 86, 90);
+    check(idle.valid && idle.boundaries.other_rest == 4 && !idle.boundaries.checked &&
+          !idle.boundaries.fast_ns);
+    Timer::Scope wrong(Timer::dispatch, 91);
+    Timer::Scope run(Timer::engine, 92);
+    run.finish(93, true);
+    wrong.finish(94);
+    check(!clock.close(3, 90, 95).valid);
+}
+
 int main() {
+    boundaries();
     Timer clock(true, 100);
     Timer::Scope dispatch(Timer::dispatch, 110);
     Timer::Scope engine(Timer::engine, 120);
@@ -33,6 +85,7 @@ int main() {
     capture.finish(230);
     auto row = clock.close(1, 90, 240);
     check(row.valid && row.prefix == 10 && row.retries == 1);
+    check(!row.boundaries.enter && !row.boundaries.retry && !row.boundaries.other_rest);
     check(row.elapsed == decltype(row.elapsed){40, 22, 18, 6, 20, 14, 20});
     check(row.visits == decltype(row.visits){0, 1, 2, 1, 1, 2, 2});
 

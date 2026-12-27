@@ -596,7 +596,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         const auto* host_timing = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING");
         const bool measure_outer = live_progression && limits.profile_live_cpu && host_timing &&
             std::string_view(host_timing) == "1" && cpu::arm_native_active(engine);
-        OuterClock outer(measure_outer, measure_outer ? OuterClock::ns(Clock::now()) : 0);
+        const auto* boundaries = measure_outer ? std::getenv("PS5_EXPERIMENT_ARM_OUTER_BOUNDARIES") : nullptr;
+        OuterClock outer(measure_outer, measure_outer ? OuterClock::ns(Clock::now()) : 0,
+                         boundaries && std::string_view(boundaries) == "1");
 #endif
         if (!result.in_initializer && limits.upload_slices) {
             const auto slice_cap = UploadSlices::max_timeout(live_progression);
