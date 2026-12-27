@@ -132,7 +132,13 @@ def context(build, sources):
                 unicorn=bench.digest(Path(settings["UNICORN_ROOT"]) / "lib/libunicorn.a"))
 
 
+def full_revision(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", value))
+
+
 def validate_series(series):
+    if not full_revision(series.get("revision")):
+        raise ValueError("need full revision")
     if ("summary" not in series or len(series["warmup"]) != 2 or
             len(series["a"]) != len(series["b"])):
         raise ValueError("need completed series")
@@ -178,7 +184,7 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--baseline", type=Path, help="earlier results.json")
     args = parser.parse_args()
-    if args.runs < 2 or not re.fullmatch("[a-f0-9]{40}", args.revision):
+    if args.runs < 2 or not full_revision(args.revision):
         parser.error("provide a full revision and at least two runs")
     build = args.build.resolve()
     binary = build / "ps5_live"

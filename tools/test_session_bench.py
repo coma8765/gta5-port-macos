@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.session_bench import bench, compare, measure, score, summary
+from tools.session_bench import bench, compare, full_revision, measure, score, summary, validate_series
 
 
 REPORT = dict(executed=True, reason="submission_ready", graphics_submission="graphics",
@@ -16,6 +16,14 @@ LOG = '{\n  "qualification_cache": "hit"\n}\nCPU_BACKEND fexcore\n' + NATIVE
 
 
 class SessionBenchTests(unittest.TestCase):
+    def test_full_revision(self):
+        for n in (40, 64):
+            self.assertTrue(full_revision("f" * n))
+        for value in (None, "x" * 40, "a" * 8, "a" * 39, "a" * 41, "a" * 63, "a" * 65):
+            self.assertFalse(full_revision(value))
+            with self.assertRaisesRegex(ValueError, "full revision"):
+                validate_series(dict(revision=value))
+
     def test_first_packet_with_native_and_fex_work(self):
         row = score(REPORT, LOG, 0)
         self.assertEqual((row["command_words"], row["entries"], row["blocks"], row["fex_retired"]),
@@ -53,9 +61,9 @@ class SessionBenchTests(unittest.TestCase):
     def test_compare_matches_each_input_and_requires_completed_runs(self):
         row = dict(score(REPORT, LOG, 0), exit_code=0, peers=0, reason="submission_ready")
         rows = [dict(row, elapsed_ms=t) for t in (10, 20)]
-        base = dict(context={"cpu": "same"}, a=rows, b=rows, revision="old", warmup=rows,
+        base = dict(context={"cpu": "same"}, a=rows, b=rows, revision="a" * 64, warmup=rows,
                     summary={k: summary(rows) for k in "ab"})
-        new = dict(base, revision="new", b=[dict(r, elapsed_ms=12) for r in rows])
+        new = dict(base, revision="b" * 40, b=[dict(r, elapsed_ms=12) for r in rows])
         new["summary"] = {k: summary(new[k]) for k in "ab"}
         self.assertEqual([r["delta_ms"] for r in compare(base, new)], [0, -3])
         for bad in (base, dict(new, context={"cpu": "other"}), dict(new, b=rows * 2),
