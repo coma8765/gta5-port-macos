@@ -210,9 +210,10 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         return programs;
     };
     if (plan.repeated_wait) {
-        // The post-wait grid clears the selected CMASK, then one draw
-        // produces scanout. Retire both with the preceding offscreen work.
-        if (!extended || !plan.flip || plan.existing_display || chained)
+        // The post-wait grid clears the selected CMASK, then a base draw
+        // and optional same-target overlays produce scanout. Retire both with the preceding offscreen work.
+        if (!extended || !plan.flip || plan.existing_display || !plan.wait ||
+            plan.wait->offset < plan.segments.back().offset)
             throw std::runtime_error("invalid_indexed_display_pass");
         video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
         const auto address = gpu::indexed_display_address(capture,plan,display);

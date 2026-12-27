@@ -112,7 +112,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     const bool presenting = reduced.repeated_wait.has_value();
     require(scanout ? (reduced.existing_display || presenting) : !reduced.flip);
     if (presenting)
-        require(scanout && !chained && submitted_plan && !proofs.empty() && reduced.wait && reduced.flip &&
+        require(scanout && submitted_plan && !proofs.empty() && reduced.wait && reduced.flip &&
+                reduced.wait->offset >= reduced.segments.back().offset &&
                 !reduced.existing_display && reduced.copies.empty() && reduced.queries.empty());
     require((!chained || submitted_plan) && reduced.segments.front().queue.steps.size() == queue.steps.size());
     // Only the physical queue addresses and local packet offsets identify
@@ -264,6 +265,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     const auto current_fill = chained || scanout ? std::nullopt :
         gpu::indexed_batch_fill(reduced.segments.front().queue,previous_fill);
     bool pending = false, pending_compute = false, drawn = false;
+    const gpu::IndexedDrawStep* display_base = nullptr;
     const gpu::IndexedDrawStep* adjacent = nullptr;
     for (size_t part = 0; part < reduced.segments.size(); ++part)
     for (size_t i = 0; i < reduced.segments[part].queue.steps.size(); ++i) {
@@ -300,7 +302,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         }
         if (pending && !(pending_compute && std::holds_alternative<gpu::GridStep>(step))) {
             require(previous && adjacent &&
-                    (gpu::same_indexed_attachment(*previous,*adjacent) ||
+                    ((display_base && !pending_compute &&
+                      segment.offset + previous->indices.draw_offset > reduced.repeated_wait->offset &&
+                      gpu::same_indexed_display_attachment(*previous,*adjacent)) ||
+                     gpu::same_indexed_attachment(*previous,*adjacent) ||
                      (!pending_compute && gpu::indexed_stencil_continuation(*previous,*adjacent)) ||
                      (adjacent->occlusion_address && !pending_compute)));
         }
@@ -320,9 +325,18 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                     require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 }
             }
-            if (presenting && draw->indices.draw_offset > reduced.wait->offset) {
-                require(!pending_compute && !outputs.contains(display_address) &&
-                        compute_buffers.contains(display_mask.address));
+            if (presenting && segment.offset + draw->indices.draw_offset > reduced.wait->offset) {
+                const auto at = segment.offset + draw->indices.draw_offset;
+                require(!pending_compute && compute_buffers.contains(display_mask.address));
+                if (at > reduced.repeated_wait->offset) {
+                    // Blend into the already reserved scanout. Only its final
+                    // image and mask enter the guest write journal.
+                    require(display_base && at < reduced.flip->offset &&
+                            gpu::same_indexed_display_attachment(*display_base,*draw));
+                    continue;
+                }
+                require(!display_base && !outputs.contains(display_address));
+                display_base = draw;
                 output(display_address,scanout->allocation_size());
                 output(display_mask.address,display_mask.bytes);
                 drawn = true;
@@ -444,9 +458,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 const bool mixed = !proof.images.empty();
                 require(!mixed || !proof.image);
-                const bool clear_display = presenting && grid.offset > reduced.wait->offset;
+                const bool clear_display = presenting && segment.offset + grid.offset > reduced.wait->offset;
                 if (clear_display) {
-                    require(grid.offset < reduced.repeated_wait->offset && !mixed && !proof.image &&
+                    require(segment.offset + grid.offset < reduced.repeated_wait->offset && !mixed && !proof.image &&
                             proof.accesses.size()==1 && proof.accesses.front().written && !proof.accesses.front().read &&
                             proof.accesses.front().descriptor==gpu::indexed_cmask_descriptor(grid,display_mask));
                     grid_memory.push_back({display_mask.address,
@@ -530,7 +544,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 single_mapping.insert(shape.address);
         }
     }
-    require(query_index == occlusion.size() && proof_index == proofs.size() &&
+    require((!presenting || display_base) && query_index == occlusion.size() && proof_index == proofs.size() &&
             (drawn || (!chained && gpu::standalone_indexed_grid(reduced.segments.front().queue))) &&
             writes.size() == outputs.size());
     // The guest's blocking copies are a disjoint suffix. The paused CPU
