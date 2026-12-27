@@ -25,6 +25,17 @@ inline void configure_blend(MTLRenderPipelineColorAttachmentDescriptor* color,
     color.alphaBlendOperation = operations[static_cast<Word>(blend.alpha.operation)];
 }
 
+// Masked channels retain the attachment value, including a prior clear.
+// Neither later texture reads nor primitive counts change what is stored.
+inline void configure_color_attachment(MTLRenderPipelineColorAttachmentDescriptor* color,
+                                       const BlendEquations& blend, Word write_mask) {
+    configure_blend(color, blend);
+    color.writeMask = (write_mask & 1 ? MTLColorWriteMaskRed : MTLColorWriteMaskNone) |
+                      (write_mask & 2 ? MTLColorWriteMaskGreen : MTLColorWriteMaskNone) |
+                      (write_mask & 4 ? MTLColorWriteMaskBlue : MTLColorWriteMaskNone) |
+                      (write_mask & 8 ? MTLColorWriteMaskAlpha : MTLColorWriteMaskNone);
+}
+
 inline void configure_blend(MTLRenderPipelineColorAttachmentDescriptor* color, BlendMode blend) {
     color.blendingEnabled = blend != BlendMode::disabled;
     color.rgbBlendOperation = MTLBlendOperationAdd;

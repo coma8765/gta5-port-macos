@@ -5,7 +5,6 @@
 #include "compiled_artifact.hpp"
 #include "host_timing.hpp"
 #include "realtime_surface_write.hpp"
-#include "realtime_light_mask.hpp"
 #include "realtime_pipeline_archive.hpp"
 #include "realtime_tiled_readback.hpp"
 #include "realtime_upload.hpp"
@@ -437,8 +436,6 @@ struct CompletionBytes {
     std::vector<std::vector<uint8_t>> resources;
 };
 
-enum class PipelineVariant { normal, alpha_only, mask_coverage };
-
 struct ReplayCache {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -483,7 +480,7 @@ struct ReplayCache {
     // are separate and can be reused immediately after retirement.
     std::array<std::shared_ptr<PackedBuffer>, 3> display_pool{};
 
-    using PipelineKey = std::tuple<MTLPixelFormat, size_t, Word, Word, PipelineVariant, std::string>;
+    using PipelineKey = std::tuple<MTLPixelFormat, size_t, Word, Word, std::string>;
     struct Program {
         id<MTLLibrary> library;
         id<MTLFunction> vertex, fragment;
@@ -569,8 +566,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                                   std::span<const Snapshot> snapshots, std::span<const uint8_t> lib,
                                   bool after_suspend = false, ReplayCache* cache = nullptr,
                                   const ReplayCache::LibraryBytes& stable_library = {},
-                                  PipelineVariant variant = PipelineVariant::normal, bool composition = false,
-                                  bool specialize = false, bool nearest_linear = false) {
+                                  bool composition = false, bool specialize = false, bool nearest_linear = false) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
@@ -600,7 +596,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     const auto target_mask = draw.require(0xa08e);
     const auto shader_mask = draw.require(0xa08f);
     if ((target_mask | shader_mask) & ~Word{15}) throw reject("unsupported_compiled_color_mask");
-    const auto write_mask = variant == PipelineVariant::alpha_only ? 8u : target_mask & shader_mask &
+    const auto write_mask = target_mask & shader_mask &
         (target.format == TiledPixelFormat::rg16_float ? 3u : 15u);
     if (!write_mask) throw reject("unsupported_compiled_color_mask");
     const auto vertices = views.checked_vertices();
@@ -647,7 +643,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
             zero = vertex == "76f7a78fdd57501ee259882291ad754add8a75d2b6e838077cfdbe252e78b924";
         }
     }
-    const ReplayCache::PipelineKey key{format, vertices.stride, write_mask, draw.require(0xa1e0), variant,
+    const ReplayCache::PipelineKey key{format, vertices.stride, write_mask, draw.require(0xa1e0),
         zero ? "zero:" + module : precise ? "inline:" + module : composition ? module : ""};
     id<MTLLibrary> library = nil;
     if (program) {
@@ -720,12 +716,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     descriptor.rasterSampleCount = 1;
     auto color = descriptor.colorAttachments[0];
     color.pixelFormat = format;
-    configure_blend(color, *raster.blend_equations);
-    color.writeMask = (write_mask & 1 ? MTLColorWriteMaskRed : MTLColorWriteMaskNone) |
-                      (write_mask & 2 ? MTLColorWriteMaskGreen : MTLColorWriteMaskNone) |
-                      (write_mask & 4 ? MTLColorWriteMaskBlue : MTLColorWriteMaskNone) |
-                      (write_mask & 8 ? MTLColorWriteMaskAlpha : MTLColorWriteMaskNone);
-    if (variant == PipelineVariant::mask_coverage) configure_mask_coverage(color);
+    configure_color_attachment(color, *raster.blend_equations, write_mask);
     auto pipeline = program ? cache->archive.create(device, descriptor, &error) :
         [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     if (!pipeline) throw reject("compiled_metal_pipeline_failed");
@@ -975,8 +966,7 @@ void encode_draw(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder, cons
                  const StageResources& fragment_resources,
                  std::span<const id<MTLTexture>> sampled_textures, CompiledSampler sampling,
                  id<MTLBuffer> visibility = nil, ReplayCache* cache = nullptr,
-                 DrawUploads* uploads = nullptr,
-                 id<MTLRenderPipelineState> coverage = nil) {
+                 DrawUploads* uploads = nullptr) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
@@ -996,11 +986,6 @@ void encode_draw(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder, cons
     for (NSUInteger slot = 0; slot < sampled_textures.size(); ++slot)
         [encoder setFragmentTexture:sampled_textures[slot] atIndex:slot];
     [encoder setFragmentSamplerState:sampler atIndex:0];
-    if (coverage) {
-        [encoder setRenderPipelineState:coverage];
-        [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
-        [encoder setRenderPipelineState:pipeline];
-    }
     [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
 }
 
@@ -1804,54 +1789,6 @@ static_assert(gpu_busy_seconds(1, 2, 4, 6) == 3);
 static_assert(gpu_busy_seconds(1, 4, 3, 6) == 5);
 static_assert(gpu_busy_seconds(1, 6, 2, 3) == 5);
 
-// Plan before creating pipelines because coverage must run on the producer,
-// while the consumer establishes the zero-input behavior.
-std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
-                                       std::span<const OrderedArtifact> artifacts,
-                                       std::span<const Snapshot> snapshots) {
-    std::vector<LightAction> actions(plan.draws.size(), LightAction::normal);
-    const auto transparent = [&](SurfaceState state) {
-        for (size_t j = 0; j < plan.fills.dispatches(); ++j) {
-            const auto step = plan.fills.step(j);
-            if (step.offset == state.offset && step.extent.address == state.address)
-                return step.expected == decltype(step.expected){};
-        }
-        return false;
-    };
-    const auto triangles = [](const CommandEvent& packet) {
-        return packet.require(0xc242) == static_cast<Word>(PrimitiveTopology::triangle_list);
-    };
-    std::vector<LightMaskPass> passes;
-    for (size_t i = 0; i < plan.draws.size(); ++i) {
-        const auto& item = plan.draws[i];
-        const auto& sample = item.sampled[0];
-        const auto& draw = item.packet;
-        const auto& compiled = artifacts[i].modules();
-        if (!sample || !item.versions.sampled[0] || !triangles(draw) || sample->format != TiledPixelFormat::rgba8_unorm ||
-            item.target.format != sample->format ||
-            item.target.width != sample->width || item.target.height != sample->height ||
-            !is_light_pass(draw.require(0xa08e) & draw.require(0xa08f), draw.require(0xa1e0),
-                           compiled.vertex_count, compiled.fragment.guest_entry, snapshots)) continue;
-        const auto& image = binding(compiled.fragment, CompiledBindingKind::sampled_image,
-                                    CompiledBindingRole::guest_images, 68, draw.offset);
-        if (image.count != 1) continue;
-        while (passes.size() < i) {
-            const auto index = passes.size();
-            const auto& producer = plan.draws[index];
-            const auto& packet = producer.packet;
-            passes.push_back({producer.target, producer.versions.before, producer.versions.after,
-                packet.require(0xa08e), packet.require(0xa08f), packet.require(0xa1e0),
-                triangles(packet) ? packet.count : 0, artifacts[index].modules().fragment.guest_entry,
-                producer.versions.sampled[0]});
-        }
-        size_t assembly{};
-        const auto action = light_action(passes, *item.versions.sampled[0], snapshots, transparent, &assembly);
-        if (action == LightAction::cover_tiles) actions[assembly] = action;
-        else actions[i] = action;
-    }
-    return actions;
-}
-
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
@@ -1885,12 +1822,10 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     struct PreparedDraw {
         PreparedPipeline graphics;
         StageResources vertex, fragment;
-        id<MTLRenderPipelineState> coverage;
     };
     std::vector<PreparedDraw> prepared;
     prepared.reserve(plan.draws.size());
     const auto prepare_draws = [&] {
-        const auto lighting = plan_lighting(plan, artifacts, snapshots);
         for (size_t i = 0; i < plan.draws.size(); ++i) {
             const auto& draw = plan.draws[i].packet;
             const auto& compiled = artifacts[i].modules();
@@ -1912,7 +1847,6 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                                                              proof ? &*proof : nullptr);
             auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                              views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library,
-                                             lighting[i] == LightAction::preserve_rgb ? PipelineVariant::alpha_only : PipelineVariant::normal,
                                              completion && !ephemeral && cache.composition && i + 1 == plan.draws.size(),
                                              completion && !ephemeral && i + 1 < plan.draws.size(),
                                              artifacts[i].linear[0] && !plan.draws[i].sampled[0] &&
@@ -1920,12 +1854,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
             plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
             plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
-            id<MTLRenderPipelineState> coverage = nil;
-            if (lighting[i] == LightAction::cover_tiles)
-                coverage = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
-                    views, snapshots, artifacts[i].library, after_suspend, &cache,
-                    artifacts[i].stable_library, PipelineVariant::mask_coverage).pipeline;
-            prepared.push_back({std::move(pipeline), vertex, fragment, coverage});
+            prepared.push_back({std::move(pipeline), vertex, fragment});
         }
     };
     const bool split = async_gpu && completion && !plan.draws.empty() &&
@@ -2110,7 +2039,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             (*observer)(capture.sequence, i, draw.packet.offset, ready.fragment.buffers[1]);
         encode_draw(device, render, draw.packet, ready.graphics, ready.vertex, ready.fragment,
                     std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache,
-                    completion ? &cache.uploads : nullptr, ready.coverage);
+                    completion ? &cache.uploads : nullptr);
         return 0;
     });
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};

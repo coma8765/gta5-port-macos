@@ -1,268 +1,112 @@
 #import <Metal/Metal.h>
-#include "realtime_light_mask.hpp"
 #include "gpu/metal/metal_blend.hpp"
-#include "alpha_fixture.hpp"
-#include "batch_shaders.hpp"
-#include "filter_fixture.hpp"
 
 #include <array>
-#include <initializer_list>
-#include <span>
 
 using namespace ps5::gpu;
 
-static Snapshot program(Address entry, std::span<const Word> words) {
-    return {entry, {reinterpret_cast<const uint8_t*>(words.data()), words.size_bytes()}};
-}
-
-static bool match_light_pass() {
-    // Assembled from red_modulation.s with LLVM for gfx1010 wave64.
-    constexpr std::array<Word, 40> shader{
-        0xbe90047e, 0xbefe0a7e, 0xbe92047e, 0xbe9603ff, 0x3d800000,
-        0xbe9703ff, 0x3e000000, 0xbe9803ff, 0x3ec00000, 0x7e000280,
-        0xf0800108, 0x00400301, 0xbf8c3f70, 0x7c0c06ff, 0x3f200000,
-        0x7c0c06f9, 0x06868218, 0x7c0c06f9, 0x06868017, 0x7c382cf9,
-        0x86060003, 0xbf880001, 0x7e0002f2, 0xbefe0412, 0x08020103,
-        0x40020101, 0x3e000000, 0x1e020300, 0x100402f9, 0x068626f0,
-        0x5e000301, 0x06060501, 0xd51f0003, 0x42020501, 0xd52f0001,
-        0x0201e503, 0xbefe0410, 0xf8001c0f, 0x00000100, 0xbf810000,
-    };
-    constexpr Word multiply = 0x61010008;
-    const Snapshot memory[]{program(0x1000, shader), program(0x3000, shader)};
-    for (Address address : {0x1000, 0x3000})
-        if (!is_light_pass(15, multiply, 6, address, memory)) return false;
-    if (is_light_pass(14, multiply, 6, 0x1000, memory) ||
-        is_light_pass(15, 0x61610504, 6, 0x1000, memory) ||
-        is_light_pass(15, multiply, 12, 0x1000, memory) ||
-        is_light_pass(15, multiply, 6, 0x1004, memory) ||
-        is_light_pass(15, multiply, 6, UINT64_MAX, memory)) return false;
-    for (size_t n = 0; n < shader.size(); ++n)
-        if (zero_red_exports_black(std::span(shader).first(n))) return false;
-    const auto accepts = [&](size_t at, Word value) {
-        auto code = shader;
-        code[at] = value;
-        return zero_red_exports_black(code);
-    };
-    return accepts(4, 0x3e800000) && accepts(22, 0x7e000280) &&
-        !accepts(4, 0xbf000000) && !accepts(4, 0x7fc00000) && // negative or NaN cutoff
-        !accepts(9, 0x7e0002f2) && !accepts(10, 0xf0800208) && // nonzero seed or green
-        !accepts(11, 0x004003ff) && !accepts(11, 0x00410301) && !accepts(12, 0xbf800000) && // different resource or no wait
-        !accepts(21, 0xbf880002) && !accepts(21, 0xbf88ffff) && // bad EXECZ targets
-        !accepts(26, 0x7f800000) && !accepts(38, 0x101);
-}
-
-struct MaskFixture {
-    const Snapshot memory[4]{
-        program(0x1000, batch_shaders::mask),
-        program(0x2000, batch_shaders::alpha_composite),
-        program(0x3000, batch_shaders::horizontal_filter),
-        program(0x4000, batch_shaders::vertical_filter),
-    };
-    const TiledSurface target = rgba_tiles(0x20000, 320, 180);
-    const TiledSurface scratch = rgba_tiles(0x120000, 320, 180);
-    const SurfaceState clear{target.address, 1, SurfaceWriter::clear, 20};
-    const SurfaceState reset{scratch.address, 1, SurfaceWriter::clear, 65};
-    const LightMaskPass tiles{target, clear, {target.address, 2, SurfaceWriter::draw, 40},
-                              15, 15, 0x61610504, 48, 0x1000, {}};
-    const LightMaskPass assembly{target, tiles.after, {target.address, 3, SurfaceWriter::draw, 60},
-                                 14, 15, 0x21010101, 6, 0x2000, {}};
-    const LightMaskPass missing{target, clear, {target.address, 2, SurfaceWriter::draw, 60},
-                                14, 15, 0x21010101, 6, 0x2000, {}};
-
-    LightAction action(std::initializer_list<LightMaskPass> passes, SurfaceState sampled) const {
-        size_t coverage = passes.size();
-        const auto result = light_action(std::span(passes.begin(), passes.size()), sampled, memory,
-            [&](SurfaceState s) { return s == clear || s == reset; }, &coverage);
-        // The prepass belongs to the assembly, even when a filter follows it.
-        if (result == LightAction::cover_tiles && coverage != 1) return LightAction::normal;
-        return result;
-    }
-
-    bool check() const {
-        using enum LightAction;
-        if (action({missing}, missing.after) != preserve_rgb ||
-            action({tiles, assembly}, assembly.after) != cover_tiles ||
-            action({tiles}, tiles.after) != normal ||
-            action({assembly}, assembly.after) != normal ||
-            action({missing}, assembly.after) != normal ||
-            action({}, clear) != normal) return false;
-        if (light_action(std::array{missing}, missing.after, memory,
-                         [](SurfaceState) { return false; }) != normal) return false;
-        // A different VGPR allocation still exports the same constant red.
-        auto remapped = std::to_array(batch_shaders::alpha_composite);
-        remapped[9] = 0x00c40704;
-        remapped[15] = 0x5e000f01;
-        const Snapshot variant[]{program(missing.entry, remapped)};
-        const auto classify = [&] {
-            return light_action(std::array{missing}, missing.after, variant,
-                                [&](SurfaceState s) { return s == clear; });
-        };
-        if (classify() != preserve_rgb) return false;
-        remapped[17] = 0x5e020880; // Red is now zero.
-        if (classify() != normal) return false;
-        for (auto a : {assembly, missing}) {
-            const auto ordinary = [&](LightMaskPass pass) {
-                return (a.before == clear ? action({pass}, pass.after) :
-                        action({tiles, pass}, pass.after)) == normal;
-            };
-            auto changed = a;
-            changed.target_mask = 15; // An explicit red write can mean a blackout.
-            if (!ordinary(changed)) return false;
-            changed = a;
-            ++changed.before.version;
-            if (!ordinary(changed)) return false;
-            changed = a;
-            changed.entry += 4;
-            if (!ordinary(changed)) return false;
-            changed = a;
-            changed.blend = tiles.blend;
-            if (!ordinary(changed)) return false;
-            changed = a;
-            changed.vertices = 12;
-            if (!ordinary(changed)) return false;
-
-            const LightMaskPass h{scratch, reset, {scratch.address, 2, SurfaceWriter::draw, 70},
-                                  15, 15, 0x21010101, 6, 0x3000, a.after};
-            const LightMaskPass v{target, a.after, {target.address, a.after.version + 1, SurfaceWriter::draw, 80},
-                                  15, 15, 0x21010101, 6, 0x4000, h.after};
-            const auto filtered = [&](LightMaskPass horizontal, LightMaskPass vertical) {
-                return a.before == clear ? action({a, horizontal, vertical}, vertical.after) :
-                                           action({tiles, a, horizontal, vertical}, vertical.after);
-            };
-            if (filtered(h, v) != (a.before == clear ? preserve_rgb : cover_tiles)) return false;
-            changed = h;
-            changed.entry = v.entry;
-            if (filtered(changed, v) != normal) return false;
-            changed = h;
-            changed.source.reset();
-            if (filtered(changed, v) != normal) return false;
-            changed = v;
-            ++changed.source->version;
-            if (filtered(h, changed) != normal) return false;
-            changed = v;
-            changed.before = clear;
-            if (filtered(h, changed) != normal) return false;
-        }
-        auto t = tiles;
-        t.entry = assembly.entry;
-        if (action({t, assembly}, assembly.after) != normal) return false;
-        t = tiles;
-        t.shader_mask = 14;
-        if (action({t, assembly}, assembly.after) != normal) return false;
-        t = tiles;
-        t.blend = assembly.blend;
-        if (action({t, assembly}, assembly.after) != normal) return false;
-        t = tiles;
-        auto a = assembly;
-        t.target.format = a.target.format = TiledPixelFormat::rg16_float;
-        return action({t, a}, a.after) == normal;
-    }
-};
-
 int main() {
     @autoreleasepool {
-        if (!match_light_pass()) return 1;
-        const MaskFixture fixture;
-        if (!fixture.check()) return 13;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
-        id<MTLCommandQueue> queue = [device newCommandQueue];
+        auto queue = [device newCommandQueue];
         auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-            width:1 height:1 mipmapped:NO];
+            width:4 height:1 mipmapped:NO];
         descriptor.storageMode = MTLStorageModeShared;
         descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         auto mask = [device newTextureWithDescriptor:descriptor];
-        if (!queue || !mask) return 2;
         auto scene = [device newTextureWithDescriptor:descriptor];
+        if (!queue || !mask || !scene) return 1;
+
         auto library = [device newLibraryWithSource:@R"metal(
             #include <metal_stdlib>
             using namespace metal;
             vertex float4 cover(uint i [[vertex_id]]) {
-                constexpr float2 p[] = {{-1,-1}, {3,-1}, {-1,3}};
-                return float4(p[i % 3], 0, 1);
+                constexpr float2 p[] = {
+                    {-1,-1}, {3,-1}, {-1,3},
+                    {-1,-1}, {1,-1}, {-1,1}, {-1,1}, {1,-1}, {1,1}
+                };
+                return float4(p[i], 0, 1);
             }
-            fragment float4 assemble() { return float4(1, 0, 0, 1); }
-            fragment float4 illuminate(texture2d<float, access::read> mask [[texture(0)]]) {
-                return float4(float3(mask.read(uint2(0)).r), 1);
+            fragment float4 tiles(float4 p [[position]]) {
+                constexpr float red[] = {0, 1.0f/3, 1, 1};
+                return float4(red[uint(p.x)], 0, 0, 1);
+            }
+            fragment float4 assemble() { return float4(1, 1.0f/3, 0, 1); }
+            fragment float4 multiply(float4 p [[position]], texture2d<float, access::read> tex [[texture(0)]]) {
+                return float4(float3(tex.read(uint2(p.xy)).r), 1);
+            }
+            fragment float4 other(float4 p [[position]], texture2d<float, access::read> tex [[texture(0)]]) {
+                return float4(float3(tex.read(uint2(p.xy)).g), 1);
             }
         )metal" options:nil error:nullptr];
-        if (!scene || !library) return 9;
-        auto pipeline = [MTLRenderPipelineDescriptor new];
-        pipeline.vertexFunction = [library newFunctionWithName:@"cover"];
-        pipeline.fragmentFunction = [library newFunctionWithName:@"illuminate"];
-        pipeline.colorAttachments[0].pixelFormat = scene.pixelFormat;
-        configure_blend(pipeline.colorAttachments[0], decode_blend_equations(0x61010008, 0));
-        pipeline.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
-        auto normal = [device newRenderPipelineStateWithDescriptor:pipeline error:nullptr];
-        pipeline.colorAttachments[0].writeMask = MTLColorWriteMaskAlpha;
-        auto alpha = [device newRenderPipelineStateWithDescriptor:pipeline error:nullptr];
-        if (!normal || !alpha) return 10;
-        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = scene;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(37.0/255, 89.0/255, 173.0/255, 0);
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        if (!library) return 2;
+        const auto pipeline = [&](NSString* name, Word control, Word channels) {
+            auto desc = [MTLRenderPipelineDescriptor new];
+            desc.vertexFunction = [library newFunctionWithName:@"cover"];
+            desc.fragmentFunction = [library newFunctionWithName:name];
+            desc.colorAttachments[0].pixelFormat = scene.pixelFormat;
+            configure_color_attachment(desc.colorAttachments[0], decode_blend_equations(control, 0), channels);
+            return [device newRenderPipelineStateWithDescriptor:desc error:nullptr];
+        };
+        auto tiles = pipeline(@"tiles", 0x61610504, 15);
+        auto assembly = pipeline(@"assemble", 0x21010101, 14);
+        auto multiply = pipeline(@"multiply", 0x61010008, 15);
+        auto other = pipeline(@"other", 0x61010008, 15);
+        if (!tiles || !assembly || !multiply || !other) return 3;
 
-        pipeline.fragmentFunction = [library newFunctionWithName:@"assemble"];
-        configure_mask_coverage(pipeline.colorAttachments[0]);
-        auto coverage = [device newRenderPipelineStateWithDescriptor:pipeline error:nullptr];
-        if (!coverage) return 14;
-        // Red zero can mean either an omitted tile or a deliberately black
-        // tile. Only the former is transparent. GBA must survive this pass.
         using Pixel = std::array<uint8_t, 4>;
-        for (Pixel input : {Pixel{0, 89, 173, 0}, Pixel{0, 89, 173, 255}, Pixel{106, 89, 173, 255}}) {
-            pass.colorAttachments[0].clearColor = MTLClearColorMake(input[0]/255., input[1]/255.,
-                                                                   input[2]/255., input[3]/255.);
-            auto commands = [queue commandBuffer];
-            auto render = [commands renderCommandEncoderWithDescriptor:pass];
-            if (!render) return 15;
-            [render setRenderPipelineState:coverage];
-            [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [render endEncoding];
-            [commands commit];
-            [commands waitUntilCompleted];
-            if (commands.status != MTLCommandBufferStatusCompleted) return 16;
-            Pixel actual{};
-            [scene getBytes:actual.data() bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
-            if (!input[3]) input[0] = 255;
-            if (actual != input) return 17;
-        }
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(37.0/255, 89.0/255, 173.0/255, 0);
+        constexpr Pixel dark{0, 0, 0, 255}, dim{12, 30, 58, 255}, lit{36, 90, 174, 255};
+        for (NSUInteger count : {3u, 6u}) {
+            // Even a transparent clear can carry a nonzero red value.
+            enum class Producer { clear_zero, clear_one, partial };
+            for (auto producer : {Producer::clear_zero, Producer::clear_one, Producer::partial}) {
+                auto commands = [queue commandBuffer];
+                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                auto color = pass.colorAttachments[0];
+                color.texture = mask;
+                color.loadAction = MTLLoadActionClear;
+                color.clearColor = MTLClearColorMake(producer == Producer::clear_one ? 1 : 0, 0, 0, 0);
+                color.storeAction = MTLStoreActionStore;
+                auto writer = [commands renderCommandEncoderWithDescriptor:pass];
+                if (!writer) return 4;
+                const NSUInteger start = count == 3 ? 0 : 3;
+                if (producer == Producer::partial) {
+                    // Explicit black, fractional and full intensity. Leave the last texel clear.
+                    [writer setScissorRect:MTLScissorRect{0, 0, 3, 1}];
+                    [writer setRenderPipelineState:tiles];
+                    [writer drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start vertexCount:count];
+                    [writer setScissorRect:MTLScissorRect{0, 0, 4, 1}];
+                }
+                [writer setRenderPipelineState:assembly];
+                [writer drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start vertexCount:count];
+                [writer endEncoding];
 
-        // Both zero masks have the same bytes. Only the producer history
-        // distinguishes a missing light plane from an opaque black tile.
-        const auto missing = fixture.action({fixture.missing}, fixture.missing.after);
-        const auto tiled = fixture.action({fixture.tiles, fixture.assembly}, fixture.assembly.after);
-        struct Case { LightAction action; uint8_t red; Pixel expected; };
-        for (const auto& test : {Case{missing, 0, {37, 89, 173, 255}},
-                                 Case{tiled, 85, {12, 30, 58, 255}},
-                                 Case{tiled, 0, {0, 0, 0, 255}},
-                                 Case{LightAction::normal, 0, {0, 0, 0, 255}}}) {
-            auto commands = [queue commandBuffer];
-            auto producer = [MTLRenderPassDescriptor renderPassDescriptor];
-            producer.colorAttachments[0].texture = mask;
-            producer.colorAttachments[0].loadAction = MTLLoadActionClear;
-            producer.colorAttachments[0].storeAction = MTLStoreActionStore;
-            producer.colorAttachments[0].clearColor = MTLClearColorMake(test.red / 255., 0, 0, 1);
-            auto writer = [commands renderCommandEncoderWithDescriptor:producer];
-            if (!writer) return 3;
-            if (test.action == LightAction::cover_tiles) {
-                [writer setRenderPipelineState:coverage];
-                [writer drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                // The same blend and geometry can also consume an unrelated channel.
+                for (bool green : {false, true}) {
+                    if (green) commands = [queue commandBuffer];
+                    color.texture = scene;
+                    color.clearColor = MTLClearColorMake(lit[0]/255., lit[1]/255., lit[2]/255., 0);
+                    auto reader = [commands renderCommandEncoderWithDescriptor:pass];
+                    if (!reader) return 5;
+                    [reader setFragmentTexture:mask atIndex:0];
+                    [reader setRenderPipelineState:(green ? other : multiply)];
+                    [reader drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start vertexCount:count];
+                    [reader endEncoding];
+                    [commands commit];
+                    [commands waitUntilCompleted];
+                    if (commands.status != MTLCommandBufferStatusCompleted) return 6;
+
+                    std::array<Pixel, 4> actual{};
+                    [scene getBytes:actual.data() bytesPerRow:sizeof(actual)
+                          fromRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0];
+                    const auto expected = green ? std::array{dim, dim, dim, dim} :
+                        producer == Producer::partial ? std::array{dark, dim, lit, dark} :
+                        producer == Producer::clear_one ? std::array{lit, lit, lit, lit} :
+                        std::array{dark, dark, dark, dark};
+                    if (actual != expected) return green ? 8 : 7;
+                }
             }
-            [writer endEncoding];
-            auto render = [commands renderCommandEncoderWithDescriptor:pass];
-            if (!render) return 11;
-            [render setRenderPipelineState:(test.action == LightAction::preserve_rgb ? alpha : normal)];
-            [render setFragmentTexture:mask atIndex:0];
-            [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [render endEncoding];
-            [commands commit];
-            [commands waitUntilCompleted];
-            if (commands.status != MTLCommandBufferStatusCompleted) return 6;
-            Pixel pixel{};
-            [scene getBytes:pixel.data() bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
-            if (pixel != test.expected) return 12;
         }
     }
     return 0;

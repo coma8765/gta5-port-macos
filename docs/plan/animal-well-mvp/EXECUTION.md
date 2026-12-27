@@ -78,22 +78,18 @@ Use flips 1–30 for warm-up and 31–150 for the throughput measurement.
 and 963 when reached. These are headless readbacks. Keep sample and source
 files private.
 
-The ordered Metal path checks the multiply blend, equal-size RGBA8
-bindings and the fragment program's zero-input path. It requires a red-only
-sample, an execution-mask branch that skips nonzero shading for zero red,
-and an opaque black export on that path. It follows the
-sampled version back through an optional horizontal and vertical filter
-pair. A transparent clear followed by a decoded GBA-only alpha composite
-leaves red unwritten. In that case the multiply preserves scene RGB and
-updates alpha. When masked tiles precede the composite, the composite's
-constant red fills uncovered texels using destination alpha. Opaque black
-tiles remain black even when the entire plane is dark. Unknown producer
-chains use ordinary blending.
+Ordered Metal replay uses the guest write masks and blend equations. A
+GBA-only composite keeps the previous red channel, including a zero clear.
+A later multiply by zero therefore darkens the scene. If an expected light
+producer is missing, inspect the last clear, channel writes and sampled
+surface version before the multiply. The consumer cannot distinguish a
+missing producer from an intentional blackout with the same inputs.
 
-The generated Metal regression checks these cases. For private validation
-compare menu readbacks 962 and 963, check the flower at 1899 and exercise
-an opaque blackout. A deliberately omitted red plane with the same
-transparent clear and GBA-only history remains indistinguishable.
+The generated Metal test covers partial tile coverage, clear-only red,
+opaque black, fractional and full intensity, and an independent green
+sample. For private validation compare menu readbacks 962 and 963, check
+the flower at 1899 and exercise an opaque blackout. These checkpoints
+still need validation after removing the lighting workaround.
 The intro may contain colored pixels well before the menu. The automatic input
 test ignores those earlier frames and still requires the exact menu readback.
 
