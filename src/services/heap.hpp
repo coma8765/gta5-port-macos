@@ -4,6 +4,7 @@
 #include "services/libc_binding.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <iterator>
 #include <map>
@@ -56,8 +57,11 @@ public:
 private:
     // Free ranges hold aligned lengths for first fit. Live entries retain
     // requested lengths so callers cannot claim the allocator's padding.
-    std::map<uint64_t, uint64_t> available_{{base, capacity}};
-    std::map<uint64_t, uint64_t> live_;
+    struct Block {
+        uint64_t size, aligned_to{}; // zero for ordinary allocations
+    };
+    std::map<uint64_t, Block> available_{{base, {capacity}}};
+    std::map<uint64_t, Block> live_;
     bool secondary_enabled_{};
 
     static constexpr uint64_t extent(uint64_t size) {
@@ -69,7 +73,7 @@ public:
     // separate from the primary heap and preserve first-fit ordering.
     void enable_secondary_arena() {
         if (!live_.empty() || available_.size() != 1 ||
-            !available_.emplace(secondary_base, secondary_capacity).second)
+            !available_.emplace(secondary_base, Block{secondary_capacity}).second)
             throw std::logic_error("invalid_secondary_heap");
         secondary_enabled_ = true;
     }
@@ -89,7 +93,7 @@ public:
 
     [[nodiscard]] bool owns(uint64_t address, uint64_t requested) const {
         const auto block = live_.find(address);
-        return block != live_.end() && block->second == requested;
+        return block != live_.end() && block->second.size == requested;
     }
 
     [[nodiscard]] bool contains(uint64_t address, uint64_t size) const {
@@ -97,53 +101,90 @@ public:
         if (!size || next == live_.begin()) return false;
         const auto& [start, requested] = *std::prev(next);
         const auto offset = address - start;
-        return offset < requested && size <= requested - offset;
+        return offset < requested.size && size <= requested.size - offset;
+    }
+
+    bool releasable(uint64_t address, uint64_t aligned_to = 0) const {
+        const auto it = live_.find(address);
+        return it != live_.end() && it->second.aligned_to == aligned_to;
+    }
+
+    // Selection and publication are serialized by the guest return boundary.
+    uint64_t candidate(uint64_t size, uint64_t aligned_to = 0) const {
+        if (size > capacity || (aligned_to && (!std::has_single_bit(aligned_to) || aligned_to > capacity)))
+            return 0;
+        const auto mask = std::max(alignment, aligned_to) - 1;
+        for (const auto& [start, space] : available_) {
+            const auto address = (start + mask) & ~mask;
+            if (address - start + extent(size) <= space.size) return address;
+        }
+        return 0;
+    }
+
+    void publish(uint64_t address, uint64_t size, uint64_t aligned_to = 0) {
+        auto it = available_.upper_bound(address);
+        if (it == available_.begin() || size > capacity || address % alignment ||
+            (aligned_to && (!std::has_single_bit(aligned_to) || aligned_to > capacity || address % aligned_to)))
+            throw std::logic_error("invalid_heap_reservation");
+        --it;
+        const auto prefix = address - it->first;
+        if (prefix > it->second.size || extent(size) > it->second.size - prefix ||
+            !live_.emplace(address, Block{size, aligned_to}).second)
+            throw std::logic_error("invalid_heap_reservation");
+        const auto tail = it->second.size - prefix - extent(size);
+        // Keep both alignment padding and the unused tail available. Allocate
+        // the extra node before shortening the original free range.
+        if (prefix) {
+            try {
+                if (tail) available_.emplace(address + extent(size), Block{tail});
+            } catch (...) {
+                live_.erase(address);
+                throw;
+            }
+            it->second.size = prefix;
+        } else {
+            auto remainder = available_.extract(it);
+            if (tail) {
+                remainder.key() += extent(size);
+                remainder.mapped().size = tail;
+                available_.insert(std::move(remainder));
+            }
+        }
     }
 
     uint64_t malloc(uint64_t size) {
-        // Reject before rounding to prevent overflow. This model gives a
-        // zero-size request one minimum-sized, individually freeable slot.
-        if (size > capacity) return 0;
-        const auto length = extent(size);
-        for (auto it = available_.begin(); it != available_.end(); ++it) {
-            if (it->second < length) continue;
-            const auto address = it->first;
-            live_.emplace(address, size);
-            auto remainder = available_.extract(it);
-            if (remainder.mapped() > length) {
-                remainder.key() += length;
-                remainder.mapped() -= length;
-                available_.insert(std::move(remainder));
-            }
-            return address;
-        }
-        return 0;
+        const auto address = candidate(size);
+        if (address) publish(address, size);
+        return address;
     }
 
     // https://pubs.opengroup.org/onlinepubs/9799919799/functions/realloc.html
     // Only positive sizes. Reserve a distinct replacement and keep the old
     // block live until the checked prefix transfer has committed.
-    uint64_t realloc(cpu::GuestMemory& memory, uint64_t pointer, uint64_t size) {
+    uint64_t prepare_realloc(cpu::GuestMemory& memory, uint64_t pointer, uint64_t size) const {
         if (!size) throw std::runtime_error("unsupported_realloc_zero");
-        if (!pointer) return malloc(size);
+        if (!pointer) return candidate(size);
         const auto old = live_.find(pointer);
-        if (old == live_.end()) throw std::runtime_error("invalid_heap_realloc");
-        const auto replacement = malloc(size);
+        if (old == live_.end() || old->second.aligned_to) throw std::runtime_error("invalid_heap_realloc");
+        const auto replacement = candidate(size);
         if (!replacement) return 0;
-        try {
-            const auto count = std::min(old->second, size);
-            if (count) {
-                std::vector<uint8_t> bytes(count);
-                if (memory.read(pointer, bytes) != cpu::CopyResult::ok)
-                    throw std::runtime_error("realloc_read_denied");
-                if (memory.write(replacement, bytes) != cpu::CopyResult::ok)
-                    throw std::runtime_error("realloc_write_denied");
-            }
-        } catch (...) {
-            free(replacement);
-            throw;
+        const auto count = std::min(old->second.size, size);
+        if (count) {
+            std::vector<uint8_t> bytes(count);
+            if (memory.read(pointer, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("realloc_read_denied");
+            if (memory.write(replacement, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("realloc_write_denied");
         }
-        free(pointer);
+        return replacement;
+    }
+
+    uint64_t realloc(cpu::GuestMemory& memory, uint64_t pointer, uint64_t size) {
+        const auto replacement = prepare_realloc(memory, pointer, size);
+        if (replacement) {
+            publish(replacement, size);
+            free(pointer);
+        }
         return replacement;
     }
 
@@ -159,28 +200,29 @@ public:
     // The parked callables occupy reserved slots below temporary_begin.
     // Retire ownership without returning those slots to first-fit malloc.
     void retire_callable(uint64_t address) {
-        if (!owns(address, 16)) throw std::runtime_error("invalid_worker_delete");
+        if (!owns(address, 16) || !releasable(address)) throw std::runtime_error("invalid_worker_delete");
         live_.erase(address);
     }
 
-    void free(uint64_t address) {
+    void free(uint64_t address, uint64_t aligned_to = 0) {
         if (!address) return;
+        if (!releasable(address, aligned_to)) throw std::runtime_error("invalid_heap_free");
         auto block = live_.extract(address);
-        if (block.empty()) throw std::runtime_error("invalid_heap_free");
+        block.mapped().aligned_to = 0;
 
         // Reuse the allocation's node so free cannot need new metadata.
-        block.mapped() = extent(block.mapped());
+        block.mapped().size = extent(block.mapped().size);
         auto next = available_.lower_bound(address);
         if (next != available_.begin()) {
             auto prev = std::prev(next);
-            if (prev->first + prev->second == address) {
+            if (prev->first + prev->second.size == address) {
                 block.key() = prev->first;
-                block.mapped() += prev->second;
+                block.mapped().size += prev->second.size;
                 available_.erase(prev);
             }
         }
-        if (next != available_.end() && block.key() + block.mapped() == next->first) {
-            block.mapped() += next->second;
+        if (next != available_.end() && block.key() + block.mapped().size == next->first) {
+            block.mapped().size += next->second.size;
             available_.erase(next);
         }
         available_.insert(std::move(block));

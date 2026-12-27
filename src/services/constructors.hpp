@@ -1,13 +1,20 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
-
-#include <optional>
+#include "services/scoped_cxx_sync.hpp"
 
 namespace ps5::services {
-// https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/aerolib.csv#L5288-L5291
-inline constexpr auto mutex_lock_nid = "iS4aWbUonl0";
-inline constexpr auto mutex_unlock_nid = "gTuXQwP9rrs";
+inline constexpr auto cxa_atexit_nid = "tsvEmnenz48";
+
+struct CxxExit {
+    uint64_t callback, argument, dso;
+    bool takes_argument;
+
+    // Callers validate executable ranges and apply the session's limit.
+    static CxxExit from_call(const cpu::Registers& r, bool cxa) {
+        return {r.rdi, cxa ? r.rsi : 0, cxa ? r.rdx : 0, cxa};
+    }
+};
 
 inline bool mutex_lock_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, mutex_lock_nid);
@@ -18,18 +25,11 @@ inline bool mutex_unlock_binding(const loader::Binding& binding, uint64_t trap) 
 
 // One registry per session. Registration does not execute a destructor.
 class ConstructorServices {
-    struct Destructor {
-        uint64_t callback, argument, dso;
-    };
-    std::vector<Destructor> destructors;
-    // Only mutex type 2 is supported. Handles are one-based indices.
-    struct Mutex {
-        uint64_t slot;
-        std::optional<unsigned> owner;
-    };
-    std::vector<Mutex> mutexes;
+    std::vector<CxxExit> destructors;
+    ScopedCxxSync sync;
 public:
-    uint32_t mutex(cpu::GuestMemory&, unsigned thread, uint64_t address, bool unlock);
+    void destroy_mutex(cpu::GuestMemory&, uint64_t address);
+    uint32_t mutex(cpu::GuestMemory&, uint64_t fs, uint64_t address, bool unlock);
     // The caller checks the guest call frame and executable callback range.
     void invoke(cpu::Engine&, unsigned thread, const loader::Binding&,
                 const cpu::Registers&, uint64_t trap);

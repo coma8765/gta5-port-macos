@@ -32,6 +32,7 @@ class ScopedWriteSet {
     };
     cpu::Engine& engine;
     const services::ScopedMap& mappings;
+    const uint64_t mapping_generation;
     const services::ScopedVm* reservations;
     gpu::WordBuffer commands;
     std::vector<gpu::WordBuffer> parents;
@@ -88,9 +89,31 @@ class ScopedWriteSet {
     size_t command_bytes() const { return commands.words.size() * sizeof(uint32_t); }
 
     void check_target(uint64_t address, size_t n) const {
-        if (!address || !n || address > UINT64_MAX - n || !mappings.owns_virtual(address, n) ||
-            !engine.gpu_readable(address, n) || !engine.gpu_writable(address, n))
+        if (!address || !n || address > UINT64_MAX - n || !engine.gpu_readable(address, n) ||
+            !mappings.gpu_writable(engine, address, n))
             throw std::runtime_error("invalid_scoped_write_target");
+    }
+
+    // Only an explicitly GPU-only, fully owned target may use synchronized
+    // device access. Never retry a denied ordinary store as a privileged one.
+    bool device_target(uint64_t address, size_t n) const {
+        if (!address || !n || address > UINT64_MAX - n) return false;
+        return mappings.device_only(address, n) && engine.gpu_readable(address, n) &&
+               engine.gpu_writable(address, n);
+    }
+    bool read_target(uint64_t address, std::span<uint8_t> bytes) const {
+        const auto result = engine.memory().read(address, bytes);
+        if (result == cpu::CopyResult::ok) return true;
+        if (result != cpu::CopyResult::protected_access || !device_target(address, bytes.size())) return false;
+        engine.read(address, bytes);
+        return true;
+    }
+    bool write_target(uint64_t address, std::span<const uint8_t> bytes) const {
+        const auto result = engine.memory().write(address, bytes);
+        if (result == cpu::CopyResult::ok) return true;
+        if (result != cpu::CopyResult::protected_access || !device_target(address, bytes.size())) return false;
+        engine.write(address, bytes);
+        return true;
     }
 
     // Only a real packet boundary authorizes the fixed scratch NOP. A NOP
@@ -166,7 +189,7 @@ class ScopedWriteSet {
             original.resize(off + n);
             before = std::span(original).subspan(off, n);
         }
-        if (!before.empty() && engine.memory().read(address, before) != cpu::CopyResult::ok)
+        if (!before.empty() && !read_target(address, before))
             throw std::runtime_error("unreadable_scoped_write_target");
         if (!transfer) pending.insert(pending.end(), data.begin(), data.end());
         writes.push_back({address, off, n, transfer != nullptr});
@@ -180,14 +203,13 @@ public:
     ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
                    const gpu::SubmissionCapture& capture, uint64_t descriptor,
                    const services::ScopedVm* vm = nullptr)
-        : engine(cpu), mappings(owners), reservations(vm) {
+        : engine(cpu), mappings(owners), mapping_generation(owners.generation()), reservations(vm) {
         gpu::validate_submission(capture);
         if (capture.origin != gpu::Origin::live || !descriptor || descriptor % 8 ||
             descriptor > UINT64_MAX - 16 || !capture.commands.address)
             throw std::runtime_error("invalid_scoped_write_submission");
         commands = capture.commands;
-        if (!owners.owns_virtual(commands.address, command_bytes()) ||
-            !engine.gpu_readable(commands.address, command_bytes()) ||
+        if (!owners.gpu_readable(engine, commands.address, command_bytes()) ||
             overlaps(commands.address, command_bytes(), descriptor, 16))
             throw std::runtime_error("invalid_scoped_write_submission");
         immutable.push_back({descriptor, 16});
@@ -201,8 +223,8 @@ public:
     // Large read-only images are consumed directly from paused shared
     // memory. Protect them before staging any sync or image outputs.
     void protect_image(uint64_t address, size_t bytes) {
-        if (closed || !writes.empty() || !bytes || !mappings.owns_virtual(address, bytes) ||
-            !engine.gpu_readable(address, bytes) || overlaps(address, bytes, commands.address, command_bytes()))
+        if (closed || !writes.empty() || !bytes || !mappings.gpu_readable(engine, address, bytes) ||
+            overlaps(address, bytes, commands.address, command_bytes()))
             throw std::runtime_error("invalid_scoped_image_input");
         immutable.push_back({address, bytes});
     }
@@ -220,13 +242,63 @@ public:
     // Reject dependencies on those writes rather than sampling stale bytes.
     void protect_draw_input(uint64_t address, size_t bytes) {
         if (closed || !bytes || address > UINT64_MAX - bytes ||
-            !mappings.owns_virtual(address, bytes) || !engine.gpu_readable(address, bytes) ||
+            !mappings.gpu_readable(engine, address, bytes) ||
             overlaps(address, bytes, commands.address, command_bytes()))
             throw std::runtime_error("invalid_scoped_draw_input");
         for (const auto& write : writes)
             if (overlaps(address, bytes, write.address, write.size))
                 throw std::runtime_error("scoped_draw_read_after_write");
         immutable.push_back({address, bytes});
+    }
+
+    // A copy can consume an entire earlier image without publishing it to
+    // guest memory. Never fill a partial dependency from a stale snapshot.
+    void read_ordered_image(uint64_t address, std::span<uint8_t> data) {
+        const auto n = data.size();
+        if (closed || !address || !n || address > UINT64_MAX - n ||
+            !mappings.owns_virtual(address, n) || !engine.gpu_readable(address, n) ||
+            overlaps(address, n, commands.address, command_bytes()))
+            throw std::runtime_error("invalid_scoped_image_input");
+        for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+            if (!overlaps(address, n, it->address, it->size)) continue;
+            if (address != it->address || n != it->size)
+                throw std::runtime_error("partial_scoped_image_dependency");
+            const auto bytes = unchanged(*it) ? snapshot(*it) : output(*it);
+            std::memcpy(data.data(), bytes.data(), n);
+            return;
+        }
+        immutable.push_back({address, n});
+        if (!read_target(address, data))
+            throw std::runtime_error("unreadable_scoped_copy_image");
+    }
+
+    // Immutable SMEM and texture inputs, or a private initial image for a
+    // store. A later store must also pass append's full alias and stale checks.
+    void read_wave_range(uint64_t address, std::span<uint8_t> data, bool output) {
+        if (output) {
+            check_target(address, data.size());
+            if (closed || overlaps(address, data.size(), commands.address, command_bytes()))
+                throw std::runtime_error("invalid_scoped_wave_output");
+            for (const auto& r : immutable)
+                if (overlaps(address, data.size(), r.address, r.bytes))
+                    throw std::runtime_error("scoped_write_input_alias");
+            for (const auto& w : writes)
+                if (overlaps(address, data.size(), w.address, w.size))
+                    throw std::runtime_error("partial_scoped_write_overlap");
+        } else protect_draw_input(address, data.size());
+        if (!read_target(address, data))
+            throw std::runtime_error("unreadable_scoped_wave_range");
+    }
+
+    // Linear images can be smaller than a tile. Keep their own exact
+    // extent, but charge them against the same exclusive dense-store budget.
+    void stage_wave_image(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        if (data.empty() || data.size() > (4u << 20) || data.size() > (8u << 20) - dense_bytes ||
+            address % 256)
+            throw std::runtime_error("invalid_scoped_wave_image");
+        dense_bytes += data.size();
+        append(address, data, false, true);
     }
 
     size_t size() const { return writes.size(); }
@@ -259,7 +331,7 @@ public:
         for (size_t off = 0; off < bytes; off += tile) {
             if (off) begin();
             check_target(address + off, tile);
-            if (engine.memory().read(address + off, data) != cpu::CopyResult::ok)
+            if (!read_target(address + off, data))
                 throw std::runtime_error("unreadable_scoped_write_target");
             for (size_t i = 0; i < tile; i += stride)
                 std::memcpy(data.data() + i, value.data(), value.size());
@@ -301,7 +373,7 @@ public:
         if (zero && *zero) result = zero_surface(n);
         else {
             data = std::make_unique_for_overwrite<uint8_t[]>(n);
-            if (engine.memory().read(address, {data.get(), n}) != cpu::CopyResult::ok)
+            if (!read_target(address, {data.get(), n}))
                 throw std::runtime_error("unreadable_scoped_write_target");
             result = {data.get(), n};
         }
@@ -361,8 +433,7 @@ public:
         std::vector<uint8_t> live;
         auto verify = [&](const gpu::WordBuffer& buffer) {
             live.resize(buffer.words.size() * sizeof(uint32_t));
-            if (!mappings.owns_virtual(buffer.address, live.size()) ||
-                !engine.gpu_readable(buffer.address, live.size()) ||
+            if (!mappings.gpu_readable(engine, buffer.address, live.size()) ||
                 memory.read(buffer.address, live) != cpu::CopyResult::ok ||
                 std::memcmp(live.data(), buffer.words.data(), live.size()))
                 throw std::runtime_error("stale_scoped_commands");
@@ -387,17 +458,21 @@ public:
             live.resize(w.owned ? std::min<size_t>(w.size, 1u << 20) : w.size);
             for (size_t at = 0; at < w.size; at += live.size()) {
                 auto part = std::span(live).first(std::min(live.size(), w.size - at));
-                if (memory.read(w.address + at, part) != cpu::CopyResult::ok ||
+                if (!read_target(w.address + at, part) ||
                     std::memcmp(part.data(), before.data() + at, part.size()))
                     throw std::runtime_error("stale_scoped_write_target");
             }
         }
+        // A remapped allocation can have the same address, permissions and
+        // bytes. The paused submission still belongs to the previous owner.
+        if (mapping_generation != mappings.generation())
+            throw std::runtime_error("stale_scoped_mapping");
         size_t attempted = 0;
         try {
             for (const auto& w : writes) {
                 ++attempted;
                 if (unchanged(w)) continue;
-                if (memory.write(w.address, output(w)) != cpu::CopyResult::ok)
+                if (!write_target(w.address, output(w)))
                     throw std::runtime_error("scoped_write_failed");
             }
         } catch (...) {
@@ -406,7 +481,7 @@ public:
                 const auto& w = writes[--attempted];
                 if (unchanged(w)) continue;
                 try {
-                    if (memory.write(w.address, snapshot(w)) != cpu::CopyResult::ok)
+                    if (!write_target(w.address, snapshot(w)))
                         restored = false;
                 } catch (...) { restored = false; }
             }

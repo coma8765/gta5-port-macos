@@ -49,6 +49,7 @@ class Renderer {
     gpu::PersistentOrderedReplay replay;
     bool async_gpu;
     bool host_timing{};
+    std::shared_ptr<MenuTrace> menu_trace;
     gpu::FragmentObserver observer;
     Window* window;
     std::filesystem::path shader_requests;
@@ -288,6 +289,7 @@ public:
           store(options.shader_store), preparing(options.prepare_shaders) {
         if (const auto* flag = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING"))
             host_timing = !window && std::string_view(flag) == "1";
+        menu_trace = trace;
         if (trace) observer = [trace](auto seq, auto ordinal, auto offset, auto bytes) {
             trace->fragment(seq, ordinal, offset, bytes);
         };
@@ -331,7 +333,7 @@ public:
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
              initial, async_gpu, input.admitted, window != nullptr,
-             observer && MenuTrace::detail(input.capture.sequence) ? &observer : nullptr, spans.get()},
+             observer && menu_trace->detail(input.capture.sequence) ? &observer : nullptr, spans.get()},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 if (preparing) {
                     if (!pending.empty() && pending.at(ordinal).valid())
@@ -390,10 +392,6 @@ public:
     }
 };
 
-bool sample_frame(gpu::Word sequence) {
-    return sequence == 1 || sequence == 21 || sequence == 962 || sequence == 963;
-}
-
 struct RunTiming {
     std::shared_ptr<WindowCheckpoint> checkpoint;
 #ifdef PS5_ARM_PC_SAMPLE
@@ -402,6 +400,7 @@ struct RunTiming {
 #endif
     Window* window{};
     std::filesystem::path sample_directory;
+    SamplingProfile::Ranges samples;
     std::shared_ptr<MenuTrace> trace;
     uint64_t resume_ns{};
     std::optional<LiveCpuTiming> cpu;
@@ -416,12 +415,12 @@ struct RunTiming {
     void retired(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba, const Result& result) {
         if (checkpoint) checkpoint->retire(timing.sequence);
         if (trace) trace->pixels(timing.sequence, rgba);
-        if (!sample_directory.empty() && sample_frame(timing.sequence)) {
+        if (!sample_directory.empty() && SamplingProfile::includes(samples, timing.sequence)) {
             const auto path = sample_directory / (std::to_string(timing.sequence) + ".rgba");
             gpu::save_capture(path.c_str(), rgba);
         }
         if (gameplay) gameplay->retired(result, *pending_engine, pending_stop, timing, rgba);
-        if (gameplay && timing.sequence >= 1804 && std::getenv("PS5_BENCHMARK_FRAME_DIGEST")) {
+        if (gameplay && gameplay->digest_enabled(timing.sequence) && std::getenv("PS5_BENCHMARK_FRAME_DIGEST")) {
             unsigned char digest[CC_SHA256_DIGEST_LENGTH];
             CC_SHA256(rgba.data(), static_cast<CC_LONG>(rgba.size()), digest);
             constexpr char hex[] = "0123456789abcdef";
@@ -501,8 +500,10 @@ struct RunTiming {
             << R"(,"gpu_split":)" << (t.split ? "true" : "false")
             << R"(,"prefix_encode_us":)" << t.prefix_encode_us
             << R"(,"gpu_overlap_us":)" << t.gpu_overlap_us
-            << R"(,"readback_us":)" << t.readback_us
-            << R"(,"unicorn_us":)" << c.unicorn_us << R"(,"dispatches":)" << c.dispatches
+            << R"(,"readback_us":)" << t.readback_us;
+        if (c.unicorn_us) out << R"(,"unicorn_us":)" << *c.unicorn_us;
+        else out << R"(,"cpu_timing":"upper_only")";
+        out << R"(,"dispatches":)" << c.dispatches
             << R"(,"fast_service_returns":)" << c.fast_service_returns
             << R"(,"capture_us":)" << c.capture_us << R"(,"snapshot_us":)" << c.snapshot_us
             << R"(,"provenance_us":)" << c.provenance_us << R"(,"geometry_us":)" << c.geometry_us
@@ -546,10 +547,13 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     if (requests.empty() && !options.gameplay_directory.empty())
         requests = options.gameplay_directory / "shader-requests";
     std::shared_ptr<MenuTrace> trace;
+    SamplingProfile sampling{};
+    if (!options.menu_trace.empty() || !options.sample_directory.empty())
+        sampling = SamplingProfile::parse(read_validation_profile("sampling.profile"));
     if (!options.menu_trace.empty()) {
         if (mkdir(options.menu_trace.c_str(), 0700) != 0)
             throw std::runtime_error("menu_trace_directory_create_failed");
-        trace = std::make_shared<MenuTrace>(options.menu_trace);
+        trace = std::make_shared<MenuTrace>(options.menu_trace, sampling);
         limits.scalar_trace = [trace](auto seq, auto caller, auto sine, auto x, auto y) {
             trace->math(seq, caller, sine, x, y);
         };
@@ -567,6 +571,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     timing->frame_lag = options.frame_lag;
     timing->worker_optimizations = options.worker_optimizations;
     timing->sample_directory = options.sample_directory;
+    timing->samples = std::move(sampling.samples);
     if (!options.gameplay_directory.empty()) {
         timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks,
                                                             options.benchmark_advance, options.benchmark_record);

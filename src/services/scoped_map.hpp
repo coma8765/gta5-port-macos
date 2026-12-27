@@ -2,9 +2,16 @@
 
 #include "ps5/cpu.hpp"
 #include "services/scoped_direct.hpp"
+#include "services/scoped_vm.hpp"
+#include "services/session_mapping.hpp"
 
 #include <algorithm>
 #include <bit>
+#if PS5_TRACE_SCOPED_MAP
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -15,7 +22,7 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 // One paused engine per session. Callers retain ownership of reservations
 // and physical allocations. Mapped releases must go through release_direct.
 // No aliases, backing replacement, or executable pages.
-class ScopedMap {
+class ScopedMap : public SessionMapping<ScopedMap> {
     friend class ScopedPrt;
     friend struct ScopedFusionStorage;
     // Session-owned direct pages referenced by registered fused programs.
@@ -33,6 +40,11 @@ class ScopedMap {
     std::vector<Mapping> mappings;
     uint64_t used{};
     uint64_t active_budget = budget;
+#if PS5_TRACE_SCOPED_MAP
+    unsigned traced_failures{};
+#endif
+    uint64_t revision = next_mapping_generation();
+    void changed() { revision = next_mapping_generation(); }
 
     static bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
         return n && m && (a <= b ? b - a < n : a - b < m);
@@ -95,10 +107,12 @@ public:
         if (ar.loading()) {
             mappings.swap(staged);
             used = recorded;
+            changed();
         }
     }
 
     static constexpr uint64_t fill_limit = 128ull << 20;
+    uint64_t generation() const { return revision; }
     uint64_t mapped_bytes() const { return used; }
     std::span<const Mapping> query_mappings() const { return mappings; }
 
@@ -149,12 +163,9 @@ public:
                 next.push_back({hi, m.physical + (hi - m.address), m.address + m.size - hi,
                                 m.protection, m.flags, m.type_override});
         }
-        // CPU write implies CPU read. GPU reads do not grant GPU writes.
-        if (protection == 0x12 || protection == 0x13)
-            engine.protect_gpu_readonly(first, end - first);
-        else
-            engine.protect_data(first, end - first, protection == 0x11 ? 4 : 6);
+        DirectView{first, end - first, protection}.protect_shared(engine);
         mappings.swap(next);
+        changed();
         return 0;
     }
 
@@ -193,7 +204,9 @@ public:
     // AnyPS5 7251c7a8 DirectMemory/Export.cpp:195,525 and
     // DirectMemory.cpp:2390. Release all intersecting views before recycling
     // physical pages. The engine can retire one mapping per transaction.
-    uint32_t release_direct(cpu::Engine& engine, ScopedDirect& direct, uint64_t start, uint64_t length) {
+    struct Pin { uint64_t address, size; };
+    uint32_t release_direct(cpu::Engine& engine, ScopedDirect& direct, uint64_t start, uint64_t length,
+                            std::span<const Pin> pins = {}) {
         constexpr uint32_t busy = 0x80020010;
         if (!ScopedDirect::valid_span(start, length)) return invalid;
         if (!overlaps_physical(start, length)) return direct.release(start, length);
@@ -218,6 +231,8 @@ public:
             const auto left = lo - m.physical, right = hi - m.physical;
             first = m.address + left;
             removed = right - left;
+            for (const auto& pin : pins)
+                if (overlaps(first, removed, pin.address, pin.size)) return busy;
             if (left) next.push_back({m.address, m.physical, left, m.protection, m.flags, m.type_override});
             if (right < m.size)
                 next.push_back({m.address + right, hi, m.size - right, m.protection, m.flags, m.type_override});
@@ -227,14 +242,18 @@ public:
             engine.unmap_data(first, removed);
             mappings.swap(next);
             used -= removed;
+            changed();
         });
     }
     // A submitted command extent must belong to one mapping. Engine
     // permissions are independent and must be checked at the time of use.
-    bool owns_virtual(uint64_t address, uint64_t size) const {
-        return size && std::ranges::any_of(mappings, [&](const Mapping& m) {
-            return address >= m.address && size <= m.size && address - m.address <= m.size - size;
-        });
+    std::optional<DirectView> direct_view(uint64_t address, uint64_t size) const {
+        for (const auto& m : mappings) {
+            const bool ordinary = (m.flags == 0x10 || m.flags == 0x400010) && m.type_override == UINT32_MAX;
+            DirectView view{m.address, m.size, m.protection, ordinary};
+            if (view.contains(address, size)) return view;
+        }
+        return std::nullopt;
     }
 
     bool overlaps_virtual(uint64_t start, uint64_t size) const {
@@ -252,41 +271,100 @@ public:
         const auto slot = r.rdi, length = r.rsi, physical = r.r8, alignment = r.r9 ? r.r9 : page;
         const auto prot = uint32_t(r.rdx), flags = uint32_t(r.rcx);
         constexpr uint32_t fixed = 0x10, no_coalesce = 0x400000;
-        // Only expose shared writable data for full CPU and GPU read/write.
+        // A GPU-only mapping grants no guest CPU access. Keep that separate
+        // from shared data, even though both need writable device backing.
+        const bool gpu_only = prot == 0x30;
         const bool shared = (prot & ~0xc1u) == 0x32;
+#if PS5_TRACE_SCOPED_MAP
+        // Never dereference an output slot for diagnostics. A zero address
+        // means the fixed target was unavailable or not yet checked.
+        const auto reject = [&](uint32_t code, const char* reason, uint64_t address = 0) {
+            const auto* option = std::getenv("PS5_TRACE_SCOPED_MAP");
+            if (option && std::string_view(option) == "1" && traced_failures < 16) {
+                ++traced_failures;
+                std::fprintf(stderr,
+                    "SCOPED_MAP_FAILURE reason=%s result=%08x slot=%" PRIx64 " address=%" PRIx64
+                    " physical=%" PRIx64 " size=%" PRIu64 " alignment=%" PRIu64
+                    " prot=%x flags=%x used=%" PRIu64 " budget=%" PRIu64 "\n",
+                    reason, code, slot, address, physical, length, alignment, prot, flags, used, active_budget);
+                if (std::string_view(reason) == "physical_overlap") {
+                    for (const auto& m : mappings) {
+                        if (!overlaps(physical, length, m.physical, m.size)) continue;
+                        const auto start = std::max(physical, m.physical);
+                        const auto end = std::min(physical + length, m.physical + m.size);
+                        std::fprintf(stderr,
+                            "SCOPED_MAP_CONFLICT address=%" PRIx64 " physical=%" PRIx64
+                            " size=%" PRIu64 " intersection_start=%" PRIx64 " intersection_size=%" PRIu64 "\n",
+                            m.address, m.physical, m.size, start, end - start);
+                    }
+                }
+            }
+            return code;
+        };
+#define PS5_MAP_REJECT(code, ...) reject(code, __VA_ARGS__)
+#else
+#define PS5_MAP_REJECT(code, ...) (code)
+#endif
         if ((flags != fixed && flags != (fixed | no_coalesce)) ||
-            (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2 && !shared) ||
+            (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2 && !shared && !gpu_only) ||
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
-            return invalid;
-        if (used > active_budget || length > active_budget - used) return exhausted;
+            return PS5_MAP_REJECT(invalid, "arguments");
+        if (used > active_budget || length > active_budget - used) return PS5_MAP_REJECT(exhausted, "budget");
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
-            return fault;
+            return PS5_MAP_REJECT(fault, "slot_read");
         const auto address = std::bit_cast<uint64_t>(bytes);
-        if (!address || address % alignment || address >= limit || length > limit - address) return invalid;
-        if (overlaps(slot, bytes.size(), address, length)) return fault;
-        if (!reservation_contains(address, length) || !physical_contains(physical, length) ||
-            overlaps_virtual(address, length) || overlaps_physical(physical, length)) return exhausted;
+        if (!address || address % alignment || address >= limit || length > limit - address)
+            return PS5_MAP_REJECT(invalid, "address", address);
+        if (overlaps(slot, bytes.size(), address, length)) return PS5_MAP_REJECT(fault, "slot_overlap", address);
+        if (!reservation_contains(address, length)) return PS5_MAP_REJECT(exhausted, "reservation", address);
+        if (!physical_contains(physical, length)) return PS5_MAP_REJECT(exhausted, "allocation", address);
+        if (overlaps_virtual(address, length)) return PS5_MAP_REJECT(exhausted, "virtual_overlap", address);
+        if (overlaps_physical(physical, length)) return PS5_MAP_REJECT(exhausted, "physical_overlap", address);
 
         // The fixed result is the input pointer. Validate the complete output
         // with an identical write before map(), which has no rollback API.
-        if (memory.write(slot, bytes) != cpu::CopyResult::ok) return fault;
+        if (memory.write(slot, bytes) != cpu::CopyResult::ok) return PS5_MAP_REJECT(fault, "slot_write", address);
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
                 mappings.reserve(std::min<size_t>(active_budget / page, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
-                return exhausted;
+                return PS5_MAP_REJECT(exhausted, "metadata", address);
             }
         }
+#undef PS5_MAP_REJECT
         // Propagate engine failures so the owner discards a failed session.
-        engine.map(address, length, (prot & 2) ? 6 : 4);
-        if (shared) engine.protect_data(address, length, 6);
+        DirectView{address, length, prot}.install(engine);
         mappings.push_back({address, physical, length, prot, flags});
         used += length;
+        changed();
         return 0;
+    }
+};
+
+// One reservation table, physical pool and live view table per paused
+// session. AMM owns a separate window inside the guest reservation arena.
+struct ReservedMemory {
+    ScopedVm vm;
+    ScopedDirect direct;
+    ScopedMap mappings;
+
+    ReservedMemory(bool large, bool extended)
+        : direct(large ? ScopedDirect::large() : ScopedDirect{}),
+          mappings(large ? ScopedMap::large() : ScopedMap(extended)) {}
+
+    uint32_t map(cpu::Engine& engine, const cpu::Registers& args, const auto& amm) {
+        return mappings.map(engine, args,
+            [&](auto at, auto n) { return !amm.overlaps_amm(at, n) && vm.contains(at, n); },
+            [&](auto offset, auto n) { return direct.contains(offset, n); });
+    }
+
+    uint32_t unreserve(uint64_t at, uint64_t size, const auto& amm) {
+        if (amm.overlaps_amm(at, size) || mappings.overlaps_virtual(at, size)) return 0x80020010u;
+        return vm.munmap(at, size);
     }
 };
 }

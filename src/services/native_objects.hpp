@@ -1,4 +1,5 @@
 #pragma once
+#include "loader/native_image.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -66,7 +67,7 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
     check(base && !(base % page) && base <= (1ull << 47) - extent, "invalid_native_object_base");
     check(file.size() <= 16u << 20, "native_object_file_limit");
     const auto m = loader::inspect(file, false);
-    check(m.soname == "libc.prx" && m.elf_type == 0xfe18 && m.module_kind == "elf" &&
+    check(m.soname == "libc.prx" && m.elf_type == 0xfe18 && loader::native_image(m) &&
           m.abi == 0x209 && m.symbol_error.empty() && !m.versioned && !m.compact_relative,
           "unsupported_native_object_module");
 
@@ -91,9 +92,11 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
     std::optional<uint64_t> module, library;
     std::set<uint64_t> unique;
     for (size_t i = 0; i < m.program_headers; ++i) {
-        auto ph = get(32) + i * 56;
+        auto ph = m.elf_offset + get(m.elf_offset + 32) + i * 56;
         if (get(ph, uint32_t{}) != 2) continue;
-        for (auto at = get(ph + 8); at < get(ph + 8) + get(ph + 32); at += 16) {
+        const auto size = get(ph + 32);
+        const auto start = loader::native_backing(m, file, get(ph + 16), size, get(ph + 8), "invalid_native_object_tag");
+        for (auto at = start; at < start + size; at += 16) {
             const auto tag = get(at), value = get(at + 8);
             if (!tag) break;
             switch (tag) {

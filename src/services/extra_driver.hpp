@@ -11,6 +11,12 @@ namespace ps5::services {
 // ps5rs 6122a08e data/stubs/by_library/libSceAgcDriver.txt.
 // AnyPS5 7251c7a8 libSceAgcDriver/{Resource/src/{Lifecycle,Registration},
 // State/src/Status,Unimplemented}.cpp. No output or callback on unavailable paths.
+inline constexpr std::string_view submit_acb = "gSRnr79F8tQ", submit_agr = "AhGvpITrf4M",
+    submit_multi_acbs = "HF3YllT3mXU", submit_multi_dcbs = "6UzEidRZwkg", submit_agr_multi_dcbs = "+T8Xo6LtFJI";
+inline constexpr std::array auxiliary_submit_nids{
+    submit_acb, submit_agr, submit_multi_acbs, submit_multi_dcbs, submit_agr_multi_dcbs};
+inline constexpr uint32_t compute_queue_begin = 0x20, compute_queue_end = 0x59;
+
 inline constexpr std::array<std::string_view, 14> driver_registration_nids{
     "F0Y42t-3e18", // InitResourceRegistration
     "W5z4eZrjEas", // RegisterResource

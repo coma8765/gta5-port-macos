@@ -3,6 +3,9 @@
 #include "scoped_texel.hpp"
 #include "scoped_extra_inputs.hpp"
 #include "scoped_shader_image.hpp"
+#include "scoped_compute_diagnostic.hpp"
+#include <fstream>
+#include <sys/stat.h>
 #include "services/heap.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_map.hpp"
@@ -668,6 +671,7 @@ void protected_compute_image(cpu::Engine& engine) {
           !owned(boundary - 8, 304, false), "shader image segment limits");
     reject_code(boundary - 256); // contiguous GPU-readable segments, neither owns the full span
     reject_code(outside);
+    const auto pristine = bytes;
     check(!shaders.create(engine.memory(), output, meta, program, owned), "image compute creation");
     put(bytes, 16, program);
     put(bytes, 32, meta + 96);
@@ -681,6 +685,145 @@ void protected_compute_image(cpu::Engine& engine) {
     check(verified && verified->record.header == meta && verified->record.code == program &&
           verified->record.type == 0 && verified->sizes.header == 304 && verified->sizes.code == 512,
           "compute shader program proof");
+
+    // Use a generated, already registered program. The diagnostic must not
+    // follow the user pointer or consume any commands after the dispatch.
+    using runtime::live_profile::dump_scoped_compute_isa;
+    gpu::SubmissionCapture submission;
+    submission.origin = gpu::Origin::live;
+    submission.queue_id = submission.sequence = 1;
+    submission.commands = {0x310000, {
+        0xc0037600, 0x207, 8, 8, 1,
+        0xc0027600, 0x20c, pair[1], pair[3],
+        0xc0027600, 0x212, 0x11223344, 0xb98,
+        0xc0027600, 0x240, 0xdeadcafe, 4,
+        0xc0031500, 2, 3, 1, 0x41,
+        0xc0023f00, 0, 0, 0}};
+    const auto original = submission;
+    char path[] = "scoped-isa-XXXXXX";
+    const auto fd = mkstemp(path);
+    check(fd >= 0 && !close(fd) && !unlink(path), "diagnostic path");
+    struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
+    unsigned reads = 0;
+    auto denied_code = [&](uint64_t, uint64_t, bool code) { ++reads; return !code; };
+    check(!dump_scoped_compute_isa(engine,mappings,shaders,slot,submission,denied_code,nullptr) && !reads,
+          "disabled compute diagnostic touched guest");
+    check(!dump_scoped_compute_isa(engine,mappings,shaders,slot,submission,denied_code,path) && reads,
+          "unowned diagnostic program");
+    auto save = [&] { return dump_scoped_compute_isa(engine,mappings,shaders,slot,submission,owned,path); };
+    submission.commands.words[8] ^= 1;
+    check(!save(), "unregistered compute pair");
+    submission = original;
+    submission.commands.words.insert(submission.commands.words.begin(), {0xc0036300,0x50000,0,0x80000000,2});
+    check(!save(), "unowned indirect register table");
+    submission = original;
+    check(!dump_scoped_compute_isa(engine,mappings,shaders,program,submission,owned,path),
+          "diagnostic alias with submit descriptor");
+    // A failed indirect bind occurs before a following direct user-data
+    // write. Its diagnostic must still describe those inline registers.
+    constexpr uint64_t table = 0x33000000;
+    engine.write(slot, std::bit_cast<std::array<uint8_t,8>>(table));
+    check(!mappings.map(engine, {.rdi=slot,.rsi=page,.rdx=0x32,.rcx=0x10,.r8=0},
+        [](uint64_t a, uint64_t n) { return a == table && n == page; },
+        [](uint64_t p, uint64_t n) { return !p && n == page; }), "probe register table map");
+    auto registers = std::array<uint32_t,14>{0x20c,pair[1],0x20d,pair[3],
+        0x207,8,0x208,8,0x209,1,0x212,0x11223344,0x213,0xb98};
+    auto store_registers = [&] {
+        engine.write(table,std::bit_cast<std::array<uint8_t,sizeof(registers)>>(registers));
+    };
+    store_registers();
+    submission.commands.words = {0xc0036300, table, 0, 0x80000000, 7,
+        0xc0047600, 0x240, 0xdeadcafe, 4, 0xabcd, 5, 0xc0031500, 5, 5, 33, 0x41};
+    auto rejection = [&](const auto& registry, auto&& owns, std::string_view reason) {
+        FILE* log = std::tmpfile();
+        check(log, "probe log");
+        const bool saved = dump_scoped_compute_isa(engine,mappings,registry,slot,submission,owns,path,log);
+        std::rewind(log);
+        std::array<char,1600> output_line{};
+        const auto length = std::fread(output_line.data(),1,output_line.size(),log);
+        std::fclose(log);
+        std::string_view line(output_line.data(),length);
+        check(!saved && access(path,F_OK) && length < 1536 && line.find(reason) != line.npos &&
+              line.find("table=33000000/56 mapped=1 gpu_read=1") != line.npos &&
+              line.find("dispatch=5,5,33,00000041 threads=8,8,1") != line.npos &&
+              line.find("user=deadcafe,00000004,0000abcd,00000005") != line.npos &&
+              line.find("isa") == line.npos, "missing compute rejection diagnostic");
+    };
+    rejection(shaders,denied_code,"reason=unowned_shader_code");
+    registers[3] ^= 0x10000;
+    store_registers();
+    rejection(shaders,owned,"reason=absent_program_pair");
+    registers[3] ^= 0x10000;
+    store_registers();
+    auto stale = bytes;
+    stale[80] ^= 1;
+    engine.write(meta,stale);
+    rejection(shaders,owned,"reason=changed_shader_header");
+    engine.write(meta,bytes);
+    auto duplicates = shaders;
+    engine.write(meta + 512,pristine);
+    check(!duplicates.create(engine.memory(),output,meta + 512,program,owned), "duplicate program fixture");
+    rejection(duplicates,owned,"reason=ambiguous_program_pair");
+    check(save() && !unlink(path), "verified indirect compute capture");
+    // A compute program may point its indirect SH packet at the registered
+    // header itself. The private probe must still consult the complete image.
+    constexpr uint64_t nested = table + 512;
+    auto embedded = pristine;
+    put(embedded,32,112ull); // relative displacement to the SH array at +144
+    embedded[92] = 10;
+    const std::array<uint32_t,20> pairs{0x20c,0,0x20d,0x12340000,
+        0x207,8,0x208,8,0x209,1,0x212,0x11223344,0x213,0xb88,0x204,0,0x205,0,0x206,0};
+    std::memcpy(embedded.data()+144,pairs.data(),sizeof(pairs));
+    engine.write(nested,embedded);
+    services::ScopedShader nested_registry;
+    check(!nested_registry.create(engine.memory(),output,nested,program,owned), "embedded SH registration");
+    submission.commands.words[1] = nested + 144;
+    submission.commands.words[4] = 10;
+    check(dump_scoped_compute_isa(engine,mappings,nested_registry,slot,submission,owned,path),
+          "verified embedded compute capture");
+    {
+        std::ifstream file(path);
+        std::string text{std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
+        check(text.find("\nsh 0000020c ") != text.npos &&
+              text.find(" 00000213 00000b88 ") != text.npos, "embedded SH control records");
+    }
+    check(!unlink(path), "remove embedded compute capture");
+    for (uint32_t other : {0xc0039f00u, 0xc0036400u}) {
+        for (bool sh_first : {false, true}) {
+            auto mixed = [&](uint32_t at, uint32_t count, const auto& registry) {
+                auto candidate = submission;
+                constexpr uint32_t sh = 0xc0036300;
+                candidate.commands.words = {sh_first ? sh : other, at, 0, 0x80000000, count,
+                                            sh_first ? other : sh, at, 0, 0x80000000, count};
+                candidate.submit_pc = 0x401000;
+                candidate.commands.address = table + 1024;
+                engine.write(candidate.commands.address,
+                    {reinterpret_cast<const uint8_t*>(candidate.commands.words.data()), candidate.commands.words.size() * 4});
+                runtime::live_profile::capture_scoped_state(engine,mappings,registry,slot,candidate,owned);
+                return candidate.resources;
+            };
+            const auto shared = mixed(table,7,shaders);
+            check(std::ranges::count_if(shared, [](const auto& r) {
+                return r.address == table && r.bytes.size() == sizeof(registers);
+            }) == 1, "standalone register table reused across packet kinds");
+            bool rejected = false;
+            try { mixed(nested + 144,10,nested_registry); }
+            catch (const gpu::Error& e) { rejected = std::string_view(e.reason) == "overlapping_submission_buffers"; }
+            check(rejected, "non-SH packet sharing embedded table");
+        }
+    }
+    submission = original;
+    check(save() && !save() && submission == original, "exclusive immutable diagnostic");
+    struct stat info{};
+    check(!stat(path,&info) && !(info.st_mode & 077) && info.st_size < 4096, "diagnostic permissions");
+    std::ifstream stream(path);
+    std::string text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    check(text.starts_with("SCOPED_COMPUTE_V1\n") &&
+          text.find("dispatch 00000002 00000003 00000001 00000041") != std::string::npos &&
+          text.find("threads 00000008 00000008 00000001") != std::string::npos &&
+          text.find("resources 11223344 00000b98") != std::string::npos && text.find("user deadcafe 00000004 --------") != std::string::npos &&
+          text.find("bytes 00000200 00000200\nisa 00000000") != std::string::npos && text.find("c0023f00") == std::string::npos,
+          "invalid diagnostic content");
 }
 }
 

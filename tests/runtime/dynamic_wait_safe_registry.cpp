@@ -1,4 +1,4 @@
-#include "profile.hpp"
+#include "provider_catalog.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -23,12 +23,12 @@ int main() {
     };
     for (auto [nid, trap] : {std::pair{"nJz16JE1txM", swprintf_trap},
                              std::pair{"FM5NPnLqBc8", wcscpy_trap}}) {
-        if (wide(profile(Through::launch, true, true), nid) != trap ||
-            wide(profile(Through::launch, true, false), nid) ||
-            wide(profile(Through::launch, false, true), nid))
+        if (wide(provider_catalog({Through::launch, true, true}), nid) != trap ||
+            wide(provider_catalog({Through::launch, true, false}), nid) ||
+            wide(provider_catalog({Through::launch, false, true}), nid))
             throw std::runtime_error("wide libc progression registry mismatch");
     }
-    auto live = profile(Through::launch, true, true);
+    auto live = provider_catalog({Through::launch, true, true});
     offer_progression(live);
     for (const auto& candidate : ps5::services::progression_imports) {
         size_t count = 0;
@@ -40,7 +40,7 @@ int main() {
     }
     if (wide(live, "FM5NPnLqBc8") != wcscpy_trap)
         throw std::runtime_error("fallback replaced primary wcscpy");
-    if (find(profile(Through::launch, false)) != 0 ||
-        find(profile(Through::launch, true)) != user_trap + 224)
+    if (find(provider_catalog({Through::launch, false})) != 0 ||
+        find(provider_catalog({Through::launch, true})) != user_trap + 224)
         throw std::runtime_error("wait-safe opt-in registry mismatch");
 }

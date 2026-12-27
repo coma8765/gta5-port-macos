@@ -90,7 +90,7 @@ queue serials have separate logical records. Monotonic times are relative
 to a common epoch. The host watchdog restarts. Real time, external file
 changes and scheduling races remain observable.
 
-When changing the runtime, update the identity in `run_scoped_live` for any
+When changing the runtime, update the identity in `run_live_session` for any
 change to the wire layout, guest ABI, configuration or semantics affecting
 the saved prefix. Give each new mutable provider a checkpoint method and add
 it to the state visitor. Adding an instruction or implementing a previously
@@ -136,6 +136,14 @@ can be used to start an extended run. Supply the option again to restore
 a checkpoint exceeding any default limit. Zero-filled pages still count
 toward the guest memory limit. Allow extra host memory for private copies
 during restore.
+
+A C++ thread launch must complete its parent and child handshake and
+destroy the launch pad before saving (`checkpoint_active_thread_pad`).
+Ordinary worker lifetimes can extend beyond that handshake.
+
+A session with an active explicit NGS2 system workspace cannot be saved
+(`checkpoint_active_ngs2`). The archive does not include rack or voice state.
+Save before system creation or after the module has fully unloaded.
 
 A context or packet allocator callback must return before saving. A save
 requested inside such a callback fails with `checkpoint_pending_agc_growth`.
@@ -197,11 +205,20 @@ uses the newly computed values. Both writes remain pending until the
 display pass succeeds. Nonuniform source textures require a separate
 sampling implementation and fail explicitly.
 
-The indexed renderer matches registered vertex and fragment programs
-before selecting a Metal implementation. Supported masks include 512×512
-and 512×256 images with ten mip levels and a 128×128 palette image with
-eight levels. A valid texture descriptor alone cannot select a shader.
-Unrecognized shader pairs and unsupported effects stop the submission.
+The indexed renderer and realtime shader library share relocated header
+checks and cache prepared register pairs for one immutable submission.
+The indexed renderer verifies both stages against paused memory and
+checks the current stream, matrix, controls, texture and mask on each draw.
+
+The stage cache starts with translations for affine vertices, modulation
+and three masks. The masks use 512×512 and 512×256 images with ten mip
+levels or a 128×128 palette image with eight levels. On a cache miss,
+the decoder accepts a clip-space vertex program with two independent
+indexed fetches and a sampled fragment program with interpolated tint,
+a single clamped texel and a compressed RGBA export. Other instruction
+sequences require additional lowering. A descriptor alone cannot select
+a shader. Unsupported instructions or bindings stop the submission
+before it publishes writes.
 
 Large scoped CPU copies may span adjacent direct mappings. Each operand
 must stay within one reservation and be mapped throughout. The CPU reads

@@ -1,4 +1,6 @@
-#include "scoped_indexed_plan.hpp"
+#include "scoped_queue.hpp"
+
+#include <algorithm>
 #include "scoped_chain_draw.hpp"
 
 using namespace ps5;
@@ -31,15 +33,23 @@ class InterruptedCommit final : public cpu::Engine {
         }
     } proxy;
     cpu::Engine& engine;
+    uint64_t device;
 public:
-    explicit InterruptedCommit(cpu::Engine& engine) : proxy(engine.memory()), engine(engine) {}
+    explicit InterruptedCommit(cpu::Engine& engine, uint64_t device=0)
+        : proxy(engine.memory()), engine(engine), device(device) {}
     unsigned calls() const { return proxy.calls; }
     cpu::GuestMemory& memory() override { return proxy; }
     bool gpu_readable(uint64_t at, uint64_t n) const override { return engine.gpu_readable(at,n); }
     bool gpu_writable(uint64_t at, uint64_t n) const override { return engine.gpu_writable(at,n); }
     void map(uint64_t,uint64_t,unsigned) override { check(false); }
-    void read(uint64_t,std::span<uint8_t>) override { check(false); }
-    void write(uint64_t,std::span<const uint8_t>) override { check(false); }
+    void read(uint64_t at,std::span<uint8_t> bytes) override {
+        check(device && at == device && bytes.size() == 65536);
+        engine.read(at,bytes);
+    }
+    void write(uint64_t at,std::span<const uint8_t> bytes) override {
+        check(device && at == device && bytes.size() == 65536);
+        engine.write(at,bytes);
+    }
     unsigned create(cpu::Registers) override { throw std::runtime_error("unexpected_create"); }
     void set_r11(unsigned,uint64_t) override { check(false); }
     cpu::Exit run(unsigned,uint64_t,std::chrono::steady_clock::time_point,uint64_t) override {
@@ -89,6 +99,7 @@ int main() try {
     w.insert(w.end(), {0xc004105c, 4, 1, 1, 7, 9,
                        0xc0064900, 0x528, 0x40000000, label + 8, 0, 31, 2, 0,
                        0xc0064900, 0x528, 0x42000000, label + 16, 0, 42, 0, 0});
+    for (bool fresh : {false, true}) check(scoped_queue_work(capture, fresh) == ScopedQueueWork::indexed);
     const auto plan = plan_scoped_indexed(capture);
     check(plan.handle == 4 && plan.index == 1 && plan.argument == (9ull << 32 | 7) &&
           plan.draws == offsets && plan.sync.releases == 4 && plan.sync.acquires == 1 &&
@@ -99,6 +110,26 @@ int main() try {
         throw std::runtime_error("indexed_plan_accepted_invalid_stream");
     };
     check(plan.dispatches.empty());
+    {
+        // Set type before the remaining state. The second draw reuses all
+        // four parameters across unrelated shader writes.
+        auto reordered = capture;
+        auto& stream = reordered.commands.words;
+        const auto first = offsets.front(), second = offsets.back() - 10;
+        std::rotate(stream.begin() + first - 10, stream.begin() + first - 3, stream.begin() + first);
+        stream.erase(stream.begin() + second, stream.begin() + offsets.back());
+        check(plan_scoped_indexed(reordered).draws == std::vector<size_t>{first, second});
+        auto short_buffer = reordered;
+        short_buffer.commands.words[first - 1] = 11; // second draw needs indices [6, 12)
+        reject(short_buffer);
+        auto direct = reordered;
+        auto& words = direct.commands.words;
+        words.erase(words.begin() + second, words.begin() + second + 5);
+        words.insert(words.begin() + second, {0xc0042700, 6, 0x800018, 0, 6, 0});
+        check(plan_scoped_indexed(direct).draws == std::vector<size_t>{first, second});
+        words[second + 2] += 2;
+        reject(direct);
+    }
     {
         auto restore = capture;
         auto& b = restore.commands;
@@ -134,6 +165,15 @@ int main() try {
             malformed.commands.words[pos] = 0;
             reject(malformed);
         }
+        auto offscreen = mixed;
+        offscreen.commands.words.resize(2 * prefix.size());
+        const auto stores = plan_scoped_indexed(offscreen);
+        check(!stores.handle && !stores.sync.interrupt && stores.dispatches == checked.dispatches);
+        auto completed = offscreen;
+        completed.commands.words.insert(completed.commands.words.end(), w.end() - 8, w.end());
+        check(plan_scoped_indexed(completed).sync.interrupt);
+        offscreen.commands.words.pop_back();
+        reject(offscreen);
         auto late = capture;
         late.commands.words.insert(late.commands.words.begin() + offsets.front() + 5,
                                    prefix.begin(), prefix.end());
@@ -167,6 +207,7 @@ int main() try {
         bad.commands.words[16] = 0xc0039f00; // missing first SH table
         reject(bad);
     }
+    gpu::SubmissionCapture feedback;
     {
         std::vector<uint32_t> prefix{0xc01e7600, 0xc};
         prefix.resize(32, 0xc0031500);
@@ -203,11 +244,24 @@ int main() try {
             bad.commands.words[pos] = 0;
             reject(bad);
         }
+        auto reordered = mixed;
+        auto& stream = reordered.commands.words;
+        std::rotate(stream.begin() + 37, stream.begin() + 42, stream.begin() + 47);
+        check(scoped_feedback_offsets(reordered) == std::pair<size_t,size_t>{47,dispatch});
         auto duplicate = mixed;
         duplicate.commands.words.insert(duplicate.commands.words.begin() + prefix.size(),
                                          prefix.begin(), prefix.end());
         reject(duplicate);
-        b.words.resize(dispatch + 4);
+        feedback = mixed;
+        feedback.commands.address = base + 0x4000;
+        for (auto start : {pad, prefix.size() + nop})
+            for (auto pos : {14, 20, 28, 31})
+                feedback.commands.words[start + pos] = uint32_t(feedback.commands.address + (start + 1) * 4);
+        b.words.resize(dispatch + 5);
+        const auto offscreen = plan_scoped_indexed(mixed);
+        check(!offscreen.handle && !offscreen.sync.interrupt && offscreen.draws.empty() &&
+              offscreen.offscreen_draw == 47 && offscreen.offscreen_dispatch == dispatch);
+        b.words.pop_back();
         reject(mixed);
     }
     auto mutate = [&](size_t at, uint32_t value) {
@@ -219,7 +273,9 @@ int main() try {
     mutate(20, 0x42000000); // premature interrupt
     mutate(21, pred); // release invalidates predicate
     mutate(nop + 33, 2); // unsatisfied wait
+    mutate(offsets[0] - 9, 2); // renderer supports one instance
     mutate(offsets[0] - 1, 0x400);
+    mutate(offsets[0] + 4, 0x20); // unsupported initiator modifier
     mutate(offsets[0], 0xc0031500); // dispatch
     mutate(offsets[1] + 2, UINT32_MAX); // index overrun
     mutate(call + 9, 0); // missing predicate disable
@@ -261,6 +317,113 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    // Forward a draw result to compute and then to both display draws.
+    // The false conditional jump adds no work. Scratch stores and timestamps
+    // must be interleaved with the callbacks, even without a display.
+    for (bool display : {false, true}) {
+        auto input = feedback;
+        if (!display) input.commands.words.resize(plan_scoped_indexed(input).offscreen_dispatch + 5);
+        check(scoped_queue_work(input, true) == ScopedQueueWork::indexed);
+        const auto ordered = plan_scoped_indexed(input);
+        engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(input.commands.words.data()),
+                                               input.commands.words.size() * 4});
+        ScopedWriteSet journal(*engine, mappings, input, descriptor);
+        std::vector<size_t> executed;
+        std::vector<uint8_t> data(tile);
+        stage_scoped_ordered(ordered, journal, [&] {
+            check(display && executed.size() == 2);
+            return uint64_t{11};
+        }, [&](size_t offset) {
+            executed.push_back(offset);
+            if (offset == ordered.offscreen_draw) {
+                check(journal.size() == 0);
+                journal.stage_dense_image(image, block);
+            } else if (offset == ordered.offscreen_dispatch) {
+                check(journal.size() == 3);
+                journal.read_ordered_image(image, data);
+                check(std::ranges::equal(data, block));
+                data.back() ^= 1;
+                journal.stage_dense_image(image + tile, data);
+            } else {
+                check(journal.size() == 7);
+                journal.read_ordered_image(image + tile, data);
+                check(data.front() == 0xa5 && data.back() == 0xa4);
+            }
+        });
+        std::vector<size_t> wanted{ordered.offscreen_draw, ordered.offscreen_dispatch};
+        wanted.insert(wanted.end(), ordered.draws.begin(), ordered.draws.end());
+        check(executed == wanted && journal.size() == (display ? 9 : 4) && snapshot() == expected);
+        engine->read(image + tile, data);
+        check(data.back() == 0);
+        if (!display) {
+            journal.commit();
+            engine->read(image + tile, data);
+            check(data.back() == 0xa4);
+            engine->write(image, std::vector<uint8_t>(tile * 2));
+        }
+    }
+    {
+        auto malformed = plan;
+        auto stage = [&] {
+            ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+            stage_scoped_ordered(malformed, journal, [] { return uint64_t{10}; }, [](size_t) {});
+        };
+        malformed.draws.push_back(offsets.back());
+        fails("invalid_scoped_operation_order", stage);
+        malformed = plan;
+        malformed.effects.back().kind = SyncStep::blank_flip;
+        fails("unsupported_scoped_operation", stage);
+    }
+    // A GPU-only tile can participate in a mixed submission without ever
+    // becoming visible to CPU services. Include the final padding byte.
+    {
+        constexpr uint64_t device=base+extent+2*tile;
+        engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(device));
+        check(!mappings.map(*engine,{.rdi=slot,.rsi=tile,.rdx=0x30,.rcx=0x10,.r8=extent+2*tile},all,all));
+        std::vector<uint8_t> prior(tile,0x58), actual(tile);
+        engine->write(device,prior);
+        auto denied=[&] {
+            check(engine->memory().read(device,actual)==cpu::CopyResult::protected_access);
+            check(engine->memory().write(device,block)==cpu::CopyResult::protected_access);
+        };
+        denied();
+        ScopedWriteSet stale(*engine,mappings,capture,descriptor);
+        stale.stage(label,block.first(8));
+        check(std::ranges::equal(stale.capture_chain_surface(device,tile),prior));
+        stale.stage_owned_chain_surface(device,std::vector<uint8_t>(tile,0x37));
+        engine->write(device+tile-1,std::array<uint8_t,1>{0x21});
+        prior.back()=0x21;
+        fails("stale_scoped_write_target",[&]{ stale.commit(); });
+        engine->read(device,actual);
+        check(actual==prior);
+        InterruptedCommit interrupted(*engine,device);
+        ScopedWriteSet mixed(interrupted,mappings,capture,descriptor);
+        mixed.stage_chain_surface(device,block);
+        mixed.stage(label,block.first(8));
+        mixed.stage_chain_surface(image,block);
+        fails("scoped_write_failed",[&]{ mixed.commit(); });
+        engine->read(device,actual);
+        check(interrupted.calls()==6 && actual==prior);
+        engine->read(image,actual);
+        check(std::ranges::all_of(actual,[](auto x){ return x==0; }));
+        ScopedWriteSet journal(*engine,mappings,capture,descriptor);
+        journal.read_wave_range(device,actual,true);
+        check(actual==prior);
+        journal.stage_strided_fill(device,tile/256,256,block.first(4));
+        journal.commit();
+        engine->read(device,actual);
+        for (size_t i=0;i<tile;++i) check(actual[i]==(i%256<4 ? block[0] : prior[i]));
+        denied();
+        ScopedWriteSet alias(*engine,mappings,capture,descriptor);
+        alias.read_wave_range(device,actual,false);
+        fails("scoped_write_input_alias",[&]{ alias.stage(device,block.first(4)); });
+        ScopedWriteSet revoked(*engine,mappings,capture,descriptor);
+        revoked.stage_chain_surface(device,block);
+        engine->protect_data(device,tile,4);
+        fails("invalid_scoped_write_target",[&]{ revoked.commit(); });
+        engine->protect_gpu_only(device,tile);
+        denied();
+    }
     // A verified zero base may avoid materializing the first triangle.
     // A full transparent overwrite cancels it, a partial clear must not.
     for (unsigned mode = 0; mode < 5; ++mode) {
@@ -582,7 +745,7 @@ int main() try {
     }
     {
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);
-        stage_scoped_indexed_sync(plan, journal, [] { return uint64_t{10}; });
+        stage_scoped_ordered(plan, journal, [] { return uint64_t{10}; }, [](size_t) {});
         journal.stage_attachment(image, block);
         std::vector<uint8_t> prior(tile);
         engine->read(image, prior);
@@ -595,7 +758,7 @@ int main() try {
     }
     ScopedWriteSet writes(*engine, mappings, capture, descriptor);
     unsigned samples = 0;
-    stage_scoped_indexed_sync(plan, writes, [&] { return uint64_t{55} + samples++; });
+    stage_scoped_ordered(plan, writes, [&] { return uint64_t{55} + samples++; }, [](size_t) {});
     check(writes.size() == 5 && samples == 1 && snapshot() == expected);
     writes.stage_attachment(image, pixels);
     writes.commit();

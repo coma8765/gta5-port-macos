@@ -7,11 +7,13 @@
 #include "macos/pad_channel.hpp"
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 
 using namespace ps5::runtime;
 
@@ -329,8 +331,8 @@ static void post_join_timing() {
 void primary_fex_defaults() {
     using Env = std::map<std::string, std::string>;
     const Env primary{{"PS5_FEX_PRIMARY", "1"}, {"PS5_FEX_CONTINUOUS", "1"}};
-    const live_profile::GpuLaunch jit{.fexcore = true};
-    auto run = [](const live_profile::GpuLaunch& launch, Env env) {
+    const live_profile::CpuPlan jit{.backend = Backend::fex};
+    auto run = [](const live_profile::CpuPlan& launch, Env env) {
         auto get = [&](const char* name) -> const char* {
             auto it = env.find(name);
             return it == env.end() ? nullptr : it->second.c_str();
@@ -340,7 +342,7 @@ void primary_fex_defaults() {
             throw std::logic_error("attempted to overwrite an explicit FEX setting");
         return env;
     };
-    if (run({}, primary) != primary || run({.fexcore = true, .fexcore_aot = true}, primary) != primary ||
+    if (run({}, primary) != primary || run({.backend = Backend::fex_aot}, primary) != primary ||
         !run(jit, {}).empty())
         throw std::logic_error("changed reference or AOT defaults");
     for (const auto& [name, value] : Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "0"},
@@ -356,7 +358,7 @@ void primary_fex_defaults() {
         expected[std::string("PS5_FEX_") + feature] = "1";
     if (run(jit, primary) != expected) throw std::logic_error("unexpected primary FEX feature set");
     auto automatic = jit;
-    automatic.automatic_fex = true;
+    automatic.primary_defaults = true;
     if (run(automatic, {}) != expected || run(automatic, expected) != expected ||
         run(automatic, {{"PS5_FEX_PRIMARY", "1"}}) != expected ||
         run(automatic, {{"PS5_FEX_CONTINUOUS", "1"}}) != expected)
@@ -376,6 +378,14 @@ void primary_fex_defaults() {
     if (live_profile::configure_primary_fex(automatic, [](const char*) -> const char* { return nullptr; },
                                             [](const char*) { return false; }))
         throw std::logic_error("ignored automatic FEX setter failure");
+    auto native = automatic;
+    native.native_first = true;
+    const char* key = "PS5_EXPERIMENT_ARM_NATIVE";
+    if (run(native, {}).at(key) != "1" || run(native, {{key, "0"}}).at(key) != "0")
+        throw std::logic_error("generated dispatcher selection");
+    for (auto name : {"PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS", "PS5_FEX_PRIMARY_DEFAULTS"})
+        if (run(native, {{name, "0"}}).contains(key))
+            throw std::logic_error("native dispatch ignored primary opt-out");
     auto preset = primary;
     preset["PS5_FEX_GOAL30"] = "1";
     auto enabled = expected;
@@ -385,7 +395,7 @@ void primary_fex_defaults() {
                                     "ADJACENT", "COLD_UNALIGNED", "VECTOR_PROOFS", "INLINE_DIVSS"};
     for (auto option : options) enabled[std::string("PS5_FEX_") + option] = "1";
     if (run(jit, preset) != enabled || run(jit, enabled) != enabled ||
-        run({}, preset) != preset || run({.fexcore = true, .fexcore_aot = true}, preset) != preset)
+        run({}, preset) != preset || run({.backend = Backend::fex_aot}, preset) != preset)
         throw std::logic_error("unexpected Goal30 preset");
     for (auto value : {"0", "", "true"}) {
         auto off = primary, unchanged = expected;
@@ -425,7 +435,73 @@ void primary_fex_defaults() {
         throw std::logic_error("overrode individual FEX opt-out");
 }
 
+void backend_requirements() {
+    using namespace live_profile;
+    const CpuCapabilities full{.fex = true, .checked = true, .automatic = true};
+    const CpuCapabilities unchecked{.fex = true};
+    const auto scoped = scoped_requirements(false);
+    const auto checkpoint = scoped_requirements(true);
+    auto expect = [](CpuRequest request, CpuCapabilities caps, CpuRequirements needs,
+                     Backend expected, bool primary = false) {
+        const auto plan = select_cpu(request, caps, needs);
+        if (plan.backend != expected || plan.primary_defaults != primary)
+            throw std::logic_error("incorrect CPU selection for session requirements");
+    };
+    auto reject = [](CpuRequest request, CpuCapabilities caps, CpuRequirements needs) {
+        try {
+            select_cpu(request, caps, needs);
+        } catch (const std::invalid_argument& error) {
+            if (*error.what()) return;
+        }
+        throw std::logic_error("missing incompatible CPU diagnostic");
+    };
+    expect(CpuRequest::automatic, {}, {}, Backend::batches);
+    expect(CpuRequest::automatic, {}, scoped, Backend::unicorn);
+    expect(CpuRequest::automatic, full, scoped, Backend::fex, true);
+    expect(CpuRequest::unicorn, full, scoped, Backend::unicorn);
+    expect(CpuRequest::batches, full, scoped, Backend::batches);
+    expect(CpuRequest::native_blocks, full, scoped, Backend::native_blocks);
+    expect(CpuRequest::fex, full, scoped, Backend::fex, true);
+    expect(CpuRequest::fex, unchecked, {}, Backend::fex);
+    expect(CpuRequest::fex_aot, unchecked, {}, Backend::fex_aot);
+    reject(CpuRequest::fex, {}, {});
+    reject(CpuRequest::fex_aot, {}, {});
+    reject(CpuRequest::fex, unchecked, scoped);
+    reject(CpuRequest::fex_aot, full, scoped);
+    reject(CpuRequest::rosetta, full, scoped);
+    auto generated = full;
+    generated.generated_arm = true;
+    if (!select_cpu(CpuRequest::automatic, generated, {}).native_first ||
+        !select_cpu(CpuRequest::automatic, generated, scoped).native_first ||
+        !select_cpu(CpuRequest::fex, generated, scoped).native_first ||
+        select_cpu(CpuRequest::automatic, generated, checkpoint).native_first ||
+        select_cpu(CpuRequest::automatic, full, scoped).native_first)
+        throw std::logic_error("generated code requires a checked non-checkpoint plan");
+    for (auto request : {CpuRequest::fex, CpuRequest::fex_aot, CpuRequest::native_blocks,
+                         CpuRequest::unicorn, CpuRequest::rosetta})
+        if (select_cpu(request, generated, {}).native_first)
+            throw std::logic_error("automatic generation overrode explicit selector");
+    for (const char* key : {"PS5_FEX_N0", "PS5_FEX_TRAIN_EDGES", "PS5_FEX_COVERAGE",
+                            "PS5_FEX_EXPERIMENT_INVERT", "PS5_EXPERIMENT_ARM_NATIVE"}) {
+        auto caps = cpu_capabilities([&](std::string_view name) -> const char* {
+            return name == key ? "1" : nullptr;
+        });
+        if (caps.generated_arm)
+            throw std::logic_error("automatic native dispatch conflicts with explicit mode");
+    }
+    auto conflict = full;
+    conflict.primary_compatible = false;
+    expect(CpuRequest::automatic, conflict, scoped, Backend::unicorn);
+    reject(CpuRequest::fex, conflict, scoped);
+    for (auto request : {CpuRequest::automatic, CpuRequest::unicorn, CpuRequest::plain})
+        expect(request, full, checkpoint, Backend::unicorn);
+    for (auto request : {CpuRequest::batches, CpuRequest::native_blocks, CpuRequest::rosetta,
+                         CpuRequest::fex, CpuRequest::fex_aot})
+        reject(request, full, checkpoint);
+}
+
 void cpu_gpu_selection() {
+    const live_profile::CpuCapabilities full{.fex = true, .checked = true, .automatic = true};
     char bin[] = "ps5_live", image[] = "image", mode[] = "--execute-launch";
     char rosetta[] = "--experimental-rosetta", native[] = "--experimental-arm64-batching";
     char off[] = "--unset-experimental-arm64-batching", blocks[] = "--experimental-native-blocks";
@@ -434,8 +510,8 @@ void cpu_gpu_selection() {
         char* plain[]{bin, image, action, nullptr};
         int argc = 3;
         const auto launch = live_profile::select_launch(argc, plain, "/local/build");
-        if (launch.fexcore || launch.fexcore_aot || launch.arm64_batches != (action == mode) || launch.rosetta ||
-            launch.native_blocks != (action == mode) || argc != 3)
+        if (launch.cpu.backend != (action == mode ? Backend::native_blocks : Backend::unicorn) ||
+            launch.cpu.primary_defaults || argc != 3)
             throw std::logic_error("incorrect CPU default");
     }
     auto absent = [](const char*) -> const char* { return nullptr; };
@@ -453,10 +529,10 @@ void cpu_gpu_selection() {
             if (action == prepare && protocol) continue;
             char* args[]{bin, image, action, protocol, nullptr};
             int argc = protocol ? 4 : 3;
-            const auto launch = live_profile::select_launch(argc, args, "/local/build", true);
-            if (launch.fexcore != (action == mode) || launch.automatic_fex != launch.fexcore ||
-                launch.realtime != (action == mode && !protocol) || launch.fexcore_aot ||
-                launch.arm64_batches || launch.native_blocks || launch.rosetta ||
+            const auto launch = live_profile::select_launch(argc, args, "/local/build", full);
+            if (launch.cpu.backend != (action == mode ? Backend::fex : Backend::unicorn) ||
+                launch.cpu.primary_defaults != (action == mode) ||
+                launch.realtime != (action == mode && !protocol) ||
                 argc != (protocol ? 4 : 3) || args[3] != protocol || args[argc])
                 throw std::logic_error("automatic FEX changed the launch protocol");
         }
@@ -476,14 +552,18 @@ void cpu_gpu_selection() {
     char legacy[] = "--legacy-gpu-support";
     char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
     auto check = [&](int count, char* first, char* second, bool realtime, bool old, bool automatic) {
-        for (char* cpu : {rosetta, native, off, blocks, fex, aot, unicorn}) {
+        auto caps = full;
+        caps.automatic = automatic;
+        const std::pair<char*, Backend> selectors[]{
+            {rosetta, Backend::rosetta}, {native, Backend::batches}, {off, Backend::unicorn},
+            {blocks, Backend::native_blocks}, {fex, Backend::fex}, {aot, Backend::fex_aot},
+            {unicorn, realtime ? Backend::native_blocks : Backend::batches},
+        };
+        for (auto [cpu, expected] : selectors) {
             char* args[]{bin, image, mode, cpu, first, second, nullptr};
             auto argc = count;
-            const auto launch = live_profile::select_launch(argc, args, "/local/build", automatic);
-            if (launch.fexcore != (cpu == fex || cpu == aot) || launch.fexcore_aot != (cpu == aot) ||
-                launch.rosetta != (cpu == rosetta) ||
-                launch.automatic_fex || launch.arm64_batches != (cpu == native || cpu == blocks || cpu == unicorn) ||
-                launch.native_blocks != (cpu == blocks || (cpu == unicorn && realtime)) ||
+            const auto launch = live_profile::select_launch(argc, args, "/local/build", caps);
+            if (launch.cpu.backend != expected || launch.cpu.primary_defaults ||
                 launch.realtime != realtime || launch.legacy != old ||
                 argc != count - 1 || args[argc] || args[3] != first ||
                 (first == library && (launch.first_option != 5 || launch.library != dir)))
@@ -555,11 +635,11 @@ void gameplay_policies() {
     RealtimeGameplay session;
     RealtimeFrameTiming frame{};
     const std::array<uint8_t, 4> logo{255, 0, 42, 255}, black{0, 0, 0, 255};
-    for (auto seq : {1, 962, 963, 964, 5000}) {
+    for (auto seq : {1, 6, 8, 9, 5000}) {
         frame.sequence = seq;
         const auto& pixels = seq == 1 || seq == 5000 ? logo : black;
         if (session.observe(frame, pixels, []() -> std::string { throw std::logic_error("unexpected hash"); }) ||
-            session.nonblack_pixels != size_t(pixels[0] != 0) || !neutral(session.sample_pad()) || session.finish)
+            session.digest_enabled(seq) || session.nonblack_pixels != size_t(pixels[0] != 0) || !neutral(session.sample_pad()) || session.finish)
             throw std::logic_error("normal play reacted to a logo, black intro or late menu");
     }
 
@@ -600,23 +680,44 @@ void gameplay_policies() {
     if (!neutral(controlled.sample_pad()) || !neutral(RealtimeGameplay{}.sample_pad()))
         throw std::logic_error("input survived cancellation or restart");
 
-    constexpr std::string_view intros[]{
-        "e62226092c9a57e85584300ef312ba34a98ab5fcc7a22cf7beb51563b93e1f9a",
-        "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2"};
-    constexpr std::string_view menus[]{
-        "e7b5410b7f7c214510f4e9a35c007c8e3427ecc67e138af3841cc97d17c5ec40",
-        "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad"};
-    constexpr size_t menu_pixels[]{4245138, 4233724};
-    frame.queue = 1;
-    frame.display_ticket = 482;
+    const std::string header = "gameplay-v1 6 8 3 2 11 16 left\n";
+    const std::string one = "pair 8 " + std::string(64, 'a') + " " + std::string(64, 'b') + "\n";
+    const std::string two = "pair 9 " + std::string(64, 'c') + " " + std::string(64, 'd') + "\n";
+    const auto profile = GameplayProfile::parse(header + one + two);
+    const auto reject = [](auto parse, std::string_view text) {
+        try { parse(text); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "invalid_validation_profile") return;
+            throw;
+        }
+        throw std::logic_error("invalid validation profile accepted");
+    };
+    for (auto text : {header, header + one + one, header + one + "junk", header + one.substr(1),
+            header + "pair 2 x y\n", "gameplay-v1 8 7 1 1 2 16 left\n" + one,
+            "gameplay-v1 6 8 -1 1 2 16 left\n" + one, "gameplay-v1 6 8 1 0 2 16 bad\n" + one,
+            "gameplay-v1 6 4294967296 1 0 2 16 cross\n" + one, std::string(8193, 'x')})
+        reject(GameplayProfile::parse, text);
+    const std::string sampling = "sampling-v1\n1 9 4 32\nsample 3 4\ndetail 2 3\npixels 4 7\n";
+    const auto parsed = SamplingProfile::parse(sampling);
+    if (SamplingProfile::includes(parsed.samples, 2) || !SamplingProfile::includes(parsed.samples, 3) ||
+        !SamplingProfile::includes(parsed.samples, 4) || SamplingProfile::includes(parsed.samples, 5))
+        throw std::logic_error("sample bounds");
+    for (const char* suffix : {"sample 4 5\n", "detail 4 999\n", "pixels 11 8\n", "other 9 10\n"})
+        reject(SamplingProfile::parse, sampling + suffix);
+    frame.queue = 3;
+    frame.slot = 2;
+    frame.display_ticket = 11;
     for (auto [device, advance, record] : {std::tuple{0, false, false}, {1, true, false}, {0, true, true}}) {
-        AnimalWellBenchmark script(advance, record);
-        frame.sequence = 962;
-        auto intro = [&] { return intros[device]; };
+        GameplayBenchmark script(profile, advance, record);
+        if (script.digest_enabled(15) || !script.digest_enabled(16) ||
+            !script.can_defer(7, false) || script.can_defer(8, false))
+            throw std::logic_error("wrong digest or deferral range");
+        frame.sequence = 6;
+        auto intro = [&] { return profile.pairs[device].intro; };
         if (script.observe(frame, 1, intro)) throw std::logic_error("captured intro");
         if (!script.intro(frame) || script.observe(frame, 1, intro, true) != !advance)
             throw std::logic_error("wrong compact intro policy");
-        frame.sequence = 963;
+        frame.sequence = 8;
         if (script.intro(frame)) throw std::logic_error("menu classified as intro");
         try {
             script.observe(frame, 0, intro);
@@ -625,20 +726,20 @@ void gameplay_policies() {
             if (std::string_view(e.what()) != "realtime_expected_menu_black") throw;
         }
         try {
-            script.captured(frame, menu_pixels[device], menus[1 - device]);
+            script.captured(frame, profile.pairs[device].pixels, profile.pairs[1 - device].checkpoint);
             throw std::logic_error("mixed device references");
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != "realtime_menu_did_not_match") throw;
         }
         try {
-            script.captured(frame, menu_pixels[1 - device], menus[device]);
+            script.captured(frame, profile.pairs[1 - device].pixels, profile.pairs[device].checkpoint);
             throw std::logic_error("wrong menu pixel count accepted");
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != "realtime_menu_did_not_match") throw;
         }
-        if (!script.observe(frame, menu_pixels[device], intro) || script.allow_compact() ||
-            script.captured(frame, menu_pixels[device], menus[device]) != StepControl::cross || !script.allow_compact())
-            throw std::logic_error("verified menu did not trigger Cross");
+        if (!script.observe(frame, profile.pairs[device].pixels, intro) || script.allow_compact() ||
+            script.captured(frame, profile.pairs[device].pixels, profile.pairs[device].checkpoint) != StepControl::left || !script.allow_compact())
+            throw std::logic_error("verified checkpoint did not trigger configured input");
         frame.sequence++;
         if (script.observe(frame, 1, intro) != (!advance || record) ||
             script.captured(frame, 1, {}) != (advance ? std::optional{StepControl::advance} : std::nullopt))
@@ -646,9 +747,36 @@ void gameplay_policies() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    using namespace ps5::runtime::live_profile;
+    if (argc == 3) {
+        const auto read = [](const char* path) {
+            std::ifstream file(path, std::ios::binary);
+            if (!file) throw std::runtime_error("missing staged fixture");
+            return std::string(std::istreambuf_iterator<char>(file), {});
+        };
+        const auto profile = GameplayProfile::parse(read(argv[1]));
+        const auto sampling = SamplingProfile::parse(read(argv[2]));
+        if (!SamplingProfile::includes(sampling.samples, profile.intro) ||
+            !SamplingProfile::includes(sampling.samples, profile.checkpoint))
+            throw std::logic_error("missing checkpoint sample");
+        for (const auto& pair : profile.pairs) {
+            RealtimeFrameTiming frame{};
+            frame.sequence = profile.intro;
+            GameplayBenchmark benchmark(profile, false, false);
+            benchmark.observe(frame, 1, [&] { return pair.intro; });
+            frame.sequence = profile.checkpoint;
+            frame.queue = profile.queue;
+            frame.slot = profile.slot;
+            frame.display_ticket = profile.ticket;
+            if (benchmark.captured(frame, pair.pixels, pair.checkpoint) != profile.action)
+                throw std::logic_error("fixture action mismatch");
+        }
+        return 0;
+    }
     gameplay_policies();
     gpu_selection();
+    backend_requirements();
     cpu_gpu_selection();
     primary_fex_defaults();
     clockless_launch_limits();

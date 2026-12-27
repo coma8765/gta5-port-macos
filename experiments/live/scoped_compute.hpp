@@ -12,6 +12,25 @@ inline std::span<const uint8_t> scoped_input(const gpu::SubmissionCapture& captu
     throw std::runtime_error("missing_scoped_compute_range");
 }
 
+// Only indirect SH tables may be subranges of registered shader headers.
+// Keep descriptor, scalar and program reads exact.
+inline std::span<const uint8_t> scoped_chain_table(const gpu::SubmissionCapture& capture,
+                                                   uint64_t address, size_t bytes) {
+    std::span<const uint8_t> found;
+    if (address && !(address % 4) && bytes && !(bytes % 8) && bytes <= UINT64_MAX - address) {
+        for (const auto& r : capture.resources) {
+            if (address < r.address || address - r.address >= r.bytes.size()) continue;
+            const auto offset = address - r.address;
+            if (!found.empty() || bytes > r.bytes.size() - offset ||
+                ((offset || bytes != r.bytes.size()) && !scoped_shader_table(r, address, bytes)))
+                throw std::runtime_error("missing_scoped_compute_range");
+            found = std::span(r.bytes).subspan(offset, bytes);
+        }
+    }
+    if (found.empty()) throw std::runtime_error("missing_scoped_compute_range");
+    return found;
+}
+
 template<size_t N>
 std::array<uint32_t,N> scoped_input_words(const gpu::SubmissionCapture& capture, uint64_t address) {
     std::array<uint32_t,N> data{};

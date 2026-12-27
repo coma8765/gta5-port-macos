@@ -1,4 +1,4 @@
-#include "scoped_indexed_draw.hpp"
+#include "scoped_indexed_shader.hpp"
 
 #include <iostream>
 #include <string>
@@ -131,6 +131,89 @@ struct Fixture {
     }
 };
 
+void prepared_draws() {
+    Fixture f;
+    // llvm-mc -triple=amdgcn -mcpu=gfx1030, tests/gpu/indexed_vertex.s
+    // with table entry 1, and tests/gpu/interpolation.s with M0 in S16.
+    const Words vertex{
+        0x93ebff03, 0x80008, 0x8f6a8c6b, 0x8700ff03, 0xff, 0x887c6a00,
+        0xbf900009, 0x81ea6bc0, 0x90fe6ac1, 0xf8000941, 0, 0x81ea00c0, 0xbf8cff0f, 0x90fe6ac1,
+        0xf4080406, 0xfa000010, 0xbf8cc07f, 0xe0342018, 0x80040605, 0xe0382000, 0x80040805,
+        0x7e040280, 0x7e0602f2, 0xbf8c3f70, 0xf80008cf, 0x03020706, 0xf800023f, 0x0b0a0908,
+        0xf800020f, 0x03030303, 0xbf810000};
+    const Words pixel{
+        0xbfa00001, 0xbefc0310, 0xbeea047e, 0xbefe0a7e,
+        0xc8200400, 0xc8240500, 0xc8300200, 0xc8280000, 0xc8250501, 0xc8210401,
+        0xf0800f08, 0x00400408, 0xc82c0100, 0xc8000300, 0xc8290001, 0xc8310201,
+        0xc82d0101, 0xc8010301, 0xbf8c3f70, 0x1008090a, 0x100a1705, 0x100c1906,
+        0x100e0f00, 0x5e120f06, 0x5e100b04, 0xbefe046a, 0xf8001c0f, 0x00000908, 0xbf810000};
+    auto install = [&](Word header, Word code, size_t offset, const Words& words) {
+        auto& b = f.bytes(code);
+        b.resize(offset + words.size()*4);
+        std::memcpy(b.data()+offset, words.data(), words.size()*4);
+        f.put(header, 17, b.size());
+    };
+    install(vs_header, vs_code, 256, vertex);
+    install(ps_header, ps_code, 0, pixel);
+    auto draws = f.bind();
+    unsigned resolutions = 0;
+    auto resolve = [&](Word reg, Word low, Word high) {
+        ++resolutions;
+        const auto& stage = reg == 0xc8 ? draws.front().vertex : draws.front().fragment;
+        check(!high && stage.entry == (low << 8));
+        return stage;
+    };
+    IndexedShaderLibrary cache;
+    for (const auto& d : draws) {
+        const auto input = cache.prepare(d, resolve);
+        check(input.clip_space && input.variant == gpu::IndexedVariant::interpolated);
+        check(input.vertices.data() == d.vertices.data());
+    }
+    check(resolutions == 2);
+    auto invalid = draws.back();
+    invalid.texture = {};
+    try {
+        (void)cache.prepare(invalid, resolve);
+        check(false);
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "invalid_indexed_texture_binding");
+    }
+    check(resolutions == 2);
+    invalid.texture = draws.back().texture;
+    invalid.stream_id = 0;
+    try {
+        (void)cache.prepare(invalid, resolve);
+        check(false);
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "mismatched_indexed_vertex_stream");
+    }
+    auto reordered = vertex;
+    std::swap_ranges(reordered.begin()+17, reordered.begin()+19, reordered.begin()+19);
+    reordered[23] = 0xbf8c0000;
+    check(gpu::decode_indexed_vertex(reordered) == 1);
+    auto bad = [&](Word address, size_t pc, std::string_view stage, std::string_view reason) {
+        auto broken = f;
+        broken.put(address, pc + (address == vs_code ? 64 : 0), 0xffffffff);
+        const auto code = broken.bind();
+        IndexedShaderLibrary cold;
+        unsigned attempts = 0;
+        for (int retry = 0; retry < 2; ++retry) {
+            try {
+                (void)cold.prepare(code.front(), [&](Word slot, Word, Word) {
+                    ++attempts;
+                    return slot == 0xc8 ? code.front().vertex : code.front().fragment;
+                });
+                check(false);
+            } catch (const gpu::Error& e) {
+                check(e.stage && e.stage == stage && e.offset == pc && e.reason == reason);
+            }
+        }
+        check(attempts == 4);
+    };
+    bad(vs_code, 17, "vertex", "unsupported_indexed_vertex_fetch");
+    bad(ps_code, 19, "fragment", "unsupported_interpolation_math");
+}
+
 void reject(auto mutate, std::string_view expected = "unsupported_scoped_indexed_draw",
             int line = __builtin_LINE()) {
     Fixture f;
@@ -179,6 +262,20 @@ void test_mask_draw(Mask kind) {
     check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() == kind.bytes);
     check(std::ranges::equal(d.fragment_uniform, f.bytes(mask_controls)));
     check(std::ranges::equal(d.coverage, f.bytes(coverage)));
+    if (kind.bytes == gpu::scoped_small_mip_bytes) {
+        OffscreenBindings pass{};
+        pass.sh = {{12, mip_texture >> 8}, {13, 0xc8200000}};
+        auto& resource = f.capture.resources.back();
+        check(resource.address == mip_texture);
+        resource.address += 65536;
+        resource.bytes.resize(65536);
+        const auto bound = scoped_indexed_draws(f.capture, handle, slot, target, width, height,
+                                                 nullptr, {}, &pass);
+        check(pass.sampled.size() == kind.bytes && bound.back().texture.data() == pass.sampled.data());
+        std::fill_n(pass.sampled.begin(), 65536, 0xab);
+        check(bound.back().texture[65535] == 0xab &&
+              std::ranges::equal(bound.back().texture.subspan(65536), resource.bytes));
+    }
     // A valid descriptor for the other shape must not select this uniform.
     reject([&](Fixture& x) {
         const auto at = bind_mask_inputs(x, kind);
@@ -201,6 +298,7 @@ void test_mask_draw(Mask kind) {
 }
 
 int main() try {
+    prepared_draws();
     test_mask_draw({0x007fc07f, 0x90990f2e, 0x700090, 4, gpu::scoped_mip_bytes});
     test_mask_draw({0x003fc07f, 0x90990f2e, 0x700090, 6, gpu::scoped_rect_mip_bytes});
     test_mask_draw({0x001fc01f, 0x90970f2e, 0x700070, 9, gpu::scoped_small_mip_bytes});
@@ -234,6 +332,16 @@ int main() try {
     const auto& b = draws[1];
     check(a.offset == f.first && b.offset == f.second);
     check(a.indices == Words{0,2,1,1,2,3} && b.indices == Words{2,1,0});
+    {
+        Fixture reordered;
+        auto& w = reordered.capture.commands.words;
+        std::rotate(w.begin()+f.first-10, w.begin()+f.first-3, w.begin()+f.first);
+        w.erase(w.begin()+f.second, w.begin()+f.second+5);
+        w.insert(w.begin()+f.second, {0xc0042700,3,indices+7*4,0,3,0});
+        const auto bound = reordered.bind();
+        check(bound.size() == 2 && bound[0].indices == a.indices && bound[1].indices == b.indices);
+        check(std::ranges::equal(bound[1].vertices, b.vertices));
+    }
     check(a.vertices.size() == 160 && a.vertices.data() == f.bytes(vertices+80).data());
     check(b.vertices.size() == 120 && b.vertices.data() == a.vertices.data()+40);
     for (const auto& d : draws) {
@@ -241,8 +349,8 @@ int main() try {
         check(std::ranges::equal(d.vertex_uniform, f.bytes(matrix)));
         check(std::ranges::equal(d.fragment_uniform, f.bytes(controls)));
         check(std::ranges::equal(d.texture, std::array<uint8_t,4>{1,2,3,4}));
-        check(d.vertex_code.size() == 16 && d.vertex_code.data() == f.bytes(vs_code).data()+256);
-        check(d.fragment_code.size() == 16 && d.fragment_code.data() == f.bytes(ps_code).data());
+        check(d.vertex.instructions().size() == 16 && d.vertex.instructions().data() == f.bytes(vs_code).data()+256);
+        check(d.fragment.instructions().size() == 16 && d.fragment.instructions().data() == f.bytes(ps_code).data());
     }
     reject([](Fixture& x) { x.capture.commands.words[2] = 1; });
     reject([](Fixture& x) { x.capture.commands.words[x.flip+1]++; });
@@ -278,7 +386,10 @@ int main() try {
     reject([](Fixture& x) { x.change(sh,0xb,0x1e); });
     reject([](Fixture& x) { x.put(vs_header,8,vs_header+104); });
     reject([](Fixture& x) { x.put(ps_header,26,10); });
-    reject([](Fixture& x) { x.bytes(vs_code).resize(256); });
+    reject([](Fixture& x) {
+        std::erase_if(x.capture.resources, [](const auto& r) { return r.address == ps_header; });
+    }, "missing_indexed_fragment_header");
+    reject([](Fixture& x) { x.bytes(vs_code).resize(256); }, "invalid_indexed_vertex_code");
     reject([](Fixture& x) { x.capture.commands.words[x.pixel+10] = 0; });
     reject([](Fixture& x) { x.bytes(texture).pop_back(); }, "missing_range");
     reject([](Fixture& x) { x.bytes(controls).pop_back(); }, "missing_range");

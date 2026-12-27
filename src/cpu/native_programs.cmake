@@ -1,0 +1,18 @@
+# Trusted build inputs only. The running emulator never reads these files.
+function(ps5_native_registry output)
+    set(body "#define PS5_ARM_NATIVE_REGISTRY 1\n")
+    set(records "")
+    set(index 0)
+    foreach(header IN LISTS ARGN)
+        if(NOT IS_ABSOLUTE "${header}" OR "${header}" MATCHES "[\"\r\n]")
+            message(FATAL_ERROR "Expected an absolute native program header path")
+        endif()
+        string(APPEND body "namespace program_${index} {\n#include \"${header}\"\n"
+            "static constexpr Program program{spans, entries,\n"
+            "#ifdef PS5_ARM_WARM_SITES\n warm_sites\n#undef PS5_ARM_WARM_SITES\n#endif\n};\n}\n")
+        string(APPEND records "    program_${index}::program,\n")
+        math(EXPR index "${index}+1")
+    endforeach()
+    string(APPEND body "static constexpr Program programs[] = {\n${records}};\n")
+    file(CONFIGURE OUTPUT "${output}" CONTENT "${body}" @ONLY)
+endfunction()

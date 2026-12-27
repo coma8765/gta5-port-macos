@@ -1,6 +1,7 @@
 #pragma once
 #include "../gpu/realtime_surface_write.hpp"
 #include "scoped_chain_shader.hpp"
+#include "scoped_gpu_failure.hpp"
 #include "scoped_chain_effect.hpp"
 #include "scoped_release.hpp"
 #include "scoped_video.hpp"
@@ -204,8 +205,9 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         const services::ScopedShader& shaders, ScopedChainState& state, ScopedQueueRegisters& registers,
         std::span<const uint32_t> words, ScopedWriteSet& journal,
         auto&& owned) {
-    auto require = [](bool ok) {
-        if (!ok) throw std::runtime_error("unsupported_scoped_chain_draw");
+    const auto total = words.size();
+    auto require = [&](bool ok, unsigned line = __builtin_LINE()) {
+        if (!ok) throw ScopedDrawFailure("unsupported_scoped_chain_draw", total - words.size(), line);
     };
     auto& remaining = state.remaining;
     auto input = [&](uint64_t at, size_t bytes) {
@@ -221,8 +223,8 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     auto& cx = state.cx;
     auto& sh = state.sh;
     auto& uc = state.uc;
-    auto get = [](const Bank& bank, W key) {
-        if (!bank.contains(key)) throw std::runtime_error("missing_scoped_chain_register");
+    auto get = [&](const Bank& bank, W key, unsigned line = __builtin_LINE()) {
+        if (!bank.contains(key)) throw ScopedDrawFailure("missing_scoped_chain_register", total - words.size(), line);
         return bank.at(key);
     };
     auto& instances = state.instances;

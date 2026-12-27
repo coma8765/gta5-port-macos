@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "queue_completion.hpp"
 #include "scoped_append.hpp"
 #include "services/scoped_map.hpp"
 #include "services/counter.hpp"
@@ -30,8 +31,22 @@ class ScopedVideo {
         return std::bit_cast<std::array<uint64_t, 2>>(bytes);
     }
 
+    static uint64_t surface_size(const services::VideoBuffers::Registration& group) {
+        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
+        const uint64_t width = attr[3], height = attr[4];
+        return attr[1] ? (attr[5] ? attr[5] : width) * height * 4
+                       : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
+    }
+
 public:
-    uint64_t last_flip_argument() const { return last_argument; }
+    // A registered surface must not silently acquire a new physical owner.
+    std::array<services::ScopedMap::Pin, 2> pins() const {
+        const auto* group = registration(1);
+        if (!group) return {};
+        const auto size = surface_size(*group);
+        return {{{group->addresses[0], size}, {group->addresses[1], size}}};
+    }
+
     uint64_t last_flip_ticks() const { return last_counter; }
     uint64_t retired_surface_sequence(uint32_t index) const {
         return graphics_started && index != UINT32_MAX && index == current_index ? flip_count : 0;
@@ -67,12 +82,9 @@ public:
         const auto* group = registration(handle);
         if (!handle || blank_handle() != handle || !group || index >= group->addresses.size())
             throw std::runtime_error("invalid_scoped_surface_flip");
-        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group->attribute);
-        const uint64_t width = attr[3], height = attr[4];
-        const uint64_t size = attr[1] ? (attr[5] ? attr[5] : width) * height * 4
-                                     : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
+        const auto size = surface_size(*group);
         const auto address = group->addresses[index];
-        if (!size || !mappings.owns_virtual(address, size) || !engine.gpu_readable(address, size))
+        if (!size || !mappings.gpu_readable(engine, address, size))
             throw std::runtime_error("unowned_scoped_surface");
     }
     // The synchronous queue has no outstanding presentation ticket.
@@ -82,6 +94,15 @@ public:
         validate_surface(engine, mappings, handle, index);
         if (index == current_index) throw std::runtime_error("scoped_render_would_block");
         return registration(handle)->addresses[index];
+    }
+
+    // A completed segment can publish guest writes without presenting a surface.
+    // Scoped render waits precede the flip and check the previous scanout.
+    void complete_graphics(QueueCompletion& queue, const auto& frame, uint64_t ticks, auto&& write) {
+        auto ticket = frame.handle ? queue.reserve(frame.index) : queue.reserve();
+        queue.publish(ticket, write, [&](uint32_t index) noexcept {
+            retire_validated_flip(index, frame.argument, ticks);
+        });
     }
 
     void retire_validated_flip(uint32_t index, uint64_t argument, uint64_t ticks) noexcept {
@@ -197,7 +218,7 @@ public:
             return buffers.register_buffers(memory, port, uint32_t(r.rdi), uint32_t(r.rsi), uint32_t(r.rdx),
                                             r.rcx, uint32_t(r.r8), r.r9,
                                             uint32_t(category), option, [&](uint64_t address, uint64_t size) {
-                return mappings.owns_virtual(address, size) && engine.gpu_readable(address, size);
+                return mappings.gpu_readable(engine, address, size);
             }, services::VideoBuffers::Policy::scoped);
         }
         throw std::runtime_error("invalid_scoped_video_call");

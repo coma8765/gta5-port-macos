@@ -14,7 +14,7 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-enum class Mode { cancel_launch, cancel_join, stale_join, complete };
+enum class Mode { cancel_launch, cancel_join, stale_join, detach, complete };
 
 void run(uint32_t base, uint32_t tls, Mode mode) {
     auto engine = cpu::unicorn();
@@ -94,7 +94,11 @@ void run(uint32_t base, uint32_t tls, Mode mode) {
     const auto start = service(launch);
     session.launch_worker(start, entry, tls, sentinel);
     require(word(output) == tls && word(tls) == tls, "worker identity");
-    const auto signal = service(release);
+    // A general wake must not complete a directed launch handoff.
+    session.waits.wake();
+    const auto signal = session.waits.next(traps);
+    require(signal.exit.reason == cpu::Reason::service && signal.exit.trap_pc == release,
+            "unrelated wake released launch parent");
     require(signal.thread != parent && signal.exit.state.fs == tls && word(pad + 32) == 1 &&
             !word(pad + 24), "guest entry or parent suspension");
     if (mode == Mode::cancel_launch) {
@@ -111,11 +115,33 @@ void run(uint32_t base, uint32_t tls, Mode mode) {
     session.destroy_pad(service(destroy).exit.state.rdi);
     const auto wait = service(join);
     require(word(pad + 32) == 0x101 && !session.completed_joins(), "worker ran before join");
-    session.join_worker(wait);
+    constexpr auto detach = "L7f7zYwBvZA";
+    if (mode == Mode::detach) {
+        auto slot = wait;
+        slot.exit.state.rdi = pad + 256;
+        slot.exit.state.rax = 42;
+        require(session.worker_call("5Lf51jvohTQ", slot) == 42, "void destroy changed RAX");
+        put(pad + 256, 1);
+        try {
+            session.worker_call("5Lf51jvohTQ", slot);
+            throw std::runtime_error("unowned mutex accepted");
+        } catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()) == "invalid_scoped_mutex", "wrong destroy failure");
+        }
+        auto invalid = wait;
+        invalid.exit.state.rdi = 0;
+        require(session.worker_call(detach, invalid) == 4, "null detach accepted");
+        auto detached = wait;
+        detached.exit.state.rsi = 42; // not an output parameter
+        require(!session.worker_call(detach, detached), "detach failed");
+        require(session.worker_call(detach, detached) == 4, "duplicate detach accepted");
+    } else session.join_worker(wait);
     if (mode == Mode::cancel_join) {
-        engine->cancel();
+        std::atomic_bool stop{true};
+        session.bind_cancellation(stop);
+        const auto ticks = session.ticks();
         require(session.dispatch({}, sentinel).exit.reason == cpu::Reason::cancelled &&
-                !session.completed_joins() && word(pad + 32) == 0x101, "cancelled join completed");
+                session.ticks() == ticks && !session.completed_joins() && word(pad + 32) == 0x101, "cancelled join completed");
         return;
     }
     const auto done = session.dispatch({}, sentinel);
@@ -125,6 +151,7 @@ void run(uint32_t base, uint32_t tls, Mode mode) {
     stopped(session.resume_join(done), parent, joined);
     const auto duplicate = service(join);
     require(!word(tls + 8) && session.completed_joins() == 1 && session.switches() == 4, "join result");
+    require(session.worker_call(detach, duplicate) == 4, "retired detach accepted");
     reject_join(duplicate);
 }
 }
@@ -133,6 +160,7 @@ int main() try {
     run(0x100000, 0x400000, Mode::cancel_launch);
     run(0x100000, 0x400000, Mode::cancel_join);
     run(0x100000, 0x400000, Mode::stale_join);
+    run(0x100000, 0x400000, Mode::detach);
     run(0x100000, 0x400000, Mode::complete);
     run(0x200000, 0x600000, Mode::complete);
 } catch (const std::exception& error) {

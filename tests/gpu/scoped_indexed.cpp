@@ -8,8 +8,25 @@
 #include <stdexcept>
 #include <string_view>
 
+#ifdef PS5_INDEXED_PARITY
+namespace ps5::gpu {
+decltype(render_scoped_indexed) reference_scoped_indexed;
+}
+#endif
+
 using namespace ps5::gpu;
 namespace {
+// Optional differential build links the pre-migration renderer as a test oracle.
+auto render(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw> draws) {
+    auto pixels = render_scoped_indexed(width, height, draws);
+#ifdef PS5_INDEXED_PARITY
+    if (pixels != reference_scoped_indexed(width, height, draws))
+        throw std::runtime_error("indexed_reference_mismatch");
+    std::cout << "matched draws=" << draws.size() << " bytes=" << pixels.size() << '\n';
+#endif
+    return pixels;
+}
+
 struct Vertex {
     std::array<float, 4> uv{0, 0, 1, 1};
     std::array<float, 2> auxiliary{};
@@ -62,7 +79,14 @@ int main() try {
     tinted[3 * sizeof(Vertex) + 35] = 254;
     reject_translucent({indices, tinted, identity, controls, red});
 
-    const auto pixels = render_scoped_indexed(width, height, draws);
+    const auto pixels = render(width, height, draws);
+#ifndef PS5_INDEXED_PARITY
+    // The clip-space program ignores the matrix, vertex colors and controls.
+    const std::array direct{ScopedIndexedDraw{indices, tinted, right, near_opaque, red, {},
+                                              IndexedVariant::interpolated, true}, draws[1]};
+    if (render(width, height, direct) != pixels)
+        throw std::runtime_error("indexed_clip_interpolation");
+#endif
     if (!indexed_rgb_varies(pixels)) throw std::runtime_error("missed two-color flip");
     if (pixels.size() != width * height * 4) throw std::runtime_error("indexed_extent");
     for (size_t i = 0; i < width * height; ++i) {
@@ -83,8 +107,31 @@ int main() try {
         Vertex{.uv={1,0,1,0.5f}, .x= 1, .y= 1, .color=green}});
     const auto coverage = bytes(std::array<float, 16>{0, 0, 0.5f, 0.5f, 0, 0.5f});
     auto settings = bytes(std::array<float, 8>{1, 1, 0, 1});
-    const std::array masked{draws[0], ScopedIndexedDraw{indices, quad, identity, settings, mask, coverage}};
-    const auto blended = render_scoped_indexed(width, height, masked);
+    const std::array masked{draws[0],
+        ScopedIndexedDraw{indices, quad, identity, settings, mask, coverage, IndexedVariant::coverage}};
+    auto reject_binding = [&](ScopedIndexedDraw draw, std::string_view expected) {
+        const std::array candidate{draws[0], draw};
+        try {
+            (void)render_scoped_indexed(width, height, candidate);
+        } catch (const std::runtime_error& e) {
+            if (e.what() == expected) return;
+            throw;
+        }
+        throw std::runtime_error("accepted_invalid_indexed_binding");
+    };
+    auto bad = masked[1];
+    bad.matrix = {};
+    reject_binding(bad, "invalid_indexed_matrix_binding");
+    bad = masked[1];
+    bad.controls = {};
+    reject_binding(bad, "invalid_indexed_controls_binding");
+    bad = masked[1];
+    bad.coverage = {};
+    reject_binding(bad, "invalid_indexed_coverage_binding");
+    bad = masked[1];
+    bad.rgba = {};
+    reject_binding(bad, "invalid_indexed_texture_binding");
+    const auto blended = render(width, height, masked);
     if (blended.size() != pixels.size()) throw std::runtime_error("indexed_mask_extent");
     for (size_t i = 0; i < width * height; ++i) {
         // Scaled UV.y <= 0.5 selects the sample. The other branch adds
@@ -117,8 +164,12 @@ int main() try {
         0,0,0,0, -1,0.5f,0.25f,0, 0,0,0.5f,0.125f,0.375f});
     settings = bytes(std::array<float, 8>{1, 1, 0, 2});
     const std::array rectangular{draws[0],
-        ScopedIndexedDraw{indices, translucent, identity, settings, rect, shape}};
-    const auto result = render_scoped_indexed(width, height, rectangular);
+        ScopedIndexedDraw{indices, translucent, identity, settings, rect, shape, IndexedVariant::tint}};
+    // All bindings are valid for tint, but cannot select it for a coverage program.
+    bad = rectangular[1];
+    bad.variant = IndexedVariant::coverage;
+    reject_binding(bad, "invalid_indexed_coverage_binding");
+    const auto result = render(width, height, rectangular);
     if (result.size() != pixels.size()) throw std::runtime_error("indexed_rect_extent");
     // Contrast 2 about 0.25 produces RGB (0,0.75,0.25) over opaque red.
     for (size_t i = 0; i < result.size(); i += 4)
@@ -145,14 +196,15 @@ int main() try {
         0,0,0,0, 0,0,0,0, 0,1,0,0, 1,0,0,0, 0,0,0,0, 0,0,1,0, 2,0.25f});
     std::vector<uint8_t> small(scoped_small_mip_bytes);
     settings = bytes(std::array<float, 8>{1, 1, 0, 1});
-    const std::array phased{draws[0], ScopedIndexedDraw{indices, fixed_uv, identity, settings, small, palette}};
+    const std::array phased{draws[0],
+        ScopedIndexedDraw{indices, fixed_uv, identity, settings, small, palette, IndexedVariant::gradient}};
     auto check_palette = [&](uint8_t sample_red, uint8_t sample_green, int green_out, int blue_out) {
         for (size_t i = 0; i < small.size(); i += 4) {
             small[i] = 255;
             small[i+1] = sample_green;
             small[i+2] = sample_red;
         }
-        const auto output = render_scoped_indexed(width, height, phased);
+        const auto output = render(width, height, phased);
         if (output.size() != pixels.size()) throw std::runtime_error("indexed_palette_extent");
         for (size_t i = 0; i < output.size(); i += 4)
             if (std::abs(output[i] - blue_out) > 2 || std::abs(output[i+1] - green_out) > 2 ||
@@ -162,6 +214,43 @@ int main() try {
     // Blue selects green, then red overrides that result with blue.
     check_palette(0, 255, 112, 0);
     check_palette(255, 0, 0, 112);
+
+    // Distinct uploads on both sides of the 32-overlay command boundary.
+    // Draws before the blue right half must leave their green left half intact.
+    const std::array<uint8_t, 4> lime{0,255,0,255};
+    const auto left = bytes(std::array<float,16>{
+        0.5f,0,0,0, 0,1,0,0, 0,0,1,0, -0.5f,0,0,1});
+    std::vector<ScopedIndexedDraw> many(32, draws.front());
+    many.push_back({indices, vertices, left, controls, lime});
+    many.push_back(draws.back());
+    const auto split = render(width, height, many);
+    for (size_t i = 0; i < width * height; ++i) {
+        const auto& expected = i % width < width / 2 ? lime : blue;
+        if (split[i*4] != expected[2] || split[i*4+1] != expected[1] ||
+            split[i*4+2] != expected[0] || split[i*4+3] != 255)
+            throw std::runtime_error("indexed_overlay_boundary");
+    }
+    // Exercise both vertex upload modes and index-slot reuse. Offset the
+    // large stream's quad so reusing stale indices reads a degenerate quad.
+    std::vector<uint8_t> padded(128 * sizeof(Vertex));
+    padded.insert(padded.end(), vertices.begin(), vertices.end());
+    auto offset = indices;
+    for (auto& index : offset) index += 128;
+    auto large = many;
+    for (size_t i = 0; i < large.size(); i += 2) {
+        large[i].indices = offset;
+        large[i].vertices = padded;
+    }
+    // In the final command group, replace the first group's index slot
+    // with a vertex upload and shift the indices to the next slot.
+    large.back().indices = offset;
+    large.back().vertices = padded;
+    if (render(width, height, large) != split)
+        throw std::runtime_error("indexed_stream_reuse");
+
+    const std::array mixed{draws[0], masked[1], rectangular[1], phased[1], draws[1]};
+    if (!indexed_rgb_varies(render(width, height, mixed)))
+        throw std::runtime_error("indexed_mixed_profiles");
 
     try {
         (void)render_scoped_indexed(width, height, std::span(draws).last(1));

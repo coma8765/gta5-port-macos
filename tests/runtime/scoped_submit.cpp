@@ -4,6 +4,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_write_set.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_chain_sync.hpp"
 #include "scoped_copy_plan.hpp"
 #include <string_view>
 
@@ -46,7 +47,10 @@ void test_suspend_point(cpu::GuestMemory& memory) {
 }
 }
 
+#include "scoped_wave_image_test.hpp"
+
 int main() try {
+    test_wave_image();
     runtime::live_profile::test_scoped_copy_plan();
     constexpr uint64_t page = 0x4000, slot = 0x100000, descriptor = slot + 16;
     constexpr uint64_t base = 0x9000000000, commands = base + page - 8;
@@ -122,16 +126,31 @@ int main() try {
     static_assert(sizeof(Packet) == 16);
     store(descriptor, Packet{commands, 2, 0});
     store(commands, std::array<uint32_t, 2>{0xc0001200, 9});
+    services::ScopedAgc agc;
     auto submit = [&](const services::ScopedMap& owner, uint64_t continuation = 0x401000) {
-        return runtime::live_profile::scoped_submit(*engine, owner, b, pc, continuation, args);
+        return runtime::live_profile::scoped_submit_packet(*engine, owner, agc, runtime::submit_dcb_nid,
+                                                           b, pc, continuation, args, 1);
     };
+    b.type = 7;
+    try {
+        submit(mappings);
+        check(false);
+    } catch (const gpu::Error& error) {
+        check(std::string_view(error.reason) == "invalid_agc_setup");
+    }
+    check(!agc.initialize(engine->memory(), 0, 7));
+    services::ScopedAgc legacy;
+    check(!legacy.initialize(engine->memory(), 0, 13));
+    const auto v13 = runtime::live_profile::scoped_submit_packet(
+        *engine, mappings, legacy, runtime::submit_dcb_nid, b, pc, caller, args, 1);
+    check(v13 == submit(mappings));
     for (auto type : {1u, 6u, 7u}) {
         b.type = type;
         auto agr = b;
         agr.symbol = std::string(runtime::live_profile::submit_agr_nid) + "#a#+";
         agr.required.identifier = agr.selected->identity.identifier = agr.symbol;
-        const auto alias = runtime::live_profile::scoped_submit_packet<false, true>(
-            *engine, mappings, agr, pc, caller, args);
+        const auto alias = runtime::live_profile::scoped_submit_packet(
+            *engine, mappings, agc, runtime::live_profile::submit_agr_nid, agr, pc, caller, args, 1);
         const auto capture = submit(mappings, caller);
         check(alias.queue_id == 1 && alias.commands.words == capture.commands.words);
         check(capture.origin == gpu::Origin::live && capture.queue_id == 1 && capture.sequence == 1 &&
@@ -139,6 +158,9 @@ int main() try {
               capture.commands.words == std::vector<gpu::Word>{0xc0001200, 9} &&
               capture.vertex.words.empty() && capture.fragment.words.empty() && capture.resources.empty());
     }
+    const auto later = runtime::live_profile::scoped_submit_packet(
+        *engine, mappings, agc, runtime::submit_dcb_nid, b, pc, caller, args, 17);
+    check(later.queue_id == 1 && later.sequence == 17);
     const auto snapshot = submit(mappings);
     store(commands + 4, 7u);
     check(snapshot.commands.words.back() == 9 && submit(mappings).commands.words.back() == 7);
@@ -401,8 +423,9 @@ int main() try {
     acb.symbol = "gSRnr79F8tQ#a#+";
     acb.required.identifier = acb.selected->identity.identifier = acb.symbol;
     auto submit_acb = [&](const loader::Binding& site, uint64_t queue, uint64_t packet) {
-        return runtime::live_profile::scoped_submit_acb(
-            *engine, mappings, site, pc, caller, {.rdi = queue, .rsi = packet});
+        return runtime::live_profile::scoped_submit_packet(
+            *engine, mappings, agc, runtime::live_profile::submit_acb_nid, site, pc, caller,
+            {.rdi = queue, .rsi = packet}, 1);
     };
     store(dcb, packets);
     store(desc, Packet{dcb, 32, 0});
@@ -417,6 +440,10 @@ int main() try {
         engine->read(labels - 8, result);
         check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, tick + 1, sentinel});
     }
+    const auto queued = runtime::live_profile::scoped_submit_packet(
+        *engine, mappings, agc, runtime::live_profile::submit_acb_nid, acb, pc, caller,
+        {.rdi = 0x58, .rsi = desc}, 23);
+    check(queued.queue_id == 0x59 && queued.sequence == 23);
     bool wrong_nid = false;
     try { submit_acb(b, 0x20, desc); }
     catch (const std::invalid_argument& e) {
@@ -439,6 +466,8 @@ int main() try {
         }
         throw std::runtime_error("accepted invalid ACB packet");
     };
+    store(desc, Packet{desc - 4, 2, 0});
+    reject_acb(desc, "agc_descriptor_alias");
     reject_acb(0, "invalid_dcb_descriptor");
     reject_acb(desc + 1, "invalid_dcb_descriptor");
     store(desc, Packet{cpu_only, 8, 0});
@@ -579,6 +608,25 @@ int main() try {
         reject_table(indirect(0xc0039f00, desc, 2), "invalid_scoped_resource");
         reject_table(indirect(0xc0039f00, dcb + 8, 2), "overlapping_submission_buffers");
         reject_table(sh_packet, "unverified_scoped_shader");
+        reject_table(std::array<uint32_t, 5>{0xc0031500, 1, 1, 1, 0x41}, "unverified_scoped_dispatch");
+
+        reject_table(std::array<uint32_t, 5>{0xc0012d00, 3, 2, 0x80000000, 0x80000000},
+                     "unverified_scoped_draw");
+
+        // The original packets are valid and their tables remain owned. A
+        // changed command must discard all staged resources and dispatches.
+        auto stale = root(uc_packet);
+        const auto before = stale;
+        store(dcb + 4, uint32_t(uc));
+        std::vector<runtime::live_profile::ScopedDispatchState> states(1);
+        bool rejected = false;
+        try {
+            runtime::live_profile::capture_scoped_state(*engine, mappings, shaders, desc, stale, owned, &states);
+        } catch (const gpu::Error& error) {
+            rejected = std::string_view(error.reason) == "stale_agc_commands" &&
+                       error.queue_id == stale.queue_id && error.submit_pc == pc && error.draw_index == 0;
+        }
+        check(rejected && stale == before && states.size() == 1);
 
         // A minimal pixel header with its only relative SH pair at byte 96.
         // Register it through the service and compare the relocated image.
@@ -642,13 +690,76 @@ int main() try {
             0xe0000000u | (4u << 18) | (1u << 13), (128u << 24) | (1u << 8), 0xbf810000u};
         metadata[17] = sizeof(kernel);
         metadata[22] = 0;
-        metadata[24] = 0x20c;
-        metadata[26] = 0x20d;
-        metadata[27] = 0;
-        store(header, metadata);
-        store(code, kernel);
+        // A relocated header can own its SH table. Retain one verified
+        // resource for the entire header, even when the table is read first.
+        constexpr uint64_t table=header+144;
+        constexpr std::array<uint32_t,20> pairs{
+            0x20c,0, 0x20d,0, 0x207,64, 0x208,1, 0x209,1,
+            0x216,UINT32_MAX, 0x217,UINT32_MAX, 0x228,0, 0x22a,0x42, 0x213,0x90};
+        std::array<uint32_t,56> compute_header{};
+        std::copy_n(metadata.begin(),24,compute_header.begin());
+        compute_header[8]=table-header-32;
+        compute_header[16]=sizeof(compute_header);
+        compute_header[23]=pairs.size()/2;
+        std::ranges::copy(pairs,compute_header.begin()+(table-header)/4);
+        store(header,compute_header);
+        store(code,kernel);
         services::ScopedShader compute;
-        check(!compute.create(engine->memory(), slot + 64, header, code, owned));
+        check(!compute.create(engine->memory(),slot+64,header,code,owned));
+        std::array<uint8_t,sizeof(compute_header)> full{};
+        engine->read(header,full);
+        const auto table_packet=indirect(0xc0036300,table,pairs.size()/2);
+        auto embedded_table=[&](auto packet) {
+            const std::array<uint32_t,5> dispatch{0xc0031500,1,1,1,0x41};
+            return capture_releases(std::array{packet,dispatch},10);
+        };
+        {
+            auto probe_capture=embedded_table(table_packet);
+            ScopedComputeProbe probe;
+            capture_scoped_state(*engine,mappings,compute,desc,probe_capture,owned,nullptr,&probe);
+            check(probe_capture.resources.size()==2 && exact(probe_capture,header,full) &&
+                  exact(probe_capture,code,kernel) && probe.table.address==table &&
+                  probe.table.bytes==sizeof(pairs) && probe.resource2==0x90 &&
+                  probe.threads==std::array<uint32_t,3>{64,1,1});
+            // A direct binding proves the header before the indirect reference.
+            const std::array<uint32_t,5> direct_bind{0xc0037600,0x20c,uint32_t(code>>8),uint32_t(code>>40),0};
+            auto second=capture_releases(std::array{direct_bind,table_packet,table_packet},15);
+            capture_scoped_state(*engine,mappings,compute,desc,second,owned);
+            check(second.resources.size()==2 && exact(second,header,full) && exact(second,code,kernel));
+            check(std::ranges::equal(scoped_chain_table(second,table+8,16),std::span(full).subspan(152,16)));
+            auto missing=[&](auto read) {
+                try { read(); }
+                catch (const std::runtime_error& error) {
+                    check(std::string_view(error.what())=="missing_scoped_compute_range");
+                    return;
+                }
+                throw std::runtime_error("invalid_table_range_accepted");
+            };
+            missing([&] {scoped_input(second,table,sizeof(pairs));});
+            for (auto at : {table-8,table+4,table+sizeof(pairs)-8,UINT64_MAX-7})
+                missing([&] {scoped_chain_table(second,at,16);});
+            missing([&] {scoped_chain_table(second,table,0);});
+            missing([&] {scoped_chain_table(second,table,12);});
+        }
+        auto reject_nested=[&](auto packet, std::string_view reason, bool restore=false) {
+            auto capture=embedded_table(packet);
+            const auto original=capture;
+            auto verify=[&](uint64_t at,size_t bytes,bool executable) {
+                if (restore && at==header) store(header,full);
+                return owned(at,bytes,executable);
+            };
+            bool rejected=false;
+            try { capture_scoped_state(*engine,mappings,compute,desc,capture,verify); }
+            catch (const gpu::Error& e) {rejected=reason==e.reason;}
+            catch (const std::runtime_error& e) {rejected=reason==e.what();}
+            check(rejected && capture==original);
+        };
+        reject_nested(indirect(0xc0036300,table,11),"overlapping_submission_buffers");
+        // Change an unrelated register after registration. Restoring it
+        // during proof still leaves the original table snapshot inconsistent.
+        store(table+sizeof(pairs)-4,0x91u);
+        reject_nested(table_packet,"unverified_scoped_shader");
+        reject_nested(table_packet,"invalid_scoped_shader_table",true);
         store(sh, std::array<uint32_t, 12>{0x20c, uint32_t(code >> 8), 0x20d, uint32_t(code >> 40),
                                           0x207, 64, 0x208, 1, 0x209, 1, 0x213, 0x90});
         store(scalar, value);
@@ -701,6 +812,105 @@ int main() try {
             std::memcpy(expected.data() + (dst - base), filled.data(), sizeof(filled));
             std::memcpy(expected.data() + (labels - base), &signal, sizeof(signal));
             check(page_bytes() == expected && capture == pristine);
+        }
+        // A chained compute prefix, render wait, draw and flip share one
+        // transaction. Use the same registered broadcast kernel as above.
+        constexpr std::array<uint32_t,53> chain_words{
+            0xc0064900,0x528,0x60010000,uint32_t(labels),uint32_t(labels>>32),0,0,0,
+            0xc0036300,uint32_t(sh),uint32_t(sh>>32),0x80000000,6,
+            0xc0087600,0x240,uint32_t(dst),(4u<<16)|uint32_t(dst>>32),64,0x14204,
+            uint32_t(scalar),(16u<<16)|uint32_t(scalar>>32),1,0x4dfac,
+            0xc0031500,1,1,1,0x41,
+            0xc0021018,7,2,0,
+            0xc0027600,0x8c,5,6,0xc0012d00,3,2,
+            0xc004105c,7,2,1,13,0,
+            0xc0064900,0x528,0x40010000,uint32_t(labels+8),uint32_t((labels+8)>>32),77,0,0};
+        constexpr std::array<uint32_t,4> parent{
+            0xc0023f00,uint32_t(child),uint32_t(child>>32),0x2f300000 | uint32_t(chain_words.size())};
+        {
+            // Dispatch-shaped payload words are data, never a compute prefix.
+            constexpr std::array<uint32_t,7> embedded{0xc0051000,0,0xc0031500,1,1,1,0x41};
+            store(child,embedded);
+            auto head=parent;
+            head.back()=0x2f300000 | uint32_t(embedded.size());
+            auto capture=capture_releases(head,head.size());
+            const auto chain=resolve_scoped_chain(*engine,mappings,capture,desc);
+            ScopedQueueRegisters pending;
+            check(!prepare_chain_compute(*engine,mappings,compute,desc,capture,chain,pending,owned));
+            check(std::ranges::none_of(pending.present,[](bool value) {return value;}));
+        }
+        enum class Trial { nested, bad_mask, shared_vgpr, invalid, unbound, busy, input_alias, parent_alias, draw_error, stale, success };
+        for (auto trial : {Trial::bad_mask, Trial::shared_vgpr, Trial::invalid, Trial::unbound, Trial::busy, Trial::input_alias,
+                           Trial::parent_alias, Trial::draw_error, Trial::stale, Trial::nested, Trial::success}) {
+            auto words=chain_words;
+            if (trial==Trial::nested) std::ranges::copy(table_packet,words.begin()+8);
+            const bool bad_setup=trial==Trial::bad_mask || trial==Trial::shared_vgpr;
+            if (bad_setup) {
+                words[12]=7;
+                store(sh+48,trial==Trial::bad_mask ? std::array{0x216u,0xfffffffeu} : std::array{0x228u,1u});
+            }
+            if (trial==Trial::invalid) words[27]=0;
+            if (trial==Trial::input_alias) words[15]=uint32_t(scalar);
+            if (trial==Trial::parent_alias) words[15]=uint32_t(dcb);
+            store(child,words);
+            store(labels,std::array{sentinel,sentinel});
+            store(dst,std::array<uint32_t,64>{});
+            auto capture=capture_releases(parent,parent.size());
+            const auto chain=resolve_scoped_chain(*engine,mappings,capture,desc);
+            const auto original=capture;
+            auto expected=page_bytes();
+            unsigned waits=0, draws=0;
+            ScopedQueueRegisters registers;
+            auto pending=registers;
+            services::ScopedShader empty;
+            try {
+                auto prefix=prepare_chain_compute(*engine,mappings,trial==Trial::unbound ? empty : compute,
+                                                  desc,capture,chain,pending,owned);
+                check(prefix && exact(prefix->capture,scalar,value) && exact(prefix->capture,code,kernel));
+                if (trial==Trial::nested)
+                    check(prefix->capture.resources.size()==3 && exact(prefix->capture,header,full));
+                ScopedWriteSet journal(*engine,mappings,prefix->capture,desc);
+                auto frame=stage_scoped_chain(capture,chain,journal,[] {return tick;},
+                    [&](auto span,auto& writes,uint32_t handle,uint32_t index) {
+                        check(waits==1 && handle==7 && index==2 && writes.size()==2);
+                        check(std::ranges::equal(span,std::span(words).subspan(32,7)));
+                        check(page_bytes()==expected);
+                        ++draws;
+                        if (trial==Trial::draw_error) throw std::runtime_error("synthetic_draw_failure");
+                    },
+                    [&](uint32_t handle,uint32_t index) {
+                        check(!draws && handle==7 && index==2);
+                        ++waits;
+                        if (trial==Trial::busy) throw std::runtime_error("scoped_render_would_block");
+                    }, &*prefix);
+                check(frame.handle==7 && frame.index==2 && frame.argument==13 &&
+                      frame.sync.releases==2 && frame.sync.waits==1 && page_bytes()==expected);
+                if (trial==Trial::stale) {
+                    store(dst+252,0xffffffffu);
+                    expected=page_bytes();
+                }
+                journal.commit();
+                registers=pending;
+                check((trial==Trial::success || trial==Trial::nested) && registers.present[0] && registers.words[0]==uint32_t(dst));
+                std::array<uint32_t,64> filled;
+                filled.fill(value);
+                const std::array<uint64_t,2> signals{tick,77};
+                std::memcpy(expected.data()+(dst-base),filled.data(),sizeof(filled));
+                std::memcpy(expected.data()+(labels-base),signals.data(),sizeof(signals));
+            } catch (const std::runtime_error& e) {
+                const std::string_view error=e.what();
+                check(((bad_setup || trial==Trial::invalid) && error=="unsupported_scoped_compute_prefix") ||
+                      (trial==Trial::unbound && error=="unverified_scoped_shader") ||
+                      (trial==Trial::busy && error=="scoped_render_would_block") ||
+                      ((trial==Trial::input_alias || trial==Trial::parent_alias) && error=="scoped_write_input_alias") ||
+                      (trial==Trial::draw_error && error=="synthetic_draw_failure") ||
+                      (trial==Trial::stale && error=="stale_scoped_write_target"));
+                check(!registers.present[0]);
+            }
+            check(capture==original && page_bytes()==expected);
+            const bool prepared=!bad_setup && trial!=Trial::invalid && trial!=Trial::unbound;
+            const bool drew=trial==Trial::draw_error || trial==Trial::stale || trial==Trial::success || trial==Trial::nested;
+            check(waits==unsigned(prepared) && draws==unsigned(drew));
         }
     }
     {

@@ -7,22 +7,13 @@ using namespace ps5::runtime;
 using namespace ps5::runtime::live_profile;
 
 namespace {
-struct EmptyTree final : content::Tree {
-    std::vector<content::Entry> list(std::string_view) const override { return {}; }
-    std::optional<content::Entry> stat(std::string_view) const override { return {}; }
-    content::Bytes read(std::string_view, uint64_t, size_t) const override {
-        throw std::runtime_error("unexpected file access");
-    }
-};
-
 void check(bool ok) {
     if (!ok) throw std::runtime_error("live reuse failed");
 }
 }
 
 int main() try {
-    const EmptyTree tree;
-    LiveReuse providers(tree), other(tree);
+    LiveReuse providers, other;
     auto engine = cpu::unicorn();
     constexpr uint64_t dcb = 0x100000, p = 0x200000, page = 16384;
     engine->map(dcb, page, 6);
@@ -55,6 +46,30 @@ int main() try {
     check(other.call(entry("JfEPXVxhFqA"), *engine, {}, {}, false) == 0);
     check(call("656LMQSrg6U", {}) == 0x80a10004u);
     check(call("Ddwk4gLT5j0", {}) == 0);
+    constexpr auto add = services::scoped_agc_add_eq_event_nid;
+    constexpr auto remove = services::scoped_driver_nids[3];
+    const auto& queues = services::scoped_equeue_nids;
+    check(!call(queues[0], {.rdi=p + 32, .rsi=p + 48}));
+    auto word = [&](uint64_t at) { engine->read(at, bytes); return std::bit_cast<uint64_t>(bytes); };
+    const auto handle = word(p + 32);
+    auto reject = [&](std::string_view nid, uint64_t queue, uint32_t id, std::string_view error) {
+        try { call(nid, {.rdi=queue, .rsi=id}); }
+        catch (const std::runtime_error& e) { check(error == e.what()); return; }
+        check(false);
+    };
+    reject(add, 0, 0, "invalid_agc_equeue");
+    reject(add, handle, UINT32_MAX, "invalid_agc_event_id");
+    check(!call(add, {.rdi=handle, .rsi=3, .rdx=17}));
+    check(!providers.queues.can_resume(handle));
+    providers.queues.trigger_graphics(3, 9);
+    check(!call(queues[7], {.rdi=handle, .rsi=p + 64, .rdx=1, .rcx=p + 96}));
+    check(word(p + 64) == 3 && word(p + 80) == ((9 << 16) | 3) && word(p + 88) == 17);
+    providers.queues.trigger_graphics(3, 10);
+    check(!call(remove, {.rdi=handle, .rsi=3}));
+    check(!providers.queues.can_resume(handle));
+    reject(remove, handle, 3, "unregistered_agc_event");
+    check(!call(queues[1], {.rdi=handle}));
+    reject(remove, handle, 3, "invalid_agc_equeue");
     AdditionalServices shared;
     services::GameIntent intent;
     services::ExtraSave save;

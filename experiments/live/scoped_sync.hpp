@@ -26,9 +26,11 @@ inline void publish_scoped_sync(std::span<const ReleaseWrite> writes, uint64_t b
 
 // The dispatcher holds the guest paused throughout validation and publication.
 // DMA here is only a packet-encoded immediate, never a host memory transfer.
+template<class PrepareBlank = decltype([] {})>
 inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services::ScopedMap& mappings,
                                             const gpu::SubmissionCapture& capture, auto&& clock_ticks,
-                                            uint64_t descriptor = 0, uint32_t registered_handle = 0) {
+                                            uint64_t descriptor = 0, uint32_t registered_handle = 0,
+                                            PrepareBlank prepare_blank = {}) {
     const auto& words = capture.commands.words;
     const auto base = capture.commands.address;
     const auto bytes = words.size() * sizeof(uint32_t);
@@ -38,7 +40,7 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     };
     if (capture.origin != gpu::Origin::live || (capture.queue_id != 1 && !compute) || !capture.sequence ||
         words.empty() || words.size() > gpu::max_submission_words || base % 4 ||
-        !mappings.owns_virtual(base, bytes) || !engine.gpu_readable(base, bytes) ||
+        !mappings.gpu_readable(engine, base, bytes) ||
         (descriptor && overlaps(base, bytes, descriptor, 16)))
         throw std::runtime_error("unsupported_scoped_submission");
     auto& memory = engine.memory();
@@ -51,8 +53,8 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     auto stage = [&](const SyncStep& step, size_t width) {
         const auto address = step.address;
         ReleaseWrite entry{address, step.value, {}, step.timestamp};
-        if (!address || address % width || !mappings.owns_virtual(address, width) ||
-            !engine.gpu_readable(address, width) || !engine.gpu_writable(address, width) ||
+        if (!address || address % width || !mappings.gpu_writable(engine, address, width) ||
+            !engine.gpu_readable(address, width) ||
             (descriptor && overlaps(address, width, descriptor, 16)) ||
             (width == 8 && overlaps(address, width, base, bytes)) ||
             memory.read(address, std::span(entry.before).first(width)) != cpu::CopyResult::ok)
@@ -121,8 +123,8 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
         }
     }
     require(phase == Phase::idle && (result.acquires || result.interrupt));
-    for (auto& entry : writes)
-        if (entry.timestamp) entry.value = clock_ticks();
+    if (blank) prepare_blank();
+    scoped_detail::sample_release_times(writes, mappings, clock_ticks);
     scoped_detail::publish_scoped_sync(writes, base, bytes, [&](uint64_t address, auto data) {
         return memory.write(address, data);
     });

@@ -2,44 +2,28 @@
 
 #include "services/archive_probe.hpp"
 
-#include "content/internal.hpp"
+#include "services/guest_file_path.hpp"
 #include "ps5/cpu.hpp"
-#include "services/scoped_file_meta.hpp"
+#include "services/file_imports.hpp"
+#include "services/file_metadata.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace ps5::services {
-// libkernel.txt, claimore22/ps5rs 6122a08e. Open, Read, Pread, Lseek, Close, Getdents, Getdirentries.
-// ps5rs 6122a08e libkernel: mkdir, chmod, rename, rmdir, unlink, utimes.
-// Like write-mode open, reject mutations before resolving any host paths.
-inline constexpr std::array<std::string_view, 6> readonly_mutation_nids{
-    "1-LFLmRFxxM", "fgIsQ10xYVA", "52NcYU9+lEo", "naInUjYt3so", "AUXVxWeJU-A", "0Cq8ipKr9n0"
-};
-
-inline constexpr std::array<std::string_view, 7> fallback_file_nids{
-    "1G3lF1Gg1k8", "Cg4srZ6TKbU", "+r3rMFwItV4", "oib76F-12fk", "UK2Tl2DWUns",
-    "j2AIqSqJP0w", "taRWhTJFTgE"
-};
-
-// libc.txt, same revision. AnyPS5 libc/src/FileAndHeap.cpp:709,1247,1356-1399.
-// Read-only FILE operations use opaque session tokens, never host pointers.
-inline constexpr std::array<std::string_view, 11> fallback_stdio_nids{
-    "xeYO4u7uyJ0", "uodLYyUip20", "lbB+UlZqVG0", "KdP-nULpuGw", "AEuF3F2f8TA",
-    "rQFVBXp-Cxg", "pkYiKw09PRA", "Qazy8LmXTvw", "5qP1iVQkdck", "LxcEU+ICu8U", "AHxyhN96dy4"
-};
-
 // AnyPS5 7251c7a8 core/libs/prx/libkernel/{KernelErrors.hpp,File/include/FileFlags.hpp,
 // File/src/Open.cpp,File/src/Stdio.cpp}. Read-only files and directories under the borrowed
 // session tree are supported. Descriptors never refer to host handles.
-class FallbackFiles {
-    friend struct Batch2;
+class GuestFiles {
+    std::stop_token cancel;
+
     struct File {
         std::string path;
         uint64_t size, position{};
@@ -65,57 +49,29 @@ class FallbackFiles {
         // FileFlags.hpp: an O_DIRECTORY lookup must never yield a regular fd.
         constexpr uint32_t directory_only = 0x20000;
         if (flags & ~directory_only) return error(22);
-        if (!address) return error(14);
-
-        // Same CopyGuestPath limit as sceKernelStat (including NUL).
-        std::string path;
-        for (uint64_t i = 0; ; ++i) {
-            if (i == 1024) return error(63);
-            uint8_t byte{};
-            if (address > UINT64_MAX - i ||
-                memory.read(address + i, {&byte, 1}) != cpu::CopyResult::ok)
-                return error(14);
-            if (!byte) break;
-            path.push_back(static_cast<char>(byte));
-        }
-        if (path.empty()) return error(2);
-        if (path == "/app0") path += "/";
-        if (!path.starts_with("/app0/")) return error(13);
-        path.erase(0, 6);
-        const bool trailing = path.ends_with('/');
-        if (trailing && path.size() > 1) path.pop_back();
-        try { content::detail::validate(path); }
-        catch (const std::runtime_error&) { return error(22); }
-
-        for (std::string_view tail(path); !tail.empty();) {
-            const auto slash = tail.find('/');
-            if (tail.substr(0, slash).size() > 255) return error(63);
-            if (slash == tail.npos) break;
-            tail.remove_prefix(slash + 1);
-        }
+        GuestFilePath path;
+        if (const auto err = path.parse(memory, address)) return err;
         if (files.size() + streams.size() >= 64 || next_fd > INT32_MAX) return error(24);
-        try {
-            const auto entry = tree.stat(path);
-            if (!entry) return error(2);
-            if (entry->directory) {
-                if (!allow_directory) return error(21);
-                auto children = tree.list(path);
-                if (children.size() > 65534) return error(12);
-                for (const auto& child : children) {
+        content::Entry entry;
+        if (const auto err = path.lookup(tree, entry, flags & directory_only)) return err;
+        File file{std::move(path.name), entry.size, 0, entry.directory};
+        if (entry.directory) {
+            if (!allow_directory) return error(21);
+            try {
+                file.children = tree.list(file.path);
+                if (file.children.size() > 65534) return error(12);
+                for (const auto& child : file.children) {
                     if (child.name.size() > 255) return error(63);
                     if (child.name.empty() || child.name.find('/') != std::string::npos) return error(22);
                     content::detail::validate(child.name);
                 }
-                files.emplace(next_fd, File{std::move(path), 0, 0, true, std::move(children)});
-                return next_fd++;
+            } catch (const std::runtime_error& e) {
+                return error(std::string_view(e.what()) == "not_directory" ? 20 : 5);
             }
-            if (trailing || (flags & directory_only)) return error(20);
-            if (entry->size > INT64_MAX) return error(84);
-            files.emplace(next_fd, File{std::move(path), entry->size});
-            return next_fd++;
-        } catch (const std::runtime_error& e) {
-            return error(std::string_view(e.what()) == "not_directory" ? 20 : 5);
         }
+        check_cancel();
+        files.emplace(next_fd, std::move(file));
+        return next_fd++;
     }
 
     // AnyPS5 7251c7a8 File/src/DirectoryDescriptor.cpp. Guest cursors
@@ -229,6 +185,7 @@ class FallbackFiles {
         content::Bytes data;
         try { if (count) data = tree.read(file.path, file.position, count); }
         catch (const std::runtime_error&) { stream.failed = true; return failure; }
+        check_cancel();
         if (data.size() != count) { stream.failed = true; return failure; }
         if (nid == get) { ++file.position; return data.front(); }
         auto consumed = count;
@@ -254,6 +211,11 @@ class FallbackFiles {
     }
 
 public:
+    const content::Tree& source() const { return tree; }
+    void check_cancel() const {
+        if (cancel.stop_requested()) throw std::runtime_error("cancelled");
+    }
+
     template<class A> void checkpoint(A& ar) {
         ar(streams, files, next_fd, metadata);
         if (!ar.loading()) return;
@@ -277,18 +239,41 @@ public:
         for (const auto& item : streams) check(item.second.file);
     }
 
-    ScopedFileMeta metadata;
+    FileMetadata metadata;
 
     bool owns_fd(uint32_t fd) const { return files.contains(fd); }
     bool owns_stream(uint64_t token) const { return streams.contains(token); }
 
-    explicit FallbackFiles(const content::Tree& source) : tree(source) {}
+    explicit GuestFiles(const content::Tree& source, std::stop_token stop = {}) : cancel(stop), tree(source) {}
 
-    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+    void rewind(uint64_t token) {
+        check_cancel();
+        auto it = streams.find(token);
+        if (it == streams.end()) throw std::runtime_error("invalid_guest_stream");
+        auto& stream = it->second;
+        stream.file.position = 0;
+        stream.failed = stream.eof = false;
+    }
+
+    uint32_t stat(cpu::GuestMemory& memory, uint64_t path, uint64_t output,
+                  std::string_view temporary = {}) {
+        check_cancel();
+        GuestFilePath guest;
+        if (const auto err = guest.parse(memory, path, temporary)) return err;
+        content::Entry entry;
+        if (const auto err = guest.lookup(tree, entry)) return err;
+        check_cancel();
+        return metadata.copy_out(memory, output, guest.name, entry.size, entry.directory);
+    }
+
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                      std::string_view temporary = {}) {
+        check_cancel();
+        if (nid == kernel_stat_nid) return stat(memory, r.rdi, r.rsi, temporary);
         if (std::ranges::count(scoped_fd_meta_nids, nid))
             return metadata.descriptor(nid, memory, r, files);
         if (std::ranges::count(scoped_position_nids, nid))
-            return ScopedFileMeta::position(nid, memory, r, streams);
+            return FileMetadata::position(nid, memory, r, streams);
         if (std::ranges::count(fallback_stdio_nids, nid)) return stdio(nid, memory, r);
         const auto& [open_id, read_id, pread_id, seek_id, close_id, dents_id, entries_id] = fallback_file_nids;
         if (std::ranges::count(readonly_mutation_nids, nid))
@@ -319,6 +304,7 @@ public:
         content::Bytes bytes;
         try { bytes = tree.read(file.path, at, count); }
         catch (const std::runtime_error&) { return io_error(5); }
+        check_cancel();
         if (bytes.size() != count) return io_error(5);
         if (memory.write(r.rsi, bytes) != cpu::CopyResult::ok) return io_error(14);
         archive_probe(memory, file.path, at, r.rsi, bytes);

@@ -312,7 +312,7 @@ inline void offer_progression(loader::LinkOptions& options, bool scoped = false)
     for (auto tier : {Tier::local, Tier::adapted, Tier::offline}) {
         for (size_t i = 0; i < services::progression_imports.size(); ++i) {
             const auto& entry = services::progression_imports[i];
-            if (entry.tier() != tier || (scoped && entry.group == services::ProviderGroup::reuse)) continue;
+            if (entry.tier() != tier || (scoped && entry.interactive_only())) continue;
             for (auto& dep : options.native_dependencies) {
                 if (dep.dependency != entry.module || dep.startup != loader::NativeStartup::stateless ||
                     dep.abi != 0x209 || dep.module_bits != 0x101 || dep.library_bits != 1 ||
@@ -329,11 +329,9 @@ inline void offer_progression(loader::LinkOptions& options, bool scoped = false)
     }
 }
 
-inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false,
-                                   bool progression = false, bool headless_audio = false,
-                                   bool scoped = false) {
+inline void offer_primary(loader::LinkOptions& options, Through through, bool dynamic_agc,
+                          bool progression, bool headless_audio) {
     using namespace loader;
-    LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
                    std::vector<NativeExport> exports = {}) {
         for (const auto& entry : adapters)
@@ -386,8 +384,5 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
         for (size_t i = 0; i < constructor_nids.size(); ++i)
             options.native_dependencies.back().exports.push_back(
                 {constructor_nids[i], SymbolKind::function, service_base + 2 * i});
-    if (progression && dynamic_agc && through == Through::launch && !scoped)
-        offer_progression(options);
-    return options;
 }
 }

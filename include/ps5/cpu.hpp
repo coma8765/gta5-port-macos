@@ -134,6 +134,23 @@ struct Engine {
     virtual void set_prt_ranges(std::span<const PrtRange>) {
         throw std::runtime_error("unsupported_prt");
     }
+    // Paused owner only. Give the GPU RW access while denying all guest
+    // CPU accesses. Privileged Engine::read/write still reach the backing.
+    virtual void protect_gpu_only(uint64_t, uint64_t) {
+        throw std::runtime_error("unsupported_data_protection");
+    }
+    // Map fresh device storage while paused. Backends may avoid creating
+    // a guest CPU view until its permissions are actually changed.
+    virtual void map_gpu_only(uint64_t address, uint64_t size) {
+        if (!size || (address | size) % 16384 || size > UINT64_MAX - address)
+            throw std::invalid_argument("invalid_mapping");
+        map(address, size, 6);
+        try { protect_gpu_only(address, size); }
+        catch (...) {
+            unmap_data(address, size);
+            throw;
+        }
+    }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
 // Neither creates another logical guest thread.
@@ -146,6 +163,8 @@ std::unique_ptr<Engine> unicorn();
 std::unique_ptr<Engine> fexcore(bool aot = false);
 bool fexcore_available();
 bool fexcore_primary_available();
+// Build capability only. The dispatcher validates guest text at execution.
+bool generated_arm_available(bool checked_plan);
 void enable_rosetta(Engine&);
 void enable_arm64_batches(Engine&);
 struct NativeBlockStats { uint64_t iterations{}, bytes{}, plain_hits{}; };

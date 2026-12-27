@@ -66,13 +66,7 @@ struct ScopedFusionStorage {
         if (direct.dispatch(scoped_direct_nids[1], slot, {.rdi=length, .rsi=page, .rdx=3, .rcx=8})) return 0;
         const auto physical = slot.value;
         try {
-            engine.map(at, length, 6);
-            try {
-                engine.protect_gpu_readonly(at, length);
-            } catch (...) {
-                engine.unmap_data(at, length);
-                throw;
-            }
+            DirectView{at, length, 0x12}.install(engine);
         } catch (...) {
             if (direct.dispatch(scoped_direct_nids[2], slot, {.rdi=physical, .rsi=length}))
                 throw std::runtime_error(rollback_error);
@@ -80,6 +74,7 @@ struct ScopedFusionStorage {
         }
         maps.mappings.push_back({at, physical, length, 0x12, ScopedMap::shader_flag});
         maps.used += length;
+        maps.changed();
         vm = staged;
         fresh = at;
         return pending = at;
@@ -98,6 +93,7 @@ struct ScopedFusionStorage {
                 vm.munmap(m.address, m.size)) throw std::runtime_error(rollback_error);
             maps.mappings.pop_back();
             maps.used -= m.size;
+            maps.changed();
         }
         fresh = pending = requested = 0;
     }

@@ -146,12 +146,21 @@ public:
     uint64_t mapped_bytes() const { return live_bytes; }
     FexMemory(const FexMemory&) = delete;
     FexMemory& operator=(const FexMemory&) = delete;
+private:
+    uint8_t* map_region(uint64_t address, uint64_t size, unsigned flags);
+public:
     uint8_t* map(uint64_t address, uint64_t size, unsigned elf);
+    uint8_t* map_gpu_only(uint64_t address, uint64_t size) {
+        return map_region(address, size, gpu_only);
+    }
     // Rollback only, before the backing was accepted by uc_mem_map_ptr.
     void discard_unpublished(uint64_t address, uint64_t size);
     // Paused owner only. Stage fragments before calling the backing consumer.
     // The consumer must remove its own references before returning.
     void unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach);
+    // Internal protection tag, never an ELF map permission. No R/W/X
+    // bits, but unlike a guard page this data remains mutable by its owner.
+    static constexpr unsigned gpu_only = 8;
     void protect(uint64_t address, uint64_t size, unsigned elf);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
     void release_gpu_pages() {

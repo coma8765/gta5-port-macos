@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ps5/cpu.hpp"
+#include "services/session_mapping.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "cpu/arm_capture_refresh.hpp"
 #endif
@@ -10,7 +10,6 @@
 #include <bit>
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <span>
 #include <stdexcept>
 
@@ -34,10 +33,10 @@ inline bool direct_map_binding(const loader::Binding& binding, uint64_t trap) {
 // MemoryPool.cpp:60-90 and DirectMemory.cpp:1554-1570.
 // Guest offsets are session-local. Limit this model to one named mapping
 // of each whole type-12 allocation. No release, fixed mappings or aliases.
-class DirectMemory {
+class DirectMemory : public SessionMapping<DirectMemory> {
     struct Allocation {
         uint64_t size;
-        std::unique_ptr<uint8_t[]> backing;
+        uint64_t generation{};
         uint64_t address{};
         bool cpu_only{};
         std::array<uint8_t, 32> name{};
@@ -65,6 +64,11 @@ class DirectMemory {
             throw std::runtime_error("direct_output_unwritable");
     }
 
+public:
+    DirectMemory() = default;
+    DirectMemory(DirectMemory&&) = default;
+    DirectMemory& operator=(DirectMemory&&) = default;
+
     static std::array<uint8_t, 32> read_name(cpu::GuestMemory& memory, uint64_t name) {
         std::array<uint8_t, 32> bytes{};
         for (size_t i = 0; i < bytes.size(); ++i) {
@@ -76,10 +80,9 @@ class DirectMemory {
         throw std::runtime_error("unsupported_direct_name");
     }
 
-public:
     static constexpr uint64_t base = 0x52000000;
     // Reserve enough offset space for two 4K color targets plus command
-    // storage. The backing is allocated only on a supported request.
+    // storage. Backing is installed only at map time.
     static constexpr uint64_t capacity = 128 * 1024 * 1024;
     static_assert(base + capacity <= 0x60000000);
 
@@ -89,49 +92,29 @@ public:
     static constexpr uint64_t worker_capacity = 384 * 1024 * 1024;
     static_assert(worker_base + worker_capacity <= 0x50000000);
 
-    // GPU registration requires an entire GPU-visible allocation owned by this
-    // session. Adjacent mappings do not form one larger surface.
+    std::optional<DirectView> direct_view(uint64_t address, uint64_t size) const {
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        cpu::CaptureRefresh::Leaf refresh(cpu::CaptureRefresh::ownership);
+#endif
+        for (const auto& [_, a] : allocations) {
+            DirectView view{a.address, a.size, a.cpu_only ? 2u : 0x32u};
+            if (view.contains(address, size)) return view;
+        }
+        return std::nullopt;
+    }
+
+    // Named allocations are immutable until engine teardown.
+    uint64_t generation() const {
+        uint64_t latest = 0;
+        for (const auto& [_, a] : allocations)
+            if (a.generation > latest) latest = a.generation;
+        return latest;
+    }
+
+    // Registration requires an exact shared allocation.
     bool mapped(uint64_t address, uint64_t size) const {
-#ifdef PS5_ARM_CAPTURE_REFRESH
-        cpu::CaptureRefresh::Leaf refresh(cpu::CaptureRefresh::ownership);
-#endif
-        if (!address || !size) return false;
-        for (const auto& [_, allocation] : allocations) {
-            if (!allocation.cpu_only && allocation.address == address && allocation.size == size)
-                return true;
-        }
-        return false;
-    }
-
-    // Capture may read a subrange of one mapped GPU allocation. A
-    // reserved physical offset has no virtual address until map_named
-    // commits. Engine GPU permissions are an independent requirement.
-    [[nodiscard]] bool gpu_contains(uint64_t address, uint64_t size) const {
-#ifdef PS5_ARM_CAPTURE_REFRESH
-        cpu::CaptureRefresh::Leaf refresh(cpu::CaptureRefresh::ownership);
-#endif
-        if (!size) return false;
-        for (const auto& [_, allocation] : allocations) {
-            if (allocation.cpu_only || !allocation.address || address < allocation.address) continue;
-            if (size <= allocation.size && address - allocation.address <= allocation.size - size)
-                return true;
-        }
-        return false;
-    }
-
-    // Guest CPU ranges may start inside one live CPU-only mapping. Check
-    // the offset by subtraction so a wrapped end cannot pass.
-    bool cpu_contains(uint64_t address, uint64_t size) const {
-#ifdef PS5_ARM_CAPTURE_REFRESH
-        cpu::CaptureRefresh::Leaf refresh(cpu::CaptureRefresh::ownership);
-#endif
-        if (!size) return false;
-        for (const auto& [_, allocation] : allocations) {
-            if (allocation.cpu_only && address >= allocation.address && size <= allocation.size &&
-                address - allocation.address <= allocation.size - size)
-                return true;
-        }
-        return false;
+        const auto view = direct_view(address, size);
+        return view && view->length == size && view->protection == 0x32;
     }
 
     uint32_t allocate(cpu::GuestMemory& memory, uint64_t size, uint64_t alignment,
@@ -140,7 +123,7 @@ public:
         if (size > capacity) throw std::runtime_error("direct_memory_exhausted");
         auto& cursor = worker ? worker_physical : next_physical;
         const auto offset = aligned(cursor, size, alignment, worker ? capacity + worker_capacity : capacity);
-        auto [it, added] = allocations.emplace(offset, Allocation{size, std::make_unique<uint8_t[]>(size)});
+        auto [it, added] = allocations.emplace(offset, Allocation{size});
         if (!added) throw std::runtime_error("direct_allocation_conflict");
         try {
             store(memory, output, offset);
@@ -154,7 +137,7 @@ public:
 
     // OpenAGC/OpenAGC@3c7e8072f0d7684e930454794fd5c02056946d73
     // examples/cube/ps5_platform.c:14-17. 0x32 requests CPU RW and GPU RW.
-    // The paused runtime installs non-executable RW pages, copies the backing
+    // The paused runtime installs non-executable RW pages
     // and marks GPU visibility only for the default profile. CPU-only
     // mapping requires explicit opt-in and the exact observed protection.
     template<class Map>
@@ -164,7 +147,7 @@ public:
         if (protection != (cpu_only ? 2u : 0x32u) || flags)
             throw std::runtime_error("unsupported_direct_mapping");
         auto it = allocations.find(physical);
-        if (it == allocations.end() || size != it->second.size || !it->second.backing)
+        if (it == allocations.end() || size != it->second.size || it->second.address)
             throw std::runtime_error("invalid_direct_allocation");
         auto& allocation = it->second;
         const bool worker = physical >= capacity;
@@ -178,12 +161,12 @@ public:
             throw std::runtime_error("unsupported_direct_hint");
         // Check write access before installing the separate guest mapping.
         store(memory, output, 0);
-        map(address, std::span<const uint8_t>(allocation.backing.get(), size));
+        map(address, DirectView{address, size, uint32_t(protection)});
         store(memory, output, address);
         allocation.address = address;
         allocation.cpu_only = cpu_only;
         allocation.name = label;
-        allocation.backing.reset();
+        allocation.generation = next_mapping_generation();
         cursor = address + size;
         return 0;
     }

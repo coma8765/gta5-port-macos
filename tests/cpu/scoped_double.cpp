@@ -4,6 +4,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -433,6 +434,62 @@ struct Cases {
               prior,source,scoped,std::bit_cast<Lanes>(forms[0].result),0);
     }
 
+    void unpack_high() {
+        using Words = std::array<uint32_t,8>;
+        const auto a = std::bit_cast<Lanes>(Words{1,2,3,4,5,6,7,8});
+        const auto b = std::bit_cast<Lanes>(Words{9,10,0xff800011,12,13,14,15,16});
+        for (bool wide : {false,true}) {
+            const uint8_t vex = wide ? 0x7c : 0x78;
+            const unsigned width = wide ? 32 : 16;
+            const auto expected = std::bit_cast<Lanes>(wide ?
+                Words{3,0xff800011,4,12,7,15,8,16} : Words{3,0xff800011,4,12});
+            // Seed the destination's upper lanes, then copy the entire result back.
+            probe({0xc5,0x7e,0x6f,0x5f,32,  // vmovdqu ymm11, [rdi+32]
+                   0xc5,0xfe,0x6f,0x3f,     // vmovdqu ymm7, [rdi]
+                   0xc4,uint8_t(wide ? 0x41 : 0xc1),vex,0x15,uint8_t(wide ? 0xd3 : 0xfb),
+                   0xc5,uint8_t(wide ? 0x7e : 0xfe),0x7f,uint8_t(wide ? 0x17 : 0x3f), // vmovdqu [rdi], ymm10/7
+                   0xc5,0xfe,0x6f,7}, a,b,scoped,expected,0);
+            const std::vector<uint8_t> mem{0xc5,uint8_t(vex | 0x80),0x15,6};
+            probe(mem,a,b,scoped,expected,0,UINT64_MAX,3,{},width);
+            probe(mem,a,b,scoped,a,0,UINT64_MAX,3,"read_unmapped",width);
+        }
+    }
+
+    void reciprocal_sqrt() {
+        using Words = std::array<uint32_t,8>;
+        const auto a = std::bit_cast<Lanes>(Words{0,0x80000000,1,0x807fffff,
+                                                  0x7f800000,0xbf800000,0xff801234,0x7fc05678});
+        for (bool wide : {false,true}) {
+            const unsigned width = wide ? 32 : 16;
+            const uint8_t vex = wide ? 0xfc : 0xf8;
+            Words special{0x7f800000,0xff800000,0x7f800000,0xff800000};
+            if (wide) special = {special[0],special[1],special[2],special[3],
+                                  0,0xffc00000,0xffc01234,0x7fc05678};
+            const auto expected = std::bit_cast<Lanes>(special);
+            probe({0xc5,vex,0x52,0xc0},a,{},0x1f80,expected,0);
+            const std::vector<uint8_t> mem{0xc5,vex,0x52,6};
+            probe(mem,a,a,scoped|4,expected,0,UINT64_MAX,3,{},width,true);
+            probe(mem,a,a,scoped,a,0,UINT64_MAX,3,"read_unmapped",width,true);
+        }
+        const std::array<float,8> input{1,2,3,4,0x1p-126f,0x1.fffffep127f,0.125f,33};
+        const uint8_t program[]{
+            0xc5,0xfe,0x6f,0x17,  // vmovdqu ymm2, [rdi]
+            0xc5,0xfc,0x52,0xda,  // vrsqrtps ymm3, ymm2
+            0xc5,0xfe,0x7f,0x1f,0xcc};
+        cpu.write(next,program);
+        cpu.write(data,std::bit_cast<Bytes>(input));
+        auto id = cpu.create({.rip = next, .rdi = data});
+        next += 64;
+        if (cpu.run(id,8,std::chrono::steady_clock::now()+3s).reason != Reason::service)
+            throw std::runtime_error("VRSQRTPS execution");
+        Bytes output{};
+        cpu.read(data,output);
+        const auto approx = std::bit_cast<decltype(input)>(output);
+        for (unsigned i = 0; i < input.size(); ++i)
+            if (!(std::abs(approx[i]*std::sqrt(double(input[i]))-1) <= 1.5*0x1p-12))
+                throw std::runtime_error("VRSQRTPS relative error");
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -488,6 +545,8 @@ int main(int argc, char** argv) try {
     cases.merge_memory_halves();
     cases.shuffle_double();
     cases.duplicate_lanes();
+    cases.unpack_high();
+    cases.reciprocal_sqrt();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());

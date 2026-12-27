@@ -250,22 +250,30 @@ public:
     // pair, including HI flags, before consulting guest memory. The caller
     // snapshots the code itself while the same submission remains paused.
     std::optional<Shader::Program> verified_program(cpu::GuestMemory& memory, Shader::ProgramPair pair,
-                                                     auto&& owned) const {
-        if (!pair[0] || pair[2] != pair[0] + 1) return std::nullopt;
+                                                     auto&& owned, const char** failure = nullptr,
+                                                     std::vector<uint8_t>* verified_header = nullptr) const {
+        if (failure) *failure = nullptr;
+        auto reject = [&](const char* reason) {
+            if (failure) *failure = reason;
+            return std::nullopt;
+        };
+        if (!pair[0] || pair[2] != pair[0] + 1) return reject("invalid_program_pair");
         const auto found = programs.lower_bound({pair, 0});
-        if (found == programs.end() || found->first != pair) return std::nullopt;
+        if (found == programs.end() || found->first != pair) return reject("absent_program_pair");
         const auto next = std::next(found);
-        if (next != programs.end() && next->first == pair) return std::nullopt;
+        if (next != programs.end() && next->first == pair) return reject("ambiguous_program_pair");
         const auto* match = &live.at(found->second);
         try {
-            if (validate(found->second, *match) != pair) return std::nullopt;
-        } catch (const std::runtime_error&) { return std::nullopt; }
-        if (!owned(match->record.header, match->image.size(), false) ||
-            !owned(match->record.code, match->code_size, true)) return std::nullopt;
+            if (validate(found->second, *match) != pair) return reject("mismatched_program_pair");
+        } catch (const std::runtime_error&) { return reject("invalid_shader_registration"); }
+        if (!owned(match->record.header, match->image.size(), false)) return reject("unowned_shader_header");
+        if (!owned(match->record.code, match->code_size, true)) return reject("unowned_shader_code");
         Image current(match->image.size());
-        if (memory.read(match->record.header, current) != cpu::CopyResult::ok || current != match->image)
-            return std::nullopt;
-        return Shader::Program{match->record, {current.size(), match->code_size}};
+        if (memory.read(match->record.header, current) != cpu::CopyResult::ok)
+            return reject("unreadable_shader_header");
+        if (current != match->image) return reject("changed_shader_header");
+        if (verified_header) *verified_header = std::move(current);
+        return Shader::Program{match->record, {match->image.size(), match->code_size}};
     }
 
     uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,

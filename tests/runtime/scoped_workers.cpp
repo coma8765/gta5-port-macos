@@ -1,4 +1,6 @@
 #include "scoped_schedule.hpp"
+#include "services/scoped_equeue.hpp"
+#include "services/guest_clock.hpp"
 #include "scoped_thread_exit.hpp"
 #include "scoped_providers.hpp"
 #include "checkpoint/archive.hpp"
@@ -24,21 +26,41 @@ void scaled_timer() {
     engine->map(text, page, 5);
     engine->write(text, std::array<uint8_t, 1>{0xcc});
     const auto id = engine->create({.rip=text, .fs=fs});
-    services::FallbackKernel kernel(nullptr, fs);
-    ScopedCallbacks bridge;
     runtime::Session session(*engine, std::array{id}, 64, 16, Host::now() + 2s);
-    ScopedSchedule schedule(session, kernel, {id, fs, fs, fs + page}, bridge, fs + 320);
     const std::array traps{runtime::Trap{text, text + 1}};
-    const auto event = schedule.next(traps);
+    const auto event = session.waits.next(traps);
     services::Counter counter;
     const auto ticks = counter.read();
     const auto start = Host::now();
-    check(schedule.delay(event, 33, 3000) && !session.has_runnable(), "scaled timer not parked");
-    const auto resumed = schedule.next(traps);
+    check(session.waits.delay(event, 33, 3000) && !session.has_runnable(), "scaled timer not parked");
+    const auto resumed = session.waits.next(traps);
     check(Host::now() - start >= 12ms - 1us, "scaled sleep returned early");
     check(counter.read() - ticks >= services::Counter::frequency() * 3 / 1000, "scaled TSC elapsed");
-    check(resumed.thread == id && !schedule.delay(resumed, 33, 3000), "scaled timer double park");
-    schedule.validate(33);
+    check(resumed.thread == id && !session.waits.delay(resumed, 33, 3000), "scaled timer double park");
+    session.waits.validate(33);
+
+    services::ScopedEqueue queues;
+    auto sleep = event;
+    std::atomic_bool cancel{};
+    runtime::Session serial(*engine, std::array{id}, 64, 16, Host::now() + 2s);
+    serial.bind_cancellation(cancel);
+    auto delay = [&](uint32_t us) {
+        sleep.exit.state.rdi = us;
+        return serial.waits.serialized_wait(sleep, 34, [&] {
+            return runtime::kernel_wait(serial.waits, queues, engine->memory(), runtime::KernelWait::sleep, sleep, 34);
+        });
+    };
+    check(!delay(0), "zero sleep failed");
+    const auto began = Guest::steady_now();
+    check(!delay(500) && !delay(500) && Guest::steady_now() - began >= 1ms,
+          "serialized sleep lost guest deadline or skipped second delay");
+    cancel = true;
+    try {
+        delay(2000000);
+        throw std::runtime_error("cancelled sleep completed");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "cancelled", "wrong sleep cancellation");
+    }
 }
 }
 
@@ -220,12 +242,20 @@ int main() try {
     const std::array traps{runtime::Trap{parent_pc, parent_pc + 1},
                            runtime::Trap{parent_pc + 1, parent_pc + 2},
                            runtime::Trap{ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1}};
-    const auto pending = schedule.next(traps);
+    std::atomic_bool stop{};
+    session.bind_cancellation(stop);
+    auto expect_cancel = [&] {
+        stop = true;
+        expect([&] { session.waits.next(traps); }, "cancelled");
+        stop = false;
+    };
+    expect_cancel();
+    const auto pending = session.waits.next(traps);
     check(pending.thread == parent && pending.exit.trap_pc == parent_pc, "parent did not enter");
     add(schedule.select(pending).exits, a);
-    check(!schedule.delay(pending, 33, 0), "zero sleep parked");
+    check(!session.waits.delay(pending, 33, 0), "zero sleep parked");
     const auto before_sleep = std::chrono::steady_clock::now();
-    check(schedule.delay(pending, 33, 1000) && !session.has_runnable(), "timer did not park");
+    check(session.waits.delay(pending, 33, 1000) && !session.has_runnable(), "timer did not park");
     // Consume a parked event, then restore only scheduler state. Neither
     // scheduler retry executes guest code or writes guest memory.
     auto check_retry = [&](uint64_t caller) {
@@ -238,23 +268,30 @@ int main() try {
         auto visit = [&](auto& ar) { ar(schedule, workers); };
         checkpoint::Archive{}.save(path, {}, visit);
         add(schedule.select(pending).exits, b);
-        const auto first_try = schedule.next(traps);
+        // A fresh session must rebuild the pending call and callback owner.
+        // The engine stays stopped at the INT3 throughout these retries.
+        services::FallbackKernel fresh_kernel(nullptr, parent_fs);
+        runtime::Session fresh(*engine, std::array{parent}, 64, 16,
+                               std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        ScopedSchedule restored(fresh, fresh_kernel, {parent, parent_fs, data, data + page}, bridge, data + 320);
+        checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored, workers); });
+        const auto replay = fresh.waits.next(traps);
+        check(replay.thread == parent && replay.exit.trap_pc == parent_pc &&
+              restored.select(replay).exits.size() == 1, "fresh session lost parked call");
+        fresh.waits.validate(caller);
+        const auto first_try = session.waits.next(traps);
         check(first_try.thread == parent && first_try.exit.trap_pc == parent_pc, "wrong parked call");
-        schedule.validate(caller);
+        session.waits.validate(caller);
         checkpoint::Archive{}.load(path, {}, visit);
         check(schedule.select(pending).exits.size() == 1, "pending destructor checkpoint");
     };
     check_retry(33);
-    std::atomic_bool stop{true};
-    bool cancelled = false;
-    try { schedule.next(traps, &stop); }
-    catch (const std::runtime_error& e) { cancelled = std::string_view(e.what()) == "cancelled"; }
-    check(cancelled, "sleep ignored cancellation");
-    const auto timer = schedule.next(traps);
+    expect_cancel();
+    const auto timer = session.waits.next(traps);
     check(timer.thread == parent && timer.exit.trap_pc == parent_pc &&
           std::chrono::steady_clock::now() - before_sleep >= std::chrono::microseconds(1000) &&
-          !schedule.delay(timer, 33, 1000), "timer resume");
-    schedule.validate(33);
+          !session.waits.delay(timer, 33, 1000), "timer resume");
+    session.waits.validate(33);
     ScopedWorkers::Worker third{};
     r.rcx = data + 384;
     auto set_mask = [&](uint64_t mask) {
@@ -286,15 +323,17 @@ int main() try {
           schedule.join(memory, parent_fs, parent_fs, result) == 11 &&
           schedule.join(memory, parent_fs, UINT64_MAX, result) == 3, "join identity");
     expect(join, "scoped_join_wait");
-    schedule.park(pending, 42);
+    session.waits.sleep_until_ready(pending, 42);
     ScopedWorkers::Worker fourth{};
     const auto child_arg = r.rcx;
     r.rcx = data + 392;
     check(!workers.create(attrs, r, false, fourth), "competing worker");
     schedule.start(fourth, bridge, data + 320);
     check(schedule.join(memory, fourth.fs, third.fs, result) == 45, "competing join accepted");
-    const auto child = schedule.next(traps);
-    check(child.thread == third.thread && child.exit.trap_pc == ScopedWorkers::return_trap &&
+    session.waits.wake();
+    const auto child = session.waits.next(traps);
+    check(child.thread == third.thread, "unrelated wake retried join before worker exit");
+    check(child.exit.trap_pc == ScopedWorkers::return_trap &&
           schedule.select(child).error_slot == data + 324 && !read(result) && read(child_arg) == seed,
           "parked parent advanced");
     auto& pending_exits = schedule.select(child).exits;
@@ -307,20 +346,21 @@ int main() try {
     check(schedule.join(memory, fourth.fs, third.fs, result) == 45 && !read(result),
           "completed result stolen from parked joiner");
     check_retry(42);
-    const auto retry = schedule.next(traps);
+    expect_cancel();
+    const auto retry = session.waits.next(traps);
     check(retry.thread == parent && retry.exit.trap_pc == parent_pc &&
           schedule.select(retry).error_slot == data + 320, "join retry");
-    expect([&] { schedule.validate(41); }, "changed_scoped_return");
-    schedule.validate(42);
+    expect([&] { session.waits.validate(41); }, "changed_scoped_return");
+    session.waits.validate(42);
     check(!kernel_join(third.fs) && read(result) == child_arg && join() == 3 &&
           kernel_join(third.fs) == 0x80020003u, "join publication");
     engine->set_rax(parent, 0);
-    const auto other = schedule.next(traps);
+    const auto other = session.waits.next(traps);
     check(other.thread == fourth.thread && other.exit.trap_pc == ScopedWorkers::return_trap &&
           schedule.select(other).worker.fs == fourth.fs && other.exit.state.rax == r.rcx,
           "second worker return");
     schedule.finish(other.thread, other.exit.state.rax);
-    const auto resumed = schedule.next(traps);
+    const auto resumed = session.waits.next(traps);
     check(resumed.exit.trap_pc == parent_pc + 1, "parent did not resume");
     schedule.select(resumed);
     check(schedule.join(memory, parent_fs, fourth.fs, text) == 14 &&
@@ -335,15 +375,15 @@ int main() try {
     using namespace services::scoped_posix;
     check(!sync(mutex_lock), "lock before wait");
     expect([&] { sync(cond_wait); }, "scoped_cond_release");
-    schedule.sleep_until_ready(resumed, 43);
-    schedule.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });
-    schedule.wake();
-    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    session.waits.sleep_until_ready(resumed, 43);
+    session.waits.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });
+    session.waits.wake();
+    expect([&] { session.waits.next(traps); }, "scoped_workers_blocked");
     check(!conditions.dispatch(cond_signal, memory, {.rdi = cond_slot}, third.fs), "signal parked worker");
-    schedule.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });
-    schedule.wake();
-    const auto notified = schedule.next(traps);
-    schedule.validate(43);
+    session.waits.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });
+    session.waits.wake();
+    const auto notified = session.waits.next(traps);
+    session.waits.validate(43);
     check(notified.thread == parent && !sync(cond_wait), "notified worker did not reacquire");
     services::ScopedEqueue queues;
     const auto& ops = services::scoped_equeue_nids;
@@ -352,15 +392,15 @@ int main() try {
     idle.exit.state.rdi = read(data + 432);
     const auto handle = idle.exit.state.rdi;
     check(!queues.dispatch(ops[3], memory, {.rdi = handle, .rsi = 9}), "register user event");
-    schedule.sleep_on_queue(idle, 44);
-    schedule.notify_queues(queues);
-    schedule.wake();
-    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    session.waits.sleep_on_queue(idle, 44);
+    session.waits.notify_queues(queues);
+    session.waits.wake();
+    expect([&] { session.waits.next(traps); }, "scoped_workers_blocked");
     check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "trigger event");
-    schedule.notify_queues(queues);
-    schedule.wake();
-    check(schedule.next(traps).thread == parent, "missing event wake");
-    schedule.validate(44);
+    session.waits.notify_queues(queues);
+    session.waits.wake();
+    check(session.waits.next(traps).thread == parent, "missing event wake");
+    session.waits.validate(44);
     auto& request = idle.exit.state;
     request.rsi = data + 640;
     request.rdx = 1;
@@ -370,20 +410,40 @@ int main() try {
     check(!receive(), "consume previous notification");
     for (uint64_t timeout : {500u, 30000000u}) {
         check(memory.write(request.r8, std::bit_cast<Word>(timeout)) == cpu::CopyResult::ok, "set timeout");
-        expect(receive, "equeue_would_block");
-        schedule.sleep_until_ready(idle, 45, queues.deadline(parent_fs));
+        check(!runtime::kernel_wait(session.waits, queues, memory, runtime::KernelWait::queue, idle, 45), "queue did not park");
         if (timeout > 500) {
             check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "timed event");
-            schedule.notify_queues(queues);
-            schedule.wake();
+            session.waits.notify_queues(queues);
+            session.waits.wake();
         }
-        check(schedule.next(traps).thread == parent, "missing timed queue wake");
-        schedule.validate(45);
+        check(session.waits.next(traps).thread == parent, "missing timed queue wake");
+        session.waits.validate(45);
         check(receive() == (timeout == 500 ? 0x8002003cu : 0u) && !queues.has_timed_waits(),
               "timed queue completion");
     }
-    schedule.park(resumed, 43);
-    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    runtime::Session serial(*engine, std::array{parent}, 64, 16,
+                            std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    auto serial_receive = [&] {
+        return serial.waits.serialized_wait(idle, 46, [&] {
+            return runtime::kernel_wait(serial.waits, queues, memory, runtime::KernelWait::queue, idle, 46);
+        });
+    };
+    check(memory.write(request.r8, std::bit_cast<Word>(uint64_t{500})) == cpu::CopyResult::ok, "timeout");
+    check(serial_receive() == 0x8002003cu && !queues.has_timed_waits(), "serialized queue timeout");
+    check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}) && !serial_receive(),
+          "serialized queue signal");
+    session.waits.park(resumed, 43);
+    expect([&] { session.waits.next(traps); }, "scoped_workers_blocked");
+    // Simulate a delayed notification after restart with the same thread
+    // identity. Each launch must wake only its own saved import.
+    runtime::Session next_session(*engine, std::array{parent}, 64, 16,
+                                  std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    next_session.waits.park(resumed, 99);
+    session.waits.wake();
+    expect([&] { next_session.waits.next(traps); }, "scoped_workers_blocked");
+    next_session.waits.wake();
+    check(next_session.waits.next(traps).thread == parent, "restart lost its own notification");
+    next_session.waits.validate(99);
     for (unsigned i = 4; i < ScopedWorkers::max_workers; ++i)
         check(!workers.create(attrs, r, false, second), "premature worker limit");
     const auto last = second.fs;

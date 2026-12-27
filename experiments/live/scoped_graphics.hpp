@@ -64,7 +64,10 @@ inline ScopedGraphicsResult stage_scoped_graphics(const gpu::SubmissionCapture& 
         case Unit::registers:
             if (p[0] == 0xc0036300 || p[0] == 0xc0036400 || p[0] == 0xc0039f00) {
                 auto& bank = p[0] == 0xc0036300 ? state.shader : state.user_config;
-                auto data = scoped_input(capture, p[1] | (uint64_t(p[2]) << 32), p[4] * 8);
+                const auto address = p[1] | (uint64_t(p[2]) << 32);
+                const auto size = size_t(p[4]) * 8;
+                const auto data = p[0] == 0xc0036300 ? scoped_chain_table(capture, address, size)
+                                                      : scoped_input(capture, address, size);
                 for (size_t off = 0; off < data.size(); off += 8) {
                     std::array<uint32_t,2> pair;
                     std::memcpy(pair.data(), data.data() + off, 8);

@@ -5,11 +5,7 @@
 namespace ps5::runtime::live_profile {
 enum class StepControl { invalid, advance, cross, stop, right, jump_right, left, hold_cross, wiggle };
 
-inline StepControl step_control(std::string_view text, std::string_view receipt) {
-    const auto newline = text.find('\n');
-    if (newline == text.npos || newline + 1 >= text.size() || !text.ends_with('\n') || receipt.empty() ||
-        text.substr(newline + 1, text.size() - newline - 2) != receipt) return StepControl::invalid;
-    const auto action = text.substr(0, newline);
+inline StepControl step_action(std::string_view action) {
     if (action == "advance") return StepControl::advance;
     if (action == "cross") return StepControl::cross;
     if (action == "wiggle") return StepControl::wiggle;
@@ -19,6 +15,13 @@ inline StepControl step_control(std::string_view text, std::string_view receipt)
     if (action == "jump-right") return StepControl::jump_right;
     if (action == "stop") return StepControl::stop;
     return StepControl::invalid;
+}
+
+inline StepControl step_control(std::string_view text, std::string_view receipt) {
+    const auto newline = text.find('\n');
+    if (newline == text.npos || newline + 1 >= text.size() || !text.ends_with('\n') || receipt.empty() ||
+        text.substr(newline + 1, text.size() - newline - 2) != receipt) return StepControl::invalid;
+    return step_action(text.substr(0, newline));
 }
 
 struct PadHold {

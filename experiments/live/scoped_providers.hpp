@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/kernel_wait.hpp"
 #include "scoped_fallback.hpp"
 #include "scoped_extensions.hpp"
 #include "scoped_batches.hpp"
@@ -47,8 +48,9 @@
 #include "services/scalar_math.hpp"
 
 namespace ps5::runtime::live_profile {
-// An independent catalog for applications with scoped module/library IDs.
-// Leave the existing launcher and its fixed object and trap layout untouched.
+using runtime::scoped_usleep_nid;
+using runtime::scoped_posix_usleep_nid;
+// Additional object and trampoline storage owned by the session.
 inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
@@ -83,9 +85,6 @@ inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
     "Jmi+9w9u0E4", "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
 };
 
-inline constexpr std::string_view scoped_usleep_nid = "1jfXLRVzisc";
-
-inline constexpr std::string_view scoped_posix_usleep_nid = "QcteRwbsnV0";
 inline constexpr std::string_view scoped_kernel_join_nid = "onNY9Byn-W8";
 inline constexpr std::string_view scoped_kernel_exit_nid = "3kg7rT0NQIs";
 
@@ -207,10 +206,8 @@ inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_vi
     return index < web_modules.size() && module == web_modules[index] && nid == services::scoped_web_nids[index];
 }
 
-inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects) {
+inline void offer_session_services(loader::LinkOptions& options, const services::NativeObjects* objects) {
     using namespace loader;
-    auto options = profile(Through::launch, true, true, true, /*scoped=*/true);
-    options.scoped_native = true;
     add_offline_dependencies(options);
     auto& catalog = options.native_dependencies;
     catalog.push_back({"libSceAmpr.prx", "libSceAmpr", "libSceAmpr",
@@ -256,12 +253,13 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.exports.push_back({std::string(nid), SymbolKind::function, next});
                 next += 16;
             };
-            for (auto nid : services::scoped_memory_nids) install(nid);
+            for (auto nid : services::callback_allocation_nids) install(nid);
+            for (auto nid : services::transfer_nids) install(nid);
             for (auto nid : services::scoped_cxx_nids) install(nid);
             install(services::scoped_printf_nid);
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
-                if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+                if (!std::ranges::count(services::callback_allocation_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
             if (next > batch_first) throw std::runtime_error("scoped_callback_batch_collision");
         }
@@ -375,7 +373,10 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
     }
     offer_missing_calls(options);
-    offer_progression(options, true);
+}
+
+inline void offer_extensions(loader::LinkOptions& options) {
+    using namespace loader;
     for (auto& dep : options.native_dependencies) {
         uint64_t address = web_model_end;
         for (const auto& ext : extended_imports) {
@@ -389,7 +390,6 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     }
     extend_scoped_dependencies(options);
     ScopedBatches::offer(options);
-    return options;
 }
 
 // Keep the profiled launcher's positive-base restriction separate. A
@@ -407,14 +407,16 @@ inline double scoped_pow(double base, double exponent) {
 // The startup catalog and live slot checks have already qualified the
 // importer. Keep primary XMM services on their original trap addresses.
 inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
-                           const cpu::Registers& regs) {
+                           const cpu::Registers& regs, uint64_t errno_address = scoped_errno_address) {
     using namespace services;
     // Keep repeated sample generation on the same qualified primary adapter.
     if (nid == sinf_nid) {
         constexpr auto sine = std::ranges::find(adapters, sinf_nid, &Adapter::nid);
         static_assert(sine != adapters.end() && sine->module == "libc");
         if (pc != sine->trap) return false;
-        engine.set_scalar_result(thread, guest_sinf(engine.scalar_args(thread)[0]));
+        uint32_t error{};
+        const auto result = scoped_trig(engine.scalar_args(thread)[0], error, guest_sinf);
+        publish_scoped_scalar(engine, thread, result, error, errno_address);
         return true;
     }
     auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
@@ -444,12 +446,16 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         return true;
     }
     float result;
-    if (nid == cosf_nid) result = guest_cosf(x);
+    uint32_t error{};
+    if (nid == asinf_nid) result = scoped_inverse_trig(nid, x, error);
+    else if (nid == cosf_nid) result = scoped_trig(x, error, guest_cosf);
+    else if (nid == atanf_nid) result = scoped_atan(x);
+    else if (nid == atan2f_nid) result = scoped_atan(x, y);
     else if (nid == fmodf_nid) result = guest_fmodf(x, y);
     else if (nid == remainderf_nid) result = guest_remainderf(x, y);
     else if (nid == frexpf_nid) result = guest_frexpf(engine.memory(), x, regs.rdi);
     else result = guest_float_math(op->operation, x, y, regs.rdi);
-    engine.set_scalar_result(thread, result);
+    publish_scoped_scalar(engine, thread, result, error, errno_address);
     return true;
 }
 
@@ -469,7 +475,7 @@ inline bool scoped_value(const loader::Binding& b, const services::NativeObjects
 
 inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                                 const loader::Binding& b, uint64_t pc, const cpu::Registers& regs,
-                                services::FallbackFiles* files = nullptr,
+                                services::GuestFiles* files = nullptr,
                                 services::ScopedAppContent* app = nullptr,
                                 services::ScopedPlayGo* playgo = nullptr,
                                 services::ScopedDialogs* dialogs = nullptr) {

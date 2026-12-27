@@ -278,6 +278,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if j < 0 or target - starts[j] >= len(spans[j][1]):
                 raise ValueError('unvalidated region entry')
         yield from native_region.emit(path, blocks, bind, lower, fuse)
+    graphs = tuple(graphs)
     graph_roots = set()
     for graph in graphs:
         import native_graph
@@ -290,6 +291,12 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting)
+    pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
+    yield '#ifdef PS5_ARM_FIXED_PAGES'
+    yield '#define PS5_ARM_FIXED_READ_PLAN 1'
+    addresses = ', '.join(map(literal, pages))
+    yield f'static constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
+    yield '#endif'
     for pc, seq in blocks.items():
         last = seq[-1][0]
         end = last.address + last.size

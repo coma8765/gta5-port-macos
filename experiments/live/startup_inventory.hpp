@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
 #include "runtime/module_read.hpp"
 #include "loader/relocation_inventory.hpp"
 #include "runtime/startup.hpp"
@@ -34,17 +34,7 @@ inline int startup_inventory(const char* source) {
         backing.emplace(*libc, object_base);
     }
     const auto* objects = backing ? &*backing : nullptr;
-    // Prefer the existing exact contract for its full dependency set. Never
-    // retry a failed scoped qualification against a less restrictive policy.
-    auto options = profile(Through::launch, true, true, true);
-    const bool exact = !extended && imports.modules.size() == options.native_dependencies.size() &&
-        imports.libraries.size() == imports.modules.size() &&
-        std::ranges::all_of(options.native_dependencies, [&](const auto& dep) {
-            return std::ranges::any_of(imports.modules, [&](const auto& item) {
-                return item.second.dependency == dep.dependency;
-            });
-        });
-    if (!exact) options = scoped_profile(objects);
+    const auto options = provider_catalog(session_providers(objects));
     auto plan = plan_typed(entry, [&](std::string_view name) -> std::optional<content::Bytes> {
         if (name == entry) return std::move(image);
         if (extended && name == path) return std::move(libc);
@@ -58,7 +48,8 @@ inline int startup_inventory(const char* source) {
         throw std::runtime_error("incomplete_scoped_plan");
     std::set<uint32_t> eager, unresolved, data, functions, stops;
     const auto* flag = std::getenv("PS5_IMPORT_REPORT");
-    const bool report = flag && std::string_view(flag) == "1";
+    const bool addresses = flag && std::string_view(flag) == "providers";
+    const bool report = addresses || (flag && std::string_view(flag) == "1");
     size_t deferred = 0, rejected = 0, bound = 0;
     for (size_t i = 0; i < m.relocations.size(); ++i) {
         const auto& r = m.relocations[i];
@@ -75,7 +66,9 @@ inline int startup_inventory(const char* source) {
                           << ' ' << ref.nid << ' ' << unsigned(ref.type) << ' '
                           << (b.deferred ? "deferred" : terminal ? "terminal" :
                               b.decision == BindingDecision::bound ? "bound" : "rejected")
-                          << ' ' << mod.version << ' ' << lib.version << '\n';
+                          << ' ' << mod.version << ' ' << lib.version;
+                if (addresses) std::cerr << ' ' << (b.selected ? b.selected->address : 0);
+                std::cerr << '\n';
             }
         }
         if (b.decision == BindingDecision::rejected) ++rejected;
@@ -101,8 +94,7 @@ inline int startup_inventory(const char* source) {
     }
     // Counts describe addresses only. Even a fully matched entry does not
     // establish dependency initialization, callable behavior or guest execution.
-    std::cout << R"({"executed":false,"profile":")" << (exact ? "exact" : "scoped")
-              << R"(","eager":)" << eager.size()
+    std::cout << R"({"executed":false,"profile":"scoped","eager":)" << eager.size()
               << R"(,"data":)" << data.size() << R"(,"functions":)" << functions.size()
               << R"(,"terminal":)" << stops.size() << R"(,"unresolved":)" << unresolved.size()
               << R"(,"eager_slots":)" << bound << R"(,"deferred_slots":)" << deferred

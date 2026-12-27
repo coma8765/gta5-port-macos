@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_submit.hpp"
+#include "runtime/agc_release.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,46 +12,17 @@
 
 namespace ps5::runtime::live_profile {
 namespace scoped_detail {
-using ReleaseBytes = std::array<uint8_t, 8>;
-struct ReleaseWrite {
-    uint64_t address, value;
-    ReleaseBytes before;
-    bool timestamp;
-};
+using release::ReleaseBytes;
+using release::ReleaseWrite;
+using release::publish_releases;
+using release::inline_release;
 
-inline void publish_releases(std::span<const ReleaseWrite> writes, auto&& store) {
-    size_t attempted = 0;
-    try {
-        for (const auto& entry : writes) {
-            ++attempted; // A throwing engine write may already have touched the label.
-            if (store(entry.address, std::bit_cast<ReleaseBytes>(entry.value)) != cpu::CopyResult::ok)
-                throw std::runtime_error("scoped_release_write_failed");
-        }
-    } catch (...) {
-        bool restored = true;
-        while (attempted) {
-            const auto& undo = writes[--attempted];
-            try {
-                if (store(undo.address, undo.before) != cpu::CopyResult::ok) restored = false;
-            } catch (...) {
-                restored = false; // Still try to restore earlier writes.
-            }
-        }
-        if (!restored) throw std::runtime_error("scoped_release_rollback_failed");
-        throw;
-    }
-}
-}
-
-// AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp, ReleaseMemValue
-// and DecodeLabelWrite. Scoped queues have no outstanding work. Only
-// timestamp and immediate releases without interrupts can retire inline.
-namespace scoped_detail {
-inline bool inline_release(const uint32_t* p) {
-    // Event 0x28, index 5, no GCR operations, memory destination.
-    // Cache policy does not alter the label value on shared host memory.
-    return p[0] == 0xc0064900 && (p[1] & ~0x06000000u) == 0x528 &&
-           (p[2] == (3u << 29) || p[2] == (2u << 29)) && !p[7];
+inline void sample_release_times(std::span<ReleaseWrite> writes, const services::ScopedMap& mappings,
+                                 auto&& clock_ticks) {
+    const auto generation = mappings.generation();
+    for (auto& entry : writes)
+        if (entry.timestamp) entry.value = clock_ticks();
+    if (generation != mappings.generation()) throw std::runtime_error("stale_scoped_mapping");
 }
 
 inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMap& mappings,
@@ -62,7 +34,7 @@ inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMa
     const bool compute = capture.queue_id > compute_begin && capture.queue_id <= compute_end;
     if (capture.origin != gpu::Origin::live || (capture.queue_id != 1 && !compute) || !capture.sequence ||
         words.empty() || words.size() > gpu::max_submission_words || first >= words.size() || (words.size() - first) % 8 ||
-        base % 4 || !mappings.owns_virtual(base, bytes) || !engine.gpu_readable(base, bytes))
+        base % 4 || !mappings.gpu_readable(engine, base, bytes))
         throw std::runtime_error("unsupported_scoped_submission");
     auto& memory = engine.memory();
     // A state-only prefix still belongs to the immutable command range.
@@ -91,7 +63,7 @@ inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMa
             return address >= start ? address - start < size : start - address < 8;
         };
         ReleaseWrite entry{address, combine(p[5], p[6]), {}, timestamp};
-        if (address % 8 || !mappings.owns_virtual(address, 8) || !engine.gpu_writable(address, 8) ||
+        if (address % 8 || !mappings.gpu_writable(engine, address, 8) ||
             aliases(base, bytes) || (descriptor && aliases(descriptor, 16)) ||
             memory.read(address, entry.before) != cpu::CopyResult::ok)
             throw std::runtime_error("invalid_scoped_release_target");
@@ -99,8 +71,7 @@ inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMa
     }
     // Sample only after the entire buffer passes validation. No guest thread
     // runs during publication, so multiple releases to one label remain ordered.
-    for (auto& entry : writes)
-        if (entry.timestamp) entry.value = clock_ticks();
+    sample_release_times(writes, mappings, clock_ticks);
     scoped_detail::publish_releases(writes, [&](uint64_t address, const auto& data) {
         return memory.write(address, data);
     });

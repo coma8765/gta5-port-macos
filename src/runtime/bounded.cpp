@@ -8,6 +8,7 @@
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
 #include "runtime/agc_buffers.hpp"
+#include "runtime/agc_submit.hpp"
 #include "runtime/agc_attachment_capture.hpp"
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
@@ -422,33 +423,34 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
                                               dynamic_agc_state, recording,
                                               capture.sequence > 1 && prior_suspend() == capture.sequence - 1,
                                               linear_upload, timing, optimize_capture, &dynamic_frame_cache);
-    PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
+    const bool registered = PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
-    return {};
+    return {.verified = registered, .authority_reason = "missing_registered_resources"};
 }
 
-void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRecording* recording) const {
+bool PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRecording* recording) const {
     if (capture.origin != gpu::Origin::live || !command_buffer || capture.commands.address != command_base)
-        return;
+        return false;
     std::array<uint64_t, 4> descriptor{};
     if (engine.memory().read(command_buffer,
             {reinterpret_cast<uint8_t*>(descriptor.data()), sizeof(descriptor)}) != cpu::CopyResult::ok)
-        return;
+        return false;
     // The submit call may follow the last draw without another checked callback.
-    if (!published_draws.ready(engine, command_base) || !vertex_capture.pixels_retained(engine)) return;
+    if (!published_draws.ready(engine, command_base) || !vertex_capture.pixels_retained(engine)) return false;
     const auto [bottom, top, up, down] = descriptor;
     if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
-        up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
+        up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return false;
     auto submitted = [&](const StreamDispatch& dispatch) {
         return dispatch.submitted(command_buffer, bottom, up);
     };
     if ((published_draws.compute.packet && !submitted(published_draws.compute)) ||
         !std::ranges::all_of(published_draws.completed_cycles, submitted) ||
-        !published_draws.pixels_submitted(engine, command_buffer, bottom, capture.commands.words)) return;
+        !published_draws.pixels_submitted(engine, command_buffer, bottom, capture.commands.words)) return false;
     const bool registered = capture_agc_resources(engine, shaders, capture, down, top);
     vertex_capture.append(engine, direct_memory, capture, down, top);
     if (recording) recording->stage(engine, direct_memory, capture, top, registered);
+    return registered;
 }
 
 namespace {
@@ -508,7 +510,11 @@ void terminal_service_checkpoint(cpu::Engine& engine, const PreparedStartup& sta
 std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& startup,
                                Result& result, Limits limits, Clock::time_point deadline,
                                bool handoff) {
-    std::stop_callback cancel(limits.cancel, [&] { engine.cancel(); });
+    std::atomic_bool stop_requested{};
+    std::stop_callback cancel(limits.cancel, [&] {
+        stop_requested = true;
+        engine.cancel();
+    });
     std::vector<Trap> traps;
     for (const auto& [pc, binding] : startup.targets) traps.push_back({pc, pc + 1});
 
@@ -526,19 +532,31 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         auto* timing = result.live_cpu_timing ? &*result.live_cpu_timing : nullptr;
         CaptureTimer capture_timer(timing, &LiveCpuTiming::capture_us);
         try {
+            const bool agc = startup.origin == gpu::Origin::live &&
+                submit_dcb_binding(*site->binding, site->trap_pc);
+            const auto descriptor = result.exit.state.rdi;
             uint64_t begin{};
-            {
+            auto staged = [&] {
                 CaptureTimer timer(timing, &LiveCpuTiming::snapshot_us);
                 if (session.draw_timeline) begin = DrawTimeline::now();
-                result.snapshot_attempt(engine.memory(), startup.origin,
-                    site->trap_pc, sequence, site->ranges(result.exit.state));
-            }
-            if (session.draw_timeline) session.report_draw_timeline(*result.submission, begin);
-            DrawInputRecording* recording = nullptr;
-            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
-                recording = &result.draw_inputs.emplace();
+                const auto ranges = site->ranges(result.exit.state);
+                if (agc)
+                    return snapshot_agc_submission(engine, site->trap_pc, sequence, ranges, descriptor,
+                                                   session.submission_mappings(), session.agc_initialized());
+                return snapshot_submission(engine.memory(), startup.origin, site->trap_pc, sequence, ranges);
+            }();
+            std::optional<DrawInputRecording> inputs;
+            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live) inputs.emplace();
             const auto dynamic_status = session.capture_register_resources(
-                *result.submission, recording, timing, limits.optimize_live_capture);
+                staged, inputs ? &*inputs : nullptr, timing, limits.optimize_live_capture);
+            if ((agc || dynamic_status.attempted) && !dynamic_status.verified) {
+                result.reason = dynamic_status.authority_reason;
+                return;
+            }
+            if (agc) validate_agc_submission(engine, staged, descriptor);
+            result.submission.emplace(std::move(staged));
+            if (inputs) result.draw_inputs.emplace() = std::move(*inputs);
+            if (session.draw_timeline) session.report_draw_timeline(*result.submission, begin);
             if (dynamic_status.attempted) {
                 CaptureTimer timer(timing, &LiveCpuTiming::metadata_us);
                 publish_dynamic_frame_metadata(
@@ -553,7 +571,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 }
             }
             const auto* registration = session.video_registration();
-            if (recording && registration) result.submission_registration = *registration;
+            if (result.draw_inputs && registration) result.submission_registration = *registration;
             if (limits.observe_submission)
                 result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
             if (dynamic_status.attempted) {
@@ -568,12 +586,14 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.reason = "submission_decoded";
         } catch (const gpu::Error& error) {
             result.graphics_error = error;
+            if (!result.submission && sequence) result.graphics_error->draw_index = sequence - 1;
             result.reason = error.reason;
         }
     };
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline, false, limits.dynamic_agc);
+        session.bind_cancellation(stop_requested);
         if (!result.in_initializer && startup.origin == gpu::Origin::live &&
             DrawTimeline::requested(std::getenv("PS5_EXPERIMENT_DRAW_TIMELINE")))
             session.draw_timeline.emplace();
@@ -596,7 +616,20 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         const auto* host_timing = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING");
         const bool measure_outer = live_progression && limits.profile_live_cpu && host_timing &&
             std::string_view(host_timing) == "1" && cpu::arm_native_active(engine);
-        OuterClock outer(measure_outer, measure_outer ? OuterClock::ns(Clock::now()) : 0);
+        const auto* boundaries = measure_outer ? std::getenv("PS5_EXPERIMENT_ARM_OUTER_BOUNDARIES") : nullptr;
+        const auto* upper = measure_outer ? std::getenv("PS5_EXPERIMENT_ARM_OUTER_UPPER") : nullptr;
+        const bool upper_only = upper && std::string_view(upper) == "1";
+        const bool detail = boundaries && std::string_view(boundaries) == "1";
+        // The service profiler consumes the per-quantum clock. Never silently
+        // disable an incompatible diagnostic or report fabricated engine time.
+        const auto* legacy = upper_only ? std::getenv("PS5_SERVICE_PROFILE") : nullptr;
+        if (upper_only && (detail || cpu::arm_native_service_timing(engine) ||
+                           (legacy && std::string_view(legacy) == "1")))
+            throw std::runtime_error("arm_upper_incompatible_timing");
+        OuterClock outer(measure_outer, measure_outer ? OuterClock::ns(Clock::now()) : 0,
+                         detail, upper_only);
+#else
+        constexpr bool upper_only = false;
 #endif
         if (!result.in_initializer && limits.upload_slices) {
             const auto slice_cap = UploadSlices::max_timeout(live_progression);
@@ -611,7 +644,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         unsigned prior_fast_service_returns{};
         if (live_progression) {
             if (limits.fast_live_service_ret) session.enable_fast_service_ret();
-            if (limits.profile_live_cpu) session.measure_engine_time(engine_time);
+            if (limits.profile_live_cpu && !upper_only) session.measure_engine_time(engine_time);
             // Renew only after a verified submission. Whole-launch mode must
             // already have been admitted by the owner of the startup deadline.
             const auto slice = limits.interactive_loading ? loading_slice :
@@ -621,8 +654,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             const bool clockless = (option == "1" || (option == "all" && deadline == Clock::time_point::max())) &&
                                    cpu::arm_native_active(engine);
             session.set_frame_budget(slice.dispatches, slice.timeout, limits.extended_cpu_after_submission, clockless);
-            if (limits.headless_audio) session.enable_headless_audio();
-            else if (limits.audio_sink) session.bind_audio(limits.audio_sink);
+            if (limits.audio_enabled()) session.enable_headless_audio();
             session.stop_after_dcb_return = limits.stop_after_submission_return;
             const auto* requested = std::getenv("PS5_EXPERIMENT_ARM_SHARE_INPUTS");
             const bool share_inputs = requested && std::string_view(requested) == "1" &&
@@ -631,8 +663,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 // Capture, display ownership and queue reuse cannot pass the
                 // preceding submission, even with disjoint guest accesses.
                 engine.finish_gpu_writes();
-                if (!limits.headless_audio && limits.audio_sink && limits.audio_room)
-                    session.pump_audio(limits.audio_room());
+                if (!limits.headless_audio) session.pump_audio(limits.audio_sink);
                 if (limits.profile_live_cpu) {
                     engine.profile_frame(sequence);
 #ifdef PS5_ARM_PROFILE_AFTER
@@ -647,7 +678,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
 #endif
                     auto& timing = result.live_cpu_timing.emplace();
                     if (prior_completion) timing.guest_and_services_us = elapsed_microseconds(Clock::now() - *prior_completion);
-                    timing.unicorn_us = elapsed_microseconds(engine_time);
+                    if (!upper_only) timing.unicorn_us = elapsed_microseconds(engine_time);
                     timing.dispatches = session.ticks() - prior_ticks;
                     timing.fast_service_returns = session.fast_service_ret_count() - prior_fast_service_returns;
                 }

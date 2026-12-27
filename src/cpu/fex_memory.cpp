@@ -64,7 +64,12 @@ FexMemory::Region::Region(const Region& source, uint64_t address, uint64_t end)
       bytes(source.bytes + (address - source.start)), uniform(source.uniform) {}
 
 uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
-    if (!size || (address | size) % page || size > UINT64_MAX - address || elf > 7)
+    if (elf > 7) throw std::invalid_argument("invalid_mapping");
+    return map_region(address, size, elf);
+}
+
+uint8_t* FexMemory::map_region(uint64_t address, uint64_t size, unsigned elf) {
+    if (!size || (address | size) % page || size > UINT64_MAX - address)
         throw std::invalid_argument("invalid_mapping");
     auto next = regions.upper_bound(address);
     if (next != regions.end() && next->second.start < address + size)
@@ -100,7 +105,7 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
         const auto& r = last->second;
         const auto stop = std::min(end, last->first);
         const auto slice = r.permissions.subspan((pos - r.start) / page, (stop - pos) / page);
-        if (!std::ranges::all_of(slice, [](uint8_t f) { return f == 4 || f == 6; }))
+        if (!std::ranges::all_of(slice, [](uint8_t f) { return f == 4 || f == 6 || f == gpu_only; }))
             throw std::invalid_argument("invalid_data_unmap");
         pos = stop;
     }
@@ -134,7 +139,7 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
 }
 
 void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
-    if (!size || (address | size) % page || size > UINT64_MAX - address || (elf != 4 && elf != 6))
+    if (!size || (address | size) % page || size > UINT64_MAX - address || (elf != 4 && elf != 6 && elf != gpu_only))
         throw std::invalid_argument("invalid_data_protection");
     const auto end = address + size;
     const auto first = regions.upper_bound(address);
@@ -158,7 +163,7 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
                 region.uniform = (lo == region.permissions.begin() && hi == region.permissions.end()) ||
                                  (region.uniform && region.permissions.front() == elf);
                 std::fill(lo, hi, static_cast<uint8_t>(elf));
-            } else if (!std::all_of(lo, hi, [](auto f) { return f == 4 || f == 6; }))
+            } else if (!std::all_of(lo, hi, [](auto f) { return f == 4 || f == 6 || f == gpu_only; }))
                 throw std::invalid_argument("invalid_data_range");
             pos = next;
         }

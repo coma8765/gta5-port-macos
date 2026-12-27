@@ -1,4 +1,5 @@
 #pragma once
+#include "loader/native_image.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -16,8 +17,8 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt. Reuse existing
 // libc trap assignments where present. The owner qualifies the binding first.
 inline constexpr std::array<std::string_view, 18> scoped_cxx_nids{
-    "bzQExy189ZI", "8G2LB+A3rzg", "tsvEmnenz48", guard_acquire_nid, guard_release_nid,
-    "2emaaluWzUw", "YaHc3GS7y7g", mutex_lock_nid, mutex_unlock_nid, "5Lf51jvohTQ",
+    "bzQExy189ZI", "8G2LB+A3rzg", cxa_atexit_nid, guard_acquire_nid, guard_release_nid,
+    guard_abort_nid, mutex_init_nid, mutex_lock_nid, mutex_unlock_nid, mutex_destroy_nid,
     "0uuqgRz9qfo", "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA", "tgioGpKtmbE", "vEaqE-7IZYc",
     "kALvdgEv5ME", "9nf8joUTSaQ"
 };
@@ -28,22 +29,11 @@ class ScopedCxx {
 public:
     template<class A> void checkpoint(A& ar) {
         // Segment permissions, process parameters and hook come from the verified startup plan.
-        ar(pending, initialized, heap_api, heap_finalize, exits, active, depth, sync);
-        if (depth > active.size() || exits.size() > exit_limit)
-            throw std::runtime_error("checkpoint_cxx_state");
-        for (size_t i = 0; i < depth; ++i) {
-            const auto address = active[i].address;
-            if (!address || address % 8 || address > limit - 8)
-                throw std::runtime_error("checkpoint_cxx_state");
-            for (size_t j = 0; j < i; ++j)
-                if (active[j].address == address) throw std::runtime_error("checkpoint_cxx_state");
-        }
+        ar(pending, initialized, heap_api, heap_finalize, exits, guards, sync);
+        if (exits.size() > exit_limit) throw std::runtime_error("checkpoint_cxx_state");
     }
 
-    struct Exit {
-        uint64_t callback, argument, dso;
-        bool takes_argument;
-    };
+    using Exit = CxxExit;
     static constexpr size_t exit_limit = 16384;
 
     // Pass the same immutable, export-tag-qualified snapshot as NativeObjects.
@@ -53,7 +43,7 @@ public:
         if (libc_file.size() > 16u << 20) throw std::runtime_error("scoped_libc_limit");
         const auto m = loader::inspect(libc_file, false);
         if (m.soname != "libc.prx" || m.elf_type != 0xfe18 || m.abi != 0x209 ||
-            m.module_kind != "elf" || !m.symbol_error.empty() || m.versioned || m.compact_relative)
+            !loader::native_image(m) || !m.symbol_error.empty() || m.versioned || m.compact_relative)
             throw std::runtime_error("invalid_scoped_libc");
         for (const auto& s : m.symbols) {
             if (s.name != "bzQExy189ZI#D#A") continue;
@@ -115,22 +105,24 @@ public:
         return pending;
     }
 
+    bool condition_signalled(uint64_t fs) const { return sync.condition_signalled(fs); }
+
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         if (nid == "bzQExy189ZI") {
             if (begin_initializer(memory)) throw std::runtime_error("scoped_heap_initializer_required");
             return r.rax;
         }
-        if (nid == "8G2LB+A3rzg" || nid == "tsvEmnenz48") {
-            const bool cxa = nid == "tsvEmnenz48";
+        if (nid == "8G2LB+A3rzg" || nid == cxa_atexit_nid) {
+            const bool cxa = nid == cxa_atexit_nid;
             if (!cxa && !r.rdi) return 0; // atexit(nullptr), Process.cpp:312
             if (!executable(r.rdi) && (cxa || !hook || r.rdi != hook))
                 throw std::runtime_error("invalid_scoped_exit_callback");
             if (exits.size() >= exit_limit) throw std::runtime_error("scoped_exit_limit");
-            exits.push_back({r.rdi, cxa ? r.rsi : 0, cxa ? r.rdx : 0, cxa});
+            exits.push_back(Exit::from_call(r, cxa));
             return 0;
         }
-        if (nid == guard_acquire_nid || nid == guard_release_nid || nid == "2emaaluWzUw")
-            return guard(nid, memory, r);
+        if (nid == guard_acquire_nid || nid == guard_release_nid || nid == guard_abort_nid)
+            return guards.dispatch(nid, memory, r);
         if (std::ranges::count(scoped_cxx_sync_nids, nid))
             return sync.dispatch(nid, memory, r, r.fs);
         throw std::runtime_error("unsupported_scoped_cxx");
@@ -144,9 +136,7 @@ private:
     uint64_t heap_finalize{};
     std::vector<loader::Segment> segments;
     std::vector<Exit> exits;
-    struct Guard { uint64_t address, owner; };
-    std::array<Guard, 64> active{};
-    size_t depth{};
+    StaticGuards guards;
     ScopedCxxSync sync;
 
     bool executable(uint64_t pc) const {
@@ -160,11 +150,6 @@ private:
         if (!addr || addr % 8 || addr > limit - sizeof(T) || memory.read(addr, bytes) != cpu::CopyResult::ok)
             throw std::runtime_error("invalid_scoped_cxx_read");
         return std::bit_cast<T>(bytes);
-    }
-    static void store(cpu::GuestMemory& memory, uint64_t addr, uint64_t value) {
-        if (!addr || addr % 8 || addr > limit - 8 ||
-            memory.write(addr, std::bit_cast<std::array<uint8_t, 8>>(value)) != cpu::CopyResult::ok)
-            throw std::runtime_error("invalid_scoped_cxx_write");
     }
 
     // LocaleSupport.cpp:5069 and ApplicationHeap.cpp:182. A guest initializer
@@ -188,34 +173,6 @@ private:
         heap_finalize = table[3];
         pending = table[2];
         initialized = !pending;
-    }
-
-    // exception/GuardSupport.cpp:12-49. Keep the other six bytes intact.
-    uint64_t guard(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
-        const auto word = read<uint64_t>(memory, r.rdi);
-        if (nid == guard_acquire_nid) {
-            for (size_t i = 0; i < depth; ++i) {
-                if (active[i].address != r.rdi) continue;
-                if (active[i].owner != r.fs && (word & 0xffff) == 0x100)
-                    throw std::runtime_error("scoped_lock_wait");
-                throw std::runtime_error("scoped_guard_busy");
-            }
-            if (word & 0xff) return 0;
-            if ((word & 0xff00) || depth == active.size())
-                throw std::runtime_error("scoped_guard_busy");
-            store(memory, r.rdi, word | 0x100);
-            active[depth++] = {r.rdi, r.fs};
-            return 1;
-        }
-        // Other threads can enter guards between this thread's acquire and release.
-        size_t end = depth;
-        while (end && active[end - 1].owner != r.fs) --end;
-        if (!end || active[end - 1].address != r.rdi || (word & 0xffff) != 0x100)
-            throw std::runtime_error("invalid_scoped_guard_owner");
-        store(memory, r.rdi, (word & ~uint64_t{0xffff}) | (nid == guard_release_nid));
-        for (size_t i = end; i < depth; ++i) active[i - 1] = active[i];
-        active[--depth] = {};
-        return r.rax;
     }
 };
 }

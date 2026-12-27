@@ -67,6 +67,32 @@ inline uint32_t reciprocal_estimate_bits(uint32_t bits) {
     return result | (uint32_t(significand) & (hidden - 1));
 }
 
+// VRSQRTPS has no SIMD floating-point exceptions. Use an integer estimate
+// independent of host rounding mode and preserve the guest MXCSR unchanged.
+inline uint32_t reciprocal_sqrt_estimate_bits(uint32_t bits) {
+    constexpr uint32_t sign = 0x80000000u, infinity = 0x7f800000u, hidden = 1u << 23;
+    const auto magnitude = bits & ~sign;
+    if (magnitude < hidden) return (bits & sign) | infinity; // including signed subnormals
+    if (magnitude > infinity) return bits | 0x00400000u;
+    if (bits & sign) return 0xffc00000u;
+    if (magnitude == infinity) return 0;
+
+    // x = m * 2^(2k + odd), 1 <= m < 2. Compute 2/sqrt(m * 2^odd)
+    // in Q19 by taking the integer square root of its scaled square. The
+    // relative error is below 2^-19, inside the ISA limit of 1.5 * 2^-12.
+    const int exponent = int(bits >> 23) - 127;
+    const int odd = exponent & 1;
+    const auto significand = hidden | (bits & (hidden - 1));
+    const uint64_t square = (uint64_t{1} << (63 - odd)) / significand;
+    uint32_t root = 0;
+    for (uint32_t bit = 1u << 20; bit; bit >>= 1) {
+        const auto trial = root | bit;
+        if (uint64_t(trial) * trial <= square) root = trial;
+    }
+    // The exact result 2.0 carries into the biased exponent.
+    return (uint32_t(125 - ((exponent - odd) / 2)) << 23) + (root << 4);
+}
+
 // Scoped binary32/binary64 arithmetic uses the existing nearest-even gradual-underflow
 // operation between DAZ input conversion and FTZ output conversion. Track
 // fresh flags separately so a sticky underflow cannot flush a later result.
@@ -310,6 +336,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_YMM0 + destination, merged)) return {};
         return {pc + prefix + 2};
     }
+    const bool scalar_minmax = scoped_vdivss && map == 1 && !wide && pp >= 2 && (opcode == 0x5d || opcode == 0x5f);
     const bool scalar_double = map == 1 && pp == 3 && !wide &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e);
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
@@ -363,7 +390,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         ((opcode >= 0xf8 && opcode <= 0xfe) || opcode == 0xd4);
     const bool unpack_small = map == 1 && pp == 1 && (opcode & 0xf6) == 0x60; // VPUNPCKL/HBW, VPUNPCKL/HWD
     const bool unpack_low_ps = map == 1 && ((!pp && opcode == 0x14) || (pp == 1 && opcode == 0x62));
-    const bool unpack_high = map == 1 && pp == 1 && opcode == 0x6a;
+    const bool unpack_high = map == 1 && ((!pp && opcode == 0x15) || (pp == 1 && opcode == 0x6a));
     const bool sad_bytes = map == 1 && pp == 1 && opcode == 0xf6;
     const bool or_ps = map == 1 && pp <= 1 && opcode == 0x56;
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
@@ -372,7 +399,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool test_bits = test_signs || (map == 2 && pp == 1 && opcode == 0x17);
     // VPMOVSX* and VPMOVZX* share the low opcode nibble and exact source widths.
     const bool widen = map == 2 && pp == 1 && (opcode & 0xe0) == 0x20 && (opcode & 15) <= 5;
-    const bool horizontal = map == 1 && (pp == 1 || pp == 3) && opcode == 0x7c;
+    const bool horizontal = map == 1 && (pp == 1 || pp == 3) && (opcode == 0x7c || opcode == 0x7d);
     const bool permute_halves = map == 3 && (opcode == 0x06 || opcode == 0x46);
     if (permute_halves && (pp != 1 || w || !wide)) return {};
     const bool lane_permute = map == 2 && (opcode == 0x0c || opcode == 0x0d);
@@ -436,22 +463,23 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (pp == 1 && (opcode == 0xd6 || (w && (opcode == 0x6e || opcode == 0x7e)))));
     // VPBLENDD and VBLENDPS use one immediate bit per dword, VBLENDPD
     // one per qword. The mask spans both 128-bit halves without repeating.
-    const bool blend_immediate = map == 3 && pp == 1 && !w &&
-        (opcode == 0x02 || opcode == 0x0c || opcode == 0x0d);
+    // VPBLENDW repeats its eight word selectors per lane and ignores W.
+    const bool blend_immediate = map == 3 && pp == 1 &&
+        (opcode == 0x0e || (!w && (opcode == 0x02 || opcode == 0x0c || opcode == 0x0d)));
     // VBLENDVPS and VBLENDVPD both consume a full register or m128/m256
     // operand, even when no element is selected by the mask.
     const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b);
     // VBROADCASTF128 and VBROADCASTI128 duplicate the same checked m128 bits.
     const bool broadcast_half = map == 2 && (opcode == 0x1a || opcode == 0x5a);
     if (broadcast_half && (pp != 1 || w || !wide || direct || lhs)) return {};
-    const bool reciprocal = map == 1 && !pp && opcode == 0x53;
+    const bool reciprocal = map == 1 && !pp && (opcode == 0x52 || opcode == 0x53);
     // VMASKMOVPS/PD encode lane width in the opcode, VPMASKMOVD/Q in W.
     const bool mask_float = map == 2 && pp == 1 && opcode >= 0x2c && opcode <= 0x2f;
     const bool mask_move = mask_float || (map == 2 && pp == 1 && (opcode == 0x8c || opcode == 0x8e));
     if ((reciprocal && lhs) || (mask_move && direct) || (mask_float && w)) return {};
     if ((sib || extended_index) && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
-        !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
+        !scalar_minmax && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !minmax && !multiply_low && !horizontal_add && !unpack_small && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
@@ -519,9 +547,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::bit_or;
     } else if (round_packed || reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
-    } else if (scalar_binary || scalar_double) {
+    } else if (scalar_binary || scalar_double || scalar_minmax) {
         kind = Kind::float_lanes;
-        length = scalar_double ? 8 : 4;
+        length = pp == 3 ? 8 : 4;
     } else if (scalar_fma || packed_fma) {
         kind = Kind::scalar_fma;
         if (scalar_fma) length = w ? 8 : 4;
@@ -947,14 +975,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         return {next};
     }
     if (horizontal && pp == 3) {
-        // VHADDPS concatenates adjacent sums of the left and right inputs
-        // inside each lane. Reuse VADDPS rounding and exception handling.
+        // Horizontal arithmetic pairs adjacent elements in each 128-bit lane.
+        // Keep source order for subtraction, NaN selection and signed zero.
         Vector left{}, even{}, odd{};
         uint32_t status{};
         if (!read(UC_X86_REG_YMM0 + lhs, left) || !read(UC_X86_REG_MXCSR, status)) return {};
         const auto original = status;
 #if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
-        if (detail::horizontal_ps_neon(left, rhs, value, status, wide, scoped_vdivss)) {
+        if (opcode == 0x7c && detail::horizontal_ps_neon(left, rhs, value, status, wide, scoped_vdivss)) {
             if (!commit_scalar(value.data(), status, original)) return {};
             return {next};
         }
@@ -965,7 +993,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             even[i] = source[index];
             odd[i] = source[index + 1];
         }
-        if (auto reason = detail::packed_float(0x58, 0, 0, even, odd, value, status, accelerated, wide, scoped_vdivss))
+        if (auto reason = detail::packed_float(opcode == 0x7d ? 0x5c : 0x58, 0, 0, even, odd, value,
+                                                status, accelerated, wide, scoped_vdivss))
             return {0, {}, reason};
         if (!commit_scalar(value.data(), status, original)) return {};
         return {next};
@@ -981,7 +1010,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < length / 8; ++i) {
             const auto& src = (i & 1) ? right : left;
             result[i] = src[i & ~1u];
-            if (auto reason = scalar_binary64(0x58, result[i], src[i | 1u], status, accelerated, scoped_vdivss))
+            if (auto reason = scalar_binary64(opcode == 0x7d ? 0x5c : 0x58, result[i], src[i | 1u],
+                                              status, accelerated, scoped_vdivss))
                 return {0, {}, reason};
         }
         if (!commit_scalar(result.data(), status, original)) return {};
@@ -1013,9 +1043,27 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         return {next};
     }
     if (reciprocal) {
-        for (unsigned i = 0; i < length / 4; ++i) value[i] = reciprocal_estimate_bits(rhs[i]);
+        for (unsigned i = 0; i < length / 4; ++i)
+            value[i] = opcode == 0x52 ? reciprocal_sqrt_estimate_bits(rhs[i]) : reciprocal_estimate_bits(rhs[i]);
         if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
         return {next};
+    }
+    if (scalar_minmax) {
+        auto apply = [&]<class Word>(Word) -> VectorStep {
+            std::array<Word, 32 / sizeof(Word)> lanes{};
+            uint32_t status{};
+            if (!read(UC_X86_REG_XMM0 + lhs, lanes) || !read(UC_X86_REG_MXCSR, status)) return {};
+            // Selection is rounding-independent. Apply DAZ to operands but
+            // never flush the selected result, even when FTZ is enabled.
+            if ((status & 0x1f80u) != 0x1f80u) return {0, {}, "unsupported_scalar_minmax_mxcsr"};
+            const auto prior = status;
+            auto right = std::bit_cast<decltype(lanes)>(rhs)[0];
+            prepare_scoped_fp(true, status, lanes[0], right);
+            lanes[0] = detail::compare_binary(lanes[0], right, opcode, status, 0);
+            if (!commit_scalar(lanes.data(), status | prior, prior)) return {};
+            return {next};
+        };
+        return pp == 3 ? apply(uint64_t{}) : apply(uint32_t{});
     }
     if (scalar_double) {
         std::array<uint64_t, 4> lanes{};
@@ -1446,8 +1494,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (kind == Kind::blend_immediate) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
-        for (unsigned i = 0; i < length / 4; ++i)
-            value[i] = (selector & (1u << (opcode == 0x0d ? i / 2 : i))) ? rhs[i] : left[i];
+        if (opcode == 0x0e) {
+            using Words = std::array<uint16_t, 16>;
+            const auto a = std::bit_cast<Words>(left), b = std::bit_cast<Words>(rhs);
+            Words result{};
+            for (unsigned i = 0; i < length / 2; ++i)
+                result[i] = selector & (1u << (i & 7)) ? b[i] : a[i];
+            value = std::bit_cast<Vector>(result);
+        } else {
+            for (unsigned i = 0; i < length / 4; ++i)
+                value[i] = (selector & (1u << (opcode == 0x0d ? i / 2 : i))) ? rhs[i] : left[i];
+        }
     } else if (packed_shuffle && pp >= 2) {
         // VPSHUFHW/LW reorder one half of each lane and copy the other half unchanged.
         const auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);

@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace ps5::services {
@@ -14,6 +18,61 @@ namespace ps5::services {
 // ScanSource and ScanGuest. Narrow ASCII subset, destination pointers
 // from the guest SysV registers and stack only. No host variadic calls.
 inline constexpr std::string_view scoped_sscanf_nid = "1Pk0qZQGeWo";
+
+// The field ends at the width or the input terminator. Parse only the
+// matched token and never pass guest format text to a host variadic call.
+template<class T>
+inline size_t scoped_scan_float(std::string_view field, T& value) {
+    const auto at = [&](size_t i) { return i<field.size() ? field[i] : '\0'; };
+    const auto lower = [&](size_t i) { return at(i) | 0x20; };
+    const auto decimal = [&](size_t i) { return at(i)>='0' && at(i)<='9'; };
+    size_t i = at(0)=='+' || at(0)=='-';
+    if (lower(i)=='n' && lower(i+1)=='a' && lower(i+2)=='n') {
+        i+=3;
+        if (at(i)=='(') {
+            ++i;
+            while (decimal(i) || (lower(i)>='a' && lower(i)<='z') || at(i)=='_') ++i;
+            if (at(i)!=')') return 0;
+            ++i;
+        }
+        value=std::numeric_limits<T>::quiet_NaN();
+        return i;
+    }
+    if (lower(i)=='i' && lower(i+1)=='n' && lower(i+2)=='f') {
+        i+=3;
+        if (lower(i)=='i') {
+            for (const char c : std::string_view("inity"))
+                if (lower(i++)!=c) return 0;
+        }
+        value=std::numeric_limits<T>::infinity();
+        if (at(0)=='-') value=-value;
+        return i;
+    }
+    const bool hex=at(i)=='0' && lower(i+1)=='x';
+    if (hex) i+=2;
+    const auto digit = [&] { return decimal(i) || (hex && lower(i)>='a' && lower(i)<='f'); };
+    const auto start=i;
+    while (digit()) ++i;
+    if (at(i)=='.') {
+        ++i;
+        while (digit()) ++i;
+    }
+    if (i==start || (i==start+1 && at(start)=='.')) return 0;
+    size_t end=i;
+    if (lower(i)==(hex ? 'p' : 'e')) {
+        ++i;
+        if (at(i)=='+' || at(i)=='-') ++i;
+        // Formatting.cpp consumes a dangling exponent and converts the mantissa.
+        while (decimal(i)) end=++i;
+    }
+    const std::string token(field.substr(0,end));
+    const int saved=errno;
+    char* tail{};
+    if constexpr (std::is_same_v<T,float>) value=std::strtof(token.c_str(),&tail);
+    else value=std::strtod(token.c_str(),&tail);
+    errno=saved;
+    return tail==token.c_str()+end ? i : 0;
+}
 
 inline uint64_t scoped_sscanf(cpu::GuestMemory& memory, const cpu::Registers& r) {
     static_assert(std::endian::native == std::endian::little);
@@ -84,6 +143,7 @@ inline uint64_t scoped_sscanf(cpu::GuestMemory& memory, const cpu::Registers& r)
             if (width>limit) throw std::runtime_error("scan_width_limit");
         }
         if (start!=f && !width) throw std::runtime_error("invalid_scan_width");
+        const auto modifier=f;
         size_t length=4;
         if (format[f]=='h') {
             ++f; length=2;
@@ -111,6 +171,23 @@ inline uint64_t scoped_sscanf(cpu::GuestMemory& memory, const cpu::Registers& r)
                 if (kind=='s') bytes.push_back(0);
                 assign(std::move(bytes));
             }
+        } else if (std::string_view("aAeEfFgG").find(kind)!=std::string_view::npos) {
+            if (f!=modifier+1 && !(f==modifier+2 && format[modifier]=='l'))
+                throw std::runtime_error("unsupported_scan_format");
+            if (pos==input.size()) { exhausted=true; break; }
+            const auto field=std::string_view(input).substr(pos,width ? width : limit);
+            auto scan = [&](auto value) {
+                const auto used=scoped_scan_float(field,value);
+                if (used && !suppress) {
+                    std::vector<uint8_t> bytes(sizeof(value));
+                    std::memcpy(bytes.data(),&value,sizeof(value));
+                    assign(std::move(bytes));
+                }
+                return used;
+            };
+            const auto used=length==4 ? scan(0.f) : scan(0.);
+            if (!used) break;
+            pos+=used;
         } else {
             // %p consumes hexadecimal text and stores an LP64 guest word.
             // Keep the parsed bits as an integer, even for null or sentinel values.

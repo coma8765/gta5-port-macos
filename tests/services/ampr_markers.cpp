@@ -62,8 +62,8 @@ int main() {
         check(call(id,0)==invalid && call(id,text+9)==invalid);
     }
     EmptyTree tree;
-    ScopedFileMeta meta;
-    ScopedApr apr(tree,meta);
+    GuestFiles files(tree);
+    ScopedApr apr(files);
     auto submit = [&] { return apr.dispatch(scoped_apr_submit_nids[0],m,{.rdi=object}); };
     for (auto id : {push,push_color,set,set_color}) {
         reset();

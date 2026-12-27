@@ -3,7 +3,7 @@
 #include "services/fallback_kernel.hpp"
 #include "services/scoped_apr.hpp"
 #include "services/scoped_event_flag.hpp"
-#include "services/scoped_stat.hpp"
+#include "services/guest_files.hpp"
 #include "services/scoped_thread_attrs.hpp"
 #include <cstdio>
 #include <cstring>
@@ -95,9 +95,8 @@ int main(int argc, char**) {
     Memory m;
     Batch1 b;
     Tree tree;
-    ScopedFileMeta metadata;
-    ScopedStat stat(tree,metadata);
-    ScopedApr apr(tree,metadata);
+    GuestFiles stat(tree);
+    ScopedApr apr(stat);
     ScopedThreadAttrs attrs;
     FallbackKernel kernel(nullptr,80);
     ScopedEventFlag flags;

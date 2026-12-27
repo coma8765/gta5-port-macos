@@ -1,9 +1,11 @@
 #include "cpu/prt_detach.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_query.hpp"
+#include "services/scoped_system_extra.hpp"
 #include "services/batch1.hpp"
 #include "services/batch4.hpp"
 #include "scoped_video.hpp"
+#include "scoped_write_set.hpp"
 
 using namespace ps5;
 
@@ -313,6 +315,241 @@ void sparse_release_limits(cpu::Engine& engine, bool large, bool whole = false) 
     check(memory.read(first, restored) == cpu::CopyResult::unmapped);
 }
 
+void gpu_only(cpu::Engine& engine) {
+    using namespace services;
+    constexpr auto page = ScopedDirect::page, size = 4*page, base = ScopedVm::base;
+    constexpr uint64_t slot = 0x100000, stack = slot+128;
+    constexpr uint32_t invalid = 0x80020016, exhausted = 0x8002000c, fault = 0x8002000e;
+    engine.map(slot, page, 6);
+    engine.map(slot+page, page, 4);
+    auto& memory = engine.memory();
+    ScopedVm vm;
+    ScopedMap mappings;
+    ScopedDirect direct;
+    ScopedSystemExtra extra;
+    auto put = [&](uint64_t at, uint64_t word) {
+        engine.write(at, std::bit_cast<std::array<uint8_t,8>>(word));
+    };
+    put(slot,base);
+    check(!vm.reserve(memory,slot,2*size,0x10,size));
+    check(!direct.dispatch(scoped_direct_nids[1],memory,{.rdi=2*size,.rdx=3,.rcx=slot}));
+    auto map = [&](const cpu::Registers& r) {
+        return mappings.map(engine,r,[&](auto a,auto n) { return vm.contains(a,n); },
+                                    [&](auto a,auto n) { return direct.contains(a,n); });
+    };
+    // MapDirectMemory2 takes alignment from the guest stack. The physical
+    // allocation supplies the memory type even when this call names another.
+    auto map2 = [&](uint64_t target, uint64_t physical, uint64_t alignment, bool readonly=false) {
+        const uint64_t output = readonly ? slot+page : slot;
+        put(output,target);
+        put(stack+8,alignment);
+        cpu::Registers args{.rsp=stack,.rdi=output,.rsi=size,.rdx=12,.rcx=0x30,.r8=0x10,.r9=physical};
+        auto unused = [](auto...) -> uint32_t { throw std::runtime_error("unexpected_map_callback"); };
+        const auto status = extra.dispatch(system_extra_nids[7],memory,args,unused,unused,map);
+        uint64_t result{};
+        check(scoped_io::get(memory,output,result) && result==target);
+        return status;
+    };
+    check(map2(base,size,3*page)==invalid && map2(base+page,size,size)==invalid);
+    check(map2(base,size+1,size)==invalid && map2(base,2*size,size)==exhausted);
+    check(map2(base+2*size,size,size)==exhausted && map2(base,size,size,true)==fault);
+    check(!mappings.mapped_bytes() && direct.contains(0,2*size) && !engine.gpu_readable(base,size));
+    check(!map2(base,size,size));
+    check(map2(base,0,size)==exhausted && map2(base+size,size,size)==exhausted);
+    check(mappings.mapped_bytes()==size && !mappings.overlaps_physical(0,size) &&
+          !mappings.overlaps_virtual(base+size,size) && !engine.gpu_writable(base+size-1,2));
+    using Info = std::array<uint64_t,9>;
+    Info info{};
+    check(!scoped_virtual_query(memory,{.rdi=base+size-1,.rdx=slot,.rcx=sizeof(info)},vm,mappings,direct));
+    check(scoped_io::get(memory,slot,info) && info==Info{base,base+size,size,(3ull<<32)|0x30,0x12});
+    put(slot,base+size);
+    check(!map({.rdi=slot,.rsi=size,.rdx=0x30,.rcx=0x400010}));
+    for (auto at : {base,base+size}) {
+        check(mappings.owns_virtual(at,size) && engine.gpu_readable(at,size) && engine.gpu_writable(at,size));
+        std::array<uint8_t,1> byte{0};
+        engine.write(at,std::array<uint8_t,1>{0xa5});
+        check(memory.read(at,byte)==cpu::CopyResult::protected_access && !byte[0]);
+        check(memory.write(at,byte)==cpu::CopyResult::protected_access);
+        check(memory.fill(at,0,size)==cpu::CopyResult::protected_access);
+        engine.read(at,byte);
+        check(byte[0]==0xa5);
+    }
+    check(!mappings.release_direct(engine,direct,size,size));
+    check(!engine.gpu_readable(base,1) && !engine.gpu_writable(base,1) && !direct.contains(size,size) &&
+          vm.contains(base,2*size) && mappings.mapped_bytes()==size && engine.gpu_writable(base+size,size));
+    auto thread = engine.create({.rip=base+size});
+    auto result = engine.run(thread,4,std::chrono::steady_clock::now()+std::chrono::seconds(2));
+    check(result.reason==cpu::Reason::fault && result.detail=="execute_protected");
+}
+
+void named_views(cpu::Engine& engine) {
+    using namespace services;
+    constexpr uint64_t slot = 0x100000, page = ScopedDirect::page, base = DirectMemory::base;
+    DirectMemory owner;
+    auto& memory = engine.memory();
+    engine.map(slot, page, 6);
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto at = base + i*page;
+        const bool cpu_only = i == 2;
+        const auto prior = owner.generation();
+        check(!owner.allocate(memory, page, page, 12, slot));
+        check(!owner.owns_virtual(at, 1) && owner.generation() == prior);
+        engine.write(slot + 8, std::array<uint8_t,8>{});
+        check(!owner.map_named(memory, slot+8, page, cpu_only ? 2 : 0x32, 0, i*page, page, slot+16,
+            [&](uint64_t address, DirectView view) {
+                check(address == at);
+                view.install(engine);
+            }, cpu_only));
+        check(owner.generation() != prior && owner.owns_virtual(at, page));
+        check(owner.cpu_contains(at, page) == cpu_only && !owner.device_only(at, page));
+        check(owner.gpu_readable(engine, at, page) == !cpu_only);
+        check(owner.gpu_writable(engine, at, page) == !cpu_only);
+        std::array<uint8_t,1> byte{42};
+        check(memory.read(at, byte) == cpu::CopyResult::ok && !byte[0]);
+    }
+    check(engine.gpu_readable(base, 2*page) && !owner.gpu_readable(engine, base, 2*page));
+    engine.protect_data(base, page, 4);
+    check(!owner.gpu_writable(engine, base, page));
+    engine.protect_data(base+2*page, page, 6);
+    check(!owner.gpu_readable(engine, base+2*page, page));
+}
+
+void gpu_runs(cpu::Engine& engine) {
+    using namespace services;
+    using runtime::live_profile::ScopedWriteSet;
+    constexpr uint64_t slot = 0x100000, base = ScopedVm::base;
+    constexpr uint64_t page = ScopedDirect::page, tile = 4*page, count = 512;
+    constexpr uint64_t span = count*tile, first = base+tile, middle = span/2;
+    constexpr uint32_t exhausted = 0x8002000c, busy = 0x80020010;
+    ReservedMemory session(true, false);
+    auto& [vm, direct, maps] = session;
+    Batch4 amm;
+    auto& memory = engine.memory();
+    engine.map(slot,page,6);
+    auto put = [&](uint64_t at) { engine.write(slot,std::bit_cast<std::array<uint8_t,8>>(at)); };
+    put(base);
+    check(!vm.reserve(memory,slot,2*span+tile,0x10,tile));
+    auto allocate = [&](uint64_t n) {
+        check(!direct.dispatch(scoped_direct_nids[1],memory,{.rdi=n,.rdx=3,.rcx=slot}));
+        uint64_t result{};
+        check(scoped_io::get(memory,slot,result));
+        return result;
+    };
+    check(!allocate(2*span+tile));
+    auto map = [&](uint64_t address, uint64_t physical, uint64_t size=4*ScopedDirect::page, uint32_t prot=0x30) {
+        put(address);
+        return session.map(engine,{.rdi=slot,.rsi=size,.rdx=prot,.rcx=0x10,.r8=physical},amm);
+    };
+    check(!maps.owns_virtual(base, tile));
+    check(!map(base,2*span,tile,0x32));
+    check(session.unreserve(base,2*span+tile,amm)==busy);
+    check(maps.gpu_readable(engine,base,tile) && maps.gpu_writable(engine,base,tile));
+    for (uint64_t i = 0; i < span; i += tile) check(!map(first+i,i));
+    check(engine.gpu_readable(first,span) && engine.gpu_writable(first,span));
+    check(maps.device_only(first,tile) && !maps.gpu_readable(engine,first,span));
+    check(maps.covers_virtual(first,span) && !maps.owns_virtual(first,span));
+    check(map(first+middle,span)==exhausted && map(first+span,middle)==exhausted);
+    // Insert virtual runs in reverse, leaving holes in both address spaces.
+    for (uint64_t i = 0; i < span; i += 2*tile)
+        check(!map(first+2*span-tile-i,span+i));
+    const auto total = tile+span+span/2;
+    check(maps.mapped_bytes()==total && !maps.covers_virtual(first+span,span));
+    check(map(first+span+page,2*span-tile)==exhausted);
+    check(map(first+span,span+tile+page)==exhausted);
+    check(maps.mapped_bytes()==total && !maps.overlaps_virtual(first+span,tile) &&
+          !maps.overlaps_physical(2*span-tile,tile) && !engine.gpu_readable(first+span-1,2));
+    constexpr auto target = first+middle, other = first+2*span-tile;
+    constexpr std::array<uint8_t,4> color{0x21,0x32,0x43,0x54};
+    std::array<uint8_t,4> bytes{};
+    for (auto at : {first,target,other}) {
+        check(engine.gpu_writable(at,tile) && !maps.cpu_contains(at,1));
+        check(memory.write(at,color)==cpu::CopyResult::protected_access);
+        check(memory.read(at,bytes)==cpu::CopyResult::protected_access);
+        check(memory.fill(at,0,tile)==cpu::CopyResult::protected_access);
+    }
+    // Privileged transfers can cross shared/device and device/device
+    // boundaries. A rejected CPU write must leave both halves intact.
+    for (auto boundary : {first,first+tile}) {
+        engine.write(boundary-2,color);
+        check(memory.write(boundary-2,std::array<uint8_t,4>{})==cpu::CopyResult::protected_access);
+        engine.read(boundary-2,bytes);
+        check(bytes==color);
+    }
+    // Individual device views are valid draw targets. Adjacency alone
+    // cannot grant ownership across two mappings or across a gap.
+    gpu::SubmissionCapture capture{gpu::Origin::live,1,1,0x400000,{base,{0}}};
+    auto rejects = [](auto&& action, std::string_view reason) {
+        try { action(); }
+        catch (const std::runtime_error& e) { check(e.what()==reason); return; }
+        throw std::runtime_error("accepted_invalid_gpu_run");
+    };
+    ScopedWriteSet writes(engine,maps,capture,base+128);
+    for (auto at : {target,other})
+        rejects([&]{ writes.protect_draw_input(at-1,2); },"invalid_scoped_draw_input");
+    writes.protect_draw_input(first,tile);
+    writes.stage(target,color);
+    writes.read_ordered_image(target,bytes);
+    check(bytes==color);
+    engine.read(target,bytes);
+    check(bytes!=color);
+    rejects([&]{ writes.read_ordered_image(target+1,bytes); },"partial_scoped_image_dependency");
+    rejects([&]{ writes.read_ordered_image(target-1,bytes); },"invalid_scoped_image_input");
+    writes.stage(other,color);
+    writes.commit();
+    check(maps.release_direct(engine,direct,middle-page,2*page)==busy);
+    check(maps.mapped_bytes()==total && direct.contains(middle-page,2*page));
+    engine.read(target,bytes);
+    check(bytes==color);
+    ScopedWriteSet stale(engine,maps,capture,base+128);
+    stale.stage(other,std::array<uint8_t,4>{});
+    stale.stage(target,std::array<uint8_t,4>{});
+    // Both the original and replacement views contain zeros at this offset.
+    ScopedWriteSet recycled(engine,maps,capture,base+128);
+    recycled.stage(other,std::array<uint8_t,4>{});
+    recycled.stage(target+4,color);
+    check(!maps.release_direct(engine,direct,middle,tile));
+    rejects([&]{ stale.commit(); },"invalid_scoped_write_target");
+    engine.read(other,bytes);
+    check(bytes==color && !engine.gpu_readable(target,1) && !engine.gpu_writable(target,1));
+    check(!maps.overlaps_virtual(target,tile) && !maps.overlaps_physical(middle,tile));
+    check(engine.gpu_writable(target-tile,tile) && engine.gpu_writable(target+tile,tile));
+    check(allocate(tile)==middle && !map(target,middle));
+    engine.read(target,bytes);
+    check(bytes==std::array<uint8_t,4>{} && maps.mapped_bytes()==total);
+    rejects([&]{ recycled.commit(); },"stale_scoped_mapping");
+    engine.read(other,bytes);
+    check(bytes==color);
+    engine.read(target+4,bytes);
+    check(bytes==std::array<uint8_t,4>{});
+    check(map(target,2*span-tile)==exhausted && map(first+span,middle)==exhausted);
+
+    // Cutting a device-only mapping must preserve the right fragment's
+    // offset into its original storage, even after the hole is reused.
+    engine.write(target+3*page,color);
+    check(!maps.release_direct(engine,direct,middle+2*page,page));
+    check(!engine.gpu_readable(target+2*page,1));
+    check(allocate(page)==middle+2*page && !map(target+2*page,middle+2*page,page));
+    engine.read(target+3*page,bytes);
+    check(bytes==color);
+
+    // Make just one interior page CPU-visible. Preserve device contents
+    // without widening CPU access on either side of the split.
+    const auto inner = target+page;
+    engine.write(inner,color);
+    check(!maps.mtypeprotect(engine,direct,inner,page,11,0x12));
+    check(memory.read(inner,bytes)==cpu::CopyResult::ok && bytes==color);
+    check(!engine.gpu_writable(inner,page) && engine.gpu_readable(target,tile));
+    for (auto at : {target,inner+page}) {
+        check(memory.read(at,bytes)==cpu::CopyResult::protected_access);
+        check(engine.gpu_writable(at,page));
+    }
+    check(!maps.release_direct(engine,direct,middle+page,page));
+    check(allocate(page)==middle+page && !map(inner,middle+page,page));
+    check(memory.read(inner,bytes)==cpu::CopyResult::protected_access);
+    engine.read(inner,bytes);
+    check(bytes==std::array<uint8_t,4>{} && engine.gpu_writable(target,tile));
+}
+
 void memory_types(cpu::Engine& engine) {
     using namespace services;
     constexpr auto page = ScopedDirect::page, base = ScopedVm::base, mid = base + page;
@@ -342,6 +579,7 @@ void memory_types(cpu::Engine& engine) {
         engine.read(output, bytes);
         check(std::bit_cast<Info>(bytes) == expected);
     };
+    const auto before = mappings.generation();
     check(!change(UINT64_MAX,0,10,0));
     check(change(mid,page,10,0x12) == denied);
     check(change(mid,page,UINT32_MAX,0x12) == invalid && change(mid,page,127,0x12) == invalid);
@@ -352,12 +590,15 @@ void memory_types(cpu::Engine& engine) {
     try { mappings.mtypeprotect(*empty, direct, mid, 3*page, 11, 0x12); }
     catch (const std::invalid_argument& e) { failed = std::string_view(e.what()) == "invalid_data_range"; }
     check(failed && engine.gpu_writable(base,5*page));
+    check(mappings.generation() == before);
     verify(base,5*page,3,0x33);
 
     // Round both ends out to pages. The CPU can still write 0x12 memory,
     // while the GPU can only read it. The adjacent pages keep both writes.
     check(!change(mid+1,3*page-2,11,0x12));
     verify(base,page,3,0x33);
+    check(mappings.generation() != before && mappings.gpu_readable(engine,mid,page) &&
+          !mappings.gpu_writable(engine,mid,page));
     verify(mid,3*page,11,0x13);
     verify(mid+3*page,page,3,0x33);
     check(mappings.mapped_bytes() == 5*page && engine.gpu_readable(base,5*page) &&
@@ -380,9 +621,49 @@ void memory_types(cpu::Engine& engine) {
     verify(mid,page,11,0x13);
     verify(mid+2*page,page,11,0x13);
 }
+
+void physical_overlap(cpu::Engine& engine) {
+    constexpr uint64_t slot = 0x100000, base = 0x9000000000, physical = 0x100000000, size = 65536;
+    engine.map(slot, services::ScopedDirect::page, 6);
+    services::ScopedMap maps;
+    auto map = [&](uint64_t address, uint64_t offset) {
+        const auto input = std::bit_cast<std::array<uint8_t, 8>>(address);
+        engine.write(slot, input);
+        const auto result = maps.map(engine,
+            {.rdi = slot, .rsi = size, .rdx = 3, .rcx = 0x10, .r8 = offset},
+            [](auto at, auto n) { return at >= base && at + n <= base + 3*size; },
+            [](auto at, auto n) { return at >= physical && at + n <= physical + 2*size; });
+        std::array<uint8_t, 8> output{};
+        check(engine.memory().read(slot, output) == cpu::CopyResult::ok && input == output);
+        return result;
+    };
+    check(!map(base, physical));
+    check(!map(base + size, physical + size));
+    const auto generation = maps.generation();
+    check(map(base + 2*size, physical + size/2) == 0x8002000c);
+    const auto views = maps.query_mappings();
+    check(maps.generation() == generation && maps.mapped_bytes() == 2*size && views.size() == 2);
+    for (size_t i = 0; i < views.size(); ++i) {
+        const auto& view = views[i];
+        check(view.address == base + i*size && view.physical == physical + i*size &&
+              view.size == size && view.protection == 3 && view.flags == 0x10);
+    }
+    std::array<uint8_t, 1> byte{};
+    check(engine.memory().read(base + 2*size, byte) == cpu::CopyResult::unmapped);
+}
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--physical-overlap") {
+        physical_overlap(*cpu::unicorn());
+        return 0;
+    }
+    named_views(*cpu::unicorn());
+    if (cpu::fexcore_primary_available()) named_views(*cpu::fexcore());
+    gpu_runs(*cpu::unicorn());
+    if (cpu::fexcore_primary_available()) gpu_runs(*cpu::fexcore());
+    gpu_only(*cpu::unicorn());
+    if (cpu::fexcore_primary_available()) gpu_only(*cpu::fexcore());
     whole_prt_release(*cpu::unicorn(), false);
     if (cpu::fexcore_primary_available()) whole_prt_release(*cpu::fexcore(), true);
     for (bool large : {false, true}) {
@@ -419,7 +700,7 @@ int main() try {
     check(map(base, bad) == fault);
     bad.rdi = UINT64_MAX - 3;
     check(mapper.map(*engine, bad, owns, allocated) == fault);
-    for (auto prot : {0, 4, 7, 0x30, 0x12, 0x36, 0x132, 0xc6, 0xff}) {
+    for (auto prot : {0, 4, 7, 0x34, 0x12, 0x36, 0x132, 0xc6, 0xff}) {
         bad = regs;
         bad.rdx = prot;
         check(map(base, bad) == invalid);
@@ -520,6 +801,8 @@ int main() try {
     regs.rdx = 0xc2;
     check(!mapper.map(*engine, regs, all, all));
     const auto slab = base + 4 * page;
+    check(mapper.cpu_contains(slab, regs.rsi) && !mapper.cpu_contains(slab, 0));
+    check(!mapper.cpu_contains(slab + 1, regs.rsi) && !mapper.cpu_contains(UINT64_MAX, 1));
     check(mapper.fill(memory, slab, 0x1ff, regs.rsi) == slab);
     check(memory.read(slab, byte) == cpu::CopyResult::ok && byte[0] == 0xff);
     const auto last = slab + regs.rsi - 1;
@@ -533,6 +816,7 @@ int main() try {
     engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(last + 1));
     regs.r8 += page;
     check(!mapper.map(*engine, regs, all, all));
+    check(!mapper.cpu_contains(last, 2)); // contiguous virtual ranges, distinct ownership
     check(mapper.fill(memory, slab + 1, 23, last + page + 1 - slab) == slab + 1);
     check(memory.read(last + page + 1, byte) == cpu::CopyResult::ok && byte[0] == 23);
     for (auto prot : {0x32, 0x33, 0xf2, 0xf3}) {
@@ -542,6 +826,7 @@ int main() try {
         regs.r8 = address - base;
         check(!mapper.map(*engine, regs, all, all));
         check(engine->gpu_readable(address, page) && engine->gpu_writable(address, page));
+        check(!mapper.cpu_contains(address, page));
     }
 
     // AnyPS5 DirectMemory/Export.cpp QueryVirtualRange and sceKernelVirtualQuery.

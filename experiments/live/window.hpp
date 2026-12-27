@@ -31,9 +31,11 @@ struct DisplayFrame {
 };
 struct Window {
     std::shared_ptr<macos::PadChannel> pad = std::make_shared<macos::PadChannel>();
+    services::Pad::Source pad_source() const { return macos::pad_source(pad); }
     enum class Audio { muted, buffering, playing, unavailable };
     std::atomic<Audio> audio{Audio::muted};
     std::atomic<bool> closed{};
+    std::atomic<uint64_t> shown{};
     std::atomic<uint64_t> stall_start_ns{}, stalls{}, stall_us{};
     void shader_stall(bool active) {
         const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(

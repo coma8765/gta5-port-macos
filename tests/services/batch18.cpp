@@ -1,4 +1,4 @@
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
 #include <cstring>
 
 using namespace ps5;
@@ -27,7 +27,7 @@ struct Memory final : cpu::GuestMemory {
 };
 void catalog() {
     using namespace loader;
-    const auto options = scoped_profile(nullptr);
+    const auto options = provider_catalog(session_providers(nullptr));
     std::set<uint64_t> seen;
     auto verify = [&](std::string_view module, std::string_view library, uint16_t version,
                       std::initializer_list<std::string_view> nids) {

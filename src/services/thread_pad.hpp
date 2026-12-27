@@ -2,6 +2,7 @@
 
 #include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
+#include "services/thread_identity.hpp"
 
 #include <bit>
 #include <cstring>
@@ -13,22 +14,9 @@ inline constexpr auto thread_pad_launch_nid = "xZqiZvmcp9k";
 inline constexpr auto thread_pad_release_nid = "a-z7wxuYO2E";
 inline constexpr auto thread_pad_destroy_nid = "gjLRZgfb3i0";
 
-// _Thrd_id returns the current guest pthread identity. The runtime
-// installs a distinct self-pointer at FS for the main and worker contexts.
-// https://github.com/boykopovar/AnyPS5/blob/main/docs/dev/debt/libc.md
 inline constexpr auto thread_join_nid = "YvmY5Jf0VYU";
 inline bool thread_join_binding(const loader::Binding& b, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(b, trap, thread_join_nid);
-}
-inline constexpr auto thread_id_nid = "np6xXcXEnXE";
-inline bool thread_id_binding(const loader::Binding& b, uint64_t trap) {
-    return trap && trap != UINT64_MAX && libc_function_binding(b, trap, thread_id_nid);
-}
-inline uint64_t current_thread_id(cpu::GuestMemory& memory, uint64_t fs) {
-    std::array<uint8_t, 8> bytes{};
-    if (!fs || memory.read(fs, bytes) != cpu::CopyResult::ok || std::bit_cast<uint64_t>(bytes) != fs)
-        throw std::runtime_error("invalid_thread_self");
-    return fs;
 }
 
 inline bool thread_pad_construct_binding(const loader::Binding& b, uint64_t trap) {
@@ -110,6 +98,21 @@ public:
         phase_ = Phase::locked;
     }
 
+    // Resolve the guest vtable before the scheduler publishes a handle.
+    // The scheduler must independently verify executable ownership.
+    uint64_t launch_entry(cpu::GuestMemory& memory, uint64_t pad, uint64_t output) const {
+        if (phase_ != Phase::locked) throw std::runtime_error("thread_pad_invalid_launch");
+        const auto bytes = checked(memory, pad);
+        const auto vtable = word(bytes, 0);
+        if ((output >= pad && output - pad < bytes.size()) || output == vtable ||
+            (vtable >= pad && vtable - pad < bytes.size()))
+            throw std::runtime_error("thread_pad_overlap");
+        const auto entry = slot(memory, vtable);
+        if (!entry) throw std::runtime_error("thread_pad_invalid_entry");
+        slot(memory, output);
+        return entry;
+    }
+
     // RDI = this, RSI = pthread**. The scheduler reserves an actual child
     // first. It validates the executable target before publishing the handle,
     // then runs _Go(this) while the parent waits. The entry is for the
@@ -117,14 +120,8 @@ public:
     uint64_t begin_launch(cpu::GuestMemory& memory, uint64_t pad, uint64_t output,
                           uint64_t child, uint64_t expected_entry) {
         if (phase_ != Phase::locked || !child) throw std::runtime_error("thread_pad_invalid_launch");
-        const auto bytes = checked(memory, pad);
-        const auto vtable = word(bytes, 0);
-        if ((output >= pad && output - pad < bytes.size()) || output == vtable ||
-            (vtable >= pad && vtable - pad < bytes.size()))
-            throw std::runtime_error("thread_pad_overlap");
-        const auto entry = slot(memory, vtable);
-        if (!entry || entry != expected_entry) throw std::runtime_error("thread_pad_invalid_entry");
-        slot(memory, output);
+        const auto entry = launch_entry(memory, pad, output);
+        if (entry != expected_entry) throw std::runtime_error("thread_pad_invalid_entry");
         if (memory.write(output, std::bit_cast<std::array<uint8_t, 8>>(child)) != cpu::CopyResult::ok)
             throw std::runtime_error("thread_pad_output_unwritable");
         child_ = child;

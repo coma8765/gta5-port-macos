@@ -40,6 +40,10 @@ int main() try {
     cold->map(0x50000, 16384, 6);
     cold->map(0x54000, 16384, 6);
     cold->protect_gpu_readonly(0x54000, 16384);
+    cold->map(0x58000, 16384, 6);
+    cold->protect_gpu_only(0x58000, 16384);
+    cold->write(0x58000, std::array<uint8_t,2>{17,23});
+    cold->map(0x5c000, 16384, 0); // adjacent guard, never GPU-visible
     // Split one dynamic GPU allocation, dirtying every page before release.
     constexpr uint64_t base = 0x60000, page = 16384, hole = base + page;
     using Page = std::array<uint8_t, page>;
@@ -157,6 +161,11 @@ int main() try {
     require(!restored->gpu_readable(0x50000, 1) && restored->gpu_readable(0x54000, page));
     require(!restored->gpu_writable(0x54000, 1));
     require(restored->memory().write(0x54000, tail) == cpu::CopyResult::ok);
+    require(restored->gpu_writable(0x58000,page) && !restored->gpu_readable(0x5c000,1));
+    std::array<uint8_t,2> gpu_data{};
+    require(restored->memory().read(0x58000,gpu_data) == cpu::CopyResult::protected_access);
+    restored->read(0x58000,gpu_data);
+    require(gpu_data[0] == 17 && gpu_data[1] == 23);
     restored->protect_data(0x54000, page, 6);
     require(restored->gpu_writable(0x54000, page));
     restored->protect_data(0x54000, 16384, 4);

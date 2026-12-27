@@ -59,6 +59,44 @@ int main() {
         check(false);
     };
     stops(fixture("7 8","%u %n"),"unsupported_scan_format");
+    // The fifth conversion reads its double destination pointer from the guest stack.
+    auto f32=[&](size_t at) { return std::bit_cast<float>(m.word(at)); };
+    auto f64=[&](size_t at) {
+        return std::bit_cast<double>(m.word(at) | (uint64_t(m.word(at+4))<<32));
+    };
+    check(scan("  -.125\t+2.5e+1","%f\t%f")==2 && f32(1120)==-0.125f && f32(1136)==25.f &&
+          m.data[1119]==0xa5 && m.data[1124]==0xa5 && m.data[1140]==0xa5);
+    check(scan("1. 3E-1 -0 7 1.0000000000000002","%e%g%f%u%lf")==5 &&
+          f32(1120)==1.f && f32(1136)==0.3f && m.word(1152)==0x80000000 &&
+          m.word(1168)==7 && f64(1184)==1.0000000000000002 && m.data[1192]==0xa5);
+    check(scan(" -1.25+3.5e2x","%*5f%6lf%c")==2 && f64(1120)==350. && m.data[1128]==0xa5 &&
+          m.data[1136]=='x' && m.data[1137]==0xa5);
+    check(scan(" 12.375","%4f%u")==2 && f32(1120)==12.3f && m.word(1136)==75);
+    check(scan(" \t","%f")==UINT32_MAX && scan("1","%*f%f")==0 && m.data[1120]==0xa5);
+    check(scan("bad","%f")==0 && m.data[1120]==0xa5);
+    check(scan("7.25 ?","%f %lf")==1 && f32(1120)==7.25f && m.data[1136]==0xa5);
+    check(scan("0x1.8p+1 -0X1P-2 INF -nan(payload)","%a%lA%G%F")==4 &&
+          f32(1120)==3.f && f64(1136)==-0.25 && m.word(1152)==0x7f800000 && m.word(1168)==0x7fc00000);
+    check(scan("0x","%f")==0 && scan("nan(open","%f")==0 && m.data[1120]==0xa5);
+    check(scan("1e+x","%E%c")==2 && f32(1120)==1.f && m.data[1136]=='x');
+    // An invalid conversion or destination rolls back the entire mixed scan.
+    stops(fixture("1 2","%f%n"),"unsupported_scan_format");
+    for (auto format : {"%u%hf","%u%llf","%u%zf","%u%Lf"})
+        stops(fixture("1 2",format),"unsupported_scan_format");
+    stops(fixture("1","%0f"),"invalid_scan_width");
+    stops(fixture("1","%4097lf"),"scan_width_limit");
+    auto floats=fixture("3 1.25 -2.75","%d%lf%f");
+    floats.r8=4000;
+    stops(floats,"scan_write_denied");
+    floats.r8=m.data.size()-3;
+    stops(floats,"scan_read_denied");
+    floats.r8=m.data.size()-4;
+    check(scoped_sscanf(m,floats)==3 && f64(1136)==1.25 && f32(floats.r8)==-2.75f);
+    floats=fixture("2 3.5","%f%lf");
+    floats.rcx=m.data.size()-7;
+    stops(floats,"scan_read_denied");
+    floats.rcx=m.data.size()-8;
+    check(scoped_sscanf(m,floats)==2 && f64(floats.rcx)==3.5);
     // A guest pointer occupies eight bytes even when its value fits in one.
     check(scan(" 0x1234abCd56789012","%p")==1 && m.word(1120)==0x56789012 &&
           m.word(1124)==0x1234abcd && m.data[1119]==0xa5 && m.data[1128]==0xa5);

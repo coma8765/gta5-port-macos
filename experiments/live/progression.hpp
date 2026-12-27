@@ -1,7 +1,8 @@
 #pragma once
 #include "runtime/bounded.hpp"
-#include "animal_well_benchmark.hpp"
+#include "gameplay_benchmark.hpp"
 #include "rgb_count.hpp"
+#include "queue_completion.hpp"
 
 #include <filesystem>
 
@@ -12,10 +13,7 @@ namespace ps5::runtime::live_profile {
 class LiveProgression {
     std::filesystem::path directory;
     std::optional<services::VideoBuffers::Registration> registration;
-    struct Slot {
-        uint64_t issued{}, retired{};
-    };
-    std::array<Slot, 2> slots{};
+    QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
     gpu::Word last_sequence{};
     bool controlled{};
     bool controlling{};
@@ -33,7 +31,7 @@ class RealtimeGameplay {
     std::filesystem::path cross_frame;
     CrossPulse cross_pulse{};
     std::string last_color;
-    std::optional<AnimalWellBenchmark> benchmark;
+    std::optional<GameplayBenchmark> benchmark;
     services::Pad::Source source;
     std::stop_token stop;
     bool compact{};
@@ -53,6 +51,7 @@ public:
 
     // Legacy --realtime-gameplay benchmark entry point.
     explicit RealtimeGameplay(std::filesystem::path, bool compact_readbacks, bool advance, bool record);
+    bool digest_enabled(gpu::Word sequence) const { return benchmark && benchmark->digest_enabled(sequence); }
     bool can_defer(gpu::Word sequence) const {
         return !benchmark || benchmark->can_defer(sequence, compact);
     }

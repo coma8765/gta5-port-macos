@@ -10,6 +10,7 @@
 #include "realtime_tiled_readback.hpp"
 #include "realtime_upload.hpp"
 #include "realtime_zero.hpp"
+#include "gpu/completion_label.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
@@ -19,6 +20,7 @@
 #include "gpu/storage_guard.hpp"
 #include "gpu/first_draw_inputs.hpp"
 #include "gpu/metal/ordered_frame.hpp"
+#include "gpu/metal/ordered_passes.hpp"
 #include "gpu/metal/observed_batch.hpp"
 
 #include <iostream>
@@ -437,7 +439,6 @@ struct CompletionBytes {
 enum class PipelineVariant { normal, alpha_only, mask_coverage };
 
 struct ReplayCache {
-    LightMaskCheck light_mask;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLTexture> zero_texture = metal::compiled_null_texture(device);
@@ -968,25 +969,12 @@ std::optional<MTLClearColor> immediate_flip_clear(const metal::OrderedFrameRepla
     return MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
 }
 
-id<MTLRenderCommandEncoder> begin_compiled_render(id<MTLCommandBuffer> commands, id<MTLTexture> target,
-                                                 id<MTLBuffer> visibility, size_t offset) {
-    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = target;
-    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.visibilityResultBuffer = visibility;
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) throw Error{"compiled_metal_render_encoder", offset, 0, 0, "renderer"};
-    return encoder;
-}
-
-void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const CommandEvent& draw,
+void encode_draw(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder, const CommandEvent& draw,
                  const PreparedPipeline& prepared, const StageResources& vertex_resources,
-                 const StageResources& fragment_resources, id<MTLTexture> target_texture,
+                 const StageResources& fragment_resources,
                  std::span<const id<MTLTexture>> sampled_textures, CompiledSampler sampling,
                  id<MTLBuffer> visibility = nil, ReplayCache* cache = nullptr,
-                 id<MTLRenderCommandEncoder> open_pass = nil,
-                 id<MTLBuffer> light_args = nil, id<MTLRenderPipelineState> alpha_only = nil,
+                 DrawUploads* uploads = nullptr,
                  id<MTLRenderPipelineState> coverage = nil) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
@@ -996,37 +984,23 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
     const size_t vertex_prefix = size_t(raster.first_vertex) * vertices.stride;
     if (vertex_prefix > 16u * 1024 * 1024 || vertices.bytes.size() > 16u * 1024 * 1024 - vertex_prefix)
         throw reject("compiled_vertex_upload_budget");
-    auto* uploads = open_pass && cache ? &cache->uploads : nullptr;
     const auto [vertex_data, vertex_offset] = uploads ?
         uploads->copy(device, vertices.bytes, vertex_prefix) :
         DrawUploads::standalone(device, vertices.bytes, vertex_prefix);
     if (!sampler || !vertex_data) throw reject("compiled_metal_draw_resources");
-    auto encoder = open_pass ? open_pass : begin_compiled_render(commands, target_texture, visibility, draw.offset);
-    [encoder setRenderPipelineState:pipeline];
+    const auto topology = metal::bind_raster(encoder, pipeline, raster, visibility);
     [encoder setVertexBuffer:vertex_data offset:vertex_offset atIndex:3];
     bind_stage(device, encoder, vertex_resources, true, draw.offset, uploads);
     bind_stage(device, encoder, fragment_resources, false, draw.offset, uploads);
     for (NSUInteger slot = 0; slot < sampled_textures.size(); ++slot)
         [encoder setFragmentTexture:sampled_textures[slot] atIndex:slot];
     [encoder setFragmentSamplerState:sampler atIndex:0];
-    [encoder setViewport:MTLViewport{raster.x,raster.y,raster.width,raster.height,0,1}];
-    [encoder setScissorRect:MTLScissorRect{raster.left,raster.top,raster.scissor_width,raster.scissor_height}];
-    if (visibility) [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
-    const auto topology = raster.topology == PrimitiveTopology::line_list ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
     if (coverage) {
         [encoder setRenderPipelineState:coverage];
         [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
         [encoder setRenderPipelineState:pipeline];
     }
-    if (light_args) {
-        [encoder drawPrimitives:topology indirectBuffer:light_args indirectBufferOffset:0];
-        [encoder setRenderPipelineState:alpha_only];
-        [encoder drawPrimitives:topology indirectBuffer:light_args
-            indirectBufferOffset:sizeof(MTLDrawPrimitivesIndirectArguments)];
-    } else {
-        [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
-    }
-    if (!open_pass) [encoder endEncoding];
+    [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
 }
 
 }
@@ -1177,8 +1151,13 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         auto visibility = [device newBufferWithLength:sizeof(uint64_t) options:MTLResourceStorageModeShared];
         if (!visibility) throw reject("compiled_metal_visibility_allocation");
         *static_cast<uint64_t*>(visibility.contents) = 0;
-        encode_draw(device, commands, draw, prepared, vertex_resources, fragment_resources,
-                    target_texture, std::span{&sampled_texture, 1}, sampling.sampler, visibility);
+        metal::ColorStreams streams;
+        metal::OrderedPasses passes(commands, streams);
+        auto render = passes.begin(target_texture, false, {}, visibility);
+        if (!render) throw reject("compiled_metal_render_encoder");
+        encode_draw(device, render, draw, prepared, vertex_resources, fragment_resources,
+                    std::span{&sampled_texture, 1}, sampling.sampler, visibility);
+        passes.close();
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) throw reject("compiled_metal_execution_failed");
@@ -1644,24 +1623,9 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
 std::vector<OrderedReplayLabel> resolve_completion_labels(const OrderedFrameReplay& plan, const SubmissionCapture& capture) {
     std::vector<OrderedReplayLabel> labels;
     for (const auto& event : plan.memory_writes) {
-        Address value = event.value;
-        std::size_t count = event.bytes;
-        if (event.kind == SyncOp::standalone_release) {
-            const auto select = event.mask >> 29;
-            if (((event.mask >> 24) & 7) || select > 2)
-                throw Error{"unsupported_completion_release_payload", event.offset, event.address, 0, "packet"};
-            if (!select || !event.address) continue;
-            count = select == 1 ? 4 : 8;
-            value = event.standalone_value;
-        } else {
-            const auto command_bytes = capture.commands.words.size() * sizeof(Word);
-            if (count != 4 || command_bytes < count || event.address < capture.commands.address ||
-                event.address - capture.commands.address > command_bytes - count)
-                throw Error{"completion_label_outside_dcb_scratch", event.offset, event.address, count, "packet"};
-        }
-        if (!count || count > sizeof(value) || !event.address || event.address % count)
-            throw Error{"unsupported_completion_label", event.offset, event.address, count, "packet"};
-        check_resource_range(event.address, count);
+        const auto label = completion_label(event, capture.commands);
+        if (!label) continue;
+        const auto [count, value] = *label;
         const auto overlaps = [&](const FillBatch::StepInfo& step) {
             return fill_overlaps(step.extent, event.address, count);
         };
@@ -1831,6 +1795,54 @@ static_assert(gpu_busy_seconds(1, 2, 4, 6) == 3);
 static_assert(gpu_busy_seconds(1, 4, 3, 6) == 5);
 static_assert(gpu_busy_seconds(1, 6, 2, 3) == 5);
 
+// Plan before creating pipelines because coverage must run on the producer,
+// while the consumer establishes the zero-input behavior.
+std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
+                                       std::span<const OrderedArtifact> artifacts,
+                                       std::span<const Snapshot> snapshots) {
+    std::vector<LightAction> actions(plan.draws.size(), LightAction::normal);
+    const auto transparent = [&](SurfaceState state) {
+        for (size_t j = 0; j < plan.fills.dispatches(); ++j) {
+            const auto step = plan.fills.step(j);
+            if (step.offset == state.offset && step.extent.address == state.address)
+                return step.expected == decltype(step.expected){};
+        }
+        return false;
+    };
+    const auto triangles = [](const CommandEvent& packet) {
+        return packet.require(0xc242) == static_cast<Word>(PrimitiveTopology::triangle_list);
+    };
+    std::vector<LightMaskPass> passes;
+    for (size_t i = 0; i < plan.draws.size(); ++i) {
+        const auto& item = plan.draws[i];
+        const auto& sample = item.sampled[0];
+        const auto& draw = item.packet;
+        const auto& compiled = artifacts[i].modules();
+        if (!sample || !item.versions.sampled[0] || !triangles(draw) || sample->format != TiledPixelFormat::rgba8_unorm ||
+            item.target.format != sample->format ||
+            item.target.width != sample->width || item.target.height != sample->height ||
+            !is_light_pass(draw.require(0xa08e) & draw.require(0xa08f), draw.require(0xa1e0),
+                           compiled.vertex_count, compiled.fragment.guest_entry, snapshots)) continue;
+        const auto& image = binding(compiled.fragment, CompiledBindingKind::sampled_image,
+                                    CompiledBindingRole::guest_images, 68, draw.offset);
+        if (image.count != 1) continue;
+        while (passes.size() < i) {
+            const auto index = passes.size();
+            const auto& producer = plan.draws[index];
+            const auto& packet = producer.packet;
+            passes.push_back({producer.target, producer.versions.before, producer.versions.after,
+                packet.require(0xa08e), packet.require(0xa08f), packet.require(0xa1e0),
+                triangles(packet) ? packet.count : 0, artifacts[index].modules().fragment.guest_entry,
+                producer.versions.sampled[0]});
+        }
+        size_t assembly{};
+        const auto action = light_action(passes, *item.versions.sampled[0], snapshots, transparent, &assembly);
+        if (action == LightAction::cover_tiles) actions[assembly] = action;
+        else actions[i] = action;
+    }
+    return actions;
+}
+
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
@@ -1852,6 +1864,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     };
     const auto initial = timing ? sample_clocks() : HostTiming::Calibration{};
     const auto encode_start = ReplayClock::now();
+    // Pixel-only replay also publishes output and must validate all effects.
+    auto labels = resolve_completion_labels(plan, capture);
     std::optional<ReplayCache> ephemeral;
     if (!retained) retained = &ephemeral.emplace();
     auto& cache = *retained;
@@ -1862,11 +1876,12 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     struct PreparedDraw {
         PreparedPipeline graphics;
         StageResources vertex, fragment;
-        id<MTLRenderPipelineState> alpha_only, coverage;
+        id<MTLRenderPipelineState> coverage;
     };
     std::vector<PreparedDraw> prepared;
     prepared.reserve(plan.draws.size());
     const auto prepare_draws = [&] {
+        const auto lighting = plan_lighting(plan, artifacts, snapshots);
         for (size_t i = 0; i < plan.draws.size(); ++i) {
             const auto& draw = plan.draws[i].packet;
             const auto& compiled = artifacts[i].modules();
@@ -1888,7 +1903,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                                                              proof ? &*proof : nullptr);
             auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                              views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library,
-                                             PipelineVariant::normal,
+                                             lighting[i] == LightAction::preserve_rgb ? PipelineVariant::alpha_only : PipelineVariant::normal,
                                              completion && !ephemeral && cache.composition && i + 1 == plan.draws.size(),
                                              completion && !ephemeral && i + 1 < plan.draws.size(),
                                              artifacts[i].linear[0] && !plan.draws[i].sampled[0] &&
@@ -1896,50 +1911,19 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
             plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
             plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
-            id<MTLRenderPipelineState> alpha_only = nil;
-            const auto& target = plan.draws[i].target;
-            // Lighting and mask coverage affect pixels even without a realtime completion sink.
-            if (target.format == TiledPixelFormat::rgba8_unorm &&
-                target.width == 320 && target.height == 180 &&
-                is_light_pass(draw.require(0xa08e) & draw.require(0xa08f), draw.require(0xa1e0),
-                              compiled.vertex_count, compiled.fragment.guest_entry, snapshots,
-                              [](std::span<const uint8_t> code) { return std::string(digest(code).UTF8String); })) {
-                alpha_only = prepare_pipeline(device, compiled, draw, plan.reset_state, target,
-                    views, snapshots, artifacts[i].library, after_suspend, &cache,
-                    artifacts[i].stable_library, PipelineVariant::alpha_only).pipeline;
-            }
             id<MTLRenderPipelineState> coverage = nil;
-            if (i && draw.require(0xa08e) == 14) {
-                const auto pass = [&](size_t index) {
-                    const auto& item = plan.draws[index];
-                    const auto& packet = item.packet;
-                    return LightMaskPass{item.target, item.versions.before, item.versions.after,
-                        packet.require(0xa08e), packet.require(0xa08f), packet.require(0xa1e0),
-                        packet.count, artifacts[index].modules().fragment.guest_entry};
-                };
-                const auto tiles = pass(i - 1);
-                if (needs_mask_coverage(tiles, pass(i), snapshots,
-                        [](std::span<const uint8_t> code) { return std::string(digest(code).UTF8String); })) {
-                    for (size_t j = 0; j < plan.fills.dispatches(); ++j) {
-                        const auto step = plan.fills.step(j);
-                        if (step.offset != tiles.before.offset || step.expected != decltype(step.expected){}) continue;
-                        coverage = prepare_pipeline(device, compiled, draw, plan.reset_state, target,
-                            views, snapshots, artifacts[i].library, after_suspend, &cache,
-                            artifacts[i].stable_library, PipelineVariant::mask_coverage).pipeline;
-                        break;
-                    }
-                }
-            }
-            prepared.push_back({std::move(pipeline), vertex, fragment, alpha_only, coverage});
+            if (lighting[i] == LightAction::cover_tiles)
+                coverage = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
+                    views, snapshots, artifacts[i].library, after_suspend, &cache,
+                    artifacts[i].stable_library, PipelineVariant::mask_coverage).pipeline;
+            prepared.push_back({std::move(pipeline), vertex, fragment, coverage});
         }
     };
     const bool split = async_gpu && completion && !plan.draws.empty() &&
                        !plan.groups.empty() && plan.groups.front().prior_draws == 0;
     if (!split) prepare_draws();
 
-    std::vector<OrderedReplayLabel> labels;
     if (completion_dir || completion) {
-        labels = resolve_completion_labels(plan, capture);
         for (const auto& input : initial_attachments) {
             const auto writer = plan.final_writers.find(input.surface.address);
             if (writer != plan.final_writers.end())
@@ -1997,7 +1981,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         if (retain) cache.sampled_bytes.try_emplace(address, bytes.begin(), bytes.end());
     }
     if (!cache.zero_texture) throw reject("compiled_metal_texture_allocation");
-    auto commands = [cache.queue commandBuffer];
+    metal::ColorStreams streams;
+    metal::OrderedPasses passes([cache.queue commandBuffer], streams);
+    auto& commands = passes.commands;
     if (!commands) throw reject("compiled_metal_command_buffer_failed");
     if (!initial_attachments.empty()) {
         auto blit = [commands blitCommandEncoder];
@@ -2055,70 +2041,48 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         ReplayClock::time_point commit{};
         ~Prefix() { if (buffer) [buffer waitUntilCompleted]; }
     } prefix;
-    // The completion-only realtime path creates a fresh encoder at every
-    // existing boundary. Reuse only the immutable pass settings within this
-    // command buffer, changing the texture after the prior encoder ends.
-    MTLRenderPassDescriptor* realtime_pass = nil;
-    MTLRenderPassColorAttachmentDescriptor* realtime_color = nil;
-    if (completion && cache.optimized) {
-        realtime_pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        realtime_color = realtime_pass.colorAttachments[0];
-        realtime_color.loadAction = MTLLoadActionLoad;
-        realtime_color.storeAction = MTLStoreActionStore;
-    }
-    auto group = plan.groups.begin();
-    id<MTLRenderCommandEncoder> open_pass = nil;
-    Address open_target{};
-    const auto close_pass = [&] {
-        [open_pass endEncoding];
-        open_pass = nil;
-        open_target = 0;
-    };
-    for (size_t i = 0; i <= plan.draws.size(); ++i) {
-        // A replacement clear cannot outlive this fill-to-draw boundary.
-        std::optional<MTLClearColor> clear;
-        if (group != plan.groups.end() && group->prior_draws == i) {
-            close_pass();
-            if (encoder.group(group->first, group->count, completion != nullptr))
-                throw reject("compiled_ordered_fill_failed", plan.fills.step(group->first).offset);
-            auto blit = [commands blitCommandEncoder];
-            if (!blit) throw reject("compiled_metal_blit_failed");
-            for (const auto& [address, index] : group->last_step) {
-                const auto tex = textures.find(address);
-                if (tex == textures.end()) continue;
-                const auto step = plan.fills.step(index);
-                const auto& surface = plan.textures.at(address);
-                surface.check_clear(step.extent, step.expected);
-                const auto pitch = surface.row_bytes();
-                // The required buffer-to-texture source row alignment applies
-                // even though the tile-invariant clear makes row ordering free.
-                if (pitch % 256) throw reject("unsupported_ordered_clear_pitch", step.offset);
-                auto source = encoder.destinations().at(step.slot).buffer;
-                // Retain the actual compute output, including guest padding.
-                // Replace only the initialization blit into the next attachment.
-                if (completion && cache.optimized && surface == plan.flip_target &&
-                    source.length == surface.size && tex->second.pixelFormat == MTLPixelFormatRGBA8Unorm) {
-                    clear = immediate_flip_clear(plan, i, surface, step);
-                    if (clear) continue;
-                }
-                [blit copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:pitch
-                      sourceBytesPerImage:pitch * surface.height sourceSize:MTLSizeMake(surface.width,surface.height,1)
-                      toTexture:tex->second destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    std::optional<MTLClearColor> clear;
+    auto fill_group = [&](const auto& group, size_t i) {
+        if (encoder.group(group.first, group.count, completion != nullptr))
+            throw reject("compiled_ordered_fill_failed", plan.fills.step(group.first).offset);
+        auto blit = [commands blitCommandEncoder];
+        if (!blit) throw reject("compiled_metal_blit_failed");
+        for (const auto& [address, index] : group.last_step) {
+            const auto tex = textures.find(address);
+            if (tex == textures.end()) continue;
+            const auto step = plan.fills.step(index);
+            const auto& surface = plan.textures.at(address);
+            surface.check_clear(step.extent, step.expected);
+            const auto pitch = surface.row_bytes();
+            // The required buffer-to-texture source row alignment applies
+            // even though the tile-invariant clear makes row ordering free.
+            if (pitch % 256) throw reject("unsupported_ordered_clear_pitch", step.offset);
+            auto source = encoder.destinations().at(step.slot).buffer;
+            // Retain the actual compute output, including guest padding.
+            // Replace only the initialization blit into the next attachment.
+            if (completion && cache.optimized && surface == plan.flip_target &&
+                source.length == surface.size && tex->second.pixelFormat == MTLPixelFormatRGBA8Unorm) {
+                clear = immediate_flip_clear(plan, i, surface, step);
+                if (clear) continue;
             }
-            [blit endEncoding];
-            ++group;
-            if (split && i == 0) {
-                auto tail = [cache.queue commandBuffer];
-                if (!tail) throw reject("compiled_metal_command_buffer_failed");
-                prefix.commit = ReplayClock::now();
-                [commands commit];
-                prefix.buffer = commands;
-                if (!encoder.continue_on(tail)) throw reject("compiled_fill_continuation_failed");
-                commands = tail;
-                prepare_draws();
-            }
+            [blit copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:pitch
+                  sourceBytesPerImage:pitch * surface.height sourceSize:MTLSizeMake(surface.width,surface.height,1)
+                  toTexture:tex->second destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
         }
-        if (i == plan.draws.size()) break;
+        [blit endEncoding];
+        if (split && i == 0) {
+            auto tail = [cache.queue commandBuffer];
+            if (!tail) throw reject("compiled_metal_command_buffer_failed");
+            prefix.commit = ReplayClock::now();
+            [commands commit];
+            prefix.buffer = commands;
+            if (!encoder.continue_on(tail)) throw reject("compiled_fill_continuation_failed");
+            commands = tail;
+            prepare_draws();
+        }
+        return 0;
+    };
+    passes.execute(plan.draws.size(), plan.groups, fill_group, [&](size_t i) {
         const auto& draw = plan.draws[i];
         const auto& ready = prepared[i];
         const auto& image = binding(artifacts[i].modules().fragment, CompiledBindingKind::sampled_image,
@@ -2130,43 +2094,16 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             samples[slot] = address ? textures.at(address) : cache.zero_texture;
         }
         const auto target = textures.at(draw.target.address);
-        id<MTLBuffer> light_args = nil;
-        if (ready.alpha_only && image.count == 1 && draw.sampled[0] &&
-            samples[0].pixelFormat == MTLPixelFormatRGBA8Unorm &&
-            samples[0].width == 320 && samples[0].height == 180) {
-            close_pass();
-            light_args = cache.light_mask.encode(device, commands, samples[0], ready.graphics.raster.first_vertex);
-        }
-        // Consecutive draws to the same attachment cannot sample it: the
-        // ordered plan rejects attachment feedback before encoding.
-        if (completion && (!open_pass || open_target != draw.target.address)) {
-            close_pass();
-            if (clear) {
-                // A one-use descriptor keeps the cached load action untouched.
-                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                auto color = pass.colorAttachments[0];
-                color.texture = target;
-                color.loadAction = MTLLoadActionClear;
-                color.clearColor = *clear;
-                color.storeAction = MTLStoreActionStore;
-                open_pass = [commands renderCommandEncoderWithDescriptor:pass];
-                if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
-            } else if (realtime_color) {
-                realtime_color.texture = target;
-                open_pass = [commands renderCommandEncoderWithDescriptor:realtime_pass];
-                if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
-            } else {
-                open_pass = begin_compiled_render(commands, target, nil, draw.packet.offset);
-            }
-            open_target = draw.target.address;
-        }
+        // Consume a replacement clear exactly once, at the proven boundary.
+        auto render = passes.begin(target, completion != nullptr, std::exchange(clear, {}));
+        if (!render) throw reject("compiled_metal_render_encoder", draw.packet.offset);
         if (observer && ready.fragment.buffer_count >= 2)
             (*observer)(capture.sequence, i, draw.packet.offset, ready.fragment.buffers[1]);
-        encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
-                    target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass,
-                    light_args, ready.alpha_only, ready.coverage);
-    }
-    close_pass();
+        encode_draw(device, render, draw.packet, ready.graphics, ready.vertex, ready.fragment,
+                    std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache,
+                    completion ? &cache.uploads : nullptr, ready.coverage);
+        return 0;
+    });
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
     // The packed image remains available as native RGBA. The independently
     // leased tiled buffer replaces the host swizzle only for full-width tiles.

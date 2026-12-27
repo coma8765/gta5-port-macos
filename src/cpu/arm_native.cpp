@@ -106,6 +106,23 @@ struct Machine {
         explicit operator uint64_t() const { return address; }
     };
     static FixedRead fixed_read(uint64_t addr) { return {addr}; }
+#ifdef PS5_ARM_FIXED_PAGES
+    // A Machine exists for one owner dispatch. Mutation of permissions,
+    // mappings and GPU fences requires a paused engine. Only successful
+    // whole-page read grants live here, never a value or a write grant.
+    mutable std::array<const uint8_t*, 8> page_grants{};
+    template<uint64_t Address>
+    struct PageRead {
+        explicit operator uint64_t() const { return Address; }
+    };
+    template<uint64_t Address>
+    static PageRead<Address> fixed_read() { return {}; }
+    template<bool Write, uint64_t Address>
+    const uint8_t* ram(PageRead<Address>, unsigned size) const;
+#else
+    template<uint64_t Address>
+    static FixedRead fixed_read() { return {Address}; }
+#endif
     template<bool Write>
     const uint8_t* ram(FixedRead access, unsigned size) const {
         static_assert(!Write);
@@ -275,18 +292,65 @@ struct Machine {
     }
     bool cond(unsigned cc) const { return integer::cond(flags, cc); }
 };
+struct Program {
+    std::span<const Span> text;
+    std::span<const Entry> code;
+    std::span<const uint64_t> hints{};
+};
 #include PS5_ARM_NATIVE_HEADER
+#ifndef PS5_ARM_NATIVE_REGISTRY
+static constexpr Program programs[] = {{spans, entries,
+#ifdef PS5_ARM_WARM_SITES
+    warm_sites
+#endif
+}};
+#endif
+static_assert(std::size(programs) > 0);
+static_assert([] {
+    for (auto& program : programs)
+        if (program.text.empty() || program.code.empty() || program.hints.size() > 4096) return false;
+    return true;
+}());
+
+#if defined(PS5_ARM_FIXED_PAGES) && !defined(PS5_ARM_FIXED_READ_PLAN)
+#error "Regenerate the private ARM header with tools/arm_native.py --graph-offsets before using fixed pages"
+#elif defined(PS5_ARM_FIXED_PAGES)
+// The generated table is shared by all graphs in this program. Resolve
+// the slot from the literal at compile time so a guest cannot select it.
+template<bool Write, uint64_t Address>
+const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
+    static_assert(!Write);
+    constexpr uint64_t offset = Address % 4096, base = Address - offset;
+    constexpr size_t slot = std::find(fixed_read_pages.begin(), fixed_read_pages.end(), base)
+                          - fixed_read_pages.begin();
+    static_assert(fixed_read_pages.size() <= std::tuple_size_v<decltype(page_grants)>);
+    if constexpr (slot < fixed_read_pages.size() && Address < (uint64_t{1} << 47)) {
+        if ((size == 4 || size == 8) && size <= 4096 - offset) {
+            auto& page = page_grants[slot];
+            if (!page) page = memory.ordinary_read(base, 4096);
+            return page ? page + offset : nullptr;
+        }
+    }
+    return ram<false>(fixed_read(Address), size);
+}
+#endif
 
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
-Dispatcher::Dispatcher() : table(std::bit_ceil(std::size(arm_native::entries) * 2)) {
+Dispatcher::Dispatcher() {
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (WindowReplay::enabled()) replay = std::make_unique<WindowReplay>();
 #endif
-    for (auto e : arm_native::entries) {
+    // Single-program callers may look up a block before execute validates it.
+    if constexpr (std::size(programs) == 1) index(programs[0]);
+}
+
+void Dispatcher::index(const Program& program) {
+    table.assign(std::bit_ceil(program.code.size() * 2), Entry{});
+    for (auto e : program.code) {
         size_t slot = hash_pc(e.pc) & (table.size()-1);
         while (table[slot].run) slot = (slot+1) & (table.size()-1);
         table[slot] = e;
@@ -302,6 +366,7 @@ void Dispatcher::report_windows(uint64_t frame) {
 #endif
 
 Block Dispatcher::lookup(uint64_t pc) const {
+    if (table.empty()) return nullptr;
     size_t slot = hash_pc(pc) & (table.size()-1);
     while (table[slot].run) {
         if (table[slot].pc == pc) return table[slot].run;
@@ -371,27 +436,17 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
 #endif
 }
 
-std::span<const uint64_t> Dispatcher::warm_sites() {
-#ifdef PS5_ARM_WARM_SITES
-    static_assert(std::size(arm_native::warm_sites) <= 4096);
-    return arm_native::warm_sites;
-#else
-    return {};
-#endif
+bool Dispatcher::has_warm_sites() {
+    return std::ranges::any_of(programs, [](const auto& p) { return !p.hints.empty(); });
 }
 
-bool Dispatcher::validate_generation(FexMemory& memory) {
-    if (generation != memory.text_epoch()) {
-        generation = memory.text_epoch();
-        valid = validate(memory);
-        if (!valid) ++rejected;
-    }
-    return valid;
+std::span<const uint64_t> Dispatcher::warm_sites() const {
+    return selected ? selected->hints : std::span<const uint64_t>{};
 }
 
-bool Dispatcher::validate(FexMemory& memory) {
-    ++validations;
-    for (auto [pc, code] : spans) {
+static bool matches(const Program& program, FexMemory& memory) {
+    for (auto [pc, code] : program.text) {
+        if (code.empty()) return false;
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
             auto* raw = memory.text(pc);
@@ -403,11 +458,37 @@ bool Dispatcher::validate(FexMemory& memory) {
     return true;
 }
 
+bool Dispatcher::validate_generation(FexMemory& memory) {
+    if (generation != memory.text_epoch()) {
+        ++validations;
+        const Program* match = nullptr;
+        for (const auto& program : programs) {
+            if (!matches(program, memory)) continue;
+            if (match) {
+                match = nullptr; // Never resolve overlapping identities by list order.
+                break;
+            }
+            match = &program;
+        }
+        if constexpr (std::size(programs) > 1) {
+            if (!match) table.clear();
+            else if (match != selected) index(*match);
+        }
+        selected = match;
+        generation = memory.text_epoch();
+        if (!match) ++rejected;
+    }
+    return selected != nullptr;
+}
+
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel) {
-    if (!validate_generation(memory)) return 0;
+    if (!b || !validate_generation(memory)) return 0;
+#ifdef PS5_ARM_NATIVE_REGISTRY
+    if (b != lookup(pc)) return 0; // Caller may hold a block from a previous generation.
+#endif
 #ifdef PS5_ARM_MEMORY_STATS
     struct Restore {
         FexMemory& owner;

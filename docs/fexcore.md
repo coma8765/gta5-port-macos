@@ -4,20 +4,87 @@ On macOS ARM64 with the checked FEX frontend, Automatic and
 `ps5_live IMAGE --execute-launch` select the primary continuous FEX JIT.
 This includes the window and shared runtime channel. FEX translates guest
 code to ARM64 and retains checked Unicorn fallback. The worker logs
-`CPU_BACKEND fexcore` when it constructs the engine. Prepare, diagnostic
-stops and scoped execution keep their own paths.
+`CPU_BACKEND fexcore` when it constructs the engine. Prepare and diagnostic
+stops do not opt into automatic FEX.
 
 Use `--execute-launch --unicorn` or set `PS5_FEX_AUTO=0` in the launching
 process for the legacy backend. Builds without the checked frontend keep
 the previous default. An explicit selector always wins. Automatic selection
 supplies missing `PS5_FEX_CONTINUOUS=1` and `PS5_FEX_PRIMARY=1` settings,
 respects explicit overrides and avoids adding primary mode during coverage.
-It does not enable the optional restored experiments.
+
+## Prepare generated ARM64 blocks
+
+With a trusted `PS5_ARM_NATIVE_HEADER`, normal and fresh scoped launches
+using checked primary FEX try generated ARM64 blocks first. FEX hosts the
+shared CPU state and continues at the current guest PC on a miss, declined
+guard or unsupported instruction. Set `PS5_EXPERIMENT_ARM_NATIVE=0` to
+disable generated dispatch. Explicit compatibility FEX keeps its existing
+settings. To request generated dispatch there, set `PS5_FEX_CONTINUOUS=1`,
+`PS5_FEX_PRIMARY=1` and `PS5_EXPERIMENT_ARM_NATIVE=1`. Coverage, N0 capture,
+edge training and inversion runs do not automatically enable it. Unicorn's `--experimental-native-blocks` uses
+a separate accelerator.
+
+Use Python 3.10+ with Capstone 5, a checked FEX prefix and a [reduced N0
+profile](fex-n0.md) containing `blocks.jsonl` for the authorized guest build.
+Choose a fresh absolute private directory outside the checkout. The header
+is executable C++ source. Keep it, the profile, logs and binaries local.
+
+```sh
+set -eu
+umask 077
+mkdir "$PRIVATE"
+python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 6000 \
+  --output "$PRIVATE/program.hpp"
+cmake -S . -B "$PRIVATE/build" -DCMAKE_BUILD_TYPE=Release \
+  -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
+  -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON -DPS5_CPU_AUTO_PGO=OFF \
+  -DPS5_ARM_NATIVE_HEADER="$PRIVATE/program.hpp"
+cmake --build "$PRIVATE/build" --target ps5_live --parallel 2
+```
+
+To embed multiple programs in one executable, use a fresh build directory
+and replace the single header option with a quoted list of absolute paths.
+
+```sh
+cmake -S . -B "$PRIVATE/multi" -DCMAKE_BUILD_TYPE=Release \
+  -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
+  -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON -DPS5_CPU_AUTO_PGO=OFF \
+  -DPS5_ARM_NATIVE_HEADERS="$PRIVATE/a.hpp;$PRIVATE/b.hpp"
+cmake --build "$PRIVATE/multi" --target ps5_live --parallel 2
+```
+
+Each session checks every candidate against immutable executable bytes
+before using its entry table or warm hints. Exactly one program must match.
+After a text change the dispatcher checks again. If two profiles cover the
+same executable, combine their inputs before generating a header. Listing
+both headers can create an ambiguous match and force checked fallback.
+A missing PC in the selected program also falls back, even if another
+program contains that PC. No headers are loaded at runtime.
+
+Use the original single-header option for `PS5_ARM_FIXED_PAGES`, which
+specializes one page table at compile time. The plural option cannot be
+combined with the single-header option or the generated test fixture.
+
+To cover a missing block, regenerate from an expanded profile or replace
+`--profile "$REDUCED" --blocks 6000` with `--raw "$TEXT" --base "$PC"`
+for a known executable byte range starting at its loaded guest address.
+Rebuild in a fresh directory. The launcher cannot add generated blocks
+during execution. See [startup coverage](arm-native.md#include-code-published-before-the-gameplay-window)
+for additional eligible sites.
+
+The dispatcher checks all compiled spans against immutable guest text
+after each text generation change. Any mismatch disables the program until
+revalidation. In frame reports, positive guest charges (the fourth number
+after `ARM_NATIVE`) confirm generated execution. `CPU_BACKEND fexcore` and
+`FEX_STATS` alone cannot distinguish it from JIT execution.
 
 ## Scoped ARM64 startup
 
-Scoped mode defaults to Unicorn. On a checked Apple silicon Release build,
-compare fresh processes using the same application tree.
+Fresh scoped launches also select checked primary FEX automatically. Without
+the checked frontend, with `PS5_FEX_AUTO=0`, or with incompatible primary
+settings, automatic selection falls back to plain Unicorn. Compare fresh
+processes using the same application tree.
 
 ```sh
 build/ps5_live "$GAME" --execute-scoped --unicorn --validate-runtime
@@ -25,14 +92,21 @@ build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtim
 ctest --test-dir build -R '^runtime[.]scoped_fex$' --output-on-failure
 ```
 
-The FEX selector requires the checked continuous primary frontend and keeps
-Unicorn fallback. Conflicting continuous, primary, coverage or offline native
-settings fail before execution. Check stderr for `CPU_BACKEND fexcore` and a
+The explicit scoped FEX selector requires the checked continuous primary frontend and keeps
+Unicorn fallback. Conflicting continuous, primary or coverage settings
+fail before execution. Check stderr for `CPU_BACKEND fexcore` and a
 positive `native_instructions` value in `FEX_STATS`. Engine construction alone
 does not prove native retirement. The generated test compares the terminal
 import, service counts and retained call history against Unicorn.
 
-Use Unicorn for checkpoint save, load and observation. The FEX engine supports
+For scoped Unicorn, `--experimental-arm64-batching` enables checked loops and
+`--experimental-native-blocks` adds native blocks. Both `--unicorn` and
+`--unset-experimental-arm64-batching` select plain Unicorn. Rosetta and FEX
+AOT remain compatibility launch options.
+
+Checkpoint save, load and observation automatically use plain Unicorn.
+Explicit acceleration requests fail with `checkpoint_requires_unicorn`
+before qualification or file access. The FEX engine supports
 [scoped data unmapping and address reuse](fex-memory.md) during fresh execution.
 
 Rebuild older FEX dependencies in a **fresh prefix** before qualifying
@@ -43,19 +117,23 @@ Run the [vector memory and unmap tests](fex-memory.md#verification) when upgradi
 
 ### Scoped CPU timing
 
-Set `PS5_EXPERIMENT_SCOPED_CPU_TIMING=1` for a diagnostic run with either
-scoped backend. All other values leave timing off. Stderr carries cumulative
-`SCOPED_CPU` JSON records at service milestones (`progress`), committed
-display flips (`indexed` or `chain`) and on exit (`summary`), including a
-failed guest run. The generated tests are `runtime.scoped_validation_live`
-and `runtime.scoped_fex`.
+Set `PS5_EXPERIMENT_SCOPED_CPU_TIMING=1` for a diagnostic scoped run.
+All other values leave timing off. Stderr carries cumulative `SCOPED_CPU`
+JSON records every million completed services (`progress`), at committed
+indexed or chain flips (`indexed` or `chain`) before presentation, and on
+exit from scoped execution (`summary`), including guest failures. Initial
+and blank flips have no markers. The generated tests are
+`runtime.scoped_validation_live` and `runtime.scoped_fex`.
 
 The monotonic `elapsed_ns` clock covers scoped execution after loading and
-engine construction. `dispatch_ns` includes scheduling, waits, retries and
-the engine. `engine_ns` counts completed engine runs inside that interval.
+engine construction. `dispatches` counts calls to the scheduler, including
+retries of a parked event. `dispatch_ns` includes scheduling, waits, retries
+and the engine. `engine_ns` counts completed engine runs inside that interval.
 Use `dispatch_ns` once for the combined cost. `residual_ns` is elapsed time
-outside dispatch, including services and graphics work. No GPU execution
-time is subtracted. These intervals include time when the host thread is idle.
+outside dispatch, including services and graphics work. These wall times
+include host idle time and any GPU waits. The separate
+[`SERVICE_NS` diagnostic](scoped-first-read.md) measures handler thread CPU
+time. Its samples overlap the wall intervals and must not be added to them.
 
 Compare differences between consecutive verified gameplay flips in one
 run. A checkpoint can restore service and flip counts while timing starts

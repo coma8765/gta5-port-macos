@@ -1,25 +1,17 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/file_imports.hpp"
 
 #include <bit>
 #include <map>
 #include <string_view>
 
 namespace ps5::services {
-// claimore22/ps5rs 6122a08e data/stubs/by_library/{libkernel,libc}.txt.
-// Separate groups so existing trap indices and stdio argument routing stay intact.
-inline constexpr std::array<std::string_view, 3> scoped_fd_meta_nids{
-    "kBwCPsYX-m4", "fTx66l5iWIA", "VW3TVZiM4-E" // sceKernelFstat, Fsync, Ftruncate
-};
-inline constexpr std::array<std::string_view, 2> scoped_position_nids{
-    "SHlt7EhOtqA", "7PkSz+qnTto" // fgetpos, fsetpos
-};
-
 // AnyPS5 7251c7a8 core/libs/SceTypes.hpp FileStat and
 // prx/libkernel/File/src/{Stdio,ArchivedFile}.cpp. Path and descriptor
 // lookups must share this session's inode table. Tree has no host IDs.
-class ScopedFileMeta {
+class FileMetadata {
     std::map<std::string, uint32_t, std::less<>> inodes;
     static constexpr uint32_t error(unsigned n) { return 0x80020000u | n; }
 

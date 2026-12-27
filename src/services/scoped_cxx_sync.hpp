@@ -9,11 +9,16 @@
 #include <vector>
 
 namespace ps5::services {
+inline constexpr auto mutex_init_nid = "YaHc3GS7y7g";
+inline constexpr auto mutex_destroy_nid = "5Lf51jvohTQ";
+inline constexpr auto mutex_lock_nid = "iS4aWbUonl0";
+inline constexpr auto mutex_unlock_nid = "gTuXQwP9rrs";
+
 // ps5rs 6122a08e libc.txt. Dinkumware void** exports followed by
 // _Locksyslock and _Unlocksyslock, which take no arguments.
 inline constexpr std::array<std::string_view, 12> scoped_cxx_sync_nids{
-    "0uuqgRz9qfo", "5Lf51jvohTQ", "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA",
-    "YaHc3GS7y7g", "gTuXQwP9rrs", "iS4aWbUonl0", "tgioGpKtmbE", "vEaqE-7IZYc",
+    "0uuqgRz9qfo", mutex_destroy_nid, "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA",
+    mutex_init_nid, mutex_unlock_nid, mutex_lock_nid, "tgioGpKtmbE", "vEaqE-7IZYc",
     "kALvdgEv5ME", "9nf8joUTSaQ"
 };
 
@@ -61,6 +66,11 @@ class ScopedCxxSync {
 
 public:
     template<class A> void checkpoint(A& ar) { ar(next, objects, pending, system_lock); }
+
+    bool condition_signalled(uint64_t fs) const {
+        const auto it = std::ranges::find(pending, fs, &Pending::fs);
+        return it != pending.end() && it->signalled;
+    }
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r, uint64_t fs) {
         const auto& [signal, destroy_mutex, destroy_cond, init_cond, broadcast,

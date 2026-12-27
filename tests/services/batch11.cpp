@@ -159,13 +159,12 @@ int main(int argc, char**) {
     check(sort()==97);
 
     ScopedLibcRuntime runtime;
-    Heap heap;
     std::strcpy(str(32),",");
     std::strcpy(str(64),",a,b,c");
     auto token = [&](uint64_t p) {
         cpu::Registers t{};
         t.rdi=p; t.rsi=32; t.fs=1;
-        return runtime.dispatch("oVkZ8W8-Q8A",m,t,heap,0,false);
+        return runtime.dispatch("oVkZ8W8-Q8A",m,t,0,false);
     };
     check(token(64)==65 && !m.data[66]);
     m.denied=68;

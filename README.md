@@ -173,6 +173,52 @@ static checks and both synthetic gains remain available.
 
 ## Reproduce the experiments
 
+In a checked Release build, run `build/ps5_live "$SOURCE"` with a package
+or extracted directory. Use `build/ps5_live "$SOURCE" --auto OPTIONS` to
+supply options for the selected mode. A verified compatibility image uses
+`--execute-launch` and its prepared shader library. Other inputs go through
+`--execute-scoped`, which checks the module format, imports and startup
+contract and stops on unsupported operations. To test shared startup even
+for a qualified image, select `--execute-scoped` explicitly. The compatibility
+path still checks recorded service calls after CRT initialization.
+
+Both launch modes validate the ELF entry and the CRT call to `DT_INIT`
+against the loader plan. They share relocation, initial stack and main-thread
+TLS setup. The scoped mode also supports indirect environment calls, eager
+function slots, callback loads and a single main TLS template. The runtime
+copies that template after relocation. Native startup requires one executable
+with stateless dependencies and leaves initialization to the guest CRT.
+
+The scoped runtime accepts named direct mappings through the virtual
+reservation and physical ownership checks. C++ thread launch resolves a
+guest vtable entry and uses the same scheduler as pthread creation. The
+silent NGS2 service accepts up to eight outputs and advances playback by
+one grain per call. Multi-output buffers must be readable and writable.
+
+Both Metal paths share queue creation, vertex and index uploads, texture
+uploads, the color encoder and resource bindings. The
+indexed shader profiles and guest command checks remain restricted. On a
+Metal Mac, compare a trusted prior implementation with the current one
+using [the generated parity test](tests/gpu/compare_scoped_indexed.sh).
+For a guest comparison, resume each build from the same compatible checkpoint
+with the same stopping condition. Set `PS5_SCOPED_READBACK_DIR` to a fresh
+directory per run, leave `PS5_SCOPED_READBACK_CHANGES` unset and run
+`python3 tests/integration/compare_scoped_flips.py OLD_DIR NEW_DIR`.
+This checks the complete sequence of saved RGB frames and requires at
+least one nonuniform frame. Keep all checkpoints and readbacks private.
+
+Use `build/ps5_live --window "$SOURCE" --execute-scoped` on a foreground
+macOS desktop. The window snapshots each retired display surface before
+guest reuse. Offscreen work and blank flips supply no image. Resizing
+fits the guest aspect ratio above the controls. Closing cancels the session.
+Omit `--window` for headless execution. The readback options work in both modes.
+Only a positive Metal presentation timestamp produces `WINDOW first_presented=1`.
+
+For an interactive check, build `window_lifecycle_test` explicitly and run
+`build/window_lifecycle_test`. It requires a visible desktop and verifies
+presentation before and after resize, close, and a second launch in the
+same process. The default CTest suite stays headless.
+
 For repeated debugging with `--execute-scoped`, see [saving and restoring
 guest checkpoints](docs/scoped-checkpoints.md). Add [runtime validation](docs/scoped-runtime-validation.md) to inspect failed imports, provider errors and the preceding 256 call attempts.
 

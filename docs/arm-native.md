@@ -1,6 +1,6 @@
 # Experimental native ARM64 dispatcher
 
-This is a research backend for the checked CPU runtime on Apple silicon. The opt-in path runs compiled guest blocks before entering FEX. It still uses the shared register bank, checked memory, and service scheduler. Measure actual fallback before deciding whether to enable it. An ordinary build has no generated program.
+This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
 ## Build and run
 
@@ -17,7 +17,7 @@ cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DFEX_ROOT="$FEX_ROOT" \
 cmake --build "$BUILD" --target ps5_live
 ```
 
-3. Use the usual [gameplay replay](fexcore.md) with a scored Unicorn reference and the same build and options for both FEX runs. Set `PS5_FEX_PRIMARY=1` and `PS5_FEX_CONTINUOUS=1` for both. Add `PS5_EXPERIMENT_ARM_NATIVE=1` to the experimental run only. Use `--counters-only` in both arms for timing. Use separate processes and new output directories. Compare with `python3 -B tools/fex_compare.py "$REFERENCE" "$CONTROL" "$EXPERIMENT"`.
+3. Use the usual [gameplay replay](fexcore.md) with a scored Unicorn reference and the same build and options for both FEX runs. Set `PS5_FEX_PRIMARY=1` and `PS5_FEX_CONTINUOUS=1` for both. Set `PS5_EXPERIMENT_ARM_NATIVE=0` for the control and `PS5_EXPERIMENT_ARM_NATIVE=1` for the experimental run. Use `--counters-only` in both arms for timing. Use separate processes and new output directories. Compare with `python3 -B tools/fex_compare.py "$REFERENCE" "$CONTROL" "$EXPERIMENT"`.
 4. Optional prewarming uses the existing `PS5_FEX_CHECKED_PLAN` with a fresh private file. The first native run records checked compiler entries on later frames that incurred at least 12 ms of compilation. The next run precompiles at most 16,384 hints against live immutable text, bound to the binary, CPU, settings and image. The file is write-once. Mismatched or damaged hints are ignored. This cannot eliminate first-run stalls or guarantee a startup limit. The offline native build is separate. Use a freshly patched FEX prefix for the experimental 128 MiB initial JIT buffer. The experiment uses the existing maximum reservation up front to avoid discarding the lookup map on growth. Each allocation emits `ARM_CODE_BUFFER`. Older prefixes still run with their original buffer growth policy.
 
 5. Optional cold-start hints can be embedded with `--warm-sites "$N0_RUN/n0-sites.tsv"` when generating a profile header. Supply the full N0 inventory from the same run. The generator verifies every reduced record against its original ID, then selects up to 4,096 late first-seen sites absent from the measured profile. This favors code crossed during loading transitions. The private list contains only guest PCs. With the ARM experiment and checked metrics enabled, preparation checks the generated program against current text, filters non-executable and writable targets, and invokes the checked compiler on live bytes. No plan file is required. With a plan, recorded hints run first. `ARM_OFFLINE` reports candidate, submitted and newly compiled counts. `ARM_WARM` includes the entire preparation. Compare cold and warm gameplay separately. These hints add startup work, may be irrelevant to another path and do not guarantee a stall limit.
@@ -397,6 +397,28 @@ sequence charges direct_hits direct_misses stack_hits stack_misses window_hits w
 
 With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads, stores and ordinary blocks retain their existing checks.
 
+For an experimental alternative, regenerate the private header with
+`--graph-offsets` and configure a separate build with
+`-DPS5_ARM_FIXED_PAGES=ON`. This option defaults to OFF. The compiler
+ranks up to eight pages across all graphs by estimated read frequency.
+The trace influences selection only. Check that the generated
+`fixed_read_pages` array is nonempty before comparing runs. An empty
+array is valid for a program with no eligible operands and leaves the
+ordinary checks in place. Each dispatch starts with eight
+empty slots on the host stack. The first read on a selected page checks
+the entire guest page for ordinary readable backing. Failure declines
+at that instruction. Later reads use the same host allocation and still
+load the current bytes at their original width. No slot survives a dispatch
+or service. Protection, detach and GPU fence updates require a paused
+engine. Every unselected or crossing read keeps its original path.
+
+This mode needs memory statistics and window replay disabled. With
+`PS5_ARM_NATIVE_FIXTURE=ON`, build `native_fixed_pages_test` and
+`native_graph_test` and run
+`ctest -R '^cpu\.native_(fixed_pages|graph|graph_plan)$'`.
+Compare independently trained releases and include page setup and
+transition costs in gameplay measurements. Short dispatches may regress.
+
 ### Loading vector operands
 
 The native VEX.128 moves clear the upper half of the destination YMM register, even for a register self-copy. A checked memory load reads exactly the operand width for both plain and indexed addresses. Scalar `VMOVSS` and `VMOVSD` loads zero the rest of XMM. `VMOVDDUP` duplicates one eight-byte input across XMM. A failed load leaves both halves untouched. Stores leave their source registers intact.
@@ -641,6 +663,46 @@ paths. They include descheduling and instrumentation. Service work remains
 required. The threshold counts describe this diagnostic only. Per-dispatch
 and per-handler clock reads and logging affect the result. Repeat performance
 measurements with the option off.
+
+To measure the upper CPU bound with fewer clock reads, use the same native
+host timing build with `PS5_FEX_TIMING=0` and
+`PS5_EXPERIMENT_ARM_OUTER_UPPER=1`. Leave both the boundary option and
+`PS5_SERVICE_PROFILE` off. Detailed service timing and boundary timing
+require per-quantum timestamps. Legacy service profiling adds per-call
+clocks. All three conflict with this mode. Select the matching checker explicitly.
+
+```sh
+python3 -IB tools/arm_outer_clock.py "$PRIVATE/stderr.log" --first "$FIRST" --last "$LAST" --rows --upper-only
+```
+
+`ARM_UPPER` counts dispatches, quanta, retries and checked requests without
+clocking each dispatch or quantum. The timer still separates handler bodies,
+capture, publication and wait. Everything else from session start, including
+dispatch and transitions, stays in `runtime_ns`. Adding the launch prefix
+gives `cpu_upper_ns`. The same return boundaries, final drain and verified
+device deduction apply. `RT_FRAME` marks `cpu_timing` as `upper_only` and
+omits `unicorn_us`. There is no lower estimate in this mode. Use the ordinary
+mode for tooling that requires per-quantum time. Compare both modes on the
+same signed executable before attributing a timing difference to profiling.
+
+To subdivide `dispatch` and `other`, leave the upper-only option off. Set
+`PS5_EXPERIMENT_ARM_OUTER_BOUNDARIES=1` and pass `--boundaries` to the
+checker. This reuses the same timestamps and requires an `ARM_BOUNDARIES`
+row per frame. Start the log at launch and run through the terminal drain.
+The checker verifies both partitions on every frame before filtering.
+
+* Dispatch entry ends at the first engine quantum. Exit begins after the
+  last quantum. The `ret_` fields cover dispatches requesting a checked
+  service return, including refusals. `retry` covers gaps between quanta.
+* `to_scalar`, `to_dynamic` and `to_handler` span dispatch exit to scalar,
+  dynamic and remaining callback entries respectively. `from_handler` spans
+  callback exit to dispatch entry. `resume_gap` spans a checked request's
+  dispatch exit to the next dispatch. Only adjacent boundaries qualify.
+  Interrupted and unmatched intervals remain in the respective `rest` fields.
+* `fast` counts actual checked returns and must agree with `RT_FRAME`.
+  `fast_ns` is a subset of `engine_ns` excluding nested publications.
+  Never add it to engine time. None of these intervals establishes how much
+  work can safely be removed. The diagnostic adds bookkeeping and logging.
 
 ### Sampled non-stack window replay
 

@@ -44,13 +44,35 @@ struct Memory final : cpu::GuestMemory {
 
 int main() {
     std::set<std::string_view> unique;
-    for (auto nid : scoped_memory_nids)
+    for (auto nid : allocation_nids)
         require(nid.size() == 11 && unique.insert(nid).second, "duplicate or malformed export");
 
     Memory memory;
+    {
+        Heap arena;
+        constexpr size_t size = 2u << 20;
+        auto source = arena.malloc(size + 1), target = arena.malloc(size + 1);
+        auto copy = [&](uint64_t dst, uint64_t n) {
+            return scoped_memory(memcpy_nid, arena, memory, {.rdi = dst, .rsi = source, .rdx = n});
+        };
+        memory.bytes[source - Memory::start + size - 1] = 42;
+        require(copy(target, size) == target && memory.bytes[target - Memory::start + size - 1] == 42,
+                "bulk heap copy");
+        rejects("memcpy_overlap", [&] { copy(source + 1, size); });
+        rejects("memcpy_limit", [&] { copy(target, size + 1); });
+        rejects("invalid_scoped_memory_range", [&] { copy(target + 2, size); });
+        memory.writable = false;
+        rejects("memcpy_write_denied", [&] { copy(target, size); });
+        memory.writable = true;
+    }
     Heap heap;
     auto call = [&](std::string_view nid, uint64_t a, uint64_t b = 0, uint64_t c = 0) {
-        return scoped_memory(nid, heap, memory, {.rdi = a, .rsi = b, .rdx = c});
+        const cpu::Registers args{.rdi = a, .rsi = b, .rdx = c};
+        if (!std::ranges::count(allocation_nids, nid)) return scoped_memory(nid, heap, memory, args);
+        Allocation change;
+        auto value = change.prepare(nid, heap, memory, args);
+        change.commit(heap);
+        return value;
     };
     rejects("unsupported_scoped_memory", [&] { call("gQX+4GDQjpM#A#A", 4); });
     require(!call(malloc_nid, UINT64_MAX) && !call(calloc_nid, UINT64_MAX, 2) &&
@@ -104,6 +126,6 @@ int main() {
     auto full = call(calloc_nid, 2, Heap::capacity / 2);
     require(full == Heap::base && memory.bytes.back() == 0, "full arena calloc");
     Heap other;
-    rejects("invalid_heap_free", [&] { scoped_memory(free_nid, other, memory, {.rdi = full}); });
+    rejects("invalid_heap_free", [&] { Allocation{}.prepare(free_nid, other, memory, {.rdi = full}); });
     call(free_nid, full);
 }

@@ -1,6 +1,6 @@
 #include "ps5/loader.hpp"
 #include "../../experiments/live/offline_dependencies.hpp"
-#include "loader/relocation_inventory.hpp"
+#include "loader/native_imports.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -452,9 +452,29 @@ static void check_native_profile(const fs::path& root) {
     reject([](auto& d) { d.startup = NativeStartup::unknown; }, "unsupported_native_startup");
     reject([](auto& d) { d.exports.push_back(d.exports.at(0)); }, "ambiguous_provider");
     reject([](auto& d) { d.exports.at(0).address = 0x803570; }, "invalid_provider_address");
-    reject([](auto& d) { d.exports.at(0).kind = SymbolKind::data; },
+    reject([](auto& d) { d.exports.at(0).convention = NativeCallingConvention::none; },
+           "calling_convention_mismatch");
+    reject([](auto& d) { d.exports.at(1).convention = NativeCallingConvention::sysv_amd64; },
+           "calling_convention_mismatch");
+    reject([](auto& d) { d.exports.at(0) = {"PrintNumber", SymbolKind::data, 0x60000000}; },
            "eboot.bin:incompatible_callable:1:PrintNumber#D#E");
     reject([](auto& d) { d.exports.pop_back(); }, "eboot.bin:unresolved_symbol:1:SharedValue#D#E");
+
+    auto revisions = options;
+    auto old = revisions.native_dependencies.front();
+    --old.module_bits;
+    revisions.native_dependencies.insert(revisions.native_dependencies.begin(), old);
+    check(build(files, revisions).blockers.empty());
+
+    NativeImports inventory;
+    inventory.modules[0] = {"AudioModule", "audio.prx", 258};
+    inventory.libraries[0] = {"AudioLibrary", {}, 7};
+    inventory.symbols.push_back({"PrintNumber", 0, 0, 2, true, 1});
+    check(compare_native_imports(inventory, revisions.native_dependencies).exact == 1);
+    revisions.native_dependencies.push_back(options.native_dependencies.front());
+    const auto duplicate = compare_native_imports(inventory, revisions.native_dependencies);
+    check(duplicate.ambiguous == 1 && !duplicate.exact && duplicate.eager_unmatched == 1);
+    check(build(files, revisions).blockers.at(0) == "ambiguous_dependency");
 
     auto catalog = options;
     catalog.native_dependencies.push_back({"unused.prx", "Unused", "Unused", 0x0102, 7, 0,
@@ -548,8 +568,35 @@ static void check_scoped_native(const fs::path& root) {
     mixed.providers.push_back(*complete.bindings.front().selected);
     check(build(files, mixed).blockers.at(0) == "mixed_native_providers");
     auto wrong_kind = full;
-    wrong_kind.native_dependencies.front().exports.front().kind = SymbolKind::data;
+    wrong_kind.native_dependencies.front().exports.front() = {"PrintNumber", SymbolKind::data, 0x61000000};
     check(build(files, wrong_kind).blockers.at(0) == "eboot.bin:incompatible_callable:7:PrintNumber#a#-");
+
+    // Different revisions can share an NID. Only the exact pair may
+    // contribute addresses, independently of the order of the catalog.
+    auto revisions = full;
+    auto& catalog = revisions.native_dependencies;
+    auto alternate = catalog.front();
+    alternate.exports.front().address = 0x63000000;
+    ++alternate.module_bits;
+    catalog.push_back(alternate);
+    --alternate.module_bits;
+    ++alternate.library_bits;
+    catalog.push_back(alternate);
+    --alternate.library_bits;
+    ++alternate.abi;
+    catalog.push_back(alternate);
+    auto check_revision = [&] {
+        const auto plan = build(files, revisions);
+        check(plan.blockers.empty());
+        check_word(apply_plan(files, plan), 0x803598, 0x61000000);
+    };
+    check_revision();
+    std::ranges::reverse(catalog);
+    check_revision();
+    catalog.pop_back();
+    check(build(files, revisions).blockers.at(0) == "abi_mismatch");
+    catalog.erase(catalog.begin());
+    check(build(files, revisions).blockers.at(0) == "version_mismatch");
 
     auto variant = [&](const char* name) {
         return build({{"eboot.bin", load(root / name)}}, options);
@@ -597,6 +644,14 @@ static void check_scoped_native(const fs::path& root) {
     files.erase("sce_module/audio.prx");
     check(build(files, full).blockers.at(0) == "ambiguous_dependency");
     files.erase("audio.prx");
+    files["fakelib/audio.sprx"] = {1,2,3,4,5,6,7,8};
+    auto alias = build(files, full);
+    check(alias.blockers.empty() && alias.modules.size() == 1);
+    check(build(files, empty).blockers.front() == "eboot.bin:unsupported_wrapper:fakelib/audio.sprx");
+    files["audio.prx"] = files.at("fakelib/audio.sprx");
+    check(build(files, full).blockers.front() == "ambiguous_dependency");
+    files.erase("audio.prx");
+    files.erase("fakelib/audio.sprx");
     check(build(files, empty).blockers.at(0) == "eboot.bin:missing_dependency:audio.prx");
 }
 

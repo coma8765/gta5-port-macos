@@ -56,7 +56,13 @@ int main() {
     auto call = [&](auto nid, uint64_t a=0, uint64_t b=0, uint64_t c=0, uint64_t d=0) {
         R r{};
         r.rdi=a; r.rsi=b; r.rdx=c; r.rcx=d; r.fs=fs;
-        return libc.dispatch(nid,m,r,heap,console,false);
+        if (std::ranges::count(aligned_nids, nid)) {
+            Allocation change;
+            auto result = change.prepare(nid, heap, m, r);
+            change.commit(heap);
+            return result;
+        }
+        return libc.dispatch(nid,m,r,console,false);
     };
     check(!call(lock,console) && !call(lock,console) && !call(unlock,console));
     fs=2;
@@ -89,6 +95,10 @@ int main() {
     check(!(zero%32) && heap.contains(zero,1) && !call(del,zero,32));
     auto ptr=call(create,75,256);
     check(ptr && !(ptr%256) && heap.contains(ptr,75));
+    reject("invalid_aligned_delete",[&]{call(del,ptr,128);});
+    reject("invalid_aligned_delete",[&]{call(sized_del,ptr,74,256);});
+    reject("invalid_heap_free",[&]{heap.free(ptr);});
+    check(heap.owns(ptr,75) && !heap.contains(ptr,76));
     check(!call(del,ptr,256) && !heap.contains(ptr,75));
     reject("invalid_aligned_delete",[&]{call(del,ptr,256);});
     reject("invalid_aligned_new",[&]{call(create,1,24);});

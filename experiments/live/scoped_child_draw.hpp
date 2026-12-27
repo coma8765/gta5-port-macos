@@ -1,9 +1,11 @@
 #pragma once
 
+#include "gpu/draw_packet.hpp"
 #include "gpu/submission.hpp"
 #include "scoped_indirect.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 #include <map>
@@ -80,13 +82,34 @@ inline ScopedChildState scoped_noop_child(const gpu::SubmissionCapture& capture,
             bank[reg] = pairs[i + 1];
         }
     };
-    table(0xc0039f00, cx);
-    table(0xc0036300, state.shader);
-    table(0xc0036400, state.user_config);
-    state.instances = take(0xc0002f00, 2)[1];
-    const auto draw = take(0xc0012d00, 3);
-    require(state.instances == 1 && draw[1] == 3 && draw[2] == 2 &&
-            state.user_config.contains(0x242) && state.user_config.at(0x242) == 17);
+    // Require one complete setup, in any order, before proving the no-op.
+    gpu::DrawState setup;
+    std::array<W, 4> seen{};
+    try {
+        for (auto& header : seen) {
+            padding();
+            require(!remaining.empty());
+            require(std::ranges::find(seen, remaining.front()) == seen.end());
+            header = remaining.front();
+            const auto offset = body.size() - remaining.size();
+            switch (header) {
+            case 0xc0039f00: table(header, cx); break;
+            case 0xc0036300: table(header, state.shader); break;
+            case 0xc0036400: table(header, state.user_config); break;
+            case 0xc0002f00: require(setup.update(take(header, 2), offset)); break;
+            default: require(false);
+            }
+        }
+        padding();
+        const auto offset = body.size() - remaining.size();
+        const auto draw = setup.decode(take(0xc0012d00, 3), offset);
+        require(draw.instances == 1 && draw.count == 3 && draw.initiator == 2 &&
+                state.user_config.contains(0x242) && state.user_config.at(0x242) == 17);
+        state.instances = draw.instances;
+    } catch (const gpu::Error&) {
+        throw std::runtime_error("unsupported_scoped_child_draw");
+    }
+    padding();
     const auto pop = take(0xc0011068, 3);
     require(pop[1] == 2 && !pop[2]);
     padding();

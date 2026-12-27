@@ -9,6 +9,10 @@ if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_T
 endif()
 
 if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
+    add_executable(queue_completion_test tests/runtime/queue_completion.cpp)
+    target_include_directories(queue_completion_test PRIVATE experiments/live)
+    add_test(NAME runtime.queue_completion COMMAND queue_completion_test)
+
     foreach(batch RANGE 1 18)
         add_executable(batch${batch}_test tests/services/batch${batch}.cpp)
         target_include_directories(batch${batch}_test PRIVATE experiments/live)
@@ -61,21 +65,28 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_include_directories(progression_batch_test PRIVATE experiments/live)
     target_link_libraries(progression_batch_test PRIVATE ps5_runtime)
     ps5_sign_cpu(progression_batch_test)
-    foreach(batch RANGE 0 10)
+    foreach(batch RANGE 0 12)
         add_test(NAME runtime.progression_batch_${batch} COMMAND progression_batch_test ${batch})
     endforeach()
-    add_executable(live_reuse_test tests/runtime/live_reuse.cpp)
-    target_include_directories(live_reuse_test PRIVATE experiments/live)
-    target_link_libraries(live_reuse_test PRIVATE ps5_runtime)
-    ps5_sign_cpu(live_reuse_test)
-    add_test(NAME runtime.live_reuse COMMAND live_reuse_test)
-    set_tests_properties(runtime.live_reuse PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(name IN ITEMS live_reuse live_terminal auxiliary_submit live_agc_state)
+        add_executable(${name}_test tests/runtime/${name}.cpp)
+        target_include_directories(${name}_test PRIVATE experiments/live)
+        target_link_libraries(${name}_test PRIVATE ps5_runtime)
+        ps5_sign_cpu(${name}_test)
+        add_test(NAME runtime.${name} COMMAND ${name}_test)
+        set_tests_properties(runtime.${name} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
     add_executable(extra_agc_test tests/runtime/extra_agc.cpp)
     target_include_directories(extra_agc_test PRIVATE experiments/live)
     target_link_libraries(extra_agc_test PRIVATE ps5_runtime)
     ps5_sign_cpu(extra_agc_test)
     add_test(NAME runtime.extra_agc COMMAND extra_agc_test)
     set_tests_properties(runtime.extra_agc PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(service_registry_test tests/runtime/service_registry.cpp)
+    target_include_directories(service_registry_test PRIVATE experiments/live)
+    target_link_libraries(service_registry_test PRIVATE ps5_runtime)
+    add_test(NAME runtime.service_registry COMMAND service_registry_test)
+
     add_executable(agc_size_dispatch_test tests/runtime/agc_size_dispatch.cpp)
     target_include_directories(agc_size_dispatch_test PRIVATE experiments/live)
     target_link_libraries(agc_size_dispatch_test PRIVATE ps5_runtime)
@@ -87,14 +98,22 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.${name} COMMAND ${name}_test)
     endforeach()
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
+    add_test(NAME runtime.session_launch COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/session_launch.py"
+        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+    set_tests_properties(runtime.session_launch PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
     add_test(NAME runtime.scoped_validation_live COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_validation_live.py"
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
     set_tests_properties(runtime.scoped_validation_live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
     if(PS5_FEXCORE AND frontend)
+        set(scoped_arm OFF)
+        if(PS5_ARM_NATIVE_HEADER AND "#define FEXCORE_CHECKED_VEX_V1 1" IN_LIST fex_vex)
+            set(scoped_arm ON)
+        endif()
         add_test(NAME runtime.scoped_fex COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_fex.py"
-            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}")
         set_tests_properties(runtime.scoped_fex PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420)
     endif()
 
@@ -110,9 +129,9 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(live_backing_test PRIVATE ps5_runtime)
     add_test(NAME runtime.live_backing COMMAND live_backing_test)
 
-    foreach(name IN ITEMS scoped_workers scoped_equeue scoped_ampr ampr_markers ampr_sync ampr_gather scoped_uds_properties scoped_apr scoped_playgo scoped_app_content scoped_thread_attrs scoped_console scoped_audio scoped_ajm scoped_math scoped_atomic scoped_web scoped_web_ptr scoped_web_params scoped_web_members scoped_web_setters scoped_peripherals scoped_web_extras scoped_web_offline scoped_guest_dialogs scoped_libc_extra scoped_optional_extra scoped_av scoped_network scoped_web_owned scoped_media scoped_json_values scoped_system_extra scoped_libc_runtime scoped_scan scoped_event_flag scoped_condattr scoped_resolver scoped_user scoped_time scoped_integer scoped_numbers scoped_file_meta scoped_stat fallback_files fallback_kernel fallback_libc scoped_memory scoped_cxx scoped_cxx_sync scoped_posix scoped_printf scoped_wide scoped_direct scoped_map scoped_large_map scoped_batch scoped_vm scoped_process scoped_entry scoped_video scoped_shader scoped_submit scoped_constant_pixel scoped_offscreen_quad scoped_copy_layout scoped_indexed_draw scoped_indexed_compute scoped_register_sync scoped_indexed_plan scoped_resources scoped_append scoped_dma scoped_patch scoped_sync scoped_record scoped_acb scoped_index scoped_registers scoped_copy scoped_flow scoped_agc_atomic scoped_info scoped_prim scoped_jump scoped_interp scoped_targets scoped_callback)
+    foreach(name IN ITEMS scoped_workers scoped_equeue scoped_ampr ampr_markers ampr_sync ampr_gather scoped_uds_properties scoped_apr scoped_playgo scoped_app_content scoped_thread_attrs scoped_console scoped_audio scoped_ajm scoped_math scoped_atomic scoped_web scoped_web_ptr scoped_web_params scoped_web_members scoped_web_setters scoped_peripherals scoped_web_extras scoped_web_offline scoped_guest_dialogs scoped_libc_extra scoped_optional_extra scoped_av scoped_network scoped_web_owned scoped_media scoped_json_values scoped_system_extra scoped_libc_runtime scoped_scan scoped_event_flag scoped_condattr scoped_resolver scoped_user scoped_time scoped_integer scoped_numbers scoped_file_meta scoped_stat fallback_files fallback_kernel fallback_libc scoped_memory scoped_cxx scoped_cxx_sync scoped_posix scoped_printf scoped_wide scoped_direct scoped_map scoped_large_map scoped_batch scoped_vm scoped_process scoped_entry scoped_video scoped_shader scoped_wave scoped_submit scoped_constant_pixel scoped_offscreen_quad scoped_copy_layout scoped_indexed_draw scoped_indexed_compute scoped_register_sync scoped_indexed_plan scoped_resources scoped_append scoped_dma scoped_patch scoped_sync scoped_record scoped_acb scoped_index scoped_registers scoped_copy scoped_flow scoped_agc_atomic scoped_info scoped_prim scoped_jump scoped_interp scoped_targets scoped_callback)
         set(group services)
-        if(name STREQUAL "scoped_shader" OR name STREQUAL "scoped_video" OR name STREQUAL "scoped_workers" OR name STREQUAL "scoped_entry" OR name STREQUAL "scoped_submit" OR name MATCHES "^scoped_(constant_pixel|offscreen_quad|copy_layout|indexed_draw|indexed_compute|register_sync|indexed_plan|append|dma|patch|resources|sync|record|acb|index|registers|copy|flow|agc_atomic|info|prim|jump|interp|targets)$" OR name STREQUAL "scoped_callback")
+        if(name STREQUAL "scoped_shader" OR name STREQUAL "scoped_video" OR name STREQUAL "scoped_workers" OR name STREQUAL "scoped_entry" OR name STREQUAL "scoped_submit" OR name MATCHES "^scoped_(wave|constant_pixel|offscreen_quad|copy_layout|indexed_draw|indexed_compute|register_sync|indexed_plan|append|dma|patch|resources|sync|record|acb|index|registers|copy|flow|agc_atomic|info|prim|jump|interp|targets)$" OR name STREQUAL "scoped_callback")
             set(group runtime)
         endif()
         add_executable(${name}_test tests/${group}/${name}.cpp)
@@ -123,12 +142,19 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         set_tests_properties(${group}.${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_test(NAME runtime.scoped_gpu_failure COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_gpu_failure.py" "$<TARGET_FILE:scoped_sync_test>")
+    set_tests_properties(runtime.scoped_gpu_failure PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME runtime.scoped_apr_trace COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_apr_trace.py" "$<TARGET_FILE:scoped_apr_test>")
+    add_test(NAME services.scoped_map_trace COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/services/scoped_map_trace.py" "$<TARGET_FILE:scoped_map_test>"
+        "$<BOOL:${PS5_TRACE_SCOPED_MAP}>" "--config=$<CONFIG>")
+    set_tests_properties(services.scoped_map_trace PROPERTIES SKIP_RETURN_CODE 77)
 
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
-        experiments/gpu/scoped_indexed.mm)
-    set_source_files_properties(experiments/gpu/scoped_indexed.mm PROPERTIES
+        experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
+    set_source_files_properties(experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(live_session PRIVATE "-framework Foundation" "-framework Metal")
     target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
@@ -144,6 +170,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_executable(live_limits_test tests/runtime/live_limits.cpp)
     target_link_libraries(live_limits_test PRIVATE live_session)
     add_test(NAME runtime.live_limits COMMAND live_limits_test)
+    foreach(profile IN ITEMS gameplay sampling)
+        configure_file(tests/fixtures/${profile}.profile "${FIXTURE_DIR}/${profile}.profile" COPYONLY)
+    endforeach()
+    add_test(NAME runtime.validation_profiles COMMAND live_limits_test
+        "${FIXTURE_DIR}/gameplay.profile" "${FIXTURE_DIR}/sampling.profile")
 
     add_executable(post_sampler_terminal_test tests/runtime/post_sampler_terminal.cpp)
     target_include_directories(post_sampler_terminal_test PRIVATE experiments/live)
@@ -183,6 +214,12 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         set_tests_properties(runtime.sample_stream PROPERTIES FIXTURES_REQUIRED vorbis_tone
                             TIMEOUT 10 SKIP_RETURN_CODE 77)
     endif()
+
+    # Requires a foreground desktop and a visible drawable.
+    add_executable(window_lifecycle_test EXCLUDE_FROM_ALL tests/runtime/window_lifecycle.mm experiments/live/window.mm)
+    target_compile_options(window_lifecycle_test PRIVATE -fobjc-arc)
+    ps5_sign_cpu(window_lifecycle_test)
+    target_link_libraries(window_lifecycle_test PRIVATE live_session "-framework AppKit" "-framework QuartzCore")
 
     add_executable(window_checkpoint_test tests/live/window_checkpoint.cpp)
     target_include_directories(window_checkpoint_test PRIVATE experiments/live src include)

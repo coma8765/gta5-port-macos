@@ -26,7 +26,7 @@
 #include "services/fallback_kernel.hpp"
 #include "services/scoped_apr.hpp"
 #include "services/scoped_thread_attrs.hpp"
-#include "services/fallback_files.hpp"
+#include "runtime/service_registry.hpp"
 #include "services/fallback_libc.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -249,9 +249,17 @@ inline const FallbackOffer& checked_fallback_offer(uint64_t pc, const loader::Bi
     return f;
 }
 
+inline void publish_scoped_scalar(cpu::Engine& engine, unsigned thread, float result,
+                                  uint32_t error, uint64_t errno_address) {
+    if (error && (!errno_address || errno_address > UINT64_MAX - 3 ||
+        engine.memory().write(errno_address, std::bit_cast<std::array<uint8_t, 4>>(error)) != cpu::CopyResult::ok))
+        throw std::runtime_error("scoped_errno_write_denied");
+    engine.set_scalar_result(thread, result);
+}
+
 inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMemory& memory,
                                   uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
-                                  services::FallbackFiles* files = nullptr,
+                                  ServiceRegistry* registry = nullptr,
                                   cpu::Engine* engine = nullptr, unsigned thread = 0,
                                   services::Random* random = nullptr, uint64_t stdout_address = 0,
                                   services::ScopedThreadAttrs* attrs = nullptr,
@@ -334,15 +342,12 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
         uint32_t error{};
         const auto result = services::fallback_math(f.nid, engine->scalar_args(thread)[0], &error);
-        if (error && (!errno_address || errno_address > UINT64_MAX - 3 ||
-            memory.write(errno_address, std::bit_cast<std::array<uint8_t, 4>>(error)) != cpu::CopyResult::ok))
-            throw std::runtime_error("scoped_errno_write_denied");
-        engine->set_scalar_result(thread, result);
+        publish_scoped_scalar(*engine, thread, result, error, errno_address);
         return regs.rax;
     }
     if (f.file) {
-        if (!files) throw std::runtime_error("missing_fallback_files");
-        return files->dispatch(f.nid, memory, regs);
+        if (!registry) throw std::runtime_error("missing_fallback_files");
+        return registry->invoke_file(pc, memory, regs);
     }
     if (f.library == "libc") return services::fallback_libc(f.nid, memory, regs);
     return kernel.dispatch(f.nid, memory, regs);

@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/post_join.hpp"
+#include "runtime/thread_waits.hpp"
 #include "runtime/bounded.hpp"
 #include "gpu/capture.hpp"
 #include "gpu/submission.hpp"
@@ -32,6 +33,7 @@
 #include "services/ngs2.hpp"
 #include "services/atexit.hpp"
 
+#include <atomic>
 #include <functional>
 #include <utility>
 #include <optional>
@@ -90,22 +92,15 @@ struct PausedRegisterCapture {
     const services::Shader& shaders;
     const services::DirectMemory& direct_memory;
 
-    void append(gpu::SubmissionCapture&, DrawInputRecording*) const;
-};
-
-struct Trap {
-    uint64_t pc, resume_pc;
-};
-
-struct Event {
-    unsigned thread;
-    cpu::Exit exit;
+    bool append(gpu::SubmissionCapture&, DrawInputRecording*) const;
 };
 
 // The owner supplies the mapped engine and runnable contexts. Dispatch rotates
 // through them until a validated service, stop, fault or cancellation.
 class Session {
     cpu::Engine& engine;
+    const std::atomic_bool* interrupted{};
+    bool cancelled() const { return interrupted && interrupted->load(); }
     std::vector<unsigned> runnable;
     uint64_t quantum;
     uint64_t scoped_slice_sequence{}; // Diagnostic only. Never checkpointed.
@@ -198,12 +193,12 @@ class Session {
     services::Counter counter;
     services::SystemStatus system_status;
     services::ThreadPad thread_pad;
-    struct WaitingParent {
-        unsigned thread;
-        cpu::Registers state;
-        uint64_t return_pc;
-    };
-    std::optional<WaitingParent> waiting_parent;
+    friend class ThreadWaits;
+    void suspend(unsigned thread);
+    void replace_thread(unsigned from, unsigned to);
+    bool launching() const { return !joined_worker && waits.handoff_child.has_value(); }
+    void handoff(const Event&, uint64_t caller, unsigned child);
+    Event resume_parent(const Event&, bool finished);
     struct Worker {
         unsigned thread;
         cpu::Registers state;
@@ -215,7 +210,6 @@ class Session {
     static constexpr uint64_t worker_stack_offset = 0x2000;
     static constexpr uint64_t worker_stack_top = worker_stack_offset + 0x40000;
     size_t parked_count{};
-    std::optional<WaitingParent> joining;
     Worker* joined_worker{};
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
@@ -232,18 +226,21 @@ class Session {
     Event run_init_env(std::span<const Trap>);
 
 public:
+    ThreadWaits waits{*this};
+    // The launch owns this flag through the last dispatch. Never archive it.
+    void bind_cancellation(const std::atomic_bool& stop) { interrupted = &stop; }
     void enable_scoped_slice_trace() { scoped_slice_sequence = 1; }
 
-    // Only the dispatcher is active under --execute-scoped. Its providers
-    // belong to the caller. The host watchdog is fresh on every invocation.
-    template<class A> std::span<const unsigned> checkpoint_scoped_dispatch(A& ar) {
+    // Serialized pad contexts have no archive representation. A restored
+    // scheduler always uses the new launch's deadline and cancellation.
+    template<class A> void checkpoint_dispatch(A& ar) {
+        if (parked_count || waits.handoff_child) throw std::runtime_error("checkpoint_active_thread_pad");
         auto saved_quantum = quantum;
         auto saved_limit = max_ticks;
         ar(saved_quantum, saved_limit, runnable, next, previous, last_state, changes, elapsed);
         if (saved_quantum != quantum || saved_limit != max_ticks || elapsed > max_ticks ||
             (runnable.empty() ? next != 0 : next >= runnable.size()) || fast_service_ret)
             throw std::runtime_error("checkpoint_dispatch_state");
-        return runnable;
     }
 
     Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
@@ -288,14 +285,8 @@ public:
     // Called only after a verified live submission agrees to continue.
     void renew_frame_budget(std::chrono::steady_clock::time_point completed, gpu::Word sequence);
     void enable_headless_audio() { headless_audio = true; }
-    void bind_audio(const std::function<void(std::span<const int16_t>)>& sink) {
-        // Keep the checked NGS2 service ABI and guest output buffer contract.
-        headless_audio = true;
-        ngs2.set_audio_sink(sink);
-    }
-    void pump_audio(size_t room) {
-        for (size_t i = 0; i < std::min<size_t>(16, room / services::Ngs2::grain); ++i)
-            ngs2.render_audio(engine.memory(), direct_memory);
+    void pump_audio(const services::AudioSink& sink) {
+        sink.pump(ngs2, engine.memory(), direct_memory);
     }
     unsigned headless_audio_returns() const { return headless_audio_calls; }
     unsigned pad_feedback_returns() const { return pad_feedback_calls; }
@@ -359,6 +350,7 @@ public:
     unsigned continued_shader_calls() const { return shader_calls; }
     unsigned continued_platform_calls() const { return platform_calls; }
     unsigned created_pixel_shaders() const { return pixel_shaders; }
+    const services::DirectMemory& submission_mappings() const { return direct_memory; }
     DynamicCaptureStatus capture_register_resources(gpu::SubmissionCapture&, DrawInputRecording* = nullptr,
                                                    LiveCpuTiming* timing = nullptr,
                                                    bool optimize_capture = false);
@@ -383,6 +375,8 @@ public:
     void launch_worker(const Event&, uint64_t entry, uint64_t tls, uint64_t sentinel);
     void signal_worker(const Event&);
     Event resume_launch(const Event&, uint64_t pad, uint64_t payload = 0);
+    bool schedule_worker(const Event&);
+    uint64_t worker_call(std::string_view nid, const Event&);
     void join_worker(const Event&);
     Event resume_join(const Event&);
     void enqueue(unsigned thread);

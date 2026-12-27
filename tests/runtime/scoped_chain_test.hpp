@@ -132,6 +132,58 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
             0xc0064900,0x0630e528,0x40010000,lo(labels+40),hi(labels+40),1,0,0});
     check(words.size()==terminal.size());
     std::ranges::copy(words,terminal.begin());
+    // A failed parser must not sample a clock, invoke a draw or publish any
+    // write. A draw rejection may follow staged releases, never a commit.
+    auto check_failure=[&](const auto& capture, const auto& chain, bool fail_draw=false) {
+        auto original=capture;
+        const auto before=snapshot();
+        ScopedWriteSet journal(engine,mappings,capture,descriptor);
+        unsigned draws=0, clocks=0;
+        try {
+            stage_scoped_chain(capture,chain,journal,[&] {return tick+clocks++;},
+                [&](auto packets, auto& writes, uint32_t, uint32_t) {
+                    ++draws;
+                    check(writes.size()==4);
+                    ScopedChainState state;
+                    ScopedQueueRegisters pending_registers;
+                    stage_scoped_chain_draw(engine,mappings,services::ScopedShader{},state,
+                        pending_registers,packets,writes,[](auto...) {return false;});
+                });
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what())==(fail_draw ? "unsupported_scoped_chain_draw" :
+                  "unsupported_scoped_submission"));
+            check(snapshot()==before && original==capture && draws==unsigned(fail_draw) &&
+                  clocks==unsigned(fail_draw) && journal.size()==(fail_draw ? 4 : 0));
+            return;
+        }
+        throw std::runtime_error("missing_chain_failure");
+    };
+    {
+        store(child,terminal);
+        auto invalid_parent=parent;
+        invalid_parent[7]=1; // invalid payload for PFP_SYNC_ME at word 6
+        auto capture=submit(invalid_parent);
+        capture.sequence=41;
+        auto parents=resolve(capture);
+        check_failure(capture,parents);
+
+        auto malformed=terminal;
+        malformed[draw_at]=0xc002fe00; // unknown packet, redact payload
+        malformed[draw_at+1]=0xdeadbeef;
+        store(child,malformed);
+        capture=submit(parent);
+        capture.sequence=42;
+        parents=resolve(capture);
+        check_failure(capture,parents);
+
+        malformed=terminal;
+        malformed[draw_at+1]=0x8c; // valid first SET_SH_REG, invalid second register slot
+        store(child,malformed);
+        capture=submit(parent);
+        capture.sequence=43;
+        parents=resolve(capture);
+        check_failure(capture,parents,true);
+    }
     auto stage=[&](const auto& packets, bool stale=false) {
         store(child,packets);
         auto capture=submit(parent);
@@ -302,6 +354,13 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     check(ready());
     // Re-read the published jump and execute just the continuation. Neither
     // the two completed draws nor the earlier labels may be replayed.
+    auto invalid_tail=tail;
+    invalid_tail.back()=1; // invalid RELEASE_MEM at word 6 after the flip
+    store(continuation,invalid_tail);
+    auto failed=pending;
+    const auto continuation_chain=resume_scoped_chain(engine,mappings,paused,failed,descriptor);
+    check_failure(failed,continuation_chain);
+    store(continuation,tail);
     auto resume=pending;
     auto resumed=resume_scoped_chain(engine,mappings,paused,resume,descriptor);
     check(resumed.continuation && !resumed.rewind && resume.commands.address==continuation);

@@ -1,4 +1,5 @@
-#include "scoped_callback.hpp"
+#include "scoped_schedule.hpp"
+#include "checkpoint/archive.hpp"
 #include "scoped_growth.hpp"
 #include "runtime/session.hpp"
 
@@ -118,7 +119,7 @@ void growth(bool success) {
     check(after.rsp == top && after.fs == stack && after.rax == dcb + 64, "growth caller state lost");
 }
 
-void execute(bool tail) {
+void execute(bool tail, const char* restore = nullptr) {
     auto engine = cpu::unicorn();
     auto& memory = engine->memory();
     engine->map(entry, 4096, 5);
@@ -128,17 +129,17 @@ void execute(bool tail) {
     stub(*engine, first);
     stub(*engine, second);
     stub(*engine, second + 16);
-    ScopedCallbacks callbacks;
+    ScopedCallbacks initial;
     for (auto pc : {first - 16, first + 1, first + 4096, UINT64_MAX})
-        reject("invalid_scoped_callback_slot", [&] { callbacks.install(*engine, pc, outer); });
+        reject("invalid_scoped_callback_slot", [&] { initial.install(*engine, pc, outer); });
     for (auto target : std::array<uint64_t, 4>{0, first, 1ull << 31, UINT64_MAX})
-        reject("invalid_scoped_callback_target", [&] { callbacks.install(*engine, first, target); });
-    reject("invalid_scoped_callback_stub", [&] { callbacks.install(*engine, first + 64, outer); });
+        reject("invalid_scoped_callback_target", [&] { initial.install(*engine, first, target); });
+    reject("invalid_scoped_callback_stub", [&] { initial.install(*engine, first + 64, outer); });
     engine->write(first + 15, std::array<uint8_t, 1>{0xcc});
-    reject("invalid_scoped_callback_stub", [&] { callbacks.install(*engine, first, outer); });
+    reject("invalid_scoped_callback_stub", [&] { initial.install(*engine, first, outer); });
     std::array<uint8_t, 16> before{};
     engine->read(first, before);
-    check(before[0] == 0xcc && before[1] == 0xc3 && before[15] == 0xcc && !callbacks.installed(first),
+    check(before[0] == 0xcc && before[1] == 0xc3 && before[15] == 0xcc && !initial.installed(first),
           "rejected install changed slot");
     engine->write(first + 15, std::array<uint8_t, 1>{0});
 
@@ -161,13 +162,13 @@ void execute(bool tail) {
         engine->write(outer + 9, std::array<uint8_t, 7>{0x48, 0x83, 0xc4, 8, 0xff, 0xc0, 0xc3});
         engine->write(inner, std::array<uint8_t, 6>{0xb8, 41, 0, 0, 0, 0xc3});
     }
-    callbacks.install(*engine, first, outer);
-    callbacks.install(*engine, second, inner);
-    check(callbacks.installed(first) && callbacks.installed(second) && !callbacks.installed(first + 14),
+    initial.install(*engine, first, outer);
+    initial.install(*engine, second, inner);
+    check(initial.installed(first) && initial.installed(second) && !initial.installed(first + 14),
           "invalid install registry");
-    reject("invalid_scoped_callback_slot", [&] { callbacks.install(*engine, first, outer); });
-    reject("unsolicited_scoped_callback_return", [&] { callbacks.finish(first + 14, {}, memory); });
-    check(!callbacks.finish(first, {}, memory) && !callbacks.finish(0, {}, memory), "claimed unrelated trap");
+    reject("invalid_scoped_callback_slot", [&] { initial.install(*engine, first, outer); });
+    reject("unsolicited_scoped_callback_return", [&] { initial.finish(first + 14, {}, memory); });
+    check(!initial.finish(first, {}, memory) && !initial.finish(0, {}, memory), "claimed unrelated trap");
 
     const auto thread = engine->create({entry, top, stack, 7});
     runtime::Session session(*engine, std::array{thread}, 4, 64,
@@ -181,7 +182,28 @@ void execute(bool tail) {
               event.exit.trap_pc == expected && event.exit.state.rip == expected + 1, "wrong guest trap");
         return event.exit.state;
     };
-    const auto start = run(first);
+    services::FallbackKernel kernel(nullptr, stack);
+    runtime::live_profile::ScopedSchedule contexts(session, kernel, {thread, stack, stack, top}, initial, stack);
+    auto visit = [&](auto& ar) {
+        engine->checkpoint_state(ar);
+        ar(contexts, kernel);
+    };
+    if (restore) {
+        checkpoint::Archive{}.load(restore, {}, visit);
+        for (auto pc : {second + 14, first + 14}) {
+            auto event = session.waits.next(traps);
+            auto& bridge = contexts.select(event).bridge;
+            check(event.exit.trap_pc == pc && bridge.finish(pc, event.exit.state, memory),
+                  "restored callback order");
+        }
+        const auto after = run(entry + 5);
+        check(after.rsp == top && after.rax == 42 && after.fs == stack, "restored caller state");
+        return;
+    }
+    const auto entry_event = session.waits.next(traps);
+    check(entry_event.thread == thread && entry_event.exit.trap_pc == first, "wrong outer trap");
+    auto& callbacks = contexts.select(entry_event).bridge;
+    const auto start = entry_event.exit.state;
     check(start.rsp == top - 8 && start.rax == 7, "bad outer call");
     reject("invalid_scoped_callback_slot", [&] { callbacks.install(*engine, second + 16, inner); });
     reject("invalid_scoped_callback_entry", [&] { callbacks.enter(first, start, entry + 6); });
@@ -210,12 +232,26 @@ void execute(bool tail) {
     }
     const auto caller = tail ? first + 10 : outer + 9;
     callbacks.enter(second, nested, caller);
+    callbacks.validate_owner(nested.fs);
+    reject("checkpoint_callback_owner", [&] { callbacks.validate_owner(nested.fs + 1); });
     if (tail) {
         const auto ordinary = run(service);
         check(callbacks.accepts_tail(ordinary, second + 10) &&
               !callbacks.accepts_tail(ordinary, first + 10) && !callbacks.accepts_tail(nested, first + 10),
               "tail continuation was not exclusive to innermost frame");
         engine->set_rax(thread, 42);
+    }
+    // Both callback frames are live. Rebuild the engine and slot ownership
+    // from scratch and execute both guest returns before resuming this run.
+    if (!tail) {
+        char path[] = "scoped-callback-XXXXXX";
+        int fd = mkstemp(path);
+        check(fd >= 0, "callback checkpoint path");
+        close(fd);
+        check(unlink(path) == 0, "reserve callback checkpoint");
+        struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
+        checkpoint::Archive{}.save(path, {}, visit);
+        execute(false, path);
     }
     const auto reply = run(second + 14);
     check(reply.rax == (tail ? 42 : 41), "nested result lost");

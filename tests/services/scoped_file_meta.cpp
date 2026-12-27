@@ -1,5 +1,5 @@
-#include "services/scoped_file_meta.hpp"
-#include "services/fallback_files.hpp"
+#include "services/file_metadata.hpp"
+#include "services/guest_files.hpp"
 
 using namespace ps5;
 
@@ -44,7 +44,7 @@ struct Memory final : cpu::GuestMemory {
 int main() {
     Tree tree;
     Memory m;
-    services::FallbackFiles files(tree);
+    services::GuestFiles files(tree);
     auto call = [&](std::string_view nid, uint64_t arg, uint64_t arg2 = 0) {
         return files.dispatch(nid, m, {.rdi = arg, .rsi = arg2});
     };

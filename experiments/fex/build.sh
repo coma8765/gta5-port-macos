@@ -80,6 +80,8 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     patches+=("$here/vex-move-high.patch")
     patches+=("$here/vex-c4-arithmetic.patch")
     patches+=("$here/vex-logic-dup.patch")
+    patches+=("$here/checked-wide-logic.patch")
+    patches+=("$here/scoped-minmax.patch")
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then
         # Only patch a clean pinned checkout. In particular, reject stale

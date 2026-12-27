@@ -1,5 +1,5 @@
 #pragma once
-#include "services/heap.hpp"
+#include "services/allocation.hpp"
 #include "services/scoped_system_extra.hpp"
 #include "services/scoped_vsnprintf.hpp"
 #include "services/scoped_scan.hpp"
@@ -28,9 +28,9 @@ inline constexpr std::array<std::string_view,36> libc_runtime_nids{
     "V23qt24VPVs", // _ZSt17iostream_categoryv
     "Q1BL70XVV0o", // _ZSt18uncaught_exceptionv
     "vYWK2Pz8vGE", // _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi
-    "bZx+FFSlkUM", // _ZdlPvSt11align_val_t
-    "nwujzxOPXzQ", // _ZdlPvmSt11align_val_t
-    "3yxLpdKD0RA", // _ZnwmSt11align_val_t
+    aligned_delete_nid, // _ZdlPvSt11align_val_t
+    sized_aligned_delete_nid, // _ZdlPvmSt11align_val_t
+    aligned_new_nid, // _ZnwmSt11align_val_t
     "3cUUypQzMiI", // __cxa_begin_catch
     "hMAe+TWS9mQ", // __dynamic_cast
     "SRI6S9B+-a4", // atof
@@ -54,7 +54,7 @@ inline constexpr std::array<std::string_view,36> libc_runtime_nids{
 class ScopedLibcRuntime {
     using Memory = cpu::GuestMemory;
     using Regs = cpu::Registers;
-    std::map<uint64_t,uint64_t> cursor, aligned;
+    std::map<uint64_t,uint64_t> cursor;
     struct Lock { uint64_t owner, depth; };
     std::map<uint64_t, Lock> locks;
     std::set<uint64_t> facets;
@@ -187,7 +187,7 @@ class ScopedLibcRuntime {
         return text.size();
     }
 public:
-    template<class A> void checkpoint(A& ar) { ar(cursor,aligned,locks,facets); }
+    template<class A> void checkpoint(A& ar) { ar(cursor,locks,facets); }
     static float scaled_sinh(float x, float y) {
         if (std::isnan(x)) return x;
         if (std::isnan(y)) return y;
@@ -211,7 +211,7 @@ public:
     }
     // Standard streams discard output. Use the existing format decoder
     // with zero output capacity to compute the return count.
-    uint64_t dispatch(std::string_view nid, Memory& m, const Regs& r, Heap& heap,
+    uint64_t dispatch(std::string_view nid, Memory& m, const Regs& r,
                       uint64_t console, bool stream) {
         using namespace scoped_io;
         const auto& [fsinh, lock, unlock, weak, runtime, global, facet, loc, endloc, failure,
@@ -249,27 +249,6 @@ public:
             require(get(m,r.rdi,table) && table);
             if (facets.size()>=1024 || !facets.insert(r.rdi).second)
                 throw std::runtime_error("invalid_locale_facet");
-            return r.rax;
-        }
-        if (nid==create) {
-            const auto a=r.rsi, size=std::max<uint64_t>(1,r.rdi);
-            if (!std::has_single_bit(a) || a > Heap::capacity || size > Heap::capacity-(a-1))
-                throw std::runtime_error("invalid_aligned_new");
-            const auto base=heap.malloc(size+a-1);
-            if (!base) throw std::runtime_error("aligned_new_exhausted");
-            const auto result=(base+a-1)&~(a-1);
-            if (!aligned.emplace(result,base).second) {
-                heap.free(base);
-                throw std::runtime_error("aligned_heap_collision");
-            }
-            return result;
-        }
-        if (nid==del || nid==sized_del) {
-            if (!r.rdi) return r.rax;
-            const auto it=aligned.find(r.rdi);
-            if (it==aligned.end()) throw std::runtime_error("invalid_aligned_delete");
-            heap.free(it->second);
-            aligned.erase(it);
             return r.rax;
         }
         if (nid==search) {

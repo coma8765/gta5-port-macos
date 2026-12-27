@@ -1,18 +1,18 @@
 #pragma once
 
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
+#include "services/runtime_object.hpp"
+#include "startup_mapping.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
-#include "loader/initializers.hpp"
 #include "runtime/generated_startup.hpp"
-#include "runtime/startup.hpp"
+#include "runtime/native_startup.hpp"
 
 #include <cstdlib>
-#include <cstring>
 #include <set>
 
 namespace ps5::runtime::live_profile {
-inline constexpr uint64_t scoped_fs = 0x60000000;
+inline constexpr uint64_t scoped_fs = main_thread_fs;
 inline constexpr uint64_t scoped_stack_size = 8u << 20;
 
 // AnyPS5 7251c7a8 libSceJson2/Export.cpp JsonMemAllocatorVtable.
@@ -40,51 +40,13 @@ inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, con
     return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
 }
 
-// A checked CRT subset. Both LEA and a GOT load can supply the second
-// registration argument. Its value is still the service handler's concern.
-inline void entry_contract(const loader::Plan& plan, std::span<const uint8_t> elf) {
-    const auto& m = plan.modules.front().module;
-    auto code = [&](uint64_t pc, size_t size) {
-        for (const auto& s : m.segments)
-            if ((s.flags & 3) == 1 && pc >= s.vaddr && size <= s.filesz &&
-                pc - s.vaddr <= s.filesz - size)
-                return elf.subspan(s.offset + pc - s.vaddr, size);
-        throw std::runtime_error("native_text_unverified");
-    };
-    const auto entry = code(m.entry, 50);
-    auto expect = [&](size_t at, std::initializer_list<uint8_t> op) {
-        check(std::ranges::equal(entry.subspan(at, op.size()), op), "native_entry_unverified");
-    };
-    expect(0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50});
-    expect(10, {0x44, 0x8b, 0x37, 0x48, 0x89, 0xf3, 0x4c, 0x8d, 0x7f, 8, 0xe8});
-    expect(25, {0x48, 0x89, 0xdf, 0xe8});
-    check(entry[33] == 0x48 && (entry[34] == 0x8b || entry[34] == 0x8d) && entry[35] == 0x3d,
-          "native_entry_unverified");
-    expect(40, {0xe8});
-    expect(45, {0xe8});
-    auto target = [&](size_t end) {
-        int32_t delta;
-        std::memcpy(&delta, entry.data() + end - 4, 4);
-        return m.entry + end + delta;
-    };
-    const auto init = target(50);
-    check(init < m.entry || init >= m.entry + entry.size(), "native_init_owner_unverified");
-    code(init, 1);
-    for (size_t end : {25, 33, 45}) {
-        check(target(end) != init, "duplicate_initializer");
-        code(target(end), 1);
-    }
-    check(loader::initializer_plan(plan, init).front().owner == loader::InitializerOwner::entry,
-          "native_init_owner_unverified");
-}
-
 // Only an offer from the active catalog can grant a return instruction.
 // A deferred slot, terminal service or object callback stays a stop.
 inline std::set<uint64_t> callable(const loader::Plan& plan, const services::NativeObjects& objects) {
     using namespace loader;
     const auto& image = plan.modules.front();
     const auto& m = image.module;
-    const auto catalog = scoped_profile(&objects);
+    const auto catalog = provider_catalog(session_providers(&objects));
     std::set<uint64_t> result, writes;
     for (size_t i = 0; i < plan.bindings.size(); ++i) {
         const auto& b = plan.bindings[i];
@@ -143,42 +105,18 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
                                            std::span<const uint8_t> elf,
                                            const services::NativeObjects& objects) {
     using scoped_detail::check;
-    if (auto issues = startup_blockers(plan); !issues.empty()) throw std::runtime_error(issues.front());
-    check(plan.modules.size() == 1, "invalid_scoped_image");
+    const auto process = verify_native_process(plan, elf, {
+        .indirect_environment = true, .eager_environment = true,
+        .callback_load = true, .tls_template = true});
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     constexpr uint64_t limit = 1ull << 47;
-    check(m.module_kind == "elf" && m.elf_type == 0xfe10 && m.abi == 0x209 &&
-          m.entry_size == elf.size() && image.bias < limit && !m.unsupported_preinit &&
-          m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
-    // The caller supplies the same immutable snapshot used for the link plan.
-    // Reject mismatched entry metadata before consuming any planned offsets.
-    check(elf.size() >= 64 && !std::memcmp(elf.data(), "\x7f" "ELF", 4) &&
-          !std::memcmp(elf.data() + 7, &m.abi, 2) && !std::memcmp(elf.data() + 16, &m.elf_type, 2) &&
-          !std::memcmp(elf.data() + 24, &m.entry, 8), "scoped_image_mismatch");
+    check(image.bias < limit && m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
     check(!image.name.empty() && image.name.size() <= page - 64 && image.name.find('\0') == image.name.npos,
           "native_argument_invalid");
     check(!objects.traps().empty() && objects.traps().begin()->first == object_base + 3 * page,
           "invalid_scoped_object_base");
 
-    // AnyPS5 7251c7a8, core/relinker/elfpatcher/src/macos/MacOsImage.cpp
-    // GuestTlsBlockSize and MacOsGuestModuleWriter.cpp (TPOFF64). Main TLS
-    // ends at FS, followed by a self pointer. Copy tdata after relocation.
-    uint64_t block = 0;
-    if (const auto& t = m.tls) {
-        const auto align = std::max<uint64_t>(1, t->align);
-        check(std::has_single_bit(align) && align <= 8192 && t->memsz <= (1u << 20) &&
-              t->filesz <= t->memsz && t->vaddr <= limit - image.bias &&
-              t->memsz <= limit - image.bias - t->vaddr, "invalid_scoped_tls");
-        block = (t->memsz + align - 1) & ~(align - 1);
-        if (t->filesz)
-            check(std::ranges::any_of(m.segments, [&](const auto& s) {
-                return (s.flags & 4) && t->vaddr >= s.vaddr && t->filesz <= s.filesz &&
-                       t->vaddr - s.vaddr <= s.filesz - t->filesz &&
-                       t->offset == s.offset + (t->vaddr - s.vaddr);
-            }), "invalid_scoped_tls_template");
-    }
-    const uint64_t tls_pages = (block + page - 1) & ~(page - 1);
     std::map<uint64_t, uint64_t> ranges;
     auto reserve = [&](uint64_t start, uint64_t end) {
         const auto next = ranges.lower_bound(start);
@@ -187,7 +125,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         ranges.emplace_hint(next, start, end);
     };
     reserve(services::ScopedVm::base, services::ScopedVm::end);
-    reserve(scoped_fs - tls_pages, scoped_fs + page);
+    reserve(scoped_fs - process.tls.pages, scoped_fs + page);
     reserve(guard, guard + page);
     const bool needs_locale = std::ranges::any_of(plan.bindings, [](const auto& binding) {
         // Optional Web API fields can return the NUL byte of the immutable guest locale.
@@ -230,8 +168,13 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         budget -= rounded - start;
         reserve(start, rounded);
     }
-    scoped_detail::entry_contract(plan, elf);
+    const auto prefix = process.environment;
     const auto returns = scoped_detail::callable(plan, objects);
+    const auto init = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
+    check(init != plan.bindings.end() && (init->type == 7 || init->type == 6) &&
+          !init->deferred && init->required.module == "libc.prx" && init->symbol.starts_with("bzQExy189ZI#") &&
+          init->required.kind == loader::SymbolKind::function && returns.contains(init->value),
+          "invalid_scoped_init_env");
     const bool needs_defaults = returns.contains(user_trap + 68) || returns.contains(user_trap + 70);
     if (needs_defaults) {
         // Defaults::map uses a descriptor, gap and five data/guard pairs.
@@ -243,10 +186,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     for (const auto& s : m.segments) {
         if (!s.flags || !s.memsz) continue;
         const auto start = image.bias + s.vaddr, end = start + s.memsz;
-        const auto size = ((end == tail ? end : end + page - 1) & ~(page - 1)) - start;
-        if (size) engine.map(start, size, s.flags);
-        if (end == tail) engine.map_tail(start + size, end % page);
-        if (s.filesz) engine.write(start, elf.subspan(s.offset, s.filesz));
+        const auto extent = (end == tail ? end : (end + page - 1) & ~(page - 1)) - start;
+        map_startup_segment(engine, start, s, elf, extent);
     }
 
     objects.map(engine);
@@ -263,36 +204,21 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     auto verified = objects.addresses();
     verified.push_back(guard);
     relocate(engine, plan, startup, verified);
+    services::verify_runtime_objects(engine.memory(), plan);
+    // Multiple slots may share one trap. Keep the exact CRT slot for the
+    // first-call check even when another alias appears later in the plan.
+    startup.targets.at(init->value) = &*init;
+    startup.init_env = InitEnv{init->value, prefix.resume_pc};
     for (const auto pc : returns) {
         check(startup.targets.contains(pc) && !startup.targets.contains(pc + 1) && pc % page != page - 1,
               "scoped_trap_collision");
         engine.write(pc + 1, std::array<uint8_t, 1>{0xc3});
     }
-    engine.map(callbacks, page, 5);
-    engine.write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
+    install_native_process(engine, process, top, scoped_stack_size, callbacks, startup);
     engine.write(json_pure_virtual, std::array<uint8_t, 1>{0xcc});
     std::array<uint64_t, 8> table{};
     std::fill(table.begin() + 2, table.end(), json_pure_virtual);
     engine.write(json_allocator_vptr - 16, std::bit_cast<std::array<uint8_t, sizeof(table)>>(table));
-    engine.map(scoped_fs - tls_pages, tls_pages + page, 6);
-    if (m.tls && m.tls->filesz) {
-        std::vector<uint8_t> data(m.tls->filesz);
-        engine.read(image.bias + m.tls->vaddr, data);
-        engine.write(scoped_fs - block, data);
-    }
-    engine.write(scoped_fs, std::bit_cast<std::array<uint8_t, 8>>(scoped_fs));
-
-    // AnyPS5 7251c7a8 core/relinker/relinker/tests/test_linux_entry_argv.py:
-    // RDI points to argc and inline argv. RSI holds the exit callback.
-    engine.map(top - scoped_stack_size, scoped_stack_size, 6);
-    const auto arg = top - image.name.size() - 1;
-    const auto record = (arg - 24) & ~uint64_t{15};
-    engine.write(arg, {reinterpret_cast<const uint8_t*>(image.name.c_str()), image.name.size() + 1});
-    startup.argument_record = {1, arg, 0};
-    const std::array<uint64_t, 4> frame{callbacks, 1, arg, 0};
-    engine.write(record - 8, std::bit_cast<std::array<uint8_t, sizeof(frame)>>(frame));
-    startup.entry = {.rip = image.bias + m.entry, .rsp = record - 8, .fs = scoped_fs,
-                     .rdi = record, .rsi = callbacks + 1};
     return startup;
 }
 }

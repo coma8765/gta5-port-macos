@@ -1,3 +1,4 @@
+#include "gpu/completion_label.hpp"
 #include "gpu/sync.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_compute.hpp"
@@ -292,6 +293,36 @@ void test_generic_draw_policy() {
     check(draw.count == 120 && draw.first_vertex() == 0 && draw.offset == 8);
 }
 
+void test_completion_labels() {
+    const WordBuffer commands{0x1000, {0, 0}};
+    SyncEvent scratch{SyncOp::write_data, 7, 0x1004, 4, 1};
+    const auto written = completion_label(scratch, commands);
+    check(written && written->bytes == 4 && written->value == 1);
+    scratch.kind = SyncOp::release_mem;
+    scratch.address += 4;
+    reject([&] { completion_label(scratch, commands); }, "completion_label_outside_dcb_scratch", 7);
+
+    scratch.kind = static_cast<SyncOp>(255);
+    reject([&] { completion_label(scratch, commands); }, "unsupported_completion_effect", 7);
+    SyncEvent release{SyncOp::standalone_release, 9, 0x2000};
+    check(!completion_label(release, commands));
+    release.standalone_value = 0x123456789abcdef0;
+    for (Word select : {1u, 2u}) {
+        release.mask = select << 29;
+        const auto label = completion_label(release, commands);
+        check(label && label->bytes == 4 * select && label->value == release.standalone_value);
+    }
+    release.address += 4;
+    reject([&] { completion_label(release, commands); }, "unsupported_completion_label", 9);
+    release.address = Address{1} << 48;
+    reject([&] { completion_label(release, commands); }, "buffer_overflow", 0);
+    release.address = 0x2000;
+    for (Word mask : {0x60000000u, 0x42000000u, 0xa0000000u}) {
+        release.mask = mask;
+        reject([&] { completion_label(release, commands); }, "unsupported_completion_release_payload", 9);
+    }
+}
+
 void test_generic_metadata() {
     constexpr Address commands = 0x123400010000;
     const std::vector<Word> words{
@@ -323,6 +354,7 @@ int main() try {
     test_sequence(0x1234000100c4, true);
     test_generic_draw_policy();
     test_generic_metadata();
+    test_completion_labels();
 } catch (const Error& e) {
     std::cerr << e.reason << " offset=" << e.offset << '\n';
     return 1;

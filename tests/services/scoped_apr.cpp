@@ -71,8 +71,8 @@ void consecutive_reads() {
     constexpr uint64_t object=64, commands=96, ticket=160, paths=192, id=208, out=512;
     auto exercise = [&](const content::Tree& tree, const std::filesystem::path& path) {
         Memory m;
-        ScopedFileMeta metadata;
-        ScopedApr apr(tree, metadata);
+        GuestFiles files(tree);
+        ScopedApr apr(files);
         m.put(paths,256);
         m.text(256,"/app0/dir/a");
         check(!apr.dispatch("WT-5NKy42fw",m,{.rdi=paths,.rsi=1,.rdx=id}) && !m.get(id));
@@ -153,8 +153,8 @@ void large_reads() {
             return cpu::CopyResult::ok;
         }
     } memory;
-    ScopedFileMeta metadata;
-    ScopedApr ordinary(source,metadata), expanded(source,metadata,nullptr,nullptr,true);
+    GuestFiles files(source);
+    ScopedApr ordinary(files), expanded(files,nullptr,nullptr,true);
     constexpr uint64_t object=64, commands=96, ticket=160, paths=192, id=208;
     memory.put(paths,256);
     memory.text(256,"/app0/dir/a");
@@ -195,11 +195,11 @@ void counter_commands() {
     using namespace services;
     Memory m;
     Tree tree;
-    ScopedFileMeta metadata;
+    GuestFiles files(tree);
     Batch4 amm, other;
-    ScopedApr apr(tree, metadata, nullptr, &amm.counters);
-    ScopedApr isolated(tree, metadata, nullptr, &other.counters);
-    ScopedApr detached(tree, metadata);
+    ScopedApr apr(files, nullptr, &amm.counters);
+    ScopedApr isolated(files, nullptr, &other.counters);
+    ScopedApr detached(files);
     constexpr uint64_t producer = 64, consumer = 128, stack = 256;
     constexpr uint64_t src = 512, dst = 1024, output = 2048, ticket = 2080;
     auto descriptor = [&](uint64_t slot, uint64_t base) {
@@ -255,8 +255,8 @@ int main() {
     large_reads();
     Memory m;
     Tree tree;
-    services::ScopedFileMeta metadata;
-    services::ScopedApr apr(tree, metadata);
+    services::GuestFiles files(tree);
+    services::ScopedApr apr(files);
     constexpr uint64_t table = 64, ids = 128, sizes = 160, index = 192, prefix = 256;
     constexpr uint32_t untouched = 0xabababab;
     auto call = [&](std::string_view nid, uint64_t a, uint64_t b, uint64_t c = 0, uint64_t d = 0,
@@ -277,7 +277,7 @@ int main() {
     check(m.get<uint64_t>(sizes) == large && !m.get<uint64_t>(sizes + 8) &&
           m.get<uint64_t>(sizes + 16) == large && m.get(index) == untouched && tree.stats == 2);
     check(call("WvEu7yl3Ivg", 0, 512) == 0 && m.get<uint64_t>(512) == large);
-    check(!metadata.copy_out(m, 640, "dir/a", large, false));
+    check(!files.stat(m, 320, 640));
     check(!call("ApkYaHb8Sek", 0, 800) && std::equal(m.data.begin()+640, m.data.begin()+760, m.data.begin()+800));
     for (auto nid : {"WvEu7yl3Ivg", "ApkYaHb8Sek"}) {
         check(failed(call(nid, 2, 0), 45) && failed(call(nid, 1, 0), 22));
@@ -321,7 +321,7 @@ int main() {
     m.text(1024, "/app0/dir/a");
     check(failed(call("gEpBkcwxUjw", table, 1, ids, UINT64_MAX, index), 14) && m.get(ids) == 0);
     check(failed(call("WT-5NKy42fw", table, 1, UINT64_MAX), 14));
-    services::ScopedApr other(tree, metadata);
+    services::ScopedApr other(files);
     check(other.dispatch("WvEu7yl3Ivg", m, {.rsi = 512}) == UINT32_MAX && other.last_error() == 45);
     rejects([&] { call("eYAh2vlCY-U", table, 1, ids); }, "unsupported_apr_call");
     rejects([&] { call("WT-5NKy42fw", table, 65537, ids); }, "apr_batch_limit");

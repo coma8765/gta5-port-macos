@@ -2,6 +2,7 @@
 #include "agc_tail_copy.hpp"
 #include "agc_primitive_frame.hpp"
 #include "records.hpp"
+#include "runtime/direct_service_calls.hpp"
 #include "dcb.hpp"
 #include "sync.hpp"
 #include "embedded_sites.hpp"
@@ -118,6 +119,33 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void import_returns() {
+    auto engine = cpu::unicorn();
+    constexpr uint64_t base = 0x400000, slot = base + 0x3000;
+    engine->map(base, 4096, 1);
+    // Different return PCs, including a negative displacement to the PLT.
+    constexpr auto plt = base + 0x100;
+    std::array<uint8_t, 6> jump{0xff, 0x25};
+    const auto disp = int32_t(slot - (plt + 6));
+    std::memcpy(jump.data() + 2, &disp, 4);
+    engine->write(plt, jump);
+    for (const auto ret : {base + 5, base + 0x288}) {
+        std::array<uint8_t, 5> call{0xe8};
+        const auto rel = int32_t(plt - ret);
+        std::memcpy(call.data() + 1, &rel, 4);
+        engine->write(ret - 5, call);
+        auto matches = [&](uint64_t target) {
+            return service_guard::direct_return(*engine, base, base + 4096, ret, target);
+        };
+        check(matches(slot) && !matches(slot + 8), "wrong direct import identity");
+        check(!service_guard::direct_return(*engine, base, ret, ret, slot), "off-image return");
+        engine->write(ret - 5, std::array<uint8_t, 1>{0xe9});
+        check(!matches(slot), "jump accepted as CALL");
+    }
+    check(!service_guard::direct_return(*engine, base, base + 4096, base + 4, slot),
+          "truncated CALL accepted");
 }
 
 void dcb_profile() {
@@ -316,10 +344,7 @@ void linear_sampled_capture() {
     services::DirectMemory direct;
     direct.allocate(engine->memory(), size, size, 12, page);
     direct.map_named(engine->memory(), page + 8, size, 0x32, 0, 0, size, page + 16,
-                     [&](uint64_t address, auto data) {
-                         engine->map(address, data.size(), 6);
-                         engine->protect_data(address, data.size(), 6);
-                     });
+                     [&](uint64_t, auto view) { view.install(*engine); });
     const std::vector<Word> words{
         0xc0087600, 0xc, Word(atlas >> 8), 0xc3800000, (255u << 14) | 15, 0xd0000fac,
         0, 0x700000, 0, 0,
@@ -360,10 +385,7 @@ void linear_sampled_capture() {
     direct.allocate(engine->memory(), 3 * size, size, 12, page);
     engine->write(page + 8, std::array<uint8_t, 8>{});
     direct.map_named(engine->memory(), page + 8, 3 * size, 0x32, 0, size, size, page + 16,
-                     [&](uint64_t address, auto data) {
-                         engine->map(address, data.size(), 6);
-                         engine->protect_data(address, data.size(), 6);
-                     });
+                     [&](uint64_t, auto view) { view.install(*engine); });
     engine->write(atlas, std::array<uint8_t, 4>{3, 4, 5, 6});
     engine->write(second, std::array<uint8_t, 4>{9, 8, 7, 6});
     auto both = words;
@@ -548,7 +570,7 @@ void sample_decoder() {
     direct.allocate(memory, size, size, 12, stack);
     constexpr auto output = services::DirectMemory::base;
     direct.map_named(memory, stack + 8, size, 2, 0, 0, size, stack + 16,
-                     [&](uint64_t address, auto bytes) { engine->map(address, bytes.size(), 6); }, true);
+                     [&](uint64_t, auto view) { view.install(*engine); }, true);
     constexpr std::array<uint8_t, 8> sentinel{1, 2, 3, 4, 5, 6, 7, 8};
     engine->write(output, sentinel);
     SampleDecoder site{0x1000, 0x1010, 0x1020, input, input + 32,
@@ -663,7 +685,7 @@ void sample_stream(const char* path) {
     services::DirectMemory direct;
     direct.allocate(memory, size, size, 12, stack);
     direct.map_named(memory, stack + 8, size, 2, 0, 0, size, stack + 16,
-                     [&](uint64_t address, auto data) { engine->map(address, data.size(), 6); }, true);
+                     [&](uint64_t, auto view) { view.install(*engine); }, true);
     SampleStream stream;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (unsigned pass : {0u, 1u}) {
@@ -791,6 +813,80 @@ void mapping() {
         *field ^= 1;
     }
     check(!verify_texture_map(*engine, r, frame + 16384), "unreadable locals");
+}
+
+void scalar_heap_calls() {
+    constexpr uint64_t pc = 0x4000, ret = 0x802345;
+    const LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, services::Heap::base};
+    cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
+    services::Heap heap;
+    std::set<uint64_t> objects;
+    auto binding = [](std::string nid) {
+        loader::Binding b;
+        b.symbol = nid + "#B#Z";
+        b.type = 7;
+        b.value = pc;
+        b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
+        b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, pc};
+        b.decision = loader::BindingDecision::bound;
+        return b;
+    };
+    LiveHeapPhase phase{true, true, 3, 3, 2, 2};
+    auto select = [&](const loader::Binding& b, uint64_t caller = 0x802345) {
+        return scalar_heap_call(phase, ranges, heap, objects, b, exit, caller);
+    };
+    auto alloc = binding(services::operator_new_nid);
+    auto release = binding(services::operator_delete_nid);
+    auto& r = exit.state;
+    r.rdi = 8;
+    phase.recording = false;
+    check(!select(alloc), "allocation in frame prelude");
+    phase.recording = true;
+    ++phase.returned;
+    check(!select(alloc), "allocation between submit and suspension");
+    ++phase.suspended;
+    ++phase.parked;
+    check(!select(alloc), "allocation with outstanding worker");
+    ++phase.joined;
+    check(select(alloc).value().length == r.rdi, "missing allocation during dynamic recording");
+    for (auto size : std::array<uint64_t, 6>{0, 1, 8, 65, services::Heap::capacity, UINT64_MAX}) {
+        r.rdi = size;
+        const auto call = select(alloc);
+        check(call && call->service == Service::operator_new && call->trap_pc == pc &&
+              call->rsp == r.rsp && call->return_pc == ret && call->length == size, "wrong scalar new argument");
+    }
+    check(!select(binding("hdm0YfMa7TQ")) && !select(binding("3yxLpdKD0RA")) &&
+          !select(binding("ryUxD-60bKM")), "new overload mismatch");
+    r.rdi = 0;
+    for (auto b : {alloc, release}) {
+        check(!select(b, ranges.image_begin - 1) && !select(b, ranges.image_end), "invalid heap return");
+        r.rsp += 8;
+        check(!select(b), "misaligned heap frame");
+        r.rsp -= 8;
+        auto reserved = ranges;
+        reserved.allocator = PlatformCall{Service::callback_allocate, pc, ret, r.rsp, 0};
+        check(!scalar_heap_call(phase, reserved, heap, objects, b, exit, ret), "reserved allocator callback");
+        b.deferred = true;
+        check(!select(b), "deferred heap binding");
+        b.deferred = false;
+        b.selected->identity.module = "unrelated.prx";
+        check(!select(b), "foreign heap provider");
+        b.selected->identity = b.required;
+        ++b.value;
+        check(!select(b), "wrong heap trap");
+    }
+    check(select(release).value().service == Service::operator_delete, "delete nullptr");
+    r.rdi = heap.malloc(15);
+    check(!select(release), "delete of malloc storage");
+    r.rdi = heap.operator_new(16);
+    check(!select(release), "delete of unrelated scalar object");
+    objects.insert(r.rdi);
+    check(select(release).value().output == r.rdi, "wrong scalar delete argument");
+    ++r.rdi;
+    check(!select(release), "interior scalar delete");
+    --r.rdi;
+    heap.free(r.rdi);
+    check(!select(release), "stale scalar delete");
 }
 
 void libc_calls() {
@@ -1002,7 +1098,7 @@ void libc_calls() {
     r.rdi += 181;
     check(!fill(), "nested table overrun");
     ranges.stack_fill_run.reset();
-    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity);
+    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity, 0x901000);
     ranges.allocator->trap_pc = pc;
     r.rax = pc;
     r.rsp = frame - 88;
@@ -1441,20 +1537,21 @@ void voice_return_counts() {
 void continuation() {
     constexpr uint64_t bias = 0x800000;
     std::vector<PlatformCall> calls;
-    auto activate = [](Through step, uint64_t, std::string_view) {
+    auto activate = [](Through step) {
         return std::ranges::find(adapters, step, &Adapter::since)->trap;
     };
     for (auto through : {Through::texture_upload, Through::launch}) {
         calls.clear();
-        records(calls, through, bias, frame, activate);
+        records(calls, through, bias, frame, 0x901000, activate);
         const bool launch = through == Through::launch;
-        auto registration = std::ranges::find(calls, bias + 0x16014, &PlatformCall::return_pc);
-        check(registration != calls.end() && registration->service == Service::uds_register &&
+        auto registration = std::ranges::find(calls, Service::uds_register, &PlatformCall::service);
+        check(registration != calls.end() && registration->observe_frame && !registration->return_pc && !registration->rsp &&
               registration->batch_after_return == (launch ? 4096 : 0),
               "launch-only graphics setup quantum");
-        auto resource = std::ranges::find(calls, bias + 0x58dd, &PlatformCall::return_pc);
+        auto resource = std::ranges::find(calls, 1804320, &PlatformCall::length);
         check(resource != calls.end() && resource->service == Service::allocate &&
-              resource->length == 1804320 && resource->batch_after_return == (launch ? 16384 : 4096),
+              resource->observe_frame && !resource->return_pc && !resource->rsp &&
+              resource->batch_after_return == (launch ? 16384 : 4096),
               "resource processing quantum");
         for (const auto& call : calls)
             if (call.service == Service::thread_pad_launch || call.service == Service::thread_pad_release)
@@ -1466,7 +1563,7 @@ void continuation() {
           release->return_pc == bias + 0x168995 && release->rsp == frame - 56, "release site");
     check(++release != calls.end() && release->service == Service::allocate &&
           release->trap_pc == allocation_trap && release->length == 565184 &&
-          release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
+          release->observe_frame && !release->return_pc && !release->rsp, "allocation site");
 }
 
 void shader_upload() {
@@ -1564,10 +1661,7 @@ void shader_upload() {
         } else if (call.service == Service::direct_map) {
             engine->write(call.output, std::array<uint8_t, 8>{});
             direct.map_named(memory, call.output, call.length, 0x32, 0, r.r8, call.source, call.options,
-                             [&](uint64_t address, auto bytes) {
-                                 engine->map(address, bytes.size(), 6);
-                                 engine->protect_data(address, bytes.size(), 6);
-                             });
+                             [&](uint64_t, auto view) { view.install(*engine); });
             returned = word(call.output);
             (header ? code : header) = returned;
         } else if (call.service == Service::copy) {
@@ -1851,10 +1945,7 @@ void standalone_mapping(uint64_t variant) {
         check(!select(layout.map, {.rsi = 131072}), "oversized aligned buffer mapping");
     auto map = select(layout.map, {.rsi = args.rdi}).value();
     direct.map_named(engine->memory(), map.output, map.length, 0x32, 0, 0, map.source, map.options,
-                     [&](uint64_t address, auto data) {
-                         engine->map(address, data.size(), 6);
-                         engine->protect_data(address, data.size(), 6);
-                     });
+                     [&](uint64_t, auto view) { view.install(*engine); });
     upload.returned(*engine, map, 0, 0);
     MappedBuffers buffers;
     if (variant == 2) buffers.record(upload.mapped_buffer(), upload.extent());
@@ -1950,7 +2041,6 @@ void continued_upload(uint64_t depth, bool mapping = false) {
                      [&](uint64_t address, auto data) {
                          base = address;
                          engine->map(base, data.size(), 6);
-                         engine->write(base, data);
                      });
     returned(map);
     if (mapping) {
@@ -2099,6 +2189,7 @@ int main(int argc, char** argv) try {
     }
     if (argc != 1) return 2;
     sample_decoder();
+    import_returns();
     dcb_profile();
     reset_queue();
     test_agc_indirect();
@@ -2188,6 +2279,7 @@ int main(int argc, char** argv) try {
     decoded_upload();
     layout();
     mapping();
+    scalar_heap_calls();
     libc_calls();
     sync_callers();
     sampler_sync_callers();

@@ -19,8 +19,13 @@ inline constexpr std::string_view munmap_nid = "cQke9UuBQOk";
 class ScopedVm {
 public:
     template<class A> void checkpoint(A& ar) {
-        ar(ranges, count);
+        // Preserve the original fixed prefix. Older readers reject larger
+        // counts before touching the additional live reservations.
+        constexpr size_t prefix = 256;
+        for (size_t i = 0; i < prefix; ++i) ar(ranges[i]);
+        ar(count);
         if (count > max_ranges) throw std::runtime_error("checkpoint_vm_limit");
+        for (size_t i = prefix; i < count; ++i) ar(ranges[i]);
     }
 
     static constexpr uint64_t page = 0x4000;
@@ -29,7 +34,9 @@ public:
     static constexpr uint64_t base = 0x1000000000ull;
     static constexpr uint64_t end = 0xfc00000000ull;
     static constexpr uint64_t capacity = end - base;
-    static constexpr size_t max_ranges = 256;
+    // Small independent CPU buffers can exhaust reservation metadata well
+    // before the direct mapping byte budget. Keep staged copies bounded.
+    static constexpr size_t max_ranges = 1024;
 
     bool query_range(uint64_t address, bool next, uint64_t& start, uint64_t& stop) const {
         for (size_t i = 0; i < count; ++i) {
@@ -92,6 +99,25 @@ public:
         *insertion = {address, address + length};
         ++count;
         return 0;
+    }
+
+    // Non-fixed direct mappings need a fresh reservation. The guest is
+    // paused while the fixed mapper checks physical ownership and access.
+    // Restore both the address slot and the arena on a rejected request.
+    uint32_t map_anywhere(cpu::GuestMemory& memory, cpu::Registers args, auto&& install) {
+        if (uint32_t(args.rcx)) return invalid;
+        std::array<uint8_t, 8> hint{};
+        if (!args.rdi || memory.read(args.rdi, hint) != cpu::CopyResult::ok) return fault;
+        const auto before = *this;
+        if (auto result = reserve(memory, args.rdi, args.rsi, 0, args.r9)) return result;
+        args.rcx = 0x10;
+        const auto result = install(args);
+        if (result) {
+            *this = before;
+            if (memory.write(args.rdi, hint) != cpu::CopyResult::ok)
+                throw std::runtime_error("direct_address_restore_failed");
+        }
+        return result;
     }
 
     bool contains(uint64_t start, uint64_t size) const {

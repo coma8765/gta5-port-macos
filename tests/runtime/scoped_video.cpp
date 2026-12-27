@@ -16,6 +16,7 @@ struct ReadbackMemory final : cpu::GuestMemory {
     std::vector<uint8_t> guest;
     unsigned reads{}, comparisons{};
     bool supported{}, denied{};
+    size_t compare_limit{SIZE_MAX};
     uint64_t expected_address{};
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
         ++reads;
@@ -29,11 +30,53 @@ struct ReadbackMemory final : cpu::GuestMemory {
     }
     std::optional<bool> compare_snapshot(uint64_t address, std::span<const uint8_t> prior) override {
         ++comparisons;
-        check(address == expected_address && prior.size() == guest.size());
-        if (!supported || denied) return std::nullopt;
-        return std::ranges::equal(guest, prior);
+        const auto offset = address - expected_address;
+        check(offset <= guest.size() && prior.size() <= guest.size() - offset);
+        if (!supported || denied || offset >= compare_limit) return std::nullopt;
+        return std::ranges::equal(std::span(guest).subspan(offset, prior.size()), prior);
     }
 };
+
+void zero_readback() {
+    // Two full blocks plus one final row. Alternate addresses while checking
+    // the last visible channel, a failed save, and unsupported tail reads.
+    const gpu::OfflineDisplay display{1, 256, 513, {0x100000, 0x200000}, 1};
+    ReadbackMemory memory;
+    memory.supported = true;
+    memory.guest.resize(display.allocation_size());
+    live::ScopedReadback cache;
+    unsigned flips{}, saves{};
+    bool fail_save = false;
+    auto capture = [&] {
+        const auto index = flips++ % 2;
+        memory.expected_address = display.addresses[index];
+        cache.capture(display, index, "zero", true, memory, [&](const auto& ppm) {
+            check(ppm.back() == memory.guest[memory.guest.size() - 2]);
+            if (fail_save) throw std::runtime_error("save_failed");
+            ++saves;
+        });
+    };
+    capture();
+    capture();
+    check(saves == 1 && memory.reads == 1 && memory.comparisons == 3);
+    auto& blue = memory.guest[memory.guest.size() - 2];
+    blue = 1;
+    fail_save = true;
+    try { capture(); throw std::logic_error("save fault ignored"); }
+    catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "save_failed"); }
+    fail_save = false;
+    capture();
+    check(saves == 2 && memory.reads == 3 && memory.comparisons == 9);
+    capture();
+    check(saves == 2 && memory.reads == 3 && memory.comparisons == 10);
+    blue = 0;
+    capture();
+    check(saves == 3 && memory.reads == 4);
+    memory.compare_limit = 2 * cpu::zero_snapshot().size();
+    blue = 2;
+    capture();
+    check(saves == 4 && memory.reads == 5 && memory.comparisons == 14);
+}
 
 void readback_layout() {
     const std::string header = "P6\n3 2\n255\n";
@@ -43,6 +86,7 @@ void readback_layout() {
         auto& guest = memory.guest;
         guest.resize(display.allocation_size(), 0xee);
         std::vector<uint8_t> expected(header.begin(), header.end());
+        std::vector<uint8_t> rgba;
         const auto surface = gpu::rgba_tiles(display.addresses[1], 3, 2);
         for (uint32_t y = 0; y < 2; ++y) for (uint32_t x = 0; x < 3; ++x) {
             const auto offset = mode ? (y * 5 + x) * 4 : gpu::guest_surface_offset(surface, x, y);
@@ -51,8 +95,10 @@ void readback_layout() {
             guest[offset + 1] = 60;
             guest[offset + 2] = format ? 90 : red;
             expected.insert(expected.end(), {red, 60, 90});
+            rgba.insert(rgba.end(), {red, 60, 90, 0xee});
         }
         check(live::scoped_readback_ppm(display, 1, guest) == expected);
+        check(live::scoped_display_pixels<live::DisplayOutput::rgba>(display, 1, guest) == rgba);
 
         live::ScopedReadback cache;
         unsigned saves{}, flips{};
@@ -105,6 +151,7 @@ void readback_layout() {
 
 int main() try {
     readback_layout();
+    zero_readback();
     constexpr auto open = services::video_out_open_nid;
     constexpr auto attr = services::video_attribute_nid;
     constexpr auto group = services::video_buffers_nid;
@@ -295,6 +342,16 @@ int main() try {
     const auto* registered = video.registration(1);
     check(registered && registered->addresses == std::array<uint64_t, 2>{base, base + size});
     check(!video.registration(2) && !live::ScopedVideo{}.registration(1));
+    services::ScopedDirect direct;
+    check(!direct.dispatch(services::scoped_direct_nids[1], engine->memory(),
+                           {.rdi=2*size, .rdx=3, .rcx=slot}));
+    constexpr auto page_bytes = services::ScopedDirect::page;
+    auto release = [&](uint64_t offset) {
+        return mappings.release_direct(*engine, direct, offset, page_bytes, video.pins());
+    };
+    const auto generation = mappings.generation();
+    check(release(size-page_bytes) == 0x80020010u && release(size) == 0x80020010u);
+    check(mappings.generation() == generation);
     reject(group, reg, "video_buffers_already_registered");
     check(call(close_port, {.rdi = handle}) == 0x80290009 && video.registration(1) == registered);
     status(flip_status, idle);
@@ -375,6 +432,7 @@ int main() try {
     status(flip_status, blank);
     status(output_status, display);
     check(mappings.owns_virtual(base, size) && mappings.owns_virtual(base + size, size));
+    check(!release(size-page_bytes) && !mappings.owns_virtual(base, size));
     check(!call(group, reg));
     const auto* replacement = video.registration(handle);
     check(replacement && replacement->addresses == tiled->addresses && replacement->attribute == tiled->attribute);
@@ -386,7 +444,37 @@ int main() try {
         check(rejected && video.fresh_graphics());
     }
     video.validate_first_flip(*engine, mappings, handle, 1);
-    video.retire_validated_flip(1, high | 7, services::Counter::frequency());
+    live::QueueCompletion completions{replacement->addresses.size()};
+    struct Frame { uint32_t handle, index; uint64_t argument; };
+    const Frame first_frame{uint32_t(handle), 1, high | 7};
+    unsetenv("PS5_SCOPED_READBACK_DIR");
+    live::ScopedReadback readback;
+    unsigned presentations{};
+    auto output = [&](Frame frame, bool visible) {
+        live::output_scoped_flip(*engine, video, frame.handle, frame.index, readback, visible,
+            [&](uint32_t width, uint32_t height, const auto& rgba) {
+                check(width == 8 && height == 8 && rgba.size() == 8 * 8 * 4);
+                ++presentations;
+            });
+    };
+    auto complete = [&](Frame frame, auto write) {
+        video.complete_graphics(completions, frame, services::Counter::frequency(), write);
+        output(frame, true);
+    };
+    try {
+        complete(first_frame, [] { throw std::runtime_error("failed_write"); });
+        throw std::logic_error("failed flip retired");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "failed_write" && video.fresh_graphics());
+    }
+    status(flip_status, blank);
+    check(!presentations);
+    complete(first_frame, [] {});
+    check(presentations == 1);
+    output(first_frame, false);
+    // A subsequent offscreen submission must not replay the active slot.
+    complete({0, 1, 0}, [] {});
+    check(presentations == 1);
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
     auto reject_wait = [&](uint32_t port, uint32_t index, std::string_view reason) {
         try { video.validate_render_wait(*engine, mappings, port, index); }
@@ -417,7 +505,8 @@ int main() try {
     video.validate_surface(*engine, mappings, handle, 0);
     status(flip_status, active);
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
-    video.retire_validated_flip(0, high | 8, services::Counter::frequency());
+    complete({uint32_t(handle), 0, high | 8}, [&] { status(flip_status, active); });
+    check(presentations == 2);
     active[0] = 3;
     active[6] = 8;
     active[14] = 0;

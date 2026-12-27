@@ -1,7 +1,8 @@
 #pragma once
 
-#include "scoped_chain.hpp"
+#include "scoped_chain_compute.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_gpu_failure.hpp"
 
 #include <map>
 
@@ -13,9 +14,24 @@ namespace ps5::runtime::live_profile {
 // the flip before publishing any of the staged work.
 template<class Wait = std::nullptr_t>
 inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& capture,
-        const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw, Wait render_wait = nullptr) {
-    auto require = [](bool valid) {
-        if (!valid) throw std::runtime_error("unsupported_scoped_submission");
+        const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw,
+        Wait render_wait = nullptr, const ScopedChainCompute* compute = nullptr,
+        ScopedWaveCache* wave_cache = nullptr) {
+    const auto terminal = std::span<const uint32_t>(capture.commands.words);
+    auto words = terminal;
+    const gpu::WordBuffer* parent_segment = nullptr;
+    auto trace = [&](unsigned line) {
+        const auto segment = parent_segment ? std::span<const uint32_t>(parent_segment->words) : terminal;
+        const size_t index = parent_segment ? parent_segment - chain.parents.data() : 0;
+        const size_t offset = segment.empty() ? 0 : words.data() - segment.data();
+        trace_gpu_failure(capture.sequence, chain.continuation, parent_segment != nullptr, index,
+                          segment, offset, "scoped_chain_sync.hpp", line);
+    };
+    auto require = [&](bool valid, unsigned line = __builtin_LINE()) {
+        if (!valid) {
+            trace(line);
+            throw std::runtime_error("unsupported_scoped_submission");
+        }
     };
     auto join = [](uint32_t lo, uint32_t hi) { return lo | (uint64_t(hi) << 32); };
     require(capture.origin == gpu::Origin::live && capture.queue_id == 1 && capture.sequence &&
@@ -69,8 +85,10 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
                     p[7] <= 0xffff && !(p[6] & 3) && p[9] && p[10] == 0x19 &&
                     p[11] == 0xc0017904 && p[12] == 0x342 && p[13] == 0xc8000000);
             const auto label = labels.find(join(p[6], p[7]));
-            if (label == labels.end() || (label->second & p[9]) != p[8])
+            if (label == labels.end() || (label->second & p[9]) != p[8]) {
+                trace(__LINE__);
                 throw std::runtime_error("unsatisfied_scoped_wait");
+            }
             ++result.sync.waits;
             return 14;
         }
@@ -79,17 +97,19 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
 
     for (const auto& range : chain.consumed) journal.protect_image(range.address, range.bytes);
     for (const auto& parent : chain.parents) {
-        const std::span<const uint32_t> words(parent.words);
+        parent_segment = &parent;
+        words = parent.words;
         require(words.size() >= 4 && words[words.size() - 4] == 0xc0023f00);
         journal.protect_parent(parent);
-        auto prefix = words.first(words.size() - 4);
-        while (!prefix.empty()) {
-            const auto n = synchronization(prefix, true);
+        words = words.first(words.size() - 4);
+        while (!words.empty()) {
+            const auto n = synchronization(words, true);
             require(n != 0);
-            prefix = prefix.subspan(n);
+            words = words.subspan(n);
         }
     }
-    auto words = std::span<const uint32_t>(capture.commands.words);
+    parent_segment = nullptr;
+    words = terminal;
     auto barriers = [&] {
         while (!words.empty()) {
             const auto n = synchronization(words, false);
@@ -98,10 +118,23 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         }
     };
     barriers();
+    const size_t before_compute = effects.size();
+    if (compute) {
+        const auto at = compute->dispatch.offset;
+        require(terminal.size() - words.size() == compute->first && at >= compute->first &&
+                at <= terminal.size() && terminal.size() - at >= 9 &&
+                compute->capture.commands == capture.commands && terminal[at+5] == 0xc0021018);
+        words = terminal.subspan(at + 5);
+        // A later wait must be proven by a new release after the dispatch.
+        labels.clear();
+    }
     if (!words.empty() && words[0] == 0xc0021018) {
         require(words.size() >= 4 && words[1] && !words[3]);
         if constexpr (std::is_same_v<Wait, std::nullptr_t>) require(false);
-        else render_wait(words[1], words[2]);
+        else {
+            try { render_wait(words[1], words[2]); }
+            catch (...) { trace(__LINE__); throw; }
+        }
         ++result.sync.waits;
         words = words.subspan(4);
         barriers();
@@ -147,9 +180,26 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         journal.stage(step.address, std::span(bytes).first(step.mask == UINT32_MAX ? 4 : 8));
     };
     size_t next = 0;
+    if (compute) {
+        while (next < before_compute) stage(effects[next++]);
+        words = terminal.subspan(compute->dispatch.offset);
+        try { stage_chain_dispatch(compute->capture, compute->dispatch, compute->program, journal, wave_cache); }
+        catch (...) { trace(__LINE__); throw; }
+    }
     for (const auto& item : draws) {
         while (next < item.before) stage(effects[next++]);
-        draw(item.packets, journal, result.handle, result.index);
+        words = item.packets;
+        try {
+            draw(item.packets, journal, result.handle, result.index);
+        } catch (const ScopedDrawFailure& error) {
+            trace_gpu_failure(capture.sequence, chain.continuation, false, 0, terminal,
+                              item.packets.data() - terminal.data() + error.offset,
+                              "scoped_chain_draw.hpp", error.line);
+            throw;
+        } catch (...) {
+            trace(__LINE__);
+            throw;
+        }
     }
     while (next < effects.size()) stage(effects[next++]);
     return result;

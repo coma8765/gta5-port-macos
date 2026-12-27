@@ -136,7 +136,7 @@ inline std::optional<gpu::SubmissionCapture> capture_fragment_storage_prefixes(
             }))
             throw Error{"fragment_storage_write_alias", 0, address, bytes, "resource"};
         writes.require_unchanged(address, bytes, capture.commands.words.size());
-        if (!direct.gpu_contains(address, bytes) || !engine.gpu_readable(address, bytes))
+        if (!direct.gpu_readable(engine, address, bytes))
             throw Error{"unowned_fragment_storage", 0, address, bytes, "resource"};
     }
     if (plan.ranges.size() > max_submission_resources - capture.resources.size())

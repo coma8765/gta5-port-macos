@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/agc_submission.hpp"
 #include "runtime/generated_startup.hpp"
 #include "services/libc_binding.hpp"
 

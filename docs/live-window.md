@@ -188,6 +188,18 @@ The older `--experimental-shader-prep` spelling remains available for
 explicit opt-in. Verification mode retains its existing renderer. For
 scripted measurements use the same exporter and requests options with
 `--realtime-gameplay` and `--benchmark-advance` in headless realtime mode.
+CMake copies validation data from `tests/fixtures` to `fixtures` alongside
+`ps5_live`. Include that directory when moving the benchmark executable.
+Ordinary launches read neither profile. Only `--realtime-gameplay` reads
+`gameplay.profile`. Its header selects the intro and checkpoint sequences,
+queue, slot, display ticket, first digest frame and scripted pad action.
+Each `pair` row binds one nonblack pixel count to both SHA-256 readbacks.
+Only `--realtime-samples` or `--trace-menu` reads `sampling.profile`, which
+sets the fragment ordinal, offset, byte count, RGBA byte count and inclusive
+frame ranges for each diagnostic. Missing or malformed profiles stop the
+requested diagnostic. Run `ctest -R runtime.validation_profiles` to verify
+the staged fixtures.
+
 Set `PS5_BENCHMARK_FRAME_DIGEST=1` for SHA-256 readback checks from frame 1804.
 Read the following timings from stderr. Measure FPS from completion timestamps.
 

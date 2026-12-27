@@ -8,7 +8,8 @@
 #endif
 #include "runtime/session.hpp"
 #include "services/static_guard.hpp"
-#include "services/random.hpp"
+#include "runtime/service_registry.hpp"
+#include "runtime/kernel_wait.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
 #include "runtime/agc_draw_auto.hpp"
@@ -26,6 +27,7 @@
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_wait_safe.hpp"
 #include "runtime/agc_submit.hpp"
+#include "runtime/auxiliary_submit.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_relocate.hpp"
@@ -287,6 +289,7 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
         {uc_indirect_nid, Service::uc_indirect, uc_indirect_binding},
         {uc_address_nid, Service::uc_address, uc_address_binding},
         {uc_add_nid, Service::uc_add, uc_add_binding},
+        {services::shader_nid, Service::shader, services::shader_binding},
         {interpolant_nid, Service::interpolant, interpolant_binding},
         {prim_nid, Service::prim, prim_binding},
         {sh_direct_nid, Service::sh_direct, sh_direct_binding},
@@ -333,17 +336,6 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
 }
 
 namespace {
-bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
-    // Keep the reserved callers and frame bounds from next_libc_call. The
-    // immutable binding has already matched an exact scalar operation.
-    const auto& r = exit.state;
-    return exit.reason == cpu::Reason::service && exit.trap_pc && r.rip == exit.trap_pc + 1 &&
-           r.rsp >= ranges.stack_begin && r.rsp < ranges.stack_end && (r.rsp & 15) == 8 &&
-           ret >= ranges.image_begin && ret < ranges.image_end &&
-           (!ranges.buffer_copy || ret != ranges.buffer_copy->return_pc) &&
-           (!ranges.allocator || ret != ranges.allocator->return_pc);
-}
-
 bool dynamic_service_call(cpu::Engine& engine, const DtInit& init, DirectServiceCalls& calls,
                           Service service, uint64_t ret, uint64_t slot, uint64_t operation) {
     std::array<uint8_t, 5> call{};
@@ -422,10 +414,41 @@ bool drain_dynamic_services(Event& event, bool& pending_boundary, auto&& dispatc
 }
 }
 
+// The serialized ABI holds one parent at its import until the child
+// releases the pad or returns. Keep both CPU contexts until actual exit.
+void Session::handoff(const Event& event, uint64_t caller, unsigned child) {
+    suspend(event.thread);
+    waits.waiting.push_back({event, caller});
+    waits.handoff_child = child;
+    enqueue(child);
+}
+
+Event Session::resume_parent(const Event& child, bool finished) {
+    if (waits.handoff_child != child.thread) throw std::runtime_error("invalid_worker_handoff");
+    waits.handoff_child.reset();
+    if (finished) retire(child.thread);
+    else suspend(child.thread);
+    auto pending = waits.resume_front();
+    const auto& parent = pending.event;
+    last_state = parent.exit.state;
+    if (finished) {
+        engine.set_rax(parent.thread, 0);
+        last_state.rax = 0;
+    }
+    const auto status = last_state.rax;
+    auto result = dispatch({}, pending.caller);
+    const auto& after = result.exit.state;
+    if (result.exit.reason == cpu::Reason::stopped &&
+        (result.thread != parent.thread || after.rip != pending.caller ||
+         after.rsp != parent.exit.state.rsp + 8 || after.fs != parent.exit.state.fs || after.rax != status))
+        throw std::runtime_error(finished ? "invalid_join_parent_return" : "invalid_worker_return");
+    return result;
+}
+
 void Session::launch_worker(const Event& event, uint64_t entry, uint64_t tls, uint64_t sentinel) {
     const auto& args = event.exit.state;
     if (event.exit.reason != cpu::Reason::service || runnable.size() != 1 || runnable.front() != event.thread ||
-        waiting_parent || joining || !entry || !sentinel || !tls || tls % 4096 ||
+        !waits.waiting.empty() || !entry || !sentinel || !tls || tls % 4096 ||
         tls > UINT64_MAX - worker_stack_top || tls == args.fs)
         throw std::runtime_error("invalid_worker_launch");
     if (parked_count == parked.size()) throw std::runtime_error("worker_capacity");
@@ -443,82 +466,79 @@ void Session::launch_worker(const Event& event, uint64_t entry, uint64_t tls, ui
     const auto child = engine.create({entry, top - 8, tls, 0, args.rdi});
     thread_pad.begin_launch(engine.memory(), args.rdi, args.rsi, tls, entry);
     parked[parked_count] = Worker{child, {.fs = tls}, sentinel};
-    waiting_parent = WaitingParent{event.thread, args, ret};
-    runnable.front() = child;
+    handoff(event, ret, child);
 }
 
 void Session::signal_worker(const Event& event) {
     const auto& args = event.exit.state;
-    if (!waiting_parent || event.exit.reason != cpu::Reason::service ||
+    if (!launching() || event.exit.reason != cpu::Reason::service ||
         event.thread != parked[parked_count].thread || args.fs != parked[parked_count].state.fs)
         throw std::runtime_error("invalid_worker_release");
     thread_pad.child_release(engine.memory(), args.rdi, args.fs);
 }
 
 Event Session::resume_launch(const Event& event, uint64_t pad, uint64_t payload) {
-    if (!waiting_parent || event.exit.reason != cpu::Reason::stopped ||
+    if (!launching() || event.exit.reason != cpu::Reason::stopped ||
         event.thread != parked[parked_count].thread || event.exit.state.fs != parked[parked_count].state.fs)
         throw std::runtime_error("invalid_worker_release");
-    const auto parent = *waiting_parent;
-    if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+    const auto& parent = waits.waiting.front();
+    if (stack_word(engine, parent.event.exit.state.rsp) != parent.caller)
         throw std::runtime_error("invalid_worker_parent");
     thread_pad.finish_launch(engine.memory(), pad);
     auto& worker = parked[parked_count++];
     worker.state = event.exit.state;
     worker.payload = payload;
-    waiting_parent.reset();
-    runnable.front() = parent.thread;
-    last_state = parent.state;
-    auto result = dispatch({}, parent.return_pc);
-    const auto& after = result.exit.state;
-    if (result.exit.reason == cpu::Reason::stopped &&
-        (result.thread != parent.thread || after.rip != parent.return_pc ||
-         after.rsp != parent.state.rsp + 8 || after.fs != parent.state.fs || after.rax != parent.state.rax))
-        throw std::runtime_error("invalid_worker_return");
-    return result;
+    return resume_parent(event, false);
+}
+
+uint64_t Session::worker_call(std::string_view nid, const Event& event) {
+    const auto& args = event.exit.state;
+    if (nid == services::worker_nids.front()) {
+        constructor_services.destroy_mutex(engine.memory(), args.rdi);
+        return args.rax; // void
+    }
+    if (nid != services::worker_nids.back()) throw std::runtime_error("invalid_worker_service");
+    // AnyPS5 7251c7a8 Threads.cpp: _Thrd_detach takes one handle, returns _Thrd_error on failure.
+    return schedule_worker(event) ? 0 : 4;
 }
 
 void Session::join_worker(const Event& event) {
+    if (event.exit.state.rsi || !event.exit.state.rdi || event.exit.state.rdi == event.exit.state.fs)
+        throw std::runtime_error("invalid_join");
+    if (!schedule_worker(event)) throw std::runtime_error("unknown_join_worker");
+}
+
+// The serialized launcher can run a detached worker to retirement before
+// scheduling its caller again. No result is copied out or left joinable.
+bool Session::schedule_worker(const Event& event) {
     const auto& args = event.exit.state;
     if (event.exit.reason != cpu::Reason::service || runnable.size() != 1 || runnable.front() != event.thread ||
-        waiting_parent || joining || !args.rdi || args.rsi || args.rdi == args.fs)
-        throw std::runtime_error("invalid_join");
+        !waits.waiting.empty() || !args.rdi || args.rdi == args.fs)
+        return false;
     for (size_t i = 0; i < parked_count; ++i) {
         if (parked[i].state.fs != args.rdi) continue;
         services::current_thread_id(engine.memory(), args.rdi);
-        joining = WaitingParent{event.thread, args, stack_word(engine, args.rsp)};
+        handoff(event, stack_word(engine, args.rsp), parked[i].thread);
         joined_worker = &parked[i];
-        runnable.front() = joined_worker->thread;
         last_state = joined_worker->state;
-        return;
+        return true;
     }
-    throw std::runtime_error("unknown_join_worker");
+    return false;
 }
 
 Event Session::resume_join(const Event& event) {
     const auto& state = event.exit.state;
-    if (!joining || event.exit.reason != cpu::Reason::stopped || event.thread != joined_worker->thread ||
+    if (!joined_worker || event.exit.reason != cpu::Reason::stopped || event.thread != joined_worker->thread ||
         state.fs != joined_worker->state.fs || state.rip != joined_worker->sentinel ||
         state.rsp != state.fs + worker_stack_top)
         throw std::runtime_error("invalid_join_return");
-    const auto parent = *joining;
-    if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+    const auto& parent = waits.waiting.front();
+    if (stack_word(engine, parent.event.exit.state.rsp) != parent.caller)
         throw std::runtime_error("invalid_join_parent");
-    cpu::release_guest_host(engine, joined_worker->thread);
+    auto result = resume_parent(event, true);
     joined_worker->state.fs = 0;
-    joining.reset();
     joined_worker = nullptr;
-    runnable.front() = parent.thread;
-    last_state = parent.state;
-    engine.set_rax(parent.thread, 0);
-    last_state.rax = 0;
-    auto result = dispatch({}, parent.return_pc);
-    if (result.exit.reason != cpu::Reason::stopped) return result;
-    const auto& after = result.exit.state;
-    if (result.thread != parent.thread || after.rip != parent.return_pc ||
-        after.rsp != parent.state.rsp + 8 || after.fs != parent.state.fs || after.rax)
-        throw std::runtime_error("invalid_join_parent_return");
-    ++joined_workers;
+    if (result.exit.reason == cpu::Reason::stopped) ++joined_workers;
     return result;
 }
 
@@ -614,6 +634,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
     std::set<uint64_t> worker_allocations;
+    // Only new expressions served by the ordinary main continuation may
+    // release storage here. Worker callables have a separate lifetime.
+    std::set<uint64_t> scalar_objects;
     auto platform_budget = [&](uint64_t ret) {
         if (!cancel.stop_requested() && elapsed != max_ticks &&
             !deadline_expired()) return true;
@@ -632,12 +655,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return ArmServiceShadow::Progress{elapsed, fast_service_returns, main_services, continued_calls};
     };
 #endif
+    services::Random random;
+    std::optional<services::GuestFiles> guest_files;
+    if (startup.content_tree) guest_files.emplace(*startup.content_tree, cancel);
+    ServiceRegistry registry{random, counter, system_status, game_intent, heap, startup.targets,
+                             guest_files ? &*guest_files : nullptr};
+    auto invoke_registered = [&](const cpu::Registers& args) {
+        return registry.invoke(event.exit.trap_pc, engine.memory(), args);
+    };
     auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
                                     const char* bad_return) {
         // Launch suspends the caller at its trap. Only _Release can
         // enable that caller's RET after the worker owns its arguments.
-        if (waiting_parent && waiting_parent->thread == event.thread) return true;
-        if (joining && joining->thread == event.thread) return true;
+        if (waits.owns_parent(event.thread)) return true;
         profile.set_rax(event.thread, status);
         last_state.rax = status;
         // Only a verified ordinary service may request this shortcut. The
@@ -651,6 +681,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (after.rip != ret || after.rsp != before.rsp + 8 ||
             after.fs != active_fs || after.rax != status)
             throw std::runtime_error(bad_return);
+        registry.commit();
         ++main_services;
         return true;
     };
@@ -750,7 +781,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // below remains the default and retains all phase-specific checks.
     bool dynamic_agc_active = false;
     DynamicScratchState dynamic_scratch;
-    services::Random random;
     // The prepared loader plan lives for the whole dispatch. Trap addresses
     // identify individual import records, including distinct importers of a NID.
     std::unordered_map<uint64_t, DynamicImport> dynamic_imports;
@@ -759,6 +789,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         for (const auto& [pc, binding] : startup.targets) {
             if (!binding) continue;
             auto import = dynamic_import(*binding, pc);
+            if (registry.has_file(pc) && services::kernel_stat_binding(*binding, pc))
+                import = {binding, Service::save_stat, 0, true};
             // Dedicated frame, save, and audio handlers get the first look.
             import.ordinary = import.matches &&
                 (!startup.graphics || pc != startup.graphics->trap_pc) &&
@@ -766,7 +798,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 (!main.continuing_save_mount || pc != main.continuing_save_mount->trap_pc) &&
                 binding->required.module != "libSceNgs2.prx" &&
                 binding->required.module != "libScePad.prx" &&
-                !services::save_unmount_binding(*binding, pc) &&
+                import.service != Service::save_stat && !services::save_unmount_binding(*binding, pc) &&
                 std::ranges::none_of(main.update_upload, [pc](const auto& call) { return call.trap_pc == pc; });
             dynamic_imports.emplace(pc, import);
         }
@@ -788,7 +820,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     AdditionalServices additional;
     services::ExtraSave extra_save;
     auto invoke_dynamic = [&](const DynamicImport& import) -> std::optional<bool> {
-        if (!dynamic_agc_active || !import.service) return std::nullopt;
+        if (!import.service) return std::nullopt;
+        // Worker lifetime and process termination are independent of frame recording.
+        if (!dynamic_agc_active) {
+            if (*import.service != Service::progression_fallback) return std::nullopt;
+            const auto group = services::progression_imports.at(import.operation).group;
+            if (group != services::ProviderGroup::workers && group != services::ProviderGroup::terminal)
+                return std::nullopt;
+        }
         const auto pc = event.exit.trap_pc;
         const auto before = event.exit.state;
         const auto& binding = *import.binding;
@@ -810,7 +849,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             profile.validated(service);
             const auto complete_scalar = [&](auto, auto invoke) {
 #ifdef PS5_ARM_OUTER_CLOCK
-                const auto ok = finish_platform_call(ret, before, OuterClock::payload(invoke, before), "invalid_live_scalar_return");
+                const auto ok = finish_platform_call(ret, before,
+                    OuterClock::payload(invoke, before, OuterClock::Kind::scalar), "invalid_live_scalar_return");
 #else
                 const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
 #endif
@@ -847,7 +887,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         auto run = [&](auto invoke) {
             return platform_budget(ret) &&
 #ifdef PS5_ARM_OUTER_CLOCK
-                   finish_platform_call(ret, before, OuterClock::payload(invoke, before), "invalid_dynamic_agc_return");
+                   finish_platform_call(ret, before, OuterClock::payload(invoke, before, OuterClock::Kind::dynamic),
+                                        "invalid_dynamic_agc_return");
 #else
                    finish_platform_call(ret, before, invoke(before), "invalid_dynamic_agc_return");
 #endif
@@ -892,7 +933,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::fill:
             return run([&](const auto& args) {
                 if (on_dcb && returned_dcbs && returned_dcbs == suspended_dcbs &&
-                    event.thread == main_thread && !joining)
+                    event.thread == main_thread && !joined_worker)
                     return services::guest_owned_memset(engine.memory(), heap, args.rdi, args.rsi, args.rdx);
                 return services::guest_memset(engine.memory(), args.rdi, args.rsi, args.rdx);
             });
@@ -925,46 +966,52 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
             });
         }
+        case Service::shader:
+            if (!startup.shader_half_call || !agc.initialized()) return std::nullopt;
+            return run([&](const auto& args) { return startup.shader_half_call(engine, args); });
+        case Service::save_stat:
+            // Pending checked save lookups are consumed before dynamic dispatch.
+            return run([&](const auto& args) { return registry.invoke_file(pc, engine.memory(), args); });
         case Service::progression_fallback:
             return run([&](const auto& args) -> uint64_t {
                 const auto& entry = services::progression_imports.at(import.operation);
+                if (entry.group == services::ProviderGroup::workers) {
+                    const auto status = worker_call(entry.nid, event);
+                    if (joined_worker && waits.owns_parent(event.thread)) {
+                        active_fs = args.rdi;
+                        if (main.decoder) engine.set_service_stop(joined_worker->thread, first_decoder_entry(*main.decoder));
+                    }
+                    return status;
+                }
+                if (entry.group == services::ProviderGroup::submit)
+                    return submit_auxiliary(entry.nid, engine, direct_memory, counter, args, [&](uint32_t queue) {
+                        if (startup.live_queues) startup.live_queues->trigger_graphics(queue, 0);
+                    });
                 if (entry.group == services::ProviderGroup::reuse) {
+                    if (registry.has_file(pc)) return registry.invoke_file(pc, engine.memory(), args);
                     if (!startup.reuse_call || !main.continuation)
                         throw std::runtime_error("missing_live_provider");
+                    if (auto operation = registry.wait(pc)) {
+                        if (!startup.live_queues) throw std::runtime_error("missing_live_provider");
+                        return waits.serialized_wait(event, ret, [&] {
+                            return kernel_wait(waits, *startup.live_queues, engine.memory(), *operation, event, ret);
+                        });
+                    }
                     return startup.reuse_call(import.operation, engine, args, main.continuation->stack_begin,
                                               main.continuation->stack_end, video_out.lookup(uint32_t(args.rsi)) != nullptr);
                 }
                 if (entry.group != services::ProviderGroup::basic)
                     return additional.call(entry, engine, event.thread, args, video_out.lookup(uint32_t(args.rsi)),
                                            game_intent, extra_save, save_data_initialized(), save_dialog_initialized());
-                if (entry.size_query) return services::agc_size(*entry.size_query, args);
+                if (entry.size_query) return invoke_registered(args);
                 if (entry.event) return offline_events.call(uds, engine.memory(), *entry.event, args);
                 return services::fallback_libc(entry.nid, engine.memory(), args);
             });
-        case Service::wide_copy: {
-            const auto ok = run([&](const auto& args) {
-                return services::fallback_libc(services::wcscpy_nid, engine.memory(), args);
-            });
-            if (ok) ++continued_calls;
-            return ok;
-        }
-        case Service::wide_format: {
-            const auto ok = run([&](const auto& args) {
-                return services::guest_swprintf(engine.memory(), args);
-            });
-            if (ok) ++continued_calls;
-            return ok;
-        }
-        case Service::seed_random: {
-            const auto ok = run([&](const auto& args) {
-                random.seed(static_cast<uint32_t>(args.rdi));
-                return args.rax;
-            });
-            if (ok) ++continued_calls;
-            return ok;
-        }
+        case Service::wide_copy:
+        case Service::wide_format:
+        case Service::seed_random:
         case Service::random: {
-            const auto ok = run([&](const auto&) { return random.next(); });
+            const auto ok = run(invoke_registered);
             if (ok) ++continued_calls;
             return ok;
         }
@@ -1060,7 +1107,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (main.intent) {
         auto initialize = [&](const cpu::Registers& before) {
             if (before.rdi != main.intent->parameter) throw std::runtime_error("invalid_game_intent_call");
-            return game_intent.initialize(engine.memory(), before.rdi);
+            return invoke_registered(before);
         };
         if (!platform_call(*main.intent, services::game_intent_binding, initialize,
                            "invalid_game_intent_call", "invalid_game_intent_return")) return event;
@@ -1093,36 +1140,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // session directory and checks for its first file.
     services::SaveMount saves;
     std::optional<uint64_t> cpu_physical;
-    auto lookup = main.launch_calls.begin();
+    // The prepared plan stays immutable across sessions. Keep consumption
+    // order local so frame checks only see calls that actually returned.
+    auto launch_calls = main.launch_calls;
+    auto lookup = launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
     auto continuing_device_call = [&](const loader::Binding& binding) -> std::optional<bool> {
         const bool audio = headless_audio && binding.required.module == "libSceNgs2.prx";
         const bool feedback = binding.required.module == "libScePad.prx";
         if (!suspended_dcbs || (!audio && !feedback)) return std::nullopt;
-        constexpr std::array device_services{
-            std::pair{Service::ngs2_query, services::ngs2_query_binding},
-            std::pair{Service::rack_query, services::ngs2_rack_query_binding},
-            std::pair{Service::rack_info, services::ngs2_rack_info_binding},
-            std::pair{Service::voice_handle, services::ngs2_voice_handle_binding},
-            std::pair{Service::voice_control, services::ngs2_voice_control_binding},
-            std::pair{Service::voice_run, services::ngs2_voice_run_binding},
-            std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
-            std::pair{Service::voice_state_flags, services::ngs2_voice_get_state_flags_binding},
-            std::pair{Service::voice_query, services::headless_ngs2_binding<services::ngs2_voice_query_nid>},
-            std::pair{Service::pan_init, services::headless_ngs2_binding<services::ngs2_pan_init_nid>},
-            std::pair{Service::pan_matrix, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
-            std::pair{Service::audio_render, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
+        constexpr std::array pad_services{
             std::pair{Service::pad_light_bar, services::pad_set_light_bar_binding},
             std::pair{Service::pad_reset_light_bar, services::pad_reset_light_bar_binding},
             std::pair{Service::pad_vibration, services::pad_set_vibration_binding},
         };
         const auto pc = event.exit.trap_pc;
-        const auto operation = std::ranges::find_if(device_services, [&](const auto& entry) {
+        const auto* sound = registry.audio(pc);
+        const auto pad_call = std::ranges::find_if(pad_services, [&](const auto& entry) {
             return entry.second(binding, pc);
         });
-        if (operation == device_services.end()) return std::nullopt;
+        if (audio ? !sound || !sound->continuation() : pad_call == pad_services.end())
+            return std::nullopt;
+        const auto operation = audio ? sound->service : pad_call->first;
+        const auto matches = audio ? sound->matches : pad_call->second;
         if (!main.continuation || (audio && !ngs2_loaded()) || !on_dcb || returned_dcbs != suspended_dcbs ||
-            event.thread != main_thread || joining || joined_workers != parked.size() || lookup != main.launch_calls.end())
+            event.thread != main_thread || joined_worker || joined_workers != parked.size() || lookup != launch_calls.end())
             throw std::runtime_error("invalid_continuing_device_state");
         const auto& range = *main.continuation;
         const auto sp = event.exit.state.rsp;
@@ -1134,34 +1176,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!target) throw std::runtime_error("invalid_continuing_device_call");
         std::array<uint8_t, 1> opcode{};
         engine.read(*target, opcode);
-        const PlatformCall call{operation->first, pc, ret, sp, 0};
+        const PlatformCall call{operation, pc, ret, sp, 0};
         pending_boundary = true;
-        const auto ok = platform_call(call, operation->second, [&](const auto& args) -> uint32_t {
+        const auto ok = platform_call(call, matches, [&](const auto& args) -> uint32_t {
             auto& memory = engine.memory();
-            switch (operation->first) {
-            case Service::ngs2_query: return services::Ngs2::query(memory, args.rdi, args.rsi);
-            case Service::rack_query: return services::Ngs2::rack_query(memory, args.rdi, args.rsi, args.rdx);
-            case Service::rack_info: return ngs2.rack_info(memory, args.rdi, args.rsi, args.rdx);
-            case Service::voice_handle: return ngs2.voice_handle(memory, args.rdi, args.rsi, args.rdx);
-            case Service::voice_control: return ngs2.headless_voice_control(memory, args.rdi, args.rsi, direct_memory);
-            case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
-            case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
-            case Service::voice_state_flags: return ngs2.headless_voice_state_flags(memory, args.rdi, args.rsi);
-            case Service::voice_query: return ngs2.headless_voice_query(memory, args.rdi, args.rsi, args.rdx, args.rcx);
-            case Service::pan_init:
-                return ngs2.headless_pan_init(memory, args.rdi, args.rsi, engine.scalar_args(event.thread)[0], args.rdx);
-            case Service::pan_matrix: return ngs2.headless_pan_matrix(memory, args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
-            case Service::audio_render: return ngs2.headless_system_render(memory, args.rdi, args.rsi, args.rdx);
-            case Service::pad_light_bar:
-            case Service::pad_reset_light_bar:
-            case Service::pad_vibration:
-                if (!returned_pad || args.rdi != *returned_pad)
-                    throw std::runtime_error("invalid_continuing_pad_handle");
-                if (operation->first == Service::pad_light_bar) return pad.set_light_bar(memory, args.rdi, args.rsi);
-                if (operation->first == Service::pad_reset_light_bar) return pad.reset_light_bar(args.rdi);
-                return pad.set_vibration(memory, args.rdi, args.rsi);
-            default: throw std::logic_error("invalid_continuing_device_operation");
-            }
+            if (audio)
+                return sound->invoke(ngs2, ngs2_loaded(), memory, args, direct_memory,
+                    operation == Service::pan_init ? engine.scalar_args(event.thread)[0] : 0);
+            if (!returned_pad || args.rdi != *returned_pad)
+                throw std::runtime_error("invalid_continuing_pad_handle");
+            if (operation == Service::pad_light_bar) return pad.set_light_bar(memory, args.rdi, args.rsi);
+            if (operation == Service::pad_reset_light_bar) return pad.reset_light_bar(args.rdi);
+            return pad.set_vibration(memory, args.rdi, args.rsi);
         }, "invalid_continuing_device_call", "invalid_continuing_device_return", opcode[0] == 0xe9 ? *target : 0);
         if (ok) {
             ++platform_calls;
@@ -1182,8 +1208,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto matches = enter ? services::guard_acquire_binding : services::guard_release_binding;
         if (!enter && !matches(binding, pc)) return {};
         if (!main.continuation || !on_dcb || returned_dcbs != suspended_dcbs ||
-            event.thread != main_thread || joining || joined_workers != parked.size() ||
-            lookup != main.launch_calls.end())
+            event.thread != main_thread || joined_worker || joined_workers != parked.size() ||
+            lookup != launch_calls.end())
             throw std::runtime_error("invalid_continuing_guard_state");
         const auto& range = *main.continuation;
         const auto sp = event.exit.state.rsp;
@@ -1451,7 +1477,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto shader_service = [](Service op) { return op == Service::shader || op == Service::embedded_shader; };
     unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
-    auto site = main.calls.begin();
+    auto calls = main.calls;
+    auto site = calls.begin();
     bool copied_pad_history = false;
     bool uc_checkpoint_begun = false;
     for (;;) {
@@ -1483,18 +1510,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool compute_rebind = false;
         bool frame_step = false, gain_step = false, rebind_step = false, prim_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
-        if (site == main.calls.end()) {
+        if (site == calls.end()) {
             if (!main.continuation) break;
-            if (post_pixel_color && (joining || active_fs != caller.fs || !update_active ||
-                                     joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+            if (post_pixel_color && (joined_worker || active_fs != caller.fs || !update_active ||
+                                     joined_workers != parked.size() || lookup != launch_calls.end() ||
                                      successor->color_generation != queue_generation || cancel.stop_requested()))
                 return event;
-            const auto* decoder = joining && main.decoder ? &main.decoder->at(stream.index()) : nullptr;
+            const auto* decoder = joined_worker && main.decoder ? &main.decoder->at(stream.index()) : nullptr;
             const auto owned_post_sampler_stop = post_surface_sampler_done && main.post_sampler_uc &&
                 main.post_pixel_surface_sync &&
                 !post_sampler_uc_origin ? main.post_sampler_uc->profile.call_pc : 0;
             if (stopped(main.return_pc, decoder ? decoder->entry : 0, owned_post_sampler_stop)) {
-                if (joining) {
+                if (joined_worker) {
                     // The child must actually return through its entry sentinel.
                     // No parent RET on service boundaries, faults or cancellation.
                     if (stream.active() || sample != main.sample_upload.begin() || event.thread != joined_worker->thread ||
@@ -1604,7 +1631,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto before = event.exit.state;
                 const auto ret = stack_word(engine, before.rsp);
                 std::array<uint8_t, 2> stub{};
-                if (event.thread != main_thread || joining || !dynamic_agc ||
+                if (event.thread != main_thread || joined_worker || !dynamic_agc ||
                     !dynamic_agc_state.capture_active() || !submit_dcb_binding(binding, event.exit.trap_pc) ||
                     ret != startup.graphics->return_pc || (before.rsp & 15) != 8 ||
                     engine.memory().read(event.exit.trap_pc, stub) != cpu::CopyResult::ok ||
@@ -1617,7 +1644,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 const auto started = std::chrono::steady_clock::now();
                 if (draw_timeline) draw_timeline->submit();
-                submitted_counter = counter.read(started);
+                submitted_counter = counter.read(services::GuestClock::steady_at(started));
                 profile.frame(returned_dcbs + 1);
 #ifdef PS5_ARM_SERVICE_PROBE
                 service_probe.frame(returned_dcbs + 1);
@@ -1652,7 +1679,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->trap_pc) {
                 const auto [pc, ret, thunk] = *startup.agc_suspend_point;
-                if (event.thread != main_thread || joining || !on_dcb || continuing_sampler_block_frame ||
+                if (event.thread != main_thread || joined_worker || !on_dcb || continuing_sampler_block_frame ||
                     returned_dcbs != suspended_dcbs + 1)
                     throw std::runtime_error("invalid_agc_suspend_order");
                 pending_boundary = true;
@@ -1677,8 +1704,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 suspended_dcbs && mount && event.exit.trap_pc == mount->trap_pc) {
                 const auto& before = event.exit.state;
                 const auto bias = main.topology_bias;
-                if (event.thread != main_thread || joining || !returned_user || *returned_user != 1 || !main.continuation ||
-                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end() ||
+                if (event.thread != main_thread || joined_worker || !returned_user || *returned_user != 1 || !main.continuation ||
+                    returned_dcbs != suspended_dcbs || lookup != launch_calls.end() ||
                     !continuation_stack_contains(*main.continuation, before.rsp, 0x168) ||
                     before.rbp != before.rsp + 0x158)
                     throw std::runtime_error("invalid_continuing_save_frame");
@@ -1724,8 +1751,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (suspended_dcbs && services::save_unmount_binding(binding, event.exit.trap_pc)) {
                 const auto sp = event.exit.state.rsp;
-                if (event.thread != main_thread || joining || !main.continuation ||
-                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end() ||
+                if (event.thread != main_thread || joined_worker || !main.continuation ||
+                    returned_dcbs != suspended_dcbs || lookup != launch_calls.end() ||
                     !continuation_stack_contains(*main.continuation, sp, 8))
                     throw std::runtime_error("invalid_continuing_save_unmount_state");
                 const PlatformCall call{Service::save_unmount, event.exit.trap_pc, stack_word(engine, sp), sp, save_point};
@@ -1749,8 +1776,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& before = event.exit.state;
                 const auto bias = main.topology_bias;
                 const auto parent_frame = stat.rsp + 0xe8;
-                if (event.thread != main_thread || joining || !saves.active() ||
-                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end())
+                if (event.thread != main_thread || joined_worker || !saves.active() ||
+                    returned_dcbs != suspended_dcbs || lookup != launch_calls.end())
                     throw std::runtime_error("invalid_continuing_save_lookup");
                 pending_boundary = true;
                 if (event.exit.trap_pc == format.trap_pc) {
@@ -1795,8 +1822,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto ret = stack_word(engine, before.rsp);
                 const auto& sites = main.update_upload;
                 if (ret == sites.front().return_pc || ret == sites.back().return_pc) {
-                    if (event.thread != main_thread || joining || returned_dcbs != suspended_dcbs ||
-                        joined_workers != parked.size() || lookup != main.launch_calls.end())
+                    if (event.thread != main_thread || joined_worker || returned_dcbs != suspended_dcbs ||
+                        joined_workers != parked.size() || lookup != launch_calls.end())
                         throw std::runtime_error("invalid_continuing_sampler_state");
                     const auto& range = *main.continuation;
                     const auto word = [&](uint64_t address) { return stack_word(engine, address); };
@@ -1866,7 +1893,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // The preceding DCB has returned. Start from the
                 // regular frame-control callers, without first-frame pending
                 // shader, copy or resource checks surviving the boundary.
-                if (event.thread != main_thread || joining || !returned_user_service)
+                if (event.thread != main_thread || joined_worker || !returned_user_service)
                     throw std::runtime_error("invalid_post_suspend_thread");
                 if (frame_site->service == Service::reset_queue) {
                     const auto ret = stack_word(engine, event.exit.state.rsp);
@@ -1901,10 +1928,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const bool copying_pad_history = frame_site->service == Service::pad_read &&
                                                  main.pad_history_copy && !copied_pad_history;
                 const auto& call = copying_pad_history ? *main.pad_history_copy : *frame_site;
-                if (event.thread != main_thread || joining || !returned_user_service ||
+                if (event.thread != main_thread || joined_worker || !returned_user_service ||
                     event.exit.trap_pc != call.trap_pc ||
                     !matches_frame_call(call, stack_word(engine, event.exit.state.rsp),
-                                        event.exit.state.rsp, main.launch_calls.begin(), lookup))
+                                        event.exit.state.rsp, launch_calls.begin(), lookup))
                     throw std::runtime_error("unexpected_post_suspend_service");
                 pending_boundary = true;
                 auto run = [&](auto matches, auto invoke, const PlatformCall* queue = nullptr) {
@@ -1913,8 +1940,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 };
                 switch (call.service) {
                 case Service::counter_read:
-                    if (!system_status.splash_hidden() || !run(services::counter_binding, [&](const auto&) {
-                        const auto sample = counter.read();
+                    if (!run(services::counter_binding, [&](const auto& args) {
+                        const auto sample = invoke_registered(args);
                         next_frame_counter_delta = sample - submitted_counter;
                         return sample;
                     })) return event;
@@ -1986,7 +2013,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (const auto handled = dynamic_agc_call(import->second); handled) {
                     if (!*handled) return event;
                     if (fast_service_ret && runnable.size() == 1 && suspended_dcbs && returned_dcbs == suspended_dcbs &&
-                        !joining && !waiting_parent && !pending_save_lookup &&
+                        waits.waiting.empty() && !pending_save_lookup &&
                         !completed_post_pixel_sync && !post_surface_sampler_done && !post_sampler_tail) {
                         // This iteration already consumed the legacy predecessor
                         // snapshots. Dynamic services do not publish new ones.
@@ -2041,6 +2068,38 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 diagnose_sampler(completed_post_pixel_sync);
                 return event;
             }
+            // The ordered frame prelude has priority. During dynamic recording,
+            // ordinary heap calls do not belong to the first-frame graphics sequence.
+            if (dynamic_agc && waits.waiting.empty() && event.thread == main_thread &&
+                lookup == launch_calls.end() && !pending_save_lookup) {
+                const LiveHeapPhase phase{startup.graphics.has_value(), dynamic_agc_active, returned_dcbs,
+                                          suspended_dcbs, parked_count, joined_workers};
+                if (const auto object = scalar_heap_call(phase, *main.continuation, heap, scalar_objects,
+                                                         binding, event.exit, ret)) {
+                    if (reserved_register_copy(main, ret) ||
+                        !service_call(engine, init, direct_calls, ret, binding.target)) return event;
+                    const bool allocate = object->service == Service::operator_new;
+                    pending_boundary = true;
+                    const auto matches = allocate ? services::operator_new_binding : services::operator_delete_binding;
+                    if (!platform_call(*object, matches, invoke_registered,
+                                       "invalid_live_heap_call", "invalid_live_heap_return")) return event;
+                    if (allocate) {
+                        scalar_objects.insert(event.exit.state.rax);
+                        last_allocation = event.exit.state.rax;
+                        allocation_size = object->length;
+                    } else {
+                        scalar_objects.erase(object->output);
+                        if (last_allocation == object->output) {
+                            last_allocation.reset();
+                            allocation_size = 0;
+                        }
+                    }
+                    ++continued_calls;
+                    if (post_join.joined.slices)
+                        post_join.returned(PostJoinTiming::Class::libc, main_services, StatePhase::none, elapsed, slices.count);
+                    continue;
+                }
+            }
             // Once the post-sampler successor is armed, its first return is an
             // exclusive handoff. Do not let an unrelated callback consume the
             // pinned producer before the owned group gets its chance.
@@ -2090,13 +2149,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     expected_wrapper_return, sites.profile.intermediary_return};
                 owned_post_sampler_uc = owned;
             }
-            shader_step = !post_pixel_color && !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
-            texture = !post_pixel_color && !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
-            if (joining && (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs))
+            shader_step = !post_pixel_color && !joined_worker && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
+            texture = !post_pixel_color && !joined_worker && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
+            if (joined_worker && (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs))
                 throw std::runtime_error("invalid_join_worker");
             const auto standalone_sync_ready = [&] {
-                return !joining && active_fs == caller.fs && update_active && joined_workers == parked.size() &&
-                       lookup == main.launch_calls.end() && !shader_step && !texture && !successor &&
+                return !joined_worker && active_fs == caller.fs && update_active && joined_workers == parked.size() &&
+                       lookup == launch_calls.end() && !shader_step && !texture && !successor &&
                        !cycle_sync.active() && !cycle_compute && stream_step == StreamStep::inactive &&
                        pixel_step == PixelStep::inactive && !target_dispatch.packet && !draw_sync.packet &&
                        !next_pass && !pending_context && surface_pass == &main.stream_restore &&
@@ -2148,7 +2207,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = *post_sampler_writer->current();
                 if (next->service == Service::copy) {
                     if (!update_active || joined_workers != parked.size() ||
-                        lookup != main.launch_calls.end() || !previous_primitive || !primitive_destination ||
+                        lookup != launch_calls.end() || !previous_primitive || !primitive_destination ||
                         !post_sampler_writer->copy_matches(engine, event.exit.state, post_sampler_writer->profile,
                             main.topology_bias, command_buffer, previous_primitive, primitive_destination,
                             pixel_cursor.end, [&](uint64_t a) { return stack_word(engine, a); })) return event;
@@ -2193,7 +2252,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
 
                 sample_step = true;
                 next = *sample;
-                if (joining) {
+                if (joined_worker) {
                     // The worker uses the same allocator with its own stack.
                     // The lock pointer and label format remain image-relative.
                     const auto parent_lock = main.sample_upload.front().rsp;
@@ -2222,7 +2281,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (sample->service == Service::sampler_block &&
                         stack_word(engine, sample->output + 8) != sample_address) return event;
                 }
-            } else if (joining) {
+            } else if (joined_worker) {
                 const auto& ranges = *main.continuation;
                 LibcContinuation worker{ranges.image_begin, ranges.image_end,
                                         active_fs + worker_stack_offset, active_fs + worker_stack_top - 8, ranges.temporary_begin};
@@ -2260,7 +2319,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                 (!next->output || worker_allocations.contains(next->output)))))
                     return event;
             } else if (embedded != main.embedded_shaders.end() && ret == embedded->return_pc) {
-                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                if (!update_active || joined_workers != parked.size() || lookup != launch_calls.end() ||
                     embedded->rsp != event.exit.state.rsp || embedded->service != Service::embedded_shader)
                     return event;
                 next = *embedded;
@@ -2289,7 +2348,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto destination = post_sampler_tail->destination;
                 VertexDescriptors live_descriptor{};
                 if (!update_active || !surface_pass || !following_primitive ||
-                    joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                    joined_workers != parked.size() || lookup != launch_calls.end() ||
                     !drawn_vertices || !restored_sync.retained(engine, command_base) ||
                     !valid_command_buffer(engine, command_buffer, command_base, tail_cursor, true, destination) ||
                     !post_sampler_tail->matches(args, command_buffer, queue_generation, tail_cursor,
@@ -2304,7 +2363,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 post_sampler_tail_step = true;
             } else if (const auto& tail = main.tail_copy; tail && ret == tail->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || !drawn_vertices || tail->length != 512) return event;
+                    lookup != launch_calls.end() || !drawn_vertices || tail->length != 512) return event;
                 next = *tail;
                 if (direct_tail.writer) {
                     if (!following_primitive || context.table != command_base + direct_tail.register_table() ||
@@ -2329,7 +2388,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        nested_sample == SampleStep::copy) {
                 const auto& args = event.exit.state;
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || !nested_target) return event;
+                    lookup != launch_calls.end() || !nested_target) return event;
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 next = *site;
                 next->rsp = args.rsp;
@@ -2359,7 +2418,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
             } else if (const auto& copy = main.primitive_copy; copy && ret == copy->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() ||
+                    lookup != launch_calls.end() ||
                     (direct_writer_sp ? direct_writer_sp + 32 : copy->rsp) != event.exit.state.rsp ||
                     !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true,
                                           restored_primitive ? input_sync.tail : 0) ||
@@ -2385,7 +2444,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& args = event.exit.state;
                 const auto& first = *main.vertex_copy;
                 const bool common = update_active && !surface_pass &&
-                    lookup == main.launch_calls.end() && drawn_vertices &&
+                    lookup == launch_calls.end() && drawn_vertices &&
                     restored_sync.retained(engine, command_base) && args.rdx == 32 &&
                     args.rdi == post_sampler_tail->destination;
                 const auto selected = common ? post_sampler_tail->select_descriptor(
@@ -2415,7 +2474,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        ret == first->return_pc) {
                 const auto& args = event.exit.state;
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || !drawn_vertices || staged_vertices ||
+                    lookup != launch_calls.end() || !drawn_vertices || staged_vertices ||
                     !direct_memory.mapped(first->options, 65536) || args.rbp != args.rsp + 40 ||
                     args.rsi != first->source || args.rdi != command_base + direct_tail.destination_slot() || args.rdx != 32 ||
                     stack_word(engine, args.rbp) != args.rsp + 72 ||
@@ -2442,7 +2501,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->output -= main.tail_copy->length;
                 }
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || !drawn_vertices || !main.stream_upload ||
+                    lookup != launch_calls.end() || !drawn_vertices || !main.stream_upload ||
                     !direct_memory.mapped(views->options, main.stream_upload->length) ||
                     !valid_stream_views(engine, event.exit.state, *next, *main.stream_upload, command_buffer,
                                         command_base, views_cursor, main.topology_bias, main.nested_surface.storage,
@@ -2453,18 +2512,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return event;
             } else if (const auto& vertex = main.vertex_copy; vertex && ret == vertex->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || !direct_memory.mapped(vertex->options, 65536) ||
+                    lookup != launch_calls.end() || !direct_memory.mapped(vertex->options, 65536) ||
                     !valid_vertex_copy(engine, event.exit.state, *vertex, main.nested_surface,
                                        command_buffer, command_base)) return event;
                 if (staged_vertices || engine.memory().read(vertex->source, staged_vertices.emplace()) != cpu::CopyResult::ok)
                     return event;
                 next = *vertex;
             } else if (const auto& stream_site = main.stream_upload; stream_site && ret == stream_site->return_pc) {
-                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
+                if (!update_active || joined_workers != parked.size() || lookup != launch_calls.end()) return event;
                 next = stream_copy(*stream_site, main.stream_layout, event.exit, direct_memory, engine);
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
                 if (update_active) {
-                    if (joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
+                    if (joined_workers != parked.size() || lookup != launch_calls.end()) return event;
                     for (const auto& buffer : main.update_buffers) {
                         if (buffer.return_pc != ret || buffer.rsp != event.exit.state.rsp) continue;
                         next = buffers.copy(buffer, event.exit, heap, direct_memory, engine, true);
@@ -2501,7 +2560,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (update_active && next) {
                     const auto& r = event.exit.state;
                     const auto sp = sites.front().rsp;
-                    if (lookup != main.launch_calls.end() || update_gain_sp != sp + 96 ||
+                    if (lookup != launch_calls.end() || update_gain_sp != sp + 96 ||
                         r.rdi != update_voice || r.rbp != sp + 88 ||
                         stack_word(engine, sp + 88) != sp + 200 ||
                         stack_word(engine, sp + 96) != next->parent_return)
@@ -2524,7 +2583,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
             } else if (update_active && main.prim_update.size() == 4 && joined_workers == parked.size() &&
-                       lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc ||
+                       lookup == launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc ||
                        (post_sampler_primitive && post_sampler_primitive->pending() &&
                         ret == post_sampler_primitive->calls.front().return_pc))) {
                 const bool owned_candidate = !prim_index && post_sampler_primitive &&
@@ -2600,7 +2659,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (auto bind = std::ranges::find_if(rebind_calls, [&](const auto& site) {
                            return site.return_pc == ret && site.rsp == event.exit.state.rsp && site.callers &&
                                   site.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); });
-                       }); bind != rebind_calls.end() && update_active && lookup == main.launch_calls.end() &&
+                       }); bind != rebind_calls.end() && update_active && lookup == launch_calls.end() &&
                            joined_workers == parked.size()) {
                 rebind_site = bind - rebind_calls.begin();
                 if (!rebind.accepts(rebind_site, bind->service, bind->output)) return event;
@@ -2653,11 +2712,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return event;
                 next = site;
             } else if (cycle_compute && (next = cycle_compute->compute_site(main, compute_next, ret, event.exit.state.rsp))) {
-                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                if (!update_active || joined_workers != parked.size() || lookup != launch_calls.end() ||
                     cancel.stop_requested()) return event;
                 compute_site = true;
             } else if (cycle_sync.active() || cycle_sync.starts(main, successor, ret, event.exit.state.rsp)) {
-                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                if (!update_active || joined_workers != parked.size() || lookup != launch_calls.end() ||
                     cancel.stop_requested()) return event;
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 if (!cycle_sync.active() && !cycle_sync.begin(main, init, successor, ret, event.exit.state,
@@ -2697,7 +2756,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        post_sampler_tail->phase == 2 && post_sampler_tail->descriptor_effect &&
                        main.vertex_copy && event.exit.state.rsp == post_sampler_tail->writer + 0x30 &&
                        (ret == main.topology_bias + 0x32612 || ret == main.topology_bias + 0x32622)) {
-                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                if (!update_active || joined_workers != parked.size() || lookup != launch_calls.end() ||
                     event.thread != main_thread || event.exit.state.fs != active_fs || !binding.selected ||
                     binding.selected->address != event.exit.trap_pc)
                     return event;
@@ -2715,7 +2774,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        post_sampler_tail->phase == 3 && post_sampler_tail->config_add_effect &&
                        main.vertex_copy && event.exit.state.rsp == post_sampler_tail->writer + 0x80 &&
                        ret == main.topology_bias + 0x2677be) {
-                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                if (!update_active || joined_workers != parked.size() || lookup != launch_calls.end() ||
                     event.thread != main_thread || event.exit.state.fs != active_fs || !binding.selected ||
                     binding.selected->address != event.exit.trap_pc)
                     return event;
@@ -2733,7 +2792,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (auto callback = select_update_callback(main, ret, event.exit.state.rsp,
                            [&](uint64_t a) { return stack_word(engine, a); });
                        callback != main.update_calls.end() && joined_workers == parked.size() &&
-                       update_active && lookup == main.launch_calls.end()) {
+                       update_active && lookup == launch_calls.end()) {
                 if (callback->service == Service::copy &&
                     !matches_update_copy(*callback, event.exit.state, *main.continuation, heap))
                     return event;
@@ -2759,7 +2818,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->callers->parent_resume = main.topology_bias + 0x1c826;
             } else if (auto gain = std::ranges::find(main.update_gains, event.exit.state.rsp, &PlatformCall::rsp);
                        gain != main.update_gains.end() && joined_workers == parked.size() &&
-                       update_active && lookup == main.launch_calls.end() &&
+                       update_active && lookup == launch_calls.end() &&
                        matches_nested_gain(*gain, event.exit, ret, engine.memory(),
                                            [&](uint64_t voice) {
                                                return gain->service == Service::mixer_gain
@@ -2789,7 +2848,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
             } else if (frame_site != main.frame_calls.end() &&
-                       matches_frame_call(*frame_site, ret, event.exit.state.rsp, main.launch_calls.begin(), lookup)) {
+                       matches_frame_call(*frame_site, ret, event.exit.state.rsp, launch_calls.begin(), lookup)) {
                 if (frame_site->callers && !frame_site->callers->matches(event.exit.state,
                         [&](uint64_t address) { return stack_word(engine, address); })) return event;
                 frame_step = true;
@@ -2797,7 +2856,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (frame_site != main.frame_calls.end() && frame_site->callers && ret == frame_site->return_pc) {
                 // Don't retry a rejected frame as an ordinary memcpy or memset.
                 return event;
-            } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
+            } else if (lookup != launch_calls.end() &&
+                       (registry.independent(lookup->trap_pc)
+                            ? registry.select(lookup, launch_calls.end(), event.exit.trap_pc)
+                            : ret == lookup->return_pc)) {
+                if (ret != lookup->return_pc) return event;
                 // The ordered parent state copies follow this clear. No
                 // worker may still be outstanding when that sequence starts.
                 if (lookup->service == Service::bulk_zero && joined_workers != parked.size()) return event;
@@ -2825,7 +2888,38 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             pending_boundary = true;
         }
-        const auto& call = next ? *next : *site++;
+        if (!next && registry.independent(site->trap_pc)) {
+            if (stopped(main.return_pc)) throw std::runtime_error("invalid_platform_call");
+            if (event.exit.reason != cpu::Reason::service ||
+                !registry.select(site, calls.end(), event.exit.trap_pc)) return event;
+            pending_boundary = true;
+        }
+        const auto& expected = next ? *next : *site++;
+        // Resolve the frame only for a preselected import on the original
+        // thread. Neither the return PC nor guest arguments select a handler.
+        // Let the ordinary handler consume this same service event and check
+        // the CALL, PLT, live slot, stub, typed arguments and eventual RET.
+        std::optional<PlatformCall> observed;
+        if (expected.observe_frame) {
+            if (next || expected.rsp || expected.return_pc || !main.stack_begin ||
+                expected.service == Service::callback_allocate || stopped(main.return_pc))
+                throw std::runtime_error("invalid_platform_call");
+            const auto& before = event.exit.state;
+            if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != expected.trap_pc)
+                return event;
+            if (event.thread != main_thread || before.fs != caller.fs ||
+                before.rsp < main.stack_begin || before.rsp >= regs.rsp || (before.rsp & 15) != 8)
+                throw std::runtime_error("invalid_platform_call");
+            observed = expected;
+            observed->rsp = before.rsp;
+            observed->return_pc = stack_word(engine, before.rsp);
+            if (observed->service == Service::fill &&
+                !service_guard::slot_and_stub(engine.memory(), startup.targets.at(observed->trap_pc)->target,
+                                              observed->trap_pc))
+                throw std::runtime_error("invalid_platform_call");
+            pending_boundary = true;
+        }
+        const auto& call = observed ? *observed : expected;
         if (successor && successor->phase == StreamTopology::Phase::rebind && !compute_rebind) return event;
         const bool cycle_fill = cycle_compute && call.service == Service::fill && compute_next == Service::sh_upload &&
                                 cycle_compute->allow_fill(call);
@@ -3556,7 +3650,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::thread_pad_destroy:
             if (!run(services::thread_pad_destroy_binding, [&](const auto& args) {
-                if (args.rdi != call.output || active_fs != caller.fs || waiting_parent)
+                if (args.rdi != call.output || active_fs != caller.fs || launching())
                     throw std::runtime_error("invalid_worker_destroy");
                 destroy_pad(args.rdi);
                 return args.rax;
@@ -3564,7 +3658,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::thread_pad_release: {
             if (!run(services::thread_pad_release_binding, [&](const auto& args) {
-                if (args.rdi != call.output || !waiting_parent || active_fs == caller.fs)
+                if (args.rdi != call.output || !launching() || active_fs == caller.fs)
                     throw std::runtime_error("invalid_worker_release");
                 signal_worker(event);
                 return args.rax;
@@ -3589,7 +3683,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         case Service::thread_pad_launch:
             if (!run(services::thread_pad_launch_binding, [&](const auto& args) {
-                if (runnable.size() != 1 || waiting_parent || args.rdi != call.output ||
+                if (runnable.size() != 1 || launching() || args.rdi != call.output ||
                     args.rsi != call.source || call.length < init.text_begin ||
                     call.length >= init.text_end || active_fs != caller.fs)
                     throw std::runtime_error("invalid_worker_launch");
@@ -3611,10 +3705,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::realloc_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.length)
                     throw std::runtime_error("invalid_platform_call");
-                return heap.realloc(engine.memory(), args.rdi, args.rsi);
+                return invoke_registered(args);
             })) return event;
             // A failed resize leaves the original allocation and its extent live.
             if (!call.output || event.exit.state.rax) {
+                scalar_objects.erase(call.output);
                 last_allocation = event.exit.state.rax;
                 allocation_size = call.length;
             }
@@ -3626,10 +3721,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (last_allocation != args.rdi || !heap.contains(args.rdi, allocation_size) ||
                      !call.before_free(engine, args.rdi, allocation_size)))
                     throw std::runtime_error("invalid_release_source");
-                heap.free(args.rdi);
-                return args.rax;
+                return invoke_registered(args);
             })) return event;
-            if (joining) worker_allocations.erase(call.output);
+            if (joined_worker) worker_allocations.erase(call.output);
+            scalar_objects.erase(call.output);
             if (call.before_free) {
                 if (heap.contains(call.output, 1)) throw std::runtime_error("release_still_owned");
                 ++guarded_releases;
@@ -3641,7 +3736,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::operator_delete:
             if (!run(services::operator_delete_binding, [&](const auto& args) {
-                if (!joining || !joined_worker->payload || args.rdi != joined_worker->payload)
+                if (!joined_worker || !joined_worker->payload || args.rdi != joined_worker->payload)
                     throw std::runtime_error("invalid_worker_delete");
                 heap.retire_callable(args.rdi);
                 if (last_allocation == args.rdi) {
@@ -3657,9 +3752,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::allocate:
             if (!run(call.service == Service::operator_new ? services::operator_new_binding : services::malloc_binding, [&](const auto& args) {
                 if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");
-                return call.service == Service::operator_new ? heap.operator_new(args.rdi) : heap.malloc(args.rdi);
+                return invoke_registered(args);
             })) return event;
-            if (joining) {
+            if (joined_worker) {
                 if (event.exit.state.rax) worker_allocations.insert(event.exit.state.rax);
             } else {
                 last_allocation = event.exit.state.rax;
@@ -3848,7 +3943,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::strlcpy_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
-                return services::guest_strlcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                return invoke_registered(args);
             })) return event;
             break;
         case Service::save_data:
@@ -3978,7 +4073,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (args.rdi != call.length || args.rsi != call.source || args.rcx != call.output)
                     throw std::runtime_error("invalid_platform_call");
                 return direct_memory.allocate(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
-                                              sample_step && joining.has_value());
+                                              sample_step && joined_worker != nullptr);
             })) return event;
             break;
         case Service::direct_label:
@@ -3999,10 +4094,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (cpu_only && (!cpu_physical || *cpu_physical != args.r8))
                     throw std::runtime_error("invalid_cpu_mapping");
                 return direct_memory.map_named(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
-                    args.r8, args.r9, call.options, [&](uint64_t address, auto bytes) {
-                        engine.map(address, bytes.size(), 6);
-                        engine.write(address, bytes);
-                        if (!cpu_only) engine.protect_data(address, bytes.size(), 6);
+                    args.r8, args.r9, call.options, [&](uint64_t, services::DirectView view) {
+                        view.install(engine);
                     }, cpu_only);
             })) return event;
             break;
@@ -4023,13 +4116,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool unlock = call.service == Service::mutex_unlock;
             if (!run(unlock ? services::mutex_unlock_binding : services::mutex_lock_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
-                return constructor_services.mutex(engine.memory(), event.thread, args.rdi, unlock);
+                return constructor_services.mutex(engine.memory(), args.fs, args.rdi, unlock);
             })) return event;
             break;
         }
         case Service::thread_join:
             if (!run(services::thread_join_binding, [&](const auto& args) {
-                if (runnable.size() != 1 || waiting_parent || joining || active_fs != caller.fs ||
+                if (runnable.size() != 1 || !waits.waiting.empty() || active_fs != caller.fs ||
                     !args.rdi || args.rsi || args.rdi == active_fs)
                     throw std::runtime_error("invalid_join");
                 join_worker(event);
@@ -4040,7 +4133,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             continue;
         case Service::sort_u32:
             if (!run(services::qsort_binding, [&](const auto& args) {
-                if (!joining || !main.unsigned_comparator || args.rcx != call.source ||
+                if (!joined_worker || !main.unsigned_comparator || args.rcx != call.source ||
                     args.rcx < init.text_begin || args.rcx >= init.text_end ||
                     !main.unsigned_comparator(engine, args.rcx, init.text_end, call.options != 0))
                     throw std::runtime_error("unsupported_sort_comparator");
@@ -4054,9 +4147,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::thread_id:
-            if (!run(services::thread_id_binding, [&](const auto& args) {
-                return services::current_thread_id(engine.memory(), args.fs);
-            })) return event;
+            if (!run(services::thread_id_binding, invoke_registered)) return event;
             break;
         case Service::scalar_math:
         case Service::float_math:
@@ -4548,7 +4639,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (args.rbp != call.output || !call.output ||
                     stack_word(engine, args.rbp) != call.output + 0xc0)
                     throw std::runtime_error("invalid_random_caller");
-                return random.next();
+                return invoke_registered(args);
             })) return event;
             break;
         case Service::guard_acquire:
@@ -5449,25 +5540,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::hide_splash:
-            if (!launch_step || !run(services::hide_splash_binding, [&](const auto&) {
-                return system_status.hide_splash();
-            })) return event;
+            if (!launch_step || !run(services::hide_splash_binding, invoke_registered)) return event;
             break;
         case Service::system_status:
             if (!run(services::system_status_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
-                return system_status.get(engine.memory(), args.rdi);
+                return invoke_registered(args);
             })) return event;
             break;
         case Service::counter_read:
-            if (!system_status.splash_hidden() || !run(services::counter_binding, [&](const auto&) {
-                return counter.read();
-            })) return event;
+            if (!run(services::counter_binding, invoke_registered)) return event;
             break;
         case Service::counter_frequency:
-            if (!run(services::counter_frequency_binding, [&](const auto&) {
-                return counter.frequency();
-            })) return event;
+            if (!run(services::counter_frequency_binding, invoke_registered)) return event;
             break;
         case Service::register_owner:
             if (!update_active || !run(services::register_owner_binding, [&](const auto& args) {
@@ -5509,7 +5594,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::strcmp_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.source)
                     throw std::runtime_error("invalid_platform_call");
-                return services::guest_strcmp(engine.memory(), args.rdi, args.rsi);
+                return invoke_registered(args);
             })) return event;
             break;
         case Service::video_attribute:
@@ -5600,7 +5685,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 sample_address = address;
                 cpu_physical.reset();
             }
-            if (joining && call.service == Service::mutex_unlock) {
+            if (joined_worker && call.service == Service::mutex_unlock) {
                 sample = main.sample_upload.begin();
             } else if (++sample == main.sample_upload.end()) {
                 sample = main.sample_upload.begin();
@@ -5912,6 +5997,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!stopped(main.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");
     event.exit.detail = "main_returned";
+    return event;
+} catch (const services::GuestProcessExit& exit) {
+    engine.cancel();
+    event.exit.detail = exit.what();
+    event.exit.reason = cpu::Reason::stopped;
     return event;
 } catch (const std::exception& error) {
     // Preserve the last checkpoint or service trap for fault diagnostics.
