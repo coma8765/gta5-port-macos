@@ -123,6 +123,9 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         set_tests_properties(${group}.${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_test(NAME runtime.scoped_gpu_failure COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_gpu_failure.py" "$<TARGET_FILE:scoped_sync_test>")
+    set_tests_properties(runtime.scoped_gpu_failure PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME runtime.scoped_apr_trace COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_apr_trace.py" "$<TARGET_FILE:scoped_apr_test>")
 

@@ -21,12 +21,20 @@ struct ScopedDispatchState {
     uint32_t resource2;
 };
 
+// Failure diagnostics may inspect the first direct dispatch only. Never
+// follow a predicate, jump or user descriptor in this mode.
+struct ScopedComputeProbe {
+    services::Shader::ProgramPair pair{};
+    uint32_t resource1{};
+};
+
 // Capture the paused input state, never the result of a predicate or a dispatch.
 // A consumer must account for all earlier writes before using these snapshots.
 inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap& mappings,
                                  const services::ScopedShader& shaders, uint64_t descriptor,
                                  gpu::SubmissionCapture& capture, auto&& owned,
-                                 std::vector<ScopedDispatchState>* dispatches = nullptr) {
+                                 std::vector<ScopedDispatchState>* dispatches = nullptr,
+                                 ScopedComputeProbe* probe = nullptr) {
     using Words = std::span<const uint32_t>;
     using Shader = services::Shader;
     enum class Kind { table, child, predicate, header, code, constant };
@@ -72,6 +80,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
     uint32_t resource2{};
     std::vector<ScopedDispatchState> states;
     auto write_sh = [&](uint32_t reg, uint32_t value) {
+        if (probe && reg == 0x212) probe->resource1 = value;
         if (reg == 0x213) resource2 = value;
         if (reg >= 0x207 && reg <= 0x209) threads[reg - 0x207] = value;
         if (reg >= 0x240 && reg < 0x240 + user.size()) {
@@ -80,6 +89,10 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         }
     };
     auto bind = [&](Shader::ProgramPair pair) {
+        if (probe) {
+            if (pair[0] != 0x20c) throw std::runtime_error("non_compute_probe");
+            probe->pair = pair;
+        }
         if (auto it = verified.find(pair); it != verified.end()) {
             if (pair[0] == 0x20c) kernel = &it->second;
             return;
@@ -87,7 +100,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         if (verified.size() >= gpu::max_submission_resources)
             throw std::runtime_error("scoped_capture_work_limit");
         const auto program = shaders.verified_program(engine.memory(), pair, owned);
-        if (!program) throw std::runtime_error("unverified_scoped_shader");
+        if (!program || (probe && program->record.type != 0)) throw std::runtime_error("unverified_scoped_shader");
         snapshot(program->record.header, program->sizes.header, Kind::header);
         const auto& bytes = snapshot(program->record.code, program->sizes.code, Kind::code);
         auto& prefix = verified[pair];
@@ -110,6 +123,15 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
             if (h >> 30 != 3 || size > stream.size())
                 throw std::runtime_error("invalid_scoped_packet");
             const auto op = (h >> 8) & 255;
+            if (probe && op != 0x15 && op != 0x63 && op != 0x76) {
+                if (op != 0x46 && op != 0x42 && op != 0x58 && op != 0x49 && op != 0x79 &&
+                    op != 0x3c && op != 0x10)
+                    throw std::runtime_error("unsupported_compute_probe_prefix");
+                stream = stream.subspan(size);
+                continue;
+            }
+            if (probe && op == 0x15 && (!kernel || h != 0xc0031500))
+                throw std::runtime_error("unverified_scoped_dispatch");
             if (op == 0x20 && !child && stream.size() >= 12) {
                 const auto jump = scoped_predicated_jump(stream.first(12));
                 snapshot(jump.predicate, 8, Kind::predicate);
@@ -135,6 +157,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                         throw std::runtime_error("scoped_capture_work_limit");
                     states.push_back({size_t(p.data() - root.data()), *kernel, user, present, threads, resource2});
                 }
+                if (probe) return;
                 using K = ScopedExtraKernel;
                 const auto extra = decode_scoped_extra(*kernel);
                 const bool rgba = decode_scoped_image_store(*kernel);
