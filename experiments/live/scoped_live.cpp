@@ -80,6 +80,9 @@ struct Progress {
     // Diagnostics for this invocation only. Restored flips do not count as
     // evidence that a pack was selected by the current launcher.
     uint64_t shared_indexed_flips_this_run{}, direct_indexed_flips_this_run{};
+    // Direct is a subset of shared. Specialized counts only successful
+    // presentations through the compatibility renderer.
+    uint64_t specialized_indexed_flips_this_run{};
     uint64_t retired_exports_this_run{};
     bool varied_flip{};
     uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
@@ -139,6 +142,7 @@ struct Progress {
                   << ",\"indexed_flips\":" << indexed_flips
                   << ",\"shared_indexed_flips_this_run\":" << shared_indexed_flips_this_run
                   << ",\"direct_indexed_flips_this_run\":" << direct_indexed_flips_this_run
+                  << ",\"specialized_indexed_flips_this_run\":" << specialized_indexed_flips_this_run
                   << ",\"retired_exports_this_run\":" << retired_exports_this_run
                   << ",\"varied_flip_detected\":" << (varied_flip ? "true" : "false")
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
@@ -702,7 +706,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 if (shared) {
                                     ++progress.shared_indexed_flips_this_run;
                                     if (direct_indexed_display(words)) ++progress.direct_indexed_flips_this_run;
-                                }
+                                } else ++progress.specialized_indexed_flips_this_run;
                                 session.begin_scoped_flip_interval();
                             }
                         } else {
