@@ -331,8 +331,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && !pp &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c ||
-         (wide && (opcode == 0x5d || opcode == 0x5f || opcode == 0xc2)));
-    const bool float_and_not = map == 1 && wide && !pp && opcode == 0x55;
+         detail::packed_compare_opcode(opcode));
+    const bool float_and_not = map == 1 && !pp && opcode == 0x55;
+    const bool float_or = map == 1 && !wide && !pp && opcode == 0x56;
     const bool float_xor = map == 1 && wide && !pp && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
     const bool aligned_integer_move = map == 1 && wide && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
@@ -391,7 +392,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool expand_bytes = map == 2 && pp == 1 && opcode == 0x31;
     const bool widen_words = map == 2 && pp == 1 && !lhs && opcode == 0x33;
     const bool widen_dwords = map == 2 && pp == 1 && !lhs && opcode == 0x35;
-    const bool logic = map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x64 || opcode == 0x66);
+    const bool logic = float_or || (map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x64 || opcode == 0x66));
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
     const bool shuffle_pd = map == 3 && pp == 1 && !w && !lhs && opcode == 0x05;
     const bool insert_byte = map == 3 && pp == 1 && !w && !wide && opcode == 0x20;
@@ -582,7 +583,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = widen_words ? Kind::widen_words : Kind::widen_dwords;
         length /= 2;
     } else if (logic) {
-        kind = opcode == 0xeb ? Kind::bit_or : Kind::greater_signed;
+        kind = float_or || opcode == 0xeb ? Kind::bit_or : Kind::greater_signed;
     } else if (broadcast_q) {
         kind = Kind::broadcast_qword;
         length = 8;
@@ -649,6 +650,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto next = pc + size;
     alignas(uint64_t) Vector value{}, rhs{};
     const unsigned selector = immediate ? op[size - 1] : 0;
+    // Leave unmodelled XMM predicates with the original decoder.
+    if (!wide && float_binary && opcode == 0xc2 && !detail::packed_compare_supported(selector))
+        return delegate;
     if (kind == Kind::from_gpr) {
         uint64_t source{};
         if (!read(bases[rm], source)) return {};
@@ -919,8 +923,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if ((float_binary && !read(bank + lhs, left)) || !read(UC_X86_REG_MXCSR, status)) return {};
         // Previously decoded XMM arithmetic stays with Unicorn outside the
         // correction's supported rounding, exception and denormal controls.
-        if (!wide && decoded_size && (status & ~63u) != 0x1f80 &&
-            !(scoped_vdivss && (status & 0x8040u))) return delegate;
+        if (!wide && decoded_size && (status & ~63u) != 0x1f80) {
+            if (detail::packed_compare_opcode(opcode)) {
+                if (!detail::packed_compare_controls(status)) return delegate;
+            } else if (!(scoped_vdivss && (status & 0x8040u))) return delegate;
+        }
         const auto original = status;
         if (auto reason = detail::packed_float(opcode, pp, selector, left, rhs, value, status, accelerated, wide, scoped_vdivss))
             return {0, {}, reason};

@@ -2327,6 +2327,45 @@ void scalar_double_extrema(bool guarded, bool maximum, bool memory) {
     trial(0, snan, 0x1f04, 0, 0, true);
 }
 
+void xmm_compare_logic(bool guarded) {
+    constexpr uint32_t one = 0x3f800000, two = 0x40000000, nan = 0x7fc00012, sign = 0x80000000;
+    // Distinct first source, old destination and RHS. Upper signaling
+    // NaNs must neither survive the VEX.128 write nor raise invalid.
+    constexpr Words a{one,two,0,nan,0x7f800001}, b{two,one,sign,one,0x7f800001};
+    constexpr Words poison{0x40400000,0x40400000,one,0,1,2,3,4};
+    auto trial = [&](uint8_t opcode, uint8_t imm, Words expected, uint32_t flags) {
+        for (bool memory : {false,true}) {
+            // VEX2 xmm0, xmm1, xmm2 or VEX3 xmm0, xmm1, [rsi].
+            auto cpu = program({
+                0xc5,0xfe,0x6f,0x0f, 0xc5,0xfe,0x6f,0x57,32, 0xc5,0xfe,0x6f,0x47,64,
+                0x0f,0xae,0x57,96,
+                uint8_t(memory ? 0xc4 : 0x90), uint8_t(memory ? 0xe1 : 0xc5), 0xf0,
+                opcode, uint8_t(memory ? 0x06 : 0xc2), uint8_t(opcode == 0xc2 ? imm : 0x90),
+                0xc5,0xfe,0x7f,0x47,64, 0xcc});
+            if (guarded) enable_native_instruction_guard(*cpu);
+            if (memory) enable_scoped_vdivss(*cpu);
+            const uint32_t controls = memory ? 0xffc0 : 0x1f80;
+            cpu->write(data,std::bit_cast<Ymm>(a));
+            cpu->write(data+32,std::bit_cast<Ymm>(b));
+            cpu->write(data+64,std::bit_cast<Ymm>(poison));
+            cpu->write(data+96,std::bit_cast<Ymm>(Words{controls}));
+            const auto id = cpu->create({.rip=code,.rdi=data,.rsi=data+32});
+            check(run(*cpu,id).reason == Reason::service &&
+                  cpu->jump_state(id).mxcsr == (controls | flags) &&
+                  read(*cpu,data+64) == std::bit_cast<Ymm>(expected),
+                  "VEX.128 packed compare/logic source, upper lanes or MXCSR");
+        }
+    };
+    trial(0x55,0,{~one & two, ~two & one, sign, ~nan & one},0);
+    trial(0x56,0,{one | two, two | one, sign, nan | one},0);
+    trial(0x5d,0,{one,one,sign,one},1);
+    trial(0x5f,0,{two,two,sign,one},1);
+    trial(0xc2,0,{0,0,UINT32_MAX,0},0);
+    trial(0xc2,1,{UINT32_MAX,0,0,0},1);
+    trial(0xc2,0xe2,{UINT32_MAX,0,UINT32_MAX,0},1);
+    trial(0xc2,4,{UINT32_MAX,UINT32_MAX,0,UINT32_MAX},0);
+}
+
 void packed_minps(bool guarded) {
     constexpr uint32_t sign = 0x80000000u, one = 0x3f800000u, two = 0x40000000u;
     constexpr uint32_t qnan = 0x7fc12345u, snan = 0xff800123u;
@@ -4487,6 +4526,7 @@ int main(int argc, char** argv) try {
         packed_float_xmm(guarded);
         packed_float_lanes(guarded);
         packed_minps(guarded);
+        xmm_compare_logic(guarded);
         scalar_minmax_rhs_alias(guarded, false);
         scalar_minmax_rhs_alias(guarded, true);
         scalar_minmax_memory(guarded, false);

@@ -505,7 +505,8 @@ private:
             case 0x6d: return (op[prefix - 1] & 3) == 1; // VPUNPCKHQDQ
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
             case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBQ
-            case 0x55: return (op[prefix - 1] & 7) == 4; // VANDNPS YMM
+            case 0x55: return (op[prefix - 1] & 3) == 0; // VANDNPS
+            case 0x56: return (op[prefix - 1] & 7) == 0; // VORPS XMM
             case 0x54:
                 return (op[prefix - 1] & 3) <= 1; // VANDPS/PD XMM/YMM
             case 0xe6: return (op[prefix - 1] & 3) == 2;
@@ -515,11 +516,13 @@ private:
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
                 if ((op[prefix - 1] & 7) == 2) return true; // VSUBSS
                 [[fallthrough]];
-            case 0x5b: case 0xc2:
+            case 0x5b:
                 return (op[prefix - 1] & 4) != 0;
-            case 0x5d: case 0x5f: // VMINSS/SD, VMAXSS/SD or VMINPS/VMAXPS YMM
+            case 0x5d: case 0x5f: // scalar extrema or packed single
                 if ((op[prefix - 1] & 3) >= 2) return true;
-                return (op[prefix - 1] & 4) != 0;
+                [[fallthrough]];
+            case 0xc2: // VCMPPS
+                return (op[prefix - 1] & 3) == 0 || (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2) return true; // VADDSS/VMULSS including VEX3
                 if ((op[prefix - 1] & 3) <= 1) return true; // VADDPS/PD, VMULPS/PD XMM/YMM

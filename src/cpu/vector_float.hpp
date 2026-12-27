@@ -108,6 +108,19 @@ inline Word compare_binary(Word a, Word b, unsigned opcode, uint32_t& status, un
     return less ? ~Word{} : 0;
 }
 
+inline bool packed_compare_opcode(unsigned opcode) {
+    return opcode == 0xc2 || opcode == 0x5d || opcode == 0x5f;
+}
+
+inline bool packed_compare_controls(uint32_t status) {
+    return (status & ~0xe07fu) == 0x1f80; // Masked, any rounding mode, DAZ and FTZ.
+}
+
+inline bool packed_compare_supported(unsigned immediate) {
+    const auto predicate = immediate & 31u;
+    return predicate == 0 || predicate == 1 || predicate == 2 || predicate == 4;
+}
+
 // Included after the scalar FMA helpers in vector.hpp. Commit the complete
 // YMM result and sticky flags together only after all active lanes succeed.
 // VEX.128 clears YMMH without evaluating any of its lanes.
@@ -117,11 +130,13 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
                                 bool wide = true, bool scoped = false) {
     if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
     const unsigned predicate = immediate & 31u;
-    if (opcode == 0xc2 && predicate != 1 &&
-        !(scoped && wide && (predicate == 0 || predicate == 2 || predicate == 4)))
+    if (opcode == 0xc2 && (!packed_compare_supported(predicate) || (wide && !scoped && predicate != 1)))
         return "unsupported_packed_float";
-    const bool modes = scoped && (mxcsr & 0x8040u);
-    if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_float_mxcsr";
+    // Comparisons and extrema never round. DAZ applies to the inputs.
+    const bool xmm_compare = !wide && packed_compare_opcode(opcode);
+    const bool modes = (scoped || xmm_compare) && (mxcsr & 0x8040u);
+    if (xmm_compare ? !packed_compare_controls(mxcsr) : (mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80)
+        return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;
     std::array<uint32_t, 8> result{};
     for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
