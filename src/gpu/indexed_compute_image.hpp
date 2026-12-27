@@ -317,6 +317,36 @@ inline std::vector<uint8_t> indexed_storage_linear(const IndexedComputeImage& im
     return linear;
 }
 
+// AnyPS5 TextureTiling.cpp FillTiledMipLayout, thin 64KiB, four bytes
+// per texel. Level one owns block one. Levels two through eight share
+// block zero, with the same slice XOR as the four blocks of level zero.
+inline std::vector<uint8_t> indexed_packed_cube_level(const IndexedComputeImage& image, Word level) {
+    if (level > 8 || image.volume || image.depth != 6 || !image.keys.bytes)
+        throw Error{"invalid_indexed_cube_level",0};
+    (void)indexed_storage_detail::linear_size(image);
+    indexed_storage_detail::check_keys(image);
+    if (!level) return indexed_storage_linear(image);
+    constexpr Word origin[][2] = {{0,0},{0,0},{64,0},{0,64},{32,0},{0,32},{16,0},{8,16},{0,24}};
+    const Word side = 256 >> level;
+    std::vector<uint8_t> data(6*side*side*4);
+    const auto key = image.metadata.front();
+    if (!key) return data;
+    const TiledSurface tile{image.range.address,128,128,65536};
+    size_t dst = 0;
+    for (Word face=0; face<6; ++face) {
+        const Word layer_xor = ((face&1)<<11) | ((face&2)<<9) | ((face&4)<<7);
+        const size_t base = (face*6 + (level==1))*65536;
+        for (Word y=0; y<side; ++y)
+            for (Word x=0; x<side; ++x) {
+                const auto offset = guest_surface_offset(tile,x+origin[level][0],y+origin[level][1]);
+                const size_t src = base + (offset ^ layer_xor);
+                std::memcpy(data.data()+dst,image.bytes.data()+(key==0x10 ? src & ~size_t{255} : src),4);
+                dst += 4;
+            }
+    }
+    return data;
+}
+
 // Multiple disjoint mip views retire into one journal entry. The caller
 // seeds it from the acquired backing exactly once before applying overlays.
 inline void indexed_storage_overlay(const IndexedComputeImage& image, std::span<const uint8_t> linear,
