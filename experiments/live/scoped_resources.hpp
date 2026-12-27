@@ -611,7 +611,12 @@ class Snapshotter {
     }
 
     void compute_image_input(std::span<const Word,8> d, bool writable) {
-        if (writable && (d[3]==0x909003ac || d[3]==0x90900fac) && gpu::indexed_float_sample_control(d)) {
+        if (writable && d[3]==0x90500fac && ((d[1]>>20)&511)==71) {
+            gpu::IndexedMipLayout layout;
+            try { layout = gpu::indexed_mip_layout(d); }
+            catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+            fetch(layout.address,layout.bytes,Source::color_plane);
+        } else if (writable && (d[3]==0x909003ac || d[3]==0x90900fac) && gpu::indexed_float_sample_control(d)) {
             gpu::DccCaptureRanges image;
             try { image = gpu::indexed_float_sample_ranges(d); }
             catch (const gpu::Error&) { return missing((pointer(d)<<8)&0xffffffffffffull,4); }

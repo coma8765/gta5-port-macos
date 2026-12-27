@@ -203,6 +203,53 @@ void repeated_grid_colors() {
     fails("missing_range",resolve);
 }
 
+void standard4k_half4_storage() {
+    constexpr Word width = 120, height = 68, address = base+4096;
+    constexpr Image d{address>>8,(71u<<20)|(3u<<30),((height-1)<<14)|((width-1)>>2),
+                      0x90500fac,0,0x700000,0,0};
+    check(grid_image_matches(d,{38,d,true}));
+    check(!grid_image_matches(d,{39,d,true}));
+    std::vector<uint8_t> backing(4*5*4096);
+    for (size_t i=0; i<backing.size(); ++i)
+        backing[i] = uint8_t((i*13) ^ (i>>8) ^ (i>>13));
+    const auto original = backing;
+    const std::array memory{Snapshot{address,backing}};
+    const auto view = indexed_storage_view(d,memory);
+    check(view.range.address == address && view.range.bytes == backing.size() &&
+          view.width == width && view.height == height && view.depth == 1 && view.texel_bytes == 8 &&
+          !view.volume && !view.keys.bytes && !view.dense() && view.two_dimensional());
+    auto linear = indexed_storage_linear(view);
+    check(linear.size() == width*height*8);
+    // Decode each physical 8-byte texel independently, keeping the padded
+    // right and bottom edges of the 128x80 surface byte-identical.
+    auto expected = original;
+    size_t active = 0;
+    for (size_t off=0; off<backing.size(); off+=8) {
+        const Word tile = Word(off/4096), bits = Word(off%4096);
+        const Word x = (tile%4)*32 + ((bits>>3)&1) + ((bits>>5)&6) + ((bits>>6)&8) + ((bits>>7)&16);
+        const Word y = (tile/4)*16 + ((bits>>4)&3) + ((bits>>6)&4) + ((bits>>7)&8);
+        if (x >= width || y >= height) continue;
+        check(view.offset(x,y,0) == off);
+        const auto index = (y*width+x)*8;
+        for (Word b=0; b<8; ++b) {
+            check(linear[index+b] == original[off+b]);
+            linear[index+b] ^= 0xff;
+            expected[off+b] ^= 0xff;
+        }
+        ++active;
+    }
+    check(active == width*height);
+    const auto writes = indexed_storage_results(view,linear);
+    check(writes.size() == 1 && writes[0].address == address &&
+          writes[0].bytes == expected && backing == original);
+    const std::array updated{Snapshot{address,writes[0].bytes}};
+    check(indexed_storage_linear(indexed_storage_view(d,updated)) == linear);
+    const std::array truncated{Snapshot{address,std::span(backing).first(backing.size()-1)}};
+    fails("indexed_write_extent_mismatch",[&]{ indexed_storage_view(d,truncated); });
+    linear.pop_back();
+    fails("invalid_indexed_compute_texture_result",[&]{ indexed_storage_results(view,linear); });
+}
+
 void standard_float_storage() {
     for (bool rgb11 : {false,true}) {
         const Word rows = rgb11 ? 128 : 64, stride = rgb11 ? 4 : 8;
@@ -707,6 +754,7 @@ int main() {
     direct_z16_storage();
     repeated_grid_colors();
     standard_float_storage();
+    standard4k_half4_storage();
     tiled_r16_mips(1024);
     tiled_r16_mips(2048);
     thin_r16_volume();

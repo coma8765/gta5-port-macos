@@ -29,7 +29,7 @@ inline Layout layout(const IndexedComputeImage& image) {
         return {image.two_dimensional() ? MTLTextureType2D : MTLTextureType2DArray,
                 image.layout == IndexedComputeImage::Layout::tiled_z16_array ? MTLPixelFormatR16Unorm :
                 image.layout == IndexedComputeImage::Layout::standard_rgb11 ? MTLPixelFormatR32Uint :
-                image.layout == IndexedComputeImage::Layout::standard_half4 ? MTLPixelFormatRGBA16Uint :
+                image.standard_half4() ? MTLPixelFormatRGBA16Uint :
                 image.layout == IndexedComputeImage::Layout::tiled_r16_mip ? MTLPixelFormatR16Uint :
                 image.texel_bytes == 1 ? MTLPixelFormatR8Uint : MTLPixelFormatRG16Uint,
                 MTLRegionMake2D(0,0,image.width,image.height),row,plane,bytes};

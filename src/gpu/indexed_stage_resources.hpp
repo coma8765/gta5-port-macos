@@ -5,6 +5,7 @@
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_mesh.hpp"
+#include "gpu/indexed_mip.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/shader/graphics_users.hpp"
@@ -90,9 +91,11 @@ inline IndexedStageResources resolve_indexed_stage_resources(
                 !layout->words && layout->pointer == 0xffff && layout->buffers.empty() &&
                 layout->images.empty() && layout->samplers.empty() && layout->direct_samplers.empty() &&
                 layout->direct_buffers == std::vector<Word>{8} && layout->direct_images == std::vector<Word>{0} &&
-                users.words.size() >= 12 && users.words[3] == 0x90900fac &&
+                users.words.size() >= 12 && (users.words[3] == 0x90900fac || users.words[3] == 0x90500fac) &&
                 ((users.words[1]>>20)&511) == 71 && users.words[11] == 0x4dfac &&
                 users.words[9]>>16 == 16 && derived_samplers.empty(), "invalid_indexed_vertex_layout");
+        if (users.words[3] == 0x90500fac)
+            (void)indexed_mip_layout(std::span<const Word>(users.words).first<8>());
     }
     require(!vertex || vertex_eud || derived_samplers.empty(), "unsupported_indexed_stage_abi");
     if (vertex_eud)

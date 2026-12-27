@@ -753,6 +753,15 @@ int main() try {
         save(payload,128);
         outputs.push_back(pass.resources.back());
         const auto draw_words = words.size();
+        auto commit_grids = [&](std::span<const gpu::IndexedGridProof> proofs) {
+            engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+            std::vector<gpu::Snapshot> snapshots;
+            for (const auto& r : pass.resources) snapshots.push_back({r.address,r.bytes});
+            const auto steps = gpu::CommandReducer{}.reduce_indexed({words,snapshots},base);
+            const auto verified = verify_scoped_offscreen_programs(*engine,shaders,pass,steps,owned);
+            return commit_scoped_offscreen(*engine,mappings,vm,state,pass,steps,outputs,verified,
+                descriptor,[]{return uint64_t{};},nullptr,proofs);
+        };
         auto grids = [&](uint32_t read_base, uint32_t records, uint32_t table) {
             words.resize(draw_words);
             std::vector<gpu::IndexedGridProof> proofs;
@@ -767,13 +776,7 @@ int main() try {
             };
             grid(payload,8,eud,true);
             grid(read_base,records,table,false);
-            engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
-            std::vector<gpu::Snapshot> snapshots;
-            for (const auto& r : pass.resources) snapshots.push_back({r.address,r.bytes});
-            const auto steps = gpu::CommandReducer{}.reduce_indexed({words,snapshots},base);
-            const auto verified = verify_scoped_offscreen_programs(*engine,shaders,pass,steps,owned);
-            return commit_scoped_offscreen(*engine,mappings,vm,state,pass,steps,outputs,verified,
-                descriptor,[]{return uint64_t{};},nullptr,proofs);
+            return commit_grids(proofs);
         };
         auto reject_grid = [&](uint32_t address,uint32_t count,uint32_t table = eud) {
             try { (void)grids(address,count,table); }
@@ -795,6 +798,39 @@ int main() try {
         outputs[2].bytes.front() ^= 1;
         check(grids(payload,8,eud).acquires == 2);
         unchanged();
+
+        // Register the same V# and EUD with an additional direct RW T# at s8.
+        // This Standard4KB image cannot be journaled as a 64 KiB tiled plane.
+        constexpr uint32_t h4 = h+0x300, code4 = code+0x300, target4 = dst+4096;
+        std::array<uint32_t,52> mixed_header{};
+        std::ranges::copy(header,mixed_header.begin());
+        mixed_header[16] = sizeof(mixed_header);
+        mixed_header[40] = 2;
+        mixed_header[48] = 8;
+        engine->write(h4,std::bit_cast<std::array<uint8_t,sizeof(mixed_header)>>(mixed_header));
+        engine->write(code4,std::array<uint8_t,4>{0,0,0x81,0xbf});
+        check(!shaders.create(engine->memory(),slot+128,h4,code4,owned));
+        save(h4,sizeof(mixed_header));
+        save(code4,16);
+        save(target4,4*5*4096);
+        constexpr std::array<uint32_t,8> texture{target4>>8,(71u<<20)|(3u<<30),(67u<<14)|29u,
+                                               0x90500fac,0,0x700000,0,0};
+        constexpr std::array<uint32_t,4> buffer{payload,16u<<16,8,0x5204};
+        words.resize(draw_words);
+        words.insert(words.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0,
+                     0xc0027600,0x20c,code4>>8,0,0xc0017600,0x213,16u<<1,0xc0107600,0x240});
+        words.insert(words.end(),buffer.begin(),buffer.end());
+        words.insert(words.end(),{eud,0,0,0});
+        words.insert(words.end(),texture.begin(),texture.end());
+        const std::array proofs{gpu::IndexedGridProof{words.size(),{{buffer,false,true}},{},{{38,texture,true}}}};
+        words.insert(words.end(),{0xc0031500,1,1,1,0x41});
+        outputs.push_back(pass.resources.back());
+        outputs.back().bytes[0] ^= 1;
+        outputs.back().bytes[19*4096] ^= 1; // First active texel in the partial bottom-right tile.
+        check(commit_grids(proofs).acquires == 1);
+        auto committed = pass.resources.back().bytes;
+        engine->read(target4,committed);
+        check(committed == outputs.back().bytes);
 
         // Reuse the registered programs for a 3-slot BGRA8 pass with
         // writable D32, S8 and HTILE. All nine outputs must retire together.

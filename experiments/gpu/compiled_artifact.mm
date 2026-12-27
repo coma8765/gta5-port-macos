@@ -3309,6 +3309,11 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
     if (indexed_mip_control(d[3])) {
         const auto layout = indexed_mip_layout(d);
         const auto raw = resource_range(layout.address,layout.bytes,memory);
+        if (layout.format == IndexedMipFormat::rgba16_float) {
+            const auto bytes = indexed_mip_level(layout,raw,0);
+            return sampled(MTLPixelFormatRGBA16Float,layout.width,layout.height,1,
+                           layout.width*8,bytes.size(),bytes);
+        }
         const bool bgra = layout.format == IndexedMipFormat::bgra8_unorm ||
                           layout.format == IndexedMipFormat::bgra8_srgb;
         if (!bgra && !device.supportsBCTextureCompression) fail("unsupported_indexed_bc_device");

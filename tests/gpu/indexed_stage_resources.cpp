@@ -84,8 +84,13 @@ void reject(const CompiledModule& module, const IndexedDrawStep& draw, std::span
     throw std::runtime_error("accepted invalid indexed stage resources");
 }
 
-void procedural_vertex() {
+void procedural_vertex(bool small) {
     Words users{0x410000,71u<<20,0,0x90900fac,0,0x700000,0,0,0,high,3,0x4dfac};
+    if (small) {
+        users[1] |= 3u<<30;
+        users[2] = 0x10c01d;
+        users[3] = 0x90500fac;
+    }
     auto draw = draw_for(users,true);
     auto m = module_for(users,1,true);
     m.bindings[0].guest_descriptor = {0,high,3,0};
@@ -105,7 +110,7 @@ void procedural_vertex() {
     const std::array memory{Snapshot{base,bytes}};
     const auto resources = resolve_indexed_stage_resources(m,draw,memory,&layout);
     check(resources.buffers.size()==1 && resources.buffers[0].bytes.size()==48 &&
-          resources.images.size()==1 && resources.images[0][3]==0x90900fac &&
+          resources.images.size()==1 && resources.images[0][3]==users[3] &&
           resources.samplers.empty() && resources.eud.empty());
     auto bad = layout;
     bad.direct_buffers = {12};
@@ -1260,7 +1265,8 @@ void extended_sampling() {
 
 int main() {
     storage();
-    procedural_vertex();
+    procedural_vertex(false);
+    procedural_vertex(true);
     direct_vertex_fetch();
     direct_pixel_fetch();
     wide_mesh_fragment();

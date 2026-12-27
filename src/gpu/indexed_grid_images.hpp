@@ -31,6 +31,8 @@ inline bool grid_image_matches(std::array<Word,8> raw, const IndexedGridImage& v
     // The Standard64KB storage program packs RGB11 into X and half4
     // into four uint channels. Only RGB11 expands RGB1 to RGBA.
     const Word format = (raw[1]>>20)&511;
+    if (view.storage && format==71 && (raw[3]>>20)==0x905 &&
+        (view.binding!=38 || raw[3]!=0x90500fac)) return false;
     if (view.storage && (format==36 || format==71) && (raw[3]>>20)==0x909) {
         if (view.binding!=38 || raw[3]!=(format==36 ? 0x909003acu : 0x90900facu)) return false;
         raw[3] = 0x90900fac;

@@ -132,6 +132,55 @@ void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word
     throw std::runtime_error("truncated compressed view accepted");
 }
 
+void rectangular_half4() {
+    constexpr Word width = 120, height = 68;
+    constexpr Address base = address + 4096; // Preserve Standard4KB base bits.
+    auto d = descriptor(width,height,1,base);
+    d[1] ^= (181u^71u)<<20;
+    d[3] = 0x90500fac;
+    const auto layout = indexed_mip_layout(d);
+    check(layout.format == IndexedMipFormat::rgba16_float && layout.address == base &&
+          layout.width == width && layout.height == height && layout.tile_mode == 5 &&
+          layout.levels == 1 && layout.bytes == 4*5*4096);
+
+    // Each padded 32x16 tile holds 512 half4 texels. Encode the physical
+    // texel index and distinct component bytes so no two texels compare equal.
+    std::vector<uint8_t> raw(layout.bytes);
+    for (size_t off=0; off<raw.size(); off+=8)
+        for (size_t b=0; b<8; ++b)
+            raw[off+b] = uint8_t(((off/8) >> (8*(b%2))) + b*29);
+    const auto linear = indexed_mip_level(layout,raw,0);
+    check(linear.size() == width*height*8);
+    constexpr Word xbits[]{3,6,7,9,11}, ybits[]{4,5,8,10};
+    for (Word y=0; y<height; ++y) for (Word x=0; x<width; ++x) {
+        size_t offset = (y/16*4+x/32)*4096;
+        for (Word bit=0; bit<5; ++bit) offset += ((x>>bit)&1u)<<xbits[bit];
+        for (Word bit=0; bit<4; ++bit) offset += ((y>>bit)&1u)<<ybits[bit];
+        check(offset+8 <= raw.size() && !std::memcmp(linear.data()+(y*width+x)*8,raw.data()+offset,8));
+    }
+    auto invalid = [&](auto f, std::string_view reason) {
+        try { f(); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("accepted invalid half4 view");
+    };
+    for (auto control : {0x90500f2eu,0x90900facu,0x90510facu}) {
+        auto bad = d;
+        bad[3] = control;
+        invalid([&]{ indexed_mip_layout(bad); },"unsupported_indexed_mip");
+    }
+    auto bad = d;
+    bad[5] |= 0x10;
+    invalid([&]{ indexed_mip_layout(bad); },"unsupported_indexed_mip");
+    bad[3] = 0x90510fac;
+    invalid([&]{ indexed_mip_layout(bad); },"unsupported_indexed_mip");
+    bad = d;
+    bad[0] += 1;
+    invalid([&]{ indexed_mip_layout(bad); },"invalid_indexed_mip_base");
+    invalid([&]{ indexed_mip_level(layout,raw,1); },"invalid_indexed_mip_level");
+    raw.pop_back();
+    invalid([&]{ indexed_mip_level(layout,raw,0); },"invalid_indexed_mip_level");
+}
+
 void rectangular_bgra_srgb() {
     auto make = [](Word width,Word height) {
         auto d = descriptor(width,height,1);
@@ -250,6 +299,7 @@ void bgra_srgb() {
 }
 
 int main() {
+    rectangular_half4();
     rectangular_bgra_srgb();
     bgra_srgb();
     constexpr size_t single[]{0};

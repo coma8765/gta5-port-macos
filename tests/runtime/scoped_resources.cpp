@@ -2060,6 +2060,18 @@ int main() try {
         observe_dense(direct_registry,15,true);
         observe_dense(direct_registry,16,true);
         observe_r16(direct_registry,true);
+        // Capture the padded output before any pixel stage samples it.
+        constexpr auto half_base = chain+4096;
+        constexpr size_t half_size = 4*5*4096;
+        write(half_base+half_size-1,uint8_t{0x53});
+        second = make({0xc0027602,0x20c,pc>>8,0,0xc0017602,0x213,16u<<1,
+                       0xc0027602,0x244,eud,0,0xc0087602,0x248,
+                       half_base>>8,0xc4700000,0x10c01d,0x90500fac,0,0x700000,0,0,
+                       0xc0031502,1,1,1,0x41});
+        auto padded = capture_resources(*engine,mappings,second,direct_registry);
+        auto plane = std::ranges::find(second.resources,half_base,&gpu::Resource::address);
+        check(padded.missing.empty() && padded.overflow.empty() && plane!=second.resources.end() &&
+              plane->bytes.size()==half_size && plane->bytes.back()==0x53);
     }
     std::array<uint8_t, 8> actual{};
     engine->read(label, actual);

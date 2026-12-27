@@ -11,7 +11,7 @@ namespace ps5::gpu {
 // host texture formats supply channel and sRGB interpretation.
 enum class IndexedMipFormat {
     bgra8_unorm, bc5_unorm, bc7_srgb, bc1_srgb, bc3_srgb,
-    bgra8_srgb, bc1_unorm, bc6h_ufloat
+    bgra8_srgb, bc1_unorm, bc6h_ufloat, rgba16_float
 };
 
 struct IndexedMipLayout {
@@ -40,6 +40,8 @@ struct View {
     IndexedMipFormat format;
     Word guest, selectors, stride;
     bool matches(Word width, Word height, Word levels, Word mode) const {
+        if (format == IndexedMipFormat::rgba16_float)
+            return mode == 5 && levels == 1 && width && height && width <= 4096 && height <= 4096;
         if (!std::has_single_bit(width) || !std::has_single_bit(height) ||
             std::max(width,height) > 4096) return false;
         if (width != height && (mode != 9 || format != IndexedMipFormat::bgra8_srgb)) return false;
@@ -56,6 +58,7 @@ struct View {
     }
 };
 inline constexpr View views[] = {
+    {IndexedMipFormat::rgba16_float,71,0xfac,8},
     {IndexedMipFormat::bgra8_unorm,56,0xf2e,4},
     {IndexedMipFormat::bgra8_srgb,130,0xf2e,4},
     {IndexedMipFormat::bc1_unorm,169,0xfac,8},
@@ -82,8 +85,11 @@ struct Geometry {
         const Word block = mode == 1 ? 8 : mode == 5 ? 32 : 128;
         width = stride == 16 ? block/2 : block;
         height = stride == 4 ? block : block/2;
-        const Word columns = stride == 4 ? w : std::max(1u,w/4);
-        const Word rows = stride == 4 ? h : std::max(1u,h/4);
+        // RGBA16F uses the same eight-byte addressing as a BC1 block,
+        // but each element covers a single texel.
+        const bool texels = stride == 4 || view.format == IndexedMipFormat::rgba16_float;
+        const Word columns = texels ? w : std::max(1u,w/4);
+        const Word rows = texels ? h : std::max(1u,h/4);
         Word tail = 0;
         while (tail < levels && (mode == 1 || levels == 1 ||
                (columns>>tail) > width/2 || (rows>>tail) > height))
@@ -103,9 +109,8 @@ struct Geometry {
         for (Word i=tail; i-- > 0;) {
             const Word x = std::max(1u,columns>>i), y = std::max(1u,rows>>i);
             mip[i] = {bytes,x,y,0,0};
-            // All admitted dimensions are powers of two, so max is the
-            // independently tile-aligned pitch and height for each level.
-            bytes += size_t(std::max(x,width))*std::max(y,height)*stride;
+            const auto tiles = size_t((x+width-1)/width)*((y+height-1)/height);
+            bytes += tiles*width*height*stride;
         }
     }
 };
@@ -168,7 +173,7 @@ inline std::vector<uint8_t> indexed_mip_level(const IndexedMipLayout& layout,
         if (layout.bytes != g.bytes || raw.size() != g.bytes) break;
         const auto [start,columns,rows,x0,y0] = g.mip[level];
         std::vector<uint8_t> linear(size_t(columns)*rows*g.stride);
-        const Word pitch = std::max(1u,columns/g.width);
+        const Word pitch = (columns+g.width-1)/g.width;
         for (Word y=0; y<rows; ++y) for (Word x=0; x<columns; ++x) {
             const auto tile = (y/g.height)*pitch + x/g.width;
             const Word tx = x0 + x%g.width, ty = y0 + y%g.height;

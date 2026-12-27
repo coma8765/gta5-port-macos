@@ -261,7 +261,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     size_t proof_index = 0;
     gpu::IndexedGridHazards hazards;
     std::vector<gpu::BufferRange> eud_inputs, specialized_inputs;
-    std::set<Address> compute_images, compute_buffers, tiled_colors, tiled_keys;
+    std::set<Address> compute_images, small_tiles, compute_buffers, tiled_colors, tiled_keys;
     const auto current_fill = chained || scanout ? std::nullopt :
         gpu::indexed_batch_fill(reduced.segments.front().queue,previous_fill);
     bool pending = false, pending_compute = false, drawn = false;
@@ -494,6 +494,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                     }
                     if (view.dense())
                         single_mapping.insert(view.range.address);
+                    else if (view.layout == gpu::IndexedComputeImage::Layout::standard_half4_4kb)
+                        small_tiles.insert(view.range.address);
                     else compute_images.insert(view.range.address);
                 }
                 if (buffers.eud.bytes) eud_inputs.push_back(buffers.eud);
@@ -642,6 +644,18 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             require(std::ranges::equal(original,write.bytes));
         const auto plane = it->second.geometry;
         outputs.erase(it);
+        if (small_tiles.contains(write.address)) {
+            // The verified 4 KiB tiled image must fit a single mapping.
+            // Charge the entire padded backing to the compute journal.
+            require(plane == Plane::none && !(write.address%4096) && !(write.bytes.size()%4096) &&
+                    !single_mapping.contains(write.address) && !compute_images.contains(write.address) &&
+                    !compute_buffers.contains(write.address) && !tiled_colors.contains(write.address) &&
+                    !tiled_keys.contains(write.address) && !rgba16_keys.contains(write.address) &&
+                    !mip_arrays.contains(write.address) && !mip_keys.contains(write.address) &&
+                    !(presenting && (write.address == display_address || write.address == display_mask.address)));
+            journal.stage_compute_buffer(write.address,write.bytes);
+            continue;
+        }
         if (presenting && write.address == display_address) {
             journal.stage_attachment(write.address,write.bytes);
             continue;

@@ -22,7 +22,8 @@ struct IndexedComputeImage {
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
     enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d, linear_rg16_2d,
-                        tiled_r16_volume, tiled_r16_mip, standard_rgb11, standard_half4, tiled_z16_array };
+                        tiled_r16_volume, tiled_r16_mip, standard_rgb11, standard_half4, tiled_z16_array,
+                        standard_half4_4kb };
     Layout layout{};
     Word level{};
 
@@ -30,8 +31,11 @@ struct IndexedComputeImage {
         return layout == Layout::linear_rg16_array || layout == Layout::linear_r8_2d ||
                layout == Layout::linear_rg16_2d;
     }
+    bool standard_half4() const {
+        return layout == Layout::standard_half4 || layout == Layout::standard_half4_4kb;
+    }
     bool two_dimensional() const {
-        return layout == Layout::standard_rgb11 || layout == Layout::standard_half4 ||
+        return layout == Layout::standard_rgb11 || standard_half4() ||
                layout == Layout::tiled_r16_mip || layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d ||
                layout == Layout::linear_rg16_2d;
     }
@@ -47,11 +51,16 @@ struct IndexedComputeImage {
             if (layout == Layout::tiled_r16_mip)
                 return IndexedR16Mip{range.address,range.bytes,width,height,level}.offset(x,y);
             // TextureDetile.comp standardOffset and standard64Extra use
-            // thin 128x128 or 128x64 blocks, without the R_X pipe XOR.
+            // thin standard blocks without the R_X pipe XOR.
             if (layout == Layout::standard_rgb11) return standard_texel_offset<128>(width,x,y);
-            if (layout == Layout::standard_half4)
-                return (size_t(y/64)*((width+127)/128)+x/128)*65536 +
-                       indexed_mip_detail::bc1_offset(x%128,y%64);
+            if (standard_half4()) {
+                // The eight-byte standard equation addresses 32x16 texels
+                // per 4 KiB block, or 128x64 per 64 KiB block.
+                const Word w = layout == Layout::standard_half4_4kb ? 32 : 128;
+                const Word h = w/2;
+                const size_t block = size_t(y/h)*((width+w-1)/w)+x/w;
+                return block*w*h*8 + indexed_mip_detail::bc1_offset(x%w,y%h);
+            }
             if (dense()) return (size_t(y)*width+x)*texel_bytes;
             return guest_surface_offset({range.address,width,height,range.bytes},x,y);
         }
@@ -117,6 +126,12 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
         image = {{v.address,v.bytes},{},v.width,v.height,1,2,false};
         image.layout = IndexedComputeImage::Layout::tiled_r16_mip;
         image.level = v.level;
+    } else if (d[3] == 0x90500fac) {
+        const auto v = indexed_mip_layout(d);
+        if (v.format != IndexedMipFormat::rgba16_float || v.tile_mode != 5 || v.levels != 1)
+            throw Error{"unsupported_indexed_half4_storage",0};
+        image = {{v.address,v.bytes},{},v.width,v.height,1,8,false};
+        image.layout = IndexedComputeImage::Layout::standard_half4_4kb;
     } else if (d[3] == 0x90900fac) {
         auto raw = d;
         const bool rgb11 = ((d[1]>>20)&511)==36;
@@ -198,7 +213,7 @@ inline size_t linear_size(const IndexedComputeImage& image) {
            image.texel_bytes == 4 && image.range.bytes == image.depth*6*65536)
         : (image.volume ? image.texel_bytes == 2 :
            image.depth == 1 && (image.texel_bytes == 1 || image.texel_bytes == 4 ||
-               (image.layout == Layout::standard_half4 && image.texel_bytes == 8) ||
+               (image.standard_half4() && image.texel_bytes == 8) ||
                ((image.layout == Layout::tiled_r16_mip || image.layout == Layout::tiled_z16_array) &&
                 image.texel_bytes == 2)));
     if (!supported || !image.width || image.width > limit || !image.height || image.height > limit ||
@@ -220,6 +235,12 @@ inline size_t linear_size(const IndexedComputeImage& image) {
         if (image.volume || image.depth != 1 || image.texel_bytes != 2 || image.keys.bytes ||
             image.keys.address || v.width != image.width || v.height != image.height ||
             v.bytes != image.range.bytes)
+            throw Error{"invalid_indexed_compute_texture_extent",0};
+    } else if (image.layout == Layout::standard_half4_4kb) {
+        const size_t padded = size_t((image.width+31)/32)*((image.height+15)/16)*4096;
+        if (image.volume || image.depth != 1 || image.texel_bytes != 8 || image.keys.bytes ||
+            image.keys.address || image.range.address%4096 || image.range.bytes != padded ||
+            image.width > 4096 || image.height > 4096)
             throw Error{"invalid_indexed_compute_texture_extent",0};
     } else if (image.layout == Layout::standard_rgb11 || image.layout == Layout::standard_half4) {
         const bool rgb11 = image.layout == Layout::standard_rgb11;
