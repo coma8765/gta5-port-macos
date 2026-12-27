@@ -7,6 +7,7 @@
 #include "indexed_texture_lease.hpp"
 #include "indexed_library_cache.hpp"
 #include "indexed_compute_texture.hpp"
+#include "gpu/indexed_compute_image.hpp"
 #include "gpu/indexed_grid_proof.hpp"
 #include "scoped_mip.hpp"
 #include "gpu/indexed_raster.hpp"
@@ -3169,6 +3170,11 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     return t;
 }
 
+// AnyPS5 exposes cube faces to the translated shader as Image2DArray.
+bool indexed_array_view(Word control) {
+    return control >> 28 == 13 || control == 0xb0100f2e || control == 0xb1b803ac;
+}
+
 // Registered Standard64KB BGRA sRGB views use the same verified tail
 // layout as the scoped capture path. All levels are supplied by the guest.
 id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8>& d,
@@ -3204,7 +3210,7 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
     }
     auto sampled = [&](MTLPixelFormat format, Word width, Word height, Word layers,
                        size_t row, size_t slice, std::span<const uint8_t> bytes) {
-        const bool array = d[3] >> 28 == 13 || d[3] == 0xb0100f2e;
+        const bool array = indexed_array_view(d[3]);
         if (!layers || layers > 2048 || bytes.size() != slice*layers) fail("indexed_texture_shape");
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                              width:width height:height mipmapped:NO];
@@ -3221,6 +3227,15 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                 withBytes:bytes.data()+slice*layer bytesPerRow:row bytesPerImage:slice];
         return texture;
     };
+    if (d[3] == 0xb1b803ac) {
+        // Only mip zero is selected. The backing includes the other
+        // levels, so detile all faces with the verified native slice pitch.
+        const auto view = indexed_packed_cube(d,memory);
+        const auto linear = indexed_storage_linear(view);
+        const size_t row = size_t(view.width)*view.texel_bytes;
+        return sampled(MTLPixelFormatRG11B10Float,view.width,view.height,view.depth,
+                       row,row*view.height,linear);
+    }
     if (d[3] == 0xb0100f2e) {
         const auto layout = indexed_unit_bgra_cube(d);
         const auto data = resource_range(layout.address,layout.bytes,memory);
@@ -3454,7 +3469,7 @@ void bind_indexed_descriptors(id<MTLDevice> device, id<MTLRenderCommandEncoder> 
         auto& texture = cache[d];
         if (!texture) texture = indexed_sampled_uma(device,d,memory,mipmapped);
         if (!texture || (texture.pixelFormat == MTLPixelFormatR8Uint) != stage.unsigned_textures[i] ||
-            (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13 || d[3]==0xb0100f2e))
+            (texture.textureType == MTLTextureType2DArray) != indexed_array_view(d[3]))
             fail("indexed_texture_shape");
         textures.push_back(texture);
         for (size_t j=0; j<stage.resources.samplers.size(); ++j) {
