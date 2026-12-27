@@ -10,7 +10,7 @@ live, fixture = sys.argv[1:]
 
 def launch(root, iterations, *options):
     subprocess.run([fixture, root, str(iterations), *options], check=True)
-    result = subprocess.run([live, root, "--execute-session", "--unicorn"],
+    result = subprocess.run([live, root, "--execute-session"],
                             capture_output=True, text=True, timeout=80)
     if '"reason":"backend_unqualified"' in result.stdout:
         print(result.stderr[-2000:], file=sys.stderr)
