@@ -1,8 +1,11 @@
 #include "runtime/service_index.hpp"
+#include "runtime/callback_stack.hpp"
 #ifdef PS5_ARM_OUTER_CLOCK
 #include "runtime/outer_clock.hpp"
 #endif
 #include "runtime/session.hpp"
+#include "services/guest_clock.hpp"
+#include <thread>
 #include "runtime/generated_startup.hpp"
 #include "services/init_env.hpp"
 
@@ -150,6 +153,7 @@ Event Session::run_entry(std::span<const Trap> allowed, const PreparedStartup& s
 Event Session::finish_exit(Event event, const AtexitSite& site, std::stop_token cancel) {
     const auto sp = event.exit.state.rsp, fs = event.exit.state.fs;
     auto landing = std::bit_cast<std::array<uint8_t, 8>>(site.landing);
+    CallbackStack callbacks;
     while (handlers.size()) {
         // A stop can arrive after the last CPU run, before the next frame exists.
         if (cancel.stop_requested()) {
@@ -167,11 +171,15 @@ Event Session::finish_exit(Event event, const AtexitSite& site, std::stop_token 
         if (callback == site.landing || sp < 8 || sp % 16 ||
             engine.memory().write(sp - 8, landing) != cpu::CopyResult::ok)
             throw std::runtime_error("invalid_exit_frame");
-        runnable.front() = cpu::create_constructor(engine, {callback, sp - 8, fs});
+        const auto child = cpu::create_constructor(engine, {callback, sp - 8, fs});
+        replace_thread(event.thread, child);
+        callbacks.push({callback, sp, fs, site.landing});
         event = dispatch({}, site.landing);
         if (event.exit.reason != cpu::Reason::stopped) return event;
         const auto& after = event.exit.state;
-        if (after.rip != site.landing || after.rsp != sp || after.fs != fs)
+        if (event.thread != child || !callbacks.finish(after, [&](const auto& frame) {
+                return after.rip == frame.caller;
+            }))
             throw std::runtime_error("invalid_callback_return");
         ++completed_callbacks;
     }
@@ -202,12 +210,87 @@ void Session::enqueue(unsigned thread) {
 }
 
 void Session::retire(unsigned thread) {
+    suspend(thread);
+    cpu::release_guest_host(engine, thread);
+}
+
+void Session::replace_thread(unsigned from, unsigned to) {
+    retire(from);
+    enqueue(to);
+}
+
+void Session::suspend(unsigned thread) {
     auto it = std::find(runnable.begin(), runnable.end(), thread);
     if (it == runnable.end()) throw std::invalid_argument("unknown_thread");
     if (it < runnable.begin() + next) --next;
     runnable.erase(it);
-    cpu::release_guest_host(engine, thread);
     if (next == runnable.size()) next = 0;
+}
+
+std::span<const unsigned> ThreadWaits::runnable_threads() const { return session.runnable; }
+
+ThreadWaits::Pending ThreadWaits::resume_front() {
+    auto pending = std::move(waiting.front());
+    waiting.pop_front();
+    session.enqueue(pending.event.thread);
+    return pending;
+}
+
+// AnyPS5 7251c7a8 libkernel/Time/Time.cpp:534. Resume the saved
+// service after the interval so the live binding and return are rechecked.
+bool ThreadWaits::delay(const Event& event, uint64_t caller, uint32_t micros) {
+    if (!micros || saved_caller) return false;
+    session.retire(event.thread);
+    timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
+    return true;
+}
+Event ThreadWaits::next(std::span<const Trap> traps) {
+    for (;;) {
+        if (session.cancelled()) throw std::runtime_error("cancelled");
+        if (timers.empty()) break;
+        const auto now = Clock::now();
+        if (now >= session.current_deadline()) throw std::runtime_error("deadline");
+        const auto first = timers.begin();
+        if (first->first <= services::GuestClock::steady_at(now)) {
+            auto pending = std::move(first->second);
+            timers.erase(first);
+            session.enqueue(pending.event.thread);
+            saved_caller = pending.caller;
+            return std::move(pending.event);
+        }
+        if (retries || session.has_runnable()) break;
+        // Timers use guest time. Cancellation polling and execution limits
+        // stay on the host clock, including when every worker is asleep.
+        const auto wake = services::GuestClock::host_deadline(first->first);
+        std::this_thread::sleep_until(std::min({wake, session.current_deadline(),
+                                                now + std::chrono::milliseconds(10)}));
+    }
+    saved_caller.reset();
+    if (!retries) {
+        if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
+        return session.dispatch(traps);
+    }
+    --retries;
+    auto pending = resume_front();
+    saved_caller = pending.caller;
+    return std::move(pending.event);
+}
+void ThreadWaits::park(const Event& e, uint64_t caller) {
+    session.retire(e.thread);
+    waiting.push_back({e, caller});
+}
+// An unsignalled wait cannot progress on an unrelated service.
+// After notification, normal retries still revalidate the saved return,
+// guest tokens and mutex ownership before resuming the thread.
+void ThreadWaits::sleep_until_ready(const Event& e, uint64_t caller,
+                                    std::optional<Clock::time_point> deadline) {
+    session.retire(e.thread);
+    if (deadline) timers.emplace(*deadline, Pending{e, caller});
+    else sleeping.push_back({e, caller});
+}
+void ThreadWaits::sleep_on_queue(const Event& e, uint64_t caller) {
+    session.retire(e.thread);
+    queue_waits.push_back({e, caller});
 }
 
 Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
@@ -220,12 +303,13 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
     if (runnable.empty()) throw std::logic_error("no_runnable_threads");
     for (;;) {
         auto thread = runnable[next];
-        if (elapsed == max_ticks || deadline_expired()) {
+        const bool stopped = cancelled();
+        if (stopped || elapsed == max_ticks || deadline_expired()) {
             engine.cancel();
             // Before the first run only the proposed thread is known. After a
             // yield, attribute exhaustion to the context that actually ran.
             return {previous.value_or(thread), {Reason::cancelled, last_state,
-                    elapsed == max_ticks ? "dispatch_limit" : "deadline"}};
+                    stopped ? "cancelled" : elapsed == max_ticks ? "dispatch_limit" : "deadline"}};
         }
         ++elapsed;
         if (previous && *previous != thread) ++changes;

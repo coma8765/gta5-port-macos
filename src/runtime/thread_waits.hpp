@@ -1,0 +1,105 @@
+#pragma once
+#include "ps5/cpu.hpp"
+#include <span>
+#include <chrono>
+#include <deque>
+#include <map>
+#include <optional>
+#include <set>
+#include <stdexcept>
+
+namespace ps5::runtime {
+struct Trap {
+    uint64_t pc, resume_pc;
+};
+
+struct Event {
+    unsigned thread;
+    cpu::Exit exit;
+};
+
+class Session;
+// A stopped import belongs to exactly one session. Serialized handoffs
+// resume it directly, cooperative waits retry it after notification.
+class ThreadWaits {
+    friend class Session;
+    struct Pending { Event event; uint64_t caller; };
+    Session& session;
+    std::deque<Pending> waiting, sleeping, queue_waits;
+    using Clock = std::chrono::steady_clock;
+    std::multimap<Clock::time_point, Pending> timers;
+    // A directed handoff can only be completed by the selected child.
+    std::optional<unsigned> handoff_child;
+    size_t retries{};
+    std::optional<uint64_t> saved_caller;
+    explicit ThreadWaits(Session& owner) : session(owner) {}
+    bool owns_parent(unsigned thread) const {
+        return handoff_child && !waiting.empty() && waiting.front().event.thread == thread;
+    }
+    Pending resume_front();
+    std::span<const unsigned> runnable_threads() const;
+public:
+    ThreadWaits(const ThreadWaits&) = delete;
+    ThreadWaits& operator=(const ThreadWaits&) = delete;
+
+    template<class A> void checkpoint(A& ar, std::set<unsigned>& active, auto fs) {
+        ar(waiting, sleeping, queue_waits, timers, retries, saved_caller);
+        if (retries > waiting.size()) throw std::runtime_error("checkpoint_wait_count");
+
+        // Each unfinished worker is runnable or owns one pending import.
+        for (auto id : runnable_threads())
+            if (!active.erase(id)) throw std::runtime_error("checkpoint_runnable_thread");
+        auto validate_pending = [&](const Pending& p) {
+            const auto& e = p.event;
+            if (!active.erase(e.thread) || fs(e.thread) != e.exit.state.fs ||
+                e.exit.reason != cpu::Reason::service || e.exit.detail != "int3" ||
+                e.exit.state.rip != e.exit.trap_pc + 1)
+                throw std::runtime_error("checkpoint_pending_import");
+        };
+        for (const auto* queue : {&waiting, &sleeping, &queue_waits})
+            for (const auto& p : *queue) validate_pending(p);
+        for (const auto& [when, p] : timers) validate_pending(p);
+        if (!active.empty()) throw std::runtime_error("checkpoint_missing_thread");
+    }
+
+    bool delay(const Event&, uint64_t caller, uint32_t micros);
+    Event next(std::span<const Trap>);
+    void park(const Event&, uint64_t caller);
+    void sleep_until_ready(const Event&, uint64_t caller, std::optional<Clock::time_point> deadline = {});
+    void sleep_on_queue(const Event&, uint64_t caller);
+    void validate(uint64_t caller) const {
+        if (saved_caller && caller != *saved_caller) throw std::runtime_error("changed_scoped_return");
+    }
+    template<class Ready> void notify_sleepers(Ready ready) {
+        for (auto it = timers.begin(); it != timers.end();) {
+            if (!ready(it->second.event.exit.state.fs)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(it->second));
+            it = timers.erase(it);
+        }
+        for (auto it = sleeping.begin(); it != sleeping.end();) {
+            if (!ready(it->event.exit.state.fs)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(*it));
+            it = sleeping.erase(it);
+        }
+    }
+    void notify_queues(const auto& queues) {
+        if (queues.has_timed_waits())
+            notify_sleepers([&](uint64_t fs) { return queues.timed_ready(fs); });
+        for (auto it = queue_waits.begin(); it != queue_waits.end();) {
+            if (!queues.can_resume(it->event.exit.state.rdi)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(*it));
+            it = queue_waits.erase(it);
+        }
+    }
+    void wake() { if (!handoff_child) retries = waiting.size(); }
+};
+}

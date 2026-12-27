@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/post_join.hpp"
+#include "runtime/thread_waits.hpp"
 #include "runtime/bounded.hpp"
 #include "gpu/capture.hpp"
 #include "gpu/submission.hpp"
@@ -32,6 +33,7 @@
 #include "services/ngs2.hpp"
 #include "services/atexit.hpp"
 
+#include <atomic>
 #include <functional>
 #include <utility>
 #include <optional>
@@ -93,19 +95,12 @@ struct PausedRegisterCapture {
     void append(gpu::SubmissionCapture&, DrawInputRecording*) const;
 };
 
-struct Trap {
-    uint64_t pc, resume_pc;
-};
-
-struct Event {
-    unsigned thread;
-    cpu::Exit exit;
-};
-
 // The owner supplies the mapped engine and runnable contexts. Dispatch rotates
 // through them until a validated service, stop, fault or cancellation.
 class Session {
     cpu::Engine& engine;
+    const std::atomic_bool* interrupted{};
+    bool cancelled() const { return interrupted && interrupted->load(); }
     std::vector<unsigned> runnable;
     uint64_t quantum;
     uint64_t scoped_slice_sequence{}; // Diagnostic only. Never checkpointed.
@@ -198,12 +193,12 @@ class Session {
     services::Counter counter;
     services::SystemStatus system_status;
     services::ThreadPad thread_pad;
-    struct WaitingParent {
-        unsigned thread;
-        cpu::Registers state;
-        uint64_t return_pc;
-    };
-    std::optional<WaitingParent> waiting_parent;
+    friend class ThreadWaits;
+    void suspend(unsigned thread);
+    void replace_thread(unsigned from, unsigned to);
+    bool launching() const { return !joined_worker && waits.handoff_child.has_value(); }
+    void handoff(const Event&, uint64_t caller, unsigned child);
+    Event resume_parent(const Event&, bool finished);
     struct Worker {
         unsigned thread;
         cpu::Registers state;
@@ -215,7 +210,6 @@ class Session {
     static constexpr uint64_t worker_stack_offset = 0x2000;
     static constexpr uint64_t worker_stack_top = worker_stack_offset + 0x40000;
     size_t parked_count{};
-    std::optional<WaitingParent> joining;
     Worker* joined_worker{};
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
@@ -232,18 +226,21 @@ class Session {
     Event run_init_env(std::span<const Trap>);
 
 public:
+    ThreadWaits waits{*this};
+    // The launch owns this flag through the last dispatch. Never archive it.
+    void bind_cancellation(const std::atomic_bool& stop) { interrupted = &stop; }
     void enable_scoped_slice_trace() { scoped_slice_sequence = 1; }
 
-    // Only the dispatcher is active under --execute-scoped. Its providers
-    // belong to the caller. The host watchdog is fresh on every invocation.
-    template<class A> std::span<const unsigned> checkpoint_scoped_dispatch(A& ar) {
+    // Serialized pad contexts have no archive representation. A restored
+    // scheduler always uses the new launch's deadline and cancellation.
+    template<class A> void checkpoint_dispatch(A& ar) {
+        if (parked_count || waits.handoff_child) throw std::runtime_error("checkpoint_active_thread_pad");
         auto saved_quantum = quantum;
         auto saved_limit = max_ticks;
         ar(saved_quantum, saved_limit, runnable, next, previous, last_state, changes, elapsed);
         if (saved_quantum != quantum || saved_limit != max_ticks || elapsed > max_ticks ||
             (runnable.empty() ? next != 0 : next >= runnable.size()) || fast_service_ret)
             throw std::runtime_error("checkpoint_dispatch_state");
-        return runnable;
     }
 
     Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
