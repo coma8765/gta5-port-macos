@@ -223,7 +223,9 @@ def verified_ret(slot, options, refusal, remaining):
 
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
-         warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False):
+         warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False, mixed_slot=False):
+    if mixed_slot and offsets is None:
+        raise ValueError('mixed slot requires graph offsets')
     # Plan the exact public entries once. A single observed interior PC
     # enables every interior boundary for cold resumes after budget cuts.
     entrypoints, split_blocks = {}, set()
@@ -289,7 +291,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
-                                          lazy_flags=lazy_flags, edge_accounting=edge_accounting)
+                                          lazy_flags=lazy_flags, edge_accounting=edge_accounting,
+                                          mixed_slot=mixed_slot)
     for pc, seq in blocks.items():
         last = seq[-1][0]
         end = last.address + last.size
@@ -409,6 +412,8 @@ def main():
                      help='defer integer flags across graph edges to a full overwrite')
     cli.add_argument('--graph-edge-accounting', action='store_true',
                      help='use static graph distances for instruction and block accounting')
+    cli.add_argument('--graph-mixed-slot', action='store_true',
+                     help='forward checked 4, 8 and 16-byte moves in one XMM slot (requires --graph-offsets)')
     cli.add_argument('--graph-prefix-study', type=int, metavar='N',
                      help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
     cli.add_argument('--graph-prefix-replay', type=Path, action='append', default=[], metavar='TRACE',
@@ -433,6 +438,8 @@ def main():
         cli.error('--graph-edge-accounting requires --graph-trace')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
+    if args.graph_mixed_slot and not args.graph_offsets:
+        cli.error('--graph-mixed-slot requires --graph-offsets')
     if args.graph_stack_ranges and not args.graph_trace:
         cli.error('--graph-stack-ranges requires --graph-trace')
     if args.graph_prefix_study is not None:
@@ -517,7 +524,8 @@ def main():
     with args.output.open('x') as f:
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
-                         lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting):
+                         lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
+                         mixed_slot=args.graph_mixed_slot):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

@@ -20,7 +20,9 @@ def fixed_read(i):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False):
+         edge_accounting=False, mixed_slot=False):
+    if mixed_slot and offsets is None:
+        raise ValueError('mixed slot requires graph offsets')
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -51,7 +53,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
             import graph_scalar
-            scalar = graph_scalar.plan(graph, blocks, offsets)
+            scalar = graph_scalar.plan(graph, blocks, offsets, mixed_slot=mixed_slot)
     for key, expr in probes:
         yield f'  const auto entry{key[-1]} = m.r[{key[-1]}];'
         yield f'  auto* const {key} = admit ? {expr} : nullptr;'
@@ -73,7 +75,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             yield from plan_flags.declarations()
     yield '  uint16_t loaded = 0;'
     if scalar and scalar.reg is not None:
-        yield '  uint64_t scalar;'
+        yield '  Machine::Slot scalar;' if scalar.wide else '  uint64_t scalar;'
     # At label k, actual left = credit - steps[k] and count = visits + depth[k].
     # All external roots have both distances zero. Keep exact per-node guards.
     distances = None
@@ -113,6 +115,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     pending = False
 
     def publish():
+        if scalar.wide:
+            return f'm.publish_slot({scalar.reg}, scalar);'
         return f'm.publish_scalar({scalar.reg}, scalar);'
 
     def finish(stmt):
@@ -207,8 +211,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             # Accounting spans the whole graph. Deferred flags cover the
             # producer through the first overwrite on a selected successor.
             flag_range = j <= overwrite or (recipe and j >= len(seq)-2)
-            if (distances or flag_range) and body != lower(i)[0]:
-                policy = 'accounting' if distances else 'flag'
+            if (distances or flag_range or mixed_slot) and body != lower(i)[0]:
+                policy = 'accounting' if distances else 'flag' if flag_range else 'mixed slot'
                 raise ValueError(f'noncanonical graph {policy} helper')
             refusal = f'return {save(literal(i.address), j, fault=True)}'
             if j <= overwrite:
@@ -222,20 +226,24 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             yield '  {'
             access = None
             if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):
-                access = graph_scalar.move(i, body)
+                access = graph_scalar.move(i, body, mixed_slot=mixed_slot)
                 if access is None and pending:
                     yield '    ' + publish()
                     pending = False
                     fault = refusal
             if access and access.reg == scalar.reg and (access.load or pending):
                 addr = operands.get(j, access.address)
-                if access.load:
-                    # Failed reads leave the old scalar and dirty bits intact.
-                    body = [f'if (!m.read({addr}, {access.width}, scalar)) return;',
-                            f'loaded |= 1u << {access.reg};']
-                    pending = True
+                if scalar.wide:
+                    helper = 'load_slot' if access.load else 'store_slot'
+                    op = f'{helper}<{access.width},{int(access.aligned)}>({addr}, scalar)'
                 else:
-                    body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
+                    helper = 'read' if access.load else 'write'
+                    op = f'{helper}({addr}, {access.width}, scalar)'
+                body = [f'if (!m.{op}) return;']
+                if access.load:
+                    # Failed reads leave the old value and dirty bits intact.
+                    body.append(f'loaded |= 1u << {access.reg};')
+                    pending = True
             elif j in operands:
                 body, _, _ = lower(i, operands[j])
             if j < overwrite and not graph_flags.transparent(i, body):

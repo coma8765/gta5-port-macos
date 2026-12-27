@@ -230,6 +230,37 @@ struct Machine {
         std::memcpy(xmm + 16 * dst, lanes, sizeof(lanes));
         std::memset(high + 16 * dst, 0, 16);
     }
+    // Graph-local XMM value. A failed replacement must leave the previous
+    // value intact for the precise fault exit. The graph tracks dirty bits.
+#if defined(__aarch64__)
+    using Slot = uint8x16_t;
+#else
+    struct alignas(16) Slot { uint8_t bytes[16]; };
+#endif
+    template<unsigned Width, bool Aligned>
+    bool load_slot(auto addr, Slot& slot) const {
+        static_assert(Width == 4 || Width == 8 || Width == 16);
+        if (Aligned && (uint64_t(addr) & 15)) return false;
+        auto* p = ram<false>(addr, Width);
+        if (!p) return false;
+        Slot value{};
+        std::memcpy(&value, p, Width);
+        slot = value;
+        return true;
+    }
+    template<unsigned Width, bool Aligned>
+    bool store_slot(auto addr, Slot slot) const {
+        static_assert(Width == 4 || Width == 8 || Width == 16);
+        if (Aligned && (uint64_t(addr) & 15)) return false;
+        auto* p = ram<true>(addr, Width);
+        if (!p) return false;
+        std::memcpy(p, &slot, Width);
+        return true;
+    }
+    void publish_slot(unsigned dst, Slot slot) {
+        std::memcpy(xmm + 16 * dst, &slot, 16);
+        std::memset(high + 16 * dst, 0, 16);
+    }
     // The engine has a single active owner. All YMM banks are resident.
     // Only VEX moves use these helpers. A narrow destination clears YMMH.
     template<unsigned Width, bool Aligned>

@@ -133,6 +133,24 @@ PROGRAMS.append([(0, '39d0 723c 85db 7938 ffc1 eb34'),
 PROGRAMS.append([(0, '85c9 741c ffc0 ffc0 ffc0 ffc0 eb32'),
                  (32, 'eb0e'), (48, 'eb0e'), (64, '8b1e 41ffe2')])
 
+# Both arms replace a full XMM8 with a differently sized scalar. Forward
+# through the join, reload from a possibly aliasing aligned address and
+# publish before a checked arithmetic operation consumes XMM8.
+MIXED = len(PROGRAMS)
+PROGRAMS.append([(0, 'c5781006 85c9 7418 c57a1003 eb32'),
+                 (32, 'c57b1003 eb1a'),
+                 (64, 'c5781107 c5782802 eb16'),
+                 (96, 'c5782900 c57a114710 eb15'),
+                 (128, 'c57b114714 eb19'),
+                 (160, 'c5ba58d3 c578114720 eb15')])
+
+# A wide store observes both halves of the pending value. A subsequent
+# wide load owns both halves. The last narrow store is also a public root.
+WIDE = len(PROGRAMS)
+PROGRAMS.append([(0, 'c5781006 eb1a'), (32, 'c5781107 eb1a'),
+                 (64, 'c57c114720 eb19'), (96, 'c57c1003 eb1a'),
+                 (128, 'c578114740 eb19')])
+
 
 def program():
     image = bytearray([0xcc] * 8192)
@@ -167,6 +185,8 @@ def program():
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
         roots = (0, pcs.index(start+11)) if not j else (0,)
+        if j == WIDE:
+            roots = (0, pcs.index(start+128))
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -188,15 +208,30 @@ def generate(folder):
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
-                 'accounted', 'accounted_granted', 'accounted_lazy_offset'):
+                 'accounted', 'accounted_granted', 'accounted_lazy_offset',
+                 'mixed_offset', 'accounted_mixed_lazy_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
         granted = name.endswith('granted')
         accounted = name.startswith('accounted')
+        mixed = 'mixed' in name
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted))
+                                    edge_accounting=accounted, mixed_slot=mixed))
+        if mixed:
+            for slot in (MIXED, WIDE):
+                body = output.split(f'void graph{BASE + slot*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+                if not all(token in body for token in ('m.load_slot<16,0>(', 'm.store_slot<16,0>(',
+                                                        'm.publish_slot(8, scalar)')):
+                    raise ValueError('inactive mixed-width fixture')
+                if slot == MIXED:
+                    for width, aligned in ((4, 0), (8, 0), (16, 1)):
+                        for op in ('load', 'store'):
+                            if f'm.{op}_slot<{width},{aligned}>(' not in body:
+                                raise ValueError('missing mixed-slot access')
+        elif 'm.load_slot<' in output or 'm.store_slot<' in output or 'm.publish_slot(' in output:
+            raise ValueError('mixed-slot code in control fixture')
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
             raise ValueError('incorrect accounting mode in graph fixture')
         if accounted and ('--left;' in output or 'credit -=' not in output or 'visits +=' not in output):

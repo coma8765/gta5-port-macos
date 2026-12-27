@@ -232,6 +232,59 @@ class GraphTest(unittest.TestCase):
         # Fallthrough is a single-predecessor, non-root destination.
         self.assertIn('integer::add(flags, flag_a, flag_b, 32, 1); return save(', text.split('L1: {')[1])
 
+    def test_mixed_slot_join(self):
+        # Two roots feed a loop with either a 128-bit or 64-bit value.
+        blocks, spans = inventory([(0, 'c5782806 eb06 c57b1003 eb00 c5781107 75f4 ebec')])
+        graph, = choose(blocks, spans, [0, 12, 6, 12, 18, 0, None]*3)
+        graph = replace(graph, roots=(0, 1))
+        args = blocks, spans, set(), None, [graph]
+        normal = list(arm.emit(*args, offsets={}))
+        self.assertEqual(normal, list(arm.emit(*args, offsets={}, mixed_slot=False)))
+        self.assertFalse(any('m.load_slot<' in line for line in normal))
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}, mixed_slot=True),
+                         graph_scalar.Plan(8, frozenset({2, 3}), wide=True))
+        text = '\n'.join(arm.emit(*args, offsets={}, mixed_slot=True))
+        for marker in ('m.load_slot<16,1>(', 'm.load_slot<8,0>(', 'm.store_slot<16,0>('):
+            self.assertIn(marker, text)
+        # A new public ingress at the store forbids using the predecessor's value.
+        direct = replace(graph, roots=(0, 1, 2))
+        self.assertIsNone(graph_scalar.plan(direct, blocks, {}, mixed_slot=True).reg)
+        with self.assertRaisesRegex(ValueError, 'offsets'):
+            list(arm.emit(*args, mixed_slot=True))
+        i, body, _, _ = blocks[BASE][0]
+        body[0] = body[0].replace('<16,1>', '<16,0>')
+        self.assertIsNone(graph_scalar.move(i, body, mixed_slot=True))
+        with self.assertRaisesRegex(ValueError, 'noncanonical graph mixed slot helper'):
+            list(arm.emit(*args, offsets={}, mixed_slot=True))
+
+    def test_mixed_slot_barriers(self):
+        # An independent memory move is transparent. A register copy,
+        # wide YMM operation or checked FP helper observes the real bank.
+        for middle, expected in [('c5f81006', 8), ('c57828c3', None),
+                                 ('c57c1107', None), ('c5ba58d3', None)]:
+            blocks, spans = inventory([(0, f'c5781006 {middle} c57b1107 eb00 ffe0')])
+            graph, = choose(blocks, spans, [0, 14, None]*3)
+            self.assertEqual(graph_scalar.plan(graph, blocks, {}, mixed_slot=True).reg, expected)
+        blocks, spans = inventory([(0, 'c57a1006 c57b1107 eb00 ffe0')])
+        graph, = choose(blocks, spans, [0, 10, None]*3)
+        args = blocks, spans, set(), None, [graph]
+        self.assertEqual(list(arm.emit(*args, offsets={})),
+                         list(arm.emit(*args, offsets={}, mixed_slot=True)))
+
+    def test_mixed_slot_cli(self):
+        with TemporaryDirectory() as directory:
+            raw, trace, header = (Path(directory) / s for s in ('input', 'trace', 'output'))
+            raw.write_bytes(bytes.fromhex('c5781006 c5782907 eb00 ffe0'))
+            trace.write_bytes(struct.pack('<QQQ', BASE, BASE+10, 0)*3)
+            cmd = [sys.executable, '-B', arm.__file__, '--raw', raw, '--base', hex(BASE),
+                   '--output', header, '--graph-trace', trace, '--graph-mixed-slot']
+            rejected = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn('--graph-mixed-slot requires --graph-offsets', rejected.stderr)
+            self.assertFalse(header.exists())
+            subprocess.run(cmd + ['--graph-offsets'], check=True, capture_output=True)
+            self.assertIn('m.store_slot<16,1>(', header.read_text())
+
     def test_scalar_weights(self):
         # Each arm forwards one load to a store, XMM0 vs XMM8.
         blocks, spans = inventory([(0, '750a c5fa1006 c5fa1107 eb0a c57b1006 c57b1107 eb00 ffe0')])

@@ -406,6 +406,122 @@ void scalar_paths() {
     }
 }
 
+void mixed_paths(Runner run, Runner control) {
+    auto check = [&](const State& initial, Run cfg = {}) {
+        auto a = initial, b = initial, c = initial;
+        ordinary(a,cfg);
+        const auto before = control(b,cfg);
+        const auto after = run(c,cfg);
+        require(c == a && c == b && before == after, "mixed slot changed state or accounting");
+        ++checks;
+        return c;
+    };
+    auto cuts = [&](const State& s, unsigned steps, unsigned blocks) {
+        for (unsigned n = 0; n <= steps; ++n) {
+            auto partial = check(s,{.budget=n});
+            if (n && n < steps) check(partial);
+        }
+        for (unsigned n = 1; n <= blocks; ++n) check(s,{.cancel_at=n});
+        check(s,{.service=s.pc+64});
+        check(s,{.stop=s.pc+32});
+        check(s,{.mutate=true});
+    };
+    constexpr uint64_t first = 0x567889abcdef0123ull, second = 0x112233443fc00000ull;
+    constexpr uint64_t last = 0x9988776640200000ull;
+    for (bool narrow : {false,true}) {
+        auto s = seed(24);
+        s.r[0] = data+6144;
+        s.r[1] = narrow;
+        s.r[2] = data+1024;
+        s.r[3] = data+1280;
+        s.r[7] = data+512;
+        put(s,s.r[6],first);
+        put(s,s.r[6]+8,~first);
+        put(s,s.r[3],second);
+        put(s,s.r[2],last);
+        put(s,s.r[2]+8,~last);
+        const auto middle = narrow ? uint32_t(second) : second;
+        for (bool alias : {false,true}) {
+            auto initial = s;
+            if (alias) initial.r[2] = initial.r[7];
+            cuts(initial,16,6);
+            const auto result = check(initial);
+            const uint64_t lo = alias ? middle : last, hi = alias ? 0 : ~last;
+            const auto dst = s.r[7];
+            require(result.pc == s.pc+192 && result.blocks == 6 && result.retired == 16 &&
+                    result.modified == 0x104 && cleared(result,8) && cleared(result,2) &&
+                    result.lo[8][0] == lo && result.lo[8][1] == hi &&
+                    word(result,dst) == middle && !word(result,dst+8) &&
+                    word(result,s.r[0]) == lo && word(result,s.r[0]+8) == hi &&
+                    word(result,dst+16,4) == uint32_t(lo) && word(result,dst+20) == lo &&
+                    word(result,dst+28,4) == word(s,dst+28,4) &&
+                    word(result,dst+32) == lo && word(result,dst+40) == hi &&
+                    uint32_t(result.lo[2][0]) == (alias ? 0x40200000u : 0x40600000u),
+                    "mixed-width forwarding, alias or FP barrier");
+        }
+        auto fault = [&](const State& input, Run cfg, unsigned steps, unsigned offset,
+                         uint64_t lo, uint64_t hi) {
+            auto r = check(input,cfg);
+            require(r.retired == steps && r.pc == s.pc+offset && r.modified == 0x100 &&
+                    cleared(r,8) && r.lo[8][0] == lo && r.lo[8][1] == hi,
+                    "mixed slot lost precise fault state");
+            return r;
+        };
+        // A denied first read must leave both poisoned banks untouched.
+        auto bad = s;
+        bad.r[6] = data+4089;
+        require(check(bad).retired == 16,"crossing read declined");
+        auto denied = check(bad,{.fence=data+4100});
+        require(!denied.retired && denied.pc == s.pc && !denied.modified &&
+                denied.hi[8][1] == s.hi[8][1] && denied.page == s.page,"first load clobbered state");
+        bad = s;
+        bad.r[3] = data+s.page.size()-(narrow ? 4 : 8);
+        require(check(bad).retired == 16,"exact scalar read declined");
+        ++bad.r[3];
+        fault(bad,{},3,narrow ? 8 : 32,first,~first);
+        // A crossing store cannot partially update the first page.
+        bad = s;
+        bad.r[7] = data+4089;
+        require(check(bad).retired == 16,"crossing store declined");
+        for (Run cfg : {Run{.protect=true},Run{.fence=data+4100}}) {
+            denied = fault(bad,cfg,5,64,middle,0);
+            require(denied.page == s.page,"partial vector store");
+        }
+        for (bool misaligned : {false,true}) {
+            bad = s;
+            bad.r[2] = misaligned ? s.r[2]+1 : data+s.page.size();
+            denied = fault(bad,{},6,68,middle,0);
+            require(word(denied,s.r[7]) == middle,"aligned replacement lost prior store");
+            bad = s;
+            bad.r[0] += misaligned;
+            denied = fault(bad,{.protect=!misaligned},8,96,last,~last);
+            require(word(denied,bad.r[0]) == word(bad,bad.r[0]),"aligned store ignored fault");
+        }
+        // Refuse a 4- or 8-byte store after a successful aligned store.
+        bad = s;
+        bad.r[7] = data+s.page.size()-16;
+        fault(bad,{},9,100,last,~last);
+        bad.r[7] -= 8;
+        fault(bad,{},11,128,last,~last);
+        bad = s;
+        bad.mxcsr = 0x9fc0;
+        fault(bad,{},13,160,last,~last);
+    }
+    auto wide = seed(25);
+    cuts(wide,10,5);
+    const auto result = check(wide);
+    const auto dst = wide.r[7];
+    require(result.retired == 10 && result.modified == 0x100 &&
+            word(result,dst+32) == word(wide,wide.r[6]) && !word(result,dst+48) &&
+            !word(result,dst+56) && word(result,dst+64) == word(wide,wide.r[3]) &&
+            result.hi[8][0] == word(wide,wide.r[3]+16) && result.hi[8][1] == word(wide,wide.r[3]+24),
+            "wide operation observed a stale vector or lost YMMH");
+    wide.pc += 128;
+    const auto entered = check(wide);
+    require(entered.retired == 2 && !entered.modified && word(entered,dst+64) == wide.lo[8][0] &&
+            word(entered,dst+72) == wide.lo[8][1],"public root reused an uninitialized slot");
+}
+
 void fixed_reads() {
     constexpr auto slot = data+8184;
     for (bool alias : {false,true}) for (uint64_t input : {0x1234567887654321ull,0x8877665544332211ull}) {
@@ -651,6 +767,8 @@ int main() try {
     accounting_paths();
     flag_paths();
     offset_paths();
+    mixed_paths(mixed_offset,offset);
+    mixed_paths(accounted_mixed_lazy_offset,accounted_lazy_offset);
     scalar_paths();
     fixed_reads();
     std::printf("%u ordinary/graph comparisons\n",checks);
