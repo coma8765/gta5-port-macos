@@ -47,10 +47,12 @@ struct IndexedVersionBudget {
 
 // The queue owner validates the registered slot. Replay withholds both
 // planes from all earlier passes, then grants a single direct CMASK write
-// and a single attachment load/store. Presentation remains external.
+// and a display pass, optionally followed by a synchronized overlay batch.
 struct IndexedDisplayTail {
     const GridStep* grid{};
     const IndexedDrawStep* draw{};
+    const IndexedDrawStep* overlay{};
+    size_t overlay_count{};
     Snapshot color{}, mask{};
     std::array<Word,4> descriptor{};
     bool postprocess{};
@@ -61,45 +63,69 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
         std::vector<Snapshot>& memory) {
     const Error invalid{"invalid_indexed_display_tail",0};
     if (!selected || !plan.wait || !plan.repeated_wait || !plan.flip || plan.existing_display ||
-        plan.segments.size()!=1 || &plan.segments.front().queue!=&queue || !plan.copies.empty() ||
+        plan.segments.empty() || &plan.segments.front().queue!=&queue || !plan.copies.empty() ||
         plan.skipped_context_pairs || queue.skipped_context_pairs) throw invalid;
     const auto& root = plan.segments.front();
+    const auto& terminal = plan.segments.back();
     const auto& first = *plan.wait;
     const auto& last = *plan.repeated_wait;
     if (root.address!=input.commands.address || root.words!=input.commands.words.size() ||
-        root.offset || root.consumed!=root.words || first.offset>=last.offset ||
-        last.offset>=plan.flip->offset || plan.flip->offset>=root.words ||
+        terminal.consumed!=terminal.words || first.offset<terminal.offset || first.offset>=last.offset ||
+        last.offset>=plan.flip->offset || plan.flip->offset-terminal.offset>=terminal.words ||
         !first.handle || first.handle!=last.handle || first.index!=last.index ||
         first.handle!=plan.flip->handle || first.index!=plan.flip->buffer || plan.flip->mode!=1)
         throw invalid;
     IndexedDisplayTail tail;
-    bool acquired = false;
+    bool acquired = false, overlay_acquired = false, overlay_closed = false;
     size_t draws = 0;
-    for (const auto& step : queue.steps) {
-        if (const auto* sync = std::get_if<SyncStep>(&step)) {
-            if (sync->offset > first.offset && sync->offset < last.offset &&
-                sync->kind==SyncStep::acquire && graphics_scratch_acquire(sync->value)) acquired = true;
-            continue;
-        }
-        const auto* draw = std::get_if<IndexedDrawStep>(&step);
-        if (draw) ++draws;
-        const auto at = draw ? draw->indices.draw_offset : std::get<GridStep>(step).offset;
-        if (at < first.offset && !tail.grid) {
-            if (draw && !tail.postprocess && indexed_post_depth_route(*draw)) {
-                (void)indexed_post_depth_layout(*draw);
-                tail.postprocess = true;
+    // Controls use logical offsets. Queue steps and shader identity retain
+    // physical offsets, including when growth moves the tail into a child.
+    size_t consumed = 0;
+    for (const auto& segment : plan.segments) {
+        if (!segment.consumed || segment.consumed>segment.words || segment.offset!=consumed ||
+            segment.words>max_submission_words-consumed || segment.queue.skipped_context_pairs)
+            throw invalid;
+        consumed += segment.consumed;
+        for (const auto& step : segment.queue.steps) {
+            if (const auto* sync = std::get_if<SyncStep>(&step)) {
+                if (sync->offset>=segment.consumed) throw invalid;
+                const auto at = segment.offset + sync->offset;
+                if (tail.overlay) overlay_closed = true;
+                if (sync->kind==SyncStep::acquire && graphics_scratch_acquire(sync->value)) {
+                    if (at > first.offset && at < last.offset) acquired = true;
+                    if (at > last.offset && at < plan.flip->offset) overlay_acquired = true;
+                }
+                continue;
             }
-            continue;
+            const auto* draw = std::get_if<IndexedDrawStep>(&step);
+            if (draw) ++draws;
+            const auto local = draw ? draw->indices.draw_offset : std::get<GridStep>(step).offset;
+            if (local>=segment.consumed) throw invalid;
+            const auto at = segment.offset + local;
+            if (at < first.offset && !tail.grid) {
+                if (draw && !tail.postprocess && indexed_post_depth_route(*draw)) {
+                    (void)indexed_post_depth_layout(*draw);
+                    tail.postprocess = true;
+                }
+                continue;
+            }
+            if (at > last.offset) {
+                if (!acquired || !overlay_acquired || !plan.before_flip || overlay_closed || at>=plan.flip->offset ||
+                    !draw || !tail.draw || !same_indexed_display_attachment(*tail.draw,*draw)) throw invalid;
+                if (!tail.overlay) tail.overlay = draw;
+                ++tail.overlay_count;
+                continue;
+            }
+            if (!acquired || at == last.offset || tail.draw) throw invalid;
+            if (!draw) {
+                if (tail.grid) throw invalid;
+                tail.grid = &std::get<GridStep>(step);
+            } else {
+                if (!tail.grid || tail.grid->offset>=local) throw invalid;
+                tail.draw = draw;
+            }
+            acquired = false;
         }
-        if (!acquired || at >= last.offset || tail.draw) throw invalid;
-        if (!draw) {
-            if (tail.grid) throw invalid;
-            tail.grid = &std::get<GridStep>(step);
-        } else {
-            if (!tail.grid || tail.grid->offset>=at) throw invalid;
-            tail.draw = draw;
-        }
-        acquired = false;
     }
     if (!tail.draw || !acquired || draws!=plan.draws) throw invalid;
     const auto target = indexed_display_attachment(*tail.draw,selected);
@@ -108,13 +134,15 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
         auto overlaps = [&](Address a,size_t n) {
             return n && (a<plane.address ? plane.address-a<n : a-plane.address<plane.bytes);
         };
-        if (overlaps(root.address,root.words*4)) throw invalid;
         plan.check_guard_write(plane.address,plane.bytes,first.offset);
-        for (const auto& step : queue.steps) {
-            if (auto draw = std::get_if<IndexedDrawStep>(&step);
-                draw && overlaps(draw->indices.address,draw->indices.bytes)) throw invalid;
-            if (auto sync = std::get_if<SyncStep>(&step);
-                sync && sync->address && overlaps(sync->address,8)) throw invalid;
+        for (const auto& segment : plan.segments) {
+            if (overlaps(segment.address,segment.words*4)) throw invalid;
+            for (const auto& step : segment.queue.steps) {
+                if (auto draw = std::get_if<IndexedDrawStep>(&step);
+                    draw && overlaps(draw->indices.address,draw->indices.bytes)) throw invalid;
+                if (auto sync = std::get_if<SyncStep>(&step);
+                    sync && sync->address && overlaps(sync->address,8)) throw invalid;
+            }
         }
         const auto it = std::ranges::find(memory,plane.address,&Snapshot::address);
         if (it==memory.end() || it->data.size()!=plane.bytes) throw invalid;
@@ -179,13 +207,14 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     };
     if (chained) {
         const auto& root = plan->segments.front();
-        // Existing-display work has no rendering after the wait. The live
-        // owner withholds scanout and retires the flip after publication.
+        // Only a separately reserved display tail can follow a wait.
+        // Existing-display chains perform no post-wait work.
+        const bool presenting = plan->repeated_wait.has_value();
+        const bool display = plan->existing_display || presenting;
         if (&root.queue != &queue || root.address != input.commands.address ||
             root.words != input.commands.words.size() ||
-            plan->wait.has_value() != plan->existing_display ||
-            plan->flip.has_value() != plan->existing_display ||
-            ((plan->before_flip || !plan->copies.empty()) && !plan->existing_display) ||
+            plan->wait.has_value() != display || plan->flip.has_value() != display ||
+            (plan->before_flip && !display) || (!plan->copies.empty() && !plan->existing_display) ||
             plan->skipped_context_pairs || !plan->draws)
             throw Error{"unsupported_indexed_offscreen_chain",0};
         size_t consumed = 0;
@@ -195,7 +224,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 throw Error{"invalid_indexed_segment",s.offset};
             consumed += s.consumed;
             for (const auto& step : s.queue.steps) {
-                if (plan->wait && !std::holds_alternative<SyncStep>(step)) {
+                if (plan->existing_display && !std::holds_alternative<SyncStep>(step)) {
                     const auto* draw = std::get_if<IndexedDrawStep>(&step);
                     const auto at = s.offset + (draw ? draw->indices.draw_offset : std::get<GridStep>(step).offset);
                     if (at >= plan->wait->offset) throw Error{"invalid_indexed_flip",at};
@@ -384,7 +413,10 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             while (i+1 < count) {
                 const auto following = locate(i+1);
                 auto next = std::get_if<IndexedDrawStep>(following.step);
-                if (!next || !same_indexed_attachment(draw,*next)) break;
+                if (!next) break;
+                if (&draw == tail.overlay) {
+                    if (!same_indexed_display_attachment(draw,*next)) throw Error{"invalid_indexed_display_draw",offset};
+                } else if (!same_indexed_attachment(draw,*next)) break;
                 if (geometry) (void)indexed_mrt_raster(*next,geometry->colors);
                 batch.push_back({next,following.segment,ordinal++});
                 ++i;
@@ -483,6 +515,10 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 if (batch.size()!=1) throw Error{"invalid_indexed_display_draw",offset};
                 memory.push_back(tail.color);
             }
+            // The first display pass published both planes into memory. Load
+            // that version for the overlay rather than restoring the snapshot.
+            if (&draw == tail.overlay && batch.size()!=tail.overlay_count)
+                throw Error{"invalid_indexed_display_draw",offset};
             std::vector<Snapshot> filtered;
             std::span<const Snapshot> visible = memory;
             if (continuing) {
@@ -497,7 +533,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 visible = filtered;
             }
             auto pass = render(std::span<const IndexedBatchItem>(batch),visible);
-            if (&draw == tail.draw && (pass.writes.size()!=2 ||
+            if ((&draw == tail.draw || &draw == tail.overlay) && (pass.writes.size()!=2 ||
                 pass.writes[0].address!=tail.color.address || pass.writes[0].bytes.size()!=tail.color.data.size() ||
                 pass.writes[1].address!=tail.mask.address || pass.writes[1].bytes.size()!=tail.mask.data.size() ||
                 !std::ranges::all_of(pass.writes[1].bytes,[](uint8_t k) { return k==0xff; })))

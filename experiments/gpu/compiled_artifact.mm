@@ -3613,6 +3613,9 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 });
                 if (layout.address != surface->address || layout.width != surface->width ||
                     layout.height != surface->height) fail("indexed_attachment_change");
+            } else if (!query && !mesh && items.size() > 1 && surface->key_bytes &&
+                       surface->format == IndexedSurfaceFormat::bgra8_unorm) {
+                if (!same_indexed_display_attachment(firstDraw,draw)) fail("indexed_attachment_change");
             } else if (!query && !mesh && items.size() > 1) {
                 const auto layout = indexed_tiled_bgra_target_from_cx([&](Word reg) {
                     return register_value(draw.registers,0xa000+reg);

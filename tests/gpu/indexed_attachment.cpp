@@ -163,20 +163,32 @@ void display_tail() {
     std::vector<Snapshot> snapshots;
     for (auto& r : input.resources) snapshots.push_back({r.address,r.bytes});
     auto plan = plan_indexed_segments({w,snapshots},input.commands.address,IndexedTailPolicy::uma);
-    auto& queue = plan.segments.front().queue;
-    check(plan.repeated_wait && plan.draws == 2);
+    check(plan.wait && plan.repeated_wait && plan.draws == 2);
+    const auto split = plan.wait->offset;
     enum class Fault { none, early, read, wrong_mask, other_slot };
     auto run = [&](Fault fault) {
         unsigned calls=0;
         auto render = [&](auto batch,auto memory) -> IndexedPassResult {
+            if (calls==3) {
+                ++calls;
+                check(batch.size()==3);
+                for (size_t i=0;i<batch.size();++i)
+                    check(batch[i].segment==plan.segments.back().address && batch[i].ordinal==i+2);
+                auto surface = indexed_target(*batch.front().draw,memory);
+                check(surface.linear.front()==17 && resource_range(mask,4096,memory)[0]==0xff);
+                surface.linear.front()=29;
+                return {indexed_writeback(surface,surface.linear),3,3};
+            }
             check(batch.size()==1);
             if (calls++==0) {
                 check(find_resource_range(screen,4,memory).empty() && find_resource_range(mask,4,memory).empty());
                 return {{{fault==Fault::early ? screen : earlier,std::vector<uint8_t>(65536,9)}},1,1};
             }
             check(calls==3 && resource_range(earlier,4,memory)[0]==9);
-            const auto surface = indexed_target(*batch.front().draw,memory);
+            auto surface = indexed_target(*batch.front().draw,memory);
             check(surface.address==screen && !surface.linear.front());
+            check(batch.front().segment==plan.segments.back().address && batch.front().ordinal==1);
+            surface.linear.front()=17;
             auto writes = indexed_writeback(surface,surface.linear);
             if (fault==Fault::wrong_mask) writes.back().bytes.back()=0;
             return {std::move(writes),2,2};
@@ -188,10 +200,13 @@ void display_tail() {
             proof.accesses.push_back({{mask,4u<<16,1024,0x14204},fault==Fault::read,true});
             return std::vector<Resource>{{mask,std::vector<uint8_t>(4096)}};
         };
-        auto out = execute_indexed_passes(input,queue,render,&plan,dispatch,fault==Fault::other_slot ? earlier : screen);
-        check(calls==3 && out.grids==1 && out.writes.size()==3 && out.proofs.size()==1);
+        auto out = execute_indexed_passes(input,plan.segments.front().queue,render,&plan,dispatch,
+                                          fault==Fault::other_slot ? earlier : screen);
+        const bool overlays = plan.draws==5;
+        check(calls==(overlays ? 4u : 3u) && out.grids==1 && out.writes.size()==3 && out.proofs.size()==1);
+        check(out.proofs.front().segment==plan.segments.back().address);
         check(out.writes[1].address==mask && out.writes[1].bytes.front()==0xff &&
-              out.writes[2].address==screen && !out.writes[2].bytes.front());
+              out.writes[2].address==screen && out.writes[2].bytes.front()==(overlays ? 29 : 17));
     };
     run(Fault::none);
     for (auto [fault,reason] : {std::pair{Fault::early,"indexed_write_extent_mismatch"},
@@ -211,10 +226,47 @@ void display_tail() {
     input.resources.push_back({mask+4,std::vector<uint8_t>(4)});
     reject_tail();
     input.resources.pop_back();
-    auto& first = std::get<IndexedDrawStep>(queue.steps.front());
-    first.indices.address = screen+64;
+    std::get<IndexedDrawStep>(plan.segments.front().queue.steps.front()).indices.address = screen+64;
     reject_tail();
     check(input==original);
+
+    // Growth before the first wait. The terminal child clears CMASK and
+    // renders the scene, then reloads that result for one overlay batch.
+    constexpr Word child=0xa0000, predicate=0xb0000;
+    const std::vector<Word> suffix(w.begin()+plan.flip->offset,w.end());
+    w.resize(plan.flip->offset);
+    acquire();
+    for (int i=0;i<3;++i) append(input,cx,0x40000);
+    w.insert(w.end(),{0xc0022000,0x31100,predicate,0,0xc0023f01,0xc0000,0,0x0f200003,
+                      0xc0022000,0x1100,0,0});
+    w.insert(w.end(),suffix.begin(),suffix.end());
+    input.resources.push_back({predicate,std::vector<uint8_t>(8)});
+    const Word count = Word(w.size()-split);
+    Resource commands{child,std::vector<uint8_t>(count*4)};
+    std::memcpy(commands.bytes.data(),w.data()+split,commands.bytes.size());
+    input.resources.push_back(std::move(commands));
+    w.resize(split);
+    w.insert(w.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,count,0,0,0,0xffffffff});
+    snapshots.clear();
+    for (auto& r : input.resources) snapshots.push_back({r.address,r.bytes});
+    plan = plan_indexed_segments({w,snapshots},input.commands.address,IndexedTailPolicy::uma);
+    check(plan.draws==5 && plan.segments.size()==2 && plan.wait->offset==split+14);
+    const auto chained = input;
+    run(Fault::none);
+    --plan.wait->offset;
+    reject_tail();
+    ++plan.wait->offset;
+    std::get<IndexedDrawStep>(plan.segments.front().queue.steps.front()).indices.address=mask;
+    reject_tail();
+    std::get<IndexedDrawStep>(plan.segments.front().queue.steps.front()).indices.address=0x40000;
+    auto& steps=plan.segments.back().queue.steps;
+    auto& overlay=std::get<IndexedDrawStep>(steps[steps.size()-2]);
+    overlay.indices.address=screen;
+    reject_tail();
+    overlay.indices.address=0x40000;
+    overlay.registers=std::get<IndexedDrawStep>(plan.segments.front().queue.steps.front()).registers;
+    reject_tail();
+    check(input==chained);
 }
 
 void packed() {

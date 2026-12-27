@@ -111,6 +111,22 @@ inline IndexedAttachment indexed_display_attachment(const IndexedDrawStep& draw,
             layout.color.width,layout.color.height,false};
 }
 
+// Only for a display already authorized by the queue owner. The ordinary
+// offscreen attachment predicate deliberately does not admit this route.
+inline bool same_indexed_display_attachment(const IndexedDrawStep& a, const IndexedDrawStep& b) {
+    try {
+        const auto target = indexed_tiled_bgra_target_from_cx([&](Word reg) {
+            return register_value(a.registers,0xa000+reg);
+        });
+        const auto left = indexed_display_attachment(a,target.color.address);
+        const auto right = indexed_display_attachment(b,target.color.address);
+        return left.width==right.width && left.height==right.height &&
+               left.keys.address==right.keys.address && left.keys.bytes==right.keys.bytes;
+    } catch (const Error&) {
+        return false;
+    }
+}
+
 // The post-wait dispatch initializes one 32-bit word per invocation,
 // using the entire selected CMASK as a single direct V#.
 inline std::array<Word,4> indexed_cmask_descriptor(const GridStep& grid, BufferRange keys) {
