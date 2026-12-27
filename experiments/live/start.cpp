@@ -372,9 +372,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         const auto& image = plan.modules.front();
         const auto& text = image.module.segments.front();
         require(text.flags == 1 && text.vaddr == 0, "unexpected_init_text");
-        DtInit init{image.bias + *image.module.init, startup.atexit->stop_pc + 5,
-                    image.bias + 0x62, image.bias, image.bias + text.filesz,
-                    verify_init_tables(image, engine->memory())};
+        const auto entry = crt::decode(plan, file, crt::Callback::address);
+        auto init = verify_init_tables(image, file, engine->memory(), image.bias + entry.init.resume);
         for (size_t i = 0; i < constructor_nids.size(); ++i) {
             const auto pc = service_base + 2 * i;
             require(!startup.targets.contains(pc + 1) && startup.targets.contains(pc) &&
@@ -386,11 +385,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         startup.dt_init = std::move(init);
         if (enter_main) {
             startup.main_call = verify_main_call(plan, file);
-            require(startup.main_call->address == image.bias + 0x18e00, "unexpected_main");
+            // These service sites remain qualified by the image digest.
+            const auto main_pc = startup.main_call->address;
             const auto frame = startup.entry.rsp - 56;
             startup.main_call->zero_fills = {
-                {image.bias + 0x18e36, frame - 25092, 4},
-                {image.bias + 0x1907c, frame - 48, 40},
+                {main_pc + 0x36, frame - 25092, 4},
+                {main_pc + 0x27c, frame - 48, 40},
             };
             if (intent) {
                 const auto it = startup.targets.find(intent_trap);
@@ -399,7 +399,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         it->second->symbol == "m87BHxt-H60#L#M" &&
                         services::game_intent_binding(*it->second, intent_trap), "unexpected_intent_import");
                 engine->write(intent_trap + 1, std::array<uint8_t, 1>{0xc3});
-                startup.main_call->intent = GameIntentCall{intent_trap, image.bias + 0x18e54,
+                startup.main_call->intent = GameIntentCall{intent_trap, main_pc + 0x54,
                                                            frame - 25120 - 8, frame - 48};
             }
             if (video) {
@@ -413,7 +413,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 // Two nested frames below main. The inner helper clears a
                 // four-byte priority before invoking the user service.
                 const auto inner_frame = main_sp - 16 - 672 - 16;
-                startup.main_call->video = VideoOutCall{video_trap, image.bias + 0x18e7e,
+                startup.main_call->video = VideoOutCall{video_trap, main_pc + 0x7e,
                     main_sp - 8, {image.bias + 0x19b92, inner_frame - 12, 4}};
                 if (user) {
                     const auto sp = inner_frame - 48 - 8;
@@ -1608,6 +1608,19 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
 }
 }
 
+static constexpr std::string_view compatibility_digest = "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3";
+
+// Routing is advisory. live() independently pins and verifies the snapshot
+// used for execution, including a second read after teardown.
+bool compatibility_image(const std::filesystem::path& source) {
+    const auto status = std::filesystem::symlink_status(source);
+    if (std::filesystem::is_directory(status)) return false;
+    if (!std::filesystem::is_regular_file(status)) throw std::runtime_error("invalid_source");
+    bool matched = false;
+    content::ImageFile(source).read([&](const auto& bytes) { matched = hash(bytes) == compatibility_digest; });
+    return matched;
+}
+
 LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits) {
     auto start = Clock::now();
     const auto limit = mode == LiveMode::launch && limits.dynamic_agc && limits.continue_submission
@@ -1622,7 +1635,7 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
         auto image = file.read([&](const auto& bytes) { before = hash(bytes); });
         try {
             prep.check();
-            require(before == "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3",
+            require(before == compatibility_digest,
                     "unsupported_source");
             auto tree = content::image_tree(std::move(image));
             // A grouped checkpoint verifies each shorter prefix in a fresh

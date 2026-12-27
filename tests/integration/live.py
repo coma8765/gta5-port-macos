@@ -135,9 +135,18 @@ else:
         prepare(path, False)
         prepare(path, False, "--prepare-atexit")
         prepare(path, False, "--prepare-launch")
-        usage = subprocess.run([sys.argv[1], path], stderr=subprocess.PIPE, timeout=5)
+        for source in (path, scratch):
+            probe = subprocess.run([sys.argv[1], source, "--auto", "--unknown"],
+                                   stderr=subprocess.PIPE, timeout=5)
+            if probe.returncode != 2 or b"usage: ps5_live IMAGE --execute-scoped" not in probe.stderr:
+                raise ValueError("unrecognized source bypassed shared runtime")
+        missing = subprocess.run([sys.argv[1], path.with_suffix(".missing")],
+                                 stderr=subprocess.PIPE, timeout=5)
+        if missing.returncode != 1 or b"invalid_source" not in missing.stderr:
+            raise ValueError("path-only launch did not check the source")
+        usage = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, timeout=5)
         if usage.returncode != 2:
-            raise ValueError("missing mode accepted")
+            raise ValueError("missing source accepted")
         if b"--no-worker-optimizations" not in usage.stderr:
             raise ValueError("worker optimization switch missing from usage")
         for selector in ("--experimental-fexcore", "--experimental-fexcore-aot"):

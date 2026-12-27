@@ -8,6 +8,31 @@ prepare shaders by default. Use `--no-shader-prep` for the previous path.
 
 See [offline GPU replay](docs/offline-gpu-replay.md) to capture submissions after a guest checkpoint, inspect dependencies and export Metal readbacks.
 
+## Launch by application path
+
+After building Release and preparing trusted local shader inputs, run
+`build/ps5_live "$SOURCE"` or `build/ps5_live --window "$SOURCE"`.
+Supply the application directory containing the executable and metadata,
+or a supported image file. Use `--auto` after the path to pass runtime options.
+
+```sh
+build/ps5_live "$IMAGE" --auto --shader-library "$LIBRARY" --headless-audio --realtime-frames 965
+build/ps5_live "$APP" --auto --extended-mappings --shader-store "$STORE"
+```
+
+The compatibility launcher accepts only its pinned image. It rechecks
+the digest during launch and defaults to the `optimized` shader library
+beside the build directory. Directories and all other images use the
+[scoped runtime](docs/scoped-checkpoints.md). That runtime needs an
+absolute shader store path for shared indexed rendering. Pass
+`--extended-mappings` for applications that exceed the default memory budget.
+Explicit `--execute-launch` and `--execute-scoped` still select their
+original paths. A failed launch never retries through another runtime.
+
+Automatic selection does not guarantee that a new title will boot. The
+shared startup decoder recognizes a bounded family of CRT instructions.
+Service coverage, command processing and shader support remain incomplete.
+
 ## Build and test
 
 Use an Apple silicon Mac with Rosetta, Xcode 26.5 (Apple Clang 21.0.0 build 2100.1.1.101), CMake 3.22 or newer and native Python 3.9 or newer. The guest assembler targets freestanding x86-64 ELF. The build uses LLD, llvm-readobj and llvm-objcopy from Android NDK 23.1.7779620 (LLVM 12.0.8). Install that side-by-side NDK through Android Studio or point `-DFIXTURE_LLVM=/path/to/bin` at its host tools. No Android runtime or target libraries are linked.
