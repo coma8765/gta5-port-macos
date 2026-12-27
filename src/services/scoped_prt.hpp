@@ -2,6 +2,7 @@
 
 #include "services/scoped_map.hpp"
 #include "services/scoped_vm.hpp"
+#include "cpu/prt_detach.hpp"
 #include "cpu/zero_snapshot.hpp"
 #include <map>
 #include <memory>
@@ -173,6 +174,14 @@ public:
     }
 
     void commit(cpu::Engine& engine, ScopedMap& live) {
+        // With a single detach and no new backing, the engine can validate
+        // the entire sparse replacement before discarding any guest bytes.
+        static_assert(std::is_nothrow_move_assignable_v<ScopedMap>);
+        if (removed.size() == 1 && original == staged.mappings.size() &&
+            cpu::try_detach_prt(engine, removed.front().address, removed.front().size, staged.sparse)) {
+            live = std::move(staged);
+            return;
+        }
         // Snapshot only committed cuts, never the sparse virtual window.
         // Finish every fallible read before removing any backing.
         const auto zeros = cpu::zero_snapshot();
