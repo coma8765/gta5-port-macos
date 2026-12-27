@@ -2886,7 +2886,18 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     if (save_calls) saves::prepare(save_calls, *engine, startup.main_call->calls);
     if (uds_calls) uds::prepare(uds_calls, *engine, startup.main_call->calls);
     if (protection_calls) protection::prepare(protection_calls, *engine, startup.main_call->calls);
-    if (direct_calls) direct::prepare(direct_calls, *engine, startup.main_call->calls);
+    if (direct_calls) {
+        auto& calls = startup.main_call->calls;
+        direct::prepare(direct_calls, *engine, calls);
+        // The generated guest calls frequency before status. Supply the
+        // opposite registration order and retain both exact caller frames.
+        if (direct_calls == direct::calls.size()) {
+            auto frequency = std::ranges::find(calls, direct::frequency_pc, &PlatformCall::trap_pc);
+            require(frequency != calls.end() && frequency + 1 != calls.end() &&
+                    (frequency + 1)->trap_pc == direct::status_pc, "missing independent imports");
+            std::iter_swap(frequency, frequency + 1);
+        }
+    }
     std::optional<PlatformCall> callback;
     if (mode == Mode::surface_map || mode == Mode::wrong_callback_slot) {
         callback = direct::callback_site(*engine, plan);
