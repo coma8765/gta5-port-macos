@@ -126,16 +126,31 @@ int main() try {
     static_assert(sizeof(Packet) == 16);
     store(descriptor, Packet{commands, 2, 0});
     store(commands, std::array<uint32_t, 2>{0xc0001200, 9});
+    services::ScopedAgc agc;
     auto submit = [&](const services::ScopedMap& owner, uint64_t continuation = 0x401000) {
-        return runtime::live_profile::scoped_submit(*engine, owner, b, pc, continuation, args);
+        return runtime::live_profile::scoped_submit_packet(*engine, owner, agc, runtime::submit_dcb_nid,
+                                                           b, pc, continuation, args, 1);
     };
+    b.type = 7;
+    try {
+        submit(mappings);
+        check(false);
+    } catch (const gpu::Error& error) {
+        check(std::string_view(error.reason) == "invalid_agc_setup");
+    }
+    check(!agc.initialize(engine->memory(), 0, 7));
+    services::ScopedAgc legacy;
+    check(!legacy.initialize(engine->memory(), 0, 13));
+    const auto v13 = runtime::live_profile::scoped_submit_packet(
+        *engine, mappings, legacy, runtime::submit_dcb_nid, b, pc, caller, args, 1);
+    check(v13 == submit(mappings));
     for (auto type : {1u, 6u, 7u}) {
         b.type = type;
         auto agr = b;
         agr.symbol = std::string(runtime::live_profile::submit_agr_nid) + "#a#+";
         agr.required.identifier = agr.selected->identity.identifier = agr.symbol;
-        const auto alias = runtime::live_profile::scoped_submit_packet<false, true>(
-            *engine, mappings, agr, pc, caller, args);
+        const auto alias = runtime::live_profile::scoped_submit_packet(
+            *engine, mappings, agc, runtime::live_profile::submit_agr_nid, agr, pc, caller, args, 1);
         const auto capture = submit(mappings, caller);
         check(alias.queue_id == 1 && alias.commands.words == capture.commands.words);
         check(capture.origin == gpu::Origin::live && capture.queue_id == 1 && capture.sequence == 1 &&
@@ -143,6 +158,9 @@ int main() try {
               capture.commands.words == std::vector<gpu::Word>{0xc0001200, 9} &&
               capture.vertex.words.empty() && capture.fragment.words.empty() && capture.resources.empty());
     }
+    const auto later = runtime::live_profile::scoped_submit_packet(
+        *engine, mappings, agc, runtime::submit_dcb_nid, b, pc, caller, args, 17);
+    check(later.queue_id == 1 && later.sequence == 17);
     const auto snapshot = submit(mappings);
     store(commands + 4, 7u);
     check(snapshot.commands.words.back() == 9 && submit(mappings).commands.words.back() == 7);
@@ -405,8 +423,9 @@ int main() try {
     acb.symbol = "gSRnr79F8tQ#a#+";
     acb.required.identifier = acb.selected->identity.identifier = acb.symbol;
     auto submit_acb = [&](const loader::Binding& site, uint64_t queue, uint64_t packet) {
-        return runtime::live_profile::scoped_submit_acb(
-            *engine, mappings, site, pc, caller, {.rdi = queue, .rsi = packet});
+        return runtime::live_profile::scoped_submit_packet(
+            *engine, mappings, agc, runtime::live_profile::submit_acb_nid, site, pc, caller,
+            {.rdi = queue, .rsi = packet}, 1);
     };
     store(dcb, packets);
     store(desc, Packet{dcb, 32, 0});
@@ -421,6 +440,10 @@ int main() try {
         engine->read(labels - 8, result);
         check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, tick + 1, sentinel});
     }
+    const auto queued = runtime::live_profile::scoped_submit_packet(
+        *engine, mappings, agc, runtime::live_profile::submit_acb_nid, acb, pc, caller,
+        {.rdi = 0x58, .rsi = desc}, 23);
+    check(queued.queue_id == 0x59 && queued.sequence == 23);
     bool wrong_nid = false;
     try { submit_acb(b, 0x20, desc); }
     catch (const std::invalid_argument& e) {
@@ -443,6 +466,8 @@ int main() try {
         }
         throw std::runtime_error("accepted invalid ACB packet");
     };
+    store(desc, Packet{desc - 4, 2, 0});
+    reject_acb(desc, "agc_descriptor_alias");
     reject_acb(0, "invalid_dcb_descriptor");
     reject_acb(desc + 1, "invalid_dcb_descriptor");
     store(desc, Packet{cpu_only, 8, 0});
@@ -583,6 +608,25 @@ int main() try {
         reject_table(indirect(0xc0039f00, desc, 2), "invalid_scoped_resource");
         reject_table(indirect(0xc0039f00, dcb + 8, 2), "overlapping_submission_buffers");
         reject_table(sh_packet, "unverified_scoped_shader");
+        reject_table(std::array<uint32_t, 5>{0xc0031500, 1, 1, 1, 0x41}, "unverified_scoped_dispatch");
+
+        reject_table(std::array<uint32_t, 5>{0xc0012d00, 3, 2, 0x80000000, 0x80000000},
+                     "unverified_scoped_draw");
+
+        // The original packets are valid and their tables remain owned. A
+        // changed command must discard all staged resources and dispatches.
+        auto stale = root(uc_packet);
+        const auto before = stale;
+        store(dcb + 4, uint32_t(uc));
+        std::vector<runtime::live_profile::ScopedDispatchState> states(1);
+        bool rejected = false;
+        try {
+            runtime::live_profile::capture_scoped_state(*engine, mappings, shaders, desc, stale, owned, &states);
+        } catch (const gpu::Error& error) {
+            rejected = std::string_view(error.reason) == "stale_agc_commands" &&
+                       error.queue_id == stale.queue_id && error.submit_pc == pc && error.draw_index == 0;
+        }
+        check(rejected && stale == before && states.size() == 1);
 
         // A minimal pixel header with its only relative SH pair at byte 96.
         // Register it through the service and compare the relocated image.

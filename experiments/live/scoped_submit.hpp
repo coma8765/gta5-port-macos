@@ -28,28 +28,19 @@ inline uint32_t scoped_suspend_point(const services::ScopedAgc& agc,
 // The paused scoped dispatcher has qualified the catalog, live relocation
 // and saved continuation. Accept both eager and PLT function references.
 inline constexpr std::string_view submit_agr_nid = services::submit_agr;
-template<bool compute, bool agr = false>
 inline gpu::SubmissionCapture scoped_submit_packet(cpu::Engine& engine, const services::ScopedMap& mappings,
-                                             const loader::Binding& b, uint64_t pc, uint64_t caller,
-                                             const cpu::Registers& args) {
-    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
-    const auto matches = [&](const loader::SymbolIdentity& id) {
-        return id.module == "libSceAgcDriver.prx" && id.abi == 0x209 && id.version == "257/1" &&
-               id.kind == loader::SymbolKind::function && id.identifier == b.symbol;
-    };
+        const services::ScopedAgc& agc, std::string_view nid, const loader::Binding& b,
+        uint64_t pc, uint64_t caller, const cpu::Registers& args, gpu::Word sequence) {
+    const bool compute = nid == submit_acb_nid;
+    if (!compute && nid != submit_agr_nid && nid != submit_dcb_nid)
+        throw std::invalid_argument("invalid_submit_dcb_site");
     if (!pc || pc == UINT64_MAX || !caller || caller == UINT64_MAX || !b.target ||
-        b.deferred || b.addend || (b.type != 1 && b.type != 6 && b.type != 7) ||
-        b.decision != loader::BindingDecision::bound || b.value != pc || !b.selected ||
-        b.selected->source != loader::ProviderSource::runtime || b.selected->address != pc ||
-        b.symbol.size() != 15 || !b.symbol.starts_with(compute ? submit_acb_nid : agr ? submit_agr_nid : std::string_view(submit_dcb_nid)) ||
-        b.symbol[11] != '#' || b.symbol[13] != '#' ||
-        alphabet.find(b.symbol[12]) == alphabet.npos || alphabet.find(b.symbol[14]) == alphabet.npos ||
-        !matches(b.required) || !matches(b.selected->identity))
+        !services::resolved_function_binding(b, pc, "libSceAgcDriver.prx", nid))
         throw std::invalid_argument(compute ? "invalid_submit_acb_site" : "invalid_submit_dcb_site");
 
     auto packet = args;
     uint32_t queue = 0;
-    if constexpr (compute) {
+    if (compute) {
         queue = uint32_t(args.rdi);
         if (queue < compute_begin || queue >= compute_end)
             throw std::runtime_error("invalid_acb_queue");
@@ -60,30 +51,10 @@ inline gpu::SubmissionCapture scoped_submit_packet(cpu::Engine& engine, const se
         ranges = read_submit_dcb(engine, pc, packet);
     } catch (gpu::Error& error) {
         error.queue_id = queue + 1;
+        if (sequence) error.draw_index = sequence - 1;
         throw;
     }
     ranges.queue_id = queue + 1;
-    const auto [address, size] = ranges.commands;
-    if (!mappings.owns_virtual(address, size)) {
-        gpu::Error error{"unowned_dcb_range", 0, address, size, "metadata"};
-        error.queue_id = ranges.queue_id;
-        error.submit_pc = pc;
-        error.draw_index = 0;
-        throw error;
-    }
-    // Snapshot while paused. The dispatcher owns execution and sequencing.
-    return snapshot_submission(engine.memory(), gpu::Origin::live, pc, 1, ranges);
-}
-
-inline gpu::SubmissionCapture scoped_submit(cpu::Engine& engine, const services::ScopedMap& mappings,
-                                             const loader::Binding& b, uint64_t pc, uint64_t caller,
-                                             const cpu::Registers& args) {
-    return scoped_submit_packet<false>(engine, mappings, b, pc, caller, args);
-}
-
-inline gpu::SubmissionCapture scoped_submit_acb(cpu::Engine& engine, const services::ScopedMap& mappings,
-                                                const loader::Binding& b, uint64_t pc, uint64_t caller,
-                                                const cpu::Registers& args) {
-    return scoped_submit_packet<true>(engine, mappings, b, pc, caller, args);
+    return snapshot_agc_submission(engine, pc, sequence, ranges, packet.rdi, mappings, agc.initialized());
 }
 }

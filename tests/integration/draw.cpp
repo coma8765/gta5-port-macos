@@ -306,6 +306,16 @@ static void check_submit_dcb() {
           result.graphics_error && result.graphics_error->word_address == buffer,
           "wrong DCB or stale error during observation");
 
+    // Identical bytes at a live AGC boundary require session ownership and
+    // initialized driver state. No prior generated capture may escape.
+    startup.origin = gpu::Origin::live;
+    limits.record_draw_inputs = true;
+    runtime::run_prepared(*engine, startup, result, limits, std::chrono::steady_clock::now() + 5s);
+    check(observed == 1 && !result.submission_for_file() && !result.draw_inputs &&
+          !result.submission_registration && result.reason == "invalid_agc_setup" &&
+          result.graphics_error && result.graphics_error->queue_id == 1,
+          "unverified live DCB published a submission");
+    startup.origin = gpu::Origin::generated;
     startup.entry.rdi = stack + 4088;
     runtime::run_prepared(*engine, startup, result, limits, std::chrono::steady_clock::now() + 5s);
     check(observed == 1 && !result.submission_for_file() && result.reason == "invalid_dcb_descriptor" &&

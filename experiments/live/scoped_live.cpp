@@ -710,34 +710,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 progress.guest_queue = compute ? uint32_t(regs.rdi) : 0;
                 progress.first_opcode = 0;
                 progress.command_words = 0;
-                auto capture = compute ? scoped_submit_acb(engine, mappings, b, pc, progress.caller, regs)
-                                       : agr ? scoped_submit_packet<false, true>(engine, mappings, b, pc, progress.caller, regs)
-                                       : scoped_submit(engine, mappings, b, pc, progress.caller, regs);
-                progress.first_opcode = (capture.commands.words.front() >> 8) & 0xff;
+                const auto sequence = progress.guest_queue < compute_end
+                    ? progress.serials[progress.guest_queue] + 1 : 0;
+                auto capture = scoped_submit_packet(engine, mappings, agc, nid, b, pc, progress.caller,
+                                                    regs, sequence);
                 auto& serial = progress.serials.at(progress.guest_queue);
-                capture.sequence = serial + 1;
-                progress.submission = "captured";
+                const auto descriptor = compute ? regs.rsi : regs.rdi;
+                auto owned = [&](uint64_t at, uint64_t bytes, bool code) {
+                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                };
+                progress.first_opcode = (capture.commands.words.front() >> 8) & 0xff;
                 progress.command_words = capture.commands.words.size();
-                if (options.observe && progress.calls >= options.observe) {
-                    ++progress.buffers;
-                    progress.commands.scalar(progress.guest_queue);
-                    progress.commands.scalar(progress.command_words);
-                    progress.commands.add(capture.commands.words.data(), progress.command_words * sizeof(uint32_t));
-                }
-                if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1), video.fresh_graphics());
                 if (progress.capture_path) {
                     std::vector<ScopedDispatchState> states;
-                    try {
-                        capture_scoped_state(engine, mappings, shaders, compute ? regs.rsi : regs.rdi, capture,
-                            [&](uint64_t at, uint64_t bytes, bool code) {
-                                return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                            }, &states);
-                        std::cerr << "scoped_capture_resources=" << capture.resources.size() << '\n';
-                    } catch (const gpu::Error& e) {
-                        std::cerr << "scoped_capture_state=" << e.reason << '\n';
-                    } catch (const std::runtime_error& e) {
-                        std::cerr << "scoped_capture_state=" << e.what() << '\n';
-                    }
+                    capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned, &states);
+                    std::cerr << "scoped_capture_resources=" << capture.resources.size() << '\n';
                     if (!compute && !capture.resources.empty()) {
                         try {
                             const auto units = plan_scoped_graphics(capture.commands.words, capture.commands.address);
@@ -758,13 +745,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.saved = true;
                     throw std::runtime_error("scoped_submission_pending_execution");
                 }
-                const auto descriptor = compute ? regs.rsi : regs.rdi;
                 const auto& words = capture.commands.words;
                 using Work = ScopedQueueWork;
                 const auto work = scoped_queue_work(capture, video.fresh_graphics());
-                auto owned = [&](uint64_t at, uint64_t bytes, bool code) {
-                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                };
+                // A chain may replace the root command span during execution.
+                // Stage the root digest now, commit it only on acceptance.
+                std::optional<checkpoint::Hash> observed;
+                if (options.observe && progress.calls >= options.observe) {
+                    observed.emplace(progress.commands);
+                    observed->scalar(progress.guest_queue);
+                    observed->scalar(progress.command_words);
+                    observed->add(words.data(), words.size() * sizeof(uint32_t));
+                }
+                if (progress.stream)
+                    progress.stream->stage(engine, descriptor, mappings, shaders, capture,
+                                           video.registration(1), video.fresh_graphics());
                 ScopedSyncResult result;
                 progress.submission = "graphics";
                 switch (work) {
@@ -832,6 +827,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (result.interrupt) {
                     queues.trigger_graphics(progress.guest_queue, 0);
                     session.waits.notify_queues(queues);
+                }
+                if (progress.stream) progress.stream->publish();
+                if (observed) {
+                    ++progress.buffers;
+                    progress.commands = *observed;
                 }
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;

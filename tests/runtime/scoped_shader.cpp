@@ -795,6 +795,10 @@ void protected_compute_image(cpu::Engine& engine) {
                 constexpr uint32_t sh = 0xc0036300;
                 candidate.commands.words = {sh_first ? sh : other, at, 0, 0x80000000, count,
                                             sh_first ? other : sh, at, 0, 0x80000000, count};
+                candidate.submit_pc = 0x401000;
+                candidate.commands.address = table + 1024;
+                engine.write(candidate.commands.address,
+                    {reinterpret_cast<const uint8_t*>(candidate.commands.words.data()), candidate.commands.words.size() * 4});
                 runtime::live_profile::capture_scoped_state(engine,mappings,registry,slot,candidate,owned);
                 return candidate.resources;
             };

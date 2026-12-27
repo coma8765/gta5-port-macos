@@ -1,4 +1,6 @@
 #include "runtime/agc_dynamic_capture.hpp"
+#include "runtime/agc_submit.hpp"
+#include "services/agc.hpp"
 
 #include <array>
 #include <bit>
@@ -209,6 +211,16 @@ void test_repeated_table_budget_is_transactional() {
 
 void test_positive_inventory_and_coalescing() {
     Fixture f;
+    constexpr uint64_t packet = stack + 512, pc = 0x60000000;
+    services::Agc agc;
+    put(f.engine, stack, std::array<uint8_t, 32>{0, 0, 0, 0, 1});
+    agc.initialize(f.engine.memory(), stack, 13);
+    put(f.engine, packet, std::array<uint64_t, 2>{f.base, f.words.size()});
+    const auto ranges = read_submit_dcb(f.engine, pc, {.rdi = packet});
+    auto raw = snapshot_agc_submission(f.engine, pc, 11, ranges, packet, f.direct, agc.initialized());
+    require(raw.commands == f.capture.commands && raw.queue_id == 1 && raw.sequence == 11,
+            "v13 submission identity or span changed");
+    f.capture = std::move(raw);
     const services::Shader::ProgramPair pair{8, 0x4000, 9, 0xcafe0000};
     require(f.shaders.verified_program(f.engine.memory(), pair).has_value(),
             "registered SH program fixture invalid");
@@ -217,6 +229,17 @@ void test_positive_inventory_and_coalescing() {
         gpu::BufferRange{0x300000, 368}, gpu::BufferRange{0x400000, 400}});
     require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state),
             "valid dynamic capture rejected");
+    validate_agc_submission(f.engine, f.capture, packet);
+    require(gpu::decode_submission(gpu::encode_submission(f.capture)) == f.capture,
+            "AGC metadata lost in PS5S");
+    try {
+        validate_agc_submission(f.engine, f.capture, f.tables[0] - 8);
+        throw std::runtime_error("accepted packet alias with a captured table");
+    } catch (const gpu::Error& error) {
+        require(std::string_view(error.reason) == "agc_descriptor_alias" &&
+                error.queue_id == 1 && error.draw_index == 10 && error.submit_pc == pc,
+                "lost rejected submission identity");
+    }
     require(f.capture.resources.size() == 3 &&
                 f.capture.resources[0].address == f.tables[0] &&
                 f.capture.resources[0].bytes.size() == (600 + 4 + 2) * 8,

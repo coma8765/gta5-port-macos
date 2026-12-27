@@ -92,7 +92,7 @@ struct PausedRegisterCapture {
     const services::Shader& shaders;
     const services::DirectMemory& direct_memory;
 
-    void append(gpu::SubmissionCapture&, DrawInputRecording*) const;
+    bool append(gpu::SubmissionCapture&, DrawInputRecording*) const;
 };
 
 // The owner supplies the mapped engine and runnable contexts. Dispatch rotates
@@ -350,6 +350,7 @@ public:
     unsigned continued_shader_calls() const { return shader_calls; }
     unsigned continued_platform_calls() const { return platform_calls; }
     unsigned created_pixel_shaders() const { return pixel_shaders; }
+    const services::DirectMemory& submission_mappings() const { return direct_memory; }
     DynamicCaptureStatus capture_register_resources(gpu::SubmissionCapture&, DrawInputRecording* = nullptr,
                                                    LiveCpuTiming* timing = nullptr,
                                                    bool optimize_capture = false);
