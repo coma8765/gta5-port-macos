@@ -128,6 +128,11 @@ for prefix in FLAG_CASES:
 PROGRAMS.append([(0, '39d0 723c 85db 7938 ffc1 eb34'),
                  (64, '8b06 83c001 eb19'), (96, '41ffe2')])
 
+# A join whose minimum prior charge and minimum visit count come from
+# different predecessors. The first instruction at the join may fault.
+PROGRAMS.append([(0, '85c9 741c ffc0 ffc0 ffc0 ffc0 eb32'),
+                 (32, 'eb0e'), (48, 'eb0e'), (64, '8b1e 41ffe2')])
+
 
 def program():
     image = bytearray([0xcc] * 8192)
@@ -182,14 +187,21 @@ def generate(folder):
     source = source.replace(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
-    for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset'):
+    for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
+                 'accounted', 'accounted_lazy_offset'):
         plans = () if name == 'ordinary' else graphs
-        lazy = name.startswith('lazy')
+        lazy = 'lazy' in name
+        accounted = name.startswith('accounted')
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
-                                    offsets={} if name.endswith('offset') else None, lazy_flags=lazy))
+                                    offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
+                                    edge_accounting=accounted))
+        if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
+            raise ValueError('incorrect accounting mode in graph fixture')
+        if accounted and ('--left;' in output or 'credit -=' not in output or 'visits +=' not in output):
+            raise ValueError('missing edge adjustments')
         if lazy:
-            for j in range(FLAG_BASE, len(PROGRAMS)):
+            for j in range(FLAG_BASE, FLAG_BASE + len(FLAG_CASES) + 1):
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
                 if not any(marker in body.split('L1:', 1)[0] for marker in ('deferred_add(', 'deferred_logic(')):
                     raise ValueError(f'flag case {j} did not exercise deferral')

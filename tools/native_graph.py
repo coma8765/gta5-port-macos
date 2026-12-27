@@ -32,6 +32,34 @@ class Graph:
     nodes: tuple[Block, ...]
 
 
+def distances(graph):
+    """Shortest prior charges and block visits at each validated graph label.
+
+    These are independent minima over all legal edges, including cold returns.
+    Unknown charge bounds or unreachable nodes retain ordinary accounting.
+    """
+    if any(type(n.steps) is not int or not 1 <= n.steps <= 64 for n in graph.nodes):
+        return None
+
+    def shortest(cost):
+        work = [(0, k) for k in graph.roots]
+        heapify(work)
+        result = [None] * len(graph.nodes)
+        while work:
+            before, u = heappop(work)
+            if result[u] is not None:
+                continue
+            result[u] = before
+            for v in graph.nodes[u].successors:
+                heappush(work, (before + cost(graph.nodes[u]), v))
+        return result
+
+    steps = shortest(lambda node: node.steps)
+    if None in steps:
+        return None
+    return tuple(zip(steps, shortest(lambda node: 1)))
+
+
 def _edges(seq, continuations):
     """Cross-check the lowered terminator against its decoded operands."""
     i, _, out, cc = seq[-1]
