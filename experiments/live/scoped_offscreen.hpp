@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <string_view>
 
 namespace ps5::runtime::live_profile {
 // A root with no explicit flip can still transfer control to a display
@@ -132,7 +133,7 @@ auto scoped_host_replay(ScopedShaderRequests* requests, Render&& render,
     return result;
 }
 
-// Only direct batches without a complete pack identity or a matching pack
+// Direct and preclear batches without a complete identity or matching pack
 // may use the compatibility renderer and its independent resource checks.
 // An existing pack must pass every validation and execute successfully.
 inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine& engine, const services::ScopedMap& mappings,
@@ -143,6 +144,8 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         const char* capture_dir = nullptr, ScopedShaderRequests* requests = nullptr,
         std::optional<gpu::BufferRange> previous_fill = {}) try {
     const bool direct = direct_indexed_display(capture.commands.words);
+    const bool preclear = preclear_indexed_display(capture.commands.words);
+    const bool compatibility = direct || preclear;
     const auto* registration = video.registration(1);
     if (!registration) throw std::runtime_error("missing_offscreen_display_bounds");
     const auto attr = std::bit_cast<std::array<uint32_t,20>>(registration->attribute);
@@ -157,15 +160,16 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     exclude_display(descriptor,16);
     auto ranges = capture_resources(engine,mappings,capture,shaders,nullptr,&display);
     if (!ranges.missing.empty()) {
-        if (direct) return std::nullopt;
+        if (compatibility) return std::nullopt;
         throw std::runtime_error("incomplete_offscreen_ranges");
     }
     auto original = gpu::encode_submission(capture);
     const bool extended = !ranges.overflow.empty();
     if (extended) original = gpu::indexed_identity(original,gpu::stream::encode_ranges(ranges.overflow,{}));
     const auto path = std::filesystem::path(store) / scoped_shader_key(original);
-    if (direct && !(requests && extended) && std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found)
-        return std::nullopt;
+    const bool absent = compatibility &&
+        std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found;
+    if (absent && !(requests && extended)) return std::nullopt;
     for (auto& r : ranges.overflow) capture.resources.push_back(std::move(r));
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
@@ -176,8 +180,26 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
             throw std::runtime_error("unsupported_indexed_context_recovery");
         std::fprintf(stderr, "scoped_indexed_skipped_context_pairs=%zu\n", plan.skipped_context_pairs);
     }
-    if (direct && (!plan.flip || plan.segments.size() != 1))
+    if (compatibility && (!plan.flip || plan.segments.size() != 1))
         throw std::runtime_error("invalid_scoped_indexed_chain");
+    if (preclear && absent) {
+        // Before requesting a draw pack prove that the chain can own this
+        // grid itself. A different kernel still needs independent fallback
+        // validation. Never retry via fallback once a pack has been selected.
+        const auto& steps = plan.segments.front().queue.steps;
+        const auto launch = std::ranges::find_if(steps, [](const auto& step) {
+            return std::holds_alternative<gpu::GridStep>(step);
+        });
+        if (launch == steps.end()) throw std::runtime_error("invalid_scoped_indexed_chain");
+        try {
+            (void)gpu::indexed_clear(capture,std::get<gpu::GridStep>(*launch),memory);
+        } catch (const gpu::Error& error) {
+            const std::string_view reason = error.reason;
+            if (reason == "unsupported_indexed_clear_layout" || reason == "unsupported_indexed_clear_kernel" ||
+                reason == "missing_indexed_clear_register" || reason == "missing_range") return std::nullopt;
+            throw;
+        }
+    }
     auto require_pack = [&](bool stream) {
         if ((!stream || extended) && std::filesystem::is_directory(path)) return;
         if (requests && (extended || !stream) &&

@@ -10,6 +10,41 @@
 #include <tuple>
 
 namespace ps5::runtime::live_profile {
+// Routing hint for a complete tiled IMAGE_STORE launch before the wait.
+// Only the reducer, bound kernel and journal can authorize its effects.
+inline bool preclear_indexed_display(std::span<const uint32_t> words) {
+    bool clear = false, wait = false, draw = false;
+    while (!words.empty()) {
+        const auto h = words.front();
+        const size_t n = h == 0x80000000 ? 1 : 2 + ((h >> 16) & 0x3fff);
+        if (n > words.size() || h == 0xc00c3f00 || h == 0xc0031500 || h == 0xc0012d00) return false;
+        if (h == 0xc00c7600 && words[1] == 0x240 && words.size() > n && words[n] == 0xc0031500) {
+            // Twelve user words, dispatch, CS_PARTIAL_FLUSH and global acquire.
+            // A one-group store can be a single texel, with no whole-image authority.
+            if (clear || wait || words.size() < 29 || ((words[3] >> 20) & 511) != 56 ||
+                words[5] != 0xd1b00f2e || !words[15] || !words[16] || (words[15] == 1 && words[16] == 1) ||
+                words[17] != 1 || words[18] != 0x41 ||
+                words[19] != 0xc0004600 || words[20] != 0x407 || words[21] != 0xc0065800 ||
+                words[22] || words[23] != UINT32_MAX || words[24] != 0xff || words[25] ||
+                words[26] || words[27] != 0x19 || words[28] != 0x103c0) return false;
+            clear = true;
+            words = words.subspan(29);
+            continue;
+        }
+        if (h == 0xc0021018) {
+            if (wait || !clear) return false;
+            wait = true;
+        }
+        if (h == 0xc0033500) {
+            if (!wait) return false;
+            draw = true;
+        }
+        if (h == 0xc004105c) return draw;
+        words = words.subspan(n);
+    }
+    return false;
+}
+
 // The caller owns the surface registration, shader proofs and ordered rendering.
 // Keep the guest paused until the journal has committed and the caller can flip.
 inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
@@ -56,11 +91,14 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
         std::ranges::none_of(checked.segments.front().queue.steps, [](const auto& step) {
             return std::holds_alternative<gpu::GridStep>(step);
         });
+    const bool preclear = checked.segments.size() == 1 && !direct &&
+                          preclear_indexed_display(base.commands.words);
+    const bool display_only = direct || preclear;
     require(writes.size() == (direct ? 2 : 3) && checked.segments.size() == plan.segments.size() &&
             !checked.existing_display && !plan.existing_display &&
             checked.wait && plan.wait && checked.flip && plan.flip &&
-            (direct || checked.before_flip) && bool(checked.before_flip) == bool(plan.before_flip) &&
-            checked.draws >= (direct ? 1u : 2u) && checked.draws == plan.draws);
+            (display_only || checked.before_flip) && bool(checked.before_flip) == bool(plan.before_flip) &&
+            checked.draws >= (display_only ? 1u : 2u) && checked.draws == plan.draws);
     auto wait = [](const auto& w) { return std::tie(w.offset,w.handle,w.index); };
     auto flip = [](const auto& f) { return std::tie(f.offset,f.handle,f.buffer,f.mode,f.argument); };
     auto guard = [](const auto& g) { return std::tie(g.predicate,g.child,g.count); };
@@ -162,6 +200,15 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
                 };
                 require(sh(0x2e43) == 0xd1b00f2e);
                 const auto clear = gpu::indexed_clear(capture,*launch,memory);
+                if (preclear) {
+                    require(launch->offset < checked.wait->offset && !draws);
+                    const auto bound = gpu::bind_indexed_program(capture.resources,*launch);
+                    require(programs.contains(bound.header_address) && programs.contains(bound.code_address));
+                    // No offscreen draw supersedes this write. Only accept the
+                    // exact bytes recomputed from the paused input snapshots.
+                    const auto output = std::ranges::find(writes,clear.address,&gpu::Resource::address);
+                    require(output != writes.end() && output->bytes == clear.bytes);
+                }
                 color = gpu::rgba_tiles(clear.address,launch->x*8,launch->y*8);
                 require(color->size == clear.bytes.size());
                 claim(color->address,color->size);
@@ -178,7 +225,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
                 });
                 const auto offset = s.offset+draw.indices.draw_offset;
                 ++draws;
-                if (!direct && draws < checked.draws) {
+                if (!display_only && draws < checked.draws) {
                     require((draws > 1 || acquired) && offset < checked.wait->offset &&
                             target.color == *color && !target.cmask);
                 } else {
@@ -187,7 +234,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
                     if (display) {
                         // One uninterrupted terminal batch. A global acquire
                         // would require a separate display resource version.
-                        require(direct && !acquired && target.color == display->color &&
+                        require(display_only && !acquired && target.color == display->color &&
                                 target.cmask == display->cmask && target.cmask_bytes == display->cmask_bytes);
                     } else {
                         require(direct || acquired);
@@ -224,9 +271,11 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
     for (const auto& s : checked.segments) {
         size_t nop = 0;
         for (const auto& step : s.queue.steps) {
-            if (std::holds_alternative<gpu::IndexedDrawStep>(step)) {
+            if (preclear && std::holds_alternative<gpu::GridStep>(step)) {
+                stage_output(color->address,color->size,[&](Address a,const auto& b) { journal.stage_dense_image(a,b); });
+            } else if (std::holds_alternative<gpu::IndexedDrawStep>(step)) {
                 ++draws;
-                if (color && draws == checked.draws-1)
+                if (!preclear && color && draws == checked.draws-1)
                     stage_output(color->address,color->size,[&](Address a,const auto& b) { journal.stage_offscreen(a,b); });
                 if (draws == checked.draws) {
                     stage_output(display_address,display->color.size,[&](Address a,const auto& b) { journal.stage_attachment(a,b); });
