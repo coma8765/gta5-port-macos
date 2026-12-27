@@ -172,6 +172,17 @@ PROGRAMS.append([(0, '85c9 741c 29d0 eb38'), (32, '31c0 eb1c'),
                  (64, '488b2e eb1b'), (96, '8945f8 01d0 eb19')])
 
 
+# Three dependent loads reload the same base on every edge. The data
+# window must follow the live guest address, including page crossings.
+PROGRAMS.append([(0, '488b36 eb1b'), (32, '488b36 eb1b'),
+                 (64, '488b36 eb1b'), (96, 'ffc9 759c')])
+
+# Reread through an alias after a store. One arm overwrites SIL, the
+# other loads a completely different RSI before both reach the store.
+PROGRAMS.append([(0, '8b06 85c9 741a 4088d6 eb35'), (32, '488b37 eb1b'),
+                 (64, '894604 eb1b'), (96, '488b1e eb1b')])
+
+
 def program():
     image = bytearray([0xcc] * 8192)
     rows = []
@@ -227,7 +238,7 @@ def generate(folder):
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
                  'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset',
-                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset'):
+                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset', 'accounted_frame_flow_data_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
         flow = 'flow' in name
@@ -236,7 +247,14 @@ def generate(folder):
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name))
+                                    edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name,
+                                    data_offsets='data' in name))
+        if ('data_ram(' in output) != ('data' in name):
+            raise ValueError('incorrect data reuse mode')
+        if 'data' in name:
+            body = output.split(f'void graph{BASE + 30*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if body.count('data_ram(') != 3 or body.count('m.operand<false>') != 3:
+                raise ValueError('dependent reads do not exercise data reuse')
         if ('frame_proof = proof +' in output) != ('frame' in name):
             raise ValueError('incorrect frame derivation mode')
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:

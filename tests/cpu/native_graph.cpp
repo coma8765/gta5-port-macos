@@ -1,5 +1,8 @@
 #include "native_graph_state.hpp"
+#include <algorithm>
 #include <bit>
+#include <chrono>
+#include <string_view>
 #include <cstdio>
 
 using namespace graph_test;
@@ -754,6 +757,98 @@ void mixed_frame_flags() {
     }
 }
 
+// The same dispatch reads a new pointer at every step. A repeated
+// permission check would often hit its indexed window, so benchmark
+// against the normal graph, including graph entry and loop accounting.
+State chain(unsigned iterations) {
+    auto s = seed(30);
+    s.r[1] = iterations;
+    std::array<uint64_t,8> slots{data+320, data+4256, data+1024, data+8152,
+                                 data+40, data+5760, data+3048, data+7280};
+    for (unsigned j = 0; j < slots.size(); ++j)
+        put(s,slots[j],slots[(j+1)%slots.size()]);
+    return s;
+}
+
+void data_paths() {
+    auto run = accounted_frame_flow_data_offset;
+    auto s = chain(5);
+    compare(run,s,{});
+    auto result = s;
+    const auto stats = run(result,{});
+    require(result.r[6] == data+7280 && result.retired == 40 && stats.blocks == 20 &&
+            result.page == s.page && result.pc == s.pc+100, "dependent data graph");
+    for (const auto next : std::array<uint64_t,7>{
+             data+4093, data+8185, data-1, code, 0, UINT64_MAX, 1ull<<47}) {
+        auto changed = s;
+        put(changed,changed.r[6],next);
+        for (unsigned n = 0; n <= 9; ++n) compare(run,changed,{.budget=n});
+        compare(run,changed,{.fence=data+4100});
+    }
+    for (bool partial : {false,true}) {
+        for (auto target : std::array<uint64_t,7>{
+                 data+800, data+320, data+4092, data+8184, data+8192, code, UINT64_MAX}) {
+            auto initial = seed(31);
+            initial.r[1] = partial;
+            if (partial) {
+                // SIL changes the low byte. Control the upper bits via
+                // the previous load address if it is itself readable.
+                if (target < data || target >= data+8192) continue;
+                initial.r[6] = target & ~255ull;
+                initial.r[2] = target & 255;
+            }
+            put(initial,initial.r[7],target);
+            for (Run cfg : {Run{}, Run{.protect=true}, Run{.fence=data+4100},
+                            Run{.stop=initial.pc+64}, Run{.service=initial.pc+96}})
+                compare(run,initial,cfg);
+            for (unsigned n = 0; n <= 11; ++n) compare(run,initial,{.budget=n});
+            for (unsigned n = 1; n <= 5; ++n) compare(run,initial,{.cancel_at=n});
+            if (target >= data && target <= data+8184) {
+                auto dest = initial;
+                run(dest,{});
+                require(dest.r[3] == word(dest,target) &&
+                        word(dest,target+4,4) == word(initial,initial.r[6],4),
+                        "stale data after aliased write");
+            }
+        }
+    }
+}
+
+void benchmark_data() {
+    constexpr unsigned loops = 200003;
+    constexpr Runner runners[]{accounted_frame_flow_offset, accounted_frame_flow_data_offset};
+    const auto initial = chain(loops);
+    // The nonuniform mapping cannot grant the read-only page for writes.
+    // Run it last because restoring protection can keep a mapping split.
+    for (Run cfg : {Run{.budget=UINT64_MAX}, Run{.budget=UINT64_MAX,.protect=true}}) {
+        auto expected = initial;
+        ordinary(expected,cfg);
+        require(expected.retired == 8*loops, "incomplete reference chain");
+        std::array<double,16> times[2]{}, differences{};
+        for (int round = -2; round < 16; ++round) {
+            for (unsigned step = 0; step < 2; ++step) {
+                auto state = initial;
+                const unsigned mode = step ^ unsigned((round+2)%2);
+                using Clock = std::chrono::steady_clock;
+                const auto start = Clock::now();
+                const auto stats = runners[mode](state,cfg);
+                const auto elapsed = std::chrono::duration<double,std::nano>(Clock::now()-start);
+                require(state == expected && stats.blocks == 4*loops, "data timing state mismatch");
+                if (round >= 0) times[mode][round] = elapsed.count() / (3*loops);
+            }
+            if (round >= 0) differences[round] = times[0][round] - times[1][round];
+        }
+        auto median = [](auto a) {
+            std::sort(a.begin(),a.end());
+            return (a[7]+a[8])/2;
+        };
+        std::printf("%s ns/load, graph %.3f, data %.3f, paired savings %.3f, wins %zu/16\n",
+                    cfg.protect ? "mixed permissions" : "uniform", median(times[0]), median(times[1]),
+                    median(differences), size_t(std::count_if(differences.begin(),differences.end(),
+                                                             [](double x) { return x > 0; })));
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -798,7 +893,13 @@ void offset_paths() {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark-data") {
+        benchmark_data();
+        return 0;
+    }
+    data_paths();
+    exercise(accounted_frame_flow_data_offset);
     exercise(selected);
     exercise(granted);
     exercise(offset);

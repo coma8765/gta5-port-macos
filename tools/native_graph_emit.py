@@ -1,5 +1,6 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
 from collections import Counter
+from functools import partial
 
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local
@@ -37,7 +38,9 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False):
+         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False):
+    if data_offsets and offsets is None:
+        raise ValueError('data offsets require graph offsets')
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     nodes = graph.nodes
@@ -96,6 +99,22 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     yield '  }'
     # Every ingress initializes the same local bank. A join can see
     # different dirty registers on each predecessor, including back edges.
+    if data_offsets:
+        # Pointer values often reload between uses. Check the live guest
+        # address on every group, including after joins and partial writes.
+        # One graph invocation has exclusive ownership, just like stack_ram.
+        bind = partial(bind, data=True)
+        yield '''  uint64_t data_start = 0, data_size = 0;
+  uint8_t* data_host = nullptr;
+  [[maybe_unused]] auto data_ram = [&](uint64_t addr, unsigned width, bool write) __attribute__((always_inline)) {
+    const auto off = addr - data_start;
+    if (width && width <= data_size && off <= data_size - width) return data_host + off;
+    auto* p = write ? m.ram<true>(addr, width) : m.ram<false>(addr, width);
+    if (p) m.windows.select(addr).borrow_writable(m.memory, [&](uint64_t start, uint64_t size, uint8_t* host) {
+      data_start = start; data_size = size; data_host = host;
+    });
+    return p;
+  };'''
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
     plan_flags = flow = None
@@ -273,8 +292,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             # Flow and accounting can span the entire graph. The simpler
             # policy only needs the selected producer and overwrite range.
             flag_range = flow or j <= overwrite or (recipe and j >= len(seq)-2)
-            if (distances or flag_range or frame_offsets) and body != lower(i)[0]:
-                policy = 'accounting' if distances else 'flag' if flag_range else 'frame'
+            if (distances or flag_range or frame_offsets or data_offsets) and body != lower(i)[0]:
+                policy = 'accounting' if distances else 'flag' if flag_range else 'frame' if frame_offsets else 'data'
                 raise ValueError(f'noncanonical graph {policy} helper')
             refusal = f'return {save(literal(i.address), j, fault=True)}'
             if flow:

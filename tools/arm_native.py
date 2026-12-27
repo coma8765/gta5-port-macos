@@ -137,7 +137,7 @@ def continuations(blocks):
     return targets
 
 
-def fuse(seq, stack_singles=False):
+def fuse(seq, stack_singles=False, *, data=False):
     """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
     # Track ordinary PUSH/POP changes algebraically. Close a group on
     # any explicit register use (even a read) or implicit clobber. REG
@@ -179,12 +179,16 @@ def fuse(seq, stack_singles=False):
             changed.discard(4)
         for reg in changed:
             active.pop(reg, None)
-    return [g for g in groups if len(g['uses']) >= 2 or (stack_singles and g['base'] in (4, 5))]
+    # Only scalar moves acquire a new singleton guard. Other instructions
+    # may need an alignment or mode check before touching the window cache.
+    return [g for g in groups if len(g['uses']) >= 2 or (stack_singles and g['base'] in (4, 5))
+            or (data and g['base'] not in (4, 5) and
+                seq[g['uses'][0][0]][0].mnemonic in ('mov', 'movzx', 'movsx', 'movsxd'))]
 
 
-def bind(seq, resume):
+def bind(seq, resume, *, data=False):
     guards, operands = {}, {}
-    for g in fuse(seq, stack_singles=True):
+    for g in fuse(seq, stack_singles=True, data=data):
         j, disp, pos, _ = g['uses'][0]
         name = f'window{j}'
         lo, reg, write = g['start'], g['base'], int(g['write'])
@@ -192,7 +196,11 @@ def bind(seq, resume):
         # check proves each nonnegative offset fits in that same object.
         addr = f'regs[{reg}] + {literal(disp + lo - pos)}'
         ram = f'stack_ram<{write}, {int(reg == 5)}>' if reg in (4, 5) else f'ram<{write}>'
-        guards[j] = name, f"m.{ram}({addr}, {g['end'] - lo})"
+        size = g['end'] - lo
+        if data and reg not in (4, 5):
+            guards[j] = name, f'data_ram({addr}, {size}, {write})'
+        else:
+            guards[j] = name, f'm.{ram}({addr}, {size})'
         for k, d, p, width in g['uses']:
             addr = f'regs[{reg}] + {literal(d)}'
             operands[k] = f'm.operand<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
@@ -224,7 +232,9 @@ def verified_ret(slot, options, refusal, remaining):
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False):
+         flag_flow=False, frame_offsets=False, data_offsets=False):
+    if data_offsets and offsets is None:
+        raise ValueError('data offsets require graph offsets')
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     # Plan the exact public entries once. A single observed interior PC
@@ -294,7 +304,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
-                                          flag_flow=flag_flow, frame_offsets=frame_offsets)
+                                          flag_flow=flag_flow, frame_offsets=frame_offsets,
+                                          data_offsets=data_offsets)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     yield '#ifdef PS5_ARM_FIXED_PAGES'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'
@@ -416,6 +427,8 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--graph-data-offsets', action='store_true',
+                     help='reuse a checked writable host range for dynamic graph data (requires --graph-offsets)')
     cli.add_argument('--graph-frame-offsets', action='store_true',
                      help='experimentally carry checked RBP ranges (requires --graph-offsets)')
     cli.add_argument('--graph-lazy-flags', action='store_true',
@@ -448,6 +461,8 @@ def main():
         cli.error('--graph-flag-flow requires --graph-trace')
     if args.graph_edge_accounting and not args.graph_trace:
         cli.error('--graph-edge-accounting requires --graph-trace')
+    if args.graph_data_offsets and not args.graph_offsets:
+        cli.error('--graph-data-offsets requires --graph-offsets')
     if args.graph_frame_offsets and not args.graph_offsets:
         cli.error('--graph-frame-offsets requires --graph-offsets')
     if args.graph_offsets and not args.graph_trace:
@@ -537,7 +552,8 @@ def main():
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
-                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):
+                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
+                         data_offsets=args.graph_data_offsets):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

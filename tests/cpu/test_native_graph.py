@@ -30,6 +30,35 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_data_offset_activation(self):
+        blocks, spans = inventory([(0, '488b36 eb00 488b36 ebf6')])
+        graph, = choose(blocks, spans, [0, 5, 0, None]*3)
+        args = (blocks, spans, set(), None, [graph])
+        with self.assertRaisesRegex(ValueError, 'data offsets require graph offsets'):
+            list(arm.emit(*args, data_offsets=True))
+        control = list(arm.emit(*args, offsets={}))
+        self.assertEqual(control, list(arm.emit(*args, offsets={}, data_offsets=False)))
+        self.assertNotIn('data_ram', '\n'.join(control))
+        text = '\n'.join(arm.emit(*args, offsets={}, data_offsets=True))
+        self.assertEqual(text.count('data_ram(regs[6]'), 2)
+        blocks[BASE][0][1].append('regs[6] = 0;')
+        with self.assertRaisesRegex(ValueError, 'noncanonical graph data helper'):
+            list(arm.emit(*args, offsets={}, data_offsets=True))
+
+    def test_data_offsets_use_live_base(self):
+        # CDQ and DIV write EDX implicitly, the FP helper writes it by
+        # reference, and the last case changes only the low byte of RSI.
+        for raw in ('8b1a 99 8b0a', '8b1a f7f1 8b0a', '8b1a c5fa2cd0 8b0a', '8b06 4088d6 8b1e'):
+            blocks, _ = inventory([(0, raw)])
+            guards, ops = arm.bind(blocks[BASE], 'false', data=True)
+            self.assertEqual(set(guards), {0, 2})
+            self.assertEqual(guards[0][1], guards[2][1])
+            self.assertIn('window2', ops[2])
+        # Indexed, aligned vector, fixed, and stack reads keep their old paths.
+        for raw in ('488b1c0e', 'c5f82806', '8b0500000000', '488b0424'):
+            blocks, _ = inventory([(0, raw)])
+            self.assertEqual(arm.bind(blocks[BASE], 'false'), arm.bind(blocks[BASE], 'false', data=True))
+
     def test_empty_fixed_page_plan(self):
         blocks, spans = inventory([(0, 'c3')])
         header = '\n'.join(arm.emit(blocks, spans, set(blocks)))
