@@ -2,6 +2,7 @@
 #include "scoped_mip.hpp"
 #include <cmath>
 #include "gpu/metal/metal_blend.hpp"
+#include "gpu/metal/color_pass.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -218,13 +219,12 @@ struct Pipeline {
         desc.fragmentFunction = [library newFunctionWithName:@"modulate"];
         require(desc.vertexFunction && desc.fragmentFunction, "indexed_shader_missing");
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        configure_blend(desc.colorAttachments[0], BlendMode::source_over);
+        configure_blend(desc.colorAttachments[0], decode_blend_equations(0x65010504, 0));
         state = [device newRenderPipelineStateWithDescriptor:desc error:nil];
         require(state != nil, "indexed_pipeline_unavailable");
         desc.fragmentFunction = [library newFunctionWithName:@"coverage_mask"];
         require(desc.fragmentFunction != nil, "indexed_mask_shader_missing");
-        desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
-        desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        configure_blend(desc.colorAttachments[0], decode_blend_equations(0x61070504, 0));
         maskState = [device newRenderPipelineStateWithDescriptor:desc error:nil];
         auto sampler = [MTLSamplerDescriptor new];
         sampler.sAddressMode = sampler.tAddressMode = MTLSamplerAddressModeRepeat;
@@ -236,18 +236,8 @@ struct Pipeline {
         require(maskState && filtering, "indexed_mask_pipeline_unavailable");
     }
 
-    id<MTLTexture> texture(MTLPixelFormat format, NSUInteger width, NSUInteger height,
-                           MTLTextureUsage usage) const {
-        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                      width:width height:height mipmapped:format == MTLPixelFormatBGRA8Unorm_sRGB];
-        desc.storageMode = MTLStorageModeShared;
-        desc.usage = usage;
-        auto image = [device newTextureWithDescriptor:desc];
-        require(image != nil, "indexed_texture_unavailable");
-        return image;
-    }
-
-    void render(id<MTLTexture> target, const ScopedIndexedDraw& draw, bool first) const {
+    void encode(id<MTLCommandBuffer> commands, id<MTLTexture> target,
+                const ScopedIndexedDraw& draw, bool first) const {
         auto indices = [device newBufferWithBytes:draw.indices.data() length:draw.indices.size_bytes()
                                           options:MTLResourceStorageModeShared];
         auto vertices = [device newBufferWithBytes:draw.vertices.data() length:draw.vertices.size()
@@ -256,8 +246,10 @@ struct Pipeline {
         const bool mask = !draw.coverage.empty();
         const unsigned imageWidth = draw.coverage.size() == 144 ? 128 : 512;
         const unsigned imageHeight = draw.coverage.size() == 96 ? 256 : imageWidth;
-        auto image = mask ? texture(MTLPixelFormatBGRA8Unorm_sRGB, imageWidth, imageHeight, MTLTextureUsageShaderRead)
-                          : texture(MTLPixelFormatRGBA8Unorm, 1, 1, MTLTextureUsageShaderRead);
+        auto image = metal::color_texture(device, mask ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm,
+                                           mask ? imageWidth : 1, mask ? imageHeight : 1,
+                                           MTLTextureUsageShaderRead, mask);
+        require(image != nil, "indexed_texture_unavailable");
         if (mask) {
             for (unsigned level = 0; level < image.mipmapLevelCount; ++level) {
                 auto bytes = scoped_mip_level(draw.rgba, level);
@@ -269,34 +261,22 @@ struct Pipeline {
             [image replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
                        withBytes:draw.rgba.data() bytesPerRow:4];
         }
-        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        auto color = pass.colorAttachments[0];
-        color.texture = target;
-        color.loadAction = first ? MTLLoadActionClear : MTLLoadActionLoad;
-        color.clearColor = MTLClearColorMake(0, 0, 0, 0);
-        color.storeAction = MTLStoreActionStore;
-        auto command = [queue commandBuffer];
-        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
-        require(encoder != nil, "indexed_encoder_unavailable");
-        [encoder setRenderPipelineState:(mask ? maskState : state)];
-        if (mask) {
-            [encoder setFragmentSamplerState:filtering atIndex:0];
-            const auto params = mask_parameters(draw.coverage);
-            [encoder setFragmentBytes:&params length:sizeof(params) atIndex:1];
-        }
-        [encoder setViewport:MTLViewport{0, 0, double(target.width), double(target.height), 0, 1}];
-        [encoder setScissorRect:MTLScissorRect{0, 0, target.width, target.height}];
-        [encoder setCullMode:MTLCullModeNone];
-        [encoder setVertexBuffer:vertices offset:0 atIndex:0];
-        [encoder setVertexBytes:draw.matrix.data() length:draw.matrix.size() atIndex:1];
-        [encoder setFragmentBytes:draw.controls.data() length:draw.controls.size() atIndex:0];
-        [encoder setFragmentTexture:image atIndex:0];
-        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:draw.indices.size()
-                             indexType:MTLIndexTypeUInt32 indexBuffer:indices indexBufferOffset:0];
-        [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-        require(command.status == MTLCommandBufferStatusCompleted, "indexed_draw_failed");
+        const auto bind = [&](id<MTLRenderCommandEncoder> encoder) {
+            if (mask) {
+                [encoder setFragmentSamplerState:filtering atIndex:0];
+                const auto params = mask_parameters(draw.coverage);
+                [encoder setFragmentBytes:&params length:sizeof(params) atIndex:1];
+            }
+            [encoder setVertexBytes:draw.matrix.data() length:draw.matrix.size() atIndex:1];
+            [encoder setFragmentBytes:draw.controls.data() length:draw.controls.size() atIndex:0];
+            [encoder setFragmentTexture:image atIndex:0];
+        };
+        const RasterState raster{0, 0, double(target.width), double(target.height),
+                                 0, 0, Word(target.width), Word(target.height),
+                                 BlendMode::source_over, Word(draw.indices.size())};
+        require(metal::encode_color_pass(commands, target, mask ? maskState : state,
+                    first ? MTLLoadActionClear : MTLLoadActionLoad, raster,
+                    {draw.vertices, vertices, indices}, nil, bind), "indexed_encoder_unavailable");
     }
 };
 }
@@ -307,18 +287,32 @@ std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
     @autoreleasepool {
         @try {
             static const Pipeline pipeline;
-            auto target = pipeline.texture(MTLPixelFormatBGRA8Unorm, width, height, MTLTextureUsageRenderTarget);
-            std::vector<uint8_t> pixels(size_t(width) * height * 4);
-            for (size_t i = 0; i < draws.size(); ++i) @autoreleasepool {
-                pipeline.render(target, draws[i], i == 0);
-                if (!i || i + 1 == draws.size())
-                    [target getBytes:pixels.data() bytesPerRow:width * 4
-                          fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
-                // A transparent clear is a coverage sentinel, never a substitute for guest input.
-                if (!i) for (size_t a = 3; a < pixels.size(); a += 4)
-                    require(pixels[a] == 255, "incomplete_indexed_coverage");
+            auto target = metal::color_texture(pipeline.device, MTLPixelFormatBGRA8Unorm,
+                                               width, height, MTLTextureUsageRenderTarget);
+            require(target != nil, "indexed_texture_unavailable");
+            // Read the first draw before an overlay can hide holes. The remaining
+            // passes share bounded command buffers, with distinct retained uploads.
+            auto submit = [&](std::span<const ScopedIndexedDraw> group, bool clear) {
+                @autoreleasepool {
+                    auto commands = [pipeline.queue commandBuffer];
+                    for (const auto& draw : group) @autoreleasepool {
+                        pipeline.encode(commands, target, draw, clear);
+                    }
+                    require(metal::complete(commands), "indexed_draw_failed");
+                }
+            };
+            submit(draws.first(1), true);
+            auto pixels = metal::read_color8(target);
+            for (size_t a = 3; a < pixels.size(); a += 4)
+                require(pixels[a] == 255, "incomplete_indexed_coverage");
+            if (draws.size() == 1) return pixels;
+            draws = draws.subspan(1);
+            while (!draws.empty()) {
+                const auto count = std::min<size_t>(32, draws.size());
+                submit(draws.first(count), false);
+                draws = draws.subspan(count);
             }
-            return pixels;
+            return metal::read_color8(target);
         } @catch (NSException*) {
             throw std::runtime_error("indexed_metal_exception");
         }
