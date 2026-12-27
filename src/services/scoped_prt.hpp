@@ -2,7 +2,9 @@
 
 #include "services/scoped_map.hpp"
 #include "services/scoped_vm.hpp"
+#include "cpu/zero_snapshot.hpp"
 #include <map>
+#include <memory>
 
 namespace ps5::services {
 // AnyPS5 7251c7a8 libkernel/Apr/src/Apr.cpp:666-734 and Apr/include/AmmPool.hpp.
@@ -15,7 +17,12 @@ class ScopedPrt {
     ScopedMap staged;
     // Surviving live runs precede this submission's new allocations.
     size_t original;
-    struct Removal { uint64_t address, size; std::vector<uint8_t> prior; };
+    // A null chunk represents a checked all-zero snapshot. Always restore
+    // those bytes explicitly too, without relying on fresh mapping contents.
+    struct Removal {
+        uint64_t address, size;
+        std::vector<std::unique_ptr<uint8_t[]>> prior;
+    };
     std::vector<Removal> removed;
     uint64_t undo_bytes{};
     std::map<uint64_t, uint64_t> free; // Physical start -> exclusive end.
@@ -48,7 +55,9 @@ class ScopedPrt {
     // Apr.cpp _ammUnmapToPrt: require PRT membership throughout, return
     // committed pages to the pool, and preserve a GPU-only zero view.
     uint32_t unmap(uint64_t address, uint64_t end) {
-        constexpr uint64_t undo_limit = 256ull << 20;
+        // Charge the entire logical cut even if zero chunks can be elided.
+        const auto undo_limit = std::min<uint64_t>(staged.active_budget,
+            staged.active_budget == ScopedMap::large_budget ? 512ull << 20 : 256ull << 20);
         uint64_t covered = 0;
         auto& ranges = staged.sparse;
         for (const auto& r : ranges) {
@@ -166,11 +175,20 @@ public:
     void commit(cpu::Engine& engine, ScopedMap& live) {
         // Snapshot only committed cuts, never the sparse virtual window.
         // Finish every fallible read before removing any backing.
+        const auto zeros = cpu::zero_snapshot();
         for (auto& cut : removed) {
-            cut.prior.resize(cut.size);
-            if (!engine.gpu_writable(cut.address, cut.size) ||
-                engine.memory().read(cut.address, cut.prior) != cpu::CopyResult::ok)
+            if (!engine.gpu_writable(cut.address, cut.size))
                 throw std::runtime_error("invalid_amm_pool_mapping");
+            cut.prior.reserve((cut.size + zeros.size() - 1) / zeros.size());
+            for (size_t off = 0; off < cut.size; off += zeros.size()) {
+                const auto n = std::min<size_t>(cut.size - off, zeros.size());
+                const auto at = cut.address + off;
+                auto& chunk = cut.prior.emplace_back();
+                if (engine.memory().compare_snapshot(at, zeros.first(n)).value_or(false)) continue;
+                chunk = std::make_unique_for_overwrite<uint8_t[]>(n);
+                if (engine.memory().read(at, {chunk.get(), n}) != cpu::CopyResult::ok)
+                    throw std::runtime_error("invalid_amm_pool_mapping");
+            }
         }
         size_t installed = original, detached = 0;
         try {
@@ -194,8 +212,14 @@ public:
                 while (detached) {
                     const auto& cut = removed[--detached];
                     engine.map(cut.address, cut.size, 6);
-                    if (engine.memory().write(cut.address, cut.prior) != cpu::CopyResult::ok)
-                        throw std::runtime_error("amm_mapping_rollback_failed");
+                    size_t off = 0;
+                    for (const auto& chunk : cut.prior) {
+                        const auto n = std::min<size_t>(cut.size - off, zeros.size());
+                        const auto* data = chunk ? chunk.get() : zeros.data();
+                        if (engine.memory().write(cut.address + off, {data, n}) != cpu::CopyResult::ok)
+                            throw std::runtime_error("amm_mapping_rollback_failed");
+                        off += n;
+                    }
                 }
                 // Restore each original permission interval, including both
                 // survivors of a partial unmap, for subsequent whole-run frees.
