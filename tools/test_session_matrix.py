@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from session_matrix import evidence, main, references
+from session_matrix import evidence, launch, main, references
 
 
 def report(warm=False, blocks=5, charges=17, sequence=30):
@@ -43,6 +43,9 @@ class MatrixTests(unittest.TestCase):
                              "--" + guest + "-flips", "10,20,30"])
             runs = []
 
+            result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
+                          indexed_flips=0, worker_create_errors=0)
+
             def run(command, *, env, stderr, **kwargs):
                 live, source, mode, option, targets = command[:5]
                 self.assertEqual((live, mode, option, targets),
@@ -53,13 +56,19 @@ class MatrixTests(unittest.TestCase):
                 for i, name in enumerate(samples, 1):
                     out = Path(env["PS5_SCOPED_READBACK_DIR"]) / f"flip-{10*i}.ppm"
                     out.write_bytes((source / name).read_bytes())
-                result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
-                              indexed_flips=0, worker_create_errors=0)
                 return subprocess.CompletedProcess(command, 0, json.dumps(result).encode())
 
             with patch("session_matrix.subprocess.run", run):
                 main(args)
             self.assertEqual(runs, ["animal", "pathless", "animal"] * 2)
+            expected = references(root)
+            for key, value in (("indexed_flips", 1), ("menu_deliveries", 3),
+                               ("reason", "submission_ready"), ("worker_create_errors", 1)):
+                with self.subTest(key=key), patch.dict(result, {key: value}), \
+                        patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
+                    launch(build / "ps5_live", root, (10, 20, 30), expected, build / key, True)
+            with patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
+                launch(build / "ps5_live", root, (10, 20, 30), expected[::-1], build / "wrong", True)
             for bad in (b"P6\n2 1\n255\n" + bytes(6), b"P6\n2 1\n255\n" + bytes(5),
                         (root / samples[0]).read_bytes()):
                 (root / samples[2]).write_bytes(bad)
