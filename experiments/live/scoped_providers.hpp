@@ -407,7 +407,7 @@ inline double scoped_pow(double base, double exponent) {
 // The startup catalog and live slot checks have already qualified the
 // importer. Keep primary XMM services on their original trap addresses.
 inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
-                           const cpu::Registers& regs) {
+                           const cpu::Registers& regs, uint64_t errno_address = scoped_errno_address) {
     using namespace services;
     // Keep repeated sample generation on the same qualified primary adapter.
     if (nid == sinf_nid) {
@@ -444,12 +444,14 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         return true;
     }
     float result;
-    if (nid == cosf_nid) result = guest_cosf(x);
+    uint32_t error{};
+    if (nid == asinf_nid) result = scoped_inverse_trig(nid, x, error);
+    else if (nid == cosf_nid) result = guest_cosf(x);
     else if (nid == fmodf_nid) result = guest_fmodf(x, y);
     else if (nid == remainderf_nid) result = guest_remainderf(x, y);
     else if (nid == frexpf_nid) result = guest_frexpf(engine.memory(), x, regs.rdi);
     else result = guest_float_math(op->operation, x, y, regs.rdi);
-    engine.set_scalar_result(thread, result);
+    publish_scoped_scalar(engine, thread, result, error, errno_address);
     return true;
 }
 

@@ -1337,7 +1337,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const auto [base, exponent] = engine.scalar_args(thread);
                 engine.set_scalar_result(thread, services::scoped_powf(base, exponent));
                 value = regs.rax;
-            } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
+            } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
                 value = regs.rax;
             else if (b.required.module == "libSceSystemService.prx" && nid == services::hide_splash_nid)
                 value = system.hide_splash();

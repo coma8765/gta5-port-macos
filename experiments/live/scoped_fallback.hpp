@@ -249,6 +249,14 @@ inline const FallbackOffer& checked_fallback_offer(uint64_t pc, const loader::Bi
     return f;
 }
 
+inline void publish_scoped_scalar(cpu::Engine& engine, unsigned thread, float result,
+                                  uint32_t error, uint64_t errno_address) {
+    if (error && (!errno_address || errno_address > UINT64_MAX - 3 ||
+        engine.memory().write(errno_address, std::bit_cast<std::array<uint8_t, 4>>(error)) != cpu::CopyResult::ok))
+        throw std::runtime_error("scoped_errno_write_denied");
+    engine.set_scalar_result(thread, result);
+}
+
 inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMemory& memory,
                                   uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
                                   services::FallbackFiles* files = nullptr,
@@ -334,10 +342,7 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
         uint32_t error{};
         const auto result = services::fallback_math(f.nid, engine->scalar_args(thread)[0], &error);
-        if (error && (!errno_address || errno_address > UINT64_MAX - 3 ||
-            memory.write(errno_address, std::bit_cast<std::array<uint8_t, 4>>(error)) != cpu::CopyResult::ok))
-            throw std::runtime_error("scoped_errno_write_denied");
-        engine->set_scalar_result(thread, result);
+        publish_scoped_scalar(*engine, thread, result, error, errno_address);
         return regs.rax;
     }
     if (f.file) {

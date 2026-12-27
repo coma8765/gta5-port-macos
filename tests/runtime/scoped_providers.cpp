@@ -1114,6 +1114,45 @@ int main() try {
     check(fallback_dispatch(kernel, engine->memory(), seed.value, seed,
                             {.rax = 42, .rdi = 0x100000000ull}, nullptr, nullptr, 0, &random) == 42 &&
           random.next() == 0 && independent.next() == 0x1851f42d, "srand width and session isolation");
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("QI-x0SL8jhw", 2.f); });
+    stops("unsupported_float_math_arguments", [] {
+        services::guest_float_math(services::FloatMathOp::asin, 2.f, 0, 0);
+    });
+    for (std::string_view nid : {services::asinf_nid, "QI-x0SL8jhw"}) {
+        const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offered != libc_dep->exports.end(), "missing scalar inverse trig");
+        auto b = seed;
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offered->address;
+        const bool sine = nid == services::asinf_nid;
+        constexpr uint64_t slot = slots + 3024;
+        auto invoke = [&](uint64_t address) {
+            if (sine)
+                check(primary_scalar(*engine, math_thread, b.value, nid, {}, address), "missing asin adapter");
+            else
+                check(fallback_dispatch(kernel, engine->memory(), b.value, b, {.rax=19}, nullptr,
+                      engine.get(), math_thread, nullptr, 0, nullptr, nullptr, nullptr, address) == 19,
+                      "acos changed RAX");
+        };
+        auto check_bits = [&](uint32_t input, uint32_t expected, uint32_t error) {
+            engine->write(slot, std::bit_cast<std::array<uint8_t,8>>(0x1234567800000011ull));
+            engine->set_scalar_result(math_thread, std::bit_cast<float>(input));
+            invoke(slot);
+            check(std::bit_cast<uint32_t>(engine->scalar_args(math_thread)[0]) == expected &&
+                  load<uint64_t>(*engine, slot) == (0x1234567800000000ull | error),
+                  "inverse trig bits or thread errno");
+        };
+        for (float x : {-1.f, -.5f, -0.f, 0.f, .5f, 1.f})
+            check_bits(std::bit_cast<uint32_t>(x), std::bit_cast<uint32_t>(sine ? std::asin(x) : std::acos(x)), 17);
+        for (uint32_t bits : {0x3f800001u, 0xbf800001u, 0x7f7fffffu, 0x7f800000u, 0xff800000u})
+            check_bits(bits, 0xffc00000u, 33);
+        for (uint32_t bits : {0x7fc12345u, 0xffc12345u, 0x7f812345u, 0xff812345u})
+            check_bits(bits, bits | 0x00400000u, 33);
+        engine->set_scalar_result(math_thread, 2.f);
+        stops("scoped_errno_write_denied", [&] { invoke(text); });
+        check(engine->scalar_args(math_thread)[0] == 2.f, "inverse trig published after errno fault");
+    }
     for (std::string_view nid : {"RQXLbdT2lc4", "lhpd6Wk6ccs"}) {
         auto b = seed;
         const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);

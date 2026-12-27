@@ -11,7 +11,24 @@ inline constexpr std::array<std::string_view, 11> fallback_math_nids{
     "DDHG1a6+3q0", "Vo8rvWtZw3g", "fmT2cjPoWBs",
 };
 
+// AnyPS5 7251c7a8 Math.cpp:567-615 and FloatingPoint.cpp:62. Both
+// inverse functions raise invalid (guest EDOM) even for a quiet NaN.
+// Preserve payload and sign, or produce x86 indefinite for other domain
+// errors. As for logf, the service ABI cannot update MXCSR/x87 flags.
+inline float scoped_inverse_trig(std::string_view nid, float x, uint32_t& error) {
+    if (nid != asinf_nid && nid != fallback_math_nids[4])
+        throw std::runtime_error("unsupported_float_math_operation");
+    const auto bits = std::bit_cast<uint32_t>(x);
+    const auto magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x3f800000u) {
+        error = 33;
+        return std::bit_cast<float>(magnitude > 0x7f800000u ? bits | 0x00400000u : 0xffc00000u);
+    }
+    return nid == asinf_nid ? std::asin(x) : std::acos(x);
+}
+
 inline float fallback_math(std::string_view nid, float x, uint32_t* error = nullptr) {
+    if (error && nid == fallback_math_nids[4]) return scoped_inverse_trig(nid, x, *error);
     if (nid == fallback_math_nids[0] || nid == fallback_math_nids[1]) {
         // AnyPS5 7251c7a8 Math.cpp LogfMsun/Log9Reduce and FloatingPoint.cpp
         // _Feraise. Both classify signed inputs before checking for NaNs.
