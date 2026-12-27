@@ -75,14 +75,53 @@ void test_wave_image() {
     write(65,0xfac,0xffff00008000ffffull,8);
     write(71,0xfac,0x3c00000038003c00ull,8);
 
+    // Standard 4 KiB volumes have no base XOR. Check the exact
+    // component order within a block and the row/slab transitions.
+    for (W format : {56,71}) {
+        const bool wide = format==71;
+        const W bh = wide ? 8 : 16;
+        auto d=descriptor(format,10,5,17,bh+1,9);
+        d[0]+=0x30; // a 4 KiB base within a 64 KiB region
+        const ScopedWaveImage volume(d,true,15);
+        check(volume.address==image.address+0x3000 && volume.bytes==12*4096);
+        memory.assign(volume.bytes,0xab);
+        auto expected=memory;
+        const uint64_t pixel = wide ? 0x3c00000038003c00ull : 0xff0080ff;
+        auto point = [&](W x, W y, W z, size_t at) {
+            volume.access(memory,std::array{x,y,z},values);
+            std::memcpy(expected.data()+at,&pixel,wide ? 8 : 4);
+        };
+        point(1,0,0,wide ? 8 : 4);
+        point(0,1,0,wide ? 32 : 8);
+        point(0,0,1,16);
+        point(2,0,0,64);
+        point(0,2,0,wide ? 256 : 32);
+        point(0,0,2,128);
+        point(4,0,0,512);
+        point(0,4,0,wide ? 2048 : 256);
+        point(0,0,4,1024);
+        if (!wide) point(0,8,0,2048);
+        point(7,bh-1,7,4096-(wide ? 8 : 4));
+        point(8,0,0,4096);
+        point(0,bh,0,3*4096);
+        point(0,0,8,6*4096);
+        point(16,bh,8,11*4096);
+        volume.access(memory,std::array{17u,bh,8u},values);
+        volume.access(memory,std::array{16u,bh+1,8u},values);
+        volume.access(memory,std::array{16u,bh,9u},values);
+        check(memory==expected);
+    }
+    rejects([&] {ScopedWaveImage view(descriptor(71,9,5,8,8,1),false,3);});
+    rejects([&] {ScopedWaveImage view(descriptor(71,10,5,129,64,64),true,15);});
+
     // Exercise different block rows, columns and slabs. Distinct active
     // coordinates cannot alias. Unused bytes retain their initialization.
-    for (W tile : {0x19,0x1a,0x1b}) for (W format : {56,71}) {
+    for (W tile : {5,0x19,0x1a,0x1b}) for (W format : {56,71}) {
         const ScopedWaveImage volume(descriptor(format,10,tile,35,34,18),true,15);
         memory.assign(volume.bytes,0);
         std::array<W,4> white{0x3f800000,0x3f800000,0x3f800000,0x3f800000};
         volume.access(memory,std::array{0u,0u,1u},white);
-        const size_t layer=tile==0x19 ? 16 : tile==0x1a ? 32 : 65536+2048;
+        const size_t layer=tile==0x1b ? 65536+2048 : tile==0x1a ? 32 : 16;
         check(memory[layer]==(format==56 ? 0xff : 0) && memory[layer+1]==(format==56 ? 0xff : 0x3c));
         for (W z=0;z<18;++z)
             for (W y=0;y<34;++y)

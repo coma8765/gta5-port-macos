@@ -80,6 +80,30 @@ int main() {
     });
     check(stores == 64);
 
+    // In-place exp2 and log2. Reuse must be bitwise, including NaN
+    // payloads, and independent of the thread group's actual geometry.
+    const U special[]{0xf0000308,0x200,0x7e044b02,0x7e064f03,0xf0200308,0x200,0xbf810000};
+    const ScopedWave transforms(special);
+    constexpr U samples[]{0,0x80000000,0x7f800000,0xff800000,
+                          0x7fc34567,0xffc45678,0x7f812345,0x3fa00000};
+    for (unsigned pattern = 0; pattern < 4; ++pattern) {
+        unsigned seen = 0;
+        transforms.run(user,{16,4,1},2,no_access,[&](bool store,auto,auto coords,U,auto data) {
+            const unsigned lane = coords[1]*16 + coords[0];
+            U sample = samples[pattern == 1 ? lane/8 : lane%8];
+            if (pattern == 2) sample = bits(0.25f*(lane+1));
+            if (pattern == 3 && lane == 63) sample = bits(2);
+            if (!store) {
+                data[0] = data[1] = sample;
+                return;
+            }
+            const auto value = std::bit_cast<float>(sample);
+            check(data[0] == bits(std::exp2(value)) && data[1] == bits(std::log2(value)));
+            ++seen;
+        });
+        check(seen == 64);
+    }
+
     auto run = [&](std::initializer_list<U> code) {
         ScopedWave(code).run(user,{8,8,1},2,no_access,no_access);
     };
