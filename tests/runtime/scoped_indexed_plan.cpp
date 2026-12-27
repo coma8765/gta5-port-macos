@@ -1,4 +1,6 @@
 #include "scoped_indexed_plan.hpp"
+
+#include <algorithm>
 #include "scoped_chain_draw.hpp"
 
 using namespace ps5;
@@ -108,6 +110,26 @@ int main() try {
     };
     check(plan.dispatches.empty());
     {
+        // Set type before the remaining state. The second draw reuses all
+        // four parameters across unrelated shader writes.
+        auto reordered = capture;
+        auto& stream = reordered.commands.words;
+        const auto first = offsets.front(), second = offsets.back() - 10;
+        std::rotate(stream.begin() + first - 10, stream.begin() + first - 3, stream.begin() + first);
+        stream.erase(stream.begin() + second, stream.begin() + offsets.back());
+        check(plan_scoped_indexed(reordered).draws == std::vector<size_t>{first, second});
+        auto short_buffer = reordered;
+        short_buffer.commands.words[first - 1] = 11; // second draw needs indices [6, 12)
+        reject(short_buffer);
+        auto direct = reordered;
+        auto& words = direct.commands.words;
+        words.erase(words.begin() + second, words.begin() + second + 5);
+        words.insert(words.begin() + second, {0xc0042700, 6, 0x800018, 0, 6, 0});
+        check(plan_scoped_indexed(direct).draws == std::vector<size_t>{first, second});
+        words[second + 2] += 2;
+        reject(direct);
+    }
+    {
         auto restore = capture;
         auto& b = restore.commands;
         b.words.insert(b.words.begin(), 10, 0xc0031500);
@@ -211,6 +233,10 @@ int main() try {
             bad.commands.words[pos] = 0;
             reject(bad);
         }
+        auto reordered = mixed;
+        auto& stream = reordered.commands.words;
+        std::rotate(stream.begin() + 37, stream.begin() + 42, stream.begin() + 47);
+        check(scoped_feedback_offsets(reordered) == std::pair<size_t,size_t>{47,dispatch});
         auto duplicate = mixed;
         duplicate.commands.words.insert(duplicate.commands.words.begin() + prefix.size(),
                                          prefix.begin(), prefix.end());
@@ -227,7 +253,9 @@ int main() try {
     mutate(20, 0x42000000); // premature interrupt
     mutate(21, pred); // release invalidates predicate
     mutate(nop + 33, 2); // unsatisfied wait
+    mutate(offsets[0] - 9, 2); // renderer supports one instance
     mutate(offsets[0] - 1, 0x400);
+    mutate(offsets[0] + 4, 0x20); // unsupported initiator modifier
     mutate(offsets[0], 0xc0031500); // dispatch
     mutate(offsets[1] + 2, UINT32_MAX); // index overrun
     mutate(call + 9, 0); // missing predicate disable

@@ -1,5 +1,6 @@
 #include "gpu/commands.hpp"
 #include "gpu/sync.hpp"
+#include "gpu/draw_packet.hpp"
 
 #include <algorithm>
 #include <bitset>
@@ -144,6 +145,7 @@ constexpr Word bank_size = 0x400;
 }
 
 struct RegisterFile {
+    DrawState draw;
     // At most one new page per changed word and one directory per event.
     // Both are bounded by inspect's word and expansion limits.
     static constexpr Word page_size = 64;
@@ -278,9 +280,10 @@ std::vector<CommandEvent> CommandReducer::reduce(Submission input) {
     return reduce_impl(input, 0, nullptr);
 }
 
-std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Address commands) {
+std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Address commands,
+                                                          DrawSupport support) {
     std::vector<OrderedEvent> ordered;
-    reduce_impl(input, commands, &ordered);
+    reduce_impl(input, commands, &ordered, nullptr, FramePolicy::profiled, support);
     return ordered;
 }
 
@@ -292,7 +295,8 @@ FrameCommands CommandReducer::reduce_frame(Submission input, Address commands, F
 
 std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
                                                        std::vector<OrderedEvent>* ordered,
-                                                       FrameCommands* frame, FramePolicy policy) try {
+                                                       FrameCommands* frame, FramePolicy policy,
+                                                       DrawSupport support) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -344,9 +348,21 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         // Retain the original command base and extent for label and alias checks.
         body = body.subspan(prefix_count, packet_count);
     }
+    const bool mixed = support == DrawSupport::mixed;
+    Address remaining = generic_vertex_budget;
+    auto writable = [&]() -> RegisterFile& {
+        if (!pending) {
+            pending = current ? std::make_shared<RegisterFile>(*current)
+                              : std::make_shared<RegisterFile>();
+            current = pending;
+        }
+        return *pending;
+    };
     for (const auto& p : body) {
         const auto header = input.words[p.offset];
-        if ((header & 0xff) && !(ordered && p.opcode == 0x79))
+        const auto packet = input.words.subspan(p.offset, 1 + p.payload.size());
+        const bool draw_op = p.opcode == 0x2d || p.opcode == 0x35 || p.opcode == 0x27;
+        if ((header & 0xff) && !(ordered && p.opcode == 0x79) && !(mixed && draw_op))
             throw Error{"unsupported_operation", p.offset};
         // Indirect tables are read from the pre-execution snapshots. A table
         // aliasing the mutable command buffer could see a stale scratch label.
@@ -354,25 +370,36 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             (p.address < commands ? commands - p.address < p.pairs.size() * sizeof(Word)
                                   : p.address - commands < input.words.size_bytes()))
             throw Error{"sync_table_alias", p.offset, p.address, p.pairs.size() * sizeof(Word)};
-        if (sync.active() && (p.opcode == 0x76 || !p.pairs.empty() || p.opcode == 0x2d || p.opcode == 0x15))
+        auto draw_state = current ? current->draw : DrawState{};
+        const bool updated = mixed && draw_state.update(packet, p.offset);
+        const bool direct = mixed && !(header & 0xff) && (p.opcode == 0x69 || p.opcode == 0x79);
+        if (sync.active() && (updated || draw_op || direct || p.opcode == 0x76 ||
+                              !p.pairs.empty() || p.opcode == 0x15))
             throw Error{"sync_order", p.offset};
         auto write = [&](Word bank, Word index, Word value) {
             if (index >= bank_size || (allowed && !allowed(bank + index)))
                 throw Error{"unsupported_register", p.offset};
             const auto reg = bank + index;
             if (current && current->get(reg) == value) return;
-            if (!pending) {
-                pending = current ? std::make_shared<RegisterFile>(*current)
-                                  : std::make_shared<RegisterFile>();
-                current = pending;
-            }
-            pending->set(reg, value);
+            writable().set(reg, value);
+            if (reg == uc + 0x243) pending->draw.type = value;
         };
+        if (updated) {
+            if (p.opcode == 0x7a) write(uc, 0x243, draw_state.type);
+            else writable().draw = draw_state;
+            continue;
+        }
         const auto w = p.payload;
+        if (direct || p.opcode == 0x76) {
+            const auto bank = p.opcode == 0x69 ? cx : p.opcode == 0x76 ? sh : uc;
+            // UC 0x342 carries queue control tags, not plain register data.
+            if (w.size() < 2 || w[0] >= bank_size || w.size() - 1 > bank_size - w[0] ||
+                (bank == uc && w[0] <= 0x342 && w.size() - 1 > 0x342 - w[0]))
+                throw Error{"unsupported_register", p.offset};
+            for (Word i = 1; i < w.size(); ++i) write(bank, w[0] + i - 1, w[i]);
+            continue;
+        }
         switch (p.opcode) {
-        case 0x76:
-            for (Word i = 1; i < w.size(); ++i) write(sh, w[0] + i - 1, w[i]);
-            break;
         case 0x9f:
         case 0x63:
         case 0x64: {
@@ -381,18 +408,24 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 write(bank, p.pairs[i], p.pairs[i+1]);
             break;
         }
-        case 0x2d: {
-            // Only ordered replay binds variable-length vertex buffers.
-            // The synthetic reducer's consumers rely on exactly one triangle.
-            CommandEvent draw{CommandKind::draw, p.offset, w[0], current};
-            const bool draw_range = policy == FramePolicy::generic
-                                        ? generic_draw_range(draw.count, draw.first_vertex())
-                                        : ordered_draw_range(draw.count, draw.first_vertex());
-            if (!draw_range ||
-                (!ordered && draw.count != 3) || w[1] != 2)
-                throw Error{"unsupported_draw", p.offset};
+        case 0x27: case 0x35: case 0x2d: {
+            if (!mixed && p.opcode != 0x2d) throw Error{"unsupported_operation", p.offset};
+            const auto operands = draw_state.decode(packet, p.offset);
+            CommandEvent draw{CommandKind::draw, p.offset, operands.count, current};
+            draw.packet = operands;
+            const auto work = Address(draw.count) * operands.instances;
+            if (mixed) {
+                if (work > remaining || (operands.automatic && !generic_draw_range(draw.count, draw.first_vertex())))
+                    throw Error{"unsupported_draw", p.offset};
+                remaining -= work;
+            } else {
+                const bool range = policy == FramePolicy::generic
+                    ? generic_draw_range(draw.count, draw.first_vertex())
+                    : ordered_draw_range(draw.count, draw.first_vertex());
+                if (!range || (!ordered && draw.count != 3) || operands.initiator != 2 || operands.instances != 1)
+                    throw Error{"unsupported_draw", p.offset};
+            }
             draw.reduced_offset = draw.offset;
-            draw.reduced_count = draw.count;
             draw.reduced_state = current;
             emit(draw);
             break;
