@@ -29,6 +29,7 @@ inline bool indexed_mip_control(Word control) {
         control == 0x90500f2e || control == 0x90900fac) return true;
     const Word last = (control >> 16) & 15;
     const Word base = control & ~0xf0000u;
+    if (base == 0x90500fac) return last <= 12;
     return last >= 8 && last <= 12 && (base == 0x90900fac || base == 0x9090022c ||
                                        (base == 0x90900f2e && last != 9));
 }
@@ -52,7 +53,8 @@ struct View {
                                   format == IndexedMipFormat::bc6h_ufloat));
         if (levels != Word(std::bit_width(std::max(width,height)))) return false;
         if (mode == 1) return format == IndexedMipFormat::bc1_srgb && levels == 6;
-        if (mode == 5) return format == IndexedMipFormat::bgra8_srgb && levels == 7;
+        if (mode == 5) return format == IndexedMipFormat::bc3_srgb ||
+                              (format == IndexedMipFormat::bgra8_srgb && levels == 7);
         return mode == 9 && levels >= 9 && format != IndexedMipFormat::bc6h_ufloat &&
                !(stride == 4 && levels == 10);
     }
@@ -94,15 +96,15 @@ struct Geometry {
         while (tail < levels && (mode == 1 || levels == 1 ||
                (columns>>tail) > width/2 || (rows>>tail) > height))
             ++tail;
-        // kMipTailThin4KB (4-byte texels) and kMipTailThin64KB.
+        // Scale the 4-byte tail origins by tile dimensions for compressed blocks.
         // Sub-4x4 BC levels still occupy distinct compressed blocks.
         constexpr Word small[][2] = {{16,0},{8,16},{0,24},{0,16},{8,8},{8,0},{0,8},{0,0}};
         constexpr Word large[][2] = {{64,0},{0,64},{32,0},{0,32},{16,0},
                                      {8,16},{0,24},{0,16},{8,8}};
         for (Word i=tail; i<levels; ++i) {
             const Word j = i-tail;
-            const Word x = mode == 5 ? small[j][0] : large[j][0]*width/128;
-            const Word y = mode == 5 ? small[j][1] : large[j][1]*height/128;
+            const Word x = mode == 5 ? small[j][0]*width/32 : large[j][0]*width/128;
+            const Word y = mode == 5 ? small[j][1]*height/32 : large[j][1]*height/128;
             mip[i] = {0,std::max(1u,columns>>i),std::max(1u,rows>>i),x,y};
             bytes = width*height*stride;
         }

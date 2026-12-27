@@ -104,8 +104,8 @@ void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word
     const bool bc1 = format_id == 169 || format_id == 170;
     constexpr Word x8[]{3,6,7,9,11,13,15}, x16[]{6,7,9,11,13,15}, ybits[]{4,5,8,10,12,14};
     const Word stride = bc1 ? 8 : 16;
-    const Word tw = width == 32 ? 8 : width == 128 ? 32 : bc1 ? 128 : 64;
-    const Word th = width == 32 ? 4 : width == 128 ? 16 : 64;
+    const Word tw = layout.tile_mode == 1 ? 8 : layout.tile_mode == 5 ? (bc1 ? 32 : 16) : bc1 ? 128 : 64;
+    const Word th = layout.tile_mode == 1 ? 4 : layout.tile_mode == 5 ? 16 : 64;
     for (Word i=0; i<starts.size(); ++i) {
         const auto data = indexed_mip_level(layout,raw,i);
         const Word n = std::max(1u,width>>(i+2));
@@ -305,6 +305,10 @@ int main() {
     constexpr size_t single[]{0};
     constexpr size_t bc1[]{43*tile,11*tile,3*tile,tile,32768,16384,8192,4096,2048,1536,1280,1024,768};
     constexpr size_t bc5[]{86*tile,22*tile,6*tile,2*tile,tile,32768,16384,8192,4096,2048,1536,1280,1024};
+    // 4 KiB tiles of 16x16 BC3 blocks, with six levels sharing tile zero.
+    constexpr size_t bc3_4k[]{24576,8192,4096,2048,1536,1280,1024,768,512};
+    compressed_view(IndexedMipFormat::bc3_srgb,0x90580fac,174,256,22*4096,bc3_4k);
+    compressed_view(IndexedMipFormat::bc3_srgb,0x90570fac,174,128,6*4096,std::span(bc3_4k).subspan(1));
     constexpr size_t tiny_bc1[]{1280,1024,768,512,256,0};
     compressed_view(IndexedMipFormat::bc1_srgb,0x90150fac,170,32,1792,tiny_bc1);
     compressed_view(IndexedMipFormat::bc1_unorm,0x909b0fac,169,2048,43*tile,std::span(bc1).subspan(1));

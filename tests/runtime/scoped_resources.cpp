@@ -1577,6 +1577,44 @@ int main() try {
                 }
             }
         }
+        // Standard4KB BC3 sRGB, 64x64. L1..L6 share the first tile,
+        // followed by one 16x16-block L0 tile. Preserve the low tile bits.
+        {
+            constexpr uint32_t full = chain+0x51000, truncated = chain+bytes-4096;
+            std::array<uint8_t,8192> pixels{};
+            pixels.front()=0x31;
+            pixels[4096]=0x52;
+            pixels.back()=0x73;
+            write(full,pixels);
+            for (bool direct_image : {false,true}) {
+                for (auto at : {full,truncated}) {
+                    const std::array<uint32_t,8> bc3{at>>8,0xcae00000,0xfc00f,0x90560fac,0,0x700060,0,0};
+                    second = make({0xc0047600,8,pc>>8,0,0,(direct_image ? 12u : 30u)<<1});
+                    auto& words = second.commands.words;
+                    if (direct_image) {
+                        words.insert(words.end(),{0xc0087600,0x10});
+                        words.insert(words.end(),bc3.begin(),bc3.end());
+                    } else {
+                        auto table = extended;
+                        std::ranges::copy(bc3,table.begin());
+                        write(eud,table);
+                        words.insert(words.end(),{0xc0027600,0x28,eud,0});
+                    }
+                    words.insert(words.end(),{0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                                 0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                    const auto out = capture_resources(*engine,mappings,second,registry);
+                    check(out.overflow.empty());
+                    if (at==full) {
+                        check(out.missing.empty());
+                        exact(full,pixels);
+                    } else {
+                        check(out.missing.size()==1 && out.missing.front().address==at &&
+                              out.missing.front().bytes==pixels.size() && !present(at));
+                    }
+                }
+            }
+            write(eud,extended);
+        }
         // The smaller chain fits in the main snapshot. Its final byte
         // precedes the sentinel marking the 2048 chain's base level.
         {
