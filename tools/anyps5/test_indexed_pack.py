@@ -243,6 +243,26 @@ class IndexedPack(unittest.TestCase):
         self.assertNotIn("translate vertex", self.calls)
         self.assertFalse(self.output.exists())
 
+    def test_worker_tool_change_during_export(self):
+        args = self.cached_batch()
+        args.translate_stage = self.root / "translator"
+        args.translate_stage.write_bytes(b"tool A")
+        args.translate_stage.chmod(0o700)
+        build_grid = indexed_pack.build_grid
+
+        def replace_tool(*params):
+            build_grid(*params)
+            args.translate_stage.write_bytes(b"tool B")
+
+        with patch.object(indexed_pack, "build_grid", replace_tool):
+            with self.assertRaisesRegex(ValueError, "translation tools changed"):
+                indexed_pack.pack(args)
+        self.assertFalse(self.output.exists())
+        self.calls.clear()
+        args.translate_stage.write_bytes(b"tool A")
+        indexed_pack.pack(args)
+        self.assertEqual(sum(c.startswith("translate ") for c in self.calls), 5)
+
     def test_worker_translation_identity(self):
         args = self.cached_batch()
         args.translate_stage = self.root / "translator"

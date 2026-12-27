@@ -57,6 +57,10 @@ class TranslationCache:
         self._max_entries = max_entries
         self._max_bytes = max_bytes
 
+    def clear(self):
+        self._entries.clear()
+        self._bytes = 0
+
     def restore(self, key, metal, abi):
         if key not in self._entries:
             return False
@@ -625,6 +629,10 @@ def build_grid(run, args, snapshot, grid, ordinal, ranges):
         args.translations.remember(*entry)
 
 
+def translation_tools(args):
+    return tuple((tool, digest(tool)) for tool in (args.spirv_val, args.translate_stage))
+
+
 def pack(args):
     if args.grid_count < 0 or (args.grid_count and args.ranges is None):
         raise ValueError("grid compilation requires a stream and nonnegative grid count")
@@ -634,7 +642,7 @@ def pack(args):
         if not tool.is_absolute() or not tool.is_file() or not os.access(tool, os.X_OK):
             raise ValueError(f"expected absolute executable path for {tool}")
     if getattr(args, "translations", None) is not None:
-        args.tool_identity = tuple((tool, digest(tool)) for tool in (args.spirv_val, args.translate_stage))
+        args.tool_identity = translation_tools(args)
     if not args.capture.is_file():
         raise ValueError("expected a regular capture file")
     if args.ranges is not None and not args.ranges.is_file():
@@ -678,6 +686,13 @@ def pack(args):
             build_pair(run, args, snapshot, result / f"pair{ordinal}", ordinal, ranges)
         for ordinal in range(args.grid_count):
             build_grid(run, args, snapshot, result / f"grid{ordinal}", ordinal, ranges)
+        if getattr(args, "translations", None) is not None:
+            try:
+                if translation_tools(args) != args.tool_identity:
+                    raise ValueError("translation tools changed during export")
+            except (OSError, ValueError):
+                args.translations.clear()
+                raise
         if capture_digest(snapshot, ranges) != args.sha256:
             raise ValueError("capture SHA-256 mismatch after compilation")
         if os.path.lexists(dest):
