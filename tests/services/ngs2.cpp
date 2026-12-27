@@ -51,18 +51,19 @@ void binding_checks() {
     check(services::ngs2_query_binding(b, trap));
     Memory memory;
     services::Ngs2 audio;
+    services::DirectMemory mappings;
     cpu::Registers regs{};
     regs.rsi = 8;
     for (bool loaded : {false, true}) {
         try {
-            services::scoped_ngs2(audio, loaded, b, loaded ? trap + 1 : trap, memory, regs);
+            services::scoped_ngs2(audio, loaded, b, loaded ? trap + 1 : trap, memory, regs, mappings);
             check(false);
         } catch (const std::runtime_error& error) {
             check(std::string_view(error.what()) ==
                   (loaded ? "unsupported_scoped_service" : "ngs2_module_not_loaded"));
         }
     }
-    check(!memory.writes && !services::scoped_ngs2(audio, true, b, trap, memory, regs));
+    check(!memory.writes && !services::scoped_ngs2(audio, true, b, trap, memory, regs, mappings));
     check(memory.writes == 1 && !audio.lookup(services::Ngs2::system_handle));
     check(!services::ngs2_query_binding(b, trap + 1));
     b.selected->identity.version = "257/2";
@@ -340,7 +341,19 @@ void create_checks() {
     fails("invalid_ngs2_voice_backing", setup_sampler);
     mem.bytes[rack_info + 168] ^= 1;
     corrupt(pcm, 36, setup_sampler);
-    check(!setup_sampler());
+    {
+        // Scoped voice control must reach the sampler state machine, not a mixer.
+        constexpr uint64_t trap = 0x72000000;
+        loader::Binding b{};
+        b.symbol = std::string(services::ngs2_voice_control_nid) + "#B#A";
+        b.type = 7;
+        b.value = trap;
+        b.decision = loader::BindingDecision::bound;
+        b.required = {"libSceNgs2.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
+        b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, trap};
+        check(!services::scoped_ngs2(system, true, b, trap, mem, {.rdi=0x1000, .rsi=pcm},
+                                      services::DirectMemory{}));
+    }
     fails("invalid_ngs2_sampler_sequence", patch_sampler);
     fails("unsupported_ngs2_voice_count", [&] { system.sampler_run(mem, 0x1000, matrix, 2); });
     fails("ngs2_command_unreadable", [&] { system.sampler_run(mem, 0x1000, UINT64_MAX, 1); });
@@ -772,7 +785,41 @@ void create_checks() {
     check(!headless_run());
     auto render_silence = [&] { return system.headless_system_render(mem, 1, scratch + 192, 1); };
     put(scratch + 200, 1024);
-    check(!render_silence() && system.voice_playing(0x1000));
+    // Three simultaneous outputs advance one grain, including mixed formats.
+    const auto descriptors = scratch + 1280;
+    const auto first = scratch + 1408;
+    const auto second = scratch + 2496;
+    const auto third = scratch + 3520;
+    put(descriptors, first);
+    put(descriptors + 8, 1088);
+    put(descriptors + 16, uint64_t{2} << 32 | 0x12);
+    put(descriptors + 24, second);
+    put(descriptors + 32, 1024);
+    put(descriptors + 40, uint64_t{1} << 32 | 0x19);
+    put(descriptors + 48, third);
+    put(descriptors + 56, 511);
+    put(descriptors + 64, uint64_t{1} << 32 | 0x13);
+    auto render_three = [&] { return system.headless_system_render(mem, 1, descriptors, 3); };
+    fails("unsupported_ngs2_silent_render", [&] { system.headless_system_render(mem, 1, descriptors, 0); });
+    fails("unsupported_ngs2_silent_render", [&] { system.headless_system_render(mem, 1, descriptors, 9); });
+    fails("ngs2_command_unreadable", [&] { system.headless_system_render(mem, 1, UINT64_MAX - 24, 3); });
+    fails("invalid_ngs2_silent_output", render_three);
+    put(descriptors + 56, 512);
+    put(descriptors + 48, descriptors + 63);
+    fails("invalid_ngs2_silent_output", render_three);
+    put(descriptors + 48, UINT64_MAX - 511);
+    fails("invalid_ngs2_silent_output", render_three);
+    put(descriptors + 48, second + 1023);
+    fails("ngs2_buffer_overlap", render_three);
+    put(descriptors + 48, third);
+    mem.protected_address = third;
+    fails("ngs2_output_unwritable", render_three);
+    mem.protected_address = 0;
+    check(std::ranges::all_of(std::span(mem.bytes).subspan(first), [](auto byte) { return byte == 0xcc; }));
+    check(!render_three() && system.voice_playing(0x1000));
+    check(std::ranges::all_of(std::span(mem.bytes).subspan(first, 1024), [](auto byte) { return byte == 0; }));
+    check(std::ranges::all_of(std::span(mem.bytes).subspan(second, 1536), [](auto byte) { return byte == 0; }));
+    check(mem.bytes[first + 1024] == 0xcc && mem.bytes[third + 512] == 0xcc);
     put(event + 8, 16);
     check(!headless_run() && !render_silence());
     check(!system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 5);

@@ -2,7 +2,7 @@
 #include "scoped_mip.hpp"
 #include <cmath>
 #include "gpu/metal/metal_blend.hpp"
-#include "gpu/metal/color_pass.hpp"
+#include "gpu/metal/color_batch.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -196,15 +196,13 @@ fragment float4 coverage_mask(Varyings v [[stage_in]], constant float4& control 
 }
 )msl";
 
-struct Pipeline {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    id<MTLCommandQueue> queue;
+struct Pipeline : metal::ColorQueue {
     id<MTLRenderPipelineState> state, maskState;
     id<MTLSamplerState> filtering;
 
     Pipeline() {
+        prepare_queue();
         require(device && device.hasUnifiedMemory, "indexed_uma_unavailable");
-        queue = [device newCommandQueue];
         require(queue != nil, "indexed_queue_unavailable");
         auto options = [MTLCompileOptions new];
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
@@ -236,31 +234,15 @@ struct Pipeline {
         require(maskState && filtering, "indexed_mask_pipeline_unavailable");
     }
 
-    void encode(id<MTLCommandBuffer> commands, id<MTLTexture> target,
-                const ScopedIndexedDraw& draw, bool first) const {
-        auto indices = [device newBufferWithBytes:draw.indices.data() length:draw.indices.size_bytes()
-                                          options:MTLResourceStorageModeShared];
-        auto vertices = [device newBufferWithBytes:draw.vertices.data() length:draw.vertices.size()
-                                           options:MTLResourceStorageModeShared];
-        require(indices && vertices, "indexed_buffer_unavailable");
+    void operator()(metal::ColorBatch& batch, id<MTLTexture> target,
+                    const ScopedIndexedDraw& draw, MTLLoadAction load) const {
         const bool mask = !draw.coverage.empty();
         const unsigned imageWidth = draw.coverage.size() == 144 ? 128 : 512;
         const unsigned imageHeight = draw.coverage.size() == 96 ? 256 : imageWidth;
-        auto image = metal::color_texture(device, mask ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm,
-                                           mask ? imageWidth : 1, mask ? imageHeight : 1,
-                                           MTLTextureUsageShaderRead, mask);
+        auto image = metal::sampled_color8(device,
+            mask ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm,
+            mask ? imageWidth : 1, mask ? imageHeight : 1, mask, draw.rgba, scoped_mip_level);
         require(image != nil, "indexed_texture_unavailable");
-        if (mask) {
-            for (unsigned level = 0; level < image.mipmapLevelCount; ++level) {
-                auto bytes = scoped_mip_level(draw.rgba, level);
-                const auto edge = imageWidth >> level;
-                [image replaceRegion:MTLRegionMake2D(0, 0, edge, std::max(1u, imageHeight >> level)) mipmapLevel:level
-                           withBytes:bytes.data() bytesPerRow:4*edge];
-            }
-        } else {
-            [image replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
-                       withBytes:draw.rgba.data() bytesPerRow:4];
-        }
         metal::Bindings bind;
         bind.vertex = {draw.matrix.data(), draw.matrix.size()};
         bind.fragments[0] = {draw.controls.data(), draw.controls.size()};
@@ -274,9 +256,8 @@ struct Pipeline {
         const RasterState raster{0, 0, double(target.width), double(target.height),
                                  0, 0, Word(target.width), Word(target.height),
                                  BlendMode::source_over, Word(draw.indices.size())};
-        require(metal::encode_color_pass(commands, target, mask ? maskState : state,
-                    first ? MTLLoadActionClear : MTLLoadActionLoad, raster,
-                    {draw.vertices, vertices, indices}, nil, bind), "indexed_encoder_unavailable");
+        require(batch.draw(target, mask ? maskState : state, load, raster, bind,
+                           draw.vertices, draw.indices), "indexed_encoder_unavailable");
     }
 };
 }
@@ -287,32 +268,11 @@ std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
     @autoreleasepool {
         @try {
             static const Pipeline pipeline;
-            auto target = metal::color_texture(pipeline.device, MTLPixelFormatBGRA8Unorm,
-                                               width, height, MTLTextureUsageRenderTarget);
-            require(target != nil, "indexed_texture_unavailable");
-            // Read the first draw before an overlay can hide holes. The remaining
-            // passes share bounded command buffers, with distinct retained uploads.
-            auto submit = [&](std::span<const ScopedIndexedDraw> group, bool clear) {
-                @autoreleasepool {
-                    auto commands = [pipeline.queue commandBuffer];
-                    for (const auto& draw : group) @autoreleasepool {
-                        pipeline.encode(commands, target, draw, clear);
-                    }
-                    require(metal::complete(commands), "indexed_draw_failed");
-                }
-            };
-            submit(draws.first(1), true);
-            auto pixels = metal::read_color8(target);
-            for (size_t a = 3; a < pixels.size(); a += 4)
-                require(pixels[a] == 255, "incomplete_indexed_coverage");
-            if (draws.size() == 1) return pixels;
-            draws = draws.subspan(1);
-            while (!draws.empty()) {
-                const auto count = std::min<size_t>(32, draws.size());
-                submit(draws.first(count), false);
-                draws = draws.subspan(count);
-            }
-            return metal::read_color8(target);
+            return metal::render_color_layers(pipeline.queue, MTLPixelFormatBGRA8Unorm,
+                width, height, draws, pipeline, [](std::span<const uint8_t> pixels) {
+                    for (size_t a = 3; a < pixels.size(); a += 4)
+                        require(pixels[a] == 255, "incomplete_indexed_coverage");
+                });
         } @catch (NSException*) {
             throw std::runtime_error("indexed_metal_exception");
         }

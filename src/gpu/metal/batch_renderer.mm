@@ -1,5 +1,5 @@
 #include "batch_renderer.hpp"
-#include "color_pass.hpp"
+#include "color_batch.hpp"
 #include "metal_blend.hpp"
 #include "parallel.hpp"
 #include "gpu/shader/alpha_composite_msl.hpp"
@@ -265,9 +265,7 @@ struct Plan {
 };
 }
 
-struct BatchRenderer::Resources {
-    id<MTLDevice> device;
-    id<MTLCommandQueue> queue;
+struct BatchRenderer::Resources : metal::ColorQueue {
     id<MTLSamplerState> sampler;
     FillRenderer fills;
     struct Variant {
@@ -279,8 +277,7 @@ struct BatchRenderer::Resources {
     std::map<Address, id<MTLTexture>> textures;
     // Large uploads are live together until the command buffer completes.
     // A renderer lease prevents reuse across in-flight batches.
-    std::vector<id<MTLBuffer>> vertex_buffers;
-    uint64_t vertex_allocations{}, vertex_hits{};
+    metal::ColorStreams streams;
     unsigned translations{}, pipelines{}, allocations{};
     uint64_t texture_hits{}, shader_hits{}, render_hits{};
     uint64_t completion_us{};
@@ -293,12 +290,12 @@ struct BatchRenderer::Resources {
         if (leased) return fail("batch_busy");
         const Plan plan(images, draws, final_target, batch);
         if (int rc = prepare(plan, draws)) return rc;
-        commands = [queue commandBuffer];
+        metal::ColorBatch passes(queue, streams);
+        commands = passes.commands;
         if (!commands) return fail("batch_commands");
         FillEncoder encoder;
         if (batch)
             if (int rc = encoder.prepare(fills, commands, *batch)) return rc;
-        size_t next_vertex_buffer = 0;
         auto group = plan.groups.begin();
         for (size_t i = 0; i <= draws.size(); ++i) {
             if (group != plan.groups.end() && group->prior_draws == i) {
@@ -306,20 +303,7 @@ struct BatchRenderer::Resources {
                 ++group;
             }
             if (i == draws.size()) break; // Include clears after the last pass.
-            const auto vertices = draws[i].vertices;
-            id<MTLBuffer> buffer = nil;
-            if (vertices.size() >= 4096) {
-                if (next_vertex_buffer == vertex_buffers.size()) vertex_buffers.push_back(nil);
-                auto& slot = vertex_buffers[next_vertex_buffer++];
-                if (!slot || slot.length < vertices.size()) {
-                    slot = [device newBufferWithLength:vertices.size() options:MTLResourceStorageModeShared];
-                    if (!slot) return fail("batch_vertex_buffer");
-                    ++vertex_allocations;
-                } else ++vertex_hits;
-                buffer = slot;
-                std::memcpy(buffer.contents, vertices.data(), vertices.size());
-            }
-            if (int rc = draw(commands, plan.keys[i], draws[i], buffer, visibility)) return rc;
+            if (int rc = draw(passes, plan.keys[i], draws[i], visibility)) return rc;
         }
         return 0;
     }
@@ -391,9 +375,8 @@ struct BatchRenderer::Resources {
                 throw;
             }
         }
-        if (!device) device = MTLCreateSystemDefaultDevice();
+        prepare_queue();
         if (!device) return 77;
-        if (!queue) queue = [device newCommandQueue];
         if (!sampler) {
             auto sampling = [MTLSamplerDescriptor new];
             sampling.normalizedCoordinates = YES;
@@ -470,9 +453,8 @@ struct BatchRenderer::Resources {
                 ++allocations;
             }
             else ++texture_hits;
-            if (!image->fill)
-                [texture replaceRegion:MTLRegionMake2D(0,0,image->width,image->height) mipmapLevel:0
-                             withBytes:image->bytes.data() bytesPerRow:image->row_bytes];
+            if (!image->fill && !metal::upload_color8(texture, 0, image->bytes, image->row_bytes))
+                return fail("batch_upload");
         }
         return 0;
     }
@@ -495,8 +477,7 @@ struct BatchRenderer::Resources {
         return 0;
     }
 
-    int draw(id<MTLCommandBuffer> commands, const Key& key, const BatchDraw& d, id<MTLBuffer> buffer,
-             id<MTLBuffer> visibility) {
+    int draw(metal::ColorBatch& passes, const Key& key, const BatchDraw& d, id<MTLBuffer> visibility) {
         const auto pipeline = shaders.at(key).pipelines[attachment_index(d)];
         struct Uniforms {
             std::array<float,2> viewport;
@@ -518,8 +499,8 @@ struct BatchRenderer::Resources {
             if (key.profile == BatchFragment::color)
                 bind.fragments[2] = {d.color.data(), 4*sizeof(float)};
         }
-        if (!metal::encode_color_pass(commands, textures.at(d.target), pipeline, MTLLoadActionLoad,
-                                     d.raster, {d.vertices, buffer}, visibility, bind))
+        if (!passes.draw(textures.at(d.target), pipeline, MTLLoadActionLoad,
+                         d.raster, bind, d.vertices, {}, visibility))
             return fail("batch_encoder");
         return 0;
     }
@@ -538,10 +519,7 @@ uint64_t BatchRenderer::completion_us() const { return resources->completion_us;
 
 ps5::gpu::metal::CacheStats BatchRenderer::stats() const {
     auto result = resources->fills.stats();
-    result.buffers += resources->vertex_allocations;
-    result.buffer_hits += resources->vertex_hits;
-    for (auto buffer : resources->vertex_buffers)
-        result.retained_bytes += buffer.allocatedSize;
+    result += resources->streams.stats();
     result.textures = resources->allocations;
     result.translations = resources->translations;
     result.render_pipelines = resources->pipelines;

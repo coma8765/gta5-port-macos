@@ -261,6 +261,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedApr apr(tree, files.metadata, &queues, &mapper.counters, options.large_mappings);
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
+    services::ThreadPad thread_pad;
+    uint64_t pad_parent{};
     services::Ngs2 ngs2;
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
@@ -446,6 +448,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     auto transfer = [&](bool load) {
         // The archive has no representation for live explicit NGS2 workspaces.
+        if (!load && thread_pad.active()) throw std::runtime_error("checkpoint_active_thread_pad");
         if (!load && ngs2.lookup(services::Ngs2::system_handle))
             throw std::runtime_error("checkpoint_active_ngs2");
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
@@ -1221,6 +1224,39 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = *result;
                 if (!value && (nid == services::scoped_event_flag_nids[1] || nid == services::scoped_event_flag_nids[2]))
                     schedule.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
+            } else if (services::thread_pad_construct_binding(b, pc)) {
+                thread_pad.construct(engine.memory(), regs.rdi);
+                pad_parent = regs.fs;
+                value = regs.rax;
+            } else if (services::thread_pad_launch_binding(b, pc)) {
+                check(pad_parent == regs.fs, "thread_pad_wrong_owner");
+                if (!thread_pad.released()) {
+                    const auto entry = thread_pad.launch_entry(engine.memory(), regs.rdi, regs.rsi);
+                    const cpu::Registers child{.rdi = regs.rsi, .rdx = entry, .rcx = regs.rdi};
+                    check(!schedule.create(workers, attrs, child, false, false, initial, scoped_errno_address),
+                          "thread_pad_create_failed");
+                    check(engine.memory().read(regs.rsi, bytes) == cpu::CopyResult::ok, "thread_pad_invalid_slot");
+                    thread_pad.begin_launch(engine.memory(), regs.rdi, regs.rsi, std::bit_cast<uint64_t>(bytes), entry);
+                    ++progress.workers_started;
+                    schedule.sleep_until_ready(event, progress.caller);
+                    continue;
+                }
+                thread_pad.finish_launch(engine.memory(), regs.rdi);
+                value = regs.rax;
+            } else if (services::thread_pad_release_binding(b, pc)) {
+                thread_pad.child_release(engine.memory(), regs.rdi, regs.fs);
+                schedule.notify_sleepers([&](uint64_t fs) { return fs == pad_parent; });
+                value = regs.rax;
+            } else if (services::thread_pad_destroy_binding(b, pc)) {
+                check(pad_parent == regs.fs, "thread_pad_wrong_owner");
+                thread_pad.destroy(engine.memory(), regs.rdi);
+                pad_parent = 0;
+                value = regs.rax;
+            } else if (services::thread_id_binding(b, pc)) {
+                value = services::current_thread_id(engine.memory(), regs.fs);
+            } else if (services::thread_join_binding(b, pc)) {
+                check(!regs.rsi, "unsupported_thread_join_result");
+                value = schedule.join(engine.memory(), regs.fs, regs.rdi, 0);
             } else if (const auto worker_op = scoped_worker_operation(nid);
                        b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, worker_op)) {
                 if (worker_op == scoped_worker_nids[3]) {
@@ -1281,7 +1317,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
             else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
                 value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
-            else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid) {
+            else if (services::direct_map_binding(b, pc)) {
+                // sceKernelMapNamedDirectMemory passes the label after the
+                // return address. Validate it without using it for placement.
+                check(context.worker.top - regs.rsp >= 16 &&
+                      engine.memory().read(regs.rsp + 8, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
+                services::DirectMemory::read_name(engine.memory(), std::bit_cast<uint64_t>(bytes));
+                value = vm.map_anywhere(engine.memory(), regs, map_direct);
+                if (validation && value) validation->provider_error();
+            } else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid) {
                 value = map_direct(regs);
                 if (validation && value) validation->provider_error();
             } else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
@@ -1385,7 +1429,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     break;
                 }
             } else if (b.required.module == "libSceNgs2.prx")
-                value = services::scoped_ngs2(ngs2, modules.loaded(0x0b), b, pc, engine.memory(), regs);
+                value = services::scoped_ngs2(ngs2, modules.loaded(0x0b), b, pc, engine.memory(), regs,
+                    mappings, nid == services::ngs2_pan_init_nid ? engine.scalar_args(thread)[0] : 0);
             else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
             else throw std::runtime_error("unsupported_scoped_service");

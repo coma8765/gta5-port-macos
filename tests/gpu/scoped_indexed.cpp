@@ -195,6 +195,24 @@ int main() try {
             split[i*4+2] != expected[0] || split[i*4+3] != 255)
             throw std::runtime_error("indexed_overlay_boundary");
     }
+    // Exercise both vertex upload modes and index-slot reuse. Offset the
+    // large stream's quad so reusing stale indices reads a degenerate quad.
+    std::vector<uint8_t> padded(128 * sizeof(Vertex));
+    padded.insert(padded.end(), vertices.begin(), vertices.end());
+    auto offset = indices;
+    for (auto& index : offset) index += 128;
+    auto large = many;
+    for (size_t i = 0; i < large.size(); i += 2) {
+        large[i].indices = offset;
+        large[i].vertices = padded;
+    }
+    // In the final command group, replace the first group's index slot
+    // with a vertex upload and shift the indices to the next slot.
+    large.back().indices = offset;
+    large.back().vertices = padded;
+    if (render(width, height, large) != split)
+        throw std::runtime_error("indexed_stream_reuse");
+
     const std::array mixed{draws[0], masked[1], rectangular[1], phased[1], draws[1]};
     if (!indexed_rgb_varies(render(width, height, mixed)))
         throw std::runtime_error("indexed_mixed_profiles");

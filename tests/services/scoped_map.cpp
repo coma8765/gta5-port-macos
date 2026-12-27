@@ -590,6 +590,8 @@ int main() try {
     regs.rdx = 0xc2;
     check(!mapper.map(*engine, regs, all, all));
     const auto slab = base + 4 * page;
+    check(mapper.cpu_contains(slab, regs.rsi) && !mapper.cpu_contains(slab, 0));
+    check(!mapper.cpu_contains(slab + 1, regs.rsi) && !mapper.cpu_contains(UINT64_MAX, 1));
     check(mapper.fill(memory, slab, 0x1ff, regs.rsi) == slab);
     check(memory.read(slab, byte) == cpu::CopyResult::ok && byte[0] == 0xff);
     const auto last = slab + regs.rsi - 1;
@@ -603,6 +605,7 @@ int main() try {
     engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(last + 1));
     regs.r8 += page;
     check(!mapper.map(*engine, regs, all, all));
+    check(!mapper.cpu_contains(last, 2)); // contiguous virtual ranges, distinct ownership
     check(mapper.fill(memory, slab + 1, 23, last + page + 1 - slab) == slab + 1);
     check(memory.read(last + page + 1, byte) == cpu::CopyResult::ok && byte[0] == 23);
     for (auto prot : {0x32, 0x33, 0xf2, 0xf3}) {
@@ -612,6 +615,7 @@ int main() try {
         regs.r8 = address - base;
         check(!mapper.map(*engine, regs, all, all));
         check(engine->gpu_readable(address, page) && engine->gpu_writable(address, page));
+        check(!mapper.cpu_contains(address, page));
     }
 
     // AnyPS5 DirectMemory/Export.cpp QueryVirtualRange and sceKernelVirtualQuery.

@@ -42,6 +42,26 @@ struct Memory final : cpu::GuestMemory {
 }
 
 int main() {
+    {
+        Memory m;
+        ScopedVm vm;
+        cpu::Registers r{.rdi = slot, .rsi = page, .r9 = 4 * page};
+        m.word = base + 1;
+        auto map = [&](uint32_t result) {
+            return vm.map_anywhere(m, r, [&](const auto& fixed) {
+                check(fixed.rcx == 0x10 && fixed.r9 == 4 * page && m.word == base + 4 * page);
+                check(vm.contains(m.word, page));
+                return result;
+            });
+        };
+        check(map(exhausted) == exhausted && m.word == base + 1 && !vm.contains(base + 4 * page, page));
+        m.writable = false;
+        check(map(0) == fault && m.word == base + 1);
+        m.writable = true;
+        check(!map(0) && vm.contains(base + 4 * page, page));
+        r.rcx = 0x10;
+        check(map(0) == invalid);
+    }
     static_assert(base > (1ull << 32) && ScopedVm::end <= (1ull << 47));
     ScopedVm vm;
     Memory memory;

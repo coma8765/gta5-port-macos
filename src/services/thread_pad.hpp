@@ -110,6 +110,21 @@ public:
         phase_ = Phase::locked;
     }
 
+    // Resolve the guest vtable before the scheduler publishes a handle.
+    // The scheduler must independently verify executable ownership.
+    uint64_t launch_entry(cpu::GuestMemory& memory, uint64_t pad, uint64_t output) const {
+        if (phase_ != Phase::locked) throw std::runtime_error("thread_pad_invalid_launch");
+        const auto bytes = checked(memory, pad);
+        const auto vtable = word(bytes, 0);
+        if ((output >= pad && output - pad < bytes.size()) || output == vtable ||
+            (vtable >= pad && vtable - pad < bytes.size()))
+            throw std::runtime_error("thread_pad_overlap");
+        const auto entry = slot(memory, vtable);
+        if (!entry) throw std::runtime_error("thread_pad_invalid_entry");
+        slot(memory, output);
+        return entry;
+    }
+
     // RDI = this, RSI = pthread**. The scheduler reserves an actual child
     // first. It validates the executable target before publishing the handle,
     // then runs _Go(this) while the parent waits. The entry is for the
@@ -117,14 +132,8 @@ public:
     uint64_t begin_launch(cpu::GuestMemory& memory, uint64_t pad, uint64_t output,
                           uint64_t child, uint64_t expected_entry) {
         if (phase_ != Phase::locked || !child) throw std::runtime_error("thread_pad_invalid_launch");
-        const auto bytes = checked(memory, pad);
-        const auto vtable = word(bytes, 0);
-        if ((output >= pad && output - pad < bytes.size()) || output == vtable ||
-            (vtable >= pad && vtable - pad < bytes.size()))
-            throw std::runtime_error("thread_pad_overlap");
-        const auto entry = slot(memory, vtable);
-        if (!entry || entry != expected_entry) throw std::runtime_error("thread_pad_invalid_entry");
-        slot(memory, output);
+        const auto entry = launch_entry(memory, pad, output);
+        if (entry != expected_entry) throw std::runtime_error("thread_pad_invalid_entry");
         if (memory.write(output, std::bit_cast<std::array<uint8_t, 8>>(child)) != cpu::CopyResult::ok)
             throw std::runtime_error("thread_pad_output_unwritable");
         child_ = child;

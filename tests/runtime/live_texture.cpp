@@ -2,6 +2,7 @@
 #include "agc_tail_copy.hpp"
 #include "agc_primitive_frame.hpp"
 #include "records.hpp"
+#include "runtime/direct_service_calls.hpp"
 #include "dcb.hpp"
 #include "sync.hpp"
 #include "embedded_sites.hpp"
@@ -118,6 +119,33 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void import_returns() {
+    auto engine = cpu::unicorn();
+    constexpr uint64_t base = 0x400000, slot = base + 0x3000;
+    engine->map(base, 4096, 1);
+    // Different return PCs, including a negative displacement to the PLT.
+    constexpr auto plt = base + 0x100;
+    std::array<uint8_t, 6> jump{0xff, 0x25};
+    const auto disp = int32_t(slot - (plt + 6));
+    std::memcpy(jump.data() + 2, &disp, 4);
+    engine->write(plt, jump);
+    for (const auto ret : {base + 5, base + 0x288}) {
+        std::array<uint8_t, 5> call{0xe8};
+        const auto rel = int32_t(plt - ret);
+        std::memcpy(call.data() + 1, &rel, 4);
+        engine->write(ret - 5, call);
+        auto matches = [&](uint64_t target) {
+            return service_guard::direct_return(*engine, base, base + 4096, ret, target);
+        };
+        check(matches(slot) && !matches(slot + 8), "wrong direct import identity");
+        check(!service_guard::direct_return(*engine, base, ret, ret, slot), "off-image return");
+        engine->write(ret - 5, std::array<uint8_t, 1>{0xe9});
+        check(!matches(slot), "jump accepted as CALL");
+    }
+    check(!service_guard::direct_return(*engine, base, base + 4096, base + 4, slot),
+          "truncated CALL accepted");
 }
 
 void dcb_profile() {
@@ -1522,13 +1550,14 @@ void continuation() {
         calls.clear();
         records(calls, through, bias, frame, 0x901000, activate);
         const bool launch = through == Through::launch;
-        auto registration = std::ranges::find(calls, bias + 0x16014, &PlatformCall::return_pc);
-        check(registration != calls.end() && registration->service == Service::uds_register &&
+        auto registration = std::ranges::find(calls, Service::uds_register, &PlatformCall::service);
+        check(registration != calls.end() && registration->observe_frame && !registration->return_pc && !registration->rsp &&
               registration->batch_after_return == (launch ? 4096 : 0),
               "launch-only graphics setup quantum");
-        auto resource = std::ranges::find(calls, bias + 0x58dd, &PlatformCall::return_pc);
+        auto resource = std::ranges::find(calls, 1804320, &PlatformCall::length);
         check(resource != calls.end() && resource->service == Service::allocate &&
-              resource->length == 1804320 && resource->batch_after_return == (launch ? 16384 : 4096),
+              resource->observe_frame && !resource->return_pc && !resource->rsp &&
+              resource->batch_after_return == (launch ? 16384 : 4096),
               "resource processing quantum");
         for (const auto& call : calls)
             if (call.service == Service::thread_pad_launch || call.service == Service::thread_pad_release)
@@ -1540,7 +1569,7 @@ void continuation() {
           release->return_pc == bias + 0x168995 && release->rsp == frame - 56, "release site");
     check(++release != calls.end() && release->service == Service::allocate &&
           release->trap_pc == allocation_trap && release->length == 565184 &&
-          release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
+          release->observe_frame && !release->return_pc && !release->rsp, "allocation site");
 }
 
 void shader_upload() {
@@ -2173,6 +2202,7 @@ int main(int argc, char** argv) try {
     }
     if (argc != 1) return 2;
     sample_decoder();
+    import_returns();
     dcb_profile();
     reset_queue();
     test_agc_indirect();

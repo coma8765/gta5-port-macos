@@ -94,6 +94,25 @@ public:
         return 0;
     }
 
+    // Non-fixed direct mappings need a fresh reservation. The guest is
+    // paused while the fixed mapper checks physical ownership and access.
+    // Restore both the address slot and the arena on a rejected request.
+    uint32_t map_anywhere(cpu::GuestMemory& memory, cpu::Registers args, auto&& install) {
+        if (uint32_t(args.rcx)) return invalid;
+        std::array<uint8_t, 8> hint{};
+        if (!args.rdi || memory.read(args.rdi, hint) != cpu::CopyResult::ok) return fault;
+        const auto before = *this;
+        if (auto result = reserve(memory, args.rdi, args.rsi, 0, args.r9)) return result;
+        args.rcx = 0x10;
+        const auto result = install(args);
+        if (result) {
+            *this = before;
+            if (memory.write(args.rdi, hint) != cpu::CopyResult::ok)
+                throw std::runtime_error("direct_address_restore_failed");
+        }
+        return result;
+    }
+
     bool contains(uint64_t start, uint64_t size) const {
         if (!size) return false;
         for (size_t i = 0; i < count; ++i)
