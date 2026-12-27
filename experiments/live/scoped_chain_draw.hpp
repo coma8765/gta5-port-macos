@@ -30,10 +30,12 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
     validate_scoped_triangle(triangle);
     struct Point { int64_t x, y; };
     Point v[3];
+    const auto& [ox,oy,w,h] = triangle.viewport;
+    const auto width = w ? w : surface.width, height = h ? h : surface.height;
     for (unsigned i = 0; i < 3; ++i) {
         const auto& p = triangle.position[i];
-        v[i] = {std::llround((1.0 + p[0]) * surface.width * 128),
-                std::llround((1.0 - p[1]) * surface.height * 128)};
+        v[i] = {std::llround(ox * 256 + (1.0 + p[0]) * width * 128),
+                std::llround(oy * 256 + (1.0 - p[1]) * height * 128)};
     }
     auto edge = [](Point a, Point b, Point p) {
         return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
@@ -49,7 +51,9 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
     // coverage, including shared diagonals and horizontal boundaries.
     struct Span { uint32_t left, right; };
     auto scan = [&](uint32_t y) {
-        Span row{0, surface.width};
+        const auto& [left,top,right,bottom] = triangle.scissor;
+        if (y < top || y >= bottom) return Span{};
+        Span row{left, std::min(right,surface.width)};
         for (unsigned i = 0; i < 3; ++i) {
             const auto a = v[i], b = v[(i + 1) % 3];
             const bool inclusive = b.y < a.y || (b.y == a.y && b.x > a.x);
@@ -127,12 +131,15 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
 // consume an earlier pass. Hold the final image of each tile allocation
 // privately until every draw and synchronization packet is checked.
 struct ScopedChainState {
-    std::map<uint32_t,uint32_t> cx, sh, uc;
+    std::map<uint32_t,uint32_t> cx{initial_scissors.begin(),initial_scissors.end()}, sh, uc;
     uint32_t instances{};
     uint64_t last_target{}, render_target{};
     uint32_t render_handle{}, render_index{};
     size_t remaining = gpu::max_submission_bytes;
     size_t tables{};
+    // The chain parser allows 64 draws of up to 64 MiB each. Preserve
+    // that work bound across lists with multiple primitives per packet.
+    uint64_t raster_bytes = 64ull * (64u << 20);
     struct Image {
         gpu::TiledSurface surface{};
         std::vector<uint8_t> pixels;
@@ -195,9 +202,30 @@ struct ScopedChainState {
             }
         }
         bytes = 0;
+        raster_bytes = 64ull * (64u << 20);
         images.clear();
     }
 };
+
+inline void stage_chain_triangles(const ChainDraw& draw, std::span<const uint8_t> vs,
+        std::span<const uint8_t> ps, auto&& read, auto&& emit) {
+    const auto& r = draw.raster;
+    if (draw.vertex_count < 2 || !draw.pixel_count)
+        throw std::runtime_error("unsupported_scoped_chain_triangles");
+    const auto base = (uint64_t(draw.vertex[0]) << 4) | (uint64_t(draw.vertex[1] & 0xfff) << 36);
+    const auto size = uint64_t(draw.vertex[1] >> 12) << 4;
+    if (!base || !size || base > (1ull<<48)-size)
+        throw std::runtime_error("invalid_scoped_chain_input");
+    const auto data = read(base,size);
+    if (data.size() != size) throw std::runtime_error("invalid_scoped_chain_input");
+    for (uint32_t i = 0; i < r.vertex_count; i += 3) {
+        auto triangle = run_scoped_chain_shader(vs,ps,data,base,r.first_vertex+i,
+            std::span(draw.interpolants).first(draw.input_count), std::span(draw.pixel).first(draw.pixel_count));
+        triangle.scissor = draw.scissor;
+        triangle.viewport = {r.x,r.y,r.width,r.height};
+        emit(triangle);
+    }
+}
 
 // Packet and raster state are checked independently of the shader lowering.
 // The guest remains paused. All dependencies are protected through commit.
@@ -221,6 +249,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     using W = uint32_t;
     using Bank = std::map<W,W>;
     auto& cx = state.cx;
+    cx.try_emplace(0x292,2); // viewport scissor enabled by default
     auto& sh = state.sh;
     auto& uc = state.uc;
     auto get = [&](const Bank& bank, W key, unsigned line = __builtin_LINE()) {
@@ -244,16 +273,15 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
                 require(pair[0] < 0x400);
                 bank[pair[0]] = pair[1];
             }
-        } else if (h == 0xc0027600 || h == 0xc0047600 || h == 0xc0067600) {
-            require((p[1] == 0x8c || p[1] == 0xc) && registers.update(p[1], p.subspan(2)));
+        } else if ((h & 0xc000ffff) == 0xc0007600 && n >= 3) {
+            require(p[1] < 0xac && registers.update(p[1], p.subspan(2)));
             for (size_t i = 2; i < n; ++i) sh[p[1] + i - 2] = p[i];
-        } else if (h == 0xc0017900 && p[1] == 0x24a) uc[p[1]] = p[2];
+        } else if (h == 0xc0017900 && (p[1] == 0x24a || p[1] == 0x242)) uc[p[1]] = p[2];
         else if (h == 0xc0002f00) instances = p[1];
         else require(false);
         words = words.subspan(n);
     }
-    require(words.size() == 3 && words[0] == 0xc0012d00 && words[1] == 3 && words[2] == 2 &&
-            instances == 1 && !get(uc,0x24a));
+    require(words.size() == 3 && words[0] == 0xc0012d00 && words[2] == 2 && instances == 1);
     auto c = [&](W key) { return get(cx,key); };
     // GFX10 CB_COLOR0, SW_64KB_R_X, uncompressed RGBA8, full target.
     const auto width = 1 + (c(0x3b0) >> 14), height = 1 + (c(0x3b0) & 0x3fff);
@@ -270,11 +298,11 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
             c(0x3b8) == 0x4dc6c000 && c(0x3b0) == (((width-1)<<14) | (height-1)));
     require(c(0x8e) == 15 && c(0x8f) == 15 && !(c(0x200) & 7) &&
             c(0x206) == 0x43f && c(0x1c5) == 4 && c(0x203) == 0x10);
-    const W extent = (height << 16) | width;
-    require(!c(0xc) && c(0xd) == extent && c(0x94) == 0x80000000 && c(0x95) == extent &&
-            c(0x90) == 0x80000000 && (c(0x91) & 0x7fff) >= width && (c(0x91)>>16) >= height);
-    const std::array viewport{width*0.5f, width*0.5f, height*-0.5f, height*0.5f, 1.f, 0.f};
-    for (W j = 0; j < viewport.size(); ++j) require(std::bit_cast<float>(c(0x10f+j)) == viewport[j]);
+    const auto draw = resolve_chain_draw(c, [&](W reg) { return get(sh,reg); },
+        get(uc,0x242), get(uc,0x24a), words[1], width, height, require);
+    const uint64_t work = uint64_t(surface.size) * (words[1]/3);
+    require(work <= state.raster_bytes);
+    state.raster_bytes -= work;
     auto program = [&](W slot) {
         const W lo = get(sh, slot), hi = get(sh, slot+1);
         const auto record = shaders.verified_program(engine.memory(), {slot, lo, slot+1, hi}, owned);
@@ -292,27 +320,23 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         image.original = journal.capture_chain_surface(address, surface.size, &image.zero_base);
     }
     require(image.surface == surface);
-    if (get(sh,0x8b) == 0x30004) {
-        require(get(uc,0x242) == 4 && !(c(0x1e0) & (1u<<30)) && c(0x205) == 0x1000248 &&
-                c(0x204) == 0xc080000 && c(0x191) == 0x400 && c(0x1b6) == 1 &&
-                get(sh,0xb) == 4 && get(sh,0x8c) == get(sh,0xc) && get(sh,0x8d) == get(sh,0xd));
-        const auto base = (uint64_t(get(sh,0x8c)) << 4) | (uint64_t(get(sh,0x8d) & 0xfff) << 36);
-        const auto data = input(base, uint64_t(get(sh,0x8d) >> 12) << 4);
-        image.triangle(run_scoped_chain_shader(vs, ps, data, base));
-    } else {
-        // Each shader load consumes its input before the next one.
-        // Borrow prior private tile data until the draw finishes. Guest
-        // reads retain their checked copy until the next guest load.
-        std::vector<uint8_t> scratch;
-        auto guest = [&](uint64_t at, size_t bytes) -> std::span<const uint8_t> {
-            scratch = input(at, bytes);
-            return scratch;
-        };
-        auto read = [&](uint64_t at, size_t bytes) {
-            return state.read(address, at, bytes, guest);
-        };
-        stage_chain_effect(cx, sh, uc, vs, ps, read, surface,
+    // Each shader load consumes its input before the next one. Prior
+    // private images are borrowed, guest reads use the protected snapshot.
+    std::vector<uint8_t> scratch;
+    auto guest = [&](uint64_t at, size_t bytes) -> std::span<const uint8_t> {
+        scratch = input(at, bytes);
+        return scratch;
+    };
+    auto read = [&](uint64_t at, size_t bytes) {
+        return state.read(address, at, bytes, guest);
+    };
+    if (draw.rectangle) {
+        stage_chain_effect(cx, draw, vs, ps, read, surface,
             [&](bool clear) { return image.writable(clear); }, journal);
+    } else {
+        require(!draw.raster.blend_equations->enabled && c(0x205) == 0x1000248 &&
+                c(0x204) == 0xc080000);
+        stage_chain_triangles(draw,vs,ps,read,[&](const auto& triangle) { image.triangle(triangle); });
     }
     state.last_target = address;
 }

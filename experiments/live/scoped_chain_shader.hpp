@@ -1,16 +1,25 @@
 #pragma once
 
 #include "scoped_texel.hpp"
+#include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <stdexcept>
 
 namespace ps5::runtime::live_profile {
 struct ScopedChainTriangle {
     std::array<std::array<float,4>,3> position{};
     uint32_t rgba{};
+    std::array<uint32_t,4> scissor{0,0,UINT32_MAX,UINT32_MAX};
+    std::array<double,4> viewport{};
 };
 
 namespace scoped_detail {
+inline constexpr std::array<uint32_t,1> default_flat_inputs{0x400};
+
 // RDNA single primitive, one lane at a time. The caller binds the single
 // byte-addressed buffer as s[8:9]. Every access verifies the
 // reconstructed descriptor before indexing the supplied bounded snapshot.
@@ -22,7 +31,10 @@ class TriangleLane {
     size_t pc{};
     uint64_t address{};
     bool allocated{};
-    bool pixel{}, scc{}, compared{}, primitive{}, position{}, parameter{}, color{};
+    bool pixel{}, scc{}, compared{}, primitive{}, position{}, color{};
+    std::array<Quad,32> parameters{};
+    std::array<uint8_t,32> exported{};
+    std::span<const uint32_t> interpolants;
 
     static void require(bool valid) {
         if (!valid) throw std::runtime_error("unsupported_scoped_chain_shader");
@@ -98,15 +110,19 @@ class TriangleLane {
         if (control==0x941) { // PRIM with the original connectivity
             require(!pixel && allocated && src(126)==1 && !src(127) && !primitive && !regs && vg(0)==(1u<<10 | 2u<<20));
             primitive=true;
-        } else if (control==0x8cf || control==0x20f) {
-            require(!pixel && primitive && src(126)==7 && !src(127) && !parameter && (control==0x8cf)==!position);
-            auto& output=position ? attribute : clip;
+        } else if (control==0x8cf || (control>>9)==1) { // POS0 or PARAM0..31
+            require(!pixel && primitive && src(126)==7 && !src(127));
+            const bool pos=control==0x8cf;
+            const unsigned slot=(control>>4)&31, mask=control&15;
+            require(pos ? !position : mask && !(exported[slot]&mask));
+            auto& output=pos ? clip : parameters[slot];
             for (unsigned i=0;i<4;++i) {
+                if (!(mask&(1u<<i))) continue;
                 output[i]=vg((regs>>(8*i))&255);
                 require(std::isfinite(std::bit_cast<float>(output[i])));
             }
-            if (position) parameter=true;
-            else position=true;
+            if (pos) position=true;
+            else exported[slot]|=mask;
         } else {
             require(pixel && control==0x1c0f && !color && !(regs>>16));
             for (unsigned i=0;i<4;++i) {
@@ -123,20 +139,29 @@ class TriangleLane {
         }
     }
 public:
-    Quad clip{}, attribute{};
+    Quad clip{};
     uint32_t rgba{};
-    TriangleLane(std::span<const uint8_t> program, std::span<const uint8_t> buffer, unsigned lane,uint64_t base)
+    TriangleLane(std::span<const uint8_t> program, std::span<const uint8_t> buffer, uint32_t vertex_id, uint64_t base)
         : code(program), data(buffer),address(base) {
-        require(!buffer.empty() && buffer.size()<=0xfffff0 && !(buffer.size()&15) && lane<3);
+        require(!buffer.empty() && buffer.size()<=0xfffff0 && !(buffer.size()&15));
         set(3,0x103); // one primitive, three vertices
         require(!(base&15) && base<=(1ull<<48)-buffer.size());
         set(8,uint32_t(base>>4));
         set(9,uint32_t(base>>36) | (uint32_t(buffer.size()>>4)<<12));
         put(0,1u<<10 | 2u<<20);
-        put(5,lane);
+        put(5,vertex_id);
     }
-    TriangleLane(std::span<const uint8_t> program, Quad flat)
-        : code(program), pixel(true), attribute(flat) { set(2,0); }
+    TriangleLane(std::span<const uint8_t> program, const TriangleLane& provoking,
+                 std::span<const uint32_t> inputs, std::span<const uint32_t> user)
+        : code(program), pixel(true), parameters(provoking.parameters), exported(provoking.exported),
+          interpolants(inputs) {
+        require(inputs.size()<=parameters.size());
+        // User data precedes the primitive mask. A direct helper call
+        // without a bank keeps the legacy two undefined user slots.
+        require(user.size()<=31);
+        for (unsigned i=0;i<user.size();++i) set(i,user[i]);
+        set(user.empty() ? 2 : user.size(),0);
+    }
 
     void run() {
         for (unsigned steps=0;steps<256;++steps) {
@@ -147,7 +172,7 @@ public:
             if (!pixel && ((word>>30)==0 || (word>>30)==1 || (word>>28)==0xd || (word>>28)==0xe))
                 require(primitive && src(126)==7 && !src(127));
             if (word==0xbf810000) {
-                require(pixel ? color : position && parameter);
+                require(pixel ? color : position);
                 return;
             }
             if (op==0xbfa0 || op==0xbf80 || op==0xbf8c) continue; // prefetch, nop, waitcnt
@@ -174,10 +199,14 @@ public:
             } else if ((word&0xffffff00)==0xd5690000) { // V_MUL_LO_U32
                 const auto args=next();
                 require(!(args>>18) && (args&511)!=255 && (args>>9)!=255);
-                const auto a=src(args&511);
-                put(word&255,a*src(args>>9));
+                const uint64_t a=src(args&511);
+                const auto product=a*src(args>>9);
+                require(product<=UINT32_MAX);
+                put(word&255,uint32_t(product));
             } else if ((word>>25)==0x25) { // V_ADD_NC_U32
-                put(dest,src(word&511)+vg((word>>9)&255));
+                const auto sum=uint64_t(src(word&511))+vg((word>>9)&255);
+                require(sum<=UINT32_MAX);
+                put(dest,uint32_t(sum));
             } else if (word==0xe03c1000 || word==0xe0381000) {
                 descriptor();
                 const auto args=next();
@@ -185,9 +214,14 @@ public:
                 const size_t offset=vg(args&255);
                 for (unsigned i=0;i<(word==0xe03c1000 ? 3u : 4u);++i)
                     put(((args>>8)&255)+i,read(data,offset+4*i));
-            } else if ((word&0xfc03fcff)==0xc8020002) {
-                require(pixel && src(124)==0);
-                put((word>>18)&255,attribute[(word>>8)&3]); // V_INTERP_MOV P0
+            } else if ((word&0xfc0300ff)==0xc8020002) { // V_INTERP_MOV P0
+                const unsigned input=(word>>10)&63, channel=(word>>8)&3;
+                require(pixel && src(124)==0 && input<interpolants.size());
+                // SPI_PS_INPUT_CNTL: flat shading, exported parameter,
+                // no point sprites, FP16 packing or default substitution.
+                const auto mapping=interpolants[input], slot=mapping&31;
+                require((mapping&~0x31fu)==0x400 && (exported[slot]&(1u<<channel)));
+                put((word>>18)&255,parameters[slot][channel]);
             } else if ((word>>25)==0x2f) {
                 require(pixel && (word&256));
                 const auto lo=vg(word&255), hi=vg((word>>9)&255);
@@ -203,14 +237,17 @@ public:
 }
 
 inline ScopedChainTriangle run_scoped_chain_shader(std::span<const uint8_t> vs,
-        std::span<const uint8_t> ps, std::span<const uint8_t> data, uint64_t address=0) {
+        std::span<const uint8_t> ps, std::span<const uint8_t> data, uint64_t address=0,
+        uint32_t first=0, std::span<const uint32_t> interpolants=scoped_detail::default_flat_inputs,
+        std::span<const uint32_t> pixel_user={}) {
+    if (first>UINT32_MAX-2) throw std::runtime_error("unsupported_scoped_chain_shader");
     ScopedChainTriangle result;
     for (unsigned i=0;i<3;++i) {
-        scoped_detail::TriangleLane vertex(vs,data,i,address);
+        scoped_detail::TriangleLane vertex(vs,data,first+i,address);
         vertex.run();
         result.position[i]=std::bit_cast<std::array<float,4>>(vertex.clip);
         if (!i) {
-            scoped_detail::TriangleLane pixel(ps,vertex.attribute);
+            scoped_detail::TriangleLane pixel(ps,vertex,interpolants,pixel_user);
             pixel.run();
             result.rgba=pixel.rgba;
         }

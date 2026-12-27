@@ -4,7 +4,142 @@
 #include "scoped_chain_draw.hpp"
 
 namespace {
+void test_chain_geometry() {
+    using W = uint32_t;
+    const auto surface = gpu::rgba_tiles(0x800000,16,16);
+    std::map<W,W> cx{initial_scissors.begin(),initial_scissors.end()};
+    cx[0xc]=0;
+    cx[0xd]=0x100010;
+    cx[0x90]=0x80050001;
+    cx[0x94]=0x80000006;
+    cx[0x95]=0x000e000f;
+    cx[0x292]=2;
+    cx[0x1e0]=0x20010001;
+    cx[0x1b6]=2;
+    cx[0x191]=0;
+    cx[0x192]=0x403;
+    const std::array viewport{4.f,8.f,-4.f,8.f,1.f,0.f};
+    for (W i=0;i<6;++i) cx[0x10f+i]=std::bit_cast<W>(viewport[i]);
+    constexpr uint64_t buffer=0x1234567800;
+    std::map<W,W> sh{{0x8b,0x30004},{0x8c,W(buffer>>4)},{0x8d,W(buffer>>36)|(7<<12)},
+                     {0xb,4},{0xc,0x76540000},{0xd,0}};
+    auto resolve=[&](W first,W count) {
+        return resolve_chain_draw([&](W r){return cx.at(r);},[&](W r){return sh.at(r);},
+            4,first,count,16,16,[](bool ok){if (!ok) throw std::runtime_error("bad_state");});
+    };
+    auto reject=[](auto run) {
+        try { run(); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("invalid_chain_geometry_accepted");
+    };
+    reject([&]{resolve(0,4);});
+    reject([&]{resolve(UINT32_MAX-2,3);});
+    cx[0x95]=0x40004;
+    reject([&]{resolve(0,3);});
+    cx[0x95]=0xe000f;
+    auto draw=resolve(1,6);
+    check(draw.pixel[0]==0x76540000 && draw.scissor==std::array<W,4>{6,5,15,14});
+    // Load by absolute vertex ID, export PARAM3 and select it through
+    // ATTR1. The leading record must be skipped. Two complementary faces
+    // use different provoking colors, exposing repeated local IDs.
+    const std::array<W,26> vs{
+        0xbefc03ff,0x1003,0xbf900009,0xbefe0381,0xbeff0380,0xf8000941,0,0xbefe0387,
+        0x8f808408,0x8701ff01,65535,0x8801ff01,65536,0xbe8203ff,112,0xbe8303ff,0x30005004,
+        0xd569000a,(261u<<9)|144u,0xe0381000,0x80000c0a,0xf80008cf,0x0f0e0d0c,
+        0xf800023f,0x0f0e0d0c,0xbf810000};
+    std::array<W,10> ps{0xbefc0302,0xc8120702,0xc8160602,0xc81a0502,0xc81e0402,
+                              0x5e100b04,0x5e120f06,0xf8001c0f,0x0908,0xbf810000};
+    const std::array<std::array<float,4>,7> values{{
+        {0,0,0,0},{-1,1,0,1},{1,1,0,1},{-1,-1,0,1},
+        {1,-1,1,1},{-1,-1,1,1},{1,1,1,1}}};
+    auto bytes=[](const auto& v) {
+        return std::span(reinterpret_cast<const uint8_t*>(v.data()),sizeof(v));
+    };
+    auto read=[&](uint64_t at,size_t n) {
+        check(at==buffer && n==sizeof(values));
+        return bytes(values);
+    };
+    std::vector<uint8_t> original(surface.size,0xa5);
+    ScopedChainState::Image image{surface,{},original};
+    auto execute=[&] {
+        stage_chain_triangles(draw,bytes(vs),bytes(ps),read,[&](auto triangle){image.triangle(triangle);});
+    };
+    execute();
+    auto expected=original;
+    for (W y=5;y<12;++y) for (W x=6;x<12;++x) {
+        const W color=x+y+1<16 ? 0x00ff00ff : 0xff00ffff;
+        std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&color,4);
+    }
+    check(image.pixels==expected);
+    draw=resolve(5,3);
+    reject(execute); // last vertex beyond the bound view
+    draw=resolve(1,3);
+    draw.interpolants[1]=0x402;
+    reject(execute);
+    check(image.pixels==expected);
+
+    // Replace one interpolation with V_MOV_B32 v4,s0. Only the PS
+    // binding contributes red. The vertex descriptor remains unchanged.
+    draw=resolve(1,3);
+    draw.pixel[0]=std::bit_cast<W>(.5f);
+    ps[1]=0x7e080200;
+    execute();
+    check(image.pixels[gpu::guest_surface_offset(surface,6,5)]==128);
+
+    cx[0x204]=0x80000;
+    cx[0x205]=0x1000248;
+    using namespace scoped_detail;
+    std::array<ScopedEffectVertex,3> corners{};
+    corners[0].position={.5f,-.5f,0,1};
+    corners[1].position={-.5f,.5f,0,1};
+    corners[2].position={.5f,.5f,0,1};
+    for (auto& v:corners) v.color={0,1,0,1};
+    auto pixels=original;
+    auto rectangle=[&] {
+        raster_chain_effect_to(corners,EffectPixel{},cx,read,surface,
+            [&](bool clear){check(!clear);return std::span(pixels);},nullptr,draw.scissor,{0,0,16,16});
+    };
+    rectangle();
+    expected=original;
+    for (W y=5;y<12;++y) for (W x=6;x<12;++x) {
+        constexpr W green=0xff00ff00;
+        std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&green,4);
+    }
+    check(pixels==expected);
+    corners[2].position[0]=0;
+    reject(rectangle);
+
+    // Compare the identity optimization with the general rasterizer on
+    // the same textured draw by reordering the three supplied corners.
+    const auto wide=gpu::rgba_tiles(0x800000,129,3);
+    EffectPixel pixel;
+    pixel.textured=true;
+    pixel.image={0x9000,0x03800000,32|(2<<14),0x91b00fac,0,0x700000,0,0};
+    std::vector<uint8_t> texture(wide.size);
+    for (size_t i=0;i<texture.size();++i) texture[i]=uint8_t(i*17);
+    for (unsigned i=0;i<3;++i) {
+        const float u=i==2, v=i!=0;
+        corners[i]={{2*u-1,1-2*v,0,1},{1,1,1,1},{u,v}};
+    }
+    auto render=[&] {
+        std::vector<uint8_t> out(wide.size,0x56);
+        raster_chain_effect_to(corners,pixel,cx,[&](uint64_t at,size_t n){
+            check(at==0x900000 && n==wide.size);
+            return std::span<const uint8_t>(texture);
+        },wide,[&](bool){return std::span(out);},nullptr,{0,0,129,3},{0,0,129,3});
+        return out;
+    };
+    for (W blend:{0x20010001u,0x65010501u}) {
+        cx[0x1e0]=blend;
+        auto fast=render();
+        std::swap(corners[0],corners[2]);
+        check(render()==fast);
+        std::swap(corners[0],corners[2]);
+    }
+}
+
 void test_chain_forwarding() {
+    test_chain_geometry();
     constexpr uint64_t source=0x10000, destination=0x20000;
     ScopedChainState state;
     auto& pixels=state.images[source].pixels;
