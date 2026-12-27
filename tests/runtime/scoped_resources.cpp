@@ -1577,6 +1577,45 @@ int main() try {
                 }
             }
         }
+        // R8_UNORM with 000R selectors uses one byte per texel. A
+        // 1024-square view occupies sixteen standard 64 KiB tiles.
+        {
+            constexpr uint32_t size = 16u*65536;
+            write(chain+size-1,uint8_t{0x57});
+            const std::array<uint32_t,8> alpha{chain>>8,0xc0100000,0xffc0ff,0x90900800,0,0x700000,0,0};
+            for (bool direct_image : {false,true}) {
+                auto table = extended;
+                if (!direct_image) std::ranges::copy(alpha,table.begin());
+                write(eud,table);
+                const uint32_t count = direct_image ? 12 : 30;
+                for (auto n : {count-1,count}) {
+                    second = make({0xc0047600,8,pc>>8,0,0,n<<1});
+                    auto& words = second.commands.words;
+                    if (direct_image) {
+                        words.insert(words.end(),{0xc0087600,0x10});
+                        words.insert(words.end(),alpha.begin(),alpha.end());
+                    } else words.insert(words.end(),{0xc0047600,0x28,eud,0,1,0x4dfac});
+                    words.insert(words.end(),{0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                                 0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                    const auto out = capture_resources(*engine,mappings,second,registry);
+                    check(out.missing.empty() && out.overflow.empty());
+                    if (n < count) check(!present(chain));
+                    else {
+                        const auto it = std::ranges::find(second.resources,chain,&gpu::Resource::address);
+                        check(it!=second.resources.end() && it->bytes.size()==size &&
+                              it->bytes[0x500]==0x31 && it->bytes.back()==0x57);
+                    }
+                }
+            }
+            for (auto field : {0,1,2,4,5,6,7}) {
+                auto table = extended;
+                std::ranges::copy(alpha,table.begin());
+                table[field] ^= field==1 ? (4u<<20) : field==2 ? (1u<<12) : 1u;
+                write(eud,table);
+                const auto bad = observe(0,30u<<1,0);
+                check(bad.size()==1 && bad[0].address==(table[0]<<8) && bad[0].bytes==4 && !present(chain));
+            }
+        }
         // Single-level standard BGRA8 sRGB. Both dimensions round up
         // independently, including the padding in the final 64 KiB tile.
         {
