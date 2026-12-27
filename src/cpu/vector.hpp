@@ -953,6 +953,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t status{};
         if (!read(UC_X86_REG_YMM0 + lhs, left) || !read(UC_X86_REG_MXCSR, status)) return {};
         const auto original = status;
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+        if (detail::horizontal_ps_neon(left, rhs, value, status, wide, scoped_vdivss)) {
+            if (!commit_scalar(value.data(), status, original)) return {};
+            return {next};
+        }
+#endif
         for (unsigned i = 0; i < length / 4; ++i) {
             const auto& source = (i & 2) ? rhs : left;
             const unsigned index = (i & ~3u) | ((i & 1) << 1);

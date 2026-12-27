@@ -33,6 +33,52 @@ inline bool packed_binary(VectorKind kind) {
 
 using Packed = std::array<uint32_t, 8>;
 
+#if defined(__APPLE__)
+// FADDP has the same per-128-bit layout as VHADDPS. Only add finite,
+// normal-or-zero inputs under masked nearest-even controls. Leave NaN
+// payload selection, denormal operands and DAZ to the scalar path.
+inline bool horizontal_ps_neon(const Packed& left, const Packed& right, Packed& out,
+                               uint32_t& mxcsr, bool wide, bool scoped) {
+    if ((mxcsr & ~(scoped ? 0x807fu : 63u)) != 0x1f80) return false;
+    uint64_t fpcr;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (fpcr) return false;
+    auto invalid = [](uint32x4_t bits) {
+        auto magnitude = vandq_u32(bits, vdupq_n_u32(0x7fffffffu));
+        // Unsigned subtraction wraps zero and subnormals above infinity.
+        return vandq_u32(vcgtq_u32(magnitude, vdupq_n_u32(0)),
+                         vcgeq_u32(vsubq_u32(magnitude, vdupq_n_u32(0x00800000u)), vdupq_n_u32(0x7f000000u)));
+    };
+    uint32_t status = mxcsr;
+    for (unsigned i = 0; i < (wide ? 8u : 4u); i += 4) {
+        const auto a = vld1q_u32(left.data() + i), b = vld1q_u32(right.data() + i);
+        if (vmaxvq_u32(vorrq_u32(invalid(a), invalid(b)))) return false;
+        uint64_t saved, flags;
+        uint32x4_t sum;
+        asm volatile("mrs %0, fpsr\n\t"
+                     "msr fpsr, xzr\n\t"
+                     "faddp %2.4s, %3.4s, %4.4s\n\t"
+                     "mrs %1, fpsr\n\t"
+                     "msr fpsr, %0"
+                     : "=&r"(saved), "=r"(flags), "=w"(sum)
+                     : "w"(a), "w"(b) : "memory");
+        if (flags & 4u) status |= 8u;
+        if (flags & 16u) status |= 32u;
+        // Any subnormal sum is exact (both inputs are multiples of 2^-149).
+        // FTZ flushes these to signed zero and sets underflow plus inexact.
+        if (mxcsr & 0x8000u) {
+            const auto magnitude = vandq_u32(sum, vdupq_n_u32(0x7fffffffu));
+            const auto tiny = vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(1)), vdupq_n_u32(0x007fffffu));
+            if (vmaxvq_u32(tiny)) status |= 0x30u;
+            sum = vbicq_u32(sum, vshrq_n_u32(tiny, 1));
+        }
+        vst1q_u32(out.data() + i, sum);
+    }
+    mxcsr = status;
+    return true;
+}
+#endif
+
 // Inputs are snapshots. The caller zero-initializes the unused upper YMM half.
 // Dispatch once for both 128-bit halves, using only non-saturating integer
 // operations so neither FPSR.QC nor floating-point exception flags change.

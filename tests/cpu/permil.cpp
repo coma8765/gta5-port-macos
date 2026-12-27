@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -75,6 +76,48 @@ void permute_halves(Engine& cpu, uint64_t& pc, uint8_t opcode) {
     run(0x31, {}, 6, Source::reg, 0x74); // missing mandatory 66
 }
 
+void horizontal_status(Engine& cpu) {
+    enable_scoped_vdivss(cpu);
+    cpu.map(code, 4096, 5);
+    cpu.map(data, 4096, 6);
+    auto pc = code;
+    auto run = [&](bool wide, Words left, Words right, uint32_t mode, Words expected, uint32_t flags) {
+        const std::vector<uint8_t> bytes{
+            0xc5,0xfe,0x6f,0x17,               // vmovdqu ymm2,[rdi]
+            0xc5,0xfe,0x6f,0x4f,32,            // vmovdqu ymm1,[rdi+32]
+            0x0f,0xae,0x57,64,                 // ldmxcsr [rdi+64]
+            0xc5,uint8_t(wide ? 0xef : 0xeb),0x7c,0xd1, // vhaddps dst aliases lhs
+            0xc5,0xfe,0x7f,0x17,0xcc};
+        cpu.write(pc, bytes);
+        cpu.write(data, std::bit_cast<Bytes>(left));
+        cpu.write(data + 32, std::bit_cast<Bytes>(right));
+        cpu.write(data + 64, std::bit_cast<std::array<uint8_t, 4>>(mode));
+        const auto id = cpu.create({.rip=pc, .rdi=data});
+        const auto result = cpu.run(id, 8, std::chrono::steady_clock::now() + 3s);
+        Bytes out{};
+        cpu.read(data, out);
+        if (result.reason != Reason::service || std::bit_cast<Words>(out) != expected ||
+            cpu.jump_state(id).mxcsr != (mode | flags))
+            throw std::runtime_error("VHADDPS lanes or MXCSR at case " + std::to_string((pc-code)/32));
+        pc += 32;
+    };
+    constexpr uint32_t neg = 0x80000000u, tiny = 0x00800000u, one = 0x3f800000u, max = 0x7f7fffffu;
+    // Inactive upper inputs cannot raise invalid. Tie rounds to even and
+    // overflow sets both OE and PE without losing the prior sticky bit.
+    run(false, {one, 0x33800000, neg, neg, 0x7f800001}, {max, max, one, neg|one},
+        0x1f84, {one, neg, 0x7f800000, 0}, 0x28);
+    // Cancellation across the minimum-normal boundary, with and without FTZ.
+    for (bool ftz : {false, true}) {
+        const auto low = ftz ? 0u : 1u;
+        run(true, {one, one, neg, neg, tiny+1, neg|tiny, tiny, (neg|tiny)+1},
+            {one, neg|one, one, 0, neg, neg, neg, one}, ftz ? 0x9f80 : 0x1f80,
+            {0x40000000, neg, 0, one, low, neg|low, neg, one}, ftz ? 0x30 : 0);
+    }
+    // Fall back on a late exceptional lane, including the earlier sum's flags.
+    run(true, {one, 0x33800000, one, 0, 0x7f800123, one, neg|1, neg}, {},
+        0x1fc0, {one, one, 0, 0, 0x7fc00123, neg, 0, 0}, 0x21);
+}
+
 void probe(Engine& cpu, uint64_t pc, uint8_t op, bool wide, Source form) {
     Words input{0x7f800123, 0x80000000, 2, 3, 4, 5, 6, 7};
     Words control{0xfffffffe, 7, 1, 0, 0x80000001, 3, 6, 4};
@@ -130,7 +173,9 @@ void probe(Engine& cpu, uint64_t pc, uint8_t op, bool wide, Source form) {
 }
 
 int main(int argc, char** argv) try {
-    auto cpu = argc == 2 && std::string_view(argv[1]) == "--fex" ? fexcore() : unicorn();
+    auto make = [&] { return argc == 2 && std::string_view(argv[1]) == "--fex" ? fexcore() : unicorn(); };
+    horizontal_status(*make());
+    auto cpu = make();
     cpu->map(code, 4096, 5);
     cpu->map(data, 4096, 6);
     auto pc = code;
