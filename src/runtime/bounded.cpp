@@ -1,4 +1,7 @@
 #include "runtime/bounded.hpp"
+#ifdef PS5_ARM_CAPTURE_REFRESH
+#include "cpu/arm_capture_refresh.hpp"
+#endif
 #ifdef PS5_ARM_OUTER_CLOCK
 #include "runtime/outer_clock.hpp"
 #endif
@@ -218,11 +221,18 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     // Geometry and scalar enrichment only append to this protected prefix.
     const auto provenance_resources = capture.resources.size();
 #endif
+#ifdef PS5_ARM_CAPTURE_REFRESH
+    cpu::CaptureRefresh refresh(timing && cpu::arm_native_service_timing(engine)
+        ? std::getenv("PS5_EXPERIMENT_ARM_CAPTURE_REFRESH") : nullptr);
+#endif
     bool geometry_arithmetic_unavailable = false;
     const char* geometry_reason = nullptr;
     try {
         auto geometry = [&] {
             CaptureTimer timer(timing, &LiveCpuTiming::geometry_us);
+#ifdef PS5_ARM_CAPTURE_REFRESH
+            cpu::CaptureRefresh::Phase measured(cpu::CaptureRefresh::geometry);
+#endif
             const auto* cached_frame = paused_frame && frame_cache ? frame_cache->find(capture) : nullptr;
             if (cached_frame) *paused_frame = *cached_frame;
             auto staged = capture_agc_geometry_inputs(engine, direct_memory, capture,
@@ -237,6 +247,9 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         // not renderable, but never run the full capture in that case.
         auto first = [&] {
             CaptureTimer timer(timing, &LiveCpuTiming::first_draw_us);
+#ifdef PS5_ARM_CAPTURE_REFRESH
+            cpu::CaptureRefresh::Phase measured(cpu::CaptureRefresh::first);
+#endif
             return capture_agc_first_draw_inputs(
                 engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture,
                 after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown,
@@ -270,6 +283,9 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
 #if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
     if (recording) {
         CaptureTimer timer(timing, &LiveCpuTiming::descriptor_us);
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        cpu::CaptureRefresh::Phase measured(cpu::CaptureRefresh::descriptors);
+#endif
         try {
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
             auto collected = smem::collect(engine, direct_memory, capture, dynamic_agc_state,
@@ -317,6 +333,9 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         ? paused_frame : nullptr;
     if (recording && (linear_upload || after_suspend)) {
         CaptureTimer timer(timing, &LiveCpuTiming::sampled_backings_us);
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        cpu::CaptureRefresh::Phase measured(cpu::CaptureRefresh::backings);
+#endif
         try {
             // Sampling needs the event stream only. Keep the publication
             // path independent and retain validation of the enriched capture.
@@ -364,6 +383,9 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     }
     if (recording && !geometry_arithmetic_unavailable) {
         CaptureTimer timer(timing, &LiveCpuTiming::draw_inputs_us);
+#ifdef PS5_ARM_CAPTURE_REFRESH
+        cpu::CaptureRefresh::Phase measured(cpu::CaptureRefresh::draws);
+#endif
         try {
             recording->enriched = capture_agc_draw_inputs(
                 engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority,
@@ -386,6 +408,9 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             }
         }
     }
+#ifdef PS5_ARM_CAPTURE_REFRESH
+    refresh.report(capture.sequence);
+#endif
     return status;
 }
 

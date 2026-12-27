@@ -1,4 +1,5 @@
 #pragma once
+#include "cpu/arm_capture_refresh.hpp"
 #include "gpu/capture_draw_inputs.hpp"
 #include "services/direct_memory.hpp"
 
@@ -99,7 +100,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
         if (it == plan.ranges.end() || it->size != size)
             throw Error{"unexpected_draw_input", 0, address, size, "resource"};
         const std::size_t index = it - plan.ranges.begin();
-        Resource result{address, std::vector<uint8_t>(size)};
+        Resource result{address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(size))};
         if (engine.memory().read(address, result.bytes) != cpu::CopyResult::ok)
             throw Error{"unreadable_draw_input", index, address, size, "resource"};
         return result;
@@ -227,7 +228,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
         gpu::validate_ranges({staged.commands.address, staged.commands.words.size() * sizeof(gpu::Word)},
                              {}, {}, layout);
         for (auto& read_range : vertex_reads) {
-            read_range.data.resize(read_range.bytes);
+            PS5_CAPTURE_STORAGE(read_range.data.resize(read_range.bytes));
             if (engine.memory().read(read_range.address, read_range.data) != cpu::CopyResult::ok)
                 throw Error{"unreadable_vertex_data", 0, read_range.address,
                             read_range.bytes, "resource"};

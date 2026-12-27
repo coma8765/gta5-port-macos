@@ -1,3 +1,4 @@
+#include "cpu/arm_capture_refresh.hpp"
 #include "runtime/smem_plan.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #ifdef PS5_ARM_CAPTURE_COSTS
@@ -27,7 +28,7 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     std::vector<uint8_t> live;
     for (std::size_t i = 0; i < prefix; ++i) {
         const auto& r = capture.resources[i];
-        live.resize(r.bytes.size());
+        PS5_CAPTURE_STORAGE(live.resize(r.bytes.size()));
         if (engine.memory().read(r.address, live) != cpu::CopyResult::ok || live != r.bytes)
             throw gpu::Error{"smem_stale_provenance", 0, r.address, r.bytes.size(), "resource"};
     }

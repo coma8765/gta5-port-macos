@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu/arm_capture_refresh.hpp"
 #include "gpu/metal/replay_writes.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 
@@ -143,7 +144,7 @@ inline std::optional<gpu::SubmissionCapture> capture_fragment_storage_prefixes(
     const auto fill_writes = draw_detail::collect_geometry_fill_writes(capture, true, paused_frame, prefilter);
     auto staged = draw_detail::stage_draw_inputs(capture, plan, fill_writes,
         [&](Address address, std::size_t bytes) {
-            Resource resource{address, std::vector<uint8_t>(bytes)};
+            Resource resource{address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(bytes))};
             if (engine.memory().read(address, resource.bytes) != cpu::CopyResult::ok)
                 throw Error{"unreadable_fragment_storage", 0, address, bytes, "resource"};
             return resource;

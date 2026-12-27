@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu/arm_capture_refresh.hpp"
 #include "gpu/first_draw_inputs.hpp"
 #include "runtime/agc_dynamic_capture.hpp"
 
@@ -63,7 +64,7 @@ inline void validate_authority(cpu::Engine& engine, const services::DirectMemory
         descriptor[3] > descriptor[1])
         throw gpu::Error{"unverified_dcb", 0, authority.dcb, descriptor_bytes.size(), "metadata"};
 
-    std::vector<uint32_t> live(capture.commands.words.size());
+    auto live = PS5_CAPTURE_STORAGE(std::vector<uint32_t>(capture.commands.words.size()));
     if (engine.memory().read(authority.bottom,
                              {reinterpret_cast<uint8_t*>(live.data()), bytes}) != cpu::CopyResult::ok ||
         live != capture.commands.words)
@@ -112,7 +113,7 @@ inline void capture_phase_prefix(cpu::Engine& engine, const services::DirectMemo
         if (it->address <= address && bytes <= it->bytes.size() &&
             address - it->address <= it->bytes.size() - bytes) {
             const auto expected = std::span(it->bytes).subspan(address - it->address, bytes);
-            std::vector<uint8_t> live(bytes);
+            auto live = PS5_CAPTURE_STORAGE(std::vector<uint8_t>(bytes));
             if (engine.memory().read(address, live) != cpu::CopyResult::ok ||
                 !std::ranges::equal(expected, live))
                 throw gpu::Error{"stale_fragment_phase_prefix", plan.draw_offset, address, bytes, "resource"};
@@ -127,7 +128,7 @@ inline void capture_phase_prefix(cpu::Engine& engine, const services::DirectMemo
         total - scalar->bytes.size() > gpu::max_submission_bytes - bytes)
         throw error();
 
-    gpu::Resource expanded{address, std::vector<uint8_t>(bytes)};
+    gpu::Resource expanded{address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(bytes))};
     if (engine.memory().read(address, expanded.bytes) != cpu::CopyResult::ok ||
         !std::ranges::equal(scalar->bytes, std::span(expanded.bytes).subspan(
             scalar->address - address, scalar->bytes.size())))
@@ -237,7 +238,7 @@ inline gpu::SubmissionCapture capture_impl(
     auto staged = gpu::draw_detail::stage_draw_inputs(
         capture, scalar_plan, fill_writes,
         [&](gpu::Address address, std::size_t bytes) -> std::optional<gpu::Resource> {
-            gpu::Resource resource{address, std::vector<uint8_t>(bytes)};
+            gpu::Resource resource{address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(bytes))};
             if (engine.memory().read(address, resource.bytes) != cpu::CopyResult::ok)
                 throw gpu::Error{"unreadable_draw_input", 0, address, bytes, "resource"};
             return resource;
@@ -250,7 +251,7 @@ inline gpu::SubmissionCapture capture_impl(
         if (!scalar_kind(dependency.kind)) continue;
         if (!dependency.captured) continue;
         const auto expected = gpu::resource_range(dependency.address, dependency.bytes, snapshots);
-        std::vector<uint8_t> live(dependency.bytes);
+        auto live = PS5_CAPTURE_STORAGE(std::vector<uint8_t>(dependency.bytes));
         if (engine.memory().read(dependency.address, live) != cpu::CopyResult::ok ||
             !std::ranges::equal(expected, live))
             throw gpu::Error{"stale_draw_input", 0, dependency.address, dependency.bytes,
