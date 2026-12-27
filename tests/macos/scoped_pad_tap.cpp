@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
         if (i % 2) assert(call(services::pad_read_nid) == 1);
         else assert(call(state) == 0);
         assert(out.buttons == expected[i]);
-        // Window arrows also deflect the left stick. Releases, Cross and
+        // Window arrows also deflect the left stick. Releases, Cross, Circle and
         // neutral polls leave both sticks centered and triggers at rest.
         std::array<uint8_t,6> axes{128,128,128,128,0,0};
         if (expected[i] == 128) axes[0] = 0;
@@ -77,10 +77,12 @@ int main(int argc, char** argv) {
         assert(out.axes == axes);
         assert(delivery.ordinal == i && delivery.directions == (out.buttons & 0xf0u));
         assert(delivery.confirm == bool(out.buttons & 0x4000u));
+        assert(delivery.cancel == bool(out.buttons & 0x2000u));
         assert(options.pad_capture_ready(delivery) == (i >= release));
         if (i <= 32)
             expected_trace << "pad_delivery=" << i << " directions=" << (out.buttons & 0xf0u)
-                           << " indexed_flips=7 confirm=" << unsigned(bool(out.buttons & 0x4000u)) << '\n';
+                           << " indexed_flips=7 confirm=" << unsigned(bool(out.buttons & 0x4000u))
+                           << ((out.buttons & 0x2000u) ? " cancel=1" : "") << '\n';
     }
     assert(trace.str() == expected_trace.str() && silent.str().empty());
     pad.bind([] { return services::Pad::Input{.buttons = 0x4040}; });
@@ -88,6 +90,8 @@ int main(int argc, char** argv) {
     assert(!options.pad_capture_ready(delivery));
     pad.bind([] { return services::Pad::Input{.buttons = 0x4000}; });
     assert(call(state) == 0 && !delivery.directions && delivery.confirm && !options.pad_capture_ready(delivery));
+    pad.bind([] { return services::Pad::Input{.buttons = 0x2000}; });
+    assert(call(state) == 0 && !delivery.confirm && delivery.cancel && !options.pad_capture_ready(delivery));
     pad.bind([] { return services::Pad::Input{}; });
     assert(call(state) == 0 && !delivery.confirm && options.pad_capture_ready(delivery));
     assert(trace.str() == expected_trace.str() && silent.str().empty());

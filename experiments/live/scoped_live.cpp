@@ -924,7 +924,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = pad.dispatch(nid, engine.memory(), regs, monitor);
                 if (options.observe_pad && before.ordinal != delivery.ordinal) {
                     const bool edge = window && (before.directions != delivery.directions ||
-                                                 before.confirm != delivery.confirm);
+                                                 before.confirm != delivery.confirm || before.cancel != delivery.cancel);
                     if (edge || delivery.ordinal <= Checkpoints::max_pad_polls) {
                         // Publish one record atomically with respect to Metal callbacks.
                         std::ostringstream line;

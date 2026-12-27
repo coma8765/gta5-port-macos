@@ -130,6 +130,7 @@ public:
         uint64_t ordinal{};
         uint32_t directions{};
         bool confirm{};
+        bool cancel{};
     };
 
     // scePadRead returns a record count. The 120-byte PadData layout
@@ -174,6 +175,7 @@ public:
             ++delivery->ordinal;
             delivery->directions = input.buttons & 0xf0u;
             delivery->confirm = (input.buttons & 0x4000u) != 0;
+            delivery->cancel = (input.buttons & 0x2000u) != 0;
         }
         if (active && retry && source_) {
             if (written) retry->reset();

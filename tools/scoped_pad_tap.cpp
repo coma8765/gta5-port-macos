@@ -17,6 +17,7 @@ static bool action(std::string_view direction, uint16_t& key) {
     else if (direction == "left") key = 0x7b;
     else if (direction == "right") key = 0x7c;
     else if (direction == "confirm" || direction == "cross") key = 0x31; // Space
+    else if (direction == "cancel" || direction == "circle") key = 0x07; // X
     else if (direction == "neutral") key = 0;
     else return false;
     return true;
@@ -52,7 +53,7 @@ int main(int argc, char** argv) {
     if (!prepare(argc, argv, poll, keys)) {
         std::fprintf(stderr, "usage: scoped_pad_tap ACTION[,ACTION...] POLL(1..%zu) PATH_TO_PS5_LIVE "
                      "IMAGE --execute-scoped --pad-stdin --checkpoint-load FILE [options]\n"
-                     "ACTION: up|down|left|right|confirm|cross|neutral (last release by poll %zu)\n",
+                     "ACTION: up|down|left|right|confirm|cross|cancel|circle|neutral (last release by poll %zu)\n",
                      PadChannel::capacity - 3, PadChannel::capacity - 2);
         return 2;
     }

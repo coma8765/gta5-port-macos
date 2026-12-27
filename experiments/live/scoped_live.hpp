@@ -24,11 +24,12 @@ struct Checkpoints {
                              uint64_t indexed_flips, bool window_edge = false) const {
         if (observe_pad && before != delivery.ordinal && (delivery.ordinal <= max_pad_polls || window_edge))
             out << "pad_delivery=" << delivery.ordinal << " directions=" << delivery.directions
-                << " indexed_flips=" << indexed_flips << " confirm=" << unsigned(delivery.confirm) << '\n';
+                << " indexed_flips=" << indexed_flips << " confirm=" << unsigned(delivery.confirm)
+                << (delivery.cancel ? " cancel=1" : "") << '\n';
     }
     bool pad_capture_ready(const services::Pad::Delivery& delivery) const {
         return !capture_after_pad_poll ||
-            (delivery.ordinal >= capture_after_pad_poll && !delivery.directions && !delivery.confirm);
+            (delivery.ordinal >= capture_after_pad_poll && !delivery.directions && !delivery.confirm && !delivery.cancel);
     }
 
     const char* shader_requests{};

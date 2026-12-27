@@ -21,6 +21,8 @@ tap right 31 32 <&-
 tap confirm 2 16384
 tap cross 15 16384
 tap confirm 31 16384
+tap circle 31 8192
+tap down,confirm,neutral,cancel 1 64,16384,0,8192 8
 tap down,up 1 64,16 4
 tap neutral,confirm,down,left,right,up,cross 15 0,16384,64,128,32,16,16384 28
 tap down,down 29 64,64 32 <&-

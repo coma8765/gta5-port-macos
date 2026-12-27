@@ -403,7 +403,7 @@ A session can load a checkpoint before attaching this input. External
 input cannot be replayed during a failure retry or serialized, so the
 launcher rejects all checkpoint saves with a live channel.
 
-### D-pad and Cross taps after restore
+### D-pad, Cross and Circle taps after restore
 
 From the repository root, `sh tools/test_scoped_pad_tap.sh` builds the
 standalone driver and checks it against a synthetic reader. For example,
@@ -414,12 +414,12 @@ build-pad-test/scoped_pad_tap down 3 build/ps5_live "$GAME" --execute-scoped \
   --pad-stdin --checkpoint-load "$STATE/startup.ps5state"
 ```
 
-Choose `up`, `down`, `left`, `right` or `confirm` (alias `cross`) and a one-based press poll from 1
-through 31. The driver preloads the shared channel before replacing itself
-with the launcher. In this example polls 1 and 2 are neutral, poll 3 is
+Choose `up`, `down`, `left`, `right`, `confirm` (alias `cross`), or `cancel` (alias `circle`)
+and a one-based press poll from 1 through 31. The driver preloads the shared channel
+before replacing itself with the launcher. In this example polls 1 and 2 are neutral, poll 3 is
 Down, and poll 4 and all later polls are neutral. As in the interactive
 window, directional taps send both the D-pad button and full left-stick
-deflection in the same direction. Releases recenter the stick. Confirm
+deflection in the same direction. Releases recenter the stick. Confirm, Cancel
 and neutral leave both sticks centered. The release must fit
 within the channel's 32 retained changes. Read and ReadState share the
 count. Disconnected reads and failed copies do not advance the delivered
@@ -432,6 +432,10 @@ two polls, including `neutral`, which inserts two polls with no buttons
 pressed. The last release must fit by poll 32, so the driver accepts up
 to 16 taps starting at poll 1. It rejects empty entries, unknown actions
 and overflow before launching the guest.
+
+For a submenu check, `down,confirm,neutral,cancel 1` delivers Down on
+poll 1, Cross on poll 3 and Circle on poll 7. Polls 5 and 6 allow time for
+a transition. Verify the resulting selection from the captured display.
 
 To check that both transitions reached the display, capture a Down-only
 run and a Down-then-Up run from the same state. Allow time for queued
@@ -456,14 +460,15 @@ private stderr diagnostics for the first 32 successful connected writes
 of this invocation. Each line gives the one-based `pad_delivery` ordinal,
 the decimal D-pad mask `directions` (Up 16, Right 32, Down 64, Left 128),
 the cumulative `indexed_flips` at delivery and the Cross bit `confirm`.
+A held Circle adds `cancel=1`. The capture gate waits for both buttons and the D-pad to be released.
 For `confirm 3`, expect `confirm=1` on delivery 3 and `confirm=0` on delivery 4.
 For the Down example, check that delivery 3 has
 mask 64 for Down and 0 for the control, and delivery 4 has mask 0 for both.
 
 `--capture-after-pad-poll N` (1 through 32) requires `--capture-varied-flip`.
 It checks only newly retired flips after at least N successful connected
-writes and while the most recently delivered D-pad mask and Cross bit are zero. It also
-works with the default neutral controller. It neither enables logging nor
+writes and while the last delivered sample has the D-pad, Cross and Circle released.
+It also works with the default neutral controller. It neither enables logging nor
 polls the controller itself. With `--pad-stdin`, a committed indexed flip
 after a new delivery starts another six-minute interval for the session
 and its shader request wait. The export worker keeps its own request limit
@@ -484,7 +489,7 @@ progress even if macOS drops a drawable. Blank frames and offscreen work
 do not renew it. A window with `--capture-varied-flip` keeps its original deadline.
 An expired interval cannot be renewed.
 
-With `--observe-pad-deliveries`, the window also logs D-pad and Cross
+With `--observe-pad-deliveries`, the window also logs D-pad, Cross and Circle
 transitions after poll 32. For each indexed texture whose command buffer
 completes successfully and whose drawable reports a positive presentation
 time, look for `WINDOW presented_seq=… poll=… indexed_flip=… shared=…`.
