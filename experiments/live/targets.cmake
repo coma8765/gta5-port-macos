@@ -143,6 +143,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     set_tests_properties(runtime.scoped_gpu_failure PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME runtime.scoped_apr_trace COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_apr_trace.py" "$<TARGET_FILE:scoped_apr_test>")
+    add_test(NAME services.scoped_map_trace COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/services/scoped_map_trace.py" "$<TARGET_FILE:scoped_map_test>"
+        "$<BOOL:${PS5_TRACE_SCOPED_MAP}>" "--config=$<CONFIG>")
+    set_tests_properties(services.scoped_map_trace PROPERTIES SKIP_RETURN_CODE 77)
 
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
         experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
