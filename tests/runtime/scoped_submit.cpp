@@ -643,13 +643,76 @@ int main() try {
             0xe0000000u | (4u << 18) | (1u << 13), (128u << 24) | (1u << 8), 0xbf810000u};
         metadata[17] = sizeof(kernel);
         metadata[22] = 0;
-        metadata[24] = 0x20c;
-        metadata[26] = 0x20d;
-        metadata[27] = 0;
-        store(header, metadata);
-        store(code, kernel);
+        // A relocated header can own its SH table. Retain one verified
+        // resource for the entire header, even when the table is read first.
+        constexpr uint64_t table=header+144;
+        constexpr std::array<uint32_t,20> pairs{
+            0x20c,0, 0x20d,0, 0x207,64, 0x208,1, 0x209,1,
+            0x216,UINT32_MAX, 0x217,UINT32_MAX, 0x228,0, 0x22a,0x42, 0x213,0x90};
+        std::array<uint32_t,56> compute_header{};
+        std::copy_n(metadata.begin(),24,compute_header.begin());
+        compute_header[8]=table-header-32;
+        compute_header[16]=sizeof(compute_header);
+        compute_header[23]=pairs.size()/2;
+        std::ranges::copy(pairs,compute_header.begin()+(table-header)/4);
+        store(header,compute_header);
+        store(code,kernel);
         services::ScopedShader compute;
-        check(!compute.create(engine->memory(), slot + 64, header, code, owned));
+        check(!compute.create(engine->memory(),slot+64,header,code,owned));
+        std::array<uint8_t,sizeof(compute_header)> full{};
+        engine->read(header,full);
+        const auto table_packet=indirect(0xc0036300,table,pairs.size()/2);
+        auto embedded_table=[&](auto packet) {
+            const std::array<uint32_t,5> dispatch{0xc0031500,1,1,1,0x41};
+            return capture_releases(std::array{packet,dispatch},10);
+        };
+        {
+            auto probe_capture=embedded_table(table_packet);
+            ScopedComputeProbe probe;
+            capture_scoped_state(*engine,mappings,compute,desc,probe_capture,owned,nullptr,&probe);
+            check(probe_capture.resources.size()==2 && exact(probe_capture,header,full) &&
+                  exact(probe_capture,code,kernel) && probe.table.address==table &&
+                  probe.table.bytes==sizeof(pairs) && probe.resource2==0x90 &&
+                  probe.threads==std::array<uint32_t,3>{64,1,1});
+            // A direct binding proves the header before the indirect reference.
+            const std::array<uint32_t,5> direct_bind{0xc0037600,0x20c,uint32_t(code>>8),uint32_t(code>>40),0};
+            auto second=capture_releases(std::array{direct_bind,table_packet,table_packet},15);
+            capture_scoped_state(*engine,mappings,compute,desc,second,owned);
+            check(second.resources.size()==2 && exact(second,header,full) && exact(second,code,kernel));
+            check(std::ranges::equal(scoped_chain_table(second,table+8,16),std::span(full).subspan(152,16)));
+            auto missing=[&](auto read) {
+                try { read(); }
+                catch (const std::runtime_error& error) {
+                    check(std::string_view(error.what())=="missing_scoped_compute_range");
+                    return;
+                }
+                throw std::runtime_error("invalid_table_range_accepted");
+            };
+            missing([&] {scoped_input(second,table,sizeof(pairs));});
+            for (auto at : {table-8,table+4,table+sizeof(pairs)-8,UINT64_MAX-7})
+                missing([&] {scoped_chain_table(second,at,16);});
+            missing([&] {scoped_chain_table(second,table,0);});
+            missing([&] {scoped_chain_table(second,table,12);});
+        }
+        auto reject_nested=[&](auto packet, std::string_view reason, bool restore=false) {
+            auto capture=embedded_table(packet);
+            const auto original=capture;
+            auto verify=[&](uint64_t at,size_t bytes,bool executable) {
+                if (restore && at==header) store(header,full);
+                return owned(at,bytes,executable);
+            };
+            bool rejected=false;
+            try { capture_scoped_state(*engine,mappings,compute,desc,capture,verify); }
+            catch (const gpu::Error& e) {rejected=reason==e.reason;}
+            catch (const std::runtime_error& e) {rejected=reason==e.what();}
+            check(rejected && capture==original);
+        };
+        reject_nested(indirect(0xc0036300,table,11),"overlapping_submission_buffers");
+        // Change an unrelated register after registration. Restoring it
+        // during proof still leaves the original table snapshot inconsistent.
+        store(table+sizeof(pairs)-4,0x91u);
+        reject_nested(table_packet,"unverified_scoped_shader");
+        reject_nested(table_packet,"invalid_scoped_shader_table",true);
         store(sh, std::array<uint32_t, 12>{0x20c, uint32_t(code >> 8), 0x20d, uint32_t(code >> 40),
                                           0x207, 64, 0x208, 1, 0x209, 1, 0x213, 0x90});
         store(scalar, value);
@@ -729,10 +792,16 @@ int main() try {
             check(!prepare_chain_compute(*engine,mappings,compute,desc,capture,chain,pending,owned));
             check(std::ranges::none_of(pending.present,[](bool value) {return value;}));
         }
-        enum class Trial { invalid, unbound, busy, input_alias, parent_alias, draw_error, stale, success };
-        for (auto trial : {Trial::invalid, Trial::unbound, Trial::busy, Trial::input_alias,
-                           Trial::parent_alias, Trial::draw_error, Trial::stale, Trial::success}) {
+        enum class Trial { nested, bad_mask, shared_vgpr, invalid, unbound, busy, input_alias, parent_alias, draw_error, stale, success };
+        for (auto trial : {Trial::bad_mask, Trial::shared_vgpr, Trial::invalid, Trial::unbound, Trial::busy, Trial::input_alias,
+                           Trial::parent_alias, Trial::draw_error, Trial::stale, Trial::nested, Trial::success}) {
             auto words=chain_words;
+            if (trial==Trial::nested) std::ranges::copy(table_packet,words.begin()+8);
+            const bool bad_setup=trial==Trial::bad_mask || trial==Trial::shared_vgpr;
+            if (bad_setup) {
+                words[12]=7;
+                store(sh+48,trial==Trial::bad_mask ? std::array{0x216u,0xfffffffeu} : std::array{0x228u,1u});
+            }
             if (trial==Trial::invalid) words[27]=0;
             if (trial==Trial::input_alias) words[15]=uint32_t(scalar);
             if (trial==Trial::parent_alias) words[15]=uint32_t(dcb);
@@ -751,6 +820,8 @@ int main() try {
                 auto prefix=prepare_chain_compute(*engine,mappings,trial==Trial::unbound ? empty : compute,
                                                   desc,capture,chain,pending,owned);
                 check(prefix && exact(prefix->capture,scalar,value) && exact(prefix->capture,code,kernel));
+                if (trial==Trial::nested)
+                    check(prefix->capture.resources.size()==3 && exact(prefix->capture,header,full));
                 ScopedWriteSet journal(*engine,mappings,prefix->capture,desc);
                 auto frame=stage_scoped_chain(capture,chain,journal,[] {return tick;},
                     [&](auto span,auto& writes,uint32_t handle,uint32_t index) {
@@ -773,7 +844,7 @@ int main() try {
                 }
                 journal.commit();
                 registers=pending;
-                check(trial==Trial::success && registers.present[0] && registers.words[0]==uint32_t(dst));
+                check((trial==Trial::success || trial==Trial::nested) && registers.present[0] && registers.words[0]==uint32_t(dst));
                 std::array<uint32_t,64> filled;
                 filled.fill(value);
                 const std::array<uint64_t,2> signals{tick,77};
@@ -781,7 +852,7 @@ int main() try {
                 std::memcpy(expected.data()+(labels-base),signals.data(),sizeof(signals));
             } catch (const std::runtime_error& e) {
                 const std::string_view error=e.what();
-                check((trial==Trial::invalid && error=="unsupported_scoped_compute_prefix") ||
+                check(((bad_setup || trial==Trial::invalid) && error=="unsupported_scoped_compute_prefix") ||
                       (trial==Trial::unbound && error=="unverified_scoped_shader") ||
                       (trial==Trial::busy && error=="scoped_render_would_block") ||
                       ((trial==Trial::input_alias || trial==Trial::parent_alias) && error=="scoped_write_input_alias") ||
@@ -790,8 +861,8 @@ int main() try {
                 check(!registers.present[0]);
             }
             check(capture==original && page_bytes()==expected);
-            const bool prepared=trial!=Trial::invalid && trial!=Trial::unbound;
-            const bool drew=trial==Trial::draw_error || trial==Trial::stale || trial==Trial::success;
+            const bool prepared=!bad_setup && trial!=Trial::invalid && trial!=Trial::unbound;
+            const bool drew=trial==Trial::draw_error || trial==Trial::stale || trial==Trial::success || trial==Trial::nested;
             check(waits==unsigned(prepared) && draws==unsigned(drew));
         }
     }

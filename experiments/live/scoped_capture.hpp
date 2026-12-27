@@ -12,6 +12,25 @@
 #include <cstring>
 
 namespace ps5::runtime::live_profile {
+// A relocated shader header carries an absolute SH pointer and a count
+// of register/value pairs. Only complete pairs inside that section can
+// share the verified header snapshot.
+inline bool scoped_shader_table(const gpu::Resource& header, uint64_t address, size_t size) {
+    const auto n = header.bytes.size();
+    if (n < 96 || n > 65536 || !header.address || header.address > UINT64_MAX - n || !size || size % 8)
+        return false;
+    auto field = [&](size_t at, auto value) {
+        std::memcpy(&value, header.bytes.data() + at, sizeof(value));
+        return value;
+    };
+    const auto start = field(32, uint64_t{});
+    const size_t bytes = 8u * header.bytes[92];
+    return field(0, uint32_t{}) == 0x34333231 && field(4, uint32_t{}) == 0x18 &&
+           field(64, uint32_t{}) == n && start >= header.address + 96 && !(start % 4) &&
+           bytes <= n && start - header.address <= n - bytes &&
+           address >= start && !((address - start) % 8) && size <= bytes && address - start <= bytes - size;
+}
+
 struct ScopedDispatchState {
     size_t offset;
     std::array<uint32_t, scoped_extra_words> code;
@@ -55,29 +74,64 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                                  ScopedComputeProbe* probe = nullptr) {
     using Words = std::span<const uint32_t>;
     using Shader = services::Shader;
-    enum class Kind { table, child, predicate, header, code, constant };
+    enum class Kind { table, sh_table, child, predicate, header, code, constant };
     const Words root = capture.commands.words;
     if (!capture.resources.empty() || root.empty() || root.size() > gpu::max_submission_words)
         throw std::runtime_error("invalid_scoped_capture");
     std::vector<gpu::BufferRange> ranges;
     std::vector<Kind> kinds;
     std::vector<gpu::Resource> staged;
-    auto snapshot = [&](uint64_t at, size_t n, Kind kind) -> const std::vector<uint8_t>& {
+    auto snapshot = [&](uint64_t at, size_t n, Kind kind,
+                        std::vector<uint8_t> verified_header = {}) -> std::span<const uint8_t> {
         if (!at || at % 4 || !n || at > UINT64_MAX - n ||
             (descriptor && (at >= descriptor ? at - descriptor < 16 : descriptor - at < n)))
             throw std::runtime_error("invalid_scoped_resource");
-        for (size_t i = 0; i < staged.size(); ++i)
-            if (ranges[i].address == at && ranges[i].bytes == n && kinds[i] == kind)
-                return staged[i].bytes;
         if (kind != Kind::header && kind != Kind::code &&
             (!mappings.owns_virtual(at, n) || !engine.gpu_readable(at, n)))
             throw std::runtime_error("unowned_scoped_resource");
+        gpu::Resource incoming{at, std::move(verified_header)};
+        if (kind == Kind::header && incoming.bytes.size() != n)
+            throw std::runtime_error("unverified_scoped_shader");
+        // A register packet may bind a shader through its own relocated
+        // SH section, in either observation order. Coalesce only identical,
+        // fully covered SH pairs. All other aliases go to validate_ranges.
+        for (size_t i = staged.size(); i-- > 0;) {
+            const auto& prior = staged[i];
+            if (prior.address == at && prior.bytes.size() == n) {
+                if (kinds[i] == kind) return prior.bytes;
+                // Shared standalone tables retain their non-SH role, so a
+                // later shader binding cannot absorb them into its header.
+                if ((kind == Kind::sh_table && kinds[i] == Kind::table) ||
+                    (kind == Kind::table && kinds[i] == Kind::sh_table)) {
+                    kinds[i] = Kind::table;
+                    return prior.bytes;
+                }
+            }
+            if (kind == Kind::header && kinds[i] == Kind::sh_table &&
+                scoped_shader_table(incoming, prior.address, prior.bytes.size())) {
+                if (std::memcmp(incoming.bytes.data() + (prior.address - at), prior.bytes.data(), prior.bytes.size()))
+                    throw std::runtime_error("invalid_scoped_shader_table");
+                staged.erase(staged.begin() + i);
+                ranges.erase(ranges.begin() + i);
+                kinds.erase(kinds.begin() + i);
+            } else if (kind == Kind::sh_table && kinds[i] == Kind::header && scoped_shader_table(prior, at, n)) {
+                const auto part = std::span(prior.bytes).subspan(at - prior.address, n);
+                incoming.bytes.resize(n);
+                if (engine.memory().read(at, incoming.bytes) != cpu::CopyResult::ok ||
+                    !std::ranges::equal(part, incoming.bytes))
+                    throw std::runtime_error("invalid_scoped_shader_table");
+                return part;
+            }
+        }
         ranges.push_back({at, n});
         gpu::validate_ranges({capture.commands.address, root.size_bytes()}, {}, {}, ranges);
+        if (kind != Kind::header) {
+            incoming.bytes.resize(n);
+            if (engine.memory().read(at, incoming.bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("unreadable_scoped_resource");
+        }
         kinds.push_back(kind);
-        staged.push_back({at, std::vector<uint8_t>(n)});
-        if (engine.memory().read(at, staged.back().bytes) != cpu::CopyResult::ok)
-            throw std::runtime_error("unreadable_scoped_resource");
+        staged.push_back(std::move(incoming));
         return staged.back().bytes;
     };
     size_t remaining = gpu::max_submission_bytes / 4;
@@ -117,9 +171,11 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         }
         if (verified.size() >= gpu::max_submission_resources)
             throw std::runtime_error("scoped_capture_work_limit");
-        const auto program = shaders.verified_program(engine.memory(), pair, owned, probe ? &probe->failure : nullptr);
+        std::vector<uint8_t> header;
+        const auto program = shaders.verified_program(engine.memory(), pair, owned,
+                                                      probe ? &probe->failure : nullptr, &header);
         if (!program || (probe && program->record.type != 0)) throw std::runtime_error("unverified_scoped_shader");
-        snapshot(program->record.header, program->sizes.header, Kind::header);
+        snapshot(program->record.header, program->sizes.header, Kind::header, std::move(header));
         const auto& bytes = snapshot(program->record.code, program->sizes.code, Kind::code);
         auto& prefix = verified[pair];
         if (pair[0] == 0x20c) {
@@ -226,7 +282,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 throw std::runtime_error("invalid_scoped_table");
             const auto table = p[1] | (uint64_t(p[2]) << 32);
             if (probe) probe->table = {table, 8u * p[4]};
-            const auto pairs = words(table, 2 * p[4], Kind::table);
+            const auto pairs = words(table, 2 * p[4], op == 0x63 ? Kind::sh_table : Kind::table);
             if (op != 0x63) continue;
             // Binding may reject the first pair. Preserve later compute
             // dimensions from the same checked table for the failure report.

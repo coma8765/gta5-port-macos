@@ -140,6 +140,21 @@ inline bool dump_scoped_compute_isa(cpu::Engine& engine, const services::ScopedM
             if (state.present[i]) word(state.user[i]);
             else text += " --------";
         }
+        // Export only compute register/value pairs inside the verified
+        // header. Never follow register values or include adjacent metadata.
+        const auto hdr = std::ranges::find(snapshot.resources, program->record.header, &gpu::Resource::address);
+        if (hdr != snapshot.resources.end() && scoped_shader_table(*hdr, probe.table.address, probe.table.bytes)) {
+            text += "\nsh";
+            const auto start = probe.table.address - hdr->address;
+            for (size_t i = 0; i < std::min<size_t>(probe.table.bytes, 16 * 8); i += 8) {
+                std::array<uint32_t, 2> pair;
+                std::memcpy(pair.data(), hdr->bytes.data() + start + i, 8);
+                if (pair[0] >= 0x200 && pair[0] < 0x280) {
+                    word(pair[0]);
+                    word(pair[1]);
+                }
+            }
+        }
         text += "\nbytes";
         word(uint32_t(it->bytes.size() - offset)); word(uint32_t(size));
         text += "\nisa";
