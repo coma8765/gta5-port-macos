@@ -2653,7 +2653,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                                                                     direct::status_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
-    auto prefix = verify_native_prefix(plan, bytes);
+    const auto process = verify_native_process(plan, bytes);
+    const auto prefix = process.environment;
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
     const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
@@ -2682,12 +2683,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     }
     PreparedStartup startup;
     relocate(*engine, plan, startup);
-    engine->map(callbacks, 4096, 5);
-    engine->write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
-    engine->map(0x7ffee000, 8192, 6);
-    auto fs = native_tls(*engine, plan, 0x60000000);
-    startup.entry = native_entry(*engine, plan, bytes, std::array{main.name},
-                                 0x7fff0000, fs, callbacks, callbacks + 1, &startup.argument_record);
+    install_native_process(*engine, process, 0x7fff0000, 8192, callbacks, startup);
     auto word = [&](uint64_t address) {
         std::array<uint8_t, 8> data;
         require(engine->memory().read(address, data) == cpu::CopyResult::ok, "unreadable word");
@@ -2979,7 +2975,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                     word(info_output) == base && !word(info_output + 8), "exhausted scalar new returned");
         } else {
             require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
-                    r.rip == 0x80203f && r.rsp == 0x7ffeffa0 && r.fs == fs && !r.rax &&
+                    r.rip == 0x80203f && r.rsp == 0x7ffeffa0 && r.fs == main_thread_fs && !r.rax &&
                     result.continued_libc_calls == 7 && !result.continued_platform_calls && !result.allocation &&
                     word(info_output) == base && word(info_output + 8) == base + 16 &&
                     word(info_output + 16) == base + 32 && word(info_output + 24) == base + 32 &&
@@ -3025,7 +3021,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                     "joined worker did not fill its own stack");
             require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
                     result.continued_platform_calls == 1 && r.rip == 0x80203f &&
-                    r.rsp == 0x7ffeffa0 && r.fs == fs && !r.rax,
+                    r.rsp == 0x7ffeffa0 && r.fs == main_thread_fs && !r.rax,
                     "join did not resume parent with success");
         }
         return result.dispatches;

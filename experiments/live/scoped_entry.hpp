@@ -1,20 +1,16 @@
 #pragma once
-#include "loader/native_image.hpp"
 
 #include "scoped_providers.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
-#include "runtime/native_crt.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
-#include "runtime/startup.hpp"
 
 #include <cstdlib>
-#include <cstring>
 #include <set>
 
 namespace ps5::runtime::live_profile {
-inline constexpr uint64_t scoped_fs = 0x60000000;
+inline constexpr uint64_t scoped_fs = main_thread_fs;
 inline constexpr uint64_t scoped_stack_size = 8u << 20;
 
 // AnyPS5 7251c7a8 libSceJson2/Export.cpp JsonMemAllocatorVtable.
@@ -40,19 +36,6 @@ inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, con
                address >= s.vaddr && bytes <= s.memsz && address - s.vaddr <= s.memsz - bytes;
     }), "invalid_image_protection");
     return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
-}
-
-inline NativePrefix entry_contract(const loader::Plan& plan, std::span<const uint8_t> elf) {
-    const auto& image = plan.modules.front();
-    const auto entry = crt::decode(plan, elf, crt::Profile::scoped);
-    auto slot = entry.environment.target;
-    if (!entry.indirect_environment) {
-        const auto jump = crt::text(image.module, elf, slot, 6).first(6);
-        check(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
-        slot = crt::relative(jump, slot + 6);
-    }
-    check(slot <= UINT64_MAX - image.bias, "native_text_unverified");
-    return {image.bias + slot, image.bias + entry.environment.resume};
 }
 
 // Only an offer from the active catalog can grant a return instruction.
@@ -120,44 +103,18 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
                                            std::span<const uint8_t> elf,
                                            const services::NativeObjects& objects) {
     using scoped_detail::check;
-    if (auto issues = startup_blockers(plan); !issues.empty()) throw std::runtime_error(issues.front());
-    check(plan.modules.size() == 1, "invalid_scoped_image");
+    const auto process = verify_native_process(plan, elf, {
+        .indirect_environment = true, .eager_environment = true,
+        .callback_load = true, .tls_template = true});
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     constexpr uint64_t limit = 1ull << 47;
-    check(loader::native_image(m) && m.elf_type == 0xfe10 && m.abi == 0x209 &&
-          m.entry_size == elf.size() && image.bias < limit && !m.unsupported_preinit &&
-          m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
-    // The caller supplies the same immutable snapshot used for the link plan.
-    // Reject mismatched entry metadata before consuming any planned offsets.
-    check(m.elf_offset <= elf.size() && elf.size() - m.elf_offset >= 64, "scoped_image_mismatch");
-    const auto header = elf.data() + m.elf_offset;
-    check(!std::memcmp(header, "\x7f" "ELF", 4) &&
-          !std::memcmp(header + 7, &m.abi, 2) && !std::memcmp(header + 16, &m.elf_type, 2) &&
-          !std::memcmp(header + 24, &m.entry, 8), "scoped_image_mismatch");
+    check(image.bias < limit && m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
     check(!image.name.empty() && image.name.size() <= page - 64 && image.name.find('\0') == image.name.npos,
           "native_argument_invalid");
     check(!objects.traps().empty() && objects.traps().begin()->first == object_base + 3 * page,
           "invalid_scoped_object_base");
 
-    // AnyPS5 7251c7a8, core/relinker/elfpatcher/src/macos/MacOsImage.cpp
-    // GuestTlsBlockSize and MacOsGuestModuleWriter.cpp (TPOFF64). Main TLS
-    // ends at FS, followed by a self pointer. Copy tdata after relocation.
-    uint64_t block = 0;
-    if (const auto& t = m.tls) {
-        const auto align = std::max<uint64_t>(1, t->align);
-        check(std::has_single_bit(align) && align <= 8192 && t->memsz <= (1u << 20) &&
-              t->filesz <= t->memsz && t->vaddr <= limit - image.bias &&
-              t->memsz <= limit - image.bias - t->vaddr, "invalid_scoped_tls");
-        block = (t->memsz + align - 1) & ~(align - 1);
-        if (t->filesz)
-            check(std::ranges::any_of(m.segments, [&](const auto& s) {
-                return (s.flags & 4) && t->vaddr >= s.vaddr && t->filesz <= s.filesz &&
-                       t->vaddr - s.vaddr <= s.filesz - t->filesz &&
-                       t->offset == s.offset + (t->vaddr - s.vaddr);
-            }), "invalid_scoped_tls_template");
-    }
-    const uint64_t tls_pages = (block + page - 1) & ~(page - 1);
     std::map<uint64_t, uint64_t> ranges;
     auto reserve = [&](uint64_t start, uint64_t end) {
         const auto next = ranges.lower_bound(start);
@@ -166,7 +123,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         ranges.emplace_hint(next, start, end);
     };
     reserve(services::ScopedVm::base, services::ScopedVm::end);
-    reserve(scoped_fs - tls_pages, scoped_fs + page);
+    reserve(scoped_fs - process.tls.pages, scoped_fs + page);
     reserve(guard, guard + page);
     const bool needs_locale = std::ranges::any_of(plan.bindings, [](const auto& binding) {
         // Optional Web API fields can return the NUL byte of the immutable guest locale.
@@ -209,7 +166,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         budget -= rounded - start;
         reserve(start, rounded);
     }
-    const auto prefix = scoped_detail::entry_contract(plan, elf);
+    const auto prefix = process.environment;
     const auto returns = scoped_detail::callable(plan, objects);
     const auto init = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     check(init != plan.bindings.end() && (init->type == 7 || init->type == 6) &&
@@ -256,31 +213,11 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
               "scoped_trap_collision");
         engine.write(pc + 1, std::array<uint8_t, 1>{0xc3});
     }
-    engine.map(callbacks, page, 5);
-    engine.write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
+    install_native_process(engine, process, top, scoped_stack_size, callbacks, startup);
     engine.write(json_pure_virtual, std::array<uint8_t, 1>{0xcc});
     std::array<uint64_t, 8> table{};
     std::fill(table.begin() + 2, table.end(), json_pure_virtual);
     engine.write(json_allocator_vptr - 16, std::bit_cast<std::array<uint8_t, sizeof(table)>>(table));
-    engine.map(scoped_fs - tls_pages, tls_pages + page, 6);
-    if (m.tls && m.tls->filesz) {
-        std::vector<uint8_t> data(m.tls->filesz);
-        engine.read(image.bias + m.tls->vaddr, data);
-        engine.write(scoped_fs - block, data);
-    }
-    engine.write(scoped_fs, std::bit_cast<std::array<uint8_t, 8>>(scoped_fs));
-
-    // AnyPS5 7251c7a8 core/relinker/relinker/tests/test_linux_entry_argv.py:
-    // RDI points to argc and inline argv. RSI holds the exit callback.
-    engine.map(top - scoped_stack_size, scoped_stack_size, 6);
-    const auto arg = top - image.name.size() - 1;
-    const auto record = (arg - 24) & ~uint64_t{15};
-    engine.write(arg, {reinterpret_cast<const uint8_t*>(image.name.c_str()), image.name.size() + 1});
-    startup.argument_record = {1, arg, 0};
-    const std::array<uint64_t, 4> frame{callbacks, 1, arg, 0};
-    engine.write(record - 8, std::bit_cast<std::array<uint8_t, sizeof(frame)>>(frame));
-    startup.entry = {.rip = image.bias + m.entry, .rsp = record - 8, .fs = scoped_fs,
-                     .rdi = record, .rsi = callbacks + 1};
     return startup;
 }
 }

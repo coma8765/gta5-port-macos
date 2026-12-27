@@ -17,11 +17,16 @@ inline DtInit verify_init_tables(const loader::Mapping& main, std::span<const ui
     if (!module.init || module.segments.empty() || main.bias % 8)
         throw std::runtime_error("invalid_init_layout");
     constexpr size_t indirect = 82;
-    const auto& text = module.segments.front();
-    if (text.flags != 1 || text.vaddr || text.filesz > text.memsz ||
-        text.filesz > UINT64_MAX - main.bias || *module.init >= text.filesz ||
-        text.filesz - *module.init < indirect + 4 || module.entry >= text.filesz)
-        throw std::runtime_error("invalid_init_layout");
+    // The qualified loop and its constructor targets share one file-backed
+    // executable segment. Its location is independent of program-header order.
+    const auto text = std::ranges::find_if(module.segments, [&](const auto& s) {
+        return s.flags == 1 && s.filesz <= s.memsz && s.vaddr <= UINT64_MAX - main.bias &&
+               s.filesz <= UINT64_MAX - main.bias - s.vaddr && s.filesz >= indirect + 4 &&
+               *module.init >= s.vaddr && *module.init - s.vaddr <= s.filesz - (indirect + 4) &&
+               module.entry >= s.vaddr && module.entry - s.vaddr < s.filesz;
+    });
+    if (text == module.segments.end()) throw std::runtime_error("invalid_init_layout");
+    const auto text_begin = main.bias + text->vaddr;
 
     const auto code = crt::text(module, file, *module.init, indirect + 4);
     auto expect = [&](size_t at, std::initializer_list<uint8_t> opcode) {
@@ -68,7 +73,7 @@ inline DtInit verify_init_tables(const loader::Mapping& main, std::span<const ui
 
     const auto& table = data_segment(last);
     DtInit init{main.bias + *module.init, return_pc, main.bias + *module.init + indirect,
-                main.bias, main.bias + text.filesz, {}, {}};
+                text_begin, text_begin + text->filesz, {}, {}};
     for (auto slot = last; ; slot -= 8) {
         const auto pc = read(slot);
         if (pc == UINT64_MAX) {

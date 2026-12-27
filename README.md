@@ -182,6 +182,13 @@ contract and stops on unsupported operations. To test shared startup even
 for a qualified image, select `--execute-scoped` explicitly. The compatibility
 path still checks recorded service calls after CRT initialization.
 
+Both launch modes validate the ELF entry and the CRT call to `DT_INIT`
+against the loader plan. They share relocation, initial stack and main-thread
+TLS setup. The scoped mode also supports indirect environment calls, eager
+function slots, callback loads and a single main TLS template. The runtime
+copies that template after relocation. Native startup requires one executable
+with stateless dependencies and leaves initialization to the guest CRT.
+
 The scoped runtime accepts named direct mappings through the virtual
 reservation and physical ownership checks. C++ thread launch resolves a
 guest vtable entry and uses the same scheduler as pthread creation. The
