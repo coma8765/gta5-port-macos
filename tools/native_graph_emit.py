@@ -20,7 +20,7 @@ def fixed_read(i):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False):
+         edge_accounting=False, lazy_bank=False):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -61,9 +61,13 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         yield f'    if (m.pc == {literal(pc)}) {{ {ordinary(pc)} }}'
     yield '    return;'
     yield '  }'
-    # Every ingress initializes the same local bank. A join can see
-    # different dirty registers on each predecessor, including back edges.
-    yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
+    bank = None
+    if lazy_bank:
+        import graph_bank
+        bank = graph_bank.plan(graph, blocks, lower)
+        yield from bank.publisher()
+    else:
+        yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
     plan_flags = None
     if lazy_flags:
@@ -86,8 +90,13 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     else:
         yield '  uint64_t left = m.left, count = 0;'
         args = ''
+    if bank:
+        args += ', uint16_t dirty'
     yield f'  auto save = [&](uint64_t pc{args}, bool fault=false) __attribute__((always_inline)) {{'
-    yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
+    if bank:
+        yield '    publish_bank(dirty); m.flags = flags;'
+    else:
+        yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
     yield '    m.modified |= loaded;'
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
@@ -138,6 +147,13 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 if increment:
                     adjust += f'visits += {increment}; '
                 stmt = '{ ' + adjust + stmt + ' }'
+        if bank:
+            # The very next proof or poll may exit. Supply all values
+            # its recovery map can name, even on an external entry.
+            missing = bank.missing(u, v)
+            if missing:
+                loads = ''.join(f'regs[{r}] = m.r[{r}]; ' for r in graph_bank.slots(missing))
+                stmt = '{ ' + loads + stmt + ' }'
         if scalar and v in scalar.incoming:
             assert pending
         else:
@@ -160,6 +176,11 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             args = target
             if distances:
                 args += f', credit - {steps + (done or 0)}, visits + {depth + (done is not None)}'
+            if bank:
+                # On refusal include the current instruction. Its local
+                # retains the old value if the write hasn't happened yet.
+                dirty = bank.incoming[k] if done is None else bank.dirty(k, done if fault else done-1)
+                args += f', {dirty}'
             if fault:
                 args += ', true'
             return f'save({args});'
@@ -184,7 +205,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             # Nonzero minimum depth proves a previous block on every ingress.
             guard = '' if depth else ('if (visits) ' if distances else 'if (count) ')
             yield f'  {event("probes")} {guard}{event("refreshes")}'
-            yield f'  anchor = regs[4] + {literal(low)};'
+            sp = 'm.r' if bank and not (bank.resident[k] & (1 << 4)) else 'regs'
+            yield f'  anchor = {sp}[4] + {literal(low)};'
             yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
             yield f'  if (!proof) {{ {event("misses")} {resume} }}'
         yield f'L{k}: {{'
@@ -192,6 +214,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         yield f'  if ({balance} < {steps + len(seq)}) {{ {resume} }}'
         yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
         yield f'  m.record_entry({pc});' + ('' if distances else ' ++count;')
+        if bank:
+            for r in graph_bank.slots(bank.touched[k] & ~bank.resident[k]):
+                yield f'  regs[{r}] = m.r[{r}];'
         removed = set()
         if stack or offsets is not None:
             guards, operands = graph_grants.bind_node(k, seq, slots, bind, fuse)
@@ -245,6 +270,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                     raise ValueError('changed deferred flag producer')
                 body = [line.replace('m.add(', 'deferred_add(').replace('m.logic(', 'deferred_logic(')
                         for line in body]
+            if bank:
+                bank.validate(k, j, i, body, guards[j][1] if j in guards else '')
             for line in body:
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().

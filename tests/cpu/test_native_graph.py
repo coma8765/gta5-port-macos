@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
+import graph_bank
 import graph_scalar
 import native_graph
 
@@ -28,6 +29,73 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_lazy_bank_join(self):
+        # Only the fallthrough arm increments EAX. Either arm can fault
+        # on the joined load before EBX is overwritten.
+        blocks, spans = inventory([(0, '85c9 741c ffc0 eb38'),
+                                   (32, 'eb0e'), (48, 'eb0e'), (64, '8b1e 41ffe2')])
+        graph, = choose(blocks, spans, [0, 4, 64, None, 0, 32, 48, 64, None]*3)
+        graph = replace(graph, roots=(0,))
+        bank = graph_bank.plan(graph, blocks, arm.lower)
+        self.assertEqual(bank.incoming, (0, 0, 0, 0, 1))
+        self.assertEqual(bank.missing(1, 4), 0)
+        self.assertEqual(bank.missing(3, 4), 1)
+        self.assertEqual(bank.dirty(4), 9)
+
+        def render(**options):
+            return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))
+
+        self.assertEqual(render(), render(lazy_bank=False))
+        text = render(lazy_bank=True)
+        self.assertNotIn('std::memcpy(regs, m.r', text)
+        self.assertIn('{ regs[0] = m.r[0]; goto L4; }', text)
+        self.assertIn('return save(0x100040ULL, 1);', text)
+        self.assertIn('return save(0x100040ULL, 9, true);', text)
+        self.assertNotIn('m.r[1] = regs[1]', text)
+        blocks[BASE+4][0][1].append('m.r[4] = 0;')
+        with self.assertRaisesRegex(ValueError, 'noncanonical graph register helper'):
+            render(lazy_bank=True)
+
+    def test_lazy_bank_loop_entries(self):
+        # FP truncation writes EBP through a reference. PUSH reads RAX,
+        # POP changes RDX, and both modify the implicit stack pointer.
+        blocks, spans = inventory([(0, 'c5fa2cec eb00 50 5a ebf6')])
+        graph, = choose(blocks, spans, [0, 6, 0, None]*3)
+        graph = replace(graph, roots=(0, 1))
+        bank = graph_bank.plan(graph, blocks, arm.lower)
+        self.assertEqual(bank.writes, ((32, 32), (16, 20, 20)))
+        self.assertEqual(bank.incoming, (52, 52))
+        for k in graph.roots:
+            self.assertEqual(bank.missing(None, k), 53)
+            self.assertEqual(bank.missing(1-k, k), 0)
+        for mode in ({}, {'stack': True}, {'offsets': {}, 'lazy_flags': True}):
+            text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], lazy_bank=True,
+                                      edge_accounting=True, **mode))
+            self.assertEqual(text.count('regs[4] = m.r[4];'), 2)
+            self.assertNotIn('m.r[0] = regs[0];', text)
+            self.assertIn('visits + 1, 52, true);', text)
+        i, body, *_ = blocks[BASE][0]
+        with self.assertRaisesRegex(ValueError, 'changed graph register operands'):
+            bank.validate(0, 0, i, body, 'regs[9]')
+        for raw in ('regs[n]', 'm.r[16]', 'alias = m.r'):
+            with self.assertRaises(ValueError):
+                graph_bank.refs(raw)
+
+    def test_lazy_bank_cli(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            raw, trace, header = (folder / s for s in ('input', 'trace', 'output'))
+            raw.write_bytes(bytes.fromhex('eb00ebfc'))
+            trace.write_bytes(struct.pack('<QQQ', BASE, BASE+2, 0)*3)
+            cmd = [sys.executable, '-B', arm.__file__, '--raw', raw, '--base', hex(BASE),
+                   '--output', header, '--graph-lazy-bank']
+            rejected = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn('--graph-lazy-bank requires --graph-trace', rejected.stderr)
+            self.assertFalse(header.exists())
+            subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
+            self.assertIn('publish_bank(dirty);', header.read_text())
+
     def test_independent_accounting_distances(self):
         # A long two-block arm and a shorter three-block arm reach a load
         # and indirect exit. A refusal of that load counts the admission.

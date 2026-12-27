@@ -331,6 +331,23 @@ bounded, reachable nodes retain the original accounting. The compiler may
 already simplify counter updates, so judge the result on linked code and
 paired gameplay timings.
 
+Add `--graph-lazy-bank` to `--graph-trace` to experiment with selective
+general register loads and stores. This offline option defaults off.
+Regenerate the private header and train a fresh profile. Keep the native
+runtime experiment enabled. Compare against the same trace and graph
+options with only the bank option removed.
+
+The generator tracks registers referenced and possibly written along
+every path into each block. At a join, each predecessor loads any missing
+values. An external entry supplies all values needed by its incoming
+state, even at a loop header. Proofs and polls can exit before the block
+starts. Each fault uses a constant mask covering prior writes and the
+current instruction, whose old destination is available if it fails.
+Only possible writes are published on exit. This relies on the ordinary
+lowering exposing each general register by literal index, including
+implicit stack operations and floating point conversions by reference.
+The register bank must remain private to the executing thread.
+
 Add `--graph-lazy-flags` to `--graph-trace` for an experimental private
 header. This works with either stack policy. It changes only graph bodies.
 An adjacent conditional branch can compare masked integer operands or test

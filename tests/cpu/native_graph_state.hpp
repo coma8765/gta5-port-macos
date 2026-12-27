@@ -37,6 +37,8 @@ Stats lazy_offset(State&, Run);
 Stats accounted(State&, Run);
 Stats accounted_granted(State&, Run);
 Stats accounted_lazy_offset(State&, Run);
+Stats bank(State&, Run);
+Stats accounted_bank_lazy_offset(State&, Run);
 
 #ifdef RUN_GRAPH
 #include "native_graph_image.hpp"

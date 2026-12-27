@@ -223,7 +223,7 @@ def verified_ret(slot, options, refusal, remaining):
 
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
-         warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False):
+         warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False, lazy_bank=False):
     # Plan the exact public entries once. A single observed interior PC
     # enables every interior boundary for cold resumes after budget cuts.
     entrypoints, split_blocks = {}, set()
@@ -289,7 +289,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
-                                          lazy_flags=lazy_flags, edge_accounting=edge_accounting)
+                                          lazy_flags=lazy_flags, edge_accounting=edge_accounting,
+                                          lazy_bank=lazy_bank)
     for pc, seq in blocks.items():
         last = seq[-1][0]
         end = last.address + last.size
@@ -409,6 +410,8 @@ def main():
                      help='defer integer flags across graph edges to a full overwrite')
     cli.add_argument('--graph-edge-accounting', action='store_true',
                      help='use static graph distances for instruction and block accounting')
+    cli.add_argument('--graph-lazy-bank', action='store_true',
+                     help='carry graph registers across joins and publish possible writes on exits')
     cli.add_argument('--graph-prefix-study', type=int, metavar='N',
                      help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
     cli.add_argument('--graph-prefix-replay', type=Path, action='append', default=[], metavar='TRACE',
@@ -431,6 +434,8 @@ def main():
         cli.error('--graph-lazy-flags requires --graph-trace')
     if args.graph_edge_accounting and not args.graph_trace:
         cli.error('--graph-edge-accounting requires --graph-trace')
+    if args.graph_lazy_bank and not args.graph_trace:
+        cli.error('--graph-lazy-bank requires --graph-trace')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -517,7 +522,8 @@ def main():
     with args.output.open('x') as f:
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
-                         lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting):
+                         lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
+                         lazy_bank=args.graph_lazy_bank):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
