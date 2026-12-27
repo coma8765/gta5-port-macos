@@ -423,6 +423,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VINSERTF128 and VINSERTI128 copy the same 128 bits without conversion.
     const bool insert_half = map == 3 && pp == 1 && !w && wide && (opcode == 0x18 || opcode == 0x38);
     const bool mix_ps = map == 1 && pp == 0 && opcode == 0xc6;
+    // VMOVLPS/LPD and VMOVHPS/HPD memory loads take their other half
+    // from VEX.vvvv. The register encodings have distinct semantics.
+    const bool half_move = map == 1 && pp <= 1 && (opcode == 0x12 || opcode == 0x16);
+    if (half_move && (wide || (direct && pp == 1))) return {};
+    const bool merge_memory = half_move && !direct;
     const bool duplicate_float = map == 1 && !lhs &&
         ((pp == 2 && opcode == 0x16) || (pp >= 2 && opcode == 0x12 && !wide));
     const bool move_qword = map == 1 && ((pp == 2 && opcode == 0x7e) ||
@@ -449,7 +454,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !minmax && !multiply_low && !horizontal_add && !unpack_small && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
-        !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
+        !merge_memory && !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
         !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
@@ -525,6 +530,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (float_convert || float_binary) {
         if (float_convert && lhs) return {};
         kind = Kind::float_lanes;
+    } else if (merge_memory) {
+        kind = Kind::load;
+        length = 8;
     } else if (checked_move) {
         if (lhs) return {};
         if (scalar_memory_move) length = pp == 2 ? 4 : 8;
@@ -846,7 +854,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if (merge_memory || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -857,6 +865,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         }
         if (to_half && half_flags && !write(UC_X86_REG_MXCSR, half_status | half_flags)) return {};
         if (store) return {next};
+    }
+    if (merge_memory) {
+        if (!read(UC_X86_REG_XMM0 + lhs, value)) return {};
+        std::copy_n(rhs.begin(), 2, value.begin() + (opcode == 0x16 ? 2 : 0));
+        if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+        return {next};
     }
     if (round_packed) {
         uint32_t status{}, flags{};
