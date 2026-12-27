@@ -90,14 +90,15 @@ void full_chain(IndexedMipFormat format) {
 // Independent starts in 64 KiB tiles and bit positions from the
 // Standard4KB and Standard64KB thin layouts. Inspect every block.
 void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word width,
-                     size_t bytes, std::span<const size_t> starts) {
-    auto d = descriptor(width,width,1);
+                     size_t bytes, std::span<const size_t> starts, Word height = 0) {
+    if (!height) height = width;
+    auto d = descriptor(width,height,1);
     d[1] ^= (181u ^ format_id) << 20;
     d[3] = control;
     d[5] |= Word(starts.size()-1) << 4;
     const auto layout = indexed_mip_layout(d);
     check(indexed_mip_control(control) && layout.format == format && layout.levels == starts.size() &&
-          layout.bytes == bytes && layout.width == width && layout.height == width);
+          layout.bytes == bytes && layout.width == width && layout.height == height);
     std::vector<uint8_t> raw(bytes);
     for (size_t i=0; i<bytes; ++i)
         raw[i] = uint8_t((i*17) ^ (i>>6) ^ (i>>12) ^ (i>>18));
@@ -109,9 +110,10 @@ void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word
     for (Word i=0; i<starts.size(); ++i) {
         const auto data = indexed_mip_level(layout,raw,i);
         const Word n = std::max(1u,width>>(i+2));
-        check(data.size() == size_t(n)*n*stride);
-        for (Word y=0; y<n; ++y) for (Word x=0; x<n; ++x) {
-            size_t offset = starts[i] + (y/th*(n/tw)+x/tw)*tw*th*stride;
+        const Word rows = std::max(1u,height>>(i+2));
+        check(data.size() == size_t(n)*rows*stride);
+        for (Word y=0; y<rows; ++y) for (Word x=0; x<n; ++x) {
+            size_t offset = starts[i] + (y/th*((n+tw-1)/tw)+x/tw)*tw*th*stride;
             for (Word bit=0; (1u<<bit)<tw; ++bit)
                 offset += (((x>>bit)&1u) << (bc1 ? x8[bit] : x16[bit]));
             for (Word bit=0; (1u<<bit)<th; ++bit)
@@ -309,6 +311,11 @@ int main() {
     constexpr size_t bc3_4k[]{24576,8192,4096,2048,1536,1280,1024,768,512};
     compressed_view(IndexedMipFormat::bc3_srgb,0x90580fac,174,256,22*4096,bc3_4k);
     compressed_view(IndexedMipFormat::bc3_srgb,0x90570fac,174,128,6*4096,std::span(bc3_4k).subspan(1));
+    // Eight columns by sixteen rows fit wholly in the thin tail.
+    // Transposing the blocks needs one additional tile for level zero.
+    constexpr size_t tall_bc3[]{2048,1536,1280,1024,768,512,256};
+    compressed_view(IndexedMipFormat::bc3_srgb,0x90560fac,174,32,4096,tall_bc3,64);
+    compressed_view(IndexedMipFormat::bc3_srgb,0x90560fac,174,64,8192,std::span(bc3_4k).subspan(2),32);
     constexpr size_t tiny_bc1[]{1280,1024,768,512,256,0};
     compressed_view(IndexedMipFormat::bc1_srgb,0x90150fac,170,32,1792,tiny_bc1);
     compressed_view(IndexedMipFormat::bc1_unorm,0x909b0fac,169,2048,43*tile,std::span(bc1).subspan(1));

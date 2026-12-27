@@ -45,7 +45,8 @@ struct View {
             return mode == 5 && levels == 1 && width && height && width <= 4096 && height <= 4096;
         if (!std::has_single_bit(width) || !std::has_single_bit(height) ||
             std::max(width,height) > 4096) return false;
-        if (width != height && (mode != 9 || format != IndexedMipFormat::bgra8_srgb)) return false;
+        if (width != height && !(mode == 9 && format == IndexedMipFormat::bgra8_srgb) &&
+            !(mode == 5 && format == IndexedMipFormat::bc3_srgb)) return false;
         if (levels == 1)
             return (mode == 5 && (format == IndexedMipFormat::bc1_srgb ||
                                   format == IndexedMipFormat::bgra8_srgb)) ||
