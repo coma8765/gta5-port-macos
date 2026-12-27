@@ -10,6 +10,7 @@
 #include "runtime/submission_registration.hpp"
 #ifdef PS5_ARM_OUTER_CLOCK
 #include "runtime/outer_clock.hpp"
+#include "runtime/draw_snapshot_stats.hpp"
 #endif
 #include "../gpu/save.hpp"
 
@@ -520,6 +521,9 @@ struct RealtimeProgression::State {
         bool done{};
     };
 
+#ifdef PS5_ARM_OUTER_CLOCK
+    DrawSnapshotStats snapshots;
+#endif
     RealtimeRender render;
     RealtimeFrameObserver observe;
     std::optional<services::VideoBuffers::Registration> registration;
@@ -544,6 +548,9 @@ struct RealtimeProgression::State {
         changed.notify_all();
         if (preparer.joinable()) preparer.join();
         worker.join();
+#ifdef PS5_ARM_OUTER_CLOCK
+        snapshots.report();
+#endif
     }
 
     void run(bool preparing) {
@@ -721,6 +728,9 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         }
     };
     s.enqueue(request);
+#ifdef PS5_ARM_OUTER_CLOCK
+    if (defer && OuterClock::measuring()) s.snapshots.observe(input, result);
+#endif
     if (defer && engine.defer_gpu_writes(ranges, publish)) return SubmissionDisposition::pending;
     publish();
     return SubmissionDisposition::resume;

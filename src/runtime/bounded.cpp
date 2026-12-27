@@ -599,7 +599,10 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             if (limits.headless_audio) session.enable_headless_audio();
             else if (limits.audio_sink) session.bind_audio(limits.audio_sink);
             session.stop_after_dcb_return = limits.stop_after_submission_return;
-            session.on_dcb = [&](const Event& event, gpu::Word sequence) {
+            const auto* requested = std::getenv("PS5_EXPERIMENT_ARM_SHARE_INPUTS");
+            const bool share_inputs = requested && std::string_view(requested) == "1" &&
+                limits.optimize_live_capture && limits.record_draw_inputs && cpu::arm_native_active(engine);
+            session.on_dcb = [&, share_inputs](const Event& event, gpu::Word sequence) {
                 // Capture, display ownership and queue reuse cannot pass the
                 // preceding submission, even with disjoint guest accesses.
                 engine.finish_gpu_writes();
@@ -643,6 +646,10 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     result.dynamic_frame->fragment_phase_prefix_reason ||
                     !result.submission_registration)
                     return false;
+                // The capture writer is gone and all admission checks above
+                // still run. The consumer can now copy Result without copying
+                // its texture, attachment and enriched draw bytes again.
+                if (share_inputs) result.draw_inputs.freeze();
                 if (limits.continue_submission(result, engine, limits.cancel) == SubmissionDisposition::stop) {
                     capture_reason = "live_submission_stopped";
                     return false;
