@@ -2,6 +2,7 @@
 
 #include "scoped_copy_program.hpp"
 #include "scoped_copy_extent.hpp"
+#include "scoped_copy_layout.hpp"
 #include "gpu/scalar_views.hpp"
 #include "scoped_indexed_compute.hpp"
 
@@ -15,6 +16,17 @@ struct ScopedCopyShader {
     uint64_t entry{};
     size_t code_bytes{};
 };
+
+inline uint32_t validate_image_copy_dispatch(const ScopedCopyShader& shader,
+        const std::array<uint32_t,12>& c, const std::array<uint32_t,8>& destination) {
+    const auto src = scoped_copy_shape(shader.source);
+    const auto dst = scoped_copy_shape(destination);
+    if (shader.source[3] >> 28 != 9 || (destination[3] >> 28) != (shader.array ? 13u : 9u) ||
+        src.format != dst.format)
+        throw std::runtime_error("invalid_scoped_copy_extent");
+    return validate_copy_extent(c, shader.grid, src.width, src.height,
+                                dst.width, dst.height, dst.layers, shader.array);
+}
 
 // Both callers prove the enclosing packet order and synchronization. The
 // standalone planner restricts indirect tables to the compute register bank.

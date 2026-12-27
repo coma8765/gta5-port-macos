@@ -5,23 +5,13 @@
 #include "scoped_copy_layout.hpp"
 #include "scoped_copy_plan.hpp"
 #include "scoped_copy_shader.hpp"
+#include "scoped_dcc_copy.hpp"
 
 namespace ps5::runtime::live_profile {
 struct ScopedImageCopy {
     ScopedCopyLayout source, target;
     uint32_t sx, sy, dx, dy, layer, width, height;
 };
-
-inline uint32_t validate_image_copy_dispatch(const ScopedCopyShader& shader,
-        const std::array<uint32_t,12>& c, const std::array<uint32_t,8>& destination) {
-    const auto src = scoped_copy_shape(shader.source);
-    const auto dst = scoped_copy_shape(destination);
-    if (shader.source[3] >> 28 != 9 || (destination[3] >> 28) != (shader.array ? 13u : 9u) ||
-        src.format != dst.format)
-        throw std::runtime_error("invalid_scoped_copy_extent");
-    return validate_copy_extent(c, shader.grid, src.width, src.height,
-                                dst.width, dst.height, dst.layers, shader.array);
-}
 
 inline ScopedImageCopy plan_image_copy(const ScopedCopyShader& shader,
         const std::array<uint32_t,12>& c, const std::array<uint32_t,8>& destination) {
@@ -47,6 +37,30 @@ inline void apply_image_copy(const ScopedImageCopy& op, std::span<const uint8_t>
                         source.data() + op.source.offset(op.sx+x, op.sy+y), op.source.pixel_bytes);
 }
 
+// Both output planes share the existing rollback and stale-memory checks.
+// A failure during staging leaves all guest bytes unpublished.
+inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& mappings,
+                           const ScopedDccCopy& op, size_t& budget) {
+    const auto bytes = op.target.color.bytes + op.target.keys.bytes;
+    if (bytes > budget) throw std::runtime_error("invalid_scoped_copy_allocation");
+    budget -= bytes;
+    auto read = [&](gpu::BufferRange r, bool output) {
+        if (!mappings.owns_virtual(r.address,r.bytes))
+            throw std::runtime_error("invalid_scoped_copy_allocation");
+        std::vector<uint8_t> data(r.bytes);
+        if (output) journal.read_wave_range(r.address, data, true);
+        else journal.read_ordered_image(r.address, data);
+        return data;
+    };
+    const auto source = read(op.source.color, false);
+    const auto keys = read(op.source.keys, false);
+    auto target = read(op.target.color, true);
+    auto metadata = read(op.target.keys, true);
+    apply_dcc_copy(op, source, keys, target, metadata);
+    journal.stage_dense_image(op.target.color.address, target);
+    journal.stage_wave_image(op.target.keys.address, metadata);
+}
+
 inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned) {
@@ -69,13 +83,16 @@ inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services:
         std::array<uint32_t,8> dst;
         std::memcpy(c.data(), gpu::resource_range(shader.constants, sizeof(c), memory).data(), sizeof(c));
         std::memcpy(dst.data(), gpu::resource_range(shader.destination, sizeof(dst), memory).data(), sizeof(dst));
+        pending.update(0x240, shader.user);
+        if ((shader.source[6] | dst[6]) & (1u << 21)) {
+            stage_dcc_copy(journal, mappings, plan_dcc_copy(shader, c, dst), budget);
+            return;
+        }
         const auto op = plan_image_copy(shader, c, dst);
         if (op.source.slice_pitch > (4u << 20) || op.target.slice_pitch > (4u << 20) ||
             op.target.slice_pitch > budget || !mappings.owns_virtual(op.target.address, op.target.footprint))
             throw std::runtime_error("invalid_scoped_copy_allocation");
         budget -= op.target.slice_pitch;
-        // Each launch binds exactly fourteen fresh compute user words.
-        pending.update(0x240, shader.user);
         const auto out = op.target.address + op.layer * op.target.slice_pitch;
         std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);
         journal.read_ordered_image(op.source.address, source);
