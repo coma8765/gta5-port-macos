@@ -203,6 +203,32 @@ bool overlaps(Address a, size_t asize, Address b, size_t bsize) {
     return a <= b ? b - a < asize : a - b < bsize;
 }
 
+auto reserve_frame(QueueCompletion& completions, const FrameCommands& frame) {
+    const auto& wait = frame.rendering_wait;
+    // The wait follows the flip packet and may name the ticket being reserved.
+    return completions.reserve(frame.flip.buffer, wait ? std::optional<uint32_t>{wait->index} : std::nullopt);
+}
+
+void write_effects(cpu::Engine& engine, const auto& resources, std::span<const RealtimeLabel> labels,
+                   std::stop_token cancel) {
+    // Deferred work may have waited on the renderer. Check the entire set
+    // again on the engine owner before making the first guest write.
+    for (const auto& resource : resources)
+        require(engine.gpu_writable(resource.address, resource.bytes.size()), "completion_resource_unwritable");
+    for (const auto& label : labels)
+        require(engine.gpu_writable(label.address, label.bytes), "completion_label_unwritable");
+    require(!cancel.stop_requested(), "cancelled");
+    const auto write = [&](Address address, std::span<const uint8_t> bytes) {
+        require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
+    };
+    for (const auto& resource : resources) write(resource.address, resource.bytes);
+    // Release labels publish the completed resource writes to the guest.
+    for (const auto& label : labels) {
+        const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(uint64_t)>>(label.value);
+        write(label.address, std::span(bytes).first(label.bytes));
+    }
+}
+
 bool apply(NSDictionary* document, const Path& completed, const Result& result, cpu::Engine& engine,
            std::string_view digest, std::string_view receipt_digest, std::stop_token cancel) {
     const auto& capture = *result.submission_for_file();
@@ -211,8 +237,6 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
     const auto& frame = *decoded.frame;
     const auto& registration = *result.submission_registration;
     const auto attachment = match_registered_attachment(frame, registration);
-    require(!frame.rendering_wait || frame.rendering_wait->index < registration.addresses.size(),
-            "invalid_live_rendering_wait");
     const auto flip = object(document[@"flip"]);
     require(number(document, @"version") == 1 && string(document, @"capture_sha256") == digest &&
             string(document, @"registration_sha256") == receipt_digest &&
@@ -312,15 +336,7 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
     }
     require(!cancel.stop_requested(), "cancelled");
     save_capture((completed.parent_path() / "verified.rgba").c_str(), pixels);
-    auto write = [&](Address address, std::span<const uint8_t> bytes) {
-        require(engine.memory().write(address, bytes) == cpu::CopyResult::ok,
-                "completion_guest_write_failed");
-    };
-    for (const auto& resource : writes) write(resource.address, resource.bytes);
-    for (const auto& label : expected.labels) {
-        const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(uint64_t)>>(label.value);
-        write(label.address, std::span(bytes).first(label.bytes));
-    }
+    write_effects(engine, writes, expected.labels, cancel);
     for (size_t i = 0; i < pixels.size(); i += 4)
         if (pixels[i] || pixels[i + 1] || pixels[i + 2]) return true;
     return false;
@@ -365,17 +381,7 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         require(decoded.frame->reset_state != no_frame_reset_packet ||
                 (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
                 "live_frame_initial_state_unverified");
-        auto& slot = slots.at(decoded.frame->flip.buffer);
-        require(slot.issued == slot.retired, "live_flip_slot_still_reserved");
-        const auto ticket = ++slot.issued;
-
-        // The driver captures the rendering wait after reserving the flip
-        // at its earlier packet offset. A wait for the current slot may
-        // name this ticket. The synchronous completion retires it before
-        // the modeled terminal wait can allow another submission.
-        const auto& wait = decoded.frame->rendering_wait;
-        require(!wait || wait->index < slots.size(), "invalid_live_rendering_wait");
-        const auto wait_ticket = wait ? slots.at(wait->index).issued : 0;
+        auto ticket = reserve_frame(completions, *decoded.frame);
         const auto frame = directory / std::to_string(capture.sequence);
         const auto bytes = encode_submission(capture);
         const auto receipt = progression_receipt(result, bytes);
@@ -399,14 +405,15 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         }
         const auto json = read_file(manifest, 1024 * 1024);
         NSData* data = [NSData dataWithBytes:json.data() length:json.size()];
-        const bool nonblack = apply(object([NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr]),
-                                    completed, result, engine, sha256(bytes), receipt_digest, cancel);
-        slot.retired = ticket;
-        require(!wait || slots.at(wait->index).retired >= wait_ticket, "live_rendering_wait_pending");
+        bool nonblack{};
+        completions.publish(ticket, [&] {
+            nonblack = apply(object([NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr]),
+                             completed, result, engine, sha256(bytes), receipt_digest, cancel);
+        });
         last_sequence = capture.sequence;
         std::ostringstream lifecycle;
-        lifecycle << R"({"slot":)" << decoded.frame->flip.buffer << R"(,"ticket":)" << ticket
-                  << R"(,"readback_retired":true,"presented":false,"render_wait_ticket":)" << wait_ticket
+        lifecycle << R"({"slot":)" << decoded.frame->flip.buffer << R"(,"ticket":)" << ticket.slot_ticket
+                  << R"(,"readback_retired":true,"presented":false,"render_wait_ticket":)" << ticket.wait_ticket
                   << "}\n";
         save(frame / "flip-lifecycle.json", lifecycle.str());
         save(frame / "accepted", nonblack ? "nonblack\n" : "black\n");
@@ -502,9 +509,6 @@ void validate_completion(const RealtimeCompletion& completed, const RealtimeSubm
 }
 
 struct RealtimeProgression::State {
-    struct Slot {
-        uint64_t issued{}, retired{};
-    };
     struct Work {
         std::shared_ptr<const Result> snapshot;
         DynamicFrameMetadata decoded;
@@ -526,7 +530,7 @@ struct RealtimeProgression::State {
     RealtimeRender render;
     RealtimeFrameObserver observe;
     std::optional<services::VideoBuffers::Registration> registration;
-    std::array<Slot, 2> slots{};
+    QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
     Word queue{}, last_sequence{};
     std::mutex mutex;
     std::condition_variable changed;
@@ -636,8 +640,6 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     require(decoded.decoded && decoded.frame, "realtime_submission_decode");
     const auto& frame = *decoded.frame;
     const auto& attachment = request->attachment = match_registered_attachment(frame, registered);
-    const auto& wait = frame.rendering_wait;
-    require(!wait || wait->index < s.slots.size(), "invalid_live_rendering_wait");
     const bool after_suspend = frame.reset_state == no_frame_reset_packet;
     require(!after_suspend || (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
             "live_frame_initial_state_unverified");
@@ -653,29 +655,15 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
             "realtime_flip_writer");
     validate_destinations(expected, submission, engine);
 
-    auto& slot = s.slots.at(frame.flip.buffer);
-    require(slot.issued == slot.retired, "live_flip_slot_still_reserved");
-    const auto slot_ticket = ++slot.issued;
-    const auto wait_ticket = wait ? s.slots.at(wait->index).issued : 0;
-    require(!wait || wait->index == frame.flip.buffer || s.slots.at(wait->index).retired >= wait_ticket,
-            "live_rendering_wait_pending");
-
+    auto ticket = reserve_frame(s.completions, frame);
     std::vector<cpu::GpuWriteRange> ranges;
     if (defer) {
         for (const auto& [address, resource] : expected.resources) ranges.push_back({address, resource.bytes});
-        for (const auto& label : expected.labels) {
-            cpu::GpuWriteRange range{label.address, label.bytes};
-            // Only the terminal RELEASE_MEM immediately before the registered
-            // rendering wait is a frame ticket. Scratch labels stay fenced.
-            if (wait && wait->handle == registered.handle && label.bytes == 8 &&
-                label.offset + 8 == wait->offset &&
-                !overlaps(label.address, 8, capture.commands.address, capture.commands.words.size() * sizeof(Word)))
-                range.virtual_ticket = label.value;
-            ranges.push_back(range);
-        }
+        // Even a full-width terminal label poll must join successful work.
+        for (const auto& label : expected.labels) ranges.push_back({label.address, label.bytes});
     }
     auto publish = [owner = state, request, &engine, expected = std::move(expected),
-                    start, slot_ticket, wait_ticket, cancel]() mutable {
+                    start, ticket, cancel]() mutable {
         const auto join = Clock::now();
 #ifdef PS5_ARM_OUTER_CLOCK
         OuterClock::Scope publication(OuterClock::publication, ns(join));
@@ -693,24 +681,14 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         const auto& submission = *work.submission;
         const auto& capture = submission.capture;
         const auto& frame = submission.frame;
-        auto& slot = s.slots.at(frame.flip.buffer);
         require(!cancel.stop_requested(), "cancelled");
         validate_completion(work.completion, submission, expected);
         require(!cancel.stop_requested(), "cancelled");
 
         const auto writes_start = Clock::now();
-        const auto write = [&](Address address, std::span<const uint8_t> bytes) {
-            require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
-        };
-        for (const auto& output : work.completion.resources)
-            write(output.address, output.bytes);
-        // Release labels publish the writes to the guest. The guest is still
-        // paused, so a failure at either stage prevents it from using the frame.
-        for (const auto& label : work.completion.labels) {
-            const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(uint64_t)>>(label.value);
-            write(label.address, std::span(bytes).first(label.bytes));
-        }
-        slot.retired = slot_ticket;
+        s.completions.publish(ticket, [&] {
+            write_effects(engine, work.completion.resources, work.completion.labels, cancel);
+        });
         s.last_sequence = capture.sequence;
         s.queue = capture.queue_id;
         const auto retired = Clock::now();
@@ -720,7 +698,8 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
                        capture.sequence, ns(start), ns(retired), work.renderer_us, completed.gpu_us,
                        us(retired - writes_start), completed.plan_us, completed.encode_us,
                        completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
-                       completed.gpu_complete_ns, slot_ticket, wait_ticket, completed.prefix_encode_us, completed.gpu_overlap_us,
+                       completed.gpu_complete_ns, ticket.slot_ticket, ticket.wait_ticket,
+                       completed.prefix_encode_us, completed.gpu_overlap_us,
                        completed.split, ns(join), completed.terminal_draws,
                        completed.inline_draws, completed.zero_draws, completed.display, work.prepare_us, completed.shader_wait_us,
                        completed.host_timing}, completed.rgba, submission.result);

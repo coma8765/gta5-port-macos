@@ -9,6 +9,10 @@ if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_T
 endif()
 
 if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
+    add_executable(queue_completion_test tests/runtime/queue_completion.cpp)
+    target_include_directories(queue_completion_test PRIVATE experiments/live)
+    add_test(NAME runtime.queue_completion COMMAND queue_completion_test)
+
     foreach(batch RANGE 1 18)
         add_executable(batch${batch}_test tests/services/batch${batch}.cpp)
         target_include_directories(batch${batch}_test PRIVATE experiments/live)

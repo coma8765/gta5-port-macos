@@ -17,7 +17,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
-        ScopedReadback& readback) {
+        ScopedReadback& readback, QueueCompletion& completions) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -57,12 +57,11 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     uint64_t target{};
     gpu::TiledSurface surface{};
     if (plan.handle) {
-        video.validate_surface(engine, mappings, plan.handle, plan.index);
+        target = video.validate_render_wait(engine, mappings, plan.handle, plan.index);
         const auto& group = *video.registration(plan.handle);
         const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
         width = attr[3];
         height = attr[4];
-        target = group.addresses[plan.index];
         const gpu::OfflineDisplay display{plan.handle, width, height, group.addresses, attr[1], attr[5], attr[8]};
         display.validate();
         surface = gpu::rgba_tiles(target, width, height);
@@ -137,10 +136,11 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     if (launch != dispatches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");
     const auto ticks = plan.handle ? counter() : 0;
-    journal.commit();
-    registers = pending;
+    video.complete_graphics(completions, plan, ticks, [&] {
+        journal.commit();
+        registers = pending;
+    });
     if (plan.handle) {
-        video.retire_validated_flip(plan.index, plan.argument, ticks);
         dump_scoped_flip(engine, video, plan.handle, plan.index, readback);
         if (varied) *varied = gpu::indexed_rgb_varies(linear);
     }

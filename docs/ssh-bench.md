@@ -149,17 +149,13 @@ flag selects lag 1. `--sync-gpu` selects lag 0 and disables the split.
 Explicit lag 1 conflicts with `--sync-gpu`. Duplicate lag settings are rejected.
 
 The worker renders an immutable snapshot. At submission N the previous
-submission has retired, with an empty slot at startup. Only an aligned,
-eight-byte guest load of the final release counter immediately before the
-registered rendering wait can see ticket N early. A subsequent full-width
-guest acknowledgement of the same word can advance too. At retirement,
-the engine restores the old counter, publishes completed writes and labels,
-then reapplies any newer acknowledgement before guest execution resumes.
-A virtual ticket
-means the guest can advance. It does not prove GPU success. If the worker
-fails, execution stops and speculative guest work cannot be rolled back.
+submission has retired, with an empty slot at startup. The live queue fences all
+guest destinations, including the terminal release counter. A poll joins
+the renderer before observing the counter. The engine owner validates
+completion and publishes resources before labels. A failed renderer
+cannot advance the slot or expose a speculative release value.
 
-Reads of pending GPU output, partial counter accesses, host copies, other stores,
+Reads of pending GPU output, host copies, overlapping stores,
 permission changes, the next submission and shutdown wait for completion.
 The menu decision, interactive stepping after the menu and the final frame
 also wait. Real readbacks and observations keep their original sequence

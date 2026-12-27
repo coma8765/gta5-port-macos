@@ -17,6 +17,14 @@ using release::ReleaseWrite;
 using release::publish_releases;
 using release::inline_release;
 
+inline void sample_release_times(std::span<ReleaseWrite> writes, const services::ScopedMap& mappings,
+                                 auto&& clock_ticks) {
+    const auto generation = mappings.generation();
+    for (auto& entry : writes)
+        if (entry.timestamp) entry.value = clock_ticks();
+    if (generation != mappings.generation()) throw std::runtime_error("stale_scoped_mapping");
+}
+
 inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMap& mappings,
                                       const gpu::SubmissionCapture& capture, auto&& clock_ticks,
                                       uint64_t descriptor, size_t first) {
@@ -63,8 +71,7 @@ inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMa
     }
     // Sample only after the entire buffer passes validation. No guest thread
     // runs during publication, so multiple releases to one label remain ordered.
-    for (auto& entry : writes)
-        if (entry.timestamp) entry.value = clock_ticks();
+    sample_release_times(writes, mappings, clock_ticks);
     scoped_detail::publish_releases(writes, [&](uint64_t address, const auto& data) {
         return memory.write(address, data);
     });

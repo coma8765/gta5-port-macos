@@ -119,6 +119,18 @@ int main() try {
     // Only the three external labels and one scratch dword may change.
     const auto capture = prepare(mixed());
     auto expected = snapshot();
+    // Replacing the mapping owner while sampling a release invalidates
+    // every staged label, including scratch writes in the command stream.
+    auto owners = mappings;
+    try {
+        execute_scoped_sync(*engine, owners, capture, [&] {
+            owners = services::ScopedMap{};
+            return tick;
+        }, descriptor);
+        throw std::logic_error("published stale release");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "stale_scoped_mapping" && snapshot() == expected);
+    }
     auto expect = [&](uint64_t address, auto value) {
         const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(value)>>(value);
         std::copy(bytes.begin(), bytes.end(), expected.begin() + (address - base));
@@ -166,6 +178,13 @@ int main() try {
     };
     const auto graphics = prepare(blank, blank.size());
     expected = snapshot();
+    try {
+        execute_scoped_sync(*engine, mappings, graphics, [&] { return tick + samples++; },
+                            descriptor, 1, [] { throw std::runtime_error("video_flip_event_limit"); });
+        throw std::logic_error("blank flip ignored event capacity");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "video_flip_event_limit" && !samples && snapshot() == expected);
+    }
     expect(labels, tick);
     expect(labels + 8, tick + 1);
     expect(labels + 16, payload);

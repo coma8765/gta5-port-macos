@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "queue_completion.hpp"
 #include "scoped_append.hpp"
 #include "services/scoped_map.hpp"
 #include "services/counter.hpp"
@@ -94,6 +95,15 @@ public:
         validate_surface(engine, mappings, handle, index);
         if (index == current_index) throw std::runtime_error("scoped_render_would_block");
         return registration(handle)->addresses[index];
+    }
+
+    // A completed segment can publish guest writes without presenting a surface.
+    // Scoped render waits precede the flip and check the previous scanout.
+    void complete_graphics(QueueCompletion& queue, const auto& frame, uint64_t ticks, auto&& write) {
+        auto ticket = frame.handle ? queue.reserve(frame.index) : queue.reserve();
+        queue.publish(ticket, write, [&](uint32_t index) noexcept {
+            retire_validated_flip(index, frame.argument, ticks);
+        });
     }
 
     void retire_validated_flip(uint32_t index, uint64_t argument, uint64_t ticks) noexcept {
