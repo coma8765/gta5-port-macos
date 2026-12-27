@@ -9,8 +9,8 @@ if len(sources) != 2:
 
 for index, source in enumerate(sources, 1):
     result = subprocess.run([live, source, "--execute-session", "--stop-after-first-submission",
-                             "--unicorn", "--extended-mappings", "--scoped-seconds", "900"],
-                            capture_output=True, text=True, timeout=1020)
+                             "--extended-mappings", "--scoped-seconds", "1800"],
+                            capture_output=True, text=True, timeout=1920)
     report = json.loads(result.stdout)
     assert result.returncode == 0 and report["reason"] == "submission_ready", (index, report["reason"])
     assert report["executed"] and report["service_count"] > 0

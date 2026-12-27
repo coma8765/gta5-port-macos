@@ -170,6 +170,8 @@ public:
         kernel.retire_thread(c.worker.fs);
         session.retire(thread);
         c.result = value;
+        if (c.joining_fs)
+            session.waits.notify_sleepers([&](uint64_t fs) { return fs == *c.joining_fs; });
         session.waits.wake();
     }
     uint32_t join(cpu::GuestMemory& memory, uint64_t self, uint64_t fs, uint64_t output) {

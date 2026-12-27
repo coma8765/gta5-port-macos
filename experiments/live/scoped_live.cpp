@@ -1459,7 +1459,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 // Both condition ABIs release the mutex before sleeping.
                 // Only timed pthread waits supply an absolute deadline.
                 session.waits.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
-            } else if (reason == "scoped_lock_wait" || reason == "scoped_join_wait") {
+            } else if (reason == "scoped_join_wait") {
+                session.waits.sleep_until_ready(event, progress.caller);
+            } else if (reason == "scoped_lock_wait") {
                 session.waits.park(event, progress.caller);
             } else throw;
             continue;

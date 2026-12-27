@@ -76,7 +76,7 @@ The scoped catalog additionally supplies 24 offline operations across Net, SSL, 
 Select the same session for a supported image or application directory.
 
 ```sh
-build/ps5_live "$SOURCE" --execute-session --unicorn --extended-mappings
+build/ps5_live "$SOURCE" --execute-session --extended-mappings --scoped-seconds 1800
 ctest --test-dir build -R '^runtime[.]session_launch$' --output-on-failure
 python3 -B tests/runtime/session_submissions.py build/ps5_live "$ANIMAL_WELL" "$PATHLESS"
 ```

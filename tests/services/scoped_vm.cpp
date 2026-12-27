@@ -149,6 +149,32 @@ int main() {
     for (size_t i = 0; i < ScopedVm::max_ranges; ++i)
         check(!second.reserve(memory, slot, page, 0, 0) && memory.word == base + i * page);
     check(second.reserve(memory, slot, page, 0, 0) == exhausted);
+
+    // Preserve the old 256-record prefix and count, then transfer only the
+    // extra live ranges. Round-trip a full table and reuse a high slot.
+    static_assert(ScopedVm::max_ranges > 256);
+    std::array<uint64_t, 2 * ScopedVm::max_ranges + 1> records{};
+    size_t cursor{};
+    auto save = [&](const auto& item) {
+        if constexpr (requires { item.start; }) {
+            records.at(cursor++) = item.start;
+            records.at(cursor++) = item.end;
+        } else records.at(cursor++) = item;
+    };
+    second.checkpoint(save);
+    check(cursor == records.size() && records[512] == ScopedVm::max_ranges);
+    ScopedVm restored;
+    cursor = 0;
+    auto load = [&](auto& item) {
+        if constexpr (requires { item.start; }) {
+            item.start = records.at(cursor++);
+            item.end = records.at(cursor++);
+        } else item = records.at(cursor++);
+    };
+    restored.checkpoint(load);
+    const auto last = base + (ScopedVm::max_ranges - 1) * page;
+    check(restored.contains(last, page) && !restored.munmap(last, page));
+    check(!restored.reserve(memory, slot, page, 0, 0) && memory.word == last);
     check(!second.munmap(base, page));
     memory.word = 0;
     check(!second.reserve(memory, slot, page, 0, 0) && memory.word == base);
