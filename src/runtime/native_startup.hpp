@@ -27,6 +27,7 @@ struct NativeProcess {
     NativePrefix environment;
     uint64_t entry_pc, init_return;
     NativeTls tls;
+    unsigned frame_bytes; // Stack consumed before a CRT call.
 };
 
 // Validate against the immutable image before mapping. DT_INIT is guest-owned.
@@ -37,7 +38,7 @@ NativeProcess verify_native_process(const loader::Plan&, std::span<const uint8_t
 NativePrefix verify_callback_prefix(const loader::Plan&, std::span<const uint8_t> file);
 
 struct AtexitPrefix {
-    uint64_t slot, callback, init_pc, first_return;
+    uint64_t slot, callback, init_pc, first_return, registration_return;
 };
 AtexitPrefix verify_atexit_prefix(const loader::Plan&, std::span<const uint8_t> file);
 

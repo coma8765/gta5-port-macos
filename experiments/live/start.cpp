@@ -328,6 +328,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     constexpr size_t continuing_stack_size = 1024 * 1024;
     const auto stack_size = progression ? continuing_stack_size : (initialize ? 64 : 2) * page;
     install_native_process(*engine, process, top, stack_size, callbacks, startup);
+    const auto crt_sp = startup.entry.rsp - process.frame_bytes;
     NativePrefix next{};
     if (registration) {
         const auto verified = verify_atexit_prefix(plan, file);
@@ -335,7 +336,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         require(startup.targets.at(exit_trap)->target == next.slot, "unexpected_atexit_slot");
         engine->write(exit_trap, services::atexit_stub);
         startup.atexit = AtexitSite{exit_trap, {{next.resume_pc, callbacks + 1},
-                                               {verified.init_pc, verified.callback}},
+                                               {verified.registration_return, verified.callback}},
                                     verified.init_pc};
         startup.atexit->guard = callbacks + 1;
     } else {
@@ -370,7 +371,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             startup.main_call->stack_begin = top - stack_size;
             // These service sites remain qualified by the image digest.
             const auto main_pc = startup.main_call->address;
-            const auto frame = startup.entry.rsp - 56;
+            const auto frame = crt_sp - 16;
             startup.main_call->zero_fills = {
                 {main_pc + 0x36, frame - 25092, 4},
                 {main_pc + 0x27c, frame - 48, 40},
@@ -1217,7 +1218,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->shader_upload = pixel_shader_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{
                                     image.bias, image.bias + storage.limit,
-                                    top - stack_size, startup.entry.rsp - 48, image_data,
+                                    top - stack_size, crt_sp - 8, image_data,
                                     allocator_site(image.bias, inner_frame - 88, services::Heap::capacity, malloc_slot),
                                     PlatformCall{Service::reallocate, user_trap + 110, image.bias + 0x192e3f,
                                                  inner_frame - 1992, 0, 0, 16384},
@@ -1251,7 +1252,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         report.texture_source_released = result.verified_releases == 1 &&
             engine->gpu_readable(texture_address, texture_size);
     if (enter_main) {
-        const auto frame = startup.entry.rsp - 56;
+        const auto frame = crt_sp - 16;
         const auto& regs = result.exit.state;
         const auto trap = startup.targets.find(result.exit.trap_pc);
         std::array<uint8_t, 40> params{}, expected{};
@@ -1304,7 +1305,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         const auto direct_boundary = [&] {
             const auto& init = *startup.dt_init;
             return result.return_pc && result.slot && regs.fs == startup.entry.fs &&
-                   regs.rsp >= startup.main_call->stack_begin && regs.rsp < startup.entry.rsp - 48 &&
+                   regs.rsp >= startup.main_call->stack_begin && regs.rsp < crt_sp - 8 &&
                    (regs.rsp & 15) == 8 && service_guard::direct_return(
                        *engine, init.text_begin, init.text_end, *result.return_pc, *result.slot);
         };
@@ -1553,7 +1554,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.reason == "dt_init_returned" && result.atexit_returns == 2 &&
             result.constructors_returned == startup.dt_init->targets.size() &&
             result.exit.state.rip == startup.dt_init->return_pc &&
-            result.exit.state.rsp == startup.entry.rsp - 40;
+            result.exit.state.rsp == crt_sp;
         if (report.verified) result.stage = "dt_init";
         return;
     }
@@ -1562,7 +1563,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             !result.callbacks_returned && result.reason == "before_dt_init" &&
             result.exit.reason == cpu::Reason::stopped &&
             result.exit.state.rip == startup.atexit->stop_pc &&
-            result.exit.state.rsp == startup.entry.rsp - 40 && result.exit.state.rax == 0;
+            result.exit.state.rsp == crt_sp && result.exit.state.rax == 0;
         if (report.verified) result.stage = "boundary";
         else if (result.reason == "before_dt_init") result.reason = "unexpected_boundary";
         return;
@@ -1572,7 +1573,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.reason == "unresolved_call" && result.exit.trap_pc == call->first &&
             result.exit.state.rip == call->first + 1 && result.return_pc == next.resume_pc &&
             result.target == call->second->symbol && result.exit.state.rdi == callbacks + 1 &&
-            result.exit.state.rsp == startup.entry.rsp - 48;
+            result.exit.state.rsp == crt_sp - 8;
         if (!report.verified && result.reason == "unresolved_call")
             result.reason = "unexpected_boundary";
         return;

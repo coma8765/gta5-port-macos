@@ -2700,6 +2700,15 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         const auto verified = verify_atexit_prefix(plan, bytes);
         require(verified.slot == prefix.slot + 8 && verified.callback == 0x802069 &&
                 verified.first_return == 0x802021 && verified.init_pc == 0x80202d, "wrong atexit prefix");
+        // A padded DT_INIT call has a different PC from the registration return.
+        auto padded = bytes;
+        padded[0x102d] = 0x90;
+        padded[0x102e] = 0xe8;
+        auto delta = std::bit_cast<std::array<uint8_t, 4>>(uint32_t(*main.module.init - 0x2033));
+        std::copy(delta.begin(), delta.end(), padded.begin() + 0x102f);
+        const auto aligned = verify_atexit_prefix(plan, padded);
+        require(aligned.registration_return == 0x80202d && aligned.init_pc == 0x80202e,
+                "lost registration return before aligned DT_INIT");
         // Entry starts at file offset 0x1000. Change one displacement at a time.
         auto bad = bytes;
         // Subtract from the full CALL displacement. The extended fixture
@@ -2721,7 +2730,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
             if (std::string_view(error.what()) != "native_callback_not_deferred") throw;
         }
         startup.atexit = AtexitSite{on_exit_pc, {{verified.first_return, callbacks + 1},
-                                                 {verified.init_pc, verified.callback}},
+                                                 {verified.registration_return, verified.callback}},
                                     verified.init_pc};
         // INT3, mov %r11d,%eax, ret
         engine->write(on_exit_pc, std::array<uint8_t, 5>{0xcc, 0x44, 0x89, 0xd8, 0xc3});
@@ -2741,6 +2750,17 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         require(startup.main_call->address == 0x802041 && startup.main_call->return_pc == 0x80203f,
                 "wrong main transfer");
         auto bad = bytes;
+        // Preserve argc/argv in R12/R13 and set up main in reverse order.
+        bad.at(0x1005) = 0x55;
+        bad.at(0x1007) = 0x54;
+        bad.at(0x100c) = 0x27;
+        bad.at(0x1012) = 0x6f;
+        constexpr uint8_t alternate[]{0x33, 0xd2, 0x49, 0x8b, 0xf5, 0x41, 0x8b, 0xfc};
+        std::copy(std::begin(alternate), std::end(alternate), bad.begin() + 0x1032);
+        const auto reordered = verify_main_call(plan, bad);
+        require(reordered.address == startup.main_call->address &&
+                reordered.return_pc == startup.main_call->return_pc, "wrong reordered main transfer");
+        bad = bytes;
         bad.at(0x1034) ^= 8; // Change the register supplying argc.
         reject(verify_main_call, plan, bad, "native_main_unverified");
         bad = bytes;
