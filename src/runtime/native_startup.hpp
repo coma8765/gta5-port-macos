@@ -86,7 +86,19 @@ struct PlatformCall {
     // Exact image-resident descriptor for a profiled update buffer.
     uint64_t image_descriptor{};
     StatePhase state_phase{StatePhase::none};
+    // Only ordered, main-thread imports may obtain a frame at dispatch.
+    // Worker hand-offs, continuations and register callbacks stay pinned.
+    bool observe_frame{};
 };
+
+inline PlatformCall ordered_import(Service service, uint64_t trap, uint64_t output,
+                                   uint64_t source = 0, uint64_t length = 0,
+                                   uint64_t options = 0, unsigned batch = 0) {
+    PlatformCall site{service, trap, 0, 0, output, source, length, options, batch};
+    site.observe_frame = true;
+    return site;
+}
+
 struct PostPixelSurfaceSyncSite {
     std::vector<PlatformCall> calls;
     uint64_t update_frame, update_return;
@@ -176,6 +188,7 @@ struct MainCall {
     SamplerProfile samplers{};
     PixelWriterSite inputs_writer{};
     NestedContext static_context{}, inputs_context{};
+    uint64_t stack_begin{};
 
     // The next selector reuses the same target without the sampler sync
     // used by earlier static draws. It has a distinct update return.

@@ -1,4 +1,5 @@
 #include "runtime/module_read.hpp"
+#include "runtime/direct_service_calls.hpp"
 #include "live.hpp"
 #include "live_reuse.hpp"
 #include "post_pixel.hpp"
@@ -111,18 +112,16 @@ bool reverb_boundary(cpu::Engine& engine, const Result& result, const loader::Bi
     const auto pc = result.exit.trap_pc;
     switch (through) {
     case Through::reverb_query:
-        return regs.rdi == services::Ngs2::reverb_buffer_size && services::malloc_binding(binding, allocation_trap) && result.return_pc == bias + 0x16c9d;
+        return regs.rdi == services::Ngs2::reverb_buffer_size && services::malloc_binding(binding, allocation_trap);
     case Through::reverb_allocate:
         return regs.rdi == 1 && regs.rsi == 8193 && !regs.rdx && regs.rcx == frame - 72 &&
-               regs.r8 == bias + 0x2272518 && services::ngs2_rack_create_binding(binding, pc) && result.return_pc == bias + 0x16cd8;
+               regs.r8 == bias + 0x2272518 && services::ngs2_rack_create_binding(binding, pc);
     case Through::reverb_create:
         return result.reverb_handle == 4 && regs.rdi == 4 && !regs.rsi && regs.rdx == bias + 0x2272520 &&
-               services::ngs2_voice_handle_binding(binding, pc) &&
-               result.return_pc == bias + 0x16d2c;
+               services::ngs2_voice_handle_binding(binding, pc);
     case Through::reverb_setup:
         return regs.rdi == frame - 864 && regs.rsi == bias + 0x226e438 && regs.rdx == 88 &&
-               services::memcpy_binding(binding, pc) &&
-               result.return_pc == bias + 0x18057;
+               services::memcpy_binding(binding, pc);
     case Through::parameter_copy: {
         std::array<uint8_t, 88> parameters{}, original{};
         std::array<uint8_t, 8> header{};
@@ -131,8 +130,7 @@ bool reverb_boundary(cpu::Engine& engine, const Result& result, const loader::Bi
                std::bit_cast<uint64_t>(header) == 0x2001000100000060ull &&
                engine.memory().read(regs.rsi + 8, parameters) == cpu::CopyResult::ok &&
                engine.memory().read(bias + 0x226e438, original) == cpu::CopyResult::ok && original == parameters &&
-               services::ngs2_voice_control_binding(binding, pc) &&
-               result.return_pc == bias + 0x1739d;
+               services::ngs2_voice_control_binding(binding, pc);
     }
     case Through::parameters: {
         std::array<uint8_t, 12> event{};
@@ -141,19 +139,18 @@ bool reverb_boundary(cpu::Engine& engine, const Result& result, const loader::Bi
                engine.memory().read(regs.rsi, event) == cpu::CopyResult::ok &&
                std::bit_cast<std::array<uint32_t, 3>>(event) == words &&
                binding.required.module == "libSceNgs2.prx" &&
-               result.target == "AbYvTOZ8Pts#G#H" && result.return_pc == bias + 0x17410;
+               result.target == "AbYvTOZ8Pts#G#H";
     }
     case Through::voice_run:
         return result.voice_playing && regs.rdi == frame - 688 && regs.rsi == bias + 0x21f4378 &&
-               regs.rdx == 184 && services::memcpy_binding(binding, pc) && result.return_pc == bias + 0x17478;
+               regs.rdx == 184 && services::memcpy_binding(binding, pc);
     case Through::reverb_voice: {
         std::array<uint8_t, 24> setup{};
         constexpr std::array<uint32_t, 6> words{24, 0x20010000, 2, 2, 0, 0};
         return result.reverb_handle == 4 && regs.rdi == 0x3000 && regs.rsi == frame - 800 &&
                engine.memory().read(regs.rsi, setup) == cpu::CopyResult::ok &&
                std::bit_cast<std::array<uint32_t, 6>>(setup) == words &&
-               services::ngs2_voice_control_binding(binding, pc) &&
-               result.return_pc == bias + 0x17335;
+               services::ngs2_voice_control_binding(binding, pc);
     }
     default: return false;
     }
@@ -379,6 +376,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         startup.dt_init = std::move(init);
         if (enter_main) {
             startup.main_call = verify_main_call(plan, file);
+            startup.main_call->stack_begin = top - stack_size;
             // These service sites remain qualified by the image digest.
             const auto main_pc = startup.main_call->address;
             const auto frame = startup.entry.rsp - 56;
@@ -425,83 +423,84 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     startup.main_call->user_service = UserServiceCall{
                         activate(Through::user_service), image.bias + 0x19ba2, sp};
                     auto& calls = startup.main_call->calls;
-                    if (pad) calls.push_back({Service::pad_init,
-                        activate(Through::pad_init), image.bias + 0x19bb5, sp, 0});
-                    if (initial) calls.push_back({Service::initial_user,
-                        activate(Through::initial_user), image.bias + 0x19bbe, sp,
-                        inner_frame - 16});
-                    if (opened) calls.push_back({Service::pad_open,
-                        activate(Through::pad_open), image.bias + 0x19be0, sp, 0});
-                    if (info) calls.push_back({Service::pad_info,
-                        activate(Through::pad_info), image.bias + 0x19c0e, sp,
-                        image.bias + 0x2d7420c});
-                    if (copy) calls.push_back({Service::copy,
-                        activate(Through::copy), image.bias + 0x119c,
-                        inner_frame + 8, image.bias + 0x2272600, inner_frame + 512, 152});
-                    const auto audio_sp = inner_frame - 752 - 8;
-                    if (module) calls.push_back({Service::sysmodule,
-                        activate(Through::sysmodule), image.bias + 0x169df, audio_sp, 0});
-                    if (query) calls.push_back({Service::ngs2_query,
-                        activate(Through::ngs2_query), image.bias + 0x169fa, audio_sp,
-                        inner_frame - 72});
-                    if (allocate) calls.push_back({Service::allocate,
-                        activate(Through::allocate), image.bias + 0x16a1b,
-                        audio_sp, 0, 0, services::Ngs2::system_buffer_size});
-                    if (create) calls.push_back({Service::ngs2_create,
-                        activate(Through::ngs2_create), image.bias + 0x16a4a,
-                        audio_sp, image.bias + 0x2272500, inner_frame - 72});
-                    if (sampler) calls.push_back({Service::rack_query,
-                        activate(Through::sampler_query), image.bias + 0x16a74,
-                        audio_sp, inner_frame - 72, services::Ngs2::sampler_id});
-                    if (sampler_alloc) calls.push_back({Service::allocate, allocation_trap, image.bias + 0x16a95,
-                        audio_sp, 0, 0, services::Ngs2::sampler_buffer_size});
-                    if (sampler_create) calls.push_back({Service::rack_create,
-                        activate(Through::sampler_create), image.bias + 0x16ad0,
-                        audio_sp, image.bias + 0x2272508, inner_frame - 72, services::Ngs2::sampler_id});
-                    if (mix) calls.push_back({Service::copy,
-                        activate(Through::copy), image.bias + 0x17268,
-                        audio_sp - 32, inner_frame - 272, image.bias + 0x21f42b0, 200});
-                    if (mix_query) calls.push_back({Service::rack_query,
-                        activate(Through::sampler_query), image.bias + 0x16b2b,
-                        audio_sp, inner_frame - 72, services::Ngs2::submixer_id, 0, inner_frame - 272});
-                    if (mix_alloc) calls.push_back({Service::allocate, allocation_trap, image.bias + 0x16b4c,
-                        audio_sp, 0, 0, services::Ngs2::submixer_buffer_size});
-                    if (mix_create) calls.push_back({Service::rack_create,
-                        activate(Through::sampler_create), image.bias + 0x16b8a,
-                        audio_sp, image.bias + 0x2272510, inner_frame - 72, services::Ngs2::submixer_id,
-                        inner_frame - 272});
-                    if (rack_info) calls.push_back({Service::rack_info,
-                        activate(Through::rack_info), image.bias + 0x16bba,
-                        audio_sp, inner_frame - 504, 0, 232});
+                    if (pad) calls.push_back(ordered_import(Service::pad_init, activate(Through::pad_init), 0));
+                    if (initial)
+                        calls.push_back(ordered_import(Service::initial_user, activate(Through::initial_user),
+                            inner_frame - 16));
+                    if (opened) calls.push_back(ordered_import(Service::pad_open, activate(Through::pad_open), 0));
+                    if (info)
+                        calls.push_back(ordered_import(Service::pad_info, activate(Through::pad_info),
+                            image.bias + 0x2d7420c));
+                    if (copy)
+                        calls.push_back(ordered_import(Service::copy, activate(Through::copy), image.bias + 0x2272600,
+                            inner_frame + 512, 152));
+                    if (module)
+                        calls.push_back(ordered_import(Service::sysmodule, activate(Through::sysmodule), 0));
+                    if (query)
+                        calls.push_back(ordered_import(Service::ngs2_query, activate(Through::ngs2_query),
+                            inner_frame - 72));
+                    if (allocate)
+                        calls.push_back(ordered_import(Service::allocate, activate(Through::allocate), 0, 0,
+                            services::Ngs2::system_buffer_size));
+                    if (create)
+                        calls.push_back(ordered_import(Service::ngs2_create, activate(Through::ngs2_create),
+                            image.bias + 0x2272500, inner_frame - 72));
+                    if (sampler)
+                        calls.push_back(ordered_import(Service::rack_query, activate(Through::sampler_query),
+                            inner_frame - 72, services::Ngs2::sampler_id));
+                    if (sampler_alloc)
+                        calls.push_back(ordered_import(Service::allocate, allocation_trap, 0, 0,
+                            services::Ngs2::sampler_buffer_size));
+                    if (sampler_create)
+                        calls.push_back(ordered_import(Service::rack_create, activate(Through::sampler_create),
+                            image.bias + 0x2272508, inner_frame - 72, services::Ngs2::sampler_id));
+                    if (mix)
+                        calls.push_back(ordered_import(Service::copy, activate(Through::copy), inner_frame - 272,
+                            image.bias + 0x21f42b0, 200));
+                    if (mix_query)
+                        calls.push_back(ordered_import(Service::rack_query, activate(Through::sampler_query),
+                            inner_frame - 72, services::Ngs2::submixer_id, 0, inner_frame - 272));
+                    if (mix_alloc)
+                        calls.push_back(ordered_import(Service::allocate, allocation_trap, 0, 0,
+                            services::Ngs2::submixer_buffer_size));
+                    if (mix_create)
+                        calls.push_back(ordered_import(Service::rack_create, activate(Through::sampler_create),
+                            image.bias + 0x2272510, inner_frame - 72, services::Ngs2::submixer_id,
+                            inner_frame - 272));
+                    if (rack_info)
+                        calls.push_back(ordered_import(Service::rack_info, activate(Through::rack_info),
+                            inner_frame - 504, 0, 232));
                     if (voice) {
                         const auto lookup = activate(Through::voice);
                         const auto setup = control ? activate(Through::control) : 0;
                         for (uint64_t i = 0; i < (voices ? 5 : 1); ++i) {
-                            calls.push_back({Service::voice_handle, lookup, image.bias + 0x16bff,
-                                             audio_sp, image.bias + 0x2272548 + 8 * i, i});
-                            if (control) calls.push_back({Service::voice_control, setup, image.bias + 0x172be,
-                                audio_sp - 64, inner_frame - 792, 0x2000 + i});
+                            calls.push_back(ordered_import(Service::voice_handle, lookup,
+                                image.bias + 0x2272548 + 8 * i, i));
+                            if (control)
+                                calls.push_back(ordered_import(Service::voice_control, setup, inner_frame - 792,
+                                    0x2000 + i));
                         }
-                        if (reverb) calls.push_back({Service::rack_query,
-                            activate(Through::sampler_query), image.bias + 0x16c7c,
-                            audio_sp, inner_frame - 72, services::Ngs2::reverb_id});
-                        if (reverb_alloc) calls.push_back({Service::allocate, allocation_trap, image.bias + 0x16c9d,
-                            audio_sp, 0, 0, services::Ngs2::reverb_buffer_size});
-                        if (reverb_create) calls.push_back({Service::rack_create,
-                            activate(Through::sampler_create), image.bias + 0x16cd8,
-                            audio_sp, image.bias + 0x2272518, inner_frame - 72, services::Ngs2::reverb_id});
-                        if (reverb_voice) calls.push_back({Service::voice_handle, lookup, image.bias + 0x16d2c,
-                            audio_sp, image.bias + 0x2272520, 0});
-                        if (setup_reverb) calls.push_back({Service::voice_control, setup, image.bias + 0x17335,
-                            audio_sp - 80, inner_frame - 800, 0x3000});
-                        if (param_copy) calls.push_back({Service::copy,
-                            activate(Through::copy), image.bias + 0x18057,
-                            audio_sp - 208, inner_frame - 864, image.bias + 0x226e438, 88});
-                        if (parameters) calls.push_back({Service::voice_control, setup, image.bias + 0x1739d,
-                            audio_sp - 144, inner_frame - 872, 0x3000});
-                        if (run) calls.push_back({Service::voice_run,
-                            activate(Through::voice_run), image.bias + 0x17410,
-                            audio_sp - 64, inner_frame - 792, 0x3000, 1});
+                        if (reverb)
+                            calls.push_back(ordered_import(Service::rack_query, activate(Through::sampler_query),
+                                inner_frame - 72, services::Ngs2::reverb_id));
+                        if (reverb_alloc)
+                            calls.push_back(ordered_import(Service::allocate, allocation_trap, 0, 0,
+                                services::Ngs2::reverb_buffer_size));
+                        if (reverb_create)
+                            calls.push_back(ordered_import(Service::rack_create, activate(Through::sampler_create),
+                                image.bias + 0x2272518, inner_frame - 72, services::Ngs2::reverb_id));
+                        if (reverb_voice)
+                            calls.push_back(ordered_import(Service::voice_handle, lookup, image.bias + 0x2272520, 0));
+                        if (setup_reverb)
+                            calls.push_back(ordered_import(Service::voice_control, setup, inner_frame - 800, 0x3000));
+                        if (param_copy)
+                            calls.push_back(ordered_import(Service::copy, activate(Through::copy), inner_frame - 864,
+                                image.bias + 0x226e438, 88));
+                        if (parameters)
+                            calls.push_back(ordered_import(Service::voice_control, setup, inner_frame - 872, 0x3000));
+                        if (run)
+                            calls.push_back(ordered_import(Service::voice_run, activate(Through::voice_run),
+                                inner_frame - 792, 0x3000, 1));
                         if (master) {
                             mastering.emplace(image.bias, inner_frame, activate);
                             for (const auto& step : mastering->steps)
@@ -1311,6 +1310,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.slot == trap->second->target && result.target == trap->second->symbol &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
+        const auto direct_boundary = [&] {
+            const auto& init = *startup.dt_init;
+            return result.return_pc && result.slot && regs.fs == startup.entry.fs &&
+                   regs.rsp >= startup.main_call->stack_begin && regs.rsp < startup.entry.rsp - 48 &&
+                   (regs.rsp & 15) == 8 && service_guard::direct_return(
+                       *engine, init.text_begin, init.text_end, *result.return_pc, *result.slot);
+        };
+        if (report.verified && through <= Through::outputs)
+            report.verified = direct_boundary();
         if (report.verified && intent) {
             // Main stores the returned status before calling sceVideoOutOpen.
             std::array<uint8_t, 4> status{};
@@ -1326,8 +1334,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             report.verified = engine->memory().read(bias + 0x2d74200, stored) == cpu::CopyResult::ok &&
                 result.video_out_handle == 1 && std::bit_cast<uint32_t>(stored) == *result.video_out_handle;
             // The Pad helper's local variables expire when it returns.
-            if (!info) report.verified = report.verified && regs.rsp == inner_frame - 48 - 8 &&
-                engine->memory().read(priority, value) == cpu::CopyResult::ok &&
+            if (!info) report.verified = report.verified && engine->memory().read(priority, value) == cpu::CopyResult::ok &&
                 std::bit_cast<uint32_t>(value) == 700 &&
                 engine->memory().read(inner_frame - 24, forwarded) == cpu::CopyResult::ok &&
                 std::bit_cast<uint64_t>(forwarded) == *result.video_out_handle;
@@ -1349,8 +1356,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             }
             if (copy) {
                 std::array<uint8_t, 152> source{}, destination{};
-                const auto extra_stack = run ? 32 : parameters ? 64 : param_copy ? 144 : setup_reverb ? 208 :
-                    reverb_voice ? 80 : voice && !control ? 64 : sampler_create && !mix ? 32 : 0;
                 if (through >= Through::resource_fill) {
                     // The temporary table is out of scope. Verify the twelve
                     // initialized callbacks in the persistent copy.
@@ -1363,7 +1368,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     for (size_t i = 0; i < offsets.size(); ++i)
                         report.verified = report.verified && entries[i] == bias + offsets[i];
                 } else {
-                    report.verified = report.verified && (master || regs.rsp == inner_frame - 752 - 8 - extra_stack) &&
+                    report.verified = report.verified &&
                         engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                         engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                         destination == source;
@@ -1410,14 +1415,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             report.verified = report.verified && mastering->verify(engine->memory(), result, through);
                             if (through > Through::outputs)
                                 report.verified = report.verified &&
-                                    verify_records(*engine, result, through, bias, inner_frame, malloc_slot);
+                                    verify_records(*engine, result, through, bias, inner_frame, malloc_slot, direct_boundary);
                         } else if (reverb) {
                             report.verified = report.verified && reverb_boundary(*engine, result, *trap->second,
                                 through, bias, inner_frame);
                         } else if (voices) {
                             report.verified = report.verified && regs.rdi == 8193 && !regs.rsi &&
                                 regs.rdx == inner_frame - 72 && services::ngs2_rack_query_binding(*trap->second, trap->first) &&
-                                result.target == "0eFLVCfWVds#G#H" && result.return_pc == bias + 0x16c7c;
+                                result.target == "0eFLVCfWVds#G#H";
                         } else if (voice && !control) {
                             std::array<uint8_t, 16> data{};
                             constexpr std::array<uint32_t, 4> words{16, 0x20000000, 2, 0};
@@ -1425,29 +1430,29 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 engine->memory().read(regs.rsi, data) == cpu::CopyResult::ok &&
                                 std::bit_cast<std::array<uint32_t, 4>>(data) == words &&
                                 trap->second->required.module == "libSceNgs2.prx" &&
-                                result.target == "uu94irFOGpA#G#H" && result.return_pc == bias + 0x172be;
+                                result.target == "uu94irFOGpA#G#H";
                         } else {
                             report.verified = report.verified && regs.rdi == 3 && regs.rsi == unsigned(control) &&
                                 regs.rdx == bias + 0x2272548 + 8 * unsigned(control) &&
                                 trap->second->required.module == "libSceNgs2.prx" &&
-                                result.target == "MwmHz8pAdAo#G#H" && result.return_pc == bias + 0x16bff;
+                                result.target == "MwmHz8pAdAo#G#H";
                         }
                     } else if (mix_create) {
                         report.verified = report.verified && result.submixer_handle == 3 && regs.rdi == 3 &&
                             regs.rsi == inner_frame - 504 && regs.rdx == 232 && trap->second->required.module == "libSceNgs2.prx" &&
-                            result.target == "M4LYATRhRUE#G#H" && result.return_pc == bias + 0x16bba;
+                            result.target == "M4LYATRhRUE#G#H";
                     } else if (mix_alloc) {
                         report.verified = report.verified && regs.rdi == 1 && regs.rsi == 8192 &&
                             regs.rdx == inner_frame - 272 && regs.rcx == inner_frame - 72 && regs.r8 == bias + 0x2272510 &&
                             services::ngs2_rack_create_binding(*trap->second, trap->first) &&
-                            result.target == "cLV4aiT9JpA#G#H" && result.return_pc == bias + 0x16b8a;
+                            result.target == "cLV4aiT9JpA#G#H";
                     } else if (mix_query) {
                         report.verified = report.verified && regs.rdi == size && services::malloc_binding(*trap->second, allocation_trap) &&
-                            result.target == "gQX+4GDQjpM#D#E" && result.return_pc == bias + 0x16b4c;
+                            result.target == "gQX+4GDQjpM#D#E";
                     } else {
                         report.verified = report.verified && regs.rdi == 8192 && regs.rsi == inner_frame - 272 &&
                             regs.rdx == inner_frame - 72 && services::ngs2_rack_query_binding(*trap->second, trap->first) &&
-                            result.target == "0eFLVCfWVds#G#H" && result.return_pc == bias + 0x16b2b;
+                            result.target == "0eFLVCfWVds#G#H";
                     }
                 } else if (sampler) {
                     constexpr auto size = services::Ngs2::sampler_buffer_size;
@@ -1467,15 +1472,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         report.verified = report.verified && result.sampler_handle == 2 && handle(bias + 0x2272508, 2) &&
                             regs.rdi == inner_frame - 272 && regs.rsi == bias + 0x21f42b0 && regs.rdx == 200 &&
                             services::memcpy_binding(*trap->second, trap->first) &&
-                            result.target == "Q3VBxCXhUHs#D#E" && result.return_pc == bias + 0x17268;
+                            result.target == "Q3VBxCXhUHs#D#E";
                     } else if (sampler_alloc) {
                         report.verified = report.verified && regs.rdi == 1 && regs.rsi == 4096 && !regs.rdx &&
                             regs.rcx == inner_frame - 72 && regs.r8 == bias + 0x2272508 &&
                             trap->second->required.module == "libSceNgs2.prx" &&
-                            result.target == "cLV4aiT9JpA#G#H" && result.return_pc == bias + 0x16ad0;
+                            result.target == "cLV4aiT9JpA#G#H";
                     } else {
                         report.verified = report.verified && regs.rdi == size && services::malloc_binding(*trap->second, allocation_trap) &&
-                            result.target == "gQX+4GDQjpM#D#E" && result.return_pc == bias + 0x16a95;
+                            result.target == "gQX+4GDQjpM#D#E";
                     }
                 } else if (allocate) {
                     std::array<uint8_t, 56> buffer{};
@@ -1490,11 +1495,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             engine->memory().read(bias + 0x2272500, handle) == cpu::CopyResult::ok &&
                             std::bit_cast<uint64_t>(handle) == 1 && word(inner_frame - 708, 0) &&
                             regs.rdi == 4096 && !regs.rsi && regs.rdx == inner_frame - 72 &&
-                            result.target == "0eFLVCfWVds#G#H" &&
-                            result.return_pc == bias + 0x16a74;
+                            result.target == "0eFLVCfWVds#G#H";
                     } else {
                         report.verified = report.verified && !regs.rdi && regs.rsi == inner_frame - 72 &&
-                            regs.rdx == bias + 0x2272500 && result.target == "koBbCMvOKWw#G#H" && result.return_pc == bias + 0x16a4a;
+                            regs.rdx == bias + 0x2272500 && result.target == "koBbCMvOKWw#G#H";
                     }
                 } else if (query) {
                     std::array<uint8_t, 56> buffer{};
@@ -1505,49 +1509,48 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         std::bit_cast<std::array<uint64_t, 7>>(buffer) == layout &&
                         trap->first == traps + 1 &&
                         services::libc_function_binding(*trap->second, traps + 1, "gQX+4GDQjpM") &&
-                        result.target == "gQX+4GDQjpM#D#E" && result.return_pc == bias + 0x16a1b;
+                        result.target == "gQX+4GDQjpM#D#E";
                 } else if (module) {
                     report.verified = report.verified && !regs.rdi && regs.rsi == inner_frame - 72 &&
                         trap->second->required.module == "libSceNgs2.prx" &&
-                        result.target == "pgFAiLR5qT4#G#H" && result.return_pc == bias + 0x169fa;
+                        result.target == "pgFAiLR5qT4#G#H";
                 } else {
                     report.verified = report.verified && regs.rdi == 11 && trap->second->required.module == "libSceSysmodule.prx" &&
-                        result.target == "g8cM39EUZ6o#I#J" && result.return_pc == bias + 0x169df;
+                        result.target == "g8cM39EUZ6o#I#J";
                 }
             } else if (info) {
-                report.verified = report.verified && regs.rsp == inner_frame + 8 &&
-                    regs.rdi == bias + 0x2272600 && regs.rsi == inner_frame + 512 && regs.rdx == 152 &&
+                report.verified = report.verified && regs.rdi == bias + 0x2272600 && regs.rsi == inner_frame + 512 && regs.rdx == 152 &&
                     trap->second->required.module == "libc.prx" &&
-                    result.target == "Q3VBxCXhUHs#D#E" && result.return_pc == bias + 0x119c;
+                    result.target == "Q3VBxCXhUHs#D#E";
             } else if (opened) {
                 report.verified = report.verified && regs.rdi == 1 && regs.rsi == bias + 0x2d7420c &&
                     trap->second->required.module == "libScePad.prx" &&
-                    result.target == "gjP9-KQzoUk#M#N" && result.return_pc == bias + 0x19c0e;
+                    result.target == "gjP9-KQzoUk#M#N";
             } else if (initial) {
                 report.verified = report.verified && regs.rdi == 1 && !regs.rsi && !regs.rdx && !regs.rcx &&
                     trap->second->required.module == "libScePad.prx" &&
-                    result.target == "xk0AcarP3V4#M#N" && result.return_pc == bias + 0x19be0;
+                    result.target == "xk0AcarP3V4#M#N";
             } else if (pad) {
                 report.verified = report.verified && !regs.rax && regs.rdi == inner_frame - 16 &&
                     trap->second->required.module == "libSceUserService.prx" &&
-                    result.target == "CdWp0oHWGr0#E#F" && result.return_pc == bias + 0x19bbe;
+                    result.target == "CdWp0oHWGr0#E#F";
             } else if (user) {
                 // The guest compares EAX, then calls scePadInit without changing it.
                 report.verified = report.verified && result.user_service_priority == 700 && !regs.rax &&
                     trap->second->required.module == "libScePad.prx" &&
-                    result.target == "hv1luiJrqQM#M#N" && result.return_pc == bias + 0x19bb5;
+                    result.target == "hv1luiJrqQM#M#N";
             } else {
                 report.verified = report.verified && regs.rdi == priority &&
                     trap->second->required.module == "libSceUserService.prx" &&
-                    result.target == "j3YMu1MVNNo#E#F" && result.return_pc == bias + 0x19ba2;
+                    result.target == "j3YMu1MVNNo#E#F";
             }
         } else if (report.verified && intent) {
             report.verified = trap->second->required.module == "libSceVideoOut.prx" &&
-                result.target == "Up36PTk687E#K#L" && result.return_pc == startup.main_call->address + 0x7e &&
+                result.target == "Up36PTk687E#K#L" &&
                 regs.rsp == frame - 25120 - 8 && regs.rdi == 255 && !regs.rsi && !regs.rdx && !regs.rcx;
         } else if (report.verified) {
             report.verified = regs.rsp == frame - 25120 - 8 && result.target == "m87BHxt-H60#L#M" &&
-                result.return_pc == startup.main_call->address + 0x54 && regs.rdi == frame - 48;
+                regs.rdi == frame - 48;
         }
         if (through != Through::launch && !report.verified &&
             (result.reason == "unresolved_call" || result.reason == "service_boundary"))

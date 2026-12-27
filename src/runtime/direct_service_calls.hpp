@@ -65,6 +65,21 @@ public:
 };
 
 namespace service_guard {
+// Validate an observed return at a diagnostic boundary without granting
+// execution. Deferred imports have an INT3 but no authorized RET stub.
+inline bool direct_return(cpu::Engine& engine, uint64_t begin, uint64_t end,
+                          uint64_t ret, uint64_t slot) {
+    std::array<uint8_t, 5> call{};
+    std::array<uint8_t, 6> jump{};
+    if (ret >= end || ret < call.size() || !agc_text_range(ret - call.size(), call.size(), begin, end))
+        return false;
+    engine.read(ret - call.size(), call);
+    const auto plt = agc_relative_target(ret - call.size(), call);
+    if (call[0] != 0xe8 || !plt || !agc_text_range(*plt, jump.size(), begin, end)) return false;
+    engine.read(*plt, jump);
+    return jump[0] == 0xff && jump[1] == 0x25 && agc_relative_target(*plt, jump) == slot;
+}
+
 template<class Memory>
 uint64_t stack_word(Memory& memory, uint64_t address) {
     std::array<uint8_t, 8> bytes{};

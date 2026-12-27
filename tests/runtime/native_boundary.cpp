@@ -2955,6 +2955,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         main.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
     }
     if (scalar) scalar_allocations(*engine, *startup.main_call, mode);
+    if (mode == Mode::pad || mode == Mode::wrong_user_output || mode == Mode::pad_budget) {
+        // The ordinary linked CALL/PLT path should validate the frame itself.
+        // Wrong arguments and budget stops must retain their original behavior.
+        startup.main_call->stack_begin = 0x7ffee000;
+        for (auto& call : startup.main_call->calls)
+            call = ordered_import(call.service, call.trap_pc, call.output, call.source, call.length, call.options);
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));

@@ -2853,7 +2853,32 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             pending_boundary = true;
         }
-        const auto& call = next ? *next : *site++;
+        const auto& expected = next ? *next : *site++;
+        // Resolve the frame only for a preselected import on the original
+        // thread. Neither the return PC nor guest arguments select a handler.
+        // Let the ordinary handler consume this same service event and check
+        // the CALL, PLT, live slot, stub, typed arguments and eventual RET.
+        std::optional<PlatformCall> observed;
+        if (expected.observe_frame) {
+            if (next || expected.rsp || expected.return_pc || !main.stack_begin ||
+                expected.service == Service::callback_allocate || stopped(main.return_pc))
+                throw std::runtime_error("invalid_platform_call");
+            const auto& before = event.exit.state;
+            if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != expected.trap_pc)
+                return event;
+            if (event.thread != main_thread || before.fs != caller.fs ||
+                before.rsp < main.stack_begin || before.rsp >= regs.rsp || (before.rsp & 15) != 8)
+                throw std::runtime_error("invalid_platform_call");
+            observed = expected;
+            observed->rsp = before.rsp;
+            observed->return_pc = stack_word(engine, before.rsp);
+            if (observed->service == Service::fill &&
+                !service_guard::slot_and_stub(engine.memory(), startup.targets.at(observed->trap_pc)->target,
+                                              observed->trap_pc))
+                throw std::runtime_error("invalid_platform_call");
+            pending_boundary = true;
+        }
+        const auto& call = observed ? *observed : expected;
         if (successor && successor->phase == StreamTopology::Phase::rebind && !compute_rebind) return event;
         const bool cycle_fill = cycle_compute && call.service == Service::fill && compute_next == Service::sh_upload &&
                                 cycle_compute->allow_fill(call);
