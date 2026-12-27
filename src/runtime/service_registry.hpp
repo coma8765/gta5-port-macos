@@ -2,6 +2,7 @@
 #include "runtime/audio_provider.hpp"
 #include "services/allocation.hpp"
 #include "services/thread_identity.hpp"
+#include "runtime/kernel_wait.hpp"
 #include "services/compare.hpp"
 #include "services/guest_files.hpp"
 #include "services/counter.hpp"
@@ -26,6 +27,8 @@ class ServiceRegistry {
 
     services::GuestFiles* files;
     std::map<uint64_t, std::string_view> file_handlers;
+    // A wait is an ordering boundary even when it completes immediately.
+    std::map<uint64_t, KernelWait> wait_handlers;
 
     enum class Op { allocation, thread_id, seed, next, copy, compare, wide_copy, wide_format, ticks,
                     frequency, hide, status, initialize, size };
@@ -62,10 +65,15 @@ public:
                 if (auto call = AudioCall::resolve(*binding, pc)) audio_calls.emplace(pc, call);
                 continue;
             }
-            if (files && pc && pc != UINT64_MAX && binding->required.module) {
+            if (pc && pc != UINT64_MAX && binding->required.module) {
                 const auto nid = std::string_view(binding->symbol).substr(0, 11);
                 const auto& module = *binding->required.module;
-                if (services::file_import(module, nid) && services::resolved_function_binding(*binding, pc, module, nid))
+                if (module == "libkernel.prx") {
+                    if (auto op = kernel_wait_operation(nid); op &&
+                        services::resolved_function_binding(*binding, pc, module, nid))
+                        wait_handlers.emplace(pc, *op);
+                }
+                if (files && services::file_import(module, nid) && services::resolved_function_binding(*binding, pc, module, nid))
                     file_handlers.emplace(pc, nid);
             }
             if (auto handler = resolve(*binding, pc)) handlers.emplace(pc, *handler);
@@ -101,6 +109,12 @@ public:
         const auto it = file_handlers.find(pc);
         if (it == file_handlers.end()) throw std::runtime_error("unknown_service_handler");
         return files->dispatch(it->second, memory, r, temporary);
+    }
+
+    std::optional<KernelWait> wait(uint64_t pc) const {
+        const auto it = wait_handlers.find(pc);
+        if (it == wait_handlers.end()) return {};
+        return it->second;
     }
 
     bool contains(uint64_t pc) const { return handlers.contains(pc); }

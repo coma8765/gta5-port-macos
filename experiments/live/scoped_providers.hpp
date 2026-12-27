@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/kernel_wait.hpp"
 #include "scoped_fallback.hpp"
 #include "scoped_extensions.hpp"
 #include "scoped_batches.hpp"
@@ -47,6 +48,8 @@
 #include "services/scalar_math.hpp"
 
 namespace ps5::runtime::live_profile {
+using runtime::scoped_usleep_nid;
+using runtime::scoped_posix_usleep_nid;
 // Additional object and trampoline storage owned by the session.
 inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
@@ -82,9 +85,6 @@ inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
     "Jmi+9w9u0E4", "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
 };
 
-inline constexpr std::string_view scoped_usleep_nid = "1jfXLRVzisc";
-
-inline constexpr std::string_view scoped_posix_usleep_nid = "QcteRwbsnV0";
 inline constexpr std::string_view scoped_kernel_join_nid = "onNY9Byn-W8";
 inline constexpr std::string_view scoped_kernel_exit_nid = "3kg7rT0NQIs";
 

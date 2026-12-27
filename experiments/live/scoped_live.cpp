@@ -1215,10 +1215,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     const auto us = ((period - phase) * 1000000 + scale - 1) / scale;
                     if (session.waits.delay(event, progress.caller, uint32_t(us))) continue;
                 }
-            } else if (b.required.module == "libkernel.prx" &&
-                       (nid == scoped_usleep_nid || nid == scoped_posix_usleep_nid)) {
-                if (session.waits.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
-                value = 0;
+            } else if (const auto operation = registry.wait(pc)) {
+                const bool fallback = pc >= fallback_base && pc < fallback_end;
+                if (fallback) checked_fallback_offer(pc, b);
+                const auto result = kernel_wait(session.waits, queues, engine.memory(), *operation, event, progress.caller);
+                if (!result) continue;
+                value = *result;
+                if (fallback) {
+                    session.waits.notify_queues(queues);
+                    ++progress.fallback_calls;
+                }
             } else if (b.required.module == "libkernel.prx" &&
                        std::ranges::count(services::scoped_event_flag_nids, nid)) {
                 auto result = flags.try_dispatch(nid, engine.memory(), regs, regs.fs);
@@ -1286,15 +1292,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 } else if (nid == scoped_setjmp_nid) {
                     checked_fallback_offer(pc, b);
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
-                } else if (nid == services::scoped_equeue_nids.back()) {
-                    checked_fallback_offer(pc, b);
-                    const auto result = queues.try_wait(engine.memory(), regs);
-                    if (!result) {
-                        if (regs.r8) session.waits.sleep_until_ready(event, progress.caller, queues.deadline(regs.fs));
-                        else session.waits.sleep_on_queue(event, progress.caller);
-                        continue;
-                    }
-                    value = *result;
                 } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &registry, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
                 // Both AMPR completions and user events originate in the fallback providers.
                 session.waits.notify_queues(queues);
@@ -1350,9 +1347,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     session.waits.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
-            } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
+            } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid)) {
                 value = cxx.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
+                if (!value && (nid == services::scoped_cxx_sync_nids[0] || nid == services::scoped_cxx_sync_nids[4]))
+                    session.waits.notify_sleepers([&](uint64_t fs) { return cxx.condition_signalled(fs); });
+            } else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
                      regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx)) {
                 progress.fill_bytes = regs.rdx;
                 check(vm.contains(regs.rdi, regs.rdx), "cross_reservation_fill");
@@ -1417,13 +1416,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else throw std::runtime_error("unsupported_scoped_service");
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
-            if (reason == "scoped_cond_release") session.waits.wake();
-            else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait") throw;
-            if (reason == "scoped_cond_release" &&
-                (services::scoped_posix::operation(nid) == services::scoped_posix::cond_wait ||
-                 nid == services::scoped_posix::cond_timedwait || nid == "BmMjYxmew1w"))
+            if (reason == "scoped_cond_release") {
+                session.waits.wake();
+                // Both condition ABIs release the mutex before sleeping.
+                // Only timed pthread waits supply an absolute deadline.
                 session.waits.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
-            else session.waits.park(event, progress.caller);
+            } else if (reason == "scoped_lock_wait" || reason == "scoped_join_wait") {
+                session.waits.park(event, progress.caller);
+            } else throw;
             continue;
         }
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&

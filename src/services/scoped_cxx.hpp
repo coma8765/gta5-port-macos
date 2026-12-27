@@ -105,6 +105,8 @@ public:
         return pending;
     }
 
+    bool condition_signalled(uint64_t fs) const { return sync.condition_signalled(fs); }
+
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         if (nid == "bzQExy189ZI") {
             if (begin_initializer(memory)) throw std::runtime_error("scoped_heap_initializer_required");

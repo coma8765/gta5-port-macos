@@ -64,6 +64,22 @@ public:
 
     bool delay(const Event&, uint64_t caller, uint32_t micros);
     Event next(std::span<const Trap>);
+    uint32_t serialized_wait(const Event& event, uint64_t caller, auto&& attempt) {
+        // Directed handoffs keep the parent suspended. Only the current
+        // import may resume here, never dispatch another guest recursively.
+        const auto active = runnable_threads();
+        if (active.size() != 1 || active.front() != event.thread || retries || !timers.empty() || saved_caller)
+            throw std::runtime_error("invalid_serialized_wait");
+        if (auto result = attempt()) return *result;
+        const auto resumed = next({});
+        validate(caller);
+        if (resumed.thread != event.thread || resumed.exit.trap_pc != event.exit.trap_pc)
+            throw std::runtime_error("changed_serialized_wait");
+        auto result = attempt();
+        saved_caller.reset();
+        if (!result) throw std::runtime_error("incomplete_serialized_wait");
+        return *result;
+    }
     void park(const Event&, uint64_t caller);
     void sleep_until_ready(const Event&, uint64_t caller, std::optional<Clock::time_point> deadline = {});
     void sleep_on_queue(const Event&, uint64_t caller);

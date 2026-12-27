@@ -81,6 +81,7 @@ int main() {
         park(id, "scoped_cond_release");
     }
     check(!call(lock, 1, mutex) && !call(signal, 1, cond));
+    check(sync.condition_signalled(2) && !sync.condition_signalled(3) && !sync.condition_signalled(4));
     park(2, "scoped_lock_wait"); // signalled, mutex still held
     check(!call(unlock, 1, mutex));
     park(3, "scoped_lock_wait");
@@ -90,6 +91,7 @@ int main() {
     m.words[1] = saved;
     check(!call(wait, 2, cond, mutex) && call(lock, 2, mutex) == 3);
     check(!call(broadcast, 2, cond) && !call(unlock, 2, mutex));
+    check(!sync.condition_signalled(2) && sync.condition_signalled(3) && sync.condition_signalled(4));
     check(!call(wait, 3, cond, mutex));
     park(4, "scoped_lock_wait");
     check(!call(unlock, 3, mutex) && !call(wait, 4, cond, mutex) && !call(unlock, 4, mutex));

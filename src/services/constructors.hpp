@@ -26,10 +26,10 @@ inline bool mutex_unlock_binding(const loader::Binding& binding, uint64_t trap) 
 // One registry per session. Registration does not execute a destructor.
 class ConstructorServices {
     std::vector<CxxExit> destructors;
-    CxxSync<CxxScheduling::serialized> sync;
+    ScopedCxxSync sync;
 public:
     void destroy_mutex(cpu::GuestMemory&, uint64_t address);
-    uint32_t mutex(cpu::GuestMemory&, unsigned thread, uint64_t address, bool unlock);
+    uint32_t mutex(cpu::GuestMemory&, uint64_t fs, uint64_t address, bool unlock);
     // The caller checks the guest call frame and executable callback range.
     void invoke(cpu::Engine&, unsigned thread, const loader::Binding&,
                 const cpu::Registers&, uint64_t trap);

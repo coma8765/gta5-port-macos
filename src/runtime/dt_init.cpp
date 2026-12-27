@@ -9,6 +9,7 @@
 #include "runtime/session.hpp"
 #include "services/static_guard.hpp"
 #include "runtime/service_registry.hpp"
+#include "runtime/kernel_wait.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
 #include "runtime/agc_draw_auto.hpp"
@@ -988,6 +989,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (registry.has_file(pc)) return registry.invoke_file(pc, engine.memory(), args);
                     if (!startup.reuse_call || !main.continuation)
                         throw std::runtime_error("missing_live_provider");
+                    if (auto operation = registry.wait(pc)) {
+                        if (!startup.live_queues) throw std::runtime_error("missing_live_provider");
+                        return waits.serialized_wait(event, ret, [&] {
+                            return kernel_wait(waits, *startup.live_queues, engine.memory(), *operation, event, ret);
+                        });
+                    }
                     return startup.reuse_call(import.operation, engine, args, main.continuation->stack_begin,
                                               main.continuation->stack_end, video_out.lookup(uint32_t(args.rsi)) != nullptr);
                 }
@@ -1635,7 +1642,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 const auto started = std::chrono::steady_clock::now();
                 if (draw_timeline) draw_timeline->submit();
-                submitted_counter = counter.read(started);
+                submitted_counter = counter.read(services::GuestClock::steady_at(started));
                 profile.frame(returned_dcbs + 1);
 #ifdef PS5_ARM_SERVICE_PROBE
                 service_probe.frame(returned_dcbs + 1);
@@ -4107,7 +4114,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool unlock = call.service == Service::mutex_unlock;
             if (!run(unlock ? services::mutex_unlock_binding : services::mutex_lock_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
-                return constructor_services.mutex(engine.memory(), event.thread, args.rdi, unlock);
+                return constructor_services.mutex(engine.memory(), args.fs, args.rdi, unlock);
             })) return event;
             break;
         }

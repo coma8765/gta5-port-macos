@@ -126,7 +126,7 @@ void run(uint32_t base, uint32_t tls, Mode mode) {
             session.worker_call("5Lf51jvohTQ", slot);
             throw std::runtime_error("unowned mutex accepted");
         } catch (const std::runtime_error& e) {
-            require(std::string_view(e.what()) == "invalid_mutex_handle", "wrong destroy failure");
+            require(std::string_view(e.what()) == "invalid_scoped_mutex", "wrong destroy failure");
         }
         auto invalid = wait;
         invalid.exit.state.rdi = 0;

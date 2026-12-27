@@ -100,6 +100,10 @@ struct Session {
                 result[b.value] = &bindings.emplace(b.value, b).first->second;
             }
         }
+        for (auto nid : {runtime::scoped_usleep_nid, services::scoped_equeue_nids.back()}) {
+            auto b = binding(nid, scoped);
+            result[b.value] = &bindings.emplace(b.value, b).first->second;
+        }
         for (const auto& query : services::agc_sizes) {
             auto b = binding(query.nid, scoped);
             result[b.value] = &bindings.emplace(b.value, b).first->second;
@@ -249,6 +253,11 @@ int main() {
         const auto create = binding(ngs2_create_nid, session->scoped).value;
         const auto render = binding(ngs2_system_render_nid, session->scoped).value;
         auto& registry = session->registry;
+        const auto sleep = binding(runtime::scoped_usleep_nid, session->scoped).value;
+        const auto queue = binding(scoped_equeue_nids.back(), session->scoped).value;
+        check(!registry.contains(sleep) && !registry.contains(queue) &&
+              registry.wait(sleep) == runtime::KernelWait::sleep &&
+              registry.wait(queue) == runtime::KernelWait::queue, "ordered kernel waits");
         check(!registry.contains(query) && !registry.contains(render) &&
               registry.audio(query) && registry.audio(query)->continuation() &&
               registry.audio(create) && !registry.audio(create)->continuation() &&
@@ -265,7 +274,7 @@ int main() {
         struct Site { uint64_t trap_pc; };
         const auto clock = binding(counter_nid, session->scoped).value;
         const auto hide = binding(hide_splash_nid, session->scoped).value;
-        std::array sites{Site{hide}, Site{clock}, Site{0}, Site{clock}};
+        std::array sites{Site{hide}, Site{clock}, Site{sleep}, Site{clock}};
         check(session->registry.select(sites.begin(), sites.end(), clock) &&
               sites.front().trap_pc == clock && sites[1].trap_pc == hide &&
               !session->registry.select(sites.begin() + 1, sites.end(), clock),
