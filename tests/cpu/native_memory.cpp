@@ -20,9 +20,22 @@ void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+// Compare both caches against each explicit pointer or refusal below.
+struct Window {
+    FexMemory::Window reference;
+    template<bool Write>
+    uint8_t* access(FexMemory& owner, uint64_t addr, unsigned width) {
+        auto* p = reference.access<Write>(owner, addr, width);
+#ifdef PS5_ARM_NATIVE_EXTENTS
+        check(owner.native_extent<Write>(addr, width) == p, "owner extent differs from window");
+#endif
+        return p;
+    }
+};
+
 void boundaries() {
     FexMemory m;
-    FexMemory::Window w;
+    Window w;
     auto* ram = m.map(base, 2 * page, 6);
     auto* adjacent = m.map(base + 2 * page, page, 6);
     check(!w.access<false>(m, base, 0), "empty");
@@ -50,7 +63,7 @@ void boundaries() {
 
 void revocation() {
     FexMemory m;
-    FexMemory::Window a, b;
+    Window a, b;
     auto* bytes = m.map(base, 4 * page, 6);
     auto epoch = m.text_epoch();
     check(a.access<true>(m, base, 4) == bytes, "initial write");
@@ -86,6 +99,41 @@ void revocation() {
     engine.emplace();
     check(!a.access<true>(*engine, base, 1), "owner replacement");
 }
+
+#ifdef PS5_ARM_NATIVE_EXTENTS
+void extent_limits() {
+    FexMemory memory;
+    constexpr uint64_t high = uint64_t{1} << 63, other = 128 * page;
+    auto* ram = memory.map(0, 3 * page, 6);
+    auto* ro = memory.map(other, page, 4);
+    memory.map(high, page, 6);
+    auto read = [&](uint64_t a, unsigned n) { return memory.native_extent<false>(a, n); };
+    auto write = [&](uint64_t a, unsigned n) { return memory.native_extent<true>(a, n); };
+    check(!read(0, 0) && !write(0, UINT32_MAX), "empty slot");
+    check(write(0, 1) == ram && read(0, 3 * page) == ram, "zero-based full grant");
+    check(!read(0, UINT32_MAX) && !write(0, 0) && !read(high, 1) && !write(UINT64_MAX, 1),
+          "signed limit");
+    check(read(other, 1) == ro && !write(other, 1) && write(0, 1) == ram,
+          "read-only collision and replacement");
+    check(read(other, 1) == ro && !write(0, UINT32_MAX), "denied write limit");
+    check(write(page, 1) == ram + page, "before split");
+    *ram = 11;
+    ram[page] = 22;
+    ram[2 * page] = 33;
+    struct DetachFailed {};
+    try {
+        memory.unmap_data(page, page, [] { throw DetachFailed{}; });
+        check(false, "detach unexpectedly succeeded");
+    } catch (const DetachFailed&) {}
+    check(read(page, 1) == ram + page && ram[page] == 22, "rejected detach");
+    check(write(page - 1, 2) == ram + page - 1, "warm crossing");
+    memory.unmap_data(page, page, [] {});
+    check(!write(page, 1) && !read(page - 1, 2) && !write(page - 1, 2), "split hole");
+    auto* fresh = memory.map(page, page, 6);
+    check(write(page, 1) == fresh && !*fresh && *ram == 11 && ram[2 * page] == 33, "new backing");
+    check(!read(page - 1, 2) && !write(2 * page - 1, 2), "joined split allocation");
+}
+#endif
 
 void indexed_windows() {
     FexMemory m;
@@ -129,6 +177,10 @@ void differential() {
         check(read == m.ordinary_read(addr, width), "read differs from checked memory");
         auto* write = w.access<true>(m, addr, width);
         check(write == m.lookup(addr, width, 6), "write differs from checked memory");
+#ifdef PS5_ARM_NATIVE_EXTENTS
+        check(m.native_extent<false>(addr, width) == read, "extent read");
+        check(m.native_extent<true>(addr, width) == write, "extent write");
+#endif
         if (write) {
             std::memset(write, 0xab, width);
             check(raw[addr - base + width - 1] == 0xab, "last byte");
@@ -236,6 +288,9 @@ void measure_index(const char* label, unsigned stride) {
 int main(int argc, char** argv) {
     boundaries();
     revocation();
+#ifdef PS5_ARM_NATIVE_EXTENTS
+    extent_limits();
+#endif
     differential();
     indexed_windows();
     if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {

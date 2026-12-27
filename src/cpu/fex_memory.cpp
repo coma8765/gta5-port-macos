@@ -41,6 +41,22 @@ uint8_t* FexMemory::Window::refill(FexMemory& memory, uint64_t address,
     return p;
 }
 
+#ifdef PS5_ARM_NATIVE_EXTENTS
+uint8_t* FexMemory::refill_extent(Extent& slot, uint64_t address, unsigned width, bool write) {
+    // Derive both limits from exactly the same proof as a normal window.
+    // A miss, including a failed write upgrade, leaves the old grant intact.
+    Window window;
+    auto* p = write ? window.access<true>(*this, address, width)
+                    : window.access<false>(*this, address, width);
+    if (p) {
+        const auto end = static_cast<int64_t>(window.start + window.size);
+        slot = {static_cast<int64_t>(window.start), end,
+                window.grant == data_epoch ? end : 0, window.host};
+    }
+    return p;
+}
+#endif
+
 FexMemory::Allocation::Allocation(uint64_t size, unsigned elf)
     : flags(size / page, static_cast<uint8_t>(elf)) {
     // macOS may round this up to 16 KiB. Only the requested 4 KiB guest
@@ -82,7 +98,8 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
         throw std::logic_error("invalid_mapping_rollback");
     tlb.fill({});
     cache.fill(nullptr);
-    data_epoch = code_epoch = next_epoch();
+    revoke_data();
+    code_epoch = data_epoch;
     live_bytes -= size;
     regions.erase(it);
 }
@@ -115,7 +132,8 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
     // No allocations or fallible state changes after successful detachment.
     tlb.fill({});
     cache.fill(nullptr);
-    data_epoch = code_epoch = next_epoch();
+    revoke_data();
+    code_epoch = data_epoch;
     for (auto it = first; it != last; ++it) {
         auto& r = it->second;
         if (r.owner.use_count() == 1) continue; // The erase below returns the entire reservation.
@@ -144,7 +162,8 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
         // storage needs no invalidation, but permissions are in the tag.
         if (commit) {
             tlb.fill({});
-            data_epoch = code_epoch = next_epoch();
+            revoke_data();
+            code_epoch = data_epoch;
         }
         auto pos = address;
         for (auto it = first; pos < end; ++it) {
@@ -178,7 +197,7 @@ void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
     // A single cached tag grants access to the entire guest page. Evict
     // even partial overlaps, including an outstanding virtual ticket.
     gpu_ranges.assign(ranges.begin(), ranges.end());
-    data_epoch = next_epoch();
+    revoke_data();
     for (auto& entry : tlb)
         if (entry.tag && gpu_page(entry.tag)) entry = {};
 }

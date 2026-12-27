@@ -41,9 +41,16 @@ int main() {
     auto& s = dispatcher.memory_stats;
     check(run() == 1 && !memory.native_stats && s.charges == 1);
     check(s.direct_hits == 1 && s.direct_misses == 1 && s.stack_hits == 1 && s.stack_misses == 2);
+#ifdef PS5_ARM_NATIVE_EXTENTS
+    // Stack probes use the dispatcher cache. The first ordinary read
+    // fills the owner's independent slot and the crossing read reuses it.
+    check(s.stack_window_hits == 1 && s.window_hits == 2 && s.window_misses == 2 && !s.window_failures);
+    check(s.fills == 4 && s.region_searches == 3);
+#else
     check(s.stack_window_hits == 1 && s.window_hits == 3 && s.window_misses == 1 && !s.window_failures);
-    check(s.ordinary4 == 2 && s.ordinary8 == 1 && s.ordinary_fills == 2 && s.ordinary_failures == 1);
     check(s.fills == 3 && s.region_searches == 3);
+#endif
+    check(s.ordinary4 == 2 && s.ordinary8 == 1 && s.ordinary_fills == 2 && s.ordinary_failures == 1);
     dispatcher.report_memory(1);
     memory.protect(regs[0], 4096, 4);
     check(memory.ordinary_read(regs[0], 4) && !s.fills);

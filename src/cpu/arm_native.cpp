@@ -97,7 +97,11 @@ struct Machine {
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) return replay->access<Write>(windows, memory, addr, size);
 #endif
+#ifdef PS5_ARM_NATIVE_EXTENTS
+        return memory.native_extent<Write>(addr, size);
+#else
         return windows.select(addr).access<Write>(memory, addr, size);
+#endif
     }
     // The graph knows the address, never the contents or permissions.
     // A single-page access can use the checked translation tag directly.

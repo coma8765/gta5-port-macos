@@ -395,6 +395,14 @@ A check obtains one writable, non-executable host allocation through the normal 
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
 
+### Owner-local memory extents
+
+Build with `-DPS5_ARM_NATIVE_EXTENTS=ON` to experiment with ordinary generated RAM operands. This defaults to OFF and requires a native program or fixture. Runtime activation still requires the existing native switch. Use separate training and evaluation builds for each setting.
+
+Each memory owner has 128 slots indexed by guest page. A miss performs the normal window check for the exact access. A success records a single allocation slice with separate read and write limits. A hit checks both ends of the operand against the requested limit. Stores remain immediately visible to aliased reads. The owner clears every slot when permissions change, memory is detached or rolled back, or GPU fences change. Adding disjoint storage cannot invalidate a positive grant. Stack, fixed-read and direct operand checks keep their existing paths.
+
+With `PS5_ARM_MEMORY_STATS`, ordinary extent probes count in the window totals below. Stack misses use the separate dispatcher cache. Sampled window replay requires the original cache and cannot be combined with extents. In a synthetic fixture build, run `cpu.native_memory`, `cpu.native_memory_stats`, `cpu.native_graph` and both `cpu.native_service_calls` tests. Check identical guest charges, service calls, fallback routing and outputs before comparing timings without counters.
+
 ### Native data validation counts
 
 For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.

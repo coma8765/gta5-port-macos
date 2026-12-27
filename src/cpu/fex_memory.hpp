@@ -68,6 +68,22 @@ private:
     static uint64_t next_epoch();
     uint64_t data_epoch{next_epoch()};
     uint64_t code_epoch{data_epoch};
+#ifdef PS5_ARM_NATIVE_EXTENTS
+    // Owner-local, like the checked TLB, but a grant can cover several
+    // pages. Zero exclusive ends deny every nonempty access.
+    struct Extent {
+        int64_t start{}, read_end{}, write_end{};
+        uint8_t* host{};
+    };
+    std::array<Extent, 128> extents{};
+    uint8_t* refill_extent(Extent&, uint64_t, unsigned, bool);
+#endif
+    void revoke_data() {
+#ifdef PS5_ARM_NATIVE_EXTENTS
+        extents.fill({});
+#endif
+        data_epoch = next_epoch();
+    }
     uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
     uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
         if (!size || !required || required > 7) return nullptr;
@@ -86,6 +102,7 @@ public:
     // changes the epoch at paused-engine boundaries, so a retained window
     // can survive a call to a service but cannot retain stale permissions.
     class Window {
+        friend class FexMemory;
         uint64_t start{}, size{};
         uint8_t* host{};
         uint64_t grant{}; // The high bit narrows this grant to reads.
@@ -127,6 +144,24 @@ public:
             return p;
         }
     };
+#ifdef PS5_ARM_NATIVE_EXTENTS
+    // For this operand only. As for Window::access, a read cannot write.
+    template<bool Write>
+    [[nodiscard]] uint8_t* native_extent(uint64_t address, unsigned width) {
+        auto& slot = extents[address / page % extents.size()];
+        // All admitted endpoints are in [0,2^47]. Signed bounds reject
+        // bit 63. Subtracting any unsigned width fits, even for an empty slot.
+        const auto addr = static_cast<int64_t>(address);
+        const auto end = Write ? slot.write_end : slot.read_end;
+        if (width && addr >= slot.start && addr <= end - width) {
+#ifdef PS5_ARM_MEMORY_STATS
+            if (native_stats) ++native_stats->window_hits;
+#endif
+            return slot.host + (addr - slot.start);
+        }
+        return refill_extent(slot, address, width, Write);
+    }
+#endif
     uint64_t text_epoch() const { return code_epoch; }
     void bump_text_epoch() { code_epoch = next_epoch(); }
 
@@ -155,7 +190,7 @@ public:
     void protect(uint64_t address, uint64_t size, unsigned elf);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
     void release_gpu_pages() {
-        if (!gpu_ranges.empty()) data_epoch = next_epoch();
+        if (!gpu_ranges.empty()) revoke_data();
         gpu_ranges.clear();
     }
     bool has_gpu_fences() const { return !gpu_ranges.empty(); }
