@@ -253,12 +253,13 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
                 dep.exports.push_back({std::string(nid), SymbolKind::function, next});
                 next += 16;
             };
-            for (auto nid : services::scoped_memory_nids) install(nid);
+            for (auto nid : services::callback_allocation_nids) install(nid);
+            for (auto nid : services::transfer_nids) install(nid);
             for (auto nid : services::scoped_cxx_nids) install(nid);
             install(services::scoped_printf_nid);
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
-                if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+                if (!std::ranges::count(services::callback_allocation_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
             if (next > batch_first) throw std::runtime_error("scoped_callback_batch_collision");
         }

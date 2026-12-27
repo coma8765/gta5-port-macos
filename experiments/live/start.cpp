@@ -65,7 +65,8 @@ std::string hash(const auto& bytes) {
 
 // Use only a file-backed constant from the pinned image. Its defining
 // library is evidence, never an executable mapping or a source of code.
-void provider_data(cpu::Engine& engine, const content::Tree& tree, const Preparation& prep, bool registration) {
+void provider_data(cpu::Engine& engine, const content::Tree& tree, const Preparation& prep, bool registration,
+                   const EagerBacking& backing) {
     constexpr auto path = "sce_module/libc.prx";
     auto bytes = tree.read(path, 0, tree.stat(path).value().size);
     prep.check();
@@ -82,12 +83,12 @@ void provider_data(cpu::Engine& engine, const content::Tree& tree, const Prepara
     require(segment != lib.segments.end() && std::ranges::none_of(lib.relocations, [&](auto r) {
         return r.vaddr < address + 4 && r.vaddr + 8 > address;
     }), "invalid_constant");
-    engine.map(object, page, 4);
-    engine.write(object, std::span(bytes).subspan(segment->offset + address - segment->vaddr, 4));
+    engine.map(backing.constant, page, 4);
+    engine.write(backing.constant, std::span(bytes).subspan(segment->offset + address - segment->vaddr, 4));
     std::array<uint8_t, 8> canary;
     arc4random_buf(canary.data(), canary.size());
-    engine.map(guard, page, 4);
-    engine.write(guard, canary);
+    engine.map(backing.canary, page, 4);
+    engine.write(backing.canary, canary);
 }
 
 void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t> file,
@@ -241,7 +242,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         const auto base = storage.limit & ~(page - 1);
         if (storage.end > base) engine->map_tail(image.bias + base, storage.end - base);
     }
-    provider_data(*engine, tree, prep, registration);
+    const EagerBacking backing(options);
+    provider_data(*engine, tree, prep, registration, backing);
     PreparedStartup startup;
     startup.origin = gpu::Origin::live;
     if (progression && prep.limits.dynamic_agc) {
@@ -257,9 +259,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         };
     }
     prep.check();
-    relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
+    relocate(*engine, plan, startup, std::array<uint64_t, 2>{backing.constant, backing.canary});
+    services::verify_runtime_objects(engine->memory(), plan);
     prep.check();
-    const auto malloc_slot = verify_eager_backing(plan, startup, allocate, through >= Through::reader_free);
+    const auto malloc_slot = verify_eager_backing(plan, startup, backing);
     if (through >= Through::agc_defaults) services::Defaults::map(*engine);
     if (allocate) {
         const bool extended = through == Through::launch && prep.limits.dynamic_agc;

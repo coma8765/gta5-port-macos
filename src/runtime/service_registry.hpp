@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/audio_provider.hpp"
+#include "services/allocation.hpp"
+#include "services/thread_identity.hpp"
 #include "services/compare.hpp"
 #include "services/guest_files.hpp"
 #include "services/counter.hpp"
@@ -20,14 +22,16 @@ class ServiceRegistry {
     services::Counter& counter;
     services::SystemStatus& system;
     services::GameIntent& intent;
+    services::Heap& heap;
 
     services::GuestFiles* files;
     std::map<uint64_t, std::string_view> file_handlers;
 
-    enum class Op { seed, next, copy, compare, wide_copy, wide_format, ticks,
+    enum class Op { allocation, thread_id, seed, next, copy, compare, wide_copy, wide_format, ticks,
                     frequency, hide, status, initialize, size };
     struct Entry { std::string_view module, nid; Op op; };
     static constexpr Entry entries[]{
+        {"libc.prx", services::thread_id_nid, Op::thread_id},
         {"libc.prx", services::srand_nid, Op::seed},
         {"libc.prx", services::rand_nid, Op::next},
         {"libc.prx", services::strlcpy_nid, Op::copy},
@@ -44,13 +48,14 @@ class ServiceRegistry {
     std::map<uint64_t, Handler> handlers;
     // Stateful audio calls must never participate in independent call reordering.
     std::map<uint64_t, const AudioCall*> audio_calls;
-    std::variant<std::monostate, services::Random, services::Counter,
+    std::variant<std::monostate, services::Allocation, services::Random, services::Counter,
                  services::SystemStatus, services::GameIntent> pending;
 public:
     ServiceRegistry(services::Random& r, services::Counter& c, services::SystemStatus& s,
-                    services::GameIntent& i, const std::map<uint64_t, const loader::Binding*>& targets,
+                    services::GameIntent& i, services::Heap& h,
+                    const std::map<uint64_t, const loader::Binding*>& targets,
                     services::GuestFiles* content = nullptr)
-        : random(r), counter(c), system(s), intent(i), files(content) {
+        : random(r), counter(c), system(s), intent(i), heap(h), files(content) {
         for (const auto& [pc, binding] : targets) {
             if (!binding) continue;
             if (binding->required.module == "libSceNgs2.prx") {
@@ -70,6 +75,11 @@ public:
     static std::optional<Handler> resolve(const loader::Binding& b, uint64_t pc) {
         if (!pc || pc == UINT64_MAX || !b.required.module) return {};
         if (auto query = services::agc_size_query(b, pc)) return Handler{Op::size, *query};
+        for (size_t i = 0; i < services::allocation_nids.size(); ++i) {
+            const auto nid = services::allocation_nids[i];
+            if (b.symbol.starts_with(nid) && services::resolved_function_binding(b, pc, "libc.prx", nid))
+                return Handler{Op::allocation, i};
+        }
         for (const auto& entry : entries)
             if (b.symbol.starts_with(entry.nid) &&
                 services::resolved_function_binding(b, pc, entry.module, entry.nid))
@@ -95,11 +105,17 @@ public:
 
     bool contains(uint64_t pc) const { return handlers.contains(pc); }
 
+    // Allocation lifetimes and thread switches are ordering barriers.
+    bool independent(uint64_t pc) const {
+        auto it = handlers.find(pc);
+        return it != handlers.end() && it->second.op != Op::allocation && it->second.op != Op::thread_id;
+    }
+
     // Preserve the boundary of each group of independent imports and the
     // order of repeated calls to one import. The caller still verifies the
     // selected site's live frame, slot, arguments and return.
     bool select(auto first, auto end, uint64_t pc) const {
-        for (auto it = first; it != end && contains(it->trap_pc); ++it) {
+        for (auto it = first; it != end && independent(it->trap_pc); ++it) {
             if (it->trap_pc != pc) continue;
             std::rotate(first, it, it + 1);
             return true;
@@ -110,7 +126,8 @@ public:
     // Only publish mutable provider state after the caller verifies the
     // return. A rejected return or exception leaves the provider untouched.
     void commit() {
-        if (auto* value = std::get_if<services::Random>(&pending)) random = *value;
+        if (auto* value = std::get_if<services::Allocation>(&pending)) value->commit(heap);
+        else if (auto* value = std::get_if<services::Random>(&pending)) random = *value;
         else if (auto* value = std::get_if<services::Counter>(&pending)) counter = *value;
         else if (auto* value = std::get_if<services::SystemStatus>(&pending)) system = *value;
         else if (auto* value = std::get_if<services::GameIntent>(&pending)) intent = *value;
@@ -124,6 +141,13 @@ public:
         if (found == handlers.end()) throw std::runtime_error("unknown_service_handler");
         const auto handler = found->second;
         switch (handler.op) {
+        case Op::thread_id: return services::current_thread_id(memory, r.fs);
+        case Op::allocation: {
+            services::Allocation change;
+            const auto result = change.prepare(services::allocation_nids.at(handler.index), heap, memory, r);
+            pending = change;
+            return result;
+        }
         case Op::seed:
             pending.emplace<services::Random>(random).seed(uint32_t(r.rdi));
             return r.rax;
