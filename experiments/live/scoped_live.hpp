@@ -13,9 +13,12 @@ struct Checkpoints {
     uint64_t observe{}, expected_prefix{};
     bool extended_mappings{}, validate_runtime{}, fexcore{}, large_mappings{};
 
+    static constexpr uint64_t max_seconds = 1800;
+    uint64_t seconds = 360;
+
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
-        bool selected = false;
+        bool selected = false, timeout_set = false;
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
             if (flag == "--experimental-fexcore" || flag == "--unicorn") {
@@ -50,7 +53,11 @@ struct Checkpoints {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, value);
                 if (result.ec != std::errc{} || result.ptr != end || !value) return false;
-                if (flag == "--checkpoint-after-calls" && !calls) calls = value;
+                if (flag == "--scoped-seconds") {
+                    if (timeout_set || arg.front() == '0' || value > max_seconds) return false;
+                    timeout_set = true;
+                    seconds = value;
+                } else if (flag == "--checkpoint-after-calls" && !calls) calls = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
                 else if (flag == "--checkpoint-before-event" && !before_event) before_event = value;
                 else if (flag == "--checkpoint-observe-from" && !observe) observe = value;

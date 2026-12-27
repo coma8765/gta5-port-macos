@@ -300,7 +300,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
     Session session(engine, threads, 100000, 100'000'000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(360));
+                    std::chrono::steady_clock::now() + std::chrono::seconds(options.seconds));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
@@ -1371,6 +1371,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
     try {
+        if (!options.seconds || options.seconds > Checkpoints::max_seconds)
+            throw std::runtime_error("invalid_scoped_seconds");
         if (options.large_mappings && (options.enabled() || options.extended_mappings))
             throw std::runtime_error("invalid_large_mapping_options");
         if (options.validate_runtime) progress.validation = std::make_unique<ScopedValidation>();
