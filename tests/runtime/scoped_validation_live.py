@@ -9,10 +9,14 @@ import tempfile
 
 live, fixture = sys.argv[1:]
 validate = "--validate-runtime"
+timing_option = "PS5_EXPERIMENT_SCOPED_CPU_TIMING"
 
 
-def run(image, *options, status=1, slice_trace=None):
+def run(image, *options, status=1, slice_trace=None, timing=None):
     env = os.environ.copy()
+    env.pop(timing_option, None)
+    if timing is not None:
+        env[timing_option] = timing
     env.pop("PS5_TRACE_SCOPED_SLICES", None)
     if slice_trace is not None:
         env["PS5_TRACE_SCOPED_SLICES"] = "1"
@@ -23,6 +27,25 @@ def run(image, *options, status=1, slice_trace=None):
         print(result.stderr[-2000:], file=sys.stderr)
         sys.exit(77)
     assert result.returncode == status, (result.returncode, outputs, result.stderr[-2000:])
+    # The short generated guest has no display commits or progress milestones.
+    markers = [s for s in result.stderr.splitlines() if s.startswith("SCOPED_CPU")]
+    if timing == "1":
+        marker, = markers
+        if not marker.startswith("SCOPED_CPU "):
+            raise AssertionError("invalid scoped timer record")
+        row = json.loads(marker.split(" ", 1)[1])
+        summary, = outputs
+        fields = {"elapsed_ns", "dispatch_ns", "engine_ns", "residual_ns",
+                  "dispatches", "services", "indexed_flips", "chain_flips"}
+        if (row.pop("kind") != "summary" or row.keys() != fields or
+                any(type(v) is not int or v < 0 for v in row.values()) or
+                not 0 < row["engine_ns"] <= row["dispatch_ns"] <= row["elapsed_ns"] or
+                row["residual_ns"] != row["elapsed_ns"] - row["dispatch_ns"] or
+                not row["dispatches"] or row["services"] != summary["service_count"] or
+                row["indexed_flips"] or row["chain_flips"]):
+            raise AssertionError("invalid scoped CPU accounting")
+    elif markers:
+        raise AssertionError("inactive scoped timer emitted a record")
     for line in result.stderr.splitlines():
         if line.startswith("SCOPED_SLICE "):
             match = re.fullmatch(r"SCOPED_SLICE seq=(\d+) thread=0 pc=([1-9]\d*) quantum=100000", line)
@@ -40,11 +63,16 @@ with tempfile.TemporaryDirectory() as tmp:
     baseline, disabled = run(guest)
     assert not disabled and len(baseline) == 1
     assert baseline[0]["reason"] == "unresolved_call" and baseline[0]["service_count"] == 303, baseline
+    for setting in ("0", "10", "1"):
+        if run(guest, timing=setting) != (baseline, disabled):
+            raise AssertionError("scoped timing changed terminal state")
     # This guest spins across many quanta without issuing a service.
     spin = root / "spin"
     subprocess.run([fixture, spin, "1500000", "slices"], check=True)
     samples = []
     plain = run(spin)
+    if run(spin, timing="1") != plain:
+        raise AssertionError("scoped timing changed a multi-quantum dispatch")
     assert run(spin, slice_trace=samples) == plain
     assert samples[:34] == [*range(1, 33), 35, 42], samples
     assert samples[32:] == list(range(35, samples[-1] + 1, 7)), samples
