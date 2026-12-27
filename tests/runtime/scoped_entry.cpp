@@ -16,6 +16,26 @@ void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
+void deadline_options() {
+    auto parse = [](std::vector<std::string> flags, uint64_t expected) {
+        std::vector<char*> argv(3);
+        for (auto& flag : flags) argv.push_back(flag.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()) == (expected != 0),
+              "unexpected scoped deadline parse result");
+        if (expected) check(options.seconds == expected && !options.enabled(), "wrong scoped deadline");
+    };
+    constexpr auto flag = "--scoped-seconds";
+    parse({}, 360);
+    parse({flag, "1", "--unicorn"}, 1);
+    parse({"--experimental-fexcore", "--large-mappings", flag, "1800"}, 1800);
+    parse({flag, "360", flag, "5"}, 0);
+    parse({flag}, 0);
+    for (const char* bad : {"", "0", "01", "1801", "-3", "+3", " 3", "3 ", "3s", "1.5",
+                            "0x10", "18446744073709551616", "--validate-runtime"})
+        parse({flag, bad}, 0);
+}
+
 void mapping_options() {
     auto parse = [](std::vector<std::string> flags, bool valid) {
         std::vector<char*> argv(3);
@@ -376,6 +396,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 }
 
 int main() try {
+    deadline_options();
     mapping_options();
     varied_flip_options();
     scoped_flip_interval();

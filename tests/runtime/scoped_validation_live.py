@@ -29,6 +29,12 @@ with tempfile.TemporaryDirectory() as tmp:
     baseline, disabled = run(guest)
     assert not disabled and len(baseline) == 1
     assert baseline[0]["reason"] == "unresolved_call" and baseline[0]["service_count"] == 303, baseline
+    # Bound a generated service loop by the scoped wall clock. Avoid
+    # assertions about elapsed time or throughput on different hosts.
+    loop = root / "loop"
+    subprocess.run([fixture, loop, "1000000000"], check=True)
+    (limited,), disabled = run(loop, "--scoped-seconds", "1")
+    assert limited["reason"] == "deadline" and not disabled, limited
     checked, (report,) = run(guest, validate)
     assert checked == baseline
     assert report["category"] == "unresolved_import" and report["reason"] == "unresolved_call"
