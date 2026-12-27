@@ -441,7 +441,20 @@ int main() try {
         check(rejected && video.fresh_graphics());
     }
     video.validate_first_flip(*engine, mappings, handle, 1);
-    video.retire_validated_flip(1, high | 7, services::Counter::frequency());
+    live::QueueCompletion completions{replacement->addresses.size()};
+    struct Frame { uint32_t handle, index; uint64_t argument; };
+    const Frame first_frame{uint32_t(handle), 1, high | 7};
+    auto complete = [&](Frame frame, auto write) {
+        video.complete_graphics(completions, frame, services::Counter::frequency(), write);
+    };
+    try {
+        complete(first_frame, [] { throw std::runtime_error("failed_write"); });
+        throw std::logic_error("failed flip retired");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "failed_write" && video.fresh_graphics());
+    }
+    status(flip_status, blank);
+    complete(first_frame, [] {});
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
     auto reject_wait = [&](uint32_t port, uint32_t index, std::string_view reason) {
         try { video.validate_render_wait(*engine, mappings, port, index); }
@@ -472,7 +485,7 @@ int main() try {
     video.validate_surface(*engine, mappings, handle, 0);
     status(flip_status, active);
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
-    video.retire_validated_flip(0, high | 8, services::Counter::frequency());
+    complete({uint32_t(handle), 0, high | 8}, [&] { status(flip_status, active); });
     active[0] = 3;
     active[6] = 8;
     active[14] = 0;

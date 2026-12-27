@@ -18,6 +18,7 @@
 #include "scoped_dma.hpp"
 #include "scoped_patch.hpp"
 #include "scoped_video.hpp"
+#include "queue_completion.hpp"
 #include "scoped_driver.hpp"
 #include "scoped_shader_image.hpp"
 #include "scoped_capture.hpp"
@@ -204,6 +205,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
     ScopedReadback readback;
     ScopedQueueRegisters queue_registers;
     ScopedWaveCache wave_cache;
@@ -348,6 +350,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the file table.
+    // Reserve event capacity before the first guest store. A full notification
+    // queue must not turn a published surface into a failed submission.
+    auto prepare_flip = [&] { services::Batch4::prepare_flip(queues); };
+    auto flip_ticks = [&] {
+        prepare_flip();
+        return counter.read();
+    };
     auto batch_flip = [&](uint64_t argument, uint64_t ticks) {
         services::Batch4::on_flip(queues, argument, ticks);
         session.waits.notify_queues(queues);
@@ -402,19 +411,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                             state.render_target == group.addresses[flip.index])) &&
                   state.last_target == group.addresses[flip.index] &&
                   state.cx.at(0x3b0) == (((attr[3]-1)<<14) | (attr[4]-1)), "invalid_scoped_surface_flip");
-            const auto ticks = counter.read();
+        } else {
+            check(chain.rewind != 0, "missing_scoped_rewind");
+        }
+        const auto ticks = flip.handle ? flip_ticks() : 0;
+        video.complete_graphics(completions, flip, ticks, [&] {
             journal.commit();
-            video.retire_validated_flip(flip.index, flip.argument, ticks);
+            queue_registers = pending_registers;
+        });
+        if (flip.handle) {
             batch_flip(flip.argument, ticks);
             ++progress.chain_flips;
             session.begin_scoped_flip_interval();
             dump_scoped_flip(engine, video, flip.handle, flip.index, readback);
         } else {
-            check(chain.rewind != 0, "missing_scoped_rewind");
-            journal.commit();
             parked.emplace(Parked{std::move(chain), std::move(capture), descriptor, std::move(state)});
         }
-        queue_registers = pending_registers;
         return flip.sync;
     };
     auto resume_graphics = [&] {
@@ -763,36 +775,51 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                            video.registration(1), video.fresh_graphics());
                 ScopedSyncResult result;
                 progress.submission = "graphics";
+                auto complete_offscreen = [&](auto&& work_item) {
+                    auto ticket = completions.reserve();
+                    completions.publish(ticket, work_item);
+                };
                 switch (work) {
                 case Work::releases:
-                    result.releases = execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
-                    progress.submission = "release_only";
+                    complete_offscreen([&] {
+                        result.releases = execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
+                        progress.submission = "release_only";
+                    });
                     break;
                 case Work::registers:
-                    result.releases = queue_registers.execute(engine, mappings, capture, clock_ticks, descriptor);
-                    progress.submission = "registers_and_releases";
+                    complete_offscreen([&] {
+                        result.releases = queue_registers.execute(engine, mappings, capture, clock_ticks, descriptor);
+                        progress.submission = "registers_and_releases";
+                    });
                     break;
                 case Work::sync:
-                    result = execute_scoped_sync(engine, mappings, capture, clock_ticks, descriptor, video.blank_handle());
-                    progress.submission = "synchronization";
+                    complete_offscreen([&] {
+                        result = execute_scoped_sync(engine, mappings, capture, clock_ticks, descriptor,
+                                                     video.blank_handle(), prepare_flip);
+                        progress.submission = "synchronization";
+                    });
                     break;
                 case Work::register_sync:
-                    result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
-                                                          descriptor, clock_ticks);
-                    progress.submission = "synchronization";
+                    complete_offscreen([&] {
+                        result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
+                                                              descriptor, clock_ticks);
+                        progress.submission = "synchronization";
+                    });
                     break;
                 case Work::chain:
                     result = execute_segment(resolve_scoped_chain(engine, mappings, capture, descriptor),
                                              capture, descriptor, {});
                     break;
                 case Work::copy:
-                    result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
-                                                 capture, descriptor, clock_ticks, owned);
+                    complete_offscreen([&] {
+                        result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
+                                                     capture, descriptor, clock_ticks, owned);
+                    });
                     break;
                 case Work::indexed: {
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
-                        capture, descriptor, clock_ticks, owned, [&] { return counter.read(); },
-                        options.varied ? &varied_flip : nullptr, vm, readback);
+                        capture, descriptor, clock_ticks, owned, flip_ticks,
+                        options.varied ? &varied_flip : nullptr, vm, readback, completions);
                     result = completed.sync;
                     if (completed.handle) {
                         batch_flip(video.last_flip_argument(), video.last_flip_ticks());
@@ -808,9 +835,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     ScopedWriteSet journal(engine, mappings, capture, descriptor);
                     const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
                     video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
-                    const auto ticks = counter.read();
-                    journal.commit();
-                    video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
+                    const auto ticks = flip_ticks();
+                    video.complete_graphics(completions, pending_flip, ticks, [&] { journal.commit(); });
                     batch_flip(pending_flip.argument, ticks);
                     result = pending_flip.sync;
                     break;
