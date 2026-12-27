@@ -64,6 +64,36 @@ inline bool direct_indexed_display(std::span<const uint32_t> words) {
     return false;
 }
 
+// Count compatibility calls before validation, including submissions that
+// fail before producing a flip. Shared execution errors must propagate.
+struct ScopedIndexedRoutes {
+    uint64_t shared_flips{}, direct_flips{}, specialized_flips{};
+    uint64_t no_store{}, unmatched{}, declined{};
+
+    uint64_t attempts() const { return no_store + unmatched + declined; }
+    uint64_t failures() const { return attempts() - specialized_flips; }
+
+    ScopedSyncResult execute(const char* store, std::span<const uint32_t> words,
+                             bool& presented, auto&& shared, auto&& specialized) {
+        presented = false;
+        if (!store) ++no_store;
+        else if (!offscreen_indexed(words) && !direct_indexed_display(words)) ++unmatched;
+        else if (auto result = shared(presented)) {
+            if (presented) {
+                ++shared_flips;
+                if (direct_indexed_display(words)) ++direct_flips;
+            }
+            return *result;
+        } else ++declined;
+
+        // The compatibility renderer returns only after retiring its flip.
+        auto result = specialized();
+        presented = true;
+        ++specialized_flips;
+        return result;
+    }
+};
+
 // A queue-history capture may contain additional resources. Preserve the
 // exact standalone compiler input on a miss, outside the replay journal.
 // Publish the frame last so a partial extended input cannot appear standalone.

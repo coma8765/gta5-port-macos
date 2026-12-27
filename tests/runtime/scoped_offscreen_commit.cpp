@@ -9,6 +9,44 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_offscreen_commit_mismatch");
 }
 
+void indexed_routes(std::span<const uint32_t> direct, std::span<const uint32_t> mixed,
+                    std::span<const uint32_t> legacy) {
+    ScopedIndexedRoutes routes;
+    bool presented = false;
+    auto shared = [](bool& flip) {
+        flip = true;
+        return std::optional{ScopedSyncResult{1}};
+    };
+    auto specialized = [] { return ScopedSyncResult{2}; };
+    auto declined = [](bool&) { return std::optional<ScopedSyncResult>{}; };
+    check(routes.execute("store", direct, presented, shared, specialized).releases == 1 && presented);
+    check(routes.execute("store", mixed, presented, shared, specialized).releases == 1 && presented);
+    auto offscreen = [](bool&) { return std::optional{ScopedSyncResult{}}; };
+    routes.execute("store", mixed, presented, offscreen, specialized);
+    check(!presented && routes.shared_flips == 2 && routes.direct_flips == 1 && !routes.attempts());
+
+    check(routes.execute(nullptr, direct, presented, shared, specialized).releases == 2 && presented);
+    check(routes.execute("store", legacy, presented, shared, specialized).releases == 2 && presented);
+    check(routes.execute("store", direct, presented, declined, specialized).releases == 2 && presented);
+    check(routes.no_store == 1 && routes.unmatched == 1 && routes.declined == 1);
+    check(routes.attempts() == 3 && routes.specialized_flips == 3 && !routes.failures());
+
+    struct Failure {};
+    try {
+        auto failed = [](bool&) -> std::optional<ScopedSyncResult> { throw Failure{}; };
+        routes.execute("store", direct, presented, failed, specialized);
+        check(false);
+    } catch (Failure) {}
+    check(!presented && routes.attempts() == 3);
+    try {
+        auto failed = []() -> ScopedSyncResult { throw Failure{}; };
+        routes.execute("store", direct, presented, declined, failed);
+        check(false);
+    } catch (Failure) {}
+    check(!presented && routes.attempts() == 4 && routes.declined == 2);
+    check(routes.failures() == 1 && routes.specialized_flips == 3);
+}
+
 static_assert([] {
     constexpr size_t mib = 1u << 20;
     ScopedComputeBudget budget;
@@ -198,6 +236,7 @@ int main() try {
     direct.insert(direct.end(),draw.begin(),draw.end());
     direct.insert(direct.end(),{0xc004105c,1,0,1,0,0});
     check(direct_indexed_display(direct) && !offscreen_indexed(direct));
+    indexed_routes(direct, mixed, legacy);
     check(!direct_indexed_display(std::span(direct).first(direct.size()-1)));
     check(!direct_indexed_display(std::span(direct).subspan(4)));
     check(!direct_indexed_display(sequence));
