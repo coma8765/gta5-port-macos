@@ -548,3 +548,8 @@ are unchanged.
 `shared_indexed_flips_this_run` counts only shared indexed flips committed
 since this launch. Its subset `direct_indexed_flips_this_run` counts
 direct display batches. None of these counts measures visible content.
+`specialized_indexed_flips_this_run` counts successful presentations
+through the compatibility renderer since launch. To verify shared coverage,
+require at least one shared presentation and zero specialized presentations.
+For a resumed session, compare the sum of shared and specialized counts with
+the increase in `indexed_flips`. Direct batches are already included in shared.
