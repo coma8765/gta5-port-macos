@@ -192,7 +192,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     ScopedVideo video;
     uint32_t suspended_serial{};
-    QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
+    QueueCompletion completions{gpu::video_slot_count};
     ScopedReadback readback;
     ScopedQueueRegisters queue_registers;
     ScopedWaveCache wave_cache;
@@ -410,8 +410,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
             check(!attr[1] && !attr[5] && attr[8] == 0x22000000 && attr[9] == 0x80000000 &&
                   (!state.render_target || (state.render_handle == flip.handle && state.render_index == flip.index &&
-                                            state.render_target == group.addresses[flip.index])) &&
-                  state.last_target == group.addresses[flip.index] &&
+                                            state.render_target == group.address(flip.index))) &&
+                  state.last_target == group.address(flip.index) &&
                   state.cx.at(0x3b0) == (((attr[3]-1)<<14) | (attr[4]-1)), "invalid_scoped_surface_flip");
         } else {
             check(chain.rewind != 0, "missing_scoped_rewind");
@@ -464,6 +464,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
         if (options.render) ar(suspended_serial);
+        video.validate_checkpoint(engine, mappings);
         if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
             throw std::runtime_error("checkpoint_amm_window");
         services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
@@ -1538,6 +1539,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // one for wire, guest ABI or past service semantics changes.
             hash.string("PS5STATE/4/scoped-abi2/services42-shared-heap/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
+            hash.string("video-ranges-v1");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

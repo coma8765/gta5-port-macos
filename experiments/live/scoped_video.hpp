@@ -31,20 +31,29 @@ class ScopedVideo {
         return std::bit_cast<std::array<uint64_t, 2>>(bytes);
     }
 
-    static uint64_t surface_size(const services::VideoBuffers::Registration& group) {
-        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
-        const uint64_t width = attr[3], height = attr[4];
-        return attr[1] ? (attr[5] ? attr[5] : width) * height * 4
-                       : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
-    }
-
 public:
     // A registered surface must not silently acquire a new physical owner.
-    std::array<services::ScopedMap::Pin, 2> pins() const {
+    std::vector<services::ScopedMap::Pin> pins() const {
+        std::vector<services::ScopedMap::Pin> result;
+        if (const auto* group = registration(1)) {
+            const auto size = group->surface_size();
+            result.reserve(group->addresses.size());
+            for (auto base : group->addresses) result.push_back({base, size});
+        }
+        return result;
+    }
+
+    void validate_checkpoint(const cpu::Engine& engine, const services::ScopedMap& mappings) const {
         const auto* group = registration(1);
-        if (!group) return {};
-        const auto size = surface_size(*group);
-        return {{{group->addresses[0], size}, {group->addresses[1], size}}};
+        const auto* primary = port.lookup(1);
+        if ((!primary && (group || flip_count)) ||
+            (primary && (primary->user != 255 || primary->bus || primary->index)) ||
+            (current_index != UINT32_MAX &&
+             (!graphics_started || !flip_count || !group || !group->contains(current_index))))
+            throw std::runtime_error("invalid_video_checkpoint");
+        for (const auto& pin : pins())
+            if (!mappings.gpu_readable(engine, pin.address, pin.size))
+                throw std::runtime_error("unowned_scoped_surface");
     }
 
     uint64_t last_flip_ticks() const { return last_counter; }
@@ -80,10 +89,10 @@ public:
     void validate_surface(cpu::Engine& engine, const services::ScopedMap& mappings,
                           uint32_t handle, uint32_t index) const {
         const auto* group = registration(handle);
-        if (!handle || blank_handle() != handle || !group || index >= group->addresses.size())
+        if (!handle || blank_handle() != handle || !group || !group->contains(index))
             throw std::runtime_error("invalid_scoped_surface_flip");
-        const auto size = surface_size(*group);
-        const auto address = group->addresses[index];
+        const auto size = group->surface_size();
+        const auto address = group->address(index);
         if (!size || !mappings.gpu_readable(engine, address, size))
             throw std::runtime_error("unowned_scoped_surface");
     }
@@ -93,7 +102,7 @@ public:
                                   uint32_t handle, uint32_t index) const {
         validate_surface(engine, mappings, handle, index);
         if (index == current_index) throw std::runtime_error("scoped_render_would_block");
-        return registration(handle)->addresses[index];
+        return registration(handle)->address(index);
     }
 
     // A completed segment can publish guest writes without presenting a surface.

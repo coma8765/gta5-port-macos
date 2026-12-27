@@ -13,7 +13,7 @@ namespace ps5::runtime::live_profile {
 class LiveProgression {
     std::filesystem::path directory;
     std::optional<services::VideoBuffers::Registration> registration;
-    QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
+    QueueCompletion completions{gpu::video_slot_count};
     gpu::Word last_sequence{};
     bool controlled{};
     bool controlling{};

@@ -175,15 +175,20 @@ std::string registration_receipt(const ps5::runtime::Result& result, std::span<c
         const auto attachment = ps5::runtime::match_registered_attachment(frame, *registration);
         std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
         CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
-        out << R"({"status":"matched","version":1,"capture_sha256":")" << std::hex << std::setfill('0');
+        const bool legacy = !registration->start && registration->addresses.size() == 2;
+        out << R"({"status":"matched","version":)" << (legacy ? 1 : 2)
+            << R"(,"capture_sha256":")" << std::hex << std::setfill('0');
         for (const auto byte : digest) out << std::setw(2) << unsigned(byte);
         out << std::dec << R"(","queue":)" << capture.queue_id
             << R"(,"sequence":)" << capture.sequence << R"(,"submit_pc":)" << capture.submit_pc
             << R"(,"dcb_address":)" << capture.commands.address
             << R"(,"dcb_words":)" << capture.commands.words.size()
-            << R"(,"handle":)" << registration->handle << R"(,"slot":)" << frame.flip.buffer
-            << R"(,"slot_addresses":[)" << registration->addresses[0] << ',' << registration->addresses[1]
-            << R"(],"flip_packet_word_offset":)" << frame.flip.offset
+            << R"(,"handle":)" << registration->handle << R"(,"slot":)" << frame.flip.buffer;
+        if (!legacy) out << R"(,"slot_start":)" << registration->start;
+        out << R"(,"slot_addresses":[)";
+        for (size_t i = 0; i < registration->addresses.size(); ++i)
+            out << (i ? "," : "") << registration->addresses[i];
+        out << R"(],"flip_packet_word_offset":)" << frame.flip.offset
             << R"(,"attachment_draw_word_offset":)" << attachment.draw_offset
             << R"(,"address":)" << attachment.surface.address << R"(,"width":)" << attachment.surface.width
             << R"(,"height":)" << attachment.surface.height

@@ -32,7 +32,7 @@ struct Mem : cpu::GuestMemory {
 };
 struct Video {
     struct Group {
-        std::array<uint64_t, 2> addresses{};
+        bool contains(uint32_t index) const { return index < 2; }
         std::array<uint8_t, 80> attribute{};
     } group;
     bool valid = true;

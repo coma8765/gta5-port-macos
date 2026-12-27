@@ -24,13 +24,13 @@ template<DisplayOutput output>
 inline std::vector<uint8_t> scoped_display_pixels(const gpu::OfflineDisplay& display,
         uint32_t index, std::span<const uint8_t> guest) {
     display.validate();
-    if (index >= display.addresses.size() || guest.size() != display.allocation_size())
+    if (!display.contains(index) || guest.size() != display.allocation_size())
         throw std::runtime_error("invalid_scoped_readback");
     const auto width = display.width, height = display.height;
     std::vector<uint8_t> linear;
     if (!display.mode) {
         linear.resize(size_t(width) * height * 4);
-        gpu::realtime_detail::unpack_attachment(gpu::rgba_tiles(display.addresses[index], width, height),
+        gpu::realtime_detail::unpack_attachment(gpu::rgba_tiles(display.address(index), width, height),
                                                 guest, linear);
         guest = linear;
     }
@@ -96,9 +96,9 @@ public:
                  bool changes_only, cpu::GuestMemory& memory, auto&& save) {
         display.validate();
         const auto bytes = display.allocation_size();
-        if (index >= display.addresses.size() || bytes > (64u << 20))
+        if (!display.contains(index) || bytes > (64u << 20))
             throw std::runtime_error("invalid_scoped_readback");
-        const auto address = display.addresses[index];
+        const auto address = display.address(index);
         const bool same_stream = changes_only && directory == last_directory;
         const bool comparable = same_stream && display == previous && last_guest.size() == bytes;
         // The paused guest cannot change slots between comparison and read.
@@ -138,12 +138,12 @@ inline void output_scoped_flip(cpu::Engine& engine, const ScopedVideo& video, ui
     if (!dump && !visible) return;
     const auto* group = video.registration(handle);
     const auto sequence = video.retired_surface_sequence(index);
-    if (!sequence || !group || index >= group->addresses.size())
+    if (!sequence || !group || !group->contains(index))
         throw std::runtime_error("invalid_scoped_readback");
     const auto attr = std::bit_cast<std::array<uint32_t, 20>>(group->attribute);
-    const gpu::OfflineDisplay display{handle, attr[3], attr[4], group->addresses, attr[1], attr[5], attr[8]};
+    const gpu::OfflineDisplay display{handle, attr[3], attr[4], group->addresses, attr[1], attr[5], attr[8], group->start};
     display.validate();
-    const auto address = group->addresses[index];
+    const auto address = group->address(index);
     const auto bytes = display.allocation_size();
     if (attr[9] != 0x80000000 || bytes > (64u << 20) || !engine.gpu_readable(address, bytes))
         throw std::runtime_error("invalid_scoped_readback");

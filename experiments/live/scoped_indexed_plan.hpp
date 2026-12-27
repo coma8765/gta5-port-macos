@@ -2,6 +2,7 @@
 
 #include "gpu/buffer_view.hpp"
 #include "gpu/draw_packet.hpp"
+#include "gpu/video_slots.hpp"
 #include "scoped_graphics_user.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
@@ -96,7 +97,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
         }
         switch (p[0]) {
         case 0xc0021018:
-            require(!plan.handle && p[1] && p[2] < 2 && !p[3]);
+            require(!plan.handle && p[1] && p[2] < gpu::video_slot_count && !p[3]);
             plan.handle = p[1];
             plan.index = p[2];
             break;

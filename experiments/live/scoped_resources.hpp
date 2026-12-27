@@ -538,12 +538,9 @@ class Snapshotter {
             if (op == 0x10) {
                 const auto custom = (p[0] >> 2) & 0x3f;
                 if (p[0] == 0xc004105c && display && p[1] == display->handle &&
-                    p[2] < display->addresses.size()) {
+                    display->contains(p[2])) {
                     display->validate();
-                    const Address base = display->addresses[p[2]];
-                    const Word pitch = display->pitch ? display->pitch : display->width;
-                    fetch(base, display->mode ? Address(pitch) * display->height * 4 :
-                          gpu::rgba_tiles(base, display->width, display->height).size);
+                    fetch(display->address(p[2]), display->allocation_size());
                 }
                 if (custom == 9) state = {};
                 if (custom != 0x1a) break;

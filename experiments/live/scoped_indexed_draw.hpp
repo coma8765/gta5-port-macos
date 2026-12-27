@@ -5,6 +5,7 @@
 #include "scoped_graphics_user.hpp"
 
 #include "gpu/draw_packet.hpp"
+#include "gpu/video_slots.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/shader/program_sections.hpp"
@@ -117,7 +118,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     using namespace indexed_detail;
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_submission(capture, gpu::Layout::disjoint);
-    require(capture.queue_id == 1 && slot < 2 &&
+    require(capture.queue_id == 1 && slot < gpu::video_slot_count &&
             (handle || ((!dispatches.empty() || offscreen) && !slot && !target && !width && !height)));
     const auto surface = handle ? gpu::rgba_tiles(target, width, height) : gpu::TiledSurface{};
     std::vector<gpu::Snapshot> memory;

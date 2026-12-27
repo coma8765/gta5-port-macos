@@ -373,8 +373,7 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         require(capture.sequence == last_sequence + 1 && capture.sequence > last_sequence,
                 "live_submission_out_of_order");
         if (!registration) registration = registered;
-        require(registration->handle == registered.handle && registration->addresses == registered.addresses &&
-                registration->attribute == registered.attribute, "live_registration_changed");
+        require(*registration == registered, "live_registration_changed");
         const auto decoded = decode_dynamic_frame_metadata(capture);
         require(decoded.decoded && decoded.frame, "invalid_completion_frame");
         (void)match_registered_attachment(*decoded.frame, registered);
@@ -547,7 +546,7 @@ struct RealtimeProgression::State {
     RealtimeRender render;
     RealtimeFrameObserver observe;
     std::optional<services::VideoBuffers::Registration> registration;
-    QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
+    QueueCompletion completions{gpu::video_slot_count};
     Word queue{}, last_sequence{};
     std::mutex mutex;
     std::condition_variable changed;
@@ -650,8 +649,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
             capture.sequence > s.last_sequence && (!s.last_sequence || s.queue == capture.queue_id),
             "realtime_submission_out_of_order");
     if (!s.registration) s.registration = registered;
-    require(s.registration->handle == registered.handle && s.registration->addresses == registered.addresses &&
-            s.registration->attribute == registered.attribute, "realtime_registration_changed");
+    require(*s.registration == registered, "realtime_registration_changed");
 
     const auto& decoded = request->decoded = decode_dynamic_frame_metadata(capture);
     require(decoded.decoded && decoded.frame, "realtime_submission_decode");

@@ -203,6 +203,24 @@ with tempfile.TemporaryDirectory() as temp:
         assert row["requested_slot"] == 0 and not row["all_backing_bytes_zero"]
         return row
     assert probe()["writes"] == frame["writes"]
+    triple = root / "triple"
+    subprocess.run([fixture, triple, "triple"], check=True)
+    ranged = run(triple, root / "ranged")[0]
+    assert ranged["display"]["start"] == 4 and ranged["display"]["addresses"] == [
+        0x200300000, 0x200400000, 0x200500000]
+    assert ranged["image"] == frame["image"]
+    index = triple / "stream.ps5gpu"
+    body = index.read_bytes().rsplit(b"end ", 1)[0]
+    for i, (old, new, error) in enumerate([
+            (b" 4 3 ", b" 14 3 ", "invalid_display_registration"),
+            (b" 4 3 ", b" 4 4294967295 ", "invalid_display_registration"),
+            (str(0x200500000).encode(), str(0x200300000).encode(), "overlapping_display_buffers"),
+            (b" 4 3 ", b" 7 3 ", "unproven_display_state"),
+            (b" 4 3 ", b" 3 3 ", "unproven_display_state")]):
+        changed = body.replace(old, new)
+        assert changed != body
+        index.write_bytes(changed + f"end 1 {zlib.crc32(changed)}\n".encode())
+        assert run(triple, root / f"invalid-range-{i}", 1)[0]["reason"] == error
     pair = root / "pair"
     subprocess.run([fixture, pair, "pair"], check=True)
     initial, second, summary = run(pair, root / "paired")

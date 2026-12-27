@@ -170,8 +170,8 @@ This verifies the observed display bytes, without claiming a shader produced
 them. The frame search above excludes these observations.
 
 AnyPS5 tracks reuse tickets per display slot in `VideoOutDriver.cpp`. This
-serial replay supports alternating two slots under one registration. It holds
-the current slot until a successful flip to the other slot or a verified blank
+serial replay supports one contiguous registration within slots 0–15. It holds
+the current slot until a successful flip to another slot or a verified blank
 for that handle. Waiting on the held slot, writing to it from any queue,
 changing the registration or switching to a decoder without ownership
 tracking fails before publishing the next frame. Asynchronous presentation,
@@ -202,7 +202,10 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
   evidence only for the initial state. Later markers are rejected.
   An optional `display` record after `submit` contains the active
   VideoOut handle, width, height, two slot addresses, tiling mode, pitch and
-  pixel format. It applies to that submission only. Older journals lacking
+  pixel format for slots 0 and 1. Other registrations use `display_range`
+  with the first slot and count immediately after the height, followed by
+  the addresses in slot order and the same layout fields. Both records
+  apply to that submission only. Older journals lacking
   this observation can still yield offscreen images.
   The final record checks the submission count and journal CRC. Per-queue serials
   may start mid-run. Each numbered directory holds a v1 `frame.ps5s` and a
@@ -210,6 +213,9 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
   pairs and inline data for extra ranges. CRCs detect accidental corruption.
   Limits include 65,536 submissions, a 16 MiB journal, 4096 ranges per list
   and a 128 MiB resource read budget per submission.
+* Ordered replay registration receipts keep version 1 for the original pair.
+  Version 2 adds `slot_start` and uses the length of `slot_addresses` as
+  the count. The selected slot is an absolute guest index in either version.
 * Capture follows known direct and indirect bindings, registered shader headers
   and code, vertex and index ranges, texture and target layouts, DMA and labels.
   Predicated indirect commands, known CMASK layouts and supported depth,

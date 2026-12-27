@@ -149,7 +149,7 @@ int main() {
     const auto before = memory.bytes;
     check(apply({}) == 0 && !memory.writes && memory.bytes == before, "registration changed memory");
     const auto* group = buffers.lookup(1);
-    check(group && group->handle == 1 && group->addresses == std::array{second, first}, "wrong slots");
+    check(group && group->handle == 1 && group->addresses == std::vector{second, first}, "wrong slots");
     check(!buffers.lookup(0) && !buffers.lookup(2) && !VideoBuffers{}.lookup(1), "group escaped port");
     // Submit a full-size draw to slot zero of the actual, reverse-ordered group.
     auto capture = ordered_fixture::Frame{}.capture;
@@ -172,6 +172,25 @@ int main() {
     check(frame.flip.buffer == 0 && match.surface.address == second &&
           match.surface.width == 3840 && match.surface.height == 2160, "wrong submitted attachment");
 
+    auto ranged = *group;
+    ranged.start = 13;
+    ranged.addresses.insert(ranged.addresses.begin(), second + footprint);
+    auto request = frame;
+    request.flip.buffer = 14;
+    request.rendering_wait = gpu::RenderingWaitRequest{0, 1, 15};
+    check(runtime::match_registered_attachment(request, ranged).surface.address == second,
+          "guest slot did not select its packed descriptor");
+    for (auto bad : {12u, 16u, UINT32_MAX}) {
+        request.rendering_wait->index = bad;
+        try {
+            (void)runtime::match_registered_attachment(request, ranged);
+            throw std::runtime_error("accepted out-of-range rendering wait");
+        } catch (const gpu::Error& error) {
+            check(std::string_view(error.reason) == "submission_registration_slot_mismatch",
+                  "wrong rendering wait rejection");
+        }
+    }
+
     VideoBuffers swapped_slots;
     Memory swapped_memory;
     check(swapped_slots.register_buffers(swapped_memory, video, 1, 0, 0,
@@ -187,7 +206,7 @@ int main() {
 
     memory.bytes.fill(0xff);
     reject({}, "video_buffers_already_registered");
-    check(group->addresses == std::array{second, first} &&
+    check(group->addresses == std::vector{second, first} &&
           std::equal(group->attribute.begin(), group->attribute.end(), before.begin() + attributes),
           "descriptor lifetime");
 }

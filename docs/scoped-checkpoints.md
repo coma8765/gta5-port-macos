@@ -157,6 +157,12 @@ Recapture earlier archives after changes to the allocator callback ABI
 or to the mapping records used by `sceKernelVirtualQuery`. The query
 provider covers scoped VM reservations and their installed direct mappings.
 
+The `video-ranges-v1` checkpoint identity requires a fresh session. Earlier
+checkpoints have no slot range. Restore validates the primary port, the
+contiguous range within slots 0–15, the surface layout, disjoint storage,
+GPU read access for every surface and membership of any active slot.
+The configured output mode stays independent of the registration.
+
 The scoped graphics epoch records the active display slot, flip argument,
 timestamp, indexed flip count and the supported compute, pixel and vertex
 user register banks, including which slots have been written. The graphics

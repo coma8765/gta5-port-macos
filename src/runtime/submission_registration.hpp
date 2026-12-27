@@ -16,12 +16,13 @@ struct RegisteredAttachment {
 inline RegisteredAttachment match_registered_attachment(
     const gpu::FrameCommands& frame, const services::VideoBuffers::Registration& registration) {
     const auto& flip = frame.flip;
-    if (flip.handle != registration.handle || flip.buffer >= registration.addresses.size() ||
-        (frame.rendering_wait && frame.rendering_wait->handle != registration.handle))
+    if (flip.handle != registration.handle || !registration.contains(flip.buffer) ||
+        (frame.rendering_wait && (frame.rendering_wait->handle != registration.handle ||
+                                  !registration.contains(frame.rendering_wait->index))))
         throw gpu::Error{"submission_registration_slot_mismatch", flip.offset};
 
     const auto attributes = std::bit_cast<std::array<uint32_t, 20>>(registration.attribute);
-    const auto expected = gpu::rgba_tiles(registration.addresses[flip.buffer], attributes[3], attributes[4]);
+    const auto expected = gpu::rgba_tiles(registration.address(flip.buffer), attributes[3], attributes[4]);
     for (const auto& event : frame.events | std::views::reverse) {
         const auto* draw = std::get_if<gpu::CommandEvent>(&event);
         if (!draw || draw->kind != gpu::CommandKind::draw ||

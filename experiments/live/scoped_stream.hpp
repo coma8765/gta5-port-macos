@@ -29,11 +29,9 @@ public:
         auto copy = original;
         std::optional<gpu::OfflineDisplay> display;
         if (registration) {
-            // VideoBuffers accepts only the qualified two-slot, uncompressed
-            // profile. Preserve its actual guest addresses and size.
             auto attr = std::bit_cast<std::array<uint32_t, 20>>(registration->attribute);
             display = gpu::OfflineDisplay{registration->handle, attr[3], attr[4], registration->addresses,
-                                          attr[1], attr[5], attr[8]};
+                                          attr[1], attr[5], attr[8], registration->start};
         }
         const auto* active = display ? &*display : nullptr;
         ScopedResourceState state;
