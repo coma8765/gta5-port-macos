@@ -501,8 +501,8 @@ private:
         switch (map) {
         case 1:
             switch (opcode) {
-            case 0x14: return (op[prefix - 1] & 3) <= 1; // VUNPCKLPS, VUNPCKLPD
-            case 0x15: case 0x6d: return (op[prefix - 1] & 3) == 1; // VUNPCKHPD, VPUNPCKHQDQ
+            case 0x14: case 0x15: return (op[prefix - 1] & 3) <= 1; // VUNPCKL/HPS, VUNPCKL/HPD
+            case 0x6d: return (op[prefix - 1] & 3) == 1; // VPUNPCKHQDQ
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
             case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBQ
             case 0x55: return (op[prefix - 1] & 7) == 4; // VANDNPS YMM

@@ -1249,6 +1249,51 @@ void subtract_unpack(bool guarded) {
     }
 }
 
+void unpack_high_and_merge(bool guarded) {
+    using Words = std::array<uint32_t, 8>;
+    constexpr Words a{1,2,0x7f800001,4,5,6,7,8}, b{9,10,11,12,13,14,15,16};
+    for (uint8_t opcode : {0x12, 0x16, 0x15}) for (bool wide : {false, true}) {
+        if (wide && opcode != 0x15) continue;
+        const uint8_t control = wide ? 0xf4 : 0xf0;
+        const size_t width = opcode == 0x15 ? (wide ? 32 : 16) : 8;
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x0f,                // ymm1 = a
+            0xc5,0xfe,0x6f,0x57,32,             // ymm2 = b
+            0xc5,0xfe,0x6f,0x5f,64,             // poison ymm3
+            0xc5,control,opcode,0xd2,           // dst2, src1, src2
+            0xc5,0xfe,0x7f,0x57,96,
+            0xc4,0xe1,control,opcode,0x1c,0x0f, // dst3, src1, [rdi+rcx]
+            0xc5,0xfe,0x7f,0x9f,128,0,0,0, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const auto operand = std::bit_cast<Ymm>(b);
+        cpu->write(data, std::bit_cast<Ymm>(a));
+        cpu->write(data+32, operand);
+        cpu->write(data+64, pattern(77));
+        cpu->write(data+page-width, {operand.data(), width});
+        Words reg{}, mem{};
+        if (opcode == 0x12) {
+            reg = {11,12,a[2],4}; // VMOVHLPS
+            mem = {9,10,a[2],4};  // VMOVLPS
+        } else if (opcode == 0x16) {
+            reg = mem = {1,2,9,10}; // VMOVLHPS / VMOVHPS
+        } else {
+            reg = mem = wide ? Words{a[2],11,4,12,7,15,8,16} : Words{a[2],11,4,12};
+        }
+        const auto id = cpu->create({.rip=code, .rdi=data, .rcx=page-width});
+        check(run(*cpu,id).reason == Reason::service &&
+              read(*cpu,data+96) == std::bit_cast<Ymm>(reg) &&
+              read(*cpu,data+128) == std::bit_cast<Ymm>(mem), "high unpack and half merge source lanes and YMMH");
+        const auto guard = pattern(99);
+        cpu->write(data+128, guard);
+        const auto partial = cpu->create({.rip=code, .rdi=data, .rcx=page-width+1});
+        const auto fault = run(*cpu,partial);
+        check(fault.reason == Reason::fault && fault.state.rip == code+23 &&
+              fault.detail == "read_unmapped" && fault.fault_address == data+page-width+1 &&
+              read(*cpu,data+128) == guard, "high unpack and half merge checked memory width");
+    }
+}
+
 void unpack_qwords(bool guarded) {
     using Quads = std::array<uint64_t, 4>;
     constexpr Quads lhs{0x7ff0000000000123, 0xfff0000000000456, 0x8000000000000000, 0x8000000000000001};
@@ -4466,6 +4511,7 @@ int main(int argc, char** argv) try {
         scalar_register_merge(guarded);
         extract_ps(guarded);
         subtract_unpack(guarded);
+        unpack_high_and_merge(guarded);
         unpack_qwords(guarded);
         scalar_multiply_indexed(guarded);
         scalar_subtract_alias(guarded);

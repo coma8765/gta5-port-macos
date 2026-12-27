@@ -8,7 +8,7 @@
 
 namespace ps5::cpu::detail {
 enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, variable_qword_shift, arithmetic_dword_shift, and_not,
-                      broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, expand_bytes,
+                      broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, unpack_high, merge_half, expand_bytes,
                       sign_extend, permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes,
                       blend_immediate, broadcast_lane, broadcast_qword, duplicate_float, extract_lane128,
                       insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
@@ -20,7 +20,7 @@ enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, 
 inline bool packed_binary(VectorKind kind) {
     using enum VectorKind;
     switch (kind) {
-    case unpack_low: case xor_bits: case equal: case equal_bytes: case add: case minimum: case maximum:
+    case unpack_low: case unpack_high: case xor_bits: case equal: case equal_bytes: case add: case minimum: case maximum:
     case shift_right: case shift_left: case subtract: case bit_and: case and_not:
         return true;
     default: return false;
@@ -46,6 +46,7 @@ inline bool packed_neon(VectorKind kind, Packed& dst, const Packed& left, const 
     };
     switch (kind) {
     case unpack_low: return apply([](auto a, auto b) { return vzip1q_u32(a, b); });
+    case unpack_high: return apply([](auto a, auto b) { return vzip2q_u32(a, b); });
     case xor_bits:   return apply([](auto a, auto b) { return veorq_u32(a, b); });
     case equal:      return apply([](auto a, auto b) { return vceqq_u32(a, b); });
     case equal_bytes: return apply([](auto a, auto b) {

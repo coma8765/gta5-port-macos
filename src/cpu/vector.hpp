@@ -358,7 +358,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
     const bool add_qwords = map == 1 && pp == 1 && opcode == 0xd4;
     const bool subtract_qwords = map == 1 && pp == 1 && opcode == 0xfb;
-    const bool unpack_low_ps = map == 1 && !pp && opcode == 0x14;
+    const bool unpack_ps = map == 1 && !pp && (opcode == 0x14 || opcode == 0x15);
+    const bool merge_half = map == 1 && !pp && (opcode == 0x12 || opcode == 0x16);
+    if (merge_half && wide) return {};
     const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
     const bool variable_shift = map == 2 && pp == 1 &&
         (opcode == 0x47 || opcode == 0x45 || (!w && opcode == 0x46));
@@ -418,7 +420,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_widen && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !load_dword && !insert_integer && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
-        !add_qwords && !subtract_qwords && !unpack_low_ps && !variable_shift && !shared_shift &&
+        !add_qwords && !subtract_qwords && !unpack_ps && !merge_half && !variable_shift && !shared_shift &&
         !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
@@ -483,8 +485,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         if (!checked_move && (direct || decoded_size)) return delegate;
         kind = opcode == 0x7f || opcode == 0x11 || opcode == 0x29 ? Kind::store : Kind::load;
-    } else if (unpack_low_ps || (map == 1 && pp == 1 && opcode == 0x62 && !wide && direct)) {
-        kind = Kind::unpack_low;
+    } else if (merge_half) {
+        kind = Kind::merge_half;
+        if (!direct) length = 8;
+    } else if (unpack_ps || (map == 1 && pp == 1 && opcode == 0x62 && !wide && direct)) {
+        kind = opcode == 0x15 ? Kind::unpack_high : Kind::unpack_low;
     } else if (map == 1 && pp == 0 && opcode == 0x13 && !direct) {
         if (lhs || wide) return {};
         kind = Kind::store; // VMOVLPS m64, xmm
@@ -581,8 +586,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (broadcast_q) {
         kind = Kind::broadcast_qword;
         length = 8;
-    } else if (unpack_q || (map == 1 && !pp && opcode == 0x16 && direct && !wide)) {
-        // VMOVLHPS has the same low-qword interleave on XMM registers.
+    } else if (unpack_q) {
         kind = Kind::unpack_qword;
     } else if (shuffle_pd) {
         kind = Kind::shuffle_pairs;
@@ -1134,6 +1138,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < length / 4; ++i) value[i * 2] = rhs[i];
     } else if (kind == Kind::broadcast_qword) {
         for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) value[i] = rhs[i % 2];
+    } else if (kind == Kind::merge_half) {
+        // VMOVHLPS takes the high qword from src2, VMOVLHPS the low.
+        // VMOVLPS/HPS read exactly one qword. The other half is from src1.
+        if (!read(UC_X86_REG_XMM0 + lhs, value)) return {};
+        const bool high = opcode == 0x16;
+        std::copy_n(rhs.begin() + (direct && !high ? 2 : 0), 2, value.begin() + (high ? 2 : 0));
     } else if (kind == Kind::unpack_qword) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
@@ -1195,6 +1205,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
 #endif
         for (unsigned i = 0; i < length / 4; ++i) {
             switch (kind) {
+            case Kind::unpack_high: value[i] = (i & 1 ? rhs : x)[(i & ~3u) + 2 + (i % 4) / 2]; break;
             case Kind::unpack_low: value[i] = (i & 1 ? rhs : x)[(i & ~3u) + (i % 4) / 2]; break;
             case Kind::xor_bits: value[i] = x[i] ^ rhs[i]; break;
             case Kind::equal: value[i] = x[i] == rhs[i] ? UINT32_MAX : 0; break;
