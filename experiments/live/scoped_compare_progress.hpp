@@ -43,7 +43,7 @@ class ScopedCompareProgress {
         }
     };
     struct Site {
-        uint64_t caller{};
+        uint64_t caller{}, id{}, last_batch{};
         unsigned thread{}, op{};
         Window window;
     };
@@ -52,7 +52,7 @@ class ScopedCompareProgress {
     static constexpr std::array names{"strcmp", "strcasecmp", "strncmp", "strncasecmp"};
     std::array<Site, 64> sites{};
     unsigned used{}, calls{}, dropped{};
-    uint64_t first{}, last{}, sequence{};
+    uint64_t first{}, last{}, sequence{}, assigned{};
     std::FILE* output;
 
     void flush() noexcept {
@@ -62,12 +62,13 @@ class ScopedCompareProgress {
             auto& site = sites[i];
             auto& w = site.window;
             if (!w.calls) continue;
-            std::fprintf(output, "COMPARE_PROGRESS batch=%llu first=%llu last=%llu site=%u thread=%u op=%s "
+            std::fprintf(output, "COMPARE_PROGRESS batch=%llu first=%llu last=%llu site=%llu thread=%u op=%s "
                 "calls=%u lt=%u eq=%u gt=%u pairs=%u repeats=%u left_up=%u left_down=%u right_up=%u right_down=%u "
                 "limits=%u,%u,%u,%u\n",
-                sequence, first, last, i+1, site.thread, names[site.op], w.calls, w.lt, w.eq, w.gt,
+                sequence, first, last, site.id, site.thread, names[site.op], w.calls, w.lt, w.eq, w.gt,
                 w.distinct, w.repeats, w.left_up, w.left_down, w.right_up, w.right_down,
                 w.limits[0], w.limits[1], w.limits[2], w.limits[3]);
+            site.last_batch = sequence;
             w = {};
         }
         if (dropped) std::fprintf(output, "COMPARE_OVERFLOW batch=%llu first=%llu last=%llu dropped=%u\n",
@@ -93,7 +94,16 @@ public:
         last = flips;
         unsigned i = 0;
         while (i < used && (sites[i].caller != caller || sites[i].thread != thread || sites[i].op != op)) ++i;
-        if (i == used && used < sites.size()) sites[used++] = {caller, thread, op, {}};
+        if (i == used) {
+            if (used < sites.size()) ++used;
+            else {
+                // Never evict unreported observations. Prefer the oldest inactive group.
+                for (unsigned j = 0; j < used; ++j)
+                    if (!sites[j].window.calls && (i == used || sites[j].last_batch < sites[i].last_batch))
+                        i = j;
+            }
+            if (i != used) sites[i] = {.caller=caller, .id=++assigned, .thread=thread, .op=op};
+        }
         if (i == used) ++dropped;
         else sites[i].window.add({regs.rdi, regs.rsi}, op >= 2, regs.rdx, uint32_t(result));
         if (++calls == 32768) flush();

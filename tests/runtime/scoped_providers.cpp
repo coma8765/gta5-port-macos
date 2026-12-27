@@ -37,6 +37,13 @@ void comparison_progress() {
         stats.observe(128, 3, site, "Ovb2dSJOAuE", {}, UINT32_MAX-1);
         for (unsigned i=0; i<63; ++i) stats.observe(129, 4, site+i, "AV6ipCNa4Rw", {}, 1);
         for (unsigned i=0; i<32769; ++i) add(256, left, right, 4, 1);
+        // Startup filled the table. Keep the active site and recycle inactive
+        // slots, including when a previously evicted caller appears again.
+        for (unsigned i=0; i<15100; ++i) stats.observe(257, 7, site, "pXvbDfchu6k", {}, 0);
+        stats.observe(257, 3, site, "Ovb2dSJOAuE", {}, 0);
+        add(257, left, right, 4, 1);
+        stats.observe(384, 7, site, "pXvbDfchu6k", {}, 1);
+        stats.observe(384, 4, site, "AV6ipCNa4Rw", {}, 1);
     }
     std::rewind(file.get());
     char line[512];
@@ -47,8 +54,13 @@ void comparison_progress() {
         "comparison result buckets");
     for (auto expected : {"batch=2 first=128 last=129 site=1", "pairs=64 repeats=0",
                           "op=strcmp calls=1 lt=1", "COMPARE_OVERFLOW batch=2 first=128 last=129 dropped=1",
-                          "op=strncasecmp calls=32768", "batch=4 first=256 last=256 site=1"})
+                          "op=strncasecmp calls=32768", "batch=4 first=256 last=257 site=1 thread=3 op=strncasecmp calls=2 ",
+                          "batch=4 first=256 last=257 site=65 thread=7 op=strncasecmp calls=15100 ",
+                          "batch=4 first=256 last=257 site=66 thread=3 op=strcmp calls=1 ",
+                          "batch=5 first=384 last=384 site=65 thread=7 op=strncasecmp calls=1 ",
+                          "batch=5 first=384 last=384 site=67 thread=4 op=strcasecmp calls=1 "})
         check(trace.find(expected) != std::string::npos, "comparison progress windows");
+    check(trace.find("COMPARE_OVERFLOW") == trace.rfind("COMPARE_OVERFLOW"), "overflow only when all sites active");
     for (auto secret : {"987654321", "123456789", "987123654", "ignored", "pXvbDfchu6k"})
         check(trace.find(secret) == std::string::npos, "comparison diagnostic exposure");
 }
