@@ -316,6 +316,16 @@ Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty re
 
 With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Keep `PS5_EXPERIMENT_ARM_NATIVE=1` for the replay. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
 
+Add `--graph-compact-gprs` to `--graph-trace` to copy only the general
+purpose registers used by a graph. This offline experiment defaults off.
+It works with either stack policy, deferred flags and edge accounting.
+The generated code keeps the original register indices and uses the same
+set on every entry and exit. Even a destination needs its incoming value
+if a branch skips the write or a budget cut, cancellation or fault happens
+first. The generator examines the final lowered code, including implicit
+stack pointer updates. Unknown uses of the register bank or machine keep
+the full copies. Ordinary blocks and the runtime ABI are unchanged.
+
 Add `--graph-edge-accounting` to `--graph-trace` to experiment with moving
 instruction and block counter updates to graph edges. This offline option
 defaults off and works with either stack policy and deferred flags. Rebuild

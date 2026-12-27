@@ -188,15 +188,19 @@ def generate(folder):
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
-                 'accounted', 'accounted_granted', 'accounted_lazy_offset'):
+                 'accounted', 'accounted_granted', 'accounted_lazy_offset',
+                 'compact', 'compact_granted', 'compact_accounted_lazy_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
         granted = name.endswith('granted')
-        accounted = name.startswith('accounted')
+        accounted = 'accounted' in name
+        compact = name.startswith('compact')
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted))
+                                    edge_accounting=accounted, compact_gprs=compact))
+        if compact != ('regs[4] = m.r[4];' in output):
+            raise ValueError('incorrect compact stack pointer import in graph fixture')
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
             raise ValueError('incorrect accounting mode in graph fixture')
         if accounted and ('--left;' in output or 'credit -=' not in output or 'visits +=' not in output):

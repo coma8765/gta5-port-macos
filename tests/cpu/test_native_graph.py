@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import graph_scalar
 import native_graph
+import native_graph_emit
 
 BASE = 0x100000
 
@@ -28,6 +29,59 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_compact_gpr_union(self):
+        # Separate arms update different registers. All exits must preserve
+        # the incoming value on an arm that does not write a given slot.
+        blocks, spans = inventory([(0, '85c9 741c ffc0 eb28'),
+                                   (32, '41ffc7 eb0b'), (48, '41ffe2')])
+        graph, = choose(blocks, spans, [0, 4, 48, None, 0, 32, 48, None]*3)
+
+        def render(**options):
+            return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))
+
+        for mode in ({}, {'stack': True}, {'offsets': {}, 'edge_accounting': True, 'lazy_flags': True}):
+            original = render(**mode)
+            self.assertEqual(original, render(**mode, compact_gprs=False))
+            changed = render(**mode, compact_gprs=True)
+            updates = [(a, b) for a, b in zip(original.splitlines(), changed.splitlines()) if a != b]
+            self.assertEqual(len(original.splitlines()), len(changed.splitlines()))
+            self.assertEqual(len(updates), 2)
+            slots = (0, 1, 10, 15)
+            self.assertEqual(updates[0][1], '  uint64_t regs[16];' +
+                             ''.join(f' regs[{k}] = m.r[{k}];' for k in slots))
+            self.assertEqual(updates[1][1], '   ' +
+                             ''.join(f' m.r[{k}] = regs[{k}];' for k in slots) + ' m.flags = flags;')
+        blocks[BASE+4][0][1].append('regs[9] = 0;')
+        with self.assertRaisesRegex(ValueError, 'noncanonical graph GPR helper'):
+            render(compact_gprs=True)
+
+    def test_compact_gpr_declines(self):
+        load = '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
+        save = '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
+        base = [load, save, 'regs[4] += 8;']
+        self.assertNotEqual(native_graph_emit.compact_bank(base), base)
+        for extra in ('regs[i] = 0;', 'regs[16] = 0;', 'regs[01] = 0;', 'consume(regs);',
+                      'escape(&(regs[0]));', 'm.r[1] = 0;', 'm.new_helper();', 'unknown(m, regs[2]);',
+                      load, save, ' '.join(f'regs[{i}]++;' for i in range(16))):
+            lines = base + [extra]
+            self.assertEqual(native_graph_emit.compact_bank(lines), lines, extra)
+        for lines in ([load, save], [save, load], base[1:], [load, base[-1]]):
+            self.assertEqual(native_graph_emit.compact_bank(lines), lines)
+
+    def test_compact_gpr_cli(self):
+        with TemporaryDirectory() as directory:
+            raw, trace, header = (Path(directory) / s for s in ('input', 'trace', 'output'))
+            raw.write_bytes(bytes.fromhex('ffc0 eb00 ebfa'))
+            trace.write_bytes(struct.pack('<QQQ', BASE, BASE+4, 0)*3)
+            cmd = [sys.executable, '-B', arm.__file__, '--raw', raw, '--base', hex(BASE),
+                   '--output', header, '--graph-compact-gprs']
+            rejected = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn('--graph-compact-gprs requires --graph-trace', rejected.stderr)
+            self.assertFalse(header.exists())
+            subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
+            self.assertIn('uint64_t regs[16]; regs[0] = m.r[0];', header.read_text())
+
     def test_independent_accounting_distances(self):
         # A long two-block arm and a shorter three-block arm reach a load
         # and indirect exit. A refusal of that load counts the admission.

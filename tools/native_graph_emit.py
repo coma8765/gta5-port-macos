@@ -1,4 +1,6 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
+import re
+
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local
 
@@ -19,8 +21,61 @@ def fixed_read(i):
     return None
 
 
+_IMPORT = '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
+_EXPORT = '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
+_SLOT = re.compile(r'\bregs\[([0-9]|1[0-5])\]')
+
+
+def compact_bank(lines):
+    """Restrict the two copies to the union of final graph-local operands.
+
+    Leave the original indices intact. Even a write-only slot needs its old
+    value for an early exit or a join reached without executing the write.
+    """
+    lines = list(lines)
+    if lines.count(_IMPORT) != 1 or lines.count(_EXPORT) != 1:
+        return lines
+    first, last = lines.index(_IMPORT), lines.index(_EXPORT)
+    if first >= last:
+        return lines
+    # Admission probes precede the bank. Inspect everything after them,
+    # including stack proofs, implicit RSP updates and FP output references.
+    body = '\n'.join(lines[first+1:last] + lines[last+1:])
+    slots = sorted(set(map(int, _SLOT.findall(body))))
+    if not slots or len(slots) == 16:
+        return lines
+    # TEST and AND combine two explicitly masked values. Ignore that one
+    # binary operator when checking for a possible address escape.
+    masked = r'\(regs\[[0-9]+\] & mask\((?:8|16|32|64)\)\)'
+    checked = re.sub(masked + ' & ' + masked, '', body)
+    if re.search(r'\bregs\b', _SLOT.sub('', body)) or re.search(r'&\s*\(*\s*regs\b', checked):
+        return lines
+    # Only known helpers can see Machine during the graph. None accesses
+    # the backing GPRs. Tail transfers see the already published bank.
+    body = re.sub(r'\breturn (?:b|ordinary|graph)[0-9]+\(m\);|Machine& m\b', '', body)
+    body = re.sub(r'\bfp::(?:word|qword|load_qword|duplicate_qword|broadcast_ss|store|load|copy|'
+                  r'packed|convert_ps|legacy_div|binary|root|compare|multiply_sd|fma_sd|widen|'
+                  r'narrow|convert_signed|truncate_sd|rounded|select_ss|truncate_i64|truncate|'
+                  r'xor_ps|insert|load_dword|vaesdec)(?:<[^>\n]+>)?\(m,', '', body)
+    body = re.sub(r'\bm\.(?:blocks|cancel|commit|copy_vec|fixed_read|flags|left|links|load_vec|'
+                  r'memory|modified|offset_event|operand|pc|publish_scalar|ram|read|record_entry|'
+                  r'refuse|stack_ram|store_vec|write|xmm)\b', '', body)
+    if re.search(r'\bm\b', body):
+        return lines
+    lines[first] = '  uint64_t regs[16];' + ''.join(f' regs[{k}] = m.r[{k}];' for k in slots)
+    lines[last] = '   ' + ''.join(f' m.r[{k}] = regs[{k}];' for k in slots) + ' m.flags = flags;'
+    return lines
+
+
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False):
+         edge_accounting=False, compact_gprs=False):
+    lines = _emit(graph, blocks, bind, lower, fuse, stack, offsets, lazy_flags,
+                  edge_accounting, compact_gprs)
+    yield from compact_bank(lines) if compact_gprs else lines
+
+
+def _emit(graph, blocks, bind, lower, fuse, stack, offsets, lazy_flags, edge_accounting,
+          compact_gprs):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -63,7 +118,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     yield '  }'
     # Every ingress initializes the same local bank. A join can see
     # different dirty registers on each predecessor, including back edges.
-    yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
+    yield _IMPORT
     yield '  uint32_t flags = m.flags;'
     plan_flags = None
     if lazy_flags:
@@ -87,7 +142,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         yield '  uint64_t left = m.left, count = 0;'
         args = ''
     yield f'  auto save = [&](uint64_t pc{args}, bool fault=false) __attribute__((always_inline)) {{'
-    yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
+    yield _EXPORT
     yield '    m.modified |= loaded;'
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
@@ -207,6 +262,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             # Accounting spans the whole graph. Deferred flags cover the
             # producer through the first overwrite on a selected successor.
             flag_range = j <= overwrite or (recipe and j >= len(seq)-2)
+            if compact_gprs and (body, out, cc) != lower(i):
+                raise ValueError('noncanonical graph GPR helper')
             if (distances or flag_range) and body != lower(i)[0]:
                 policy = 'accounting' if distances else 'flag'
                 raise ValueError(f'noncanonical graph {policy} helper')

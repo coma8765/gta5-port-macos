@@ -116,12 +116,14 @@ void accounting_paths() {
     auto check = [](const State& s, Run cfg) {
         struct Pair { Runner control, run; };
         constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
-                               {lazy_offset, accounted_lazy_offset}};
+                               {lazy_offset, accounted_lazy_offset},
+                               {selected, compact}, {granted, compact_granted},
+                               {accounted_lazy_offset, compact_accounted_lazy_offset}};
         for (const auto& [control, run] : pairs) {
             auto a = s, b = s;
             const auto expected = control(a,cfg);
             const auto actual = run(b,cfg);
-            require(a == b && expected == actual, "graph edge accounting mismatch");
+            require(a == b && expected == actual, "graph state or link stats mismatch");
             ++checks;
         }
     };
@@ -166,7 +168,8 @@ void accounting_paths() {
         s.r[1] = arm;
         const unsigned steps = arm ? 7 : 4, blocks = arm ? 2 : 3;
         for (unsigned n = 0; n <= steps+2; ++n) check(s,{.budget=n});
-        for (Runner run : {accounted, accounted_granted, accounted_lazy_offset}) {
+        for (Runner run : {accounted, accounted_granted, accounted_lazy_offset,
+                           compact_accounted_lazy_offset}) {
             for (Run cfg : {Run{.budget=steps}, Run{.cancel_at=blocks},
                             Run{.budget=UINT64_MAX,.fence=s.r[6]}}) {
                 compare(run,s,cfg);
@@ -521,7 +524,8 @@ void flag_paths() {
             const bool taken = flag_branch(edge,op);
             arms |= 1u << taken;
             auto verify = [&](Run cfg, const State& expected) {
-                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
+                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,
+                                   compact_accounted_lazy_offset}) {
                     auto actual = s;
                     const auto stats = run(actual,cfg);
                     require(actual == expected,"flag edge differs from arithmetic oracle");
@@ -547,7 +551,7 @@ void flag_paths() {
             }
             // Compare whole paths against independent, non-graph blocks,
             // including a stale text epoch, side exit and every short cut.
-            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
+            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,compact_accounted_lazy_offset}) {
                 compare(run,s,{});
                 compare(run,s,{.cancel_at=3});
                 if (b == 1 || a == b) {
@@ -559,7 +563,7 @@ void flag_paths() {
             }
             if (!taken) {
                 put(s,s.r[6],s.r[3]+1);
-                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
+                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,compact_accounted_lazy_offset}) {
                     compare(run,s,{});
                     auto side = s;
                     run(side,{});
@@ -583,7 +587,8 @@ void flag_paths() {
         expected.retired = 2*(path+1);
         expected.r[1] += path == 2;
         expected.flags = join_flags[path];
-        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
+        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,
+                           compact_accounted_lazy_offset}) {
             auto result = s;
             const auto stats = run(result,{.fence=s.r[6]});
             require(result == expected && (run == ordinary || stats.blocks == expected.blocks),
@@ -648,6 +653,9 @@ int main() try {
     exercise(accounted);
     exercise(accounted_granted);
     exercise(accounted_lazy_offset);
+    exercise(compact);
+    exercise(compact_granted);
+    exercise(compact_accounted_lazy_offset);
     accounting_paths();
     flag_paths();
     offset_paths();
