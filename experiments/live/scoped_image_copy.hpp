@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_release.hpp"
 #include "scoped_resources.hpp"
+#include "scoped_copy_extent.hpp"
 #include "scoped_copy_layout.hpp"
 #include "scoped_copy_plan.hpp"
 #include "scoped_copy_shader.hpp"
@@ -15,16 +16,14 @@ inline ScopedImageCopy plan_image_copy(const ScopedCopyShader& shader,
         const std::array<uint32_t,12>& c, const std::array<uint32_t,8>& destination) {
     const auto src = scoped_copy_layout(shader.source);
     const auto dst = scoped_copy_layout(destination);
-    auto fits = [](uint32_t origin, uint32_t extent, uint32_t size) {
-        return extent && origin < size && extent <= size - origin;
-    };
     if (shader.source[3] >> 28 != 9 || (destination[3] >> 28) != (shader.array ? 13u : 9u) ||
-        src.format != dst.format || !fits(c[4], c[8], src.width) || !fits(c[5], c[9], src.height) ||
-        !fits(c[0], c[8], dst.width) || !fits(c[1], c[9], dst.height) ||
-        c[2] >= dst.layers || c[10] != 1 ||
-        shader.grid != std::array<uint32_t,3>{(c[8]+7)/8, (c[9]+7)/8, 1})
+        src.format != dst.format)
         throw std::runtime_error("invalid_scoped_copy_extent");
-    return {src, dst, c[4], c[5], c[0], c[1], c[2], c[8], c[9]};
+    const auto layer = validate_copy_extent(c, shader.grid, src.width, src.height,
+                                            dst.width, dst.height, dst.layers, shader.array);
+    validate_copy_ranges(src.address, src.slice_pitch, dst.address + layer * dst.slice_pitch,
+                         dst.slice_pitch, shader.constants, shader.destination);
+    return {src, dst, c[4], c[5], c[0], c[1], layer, c[8], c[9]};
 }
 
 // Both integer views have identical component order. Uncovered tile
@@ -56,11 +55,7 @@ inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services:
     ScopedWriteSet journal(engine, mappings, capture, descriptor);
     size_t budget = 8u << 20;
     stage_scoped_ordered(plan, journal, clock_ticks, [&](size_t offset) {
-        const auto shader = decode_scoped_copy(capture, offset);
-        const auto program = shaders.verified_program(engine.memory(),
-            {0x20c, uint32_t(shader.entry >> 8), 0x20d, uint32_t(shader.entry >> 40)}, owned);
-        if (!program || program->record.code != shader.entry || program->sizes.code != shader.code_bytes)
-            throw std::runtime_error("unverified_scoped_copy_shader");
+        const auto shader = verified_scoped_copy(engine, shaders, capture, offset, owned, plan.dispatches);
         std::array<uint32_t,12> c;
         std::array<uint32_t,8> dst;
         std::memcpy(c.data(), gpu::resource_range(shader.constants, sizeof(c), memory).data(), sizeof(c));

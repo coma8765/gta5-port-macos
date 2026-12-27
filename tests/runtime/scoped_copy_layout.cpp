@@ -1,4 +1,5 @@
 #include "scoped_image_copy.hpp"
+#include "scoped_copy_program_test.hpp"
 
 #include <array>
 #include <iostream>
@@ -45,9 +46,51 @@ void verify(const Image& image, size_t bytes, uint32_t side, uint32_t format,
     reject([&] { view.offset(0,side); });
     reject([&] { view.offset(0,0,1); });
 }
+
+void verify_2d_copy() {
+    ScopedCopyShader shader{};
+    shader.source = red;
+    shader.grid = {2, 2, 1};
+    auto target = red;
+    target[0] += 32 * 256; // adjacent to the 944x944 source
+    target[2] = (128u << 14) | 64u; // 260x129
+    std::array<uint32_t,12> c{251,120,UINT32_MAX,0,935,935,0,0,9,9,1};
+    const auto op = plan_image_copy(shader, c, target);
+    check(op.layer == 0 && op.target.slice_pitch == 4 * 65536 &&
+          op.target.width == 260 && op.target.height == 129);
+    std::vector<uint8_t> source(op.source.slice_pitch), output(op.target.slice_pitch, 0xff);
+    source[op.source.offset(943,943) + 1] = 0xab;
+    apply_image_copy(op, source, output);
+    check(output[op.target.offset(259,128) + 1] == 0xab &&
+          std::ranges::count(output, 0xff) == output.size() - 9*9*2);
+    for (auto i : {0,1,4,5,8,9}) {
+        auto bad = c;
+        ++bad[i];
+        reject([&] { plan_image_copy(shader, bad, target); });
+    }
+    for (auto i : {8,9}) {
+        auto bad = c;
+        bad[i] = 0;
+        reject([&] { plan_image_copy(shader, bad, target); });
+    }
+    auto overlapping = target;
+    overlapping[0] -= 256;
+    reject([&] { plan_image_copy(shader, c, overlapping); });
+    overlapping[0] = red[0] - 256;
+    reject([&] { plan_image_copy(shader, c, overlapping); });
+    shader.constants = op.target.address - sizeof(c) + 4;
+    reject([&] { plan_image_copy(shader, c, target); });
+    shader.constants -= 4;
+    shader.destination = op.target.address + op.target.slice_pitch - 4;
+    reject([&] { plan_image_copy(shader, c, target); });
+    shader.destination += 4;
+    check(plan_image_copy(shader, c, target).width == 9);
+}
 }
 
 int main() try {
+    verify_copy_program(check, [](auto action) { reject(action); });
+    verify_2d_copy();
     verify(rgba, 16 * 65536, 236, 75, 16, std::array{64u,128u,512u,2048u,8192u,32768u},
            std::array{16u,32u,256u,1024u,4096u,16384u});
     verify(red, 32 * 65536, 944, 11, 2, std::array{2u,4u,8u,128u,512u,2048u,8192u,32768u},
@@ -66,6 +109,11 @@ int main() try {
     shader.source = rgba;
     std::array<uint32_t,12> constants{61,63,2,0,120,127,0,0,9,5,1,0x12345678};
     auto op = plan_image_copy(shader, constants, array);
+    auto alias = constants;
+    alias[2] = 0;
+    reject([&] { plan_image_copy(shader, alias, array); });
+    alias[2] = 1;
+    check(plan_image_copy(shader, alias, array).layer == 1);
     std::vector<uint8_t> src(whole.slice_pitch, 0x5a), dst(whole.slice_pitch, 0xdd);
     src[whole.offset(128,131)] = 0x87;
     apply_image_copy(op, src, dst);

@@ -26,6 +26,7 @@ inline std::vector<ScopedDispatchState> capture_indexed_compute(
         require(reg < 0x400);
         // Full-image stores require a zero group origin on all axes.
         if (reg >= 0x204 && reg <= 0x206) require(!value);
+        if (reg == 0x212) state.resource1 = value;
         if (reg == 0x213) state.resource2 = value;
         if (reg >= 0x207 && reg <= 0x209) state.threads[reg - 0x207] = value;
         if (reg >= 0x240 && reg < 0x240 + state.user.size()) {

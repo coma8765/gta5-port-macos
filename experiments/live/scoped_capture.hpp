@@ -38,6 +38,7 @@ struct ScopedDispatchState {
     std::array<bool, 16> present;
     std::array<uint32_t, 3> threads;
     uint32_t resource2;
+    uint32_t resource1{};
 };
 
 // Failure diagnostics may inspect the first direct dispatch only. Never
