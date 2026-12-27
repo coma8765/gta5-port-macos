@@ -671,6 +671,7 @@ void protected_compute_image(cpu::Engine& engine) {
           !owned(boundary - 8, 304, false), "shader image segment limits");
     reject_code(boundary - 256); // contiguous GPU-readable segments, neither owns the full span
     reject_code(outside);
+    const auto pristine = bytes;
     check(!shaders.create(engine.memory(), output, meta, program, owned), "image compute creation");
     put(bytes, 16, program);
     put(bytes, 32, meta + 96);
@@ -718,6 +719,53 @@ void protected_compute_image(cpu::Engine& engine) {
     submission = original;
     check(!dump_scoped_compute_isa(engine,mappings,shaders,program,submission,owned,path),
           "diagnostic alias with submit descriptor");
+    // A failed indirect bind occurs before a following direct user-data
+    // write. Its diagnostic must still describe those inline registers.
+    constexpr uint64_t table = 0x33000000;
+    engine.write(slot, std::bit_cast<std::array<uint8_t,8>>(table));
+    check(!mappings.map(engine, {.rdi=slot,.rsi=page,.rdx=0x32,.rcx=0x10,.r8=0},
+        [](uint64_t a, uint64_t n) { return a == table && n == page; },
+        [](uint64_t p, uint64_t n) { return !p && n == page; }), "probe register table map");
+    auto registers = std::array<uint32_t,14>{0x20c,pair[1],0x20d,pair[3],
+        0x207,8,0x208,8,0x209,1,0x212,0x11223344,0x213,0xb98};
+    auto store_registers = [&] {
+        engine.write(table,std::bit_cast<std::array<uint8_t,sizeof(registers)>>(registers));
+    };
+    store_registers();
+    submission.commands.words = {0xc0036300, table, 0, 0x80000000, 7,
+        0xc0047600, 0x240, 0xdeadcafe, 4, 0xabcd, 5, 0xc0031500, 5, 5, 33, 0x41};
+    auto rejection = [&](const auto& registry, auto&& owns, std::string_view reason) {
+        FILE* log = std::tmpfile();
+        check(log, "probe log");
+        const bool saved = dump_scoped_compute_isa(engine,mappings,registry,slot,submission,owns,path,log);
+        std::rewind(log);
+        std::array<char,1600> output_line{};
+        const auto length = std::fread(output_line.data(),1,output_line.size(),log);
+        std::fclose(log);
+        std::string_view line(output_line.data(),length);
+        check(!saved && access(path,F_OK) && length < 1536 && line.find(reason) != line.npos &&
+              line.find("table=33000000/56 mapped=1 gpu_read=1") != line.npos &&
+              line.find("dispatch=5,5,33,00000041 threads=8,8,1") != line.npos &&
+              line.find("user=deadcafe,00000004,0000abcd,00000005") != line.npos &&
+              line.find("isa") == line.npos, "missing compute rejection diagnostic");
+    };
+    rejection(shaders,denied_code,"reason=unowned_shader_code");
+    registers[3] ^= 0x10000;
+    store_registers();
+    rejection(shaders,owned,"reason=absent_program_pair");
+    registers[3] ^= 0x10000;
+    store_registers();
+    auto stale = bytes;
+    stale[80] ^= 1;
+    engine.write(meta,stale);
+    rejection(shaders,owned,"reason=changed_shader_header");
+    engine.write(meta,bytes);
+    auto duplicates = shaders;
+    engine.write(meta + 512,pristine);
+    check(!duplicates.create(engine.memory(),output,meta + 512,program,owned), "duplicate program fixture");
+    rejection(duplicates,owned,"reason=ambiguous_program_pair");
+    check(save() && !unlink(path), "verified indirect compute capture");
+    submission = original;
     check(save() && !save() && submission == original, "exclusive immutable diagnostic");
     struct stat info{};
     check(!stat(path,&info) && !(info.st_mode & 077) && info.st_size < 4096, "diagnostic permissions");

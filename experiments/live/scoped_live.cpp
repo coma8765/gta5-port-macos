@@ -353,30 +353,32 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     std::optional<Parked> parked;
     auto execute_segment = [&](ScopedCommandChain chain, gpu::SubmissionCapture& capture,
                                uint64_t descriptor, ScopedChainState state) {
-        ScopedWriteSet journal(engine, mappings, capture, descriptor);
         auto pending_registers = queue_registers;
+        const auto owned = [&](uint64_t at, uint64_t bytes, bool code) {
+            return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+        };
+        std::optional<ScopedWriteSet> writes;
         ScopedGraphicsResult flip;
         try {
+            const auto compute = prepare_chain_compute(engine, mappings, shaders, descriptor,
+                capture, chain, pending_registers, owned);
+            auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture, descriptor);
             flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
-            [&](auto packets, ScopedWriteSet& writes, uint32_t, uint32_t) {
-                stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
-                    packets, writes, [&](uint64_t at, uint64_t bytes, bool code) {
-                        return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                    });
-            }, [&](uint32_t handle, uint32_t index) {
-                check(!state.render_target && !state.last_target, "invalid_scoped_render_wait");
-                state.render_target = video.validate_render_wait(engine, mappings, handle, index);
-                state.render_handle = handle;
-                state.render_index = index;
-            });
-        } catch (const std::runtime_error&) {
-            dump_scoped_compute_isa(engine, mappings, shaders, descriptor, capture,
-                [&](uint64_t at, uint64_t bytes, bool code) {
-                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                });
+                [&](auto packets, ScopedWriteSet& batch, uint32_t, uint32_t) {
+                    stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
+                                            packets, batch, owned);
+                }, [&](uint32_t handle, uint32_t index) {
+                    check(!state.render_target && !state.last_target, "invalid_scoped_render_wait");
+                    state.render_target = video.validate_render_wait(engine, mappings, handle, index);
+                    state.render_handle = handle;
+                    state.render_index = index;
+                }, compute ? &*compute : nullptr);
+            state.stage(journal);
+        } catch (...) {
+            dump_scoped_compute_isa(engine, mappings, shaders, descriptor, capture, owned);
             throw;
         }
-        state.stage(journal);
+        auto& journal = *writes;
         if (flip.handle) {
             video.validate_surface(engine, mappings, flip.handle, flip.index);
             const auto& group = *video.registration(flip.handle);

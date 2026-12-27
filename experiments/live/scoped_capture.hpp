@@ -26,6 +26,24 @@ struct ScopedDispatchState {
 struct ScopedComputeProbe {
     services::Shader::ProgramPair pair{};
     uint32_t resource1{};
+    const char* failure{};
+    size_t offset{};
+    gpu::BufferRange table{}, header{}, code{};
+    std::array<uint32_t, 3> threads{};
+    uint32_t resource2{};
+    std::array<uint32_t, 16> user{};
+    std::array<bool, 16> present{};
+
+    // Retain only compute state, never table payloads or pointed-to data.
+    void observe(uint32_t reg, uint32_t value) {
+        if (reg >= 0x207 && reg <= 0x209) threads[reg - 0x207] = value;
+        if (reg == 0x212) resource1 = value;
+        if (reg == 0x213) resource2 = value;
+        if (reg >= 0x240 && reg < 0x240 + user.size()) {
+            user[reg - 0x240] = value;
+            present[reg - 0x240] = true;
+        }
+    }
 };
 
 // Capture the paused input state, never the result of a predicate or a dispatch.
@@ -80,7 +98,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
     uint32_t resource2{};
     std::vector<ScopedDispatchState> states;
     auto write_sh = [&](uint32_t reg, uint32_t value) {
-        if (probe && reg == 0x212) probe->resource1 = value;
+        if (probe) probe->observe(reg, value);
         if (reg == 0x213) resource2 = value;
         if (reg >= 0x207 && reg <= 0x209) threads[reg - 0x207] = value;
         if (reg >= 0x240 && reg < 0x240 + user.size()) {
@@ -99,7 +117,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         }
         if (verified.size() >= gpu::max_submission_resources)
             throw std::runtime_error("scoped_capture_work_limit");
-        const auto program = shaders.verified_program(engine.memory(), pair, owned);
+        const auto program = shaders.verified_program(engine.memory(), pair, owned, probe ? &probe->failure : nullptr);
         if (!program || (probe && program->record.type != 0)) throw std::runtime_error("unverified_scoped_shader");
         snapshot(program->record.header, program->sizes.header, Kind::header);
         const auto& bytes = snapshot(program->record.code, program->sizes.code, Kind::code);
@@ -114,6 +132,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
     };
     auto scan = [&](auto&& self, Words stream, bool child) -> void {
         while (!stream.empty()) {
+            if (probe) probe->offset = size_t(stream.data() - root.data());
             const auto h = stream[0];
             if (h == 0xffff1000u || (h >> 30) == 2) {
                 stream = stream.subspan(1);
@@ -205,8 +224,14 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
             if (op != 0x9f && op != 0x63 && op != 0x64) continue;
             if (size != 5 || (h & 255) || p[3] != 0x80000000 || !p[4] || p[4] > 0x3fff)
                 throw std::runtime_error("invalid_scoped_table");
-            const auto pairs = words(p[1] | (uint64_t(p[2]) << 32), 2 * p[4], Kind::table);
+            const auto table = p[1] | (uint64_t(p[2]) << 32);
+            if (probe) probe->table = {table, 8u * p[4]};
+            const auto pairs = words(table, 2 * p[4], Kind::table);
             if (op != 0x63) continue;
+            // Binding may reject the first pair. Preserve later compute
+            // dimensions from the same checked table for the failure report.
+            if (probe)
+                for (size_t i = 0; i < pairs.size(); i += 2) probe->observe(pairs[i], pairs[i + 1]);
             for (size_t i = 0; i < pairs.size(); i += 2) {
                 const auto reg = pairs[i];
                 write_sh(reg, pairs[i + 1]);
