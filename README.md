@@ -173,6 +173,26 @@ static checks and both synthetic gains remain available.
 
 ## Reproduce the experiments
 
+In a checked Release build, run `build/ps5_live "$SOURCE"` with a package
+or extracted directory. Use `build/ps5_live "$SOURCE" --auto OPTIONS` to
+supply options for the selected mode. A verified compatibility image uses
+`--execute-launch` and its prepared shader library. Other inputs go through
+`--execute-scoped`, which checks the module format, imports and startup
+contract and stops on unsupported operations. To test shared startup even
+for a qualified image, select `--execute-scoped` explicitly. The compatibility
+path still checks recorded service calls after CRT initialization.
+
+Both Metal paths use the same color encoder and resource bindings. The
+indexed shader profiles and guest command checks remain restricted. On a
+Metal Mac, compare a trusted prior implementation with the current one
+using [the generated parity test](tests/gpu/compare_scoped_indexed.sh).
+For a guest comparison, resume each build from the same compatible checkpoint
+with the same stopping condition. Set `PS5_SCOPED_READBACK_DIR` to a fresh
+directory per run, leave `PS5_SCOPED_READBACK_CHANGES` unset and run
+`python3 tests/integration/compare_scoped_flips.py OLD_DIR NEW_DIR`.
+This checks the complete sequence of saved RGB frames and requires at
+least one nonuniform frame. Keep all checkpoints and readbacks private.
+
 For repeated debugging with `--execute-scoped`, see [saving and restoring
 guest checkpoints](docs/scoped-checkpoints.md). Add [runtime validation](docs/scoped-runtime-validation.md) to inspect failed imports, provider errors and the preceding 256 call attempts.
 
