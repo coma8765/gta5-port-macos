@@ -56,6 +56,12 @@ public:
     bool write_pending_xmm(int reg, const void* value);
 #endif
     Boundary dispatch(uc_engine*, Run&);
+#ifdef PS5_ARM_SERVICE_RESUME
+    // Private engine handoff. No mappings, values or code pointers are
+    // authorized by this word. The normal dispatcher still resolves RIP.
+    struct Controls { uint64_t pc{}; uint32_t flags{}, mxcsr{}; };
+    Boundary dispatch(uc_engine*, Run&, Controls&);
+#endif
     bool entry(uint64_t pc);
     void observe_reentry(uint64_t pc, uint64_t instructions);
     void select_fallback(Decline, Policy);

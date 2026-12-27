@@ -200,6 +200,35 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
 
+### Checked service continuations
+
+Build the private program or CPU fixture with
+`-DPS5_ARM_SERVICE_RESUME=ON` (default OFF). Enable native primary
+execution and `PS5_FEX_LAZY_STATE=1`. In the same binary use
+`PS5_EXPERIMENT_ARM_SERVICE_RESUME=verify` for correctness, `1` for
+the experiment and `0` for the control. The signed fixture test is
+`ctest -R '^cpu[.]native_service_resume$' --output-on-failure`.
+
+A generated service exit can offer its exported EFLAGS and MXCSR when
+the full register bank remains resident. The original checked C3 must
+reread the stack and successfully commit on the same primary owner.
+The resulting RIP and preserved controls can replace the next dispatch's
+register reads once. The host FP mode is still checked. Guest code,
+mapping and permission checks run at the new RIP. No code pointer or guest
+memory value is retained. A failed return, context switch, spilled bank or
+intervening control write prevents reuse. A zero budget, cancellation or
+expired deadline consumes the opportunity even when no instruction runs.
+The scheduler, service body, checked return and next dispatch stay separate.
+
+`ARM_RESUME_CONTROLS` reports cumulative counts at executor destruction.
+`offered` counts eligible native service exits, `resumed` counts reused
+RIP/EFLAGS pairs and `mxcsr` counts avoided FP-control imports. A
+continuation can stop or fall back before an FP check. In verification
+mode the engine independently reads all three controls from Unicorn
+before reuse and fails on any mismatch. Require a positive `resumed`
+count equal to `verified` in this mode. Compare complete signed replays
+including scheduler transitions, outputs and final state in both orders.
+
 ### Worker-local register checks
 
 Build with `-DPS5_ARM_WORKER_SHADOW=ON` and a native program or fixture.

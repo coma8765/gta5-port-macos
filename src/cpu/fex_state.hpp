@@ -26,6 +26,10 @@ struct FexExit {
     // flags still holds the unmodified Unicorn entry word.
     bool compact{};
     uint32_t compact_flags{};
+    uint32_t published_flags(uint32_t result) const {
+        constexpr uint32_t arithmetic = 0x8d5; // CF PF AF ZF SF OF
+        return (flags & ~arithmetic) | (result & arithmetic);
+    }
 };
 
 // A failed export is fatal to the current run. Never replay after a
