@@ -85,13 +85,13 @@ class ScopedEventFlag {
         ++next;
         return 0;
     }
-    uint32_t resume(cpu::GuestMemory& m, const Wait& request, std::vector<Wait>::iterator it) {
+    std::optional<uint32_t> resume(cpu::GuestMemory& m, const Wait& request, std::vector<Wait>::iterator it) {
         if (it->handle != request.handle || it->mask != request.mask || it->mode != request.mode ||
             it->output != request.output || it->timeout != request.timeout)
             throw std::runtime_error("changed_event_flag_wait");
         const auto now = Clock::now();
         if (!it->status) {
-            if (!it->elapsed(now)) throw std::runtime_error("event_flag_wait");
+            if (!it->elapsed(now)) return std::nullopt;
             it->status = expired;
             it->result = flags.at(it->handle).bits;
         }
@@ -132,6 +132,15 @@ public:
         return it == waits.end() ? Deadline{} : it->until;
     }
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r, uint64_t fs) {
+        auto result = try_dispatch(nid, m, r, fs);
+        if (!result) throw std::runtime_error("event_flag_wait");
+        return *result;
+    }
+
+    // A parked import has no guest return value yet. A retry before its
+    // wakeup reuses the same queue position and absolute deadline.
+    std::optional<uint32_t> try_dispatch(std::string_view nid, cpu::GuestMemory& m,
+                                         const cpu::Registers& r, uint64_t fs) {
         const auto& ids = scoped_event_flag_nids;
         if (nid == ids[0]) return create(m, r);
         Wait request{fs, r.rdi, r.rsi, r.rcx, r.r8, uint32_t(r.rdx)};
@@ -182,7 +191,7 @@ public:
             return fault;
         if (waits.size() >= 65) return exhausted;
         waits.push_back(request);
-        throw std::runtime_error("event_flag_wait");
+        return std::nullopt;
     }
 };
 }

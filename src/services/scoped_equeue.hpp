@@ -63,7 +63,9 @@ class ScopedEqueue {
         return std::find_if(q.begin(), q.end(), [&](const auto& e) { return e.id == id && e.filter == filter; });
     }
 
-    uint32_t wait(cpu::GuestMemory& m, const cpu::Registers& r) {
+public:
+    // A pending wait yields to the scheduler without completing the import.
+    std::optional<uint32_t> try_wait(cpu::GuestMemory& m, const cpu::Registers& r) {
         // Copy the timeout only once. Another waiter can consume the event
         // between notification and retry, so keep the original deadline.
         auto previous = timed.extract(r.fs);
@@ -108,14 +110,14 @@ class ScopedEqueue {
         }
         queue.splice(queue.end(), requeued);
         if (events.empty()) {
-            if (!r.r8) throw std::runtime_error("equeue_would_block");
+            if (!r.r8) return std::nullopt;
             const auto now = Clock::now();
             const auto until = previous ? previous.mapped().until :
                 now + std::chrono::microseconds(std::bit_cast<uint32_t>(timeout));
             if (until > now) {
                 if (timed.size() >= 65) return fail(error + 35);
                 timed.emplace(r.fs, TimedWait{r.rdi, until});
-                throw std::runtime_error("equeue_would_block");
+                return std::nullopt;
             }
             return store(m, r.rcx, uint32_t{0}) ? error + 60 : fault;
         }
@@ -126,7 +128,6 @@ class ScopedEqueue {
         return store(m, r.rcx, uint32_t(events.size())) ? 0 : fault;
     }
 
-public:
     template<class A> void checkpoint(A& ar) { ar(queues, next, timed); }
 
     bool has_timed_waits() const { return !timed.empty(); }
@@ -190,7 +191,11 @@ public:
             return 0;
         }
         if (nid == destroy) return queues.erase(r.rdi) ? 0 : bad;
-        if (nid == wait_id) return wait(m, r);
+        if (nid == wait_id) {
+            const auto result = try_wait(m, r);
+            if (!result) throw std::runtime_error("equeue_would_block");
+            return *result;
+        }
         if (nid == get_id || nid == get_data) {
             const uint64_t at = nid == get_id ? 0 : 16;
             std::array<uint8_t, 8> bytes;

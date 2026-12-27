@@ -56,6 +56,18 @@ int main() {
     check(call(trigger, handle, 7) == err + 2 && q.trigger_ampr(handle, 7, 0) == err + 2);
     check(!call(add_user, handle, 7) && !call(add_ampr, handle, 7, 0x1234));
     check(poll(2) == err + 60 && m.get<uint32_t>(count) == 0);
+    cpu::Registers wait_regs{.rdi=handle, .rsi=events, .rdx=1, .rcx=count};
+    check(!q.try_wait(m, wait_regs) && !q.has_timed_waits());
+    wait_regs.r8 = timeout;
+    check(q.try_wait(m, wait_regs) == err + 60);
+    const uint32_t micros = 60000000;
+    std::memcpy(m.bytes.data() + 40, &micros, sizeof(micros));
+    check(!q.try_wait(m, wait_regs));
+    const auto original = q.deadline(wait_regs.fs);
+    std::fill_n(m.bytes.data() + 40, 4, 0);
+    check(q.has_timed_waits() && !q.try_wait(m, wait_regs) && q.deadline(wait_regs.fs) == original);
+    check(!call(trigger, handle, 7, 2) && q.try_wait(m, wait_regs) == 0 && !q.has_timed_waits());
+    check(m.get<uint32_t>(count) == 1 && call(get_data, events) == 2);
     m.bytes[40] = 1;
     for (uint64_t address : {uint64_t{0}, timeout}) {
         bool stopped = false;

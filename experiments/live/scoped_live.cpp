@@ -1178,7 +1178,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = 0;
             } else if (b.required.module == "libkernel.prx" &&
                        std::ranges::count(services::scoped_event_flag_nids, nid)) {
-                value = flags.dispatch(nid, engine.memory(), regs, regs.fs);
+                auto result = flags.try_dispatch(nid, engine.memory(), regs, regs.fs);
+                if (!result) {
+                    schedule.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));
+                    continue;
+                }
+                value = *result;
                 if (!value && (nid == services::scoped_event_flag_nids[1] || nid == services::scoped_event_flag_nids[2]))
                     schedule.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
             } else if (const auto worker_op = scoped_worker_operation(nid);
@@ -1207,6 +1212,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 } else if (nid == scoped_setjmp_nid) {
                     checked_fallback_offer(pc, b);
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
+                } else if (nid == services::scoped_equeue_nids.back()) {
+                    checked_fallback_offer(pc, b);
+                    const auto result = queues.try_wait(engine.memory(), regs);
+                    if (!result) {
+                        if (regs.r8) schedule.sleep_until_ready(event, progress.caller, queues.deadline(regs.fs));
+                        else schedule.sleep_on_queue(event, progress.caller);
+                        continue;
+                    }
+                    value = *result;
                 } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
                 // Both AMPR completions and user events originate in the fallback providers.
                 schedule.notify_queues(queues);
@@ -1339,19 +1353,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
             if (reason == "scoped_cond_release") schedule.wake();
-            else if (reason == "event_flag_wait" && nid == services::scoped_event_flag_nids[3]) {
-                schedule.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));
-                continue;
-            } else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
-                reason != "equeue_would_block") throw;
+            else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait") throw;
             if (reason == "scoped_cond_release" &&
                 (services::scoped_posix::operation(nid) == services::scoped_posix::cond_wait ||
                  nid == services::scoped_posix::cond_timedwait || nid == "BmMjYxmew1w"))
                 schedule.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
-            else if (reason == "equeue_would_block" && regs.r8)
-                schedule.sleep_until_ready(event, progress.caller, queues.deadline(regs.fs));
-            else if (reason == "equeue_would_block")
-                schedule.sleep_on_queue(event, progress.caller);
             else schedule.park(event, progress.caller);
             continue;
         }
