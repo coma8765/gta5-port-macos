@@ -1,6 +1,7 @@
 #pragma once
 #include "../gpu/realtime_surface_write.hpp"
 #include "scoped_chain_shader.hpp"
+#include "scoped_chain_arguments.hpp"
 #include "scoped_gpu_failure.hpp"
 #include "scoped_chain_effect.hpp"
 #include "scoped_release.hpp"
@@ -133,6 +134,7 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
 struct ScopedChainState {
     std::map<uint32_t,uint32_t> cx{initial_scissors.begin(),initial_scissors.end()}, sh, uc;
     uint32_t instances{};
+    uint64_t argument_base{};
     uint64_t last_target{}, render_target{};
     uint32_t render_handle{}, render_index{};
     size_t remaining = gpu::max_submission_bytes;
@@ -227,12 +229,61 @@ inline void stage_chain_triangles(const ChainDraw& draw, std::span<const uint8_t
     }
 }
 
+// Apply persistent setup packets in order, keeping the consumed range
+// local to this draw. The caller owns a private register copy until commit.
+inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegisters& registers,
+        ChainDrawPackets& packets, auto&& input, auto&& require) {
+    using W = uint32_t;
+    if (packets.inherited_base) state.argument_base = packets.inherited_base;
+    auto& words = packets.words;
+    auto& cx = state.cx;
+    cx.try_emplace(0x292,2); // viewport scissor enabled by default
+    auto& sh = state.sh;
+    auto& uc = state.uc;
+    auto& instances = state.instances;
+    auto& tables = state.tables;
+    while (words.size() > 3 && words.front() != 0xc0032400) {
+        const auto h = words.front();
+        const size_t n = 2 + ((h >> 16) & 0x3fff);
+        require(n <= words.size());
+        const auto p = words.first(n);
+        if (h == 0xc0039f00 || h == 0xc0036300 || h == 0xc0036400) {
+            require(++tables <= gpu::max_submission_resources && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff);
+            const auto data = input(p[1] | (uint64_t(p[2]) << 32), 8ull * p[4]);
+            require(data.size() == 8ull * p[4]);
+            auto& bank = h == 0xc0039f00 ? cx : h == 0xc0036300 ? sh : uc;
+            for (size_t i = 0; i < data.size(); i += 8) {
+                std::array<W,2> pair;
+                std::memcpy(pair.data(), data.data()+i, 8);
+                require(pair[0] < 0x400);
+                bank[pair[0]] = pair[1];
+            }
+        } else if ((h & 0xc000ffff) == 0xc0007600 && n >= 3) {
+            require(p[1] < 0xac && registers.update(p[1], p.subspan(2)));
+            for (size_t i = 2; i < n; ++i) sh[p[1] + i - 2] = p[i];
+        } else if (h == 0xc0017900 && (p[1] == 0x24a || p[1] == 0x242)) uc[p[1]] = p[2];
+        else if (h == 0xc0021100) state.argument_base = chain_argument_base(p,require);
+        else if (h == 0xc0002f00) instances = p[1];
+        else require(false);
+        words = words.subspan(n);
+    }
+
+    if (!words.empty() && words.front() == 0xc0032400) {
+        return chain_indirect_range(words,state.argument_base,input,require);
+    } else {
+        require(words.size() == 3 && words[0] == 0xc0012d00 && words[2] == 2 && instances == 1);
+        require(uc.contains(0x24a));
+        return {uc.at(0x24a),words[1]};
+    }
+}
+
 // Packet and raster state are checked independently of the shader lowering.
 // The guest remains paused. All dependencies are protected through commit.
 inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedChainState& state, ScopedQueueRegisters& registers,
-        std::span<const uint32_t> words, ScopedWriteSet& journal,
+        ChainDrawPackets packets, ScopedWriteSet& journal,
         auto&& owned) {
+    auto& words = packets.words;
     const auto total = words.size();
     auto require = [&](bool ok, unsigned line = __builtin_LINE()) {
         if (!ok) throw ScopedDrawFailure("unsupported_scoped_chain_draw", total - words.size(), line);
@@ -249,39 +300,13 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     using W = uint32_t;
     using Bank = std::map<W,W>;
     auto& cx = state.cx;
-    cx.try_emplace(0x292,2); // viewport scissor enabled by default
     auto& sh = state.sh;
     auto& uc = state.uc;
     auto get = [&](const Bank& bank, W key, unsigned line = __builtin_LINE()) {
         if (!bank.contains(key)) throw ScopedDrawFailure("missing_scoped_chain_register", total - words.size(), line);
         return bank.at(key);
     };
-    auto& instances = state.instances;
-    auto& tables = state.tables;
-    while (words.size() > 3) {
-        const auto h = words.front();
-        const size_t n = 2 + ((h >> 16) & 0x3fff);
-        require(n <= words.size());
-        const auto p = words.first(n);
-        if (h == 0xc0039f00 || h == 0xc0036300 || h == 0xc0036400) {
-            require(++tables <= gpu::max_submission_resources && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff);
-            const auto data = input(p[1] | (uint64_t(p[2]) << 32), 8ull * p[4]);
-            auto& bank = h == 0xc0039f00 ? cx : h == 0xc0036300 ? sh : uc;
-            for (size_t i = 0; i < data.size(); i += 8) {
-                std::array<W,2> pair;
-                std::memcpy(pair.data(), data.data()+i, 8);
-                require(pair[0] < 0x400);
-                bank[pair[0]] = pair[1];
-            }
-        } else if ((h & 0xc000ffff) == 0xc0007600 && n >= 3) {
-            require(p[1] < 0xac && registers.update(p[1], p.subspan(2)));
-            for (size_t i = 2; i < n; ++i) sh[p[1] + i - 2] = p[i];
-        } else if (h == 0xc0017900 && (p[1] == 0x24a || p[1] == 0x242)) uc[p[1]] = p[2];
-        else if (h == 0xc0002f00) instances = p[1];
-        else require(false);
-        words = words.subspan(n);
-    }
-    require(words.size() == 3 && words[0] == 0xc0012d00 && words[2] == 2 && instances == 1);
+    const auto range = reduce_chain_draw(state,registers,packets,input,require);
     auto c = [&](W key) { return get(cx,key); };
     // GFX10 CB_COLOR0, SW_64KB_R_X, uncompressed RGBA8, full target.
     const auto width = 1 + (c(0x3b0) >> 14), height = 1 + (c(0x3b0) & 0x3fff);
@@ -299,8 +324,8 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     require(c(0x8e) == 15 && c(0x8f) == 15 && !(c(0x200) & 7) &&
             c(0x206) == 0x43f && c(0x1c5) == 4 && c(0x203) == 0x10);
     const auto draw = resolve_chain_draw(c, [&](W reg) { return get(sh,reg); },
-        get(uc,0x242), get(uc,0x24a), words[1], width, height, require);
-    const uint64_t work = uint64_t(surface.size) * (words[1]/3);
+        get(uc,0x242), range.first, range.count, width, height, require);
+    const uint64_t work = uint64_t(surface.size) * (range.count/3);
     require(work <= state.raster_bytes);
     state.raster_bytes -= work;
     auto program = [&](W slot) {
@@ -332,7 +357,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     if (draw.rectangle) {
         stage_chain_effect(cx, draw, vs, ps, read, surface,
-            [&](bool clear) { return image.writable(clear); }, journal);
+            [&](bool clear) { return image.writable(clear); }, &journal);
     } else {
         require(!draw.raster.blend_equations->enabled && c(0x205) == 0x1000248 &&
                 c(0x204) == 0xc080000);

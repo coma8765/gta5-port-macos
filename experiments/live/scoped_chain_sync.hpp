@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_chain_compute.hpp"
+#include "scoped_chain_arguments.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_gpu_failure.hpp"
 
@@ -96,6 +97,7 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
     };
 
     for (const auto& range : chain.consumed) journal.protect_image(range.address, range.bytes);
+    uint64_t inherited_base{};
     for (const auto& parent : chain.parents) {
         parent_segment = &parent;
         words = parent.words;
@@ -103,6 +105,12 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         journal.protect_parent(parent);
         words = words.first(words.size() - 4);
         while (!words.empty()) {
+            if (words.front() == 0xc0021100) {
+                require(words.size() >= 4);
+                inherited_base = chain_argument_base(words.first(4),require);
+                words = words.subspan(4);
+                continue;
+            }
             const auto n = synchronization(words, true);
             require(n != 0);
             words = words.subspan(n);
@@ -144,20 +152,23 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
     while (!words.empty() && words.front() != 0xc004105c && words.front() != 0xc0001000 &&
            words.front() != 0xc0005900) {
         const auto start = words;
-        while (!words.empty() && words.front() != 0xc0012d00) {
+        while (!words.empty() && words.front() != 0xc0012d00 && words.front() != 0xc0032400) {
             const auto h = words.front();
             const size_t n = 2 + ((h >> 16) & 0x3fff);
             require(n <= words.size() && (h == 0xc0036300 || h == 0xc0036400 || h == 0xc0039f00 ||
-                    h == 0xc0002f00 || ((h >> 30) == 3 && n >= 3 &&
+                    h == 0xc0002f00 || h == 0xc0021100 || ((h >> 30) == 3 && n >= 3 &&
                     ((h & 0xffff) == 0x7600 || (h & 0xffff) == 0x7900))));
             words = words.subspan(n);
         }
-        require(words.size() >= 3 && words[1] && words[2] == 2 && draws.size() < 64);
-        words = words.subspan(3);
+        require(!words.empty() && draws.size() < 64);
+        const bool indirect = words.front() == 0xc0032400;
+        const size_t length = indirect ? 5 : 3;
+        require(words.size() >= length && words[length-1] == 2 && (indirect || words[1]));
+        words = words.subspan(length);
         draws.push_back({effects.size(), start.first(start.size() - words.size())});
         barriers();
     }
-    require(!draws.empty() || chain.continuation);
+    require(!draws.empty() || (chain.continuation && !inherited_base));
     if (chain.rewind) {
         while (words.size() >= 2 && words[0] == 0xc0001000 && !words[1]) words = words.subspan(2);
         require(words.size() == 6 && words[0] == 0xc0005900 && !(words[1] & 0x7fffffffu) &&
@@ -190,7 +201,8 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         while (next < item.before) stage(effects[next++]);
         words = item.packets;
         try {
-            draw(item.packets, journal, result.handle, result.index);
+            draw(ChainDrawPackets{item.packets,inherited_base}, journal, result.handle, result.index);
+            inherited_base = 0; // later terminal SET_BASE writes take precedence
         } catch (const ScopedDrawFailure& error) {
             trace_gpu_failure(capture.sequence, chain.continuation, false, 0, terminal,
                               item.packets.data() - terminal.data() + error.offset,

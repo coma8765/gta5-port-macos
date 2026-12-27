@@ -32,6 +32,24 @@ void test_chain_geometry() {
         catch (const std::runtime_error&) { return; }
         throw std::runtime_error("invalid_chain_geometry_accepted");
     };
+    // Invalid argument addresses, missing fields and unsupported register
+    // writes must fail before attempting to read any guest bytes.
+    std::array<W,5> packet{0xc0032400,4,0x280,0x280,2};
+    unsigned reads=0;
+    auto indirect=[&](uint64_t base,size_t length=5) {
+        chain_indirect_range(std::span(packet).first(length),base,
+            [&](uint64_t,size_t){++reads; return std::array<uint8_t,16>{};},
+            [](bool ok){if (!ok) throw std::runtime_error("invalid_arguments");});
+    };
+    reject([&]{indirect(0);});
+    reject([&]{indirect(buffer,4);});
+    reject([&]{indirect((1ull<<48)-16);});
+    packet[1]=2;
+    reject([&]{indirect(buffer);});
+    packet[1]=4;
+    packet[2]=0x8e;
+    reject([&]{indirect(buffer);});
+    check(!reads);
     reject([&]{resolve(0,4);});
     reject([&]{resolve(UINT32_MAX-2,3);});
     cx[0x95]=0x40004;
@@ -138,7 +156,81 @@ void test_chain_geometry() {
     }
 }
 
+// Two overlapping rectangles use distinct absolute IDs. The draw's one
+// image must survive all vertex loads from the same scratch provider.
+void test_chain_rectangles() {
+    using W=uint32_t;
+    const std::array<W,20> vs{
+        0xbefc03ff,0x1003,0xbf900009,0xbefe0481,0xf8000941,0,0xbefe0487,
+        0xe00c2000,0x80020105,0xe00c2000,0x80030805,0x7e0c0280,0x7e0e0280,
+        0xf80008cf,0x04030201,0xf800020f,0x0b0a0908,0xf8000213,0x00000706,
+        0xbf810000};
+    const std::array<W,35> ps{
+        0xbefc0302,0xf40c0000,0xfa000000,0xbf8cc07f,
+        0xbe8a04ff,0x0af00000,0xb0080400,0x92098c8c,0xbeea047e,0xbefe0a7e,
+        0xc8180400,0xc81c0500,0xc8190401,0xc81d0501,
+        0xf0800f09,0x00400806,0xbefe046a,0xbf8c3f70,
+        0xc8080000,0xc80c0100,0xc8100200,0xc8140300,
+        0xc8090001,0xc80d0101,0xc8110201,0xc8150301,
+        0x10040508,0x10060709,0x1008090a,0x100a0b0b,
+        0x5e000702,0x5e020b04,0xf8001c0f,0x100,0xbf810000};
+    const auto surface=gpu::rgba_tiles(0x800000,8,4);
+    const std::array<W,8> descriptor{0x9000,0x03800000,32|(2<<14),0x91b00fac,0,0x700000,0,0};
+    const auto image=gpu::tiled_image_geometry(descriptor);
+    std::map<W,W> cx{{0x1b3,2},{0x1b4,2},{0x1c2,1},{0x204,0x80000},
+                     {0x205,0x1000248},{0x1e0,0x20010001}};
+    ChainDraw draw{};
+    draw.rectangle=true;
+    draw.raster={0,0,8,4,0,0,8,4,gpu::BlendMode::disabled,6,1};
+    draw.scissor={0,0,8,4};
+    draw.vertex_count=8;
+    draw.vertex={0x10000,16<<16,7,0x4dfac,0x20000,16<<16,7,0x4dfac};
+    draw.pixel_count=draw.input_count=2;
+    draw.pixel[0]=0x30000;
+    draw.interpolants[1]=1;
+    using Vec=std::array<float,4>;
+    const std::array<Vec,7> positions{{{}, {-1,1,0,1},{-1,-1,0,1},{.5f,-1,0,1},
+                                          {0,1,0,1},{0,-1,0,1},{1,-1,0,1}}};
+    std::vector<uint8_t> scratch,pixels(surface.size,0xa5);
+    unsigned samples=0,writes=0;
+    auto input=[&](uint64_t at,size_t n) -> std::span<const uint8_t> {
+        scratch.assign(n,255);
+        if (at==image.address) {
+            check(n==image.size);
+            ++samples;
+        } else if (at==0x30000) {
+            check(n==sizeof(descriptor));
+            std::memcpy(scratch.data(),descriptor.data(),n);
+        } else {
+            const auto id=(at&0xffff)/16;
+            check(n==16 && id>=1 && id<=6 && (at==0x10000+16*id || at==0x20000+16*id));
+            const Vec color=id<4 ? Vec{1,0,0,1} : Vec{0,1,0,1};
+            std::memcpy(scratch.data(),(at<0x20000 ? positions[id] : color).data(),n);
+        }
+        return scratch;
+    };
+    auto execute=[&] {
+        stage_chain_effect(cx,draw,std::bit_cast<std::array<uint8_t,sizeof(vs)>>(vs),
+            std::bit_cast<std::array<uint8_t,sizeof(ps)>>(ps),input,surface,
+            [&](bool){++writes;return std::span(pixels);},nullptr);
+    };
+    draw.vertex[2]=6;
+    try { execute(); throw std::logic_error("short_vertex_buffer_accepted"); }
+    catch (const std::runtime_error& e) {
+        check(e.what()==std::string_view("unsupported_scoped_effect_vertex") && !writes && !samples);
+    }
+    draw.vertex[2]=7;
+    execute();
+    std::vector<uint8_t> expected(surface.size,0xa5);
+    for (W y=0;y<4;++y) for (W x=0;x<8;++x) {
+        const W color=x<4 ? 0xff0000ff : 0xff00ff00;
+        std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&color,4);
+    }
+    check(samples==1 && writes==2 && pixels==expected);
+}
+
 void test_chain_forwarding() {
+    test_chain_rectangles();
     test_chain_geometry();
     constexpr uint64_t source=0x10000, destination=0x20000;
     ScopedChainState state;
@@ -236,6 +328,65 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     store(child,0u);
     check(captured.commands.words.front()==terminal[0]);
     engine.protect_data(base,guest_page,6);
+
+    // CHAIN names the child commands. SET_BASE names a separate array of
+    // arguments. A child override persists, but an indirect start vertex
+    // must not leak into the next direct draw.
+    {
+        using Record=std::array<uint32_t,4>;
+        constexpr auto args=base+0x2000;
+        constexpr auto second=args+32;
+        const std::array<uint32_t,44> stream{
+            0xc0064900,0x528,0x20010000,lo(labels),hi(labels),9,0,0,
+            0xc0002f00,1,0xc0017900,0x24a,7,
+            0xc0032400,4,0x280,0x280,2,
+            0xc0012d00,3,2,
+            0xc0021100,1,lo(second),hi(second),
+            0xc0032400,0,0x280,0x280,2,
+            0xc004105c,5,1,1,0,0,
+            0xc0064900,0x528,0x20010000,lo(labels+8),hi(labels+8),8,0,0};
+        auto run=[&](Record last, bool shortened, bool success) {
+            store(args+4,Record{6,1,11,0});
+            store(second,last);
+            store(child,stream);
+            const auto target=jump(child,stream.size());
+            auto capture=submit(std::array<uint32_t,8>{
+                0xc0021100,1,lo(args),hi(args),target[0],target[1],target[2],target[3]});
+            const auto parents=resolve(capture);
+            const auto before=snapshot();
+            ScopedWriteSet writes(engine,mappings,capture,descriptor);
+            ScopedChainState state;
+            ScopedQueueRegisters regs;
+            unsigned draws=0,reads=0;
+            auto input=[&](uint64_t at,size_t n) {
+                check(at==(reads++ ? second : args+4) && n==16);
+                writes.protect_draw_input(at,n);
+                std::vector<uint8_t> data(n-(shortened && at==second));
+                engine.read(at,data);
+                return data;
+            };
+            auto valid=[](bool ok){if (!ok) throw std::runtime_error("invalid_arguments");};
+            try {
+                stage_scoped_chain(capture,parents,writes,[]{return tick;},
+                    [&](auto packets,auto&,auto,auto) {
+                        const auto range=reduce_chain_draw(state,regs,packets,input,valid);
+                        const std::array<uint32_t,3> first{11,7,19};
+                        check(range.first==first.at(draws) && range.count==(draws ? 3 : 6));
+                        ++draws;
+                    });
+                check(success && draws==3 && reads==2 && state.argument_base==second);
+            } catch (const std::runtime_error& e) {
+                check(!success && e.what()==std::string_view("invalid_arguments") &&
+                      draws==2 && reads==2 && writes.size()==1);
+            }
+            check(state.uc.at(0x24a)==7 && state.instances==1 && snapshot()==before);
+        };
+        run({3,1,19,0},false,true);
+        run({3,1,19,0},true,false);
+        run({3,1,UINT32_MAX-1,0},false,false);
+        run({3,2,19,0},false,false);
+        run({4,1,19,0},false,false);
+    }
 
     // Two release/wait pairs bracket a synthetic draw. The callback consumes
     // only register and draw packets, with the flip still pending.
