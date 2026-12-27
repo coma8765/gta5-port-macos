@@ -526,6 +526,30 @@ void interleaved() {
     check(run(*cpu, a, 1).trap_pc == code + 12, "resume at INT3");
 }
 
+void aligned_xmm_load(bool guarded) {
+    auto cpu = program({
+        0xc5,0xfc,0x10,0x07,    // vmovups ymm0, [rdi]
+        0x0f,0x28,0x47,48,      // movaps xmm0, [rdi+48]
+        0xc5,0xfc,0x11,0x47,64, // vmovups [rdi+64], ymm0
+        0xc5,0xfc,0x10,0x07,    // reload the full sentinel
+        0xc5,0xf8,0x28,0x47,48, // vmovaps xmm0, [rdi+48]
+        0xc5,0xfc,0x11,0x47,96, // vmovups [rdi+96], ymm0
+        0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    const auto sentinel = pattern(7), input = pattern(102);
+    cpu->write(data,sentinel);
+    cpu->write(data+48,std::span(input).first(16)); // 16-byte aligned, not 32.
+    const auto id = cpu->create({.rip=code,.rdi=data});
+    check(run(*cpu,id,7).reason == Reason::service,"aligned XMM load dispatch");
+    auto legacy = sentinel;
+    std::copy_n(input.begin(),16,legacy.begin());
+    check(read(*cpu,data+64) == legacy,"MOVAPS must preserve upper YMM");
+    Ymm vex{};
+    std::copy_n(input.begin(),16,vex.begin());
+    check(read(*cpu,data+96) == vex,"VMOVAPS must clear upper YMM");
+}
+
 void displacements() {
     auto cpu = program({
         0xc5, 0xfc, 0x10, 0x4a, 0xef,                   // vmovups -17(%rdx), %ymm1
@@ -4312,6 +4336,7 @@ int main(int argc, char** argv) try {
     expand_bytes();
     unpack_low();
     interleaved();
+    for (bool guarded : {false,true}) aligned_xmm_load(guarded);
     displacements();
     stack_vector_moves();
     wide_sib_controls();
