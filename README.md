@@ -10,7 +10,8 @@ See [offline GPU replay](docs/offline-gpu-replay.md) to capture submissions afte
 
 ## Launch by application path
 
-After building Release and preparing trusted local shader inputs, run
+Build Release with the [source SMEM collector](docs/live-window.md#source-smem-collector-qualification)
+and prepare trusted local shader inputs for real-time draws. Then run
 `build/ps5_live "$SOURCE"` or `build/ps5_live --window "$SOURCE"`.
 Supply the application directory containing the executable and metadata,
 or a supported image file. Use `--auto` after the path to pass runtime options.

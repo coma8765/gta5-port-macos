@@ -2,6 +2,25 @@
 
 This is the first implementation of the [unification plan](PLAN.md). The two generated native guests exercise startup and service return. The two commercial titles still need a shared route to interactive play.
 
+## Repeat the same-binary launch check
+
+Use a Release launcher with the [source SMEM collector](../../live-window.md#source-smem-collector-qualification),
+a compatible image and shader library, and an application directory with a
+matching shader store and menu checkpoint. The headless library must fit
+the standard 1,024-key cache. Keep all guest inputs and logs private.
+
+```sh
+python3 -B tests/integration/launch_sequence.py --binary build/ps5_live \
+  --image "$IMAGE" --library "$LIBRARY" --application "$APP" \
+  --store "$STORE" --checkpoint "$STATE"
+```
+
+The test checks the executable digest across three processes. The two
+image runs must each return 965 submissions and leave the source unchanged.
+The directory run must capture a new varied display through the shared
+renderer without any specialized indexed attempt. This checks a restored
+interval. Cold startup, pixel parity and input need separate checks.
+
 ## Reproduce the static comparison
 
 Build `ps5_inventory_probe` with the macOS runtime enabled. Supply a supported image or an application directory containing the matching executable and metadata.
