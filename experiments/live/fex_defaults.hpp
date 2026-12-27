@@ -32,6 +32,33 @@ CpuCapabilities cpu_capabilities(Get get) {
             primary && native_ok, primary && generated && !get("PS5_EXPERIMENT_ARM_NATIVE")};
 }
 
+// Only expand the preset for a compatible checked launch with generated code.
+// A caller can still pin an individual option, including an explicit zero.
+template<class Get, class Set>
+bool configure_arm_runtime(CpuPlan& launch, CpuCapabilities caps, Get get, Set set) {
+    auto is = [&](const char* name, std::string_view value) {
+        const auto* current = get(name);
+        return current && value == current;
+    };
+    if (!is("PS5_EXPERIMENT_ARM_RUNTIME", "1") || launch.backend != Backend::fex ||
+        !caps.checked || !caps.primary_compatible || is("PS5_FEX_PRIMARY_DEFAULTS", "0") ||
+        (!caps.generated_arm && !is("PS5_EXPERIMENT_ARM_NATIVE", "1")))
+        return true;
+
+    // Explicit --experimental-fexcore normally skips automatic selection.
+    launch.primary_defaults = launch.native_first = true;
+    auto supply = [&](const char* name, const char* value) {
+        return get(name) || set(name, value);
+    };
+    return supply("PS5_EXPERIMENT_ARM_CLOCKLESS", "all") &&
+           supply("PS5_EXPERIMENT_ARM_HOST_SPANS", "pages") &&
+           supply("PS5_EXPERIMENT_ARM_WORKER_FENCES", "1") &&
+           supply("PS5_EXPERIMENT_ARM_SHARE_INPUTS", "1") &&
+           supply("PS5_EXPERIMENT_ARM_SMEM_SCRATCH", "1") &&
+           supply("PS5_FEX_LAZY_STATE", "1") &&
+           supply("PS5_EXPERIMENT_ARM_SERVICE_RESUME", "1");
+}
+
 // Resolve primary launch once before any JIT policy is cached.
 // The CPU library and standalone reference tests keep their own defaults.
 template<class Get, class Enable>
