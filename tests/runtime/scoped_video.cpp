@@ -12,11 +12,36 @@ void check(bool value) {
     if (!value) throw std::runtime_error("scoped_video_test_failed");
 }
 
+struct ReadbackMemory final : cpu::GuestMemory {
+    std::vector<uint8_t> guest;
+    unsigned reads{}, comparisons{};
+    bool supported{}, denied{};
+    uint64_t expected_address{};
+    cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+        ++reads;
+        check(address == expected_address && out.size() == guest.size());
+        if (denied) return cpu::CopyResult::unmapped;
+        std::ranges::copy(guest, out.begin());
+        return cpu::CopyResult::ok;
+    }
+    cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
+        throw std::runtime_error("unexpected_readback_write");
+    }
+    std::optional<bool> compare_snapshot(uint64_t address, std::span<const uint8_t> prior) override {
+        ++comparisons;
+        check(address == expected_address && prior.size() == guest.size());
+        if (!supported || denied) return std::nullopt;
+        return std::ranges::equal(guest, prior);
+    }
+};
+
 void readback_layout() {
     const std::string header = "P6\n3 2\n255\n";
     for (auto mode : {0u, 1u}) for (auto format : {0u, 0x22000000u}) {
         const gpu::OfflineDisplay display{1, 3, 2, {0x10000, 0x20000}, mode, mode ? 5u : 0u, format};
-        std::vector<uint8_t> guest(display.allocation_size(), 0xee);
+        ReadbackMemory memory;
+        auto& guest = memory.guest;
+        guest.resize(display.allocation_size(), 0xee);
         std::vector<uint8_t> expected(header.begin(), header.end());
         const auto surface = gpu::rgba_tiles(display.addresses[1], 3, 2);
         for (uint32_t y = 0; y < 2; ++y) for (uint32_t x = 0; x < 3; ++x) {
@@ -30,23 +55,27 @@ void readback_layout() {
         check(live::scoped_readback_ppm(display, 1, guest) == expected);
 
         live::ScopedReadback cache;
-        unsigned saves{}, reads{};
+        unsigned saves{}, flips{};
         auto capture = [&](bool changes = true, std::string_view dir = "session") {
-            cache.capture(display, reads % 2, dir, changes, [&](std::span<uint8_t> out) {
-                ++reads;
-                std::ranges::copy(guest, out.begin());
-                return cpu::CopyResult::ok;
-            }, [&](const auto& ppm) {
+            const auto index = flips++ % 2;
+            memory.expected_address = display.addresses[index];
+            cache.capture(display, index, dir, changes, memory, [&](const auto& ppm) {
                 check(ppm == expected);
                 ++saves;
             });
         };
         capture();
         capture();
+        check(memory.reads == 2 && memory.comparisons == 1);
+        memory.supported = true;
+        capture();
+        check(memory.reads == 2 && memory.comparisons == 2 && saves == 1);
         guest[3] ^= 1; // alpha
         guest.back() ^= 1; // row or tile padding
         capture();
-        check(saves == 1 && reads == 3);
+        check(saves == 1 && memory.reads == 3);
+        capture(); // Padding-only changes update the raw snapshot.
+        check(memory.reads == 3 && memory.comparisons == 4);
         const auto red = format ? 0u : 2u;
         guest[red] ^= 1;
         expected[header.size()] ^= 1;
@@ -54,11 +83,17 @@ void readback_layout() {
         guest[red] ^= 1;
         expected[header.size()] ^= 1;
         capture();
-        check(saves == 3); // A -> B -> A
+        check(saves == 3 && memory.reads == 5); // A -> B -> A
+        memory.denied = true;
+        bool unreadable = false;
+        try { capture(); }
+        catch (const std::runtime_error& e) { unreadable = std::string_view(e.what()) == "unreadable_scoped_surface"; }
+        check(unreadable && memory.reads == 6 && memory.comparisons == 7 && saves == 3);
+        memory.denied = false;
         capture(true, "other");
         capture(false);
         capture(false);
-        check(saves == 6 && reads == 8);
+        check(saves == 6 && memory.reads == 9 && memory.comparisons == 7);
         guest.pop_back();
         bool rejected = false;
         try { (void)live::scoped_readback_ppm(display, 1, guest); }

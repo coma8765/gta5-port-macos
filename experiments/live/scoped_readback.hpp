@@ -6,6 +6,7 @@
 #include "../gpu/save.hpp"
 
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -54,18 +55,28 @@ class ScopedReadback {
     std::string last_directory;
 public:
     void capture(const gpu::OfflineDisplay& display, uint32_t index, std::string_view directory,
-                 bool changes_only, auto&& read, auto&& save) {
+                 bool changes_only, cpu::GuestMemory& memory, auto&& save) {
         display.validate();
         const auto bytes = display.allocation_size();
         if (index >= display.addresses.size() || bytes > (64u << 20))
             throw std::runtime_error("invalid_scoped_readback");
+        const auto address = display.addresses[index];
+        const bool same_stream = changes_only && directory == last_directory;
+        const bool comparable = same_stream && display == previous && last_guest.size() == bytes;
+        // The paused guest cannot change slots between comparison and read.
+        // Only a confirmed match skips the read. Unsupported layouts and
+        // pending GPU writes require normal synchronization via memory.read.
+        std::optional<bool> equal;
+        if (comparable) {
+            equal = memory.compare_snapshot(address, last_guest);
+            if (equal.value_or(false)) return;
+        }
         std::vector<uint8_t> temporary;
         auto& guest = changes_only ? scratch : temporary;
         guest.resize(bytes);
-        if (read(guest) != cpu::CopyResult::ok)
+        if (memory.read(address, guest) != cpu::CopyResult::ok)
             throw std::runtime_error("unreadable_scoped_surface");
-        const bool same_stream = changes_only && directory == last_directory;
-        if (same_stream && display == previous && guest == last_guest) return;
+        if (comparable && !equal.has_value() && guest == last_guest) return;
         auto ppm = scoped_readback_ppm(display, index, guest);
         if (!same_stream || ppm != last_ppm) save(ppm);
         if (changes_only) {
@@ -98,7 +109,7 @@ inline void dump_scoped_flip(cpu::Engine& engine, const ScopedVideo& video, uint
         throw std::runtime_error("invalid_scoped_readback");
     const char* flag = std::getenv("PS5_SCOPED_READBACK_CHANGES");
     readback.capture(display, index, directory, flag && std::string_view(flag) == "1",
-        [&](std::span<uint8_t> guest) { return engine.memory().read(address, guest); },
+        engine.memory(),
         [&](std::span<const uint8_t> ppm) {
             struct stat info{};
             if ((mkdir(directory, 0700) && errno != EEXIST) || lstat(directory, &info) || !S_ISDIR(info.st_mode))
