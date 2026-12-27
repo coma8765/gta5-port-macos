@@ -476,6 +476,8 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_integer.py")
             add_executable(arm_native_test tests/cpu/fex_regions_aot.cpp)
             target_link_libraries(arm_native_test PRIVATE ps5_cpu)
+            target_include_directories(arm_native_test PRIVATE experiments/live src)
+            target_compile_definitions(arm_native_test PRIVATE PS5_TEST_NATIVE_LAUNCH)
             ps5_sign_cpu(arm_native_test)
             add_test(NAME cpu.arm_native COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/arm_native.py" "$<TARGET_FILE:arm_native_test>")

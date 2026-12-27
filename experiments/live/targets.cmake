@@ -103,9 +103,13 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
     set_tests_properties(runtime.scoped_validation_live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
     if(PS5_FEXCORE AND frontend)
+        set(scoped_arm OFF)
+        if(PS5_ARM_NATIVE_HEADER AND "#define FEXCORE_CHECKED_VEX_V1 1" IN_LIST fex_vex)
+            set(scoped_arm ON)
+        endif()
         add_test(NAME runtime.scoped_fex COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_fex.py"
-            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}")
         set_tests_properties(runtime.scoped_fex PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420)
     endif()
 

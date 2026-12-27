@@ -378,6 +378,14 @@ void primary_fex_defaults() {
     if (live_profile::configure_primary_fex(automatic, [](const char*) -> const char* { return nullptr; },
                                             [](const char*) { return false; }))
         throw std::logic_error("ignored automatic FEX setter failure");
+    auto native = automatic;
+    native.native_first = true;
+    const char* key = "PS5_EXPERIMENT_ARM_NATIVE";
+    if (run(native, {}).at(key) != "1" || run(native, {{key, "0"}}).at(key) != "0")
+        throw std::logic_error("generated dispatcher selection");
+    for (auto name : {"PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS", "PS5_FEX_PRIMARY_DEFAULTS"})
+        if (run(native, {{name, "0"}}).contains(key))
+            throw std::logic_error("native dispatch ignored primary opt-out");
     auto preset = primary;
     preset["PS5_FEX_GOAL30"] = "1";
     auto enabled = expected;
@@ -461,6 +469,26 @@ void backend_requirements() {
     reject(CpuRequest::fex, unchecked, scoped);
     reject(CpuRequest::fex_aot, full, scoped);
     reject(CpuRequest::rosetta, full, scoped);
+    auto generated = full;
+    generated.generated_arm = true;
+    if (!select_cpu(CpuRequest::automatic, generated, {}).native_first ||
+        !select_cpu(CpuRequest::automatic, generated, scoped).native_first ||
+        !select_cpu(CpuRequest::fex, generated, scoped).native_first ||
+        select_cpu(CpuRequest::automatic, generated, checkpoint).native_first ||
+        select_cpu(CpuRequest::automatic, full, scoped).native_first)
+        throw std::logic_error("generated code requires a checked non-checkpoint plan");
+    for (auto request : {CpuRequest::fex, CpuRequest::fex_aot, CpuRequest::native_blocks,
+                         CpuRequest::unicorn, CpuRequest::rosetta})
+        if (select_cpu(request, generated, {}).native_first)
+            throw std::logic_error("automatic generation overrode explicit selector");
+    for (const char* key : {"PS5_FEX_N0", "PS5_FEX_TRAIN_EDGES", "PS5_FEX_COVERAGE",
+                            "PS5_FEX_EXPERIMENT_INVERT", "PS5_EXPERIMENT_ARM_NATIVE"}) {
+        auto caps = cpu_capabilities([&](std::string_view name) -> const char* {
+            return name == key ? "1" : nullptr;
+        });
+        if (caps.generated_arm)
+            throw std::logic_error("automatic native dispatch conflicts with explicit mode");
+    }
     auto conflict = full;
     conflict.primary_compatible = false;
     expect(CpuRequest::automatic, conflict, scoped, Backend::unicorn);

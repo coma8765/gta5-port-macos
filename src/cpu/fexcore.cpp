@@ -2243,6 +2243,17 @@ bool fexcore_primary_available() {
 #endif
 }
 
+bool generated_arm_available([[maybe_unused]] bool checked_plan) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
+#ifndef FEXCORE_CHECKED_METRICS_V1
+    if (checked_plan) return false;
+#endif
+    return fexcore_primary_available();
+#else
+    return false;
+#endif
+}
+
 bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 
 bool FexExecutor::enable_coverage(uint64_t sequence) {
