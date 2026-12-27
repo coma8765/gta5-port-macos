@@ -144,6 +144,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_executable(live_limits_test tests/runtime/live_limits.cpp)
     target_link_libraries(live_limits_test PRIVATE live_session)
     add_test(NAME runtime.live_limits COMMAND live_limits_test)
+    foreach(profile IN ITEMS gameplay sampling)
+        configure_file(tests/fixtures/${profile}.profile "${FIXTURE_DIR}/${profile}.profile" COPYONLY)
+    endforeach()
+    add_test(NAME runtime.validation_profiles COMMAND live_limits_test
+        "${FIXTURE_DIR}/gameplay.profile" "${FIXTURE_DIR}/sampling.profile")
 
     add_executable(post_sampler_terminal_test tests/runtime/post_sampler_terminal.cpp)
     target_include_directories(post_sampler_terminal_test PRIVATE experiments/live)

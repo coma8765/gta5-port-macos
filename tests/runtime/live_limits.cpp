@@ -7,6 +7,7 @@
 #include "macos/pad_channel.hpp"
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -555,11 +556,11 @@ void gameplay_policies() {
     RealtimeGameplay session;
     RealtimeFrameTiming frame{};
     const std::array<uint8_t, 4> logo{255, 0, 42, 255}, black{0, 0, 0, 255};
-    for (auto seq : {1, 962, 963, 964, 5000}) {
+    for (auto seq : {1, 6, 8, 9, 5000}) {
         frame.sequence = seq;
         const auto& pixels = seq == 1 || seq == 5000 ? logo : black;
         if (session.observe(frame, pixels, []() -> std::string { throw std::logic_error("unexpected hash"); }) ||
-            session.nonblack_pixels != size_t(pixels[0] != 0) || !neutral(session.sample_pad()) || session.finish)
+            session.digest_enabled(seq) || session.nonblack_pixels != size_t(pixels[0] != 0) || !neutral(session.sample_pad()) || session.finish)
             throw std::logic_error("normal play reacted to a logo, black intro or late menu");
     }
 
@@ -600,23 +601,44 @@ void gameplay_policies() {
     if (!neutral(controlled.sample_pad()) || !neutral(RealtimeGameplay{}.sample_pad()))
         throw std::logic_error("input survived cancellation or restart");
 
-    constexpr std::string_view intros[]{
-        "e62226092c9a57e85584300ef312ba34a98ab5fcc7a22cf7beb51563b93e1f9a",
-        "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2"};
-    constexpr std::string_view menus[]{
-        "e7b5410b7f7c214510f4e9a35c007c8e3427ecc67e138af3841cc97d17c5ec40",
-        "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad"};
-    constexpr size_t menu_pixels[]{4245138, 4233724};
-    frame.queue = 1;
-    frame.display_ticket = 482;
+    const std::string header = "gameplay-v1 6 8 3 2 11 16 left\n";
+    const std::string one = "pair 8 " + std::string(64, 'a') + " " + std::string(64, 'b') + "\n";
+    const std::string two = "pair 9 " + std::string(64, 'c') + " " + std::string(64, 'd') + "\n";
+    const auto profile = GameplayProfile::parse(header + one + two);
+    const auto reject = [](auto parse, std::string_view text) {
+        try { parse(text); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "invalid_validation_profile") return;
+            throw;
+        }
+        throw std::logic_error("invalid validation profile accepted");
+    };
+    for (auto text : {header, header + one + one, header + one + "junk", header + one.substr(1),
+            header + "pair 2 x y\n", "gameplay-v1 8 7 1 1 2 16 left\n" + one,
+            "gameplay-v1 6 8 -1 1 2 16 left\n" + one, "gameplay-v1 6 8 1 0 2 16 bad\n" + one,
+            "gameplay-v1 6 4294967296 1 0 2 16 cross\n" + one, std::string(8193, 'x')})
+        reject(GameplayProfile::parse, text);
+    const std::string sampling = "sampling-v1\n1 9 4 32\nsample 3 4\ndetail 2 3\npixels 4 7\n";
+    const auto parsed = SamplingProfile::parse(sampling);
+    if (SamplingProfile::includes(parsed.samples, 2) || !SamplingProfile::includes(parsed.samples, 3) ||
+        !SamplingProfile::includes(parsed.samples, 4) || SamplingProfile::includes(parsed.samples, 5))
+        throw std::logic_error("sample bounds");
+    for (const char* suffix : {"sample 4 5\n", "detail 4 999\n", "pixels 11 8\n", "other 9 10\n"})
+        reject(SamplingProfile::parse, sampling + suffix);
+    frame.queue = 3;
+    frame.slot = 2;
+    frame.display_ticket = 11;
     for (auto [device, advance, record] : {std::tuple{0, false, false}, {1, true, false}, {0, true, true}}) {
-        AnimalWellBenchmark script(advance, record);
-        frame.sequence = 962;
-        auto intro = [&] { return intros[device]; };
+        GameplayBenchmark script(profile, advance, record);
+        if (script.digest_enabled(15) || !script.digest_enabled(16) ||
+            !script.can_defer(7, false) || script.can_defer(8, false))
+            throw std::logic_error("wrong digest or deferral range");
+        frame.sequence = 6;
+        auto intro = [&] { return profile.pairs[device].intro; };
         if (script.observe(frame, 1, intro)) throw std::logic_error("captured intro");
         if (!script.intro(frame) || script.observe(frame, 1, intro, true) != !advance)
             throw std::logic_error("wrong compact intro policy");
-        frame.sequence = 963;
+        frame.sequence = 8;
         if (script.intro(frame)) throw std::logic_error("menu classified as intro");
         try {
             script.observe(frame, 0, intro);
@@ -625,20 +647,20 @@ void gameplay_policies() {
             if (std::string_view(e.what()) != "realtime_expected_menu_black") throw;
         }
         try {
-            script.captured(frame, menu_pixels[device], menus[1 - device]);
+            script.captured(frame, profile.pairs[device].pixels, profile.pairs[1 - device].checkpoint);
             throw std::logic_error("mixed device references");
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != "realtime_menu_did_not_match") throw;
         }
         try {
-            script.captured(frame, menu_pixels[1 - device], menus[device]);
+            script.captured(frame, profile.pairs[1 - device].pixels, profile.pairs[device].checkpoint);
             throw std::logic_error("wrong menu pixel count accepted");
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != "realtime_menu_did_not_match") throw;
         }
-        if (!script.observe(frame, menu_pixels[device], intro) || script.allow_compact() ||
-            script.captured(frame, menu_pixels[device], menus[device]) != StepControl::cross || !script.allow_compact())
-            throw std::logic_error("verified menu did not trigger Cross");
+        if (!script.observe(frame, profile.pairs[device].pixels, intro) || script.allow_compact() ||
+            script.captured(frame, profile.pairs[device].pixels, profile.pairs[device].checkpoint) != StepControl::left || !script.allow_compact())
+            throw std::logic_error("verified checkpoint did not trigger configured input");
         frame.sequence++;
         if (script.observe(frame, 1, intro) != (!advance || record) ||
             script.captured(frame, 1, {}) != (advance ? std::optional{StepControl::advance} : std::nullopt))
@@ -646,7 +668,33 @@ void gameplay_policies() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    using namespace ps5::runtime::live_profile;
+    if (argc == 3) {
+        const auto read = [](const char* path) {
+            std::ifstream file(path, std::ios::binary);
+            if (!file) throw std::runtime_error("missing staged fixture");
+            return std::string(std::istreambuf_iterator<char>(file), {});
+        };
+        const auto profile = GameplayProfile::parse(read(argv[1]));
+        const auto sampling = SamplingProfile::parse(read(argv[2]));
+        if (!SamplingProfile::includes(sampling.samples, profile.intro) ||
+            !SamplingProfile::includes(sampling.samples, profile.checkpoint))
+            throw std::logic_error("missing checkpoint sample");
+        for (const auto& pair : profile.pairs) {
+            RealtimeFrameTiming frame{};
+            frame.sequence = profile.intro;
+            GameplayBenchmark benchmark(profile, false, false);
+            benchmark.observe(frame, 1, [&] { return pair.intro; });
+            frame.sequence = profile.checkpoint;
+            frame.queue = profile.queue;
+            frame.slot = profile.slot;
+            frame.display_ticket = profile.ticket;
+            if (benchmark.captured(frame, pair.pixels, pair.checkpoint) != profile.action)
+                throw std::logic_error("fixture action mismatch");
+        }
+        return 0;
+    }
     gameplay_policies();
     gpu_selection();
     cpu_gpu_selection();

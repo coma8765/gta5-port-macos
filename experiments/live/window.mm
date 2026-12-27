@@ -260,7 +260,7 @@ int run_window(std::function<int(Window&)> launch) {
         NSWindow* __attribute__((objc_precise_lifetime)) win = [[NSWindow alloc] initWithContentRect:box styleMask:NSWindowStyleMaskTitled |
             NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO screen:screen];
         win.releasedWhenClosed = NO;
-        win.title = @"Animal Well   •   Interactive Metal";
+        win.title = @"PS5 Runner   •   Interactive Metal";
         auto view = [[LiveView alloc] initWithFrame:box];
         view->state = state;
         view.wantsLayer = YES;
