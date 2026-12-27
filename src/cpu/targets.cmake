@@ -376,18 +376,22 @@ if(PS5_FEXCORE)
             set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.cpp"
-                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.cpp")
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_lazy.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_lazy_offset.cpp")
             add_custom_command(OUTPUT ${graph_sources}
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_lazy.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_lazy_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
                         "${CMAKE_CURRENT_BINARY_DIR}"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
-                        tools/graph_scalar.py
+                        tools/graph_scalar.py tools/graph_flags.py
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})

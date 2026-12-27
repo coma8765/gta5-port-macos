@@ -404,6 +404,126 @@ void fixed_reads() {
     }
 }
 
+// Independent oracle for FLAG_CASES. Widen signed arithmetic to detect
+// overflow without sharing the generated integer helpers or conditions.
+bool flag_branch(State& s, unsigned op) {
+    constexpr unsigned widths[]{8,16,32,64,64,32,32,64};
+    const unsigned bits = widths[op];
+    const uint64_t mask = UINT64_MAX >> (64-bits), sign = 1ull << (bits-1);
+    const auto a = s.r[0] & mask, b = s.r[2] & mask;
+    auto sx = [sign](uint64_t x) -> __int128 {
+        return (x & sign) ? __int128(x) - 2*__int128(sign) : x;
+    };
+    const bool sub = op < 2 || op == 7;
+    const auto exact = sub ? sx(a)-sx(b) : sx(a)+sx(b);
+    const auto v = op == 3 || op == 4 ? a & b : op == 5 ? a | b :
+                   op == 6 ? a ^ b : uint64_t(exact) & mask;
+    s.flags = (s.flags & ~0x8d5u) | (v ? 0 : 64) | (v & sign ? 128 : 0) |
+              (std::popcount(uint8_t(v)) % 2 ? 0 : 4);
+    if (sub || op == 2) {
+        if (sub ? a < b : a > mask-b) s.flags |= 1;
+        if (sub ? (a&15) < (b&15) : (a&15)+(b&15) > 15) s.flags |= 16;
+        if (sx(v) != exact) s.flags |= 2048;
+    }
+    if (op != 0 && op != 3 && op != 7)
+        s.r[0] = bits == 16 ? (s.r[0] & ~mask) | v : v;
+    const bool take[]{a < b, sx(a) < sx(b), !v, sx(v) < 0,
+                      v != 0, sx(v) <= 0, sx(v) >= 0, sx(a) > sx(b)};
+    s.pc += take[op] ? 32 : bits == 16 || bits == 64 ? 5 : 4;
+    s.retired = 2;
+    s.blocks = 1;
+    return take[op];
+}
+
+void flag_paths() {
+    constexpr uint64_t values[]{0,1,15,127,128,255,32767,32768,0xffff,0x7fffffff,
+                                0x80000000,0xffffffff,INT64_MAX,1ull<<63,UINT64_MAX};
+    for (unsigned op = 0; op != 8; ++op) {
+        unsigned arms = 0;
+        for (auto a : values) for (auto b : values) {
+            auto s = seed(14+op);
+            s.r[0] = a;
+            s.r[2] = b;
+            s.flags = 0x602 | ((a ^ b) & 1 ? 0x8d5 : 0);
+            put(s,s.r[6],s.r[3]);
+            auto edge = s;
+            const bool taken = flag_branch(edge,op);
+            arms |= 1u << taken;
+            auto verify = [&](Run cfg, const State& expected) {
+                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset}) {
+                    auto actual = s;
+                    const auto stats = run(actual,cfg);
+                    require(actual == expected,"flag edge differs from arithmetic oracle");
+                    require(run == ordinary || stats.regions,"inactive flag graph");
+                    ++checks;
+                }
+            };
+            verify({.budget=2},edge);
+            auto cancelled = edge;
+            cancelled.cancel = 1;
+            verify({.cancel_at=1},cancelled);
+            if (!taken) {
+                // Both a failed store and a failed memory CMP must recover
+                // the previous flags, even after clobbering their operands.
+                auto fault = edge;
+                ++fault.blocks;
+                verify({.protect=true},fault);
+                std::memcpy(fault.page.data()+(s.r[7]-data),&edge.r[0],4);
+                fault.r[0] = uint32_t(s.r[3]);
+                fault.pc += 4;
+                fault.retired += 2;
+                verify({.fence=s.r[6]},fault);
+            }
+            // Compare whole paths against independent, non-graph blocks,
+            // including a stale text epoch, side exit and every short cut.
+            for (Runner run : {lazy,lazy_offset}) {
+                compare(run,s,{});
+                compare(run,s,{.cancel_at=3});
+                if (b == 1 || a == b) {
+                    for (unsigned n = 0; n <= 45; ++n) compare(run,s,{.budget=n});
+                    compare(run,s,{.stop=edge.pc});
+                    compare(run,s,{.service=s.pc+64});
+                    compare(run,s,{.mutate=true});
+                }
+            }
+            if (!taken) {
+                put(s,s.r[6],s.r[3]+1);
+                for (Runner run : {lazy,lazy_offset}) {
+                    compare(run,s,{});
+                    auto side = s;
+                    run(side,{});
+                    require(side.pc == s.r[10] && side.retired == 7,"wrong indirect flag exit");
+                }
+            }
+        }
+        require(arms == 3,"missing flag branch direction");
+    }
+    // Recover exactly one predecessor at the join. A stale tag on the
+    // third path must not replace the already materialized INC flags.
+    constexpr uint32_t join_flags[]{0x97,0x02,0x06};
+    for (unsigned path = 0; path < 3; ++path) {
+        auto s = seed(22);
+        s.r[0] = path != 0;
+        s.r[2] = 1;
+        s.r[3] = path == 2 ? 0x80000000 : 1;
+        auto expected = s;
+        expected.pc += 64;
+        expected.blocks = path+2;
+        expected.retired = 2*(path+1);
+        expected.r[1] += path == 2;
+        expected.flags = join_flags[path];
+        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset}) {
+            auto result = s;
+            const auto stats = run(result,{.fence=s.r[6]});
+            require(result == expected && (run == ordinary || stats.blocks == expected.blocks),
+                    "join fault recovered the wrong flags");
+            ++checks;
+            compare(run,s,{.cancel_at=path+1});
+            for (unsigned n = 0; n <= 10; ++n) compare(run,s,{.budget=n});
+        }
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -452,6 +572,9 @@ int main() try {
     exercise(selected);
     exercise(granted);
     exercise(offset);
+    exercise(lazy);
+    exercise(lazy_offset);
+    flag_paths();
     offset_paths();
     scalar_paths();
     fixed_reads();
