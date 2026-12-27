@@ -78,7 +78,9 @@ struct Session {
                          services::counter_nid, services::counter_frequency_nid,
                          services::system_status_nid, services::game_intent_nid,
                          services::strlcpy_nid, services::strcmp_nid,
-                         services::swprintf_nid, services::wcscpy_nid}) {
+                         services::swprintf_nid, services::wcscpy_nid,
+                         services::ngs2_query_nid, services::ngs2_create_nid,
+                         services::ngs2_system_render_nid}) {
             auto b = binding(nid, scoped);
             result[b.value] = &bindings.emplace(b.value, b).first->second;
         }
@@ -138,6 +140,23 @@ int main() {
             const cpu::Registers args{.rdi = 1};
             check(session->call(agc_sizes[i].nid, args) == agc_size(i, args), "wrong AGC size handler");
         }
+        const auto query = binding(ngs2_query_nid, session->scoped).value;
+        const auto create = binding(ngs2_create_nid, session->scoped).value;
+        const auto render = binding(ngs2_system_render_nid, session->scoped).value;
+        auto& registry = session->registry;
+        check(!registry.contains(query) && !registry.contains(render) &&
+              registry.audio(query) && registry.audio(query)->continuation() &&
+              registry.audio(create) && !registry.audio(create)->continuation() &&
+              registry.audio(render) && registry.audio(render)->service == runtime::Service::audio_render,
+              "audio registration or ordering changed");
+        Ngs2 system;
+        DirectMemory mappings;
+        check(!registry.audio(query)->invoke(system, true, session->memory, {.rsi=8}, mappings),
+              "audio query failed");
+        rejects("ngs2_module_not_loaded", [&] {
+            registry.audio(render)->invoke(system, false, session->memory, {}, mappings);
+        });
+        session->memory = {};
         struct Site { uint64_t trap_pc; };
         const auto clock = binding(counter_nid, session->scoped).value;
         const auto hide = binding(hide_splash_nid, session->scoped).value;

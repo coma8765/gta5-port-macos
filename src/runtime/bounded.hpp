@@ -5,6 +5,7 @@
 #include "runtime/cpu_backend.hpp"
 #include "runtime/restore_checks.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
+#include "services/audio_sink.hpp"
 #include "services/pad.hpp"
 #include "services/video_buffers.hpp"
 #include "gpu/submission.hpp"
@@ -62,9 +63,8 @@ struct Limits {
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
     Backend backend{Backend::unicorn};
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
-    // On the guest thread only. Signed stereo 48 kHz, borrowed for this call.
-    std::function<void(std::span<const int16_t>)> audio_sink;
-    std::function<size_t()> audio_room;
+    services::AudioSink audio_sink{};
+    bool audio_enabled() const { return headless_audio || bool(audio_sink.submit); }
     bool optimize_guest_cpu{}; // Enable guarded loop batching after the first live submission.
     bool fast_live_service_ret{}; // Opt in only with the experimental realtime launch.
     bool optimize_live_capture{}; // Reuse reduction of identical, freshly captured inputs.

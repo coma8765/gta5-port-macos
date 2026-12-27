@@ -288,14 +288,8 @@ public:
     // Called only after a verified live submission agrees to continue.
     void renew_frame_budget(std::chrono::steady_clock::time_point completed, gpu::Word sequence);
     void enable_headless_audio() { headless_audio = true; }
-    void bind_audio(const std::function<void(std::span<const int16_t>)>& sink) {
-        // Keep the checked NGS2 service ABI and guest output buffer contract.
-        headless_audio = true;
-        ngs2.set_audio_sink(sink);
-    }
-    void pump_audio(size_t room) {
-        for (size_t i = 0; i < std::min<size_t>(16, room / services::Ngs2::grain); ++i)
-            ngs2.render_audio(engine.memory(), direct_memory);
+    void pump_audio(const services::AudioSink& sink) {
+        sink.pump(ngs2, engine.memory(), direct_memory);
     }
     unsigned headless_audio_returns() const { return headless_audio_calls; }
     unsigned pad_feedback_returns() const { return pad_feedback_calls; }
