@@ -7,6 +7,8 @@
 #include "services/protection.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_shader.hpp"
+#include "services/scoped_fusion.hpp"
+#include "services/scoped_fusion_storage.hpp"
 
 #include <array>
 #include <bit>
@@ -345,6 +347,215 @@ Image relocated(uint64_t base) {
     return bytes;
 }
 
+void fusion_storage(cpu::Engine& guest) {
+    using namespace services;
+    ScopedVm vm;
+    ScopedDirect direct;
+    ScopedMap mappings;
+    ScopedShader shaders;
+    ScopedFusionStorage storage{guest,vm,direct,mappings,shaders};
+    constexpr auto size=ScopedFusionStorage::slab;
+    check(!storage.allocate(0) && !storage.allocate(UINT64_MAX),"fusion storage bounds");
+    const auto at=storage.allocate(123);
+    check(at==ScopedVm::base && !storage.allocate(123) && vm.contains(at,size) &&
+          direct.contains(0,size) && mappings.mapped_bytes()==size &&
+          guest.gpu_readable(at,size) && !guest.gpu_writable(at,1),"fusion storage reservation");
+    const std::array<uint8_t,1> sample{37};
+    check(guest.memory().write(at,sample)==cpu::CopyResult::ok && read<uint8_t>(guest,at)==37,
+          "fusion storage CPU access");
+    check(mappings.release_direct(guest,direct,0,size)==0x80020010,"guest released shader storage");
+    ScopedFusionStorage::validate(guest,vm,direct,mappings,shaders);
+    rejects("checkpoint_shader_storage",[&] {
+        ScopedFusionStorage::validate(guest,ScopedVm{},direct,mappings,shaders);
+    });
+    rejects("shader_storage_rollback_failed",[&] { storage.release(at,124); });
+    storage.release(at,123);
+    check(!vm.contains(at,size) && !direct.contains(0,size) && !mappings.mapped_bytes() &&
+          !guest.gpu_readable(at,1) && guest.memory().write(at,sample)==cpu::CopyResult::unmapped,
+          "fusion storage rollback");
+}
+
+// Fresh registered inputs on every trial. Resource bits and program addresses
+// differ between halves so copying either register list unchanged cannot pass.
+void fusion_tests(cpu::Engine& guest, auto&& owned) {
+    constexpr uint64_t front=header_page+4096, back=front+512, dest=back+512, scratch=dest+128;
+    constexpr uint64_t first=code+2048, second=replacement+2048, storage=code+4096;
+    constexpr uint32_t invalid=0x8a6c0008;
+    constexpr cpu::Registers args{.rdi=dest,.rsi=front,.rdx=back,.rcx=scratch};
+    using Reg=std::array<uint32_t,2>;
+    using Table=std::array<Reg,8>;
+    auto& memory=guest.memory();
+    for (bool gs : {false,true}) {
+        const uint32_t stage=1u<<(gs ? 22 : 21);
+        auto half=[&](bool head) {
+            Image bytes{};
+            put(bytes,0,0x34333231u);
+            put(bytes,4,0x18u);
+            put(bytes,32,64ull);  // SH at 96
+            put(bytes,40,120ull); // specials at 160
+            put(bytes,64,512u);
+            put(bytes,68,head && gs ? 36u : 8u);
+            put(bytes,88,uint16_t{48});
+            put(bytes,172,stage);
+            put(bytes,84,uint16_t(head ? 9 : 3));
+            bytes[90]=uint8_t((gs ? 4 : 5)+(head ? 0 : 2));
+            Table regs{};
+            if (gs) {
+                regs=head ? Table{{{0x8a,0x40000009},{0x8b,0x4000e}}}
+                          : Table{{{0x88,0},{0x89,0xab00},{0x8a,0x1000043},{0x8b,0x8084},
+                                   {0xc8,0},{0xc9,0xcd00}}};
+                bytes[92]=head ? 2 : 6;
+            } else {
+                regs=head ? Table{{{0x100,0x31},{0x100,0x52},{0x10a,0x20000009},{0x10b,14}}}
+                          : Table{{{0x108,0},{0x109,0xab00},{0x100,0},{0x100,0},
+                                   {0x10a,0x1000043},{0x10b,0x8084},{0x148,0},{0x149,0xcd00}}};
+                bytes[92]=head ? 4 : 8;
+            }
+            if (gs && head) {
+                put(bytes,48,160ull); // input semantic at 208
+                put(bytes,80,1u);
+                put(bytes,208,0x123u);
+            }
+            if (!head) {
+                put(bytes,56,156ull); // output semantic at 212
+                put(bytes,86,uint16_t{1});
+                put(bytes,212,0x456u);
+                put(bytes,8,208ull);  // user data at 216
+                put(bytes,216,56ull); // direct resource offset at 272
+                put(bytes,224,50ull); // first sharp at 274
+                put(bytes,260,uint16_t{1});
+                put(bytes,262,uint16_t{1});
+                put(bytes,272,uint16_t{13});
+                put(bytes,274,uint16_t{17});
+            }
+            put(bytes,96,regs);
+            return bytes;
+        };
+        Image program{};
+        put(program,0,0xbf810000u); // s_endpgm
+        put(program,4,0xbf9f0000u);
+        guest.write(second,program);
+        if (gs) {
+            put(program,0,0xbe800380u); // s_mov_b32 s0,0
+            put(program,4,0xbe802006u); // s_setpc_b64 s[6:7]
+            put(program,8,0xbf9f0000u);
+            std::memcpy(program.data()+12,"barefoot",8);
+            put(program,32,12u);
+        }
+        guest.write(first,program);
+        auto register_pair=[&](Image a,Image b) {
+            services::ScopedShader registry;
+            guest.write(front,a);
+            guest.write(back,b);
+            check(!registry.create(memory,output,front,first,owned) &&
+                  !registry.create(memory,output,back,second,owned),"fusion registration");
+            return registry;
+        };
+        size_t allocation=0;
+        auto allocate=[&](size_t size) {
+            check(gs && !allocation && size && size<=4096,"fusion allocation");
+            allocation=size;
+            return storage;
+        };
+        auto release=[&](uint64_t at,size_t size) {
+            check(at==storage && size==allocation,"fusion release");
+            allocation=0;
+        };
+        auto fuse=[&](services::ScopedShader& shaders,cpu::Registers r) {
+            return services::fuse_shader(memory,r,shaders,owned,allocate,release);
+        };
+        Image poison{};
+        poison.fill(0xa5);
+        guest.write(dest,poison);
+        auto unchanged=[&] {
+            check(!allocation && read<Image>(guest,dest)==poison,"fusion failed publication");
+        };
+        services::ScopedShader empty;
+        rejects("invalid_agc_shader_half",[&] { fuse(empty,args); });
+        auto incompatible=half(false);
+        put(incompatible,172,0u);
+        auto mismatch=register_pair(half(true),incompatible);
+        check(fuse(mismatch,args)==invalid,"fusion stage mismatch");
+        auto missing=half(true);
+        put(missing,96,0x999u);
+        auto incomplete=register_pair(missing,half(false));
+        rejects("invalid_agc_shader_register",[&] { fuse(incomplete,args); });
+        unchanged();
+        if (gs) {
+            auto constants=half(true);
+            put(constants,72,1u);
+            auto unsupported=register_pair(constants,half(false));
+            rejects("unsupported_agc_fusion_constants",[&] { fuse(unsupported,args); });
+            unchanged();
+        }
+        auto shaders=register_pair(half(true),half(false));
+        const auto front_before=read<Image>(guest,front), back_before=read<Image>(guest,back);
+        auto wrong=args;
+        wrong.rsi=back;
+        wrong.rdx=front;
+        check(fuse(shaders,wrong)==invalid,"reversed shader halves");
+        wrong=args;
+        for (auto address : {front,first,dest+8,scratch+1,denied}) {
+            wrong.rcx=address;
+            rejects("invalid_agc_fusion_output",[&] { fuse(shaders,wrong); });
+            unchanged();
+        }
+        wrong=args;
+        wrong.rdi=denied;
+        rejects("invalid_agc_fusion_output",[&] { fuse(shaders,wrong); });
+        auto stale=front_before;
+        ++stale[100];
+        guest.write(front,stale);
+        rejects("invalid_agc_shader_half",[&] { fuse(shaders,args); });
+        guest.write(front,front_before);
+        if (gs) {
+            auto malformed=program;
+            put(malformed,4,0xbf810000u);
+            guest.write(first,malformed);
+            rejects("invalid_agc_shader_program",[&] { fuse(shaders,args); });
+            guest.write(first,program);
+        }
+        unchanged();
+        check(!fuse(shaders,args) && read<uint8_t>(guest,dest+90)==(gs ? 2 : 3) &&
+              read<uint64_t>(guest,dest+32)==scratch && read<uint8_t>(guest,dest+92)==back_before[92] &&
+              read<uint8_t>(guest,scratch+8*back_before[92])==0xa5 && read<uint8_t>(guest,dest+96)==0xa5 &&
+              read<Image>(guest,front)==front_before && read<Image>(guest,back)==back_before,
+              "fusion output and input isolation");
+        const auto regs=read<Table>(guest,scratch);
+        if (gs) {
+            check(allocation && read<uint64_t>(guest,dest+16)==storage &&
+                  read<uint32_t>(guest,dest+68)==264 && read<uint32_t>(guest,storage)==0xbe800380 &&
+                  read<uint32_t>(guest,storage+4)==0xbf800000 && read<uint32_t>(guest,storage+252)==0xbf800000 &&
+                  read<uint64_t>(guest,storage+256)==read<uint64_t>(guest,second),"fused GS code");
+            check(regs[0]==Reg{0x88,uint32_t((storage+256)>>8)} && regs[1]==Reg{0x89,0xab12} &&
+                  regs[2]==Reg{0x8a,0x41000049} && regs[3]==Reg{0x8b,0x4808e} &&
+                  regs[4]==Reg{0xc8,uint32_t(storage>>8)} && regs[5]==Reg{0xc9,0xcd12},
+                  "GS resource and address merge");
+            const auto user=read<uint64_t>(guest,dest+8);
+            check(user>=storage && user+56<=storage+allocation &&
+                  read<uint16_t>(guest,read<uint64_t>(guest,user))==13 &&
+                  read<uint16_t>(guest,read<uint64_t>(guest,user+8))==17 &&
+                  read<uint32_t>(guest,read<uint64_t>(guest,dest+48))==0x123 &&
+                  read<uint32_t>(guest,read<uint64_t>(guest,dest+56))==0x456,
+                  "fused GS copies resource tables and semantics");
+            const auto verified=shaders.verified_program(memory,{0xc8,regs[4][1],0xc9,regs[5][1]},owned);
+            check(verified && verified->record.code==storage && read<uint16_t>(guest,dest+84)==9,
+                  "fused GS registry and maximum scratch");
+            auto again=args;
+            again.rcx=scratch+128;
+            check(!fuse(shaders,again) && read<uint64_t>(guest,dest+16)==storage &&
+                  read<uint64_t>(guest,dest+32)==again.rcx &&
+                  read<Table>(guest,again.rcx)==regs,"fused GS cache hit and fresh scratch");
+        } else {
+            check(!allocation && read<uint64_t>(guest,dest+16)==second && !read<uint64_t>(guest,dest+8) &&
+                  regs[2]==Reg{0x100,0x31} && regs[3]==Reg{0x100,0x52} &&
+                  regs[4]==Reg{0x10a,0x21000049} && regs[5]==Reg{0x10b,0x808e} &&
+                  regs[6]==Reg{0x148,uint32_t(first>>8)} && regs[7]==Reg{0x149,0xcd12},
+                  "HS checksum, resources and front address");
+        }
+    }
+}
+
 void registry_limits(cpu::Engine& engine) {
     auto& memory = engine.memory();
     constexpr uint64_t start = 0x20000000, length = 4u << 20;
@@ -634,6 +845,8 @@ int main() try {
           !shaders.verified_program(memory, rebased_pair, owned) &&
           read<Image>(*guest, header) == relocated(replacement) && read<uint64_t>(*guest, output) == duplicate,
           "ambiguous shared program matched or mutated guest state");
+    fusion_storage(*guest);
+    fusion_tests(*guest,owned);
     return 0;
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

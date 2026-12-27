@@ -17,6 +17,9 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 // No aliases, backing replacement, or executable pages.
 class ScopedMap {
     friend class ScopedPrt;
+    friend struct ScopedFusionStorage;
+    // Session-owned direct pages referenced by registered fused programs.
+    static constexpr uint32_t shader_flag = 0x40000000u;
     std::vector<cpu::PrtRange> sparse;
     static constexpr uint64_t page = 0x4000, limit = 1ull << 47;
     static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
@@ -138,7 +141,7 @@ public:
                 next.push_back(m);
                 continue;
             }
-            if (!direct.contains(m.physical, m.size)) return exhausted;
+            if (m.flags == shader_flag || !direct.contains(m.physical, m.size)) return exhausted;
             if (lo > m.address)
                 next.push_back({m.address, m.physical, lo - m.address, m.protection, m.flags, m.type_override});
             next.push_back({lo, m.physical + (lo - m.address), hi - lo, protection, m.flags, type});
@@ -211,7 +214,7 @@ public:
                 next.push_back(m);
                 continue;
             }
-            if (removed || !direct.contains(m.physical, m.size)) return busy;
+            if (removed || m.flags == shader_flag || !direct.contains(m.physical, m.size)) return busy;
             const auto left = lo - m.physical, right = hi - m.physical;
             first = m.address + left;
             removed = right - left;

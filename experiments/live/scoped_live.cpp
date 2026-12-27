@@ -32,6 +32,8 @@
 #include "services/batch11.hpp"
 #include "services/scoped_query.hpp"
 #include "services/scoped_shader.hpp"
+#include "services/scoped_fusion.hpp"
+#include "services/scoped_fusion_storage.hpp"
 #include "scoped_schedule.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/module_read.hpp"
@@ -410,6 +412,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
             throw std::runtime_error("checkpoint_amm_window");
         services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
+        services::ScopedFusionStorage::validate(engine, vm, direct, mappings, shaders);
     };
     auto transfer = [&](bool load) {
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
@@ -826,6 +829,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
                         } else if constexpr (std::is_same_v<Provider, services::Batch4>) {
+                            if (nid == Provider::imports[Provider::Fuse].nid) {
+                                check(agc.initialized(), "invalid_agc_setup");
+                                services::ScopedFusionStorage storage{engine, vm, direct, mappings, shaders};
+                                const auto status = services::fuse_shader(memory, r, shaders,
+                                    [&](uint64_t at, uint64_t size, bool code) {
+                                        return owns_shader_range(engine, mappings, heap, plan, at, size, code);
+                                    },
+                                    [&](size_t size) { return storage.allocate(size); },
+                                    [&](uint64_t at, size_t size) { storage.release(at, size); });
+                                progress.mapped_bytes = mappings.mapped_bytes();
+                                return status;
+                            }
                             const auto result = h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
                             progress.mapped_bytes = mappings.mapped_bytes();
                             return result;

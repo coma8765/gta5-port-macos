@@ -19,6 +19,7 @@ namespace ps5::services {
 // {CreateShader,ShaderUtils}.cpp. Register guest metadata only. The caller
 // proves ownership of each extent. This does not compile or execute code.
 class ScopedShader {
+    friend struct ScopedFusion;
     static constexpr size_t fixed = 96, max_header = 64 * 1024, max_code = 4 * 1024 * 1024;
     size_t max_metadata = 16u << 20, max_entries = 4096;
     static constexpr uint64_t end = 1ull << 48;
@@ -31,6 +32,9 @@ class ScopedShader {
         template<class A> void checkpoint(A& ar) { ar(record, code_size, image); }
     };
     std::map<uint64_t, Entry> live;
+    // Optional lookup hint only. Recheck both halves and every linked
+    // byte before reuse. Registered programs themselves are checkpointed.
+    std::map<std::pair<uint64_t,uint64_t>,uint64_t> fusions;
     size_t retained{};
 
     // Headers are disjoint. Code may be shared, nested, partially
@@ -221,6 +225,20 @@ public:
     template<class Visitor> void for_each_shader(Visitor&& visit) const {
         for (const auto& [header, item] : live)
             visit(item.record, item.code_size, std::span<const uint8_t>(item.image));
+    }
+
+    // The linked program occupies the start of each allocation. The
+    // registered header and all its sections form the final extent.
+    uint64_t last_header_end(uint64_t address, uint64_t size) const {
+        if (!address || !size || size > end || address > end-size)
+            throw std::runtime_error("invalid_shader_mapping");
+        auto it=live.lower_bound(address+size);
+        if (it==live.begin()) return address;
+        const auto& [base,item]=*std::prev(it);
+        const uint64_t limit=base+item.image.size();
+        if (limit<=address) return address;
+        if (base<address || limit>address+size) throw std::runtime_error("invalid_shader_mapping");
+        return limit;
     }
 
     const Shader::Record* lookup(uint64_t header) const {
