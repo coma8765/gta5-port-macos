@@ -12,8 +12,10 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <bit>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -227,6 +229,18 @@ void Session::suspend(unsigned thread) {
     if (next == runnable.size()) next = 0;
 }
 
+ThreadWaits::ThreadWaits(Session& owner) : session(owner) {
+    const auto* option = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
+    keep_hosts = option && std::string_view(option) == "1" && cpu::arm_native_active(session.engine);
+}
+
+// A pending import keeps the same guest context and worker slot. Its host
+// sleeps on the existing semaphore until the scheduler dispatches it again.
+void ThreadWaits::pause(unsigned thread) {
+    if (keep_hosts) session.suspend(thread);
+    else session.retire(thread);
+}
+
 std::span<const unsigned> ThreadWaits::runnable_threads() const { return session.runnable; }
 
 ThreadWaits::Pending ThreadWaits::resume_front() {
@@ -240,7 +254,7 @@ ThreadWaits::Pending ThreadWaits::resume_front() {
 // service after the interval so the live binding and return are rechecked.
 bool ThreadWaits::delay(const Event& event, uint64_t caller, uint32_t micros) {
     if (!micros || saved_caller) return false;
-    session.retire(event.thread);
+    pause(event.thread);
     timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
     return true;
 }
@@ -276,7 +290,7 @@ Event ThreadWaits::next(std::span<const Trap> traps) {
     return std::move(pending.event);
 }
 void ThreadWaits::park(const Event& e, uint64_t caller) {
-    session.retire(e.thread);
+    pause(e.thread);
     waiting.push_back({e, caller});
 }
 // An unsignalled wait cannot progress on an unrelated service.
@@ -284,12 +298,12 @@ void ThreadWaits::park(const Event& e, uint64_t caller) {
 // guest tokens and mutex ownership before resuming the thread.
 void ThreadWaits::sleep_until_ready(const Event& e, uint64_t caller,
                                     std::optional<Clock::time_point> deadline) {
-    session.retire(e.thread);
+    pause(e.thread);
     if (deadline) timers.emplace(*deadline, Pending{e, caller});
     else sleeping.push_back({e, caller});
 }
 void ThreadWaits::sleep_on_queue(const Event& e, uint64_t caller) {
-    session.retire(e.thread);
+    pause(e.thread);
     queue_waits.push_back({e, caller});
 }
 
