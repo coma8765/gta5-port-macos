@@ -182,7 +182,14 @@ contract and stops on unsupported operations. To test shared startup even
 for a qualified image, select `--execute-scoped` explicitly. The compatibility
 path still checks recorded service calls after CRT initialization.
 
-Both Metal paths use the same color encoder and resource bindings. The
+The scoped runtime accepts named direct mappings through the virtual
+reservation and physical ownership checks. C++ thread launch resolves a
+guest vtable entry and uses the same scheduler as pthread creation. The
+silent NGS2 service accepts up to eight outputs and advances playback by
+one grain per call. Multi-output buffers must be readable and writable.
+
+Both Metal paths share queue creation, vertex and index uploads, texture
+uploads, the color encoder and resource bindings. The
 indexed shader profiles and guest command checks remain restricted. On a
 Metal Mac, compare a trusted prior implementation with the current one
 using [the generated parity test](tests/gpu/compare_scoped_indexed.sh).

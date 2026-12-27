@@ -137,6 +137,10 @@ a checkpoint exceeding any default limit. Zero-filled pages still count
 toward the guest memory limit. Allow extra host memory for private copies
 during restore.
 
+A C++ thread launch must complete its parent and child handshake and
+destroy the launch pad before saving (`checkpoint_active_thread_pad`).
+Ordinary worker lifetimes can extend beyond that handshake.
+
 A session with an active explicit NGS2 system workspace cannot be saved
 (`checkpoint_active_ngs2`). The archive does not include rack or voice state.
 Save before system creation or after the module has fully unloaded.
