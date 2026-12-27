@@ -179,6 +179,7 @@ public:
         static_assert(std::is_nothrow_move_assignable_v<ScopedMap>);
         if (removed.size() == 1 && original == staged.mappings.size() &&
             cpu::try_detach_prt(engine, removed.front().address, removed.front().size, staged.sparse)) {
+            staged.changed();
             live = std::move(staged);
             return;
         }
@@ -207,9 +208,8 @@ public:
             }
             while (installed < staged.mappings.size()) {
                 const auto& m = staged.mappings[installed];
-                engine.map(m.address, m.size, 6);
+                DirectView{m.address, m.size, m.protection}.install(engine);
                 ++installed;
-                engine.protect_data(m.address, m.size, 6);
             }
             engine.set_prt_ranges(staged.sparse);
         } catch (...) {
@@ -238,6 +238,7 @@ public:
             }
             throw;
         }
+        staged.changed();
         live = std::move(staged);
     }
 

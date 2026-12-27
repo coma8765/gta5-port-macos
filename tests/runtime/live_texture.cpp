@@ -344,10 +344,7 @@ void linear_sampled_capture() {
     services::DirectMemory direct;
     direct.allocate(engine->memory(), size, size, 12, page);
     direct.map_named(engine->memory(), page + 8, size, 0x32, 0, 0, size, page + 16,
-                     [&](uint64_t address, auto data) {
-                         engine->map(address, data.size(), 6);
-                         engine->protect_data(address, data.size(), 6);
-                     });
+                     [&](uint64_t, auto view) { view.install(*engine); });
     const std::vector<Word> words{
         0xc0087600, 0xc, Word(atlas >> 8), 0xc3800000, (255u << 14) | 15, 0xd0000fac,
         0, 0x700000, 0, 0,
@@ -388,10 +385,7 @@ void linear_sampled_capture() {
     direct.allocate(engine->memory(), 3 * size, size, 12, page);
     engine->write(page + 8, std::array<uint8_t, 8>{});
     direct.map_named(engine->memory(), page + 8, 3 * size, 0x32, 0, size, size, page + 16,
-                     [&](uint64_t address, auto data) {
-                         engine->map(address, data.size(), 6);
-                         engine->protect_data(address, data.size(), 6);
-                     });
+                     [&](uint64_t, auto view) { view.install(*engine); });
     engine->write(atlas, std::array<uint8_t, 4>{3, 4, 5, 6});
     engine->write(second, std::array<uint8_t, 4>{9, 8, 7, 6});
     auto both = words;
@@ -576,7 +570,7 @@ void sample_decoder() {
     direct.allocate(memory, size, size, 12, stack);
     constexpr auto output = services::DirectMemory::base;
     direct.map_named(memory, stack + 8, size, 2, 0, 0, size, stack + 16,
-                     [&](uint64_t address, auto bytes) { engine->map(address, bytes.size(), 6); }, true);
+                     [&](uint64_t, auto view) { view.install(*engine); }, true);
     constexpr std::array<uint8_t, 8> sentinel{1, 2, 3, 4, 5, 6, 7, 8};
     engine->write(output, sentinel);
     SampleDecoder site{0x1000, 0x1010, 0x1020, input, input + 32,
@@ -691,7 +685,7 @@ void sample_stream(const char* path) {
     services::DirectMemory direct;
     direct.allocate(memory, size, size, 12, stack);
     direct.map_named(memory, stack + 8, size, 2, 0, 0, size, stack + 16,
-                     [&](uint64_t address, auto data) { engine->map(address, data.size(), 6); }, true);
+                     [&](uint64_t, auto view) { view.install(*engine); }, true);
     SampleStream stream;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (unsigned pass : {0u, 1u}) {
@@ -1667,10 +1661,7 @@ void shader_upload() {
         } else if (call.service == Service::direct_map) {
             engine->write(call.output, std::array<uint8_t, 8>{});
             direct.map_named(memory, call.output, call.length, 0x32, 0, r.r8, call.source, call.options,
-                             [&](uint64_t address, auto bytes) {
-                                 engine->map(address, bytes.size(), 6);
-                                 engine->protect_data(address, bytes.size(), 6);
-                             });
+                             [&](uint64_t, auto view) { view.install(*engine); });
             returned = word(call.output);
             (header ? code : header) = returned;
         } else if (call.service == Service::copy) {
@@ -1954,10 +1945,7 @@ void standalone_mapping(uint64_t variant) {
         check(!select(layout.map, {.rsi = 131072}), "oversized aligned buffer mapping");
     auto map = select(layout.map, {.rsi = args.rdi}).value();
     direct.map_named(engine->memory(), map.output, map.length, 0x32, 0, 0, map.source, map.options,
-                     [&](uint64_t address, auto data) {
-                         engine->map(address, data.size(), 6);
-                         engine->protect_data(address, data.size(), 6);
-                     });
+                     [&](uint64_t, auto view) { view.install(*engine); });
     upload.returned(*engine, map, 0, 0);
     MappedBuffers buffers;
     if (variant == 2) buffers.record(upload.mapped_buffer(), upload.extent());
@@ -2053,7 +2041,6 @@ void continued_upload(uint64_t depth, bool mapping = false) {
                      [&](uint64_t address, auto data) {
                          base = address;
                          engine->map(base, data.size(), 6);
-                         engine->write(base, data);
                      });
     returned(map);
     if (mapping) {

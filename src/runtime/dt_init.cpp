@@ -4097,10 +4097,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (cpu_only && (!cpu_physical || *cpu_physical != args.r8))
                     throw std::runtime_error("invalid_cpu_mapping");
                 return direct_memory.map_named(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
-                    args.r8, args.r9, call.options, [&](uint64_t address, auto bytes) {
-                        engine.map(address, bytes.size(), 6);
-                        engine.write(address, bytes);
-                        if (!cpu_only) engine.protect_data(address, bytes.size(), 6);
+                    args.r8, args.r9, call.options, [&](uint64_t, services::DirectView view) {
+                        view.install(engine);
                     }, cpu_only);
             })) return event;
             break;

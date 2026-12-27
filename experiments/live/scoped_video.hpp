@@ -30,7 +30,22 @@ class ScopedVideo {
         return std::bit_cast<std::array<uint64_t, 2>>(bytes);
     }
 
+    static uint64_t surface_size(const services::VideoBuffers::Registration& group) {
+        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
+        const uint64_t width = attr[3], height = attr[4];
+        return attr[1] ? (attr[5] ? attr[5] : width) * height * 4
+                       : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
+    }
+
 public:
+    // A registered surface must not silently acquire a new physical owner.
+    std::array<services::ScopedMap::Pin, 2> pins() const {
+        const auto* group = registration(1);
+        if (!group) return {};
+        const auto size = surface_size(*group);
+        return {{{group->addresses[0], size}, {group->addresses[1], size}}};
+    }
+
     uint64_t last_flip_argument() const { return last_argument; }
     uint64_t last_flip_ticks() const { return last_counter; }
     uint64_t retired_surface_sequence(uint32_t index) const {
@@ -67,12 +82,9 @@ public:
         const auto* group = registration(handle);
         if (!handle || blank_handle() != handle || !group || index >= group->addresses.size())
             throw std::runtime_error("invalid_scoped_surface_flip");
-        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group->attribute);
-        const uint64_t width = attr[3], height = attr[4];
-        const uint64_t size = attr[1] ? (attr[5] ? attr[5] : width) * height * 4
-                                     : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
+        const auto size = surface_size(*group);
         const auto address = group->addresses[index];
-        if (!size || !mappings.owns_virtual(address, size) || !engine.gpu_readable(address, size))
+        if (!size || !mappings.gpu_readable(engine, address, size))
             throw std::runtime_error("unowned_scoped_surface");
     }
     // The synchronous queue has no outstanding presentation ticket.
@@ -197,7 +209,7 @@ public:
             return buffers.register_buffers(memory, port, uint32_t(r.rdi), uint32_t(r.rsi), uint32_t(r.rdx),
                                             r.rcx, uint32_t(r.r8), r.r9,
                                             uint32_t(category), option, [&](uint64_t address, uint64_t size) {
-                return mappings.owns_virtual(address, size) && engine.gpu_readable(address, size);
+                return mappings.gpu_readable(engine, address, size);
             }, services::VideoBuffers::Policy::scoped);
         }
         throw std::runtime_error("invalid_scoped_video_call");

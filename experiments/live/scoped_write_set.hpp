@@ -32,6 +32,7 @@ class ScopedWriteSet {
     };
     cpu::Engine& engine;
     const services::ScopedMap& mappings;
+    const uint64_t mapping_generation;
     const services::ScopedVm* reservations;
     gpu::WordBuffer commands;
     std::vector<gpu::WordBuffer> parents;
@@ -88,8 +89,8 @@ class ScopedWriteSet {
     size_t command_bytes() const { return commands.words.size() * sizeof(uint32_t); }
 
     void check_target(uint64_t address, size_t n) const {
-        if (!address || !n || address > UINT64_MAX - n || !mappings.owns_virtual(address, n) ||
-            !engine.gpu_readable(address, n) || !engine.gpu_writable(address, n))
+        if (!address || !n || address > UINT64_MAX - n || !engine.gpu_readable(address, n) ||
+            !mappings.gpu_writable(engine, address, n))
             throw std::runtime_error("invalid_scoped_write_target");
     }
 
@@ -97,12 +98,8 @@ class ScopedWriteSet {
     // device access. Never retry a denied ordinary store as a privileged one.
     bool device_target(uint64_t address, size_t n) const {
         if (!address || !n || address > UINT64_MAX - n) return false;
-        for (const auto& m : mappings.query_mappings()) {
-            if (m.protection == 0x30 && address >= m.address && n <= m.size &&
-                address - m.address <= m.size - n)
-                return engine.gpu_readable(address, n) && engine.gpu_writable(address, n);
-        }
-        return false;
+        return mappings.device_only(address, n) && engine.gpu_readable(address, n) &&
+               engine.gpu_writable(address, n);
     }
     bool read_target(uint64_t address, std::span<uint8_t> bytes) const {
         const auto result = engine.memory().read(address, bytes);
@@ -206,14 +203,13 @@ public:
     ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
                    const gpu::SubmissionCapture& capture, uint64_t descriptor,
                    const services::ScopedVm* vm = nullptr)
-        : engine(cpu), mappings(owners), reservations(vm) {
+        : engine(cpu), mappings(owners), mapping_generation(owners.generation()), reservations(vm) {
         gpu::validate_submission(capture);
         if (capture.origin != gpu::Origin::live || !descriptor || descriptor % 8 ||
             descriptor > UINT64_MAX - 16 || !capture.commands.address)
             throw std::runtime_error("invalid_scoped_write_submission");
         commands = capture.commands;
-        if (!owners.owns_virtual(commands.address, command_bytes()) ||
-            !engine.gpu_readable(commands.address, command_bytes()) ||
+        if (!owners.gpu_readable(engine, commands.address, command_bytes()) ||
             overlaps(commands.address, command_bytes(), descriptor, 16))
             throw std::runtime_error("invalid_scoped_write_submission");
         immutable.push_back({descriptor, 16});
@@ -227,8 +223,8 @@ public:
     // Large read-only images are consumed directly from paused shared
     // memory. Protect them before staging any sync or image outputs.
     void protect_image(uint64_t address, size_t bytes) {
-        if (closed || !writes.empty() || !bytes || !mappings.owns_virtual(address, bytes) ||
-            !engine.gpu_readable(address, bytes) || overlaps(address, bytes, commands.address, command_bytes()))
+        if (closed || !writes.empty() || !bytes || !mappings.gpu_readable(engine, address, bytes) ||
+            overlaps(address, bytes, commands.address, command_bytes()))
             throw std::runtime_error("invalid_scoped_image_input");
         immutable.push_back({address, bytes});
     }
@@ -246,7 +242,7 @@ public:
     // Reject dependencies on those writes rather than sampling stale bytes.
     void protect_draw_input(uint64_t address, size_t bytes) {
         if (closed || !bytes || address > UINT64_MAX - bytes ||
-            !mappings.owns_virtual(address, bytes) || !engine.gpu_readable(address, bytes) ||
+            !mappings.gpu_readable(engine, address, bytes) ||
             overlaps(address, bytes, commands.address, command_bytes()))
             throw std::runtime_error("invalid_scoped_draw_input");
         for (const auto& write : writes)
@@ -437,8 +433,7 @@ public:
         std::vector<uint8_t> live;
         auto verify = [&](const gpu::WordBuffer& buffer) {
             live.resize(buffer.words.size() * sizeof(uint32_t));
-            if (!mappings.owns_virtual(buffer.address, live.size()) ||
-                !engine.gpu_readable(buffer.address, live.size()) ||
+            if (!mappings.gpu_readable(engine, buffer.address, live.size()) ||
                 memory.read(buffer.address, live) != cpu::CopyResult::ok ||
                 std::memcmp(live.data(), buffer.words.data(), live.size()))
                 throw std::runtime_error("stale_scoped_commands");
@@ -468,6 +463,10 @@ public:
                     throw std::runtime_error("stale_scoped_write_target");
             }
         }
+        // A remapped allocation can have the same address, permissions and
+        // bytes. The paused submission still belongs to the previous owner.
+        if (mapping_generation != mappings.generation())
+            throw std::runtime_error("stale_scoped_mapping");
         size_t attempted = 0;
         try {
             for (const auto& w : writes) {

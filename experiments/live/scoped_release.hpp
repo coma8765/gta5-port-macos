@@ -26,7 +26,7 @@ inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMa
     const bool compute = capture.queue_id > compute_begin && capture.queue_id <= compute_end;
     if (capture.origin != gpu::Origin::live || (capture.queue_id != 1 && !compute) || !capture.sequence ||
         words.empty() || words.size() > gpu::max_submission_words || first >= words.size() || (words.size() - first) % 8 ||
-        base % 4 || !mappings.owns_virtual(base, bytes) || !engine.gpu_readable(base, bytes))
+        base % 4 || !mappings.gpu_readable(engine, base, bytes))
         throw std::runtime_error("unsupported_scoped_submission");
     auto& memory = engine.memory();
     // A state-only prefix still belongs to the immutable command range.
@@ -55,7 +55,7 @@ inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMa
             return address >= start ? address - start < size : start - address < 8;
         };
         ReleaseWrite entry{address, combine(p[5], p[6]), {}, timestamp};
-        if (address % 8 || !mappings.owns_virtual(address, 8) || !engine.gpu_writable(address, 8) ||
+        if (address % 8 || !mappings.gpu_writable(engine, address, 8) ||
             aliases(base, bytes) || (descriptor && aliases(descriptor, 16)) ||
             memory.read(address, entry.before) != cpu::CopyResult::ok)
             throw std::runtime_error("invalid_scoped_release_target");

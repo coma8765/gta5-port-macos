@@ -339,6 +339,16 @@ int main() try {
     const auto* registered = video.registration(1);
     check(registered && registered->addresses == std::array<uint64_t, 2>{base, base + size});
     check(!video.registration(2) && !live::ScopedVideo{}.registration(1));
+    services::ScopedDirect direct;
+    check(!direct.dispatch(services::scoped_direct_nids[1], engine->memory(),
+                           {.rdi=2*size, .rdx=3, .rcx=slot}));
+    constexpr auto page_bytes = services::ScopedDirect::page;
+    auto release = [&](uint64_t offset) {
+        return mappings.release_direct(*engine, direct, offset, page_bytes, video.pins());
+    };
+    const auto generation = mappings.generation();
+    check(release(size-page_bytes) == 0x80020010u && release(size) == 0x80020010u);
+    check(mappings.generation() == generation);
     reject(group, reg, "video_buffers_already_registered");
     check(call(close_port, {.rdi = handle}) == 0x80290009 && video.registration(1) == registered);
     status(flip_status, idle);
@@ -419,6 +429,7 @@ int main() try {
     status(flip_status, blank);
     status(output_status, display);
     check(mappings.owns_virtual(base, size) && mappings.owns_virtual(base + size, size));
+    check(!release(size-page_bytes) && !mappings.owns_virtual(base, size));
     check(!call(group, reg));
     const auto* replacement = video.registration(handle);
     check(replacement && replacement->addresses == tiled->addresses && replacement->attribute == tiled->attribute);

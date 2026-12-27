@@ -83,11 +83,11 @@ int main() {
                         uint64_t type = 12, uint64_t output = 8) {
         return session.allocate(memory, length, align, type, output);
     };
-    auto install = [&](uint64_t address, std::span<const uint8_t> bytes) {
+    auto install = [&](uint64_t address, services::DirectView bytes) {
         ++calls;
         check(address == DirectMemory::base + (calls - 1) * size);
         check(bytes.size() == (calls == 1 ? size : page));
-        check(std::all_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return !byte; }));
+        check(bytes.address == address && bytes.protection == 0x32);
     };
     auto map = [&](uint64_t physical = 0, uint64_t length = size, uint64_t prot = 0x32,
                    uint64_t flags = 0, uint64_t align = alignment, uint64_t name = 32) {

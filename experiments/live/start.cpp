@@ -14,6 +14,7 @@
 #include "services/atexit.hpp"
 #include "services/vorbis.hpp"
 #include "backing.hpp"
+#include "startup_mapping.hpp"
 #include "relocations.hpp"
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
@@ -101,8 +102,7 @@ void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t>
         auto end = std::min(inaccessible, (s.vaddr + s.memsz + page - 1) & ~(page - 1));
         require(!(s.vaddr % page) && end > s.vaddr && end >= s.vaddr + s.filesz,
                 "unsafe_page_overlap");
-        engine.map(main.bias + s.vaddr, end - s.vaddr, s.flags);
-        engine.write(main.bias + s.vaddr, file.subspan(s.offset, s.filesz));
+        map_startup_segment(engine, main.bias + s.vaddr, s, file, end - s.vaddr);
     }
 }
 
@@ -260,13 +260,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto malloc_slot = verify_eager_backing(plan, startup, allocate, through >= Through::reader_free);
     if (through >= Through::agc_defaults) services::Defaults::map(*engine);
-    if (allocate) engine->map(services::Heap::base, services::Heap::capacity, 6);
-    if (through == Through::launch && prep.limits.dynamic_agc) {
-        static_assert(services::Heap::secondary_base >=
-                      services::DirectMemory::base + services::DirectMemory::capacity);
-        static_assert(services::Heap::secondary_base + services::Heap::secondary_capacity <= main_thread_fs);
-        engine->map(services::Heap::secondary_base, services::Heap::secondary_capacity, 6);
-        startup.secondary_heap_mapped = true;
+    if (allocate) {
+        const bool extended = through == Through::launch && prep.limits.dynamic_agc;
+        map_startup_heap(*engine, extended ? StartupHeap::extended : StartupHeap::primary);
+        startup.secondary_heap_mapped = extended;
     }
     for (const auto& [pc, binding] : startup.targets) {
         uint8_t opcode{};

@@ -7,6 +7,33 @@ counts live guest bytes, including executable regions. The optional byte
 limit defaults to 128 TiB and leaves loader and application limits in place.
 It does not bound host virtual reservations, metadata or resident memory.
 
+## Session ownership on Apple silicon
+
+Both startup routes install validated image segments and heap arenas through
+`experiments/live/startup_mapping.hpp`. The selected `cpu::Engine` owns the
+pages for the session. The loader decides which partial writable page is safe
+to expose. A heap arena alone does not authorize a service to use a freed
+allocation or its padding.
+
+`services::SessionMapping` in `src/services/session_mapping.hpp` checks one
+committed direct view at a time. Named allocations use a bounded arena and
+live until engine teardown. `ReservedMemory` pairs explicit reservations
+with physical allocations. A reservation grants no access, and a mapped
+range must be released before its reservation can be removed. Registered
+display buffers pin their full footprint until the guest unregisters them.
+
+GPU callers use `gpu_readable` or `gpu_writable` with the paused engine.
+Even adjacent pages with matching permissions can have distinct owners.
+CPU services use `GuestMemory` for access. The narrower `cpu_contains`
+query qualifies ordinary CPU-only audio storage. Shared pages use the same
+UMA backing. Device-only pages enter through `map_gpu_only` so FEX can
+defer the CPU view until a permission change.
+
+A scoped write set captures the table generation. A successful mapping,
+protection change, release or checkpoint restore invalidates pending writes,
+even when a replacement has identical bytes at the same address. Generations
+are host-local and do not change the checkpoint format.
+
 ## Removing a range
 
 Call `Engine::unmap_data` from the serialized engine owner between guest
@@ -37,6 +64,9 @@ Silicon with permission to execute JIT code.
 ```sh
 ctest --test-dir "$BUILD" -R 'cpu\.(continuous_)?fex_(unmap|memory|vector_memory)$' --output-on-failure
 ```
+
+Run `services.scoped_map` for named and reserved ownership, permission
+changes and stale writes on Unicorn and available FEX backends.
 
 The unmap tests reserve 5 GiB, sample residency with `mincore`, touch three
 separated pages and remove a 4 GiB range. They check accounting, failed
