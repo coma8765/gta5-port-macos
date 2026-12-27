@@ -32,6 +32,7 @@ public:
     template<class A> void checkpoint(A& ar) {
         session.checkpoint_dispatch(ar);
         const auto main = contexts.begin()->first;
+        const auto main_fs = contexts.begin()->second.worker.fs;
         size_t count = contexts.size();
         ar(count);
         if (!count || count > ScopedWorkers::max_workers + 1)
@@ -58,7 +59,8 @@ public:
                 if (!added || it->second.worker.thread != id)
                     throw std::runtime_error("checkpoint_thread_id");
             }
-            if (!contexts.contains(main)) throw std::runtime_error("checkpoint_main_thread");
+            if (!contexts.contains(main) || contexts.at(main).worker.fs != main_fs)
+                throw std::runtime_error("checkpoint_main_thread");
         } else {
             for (auto& [id, c] : contexts) {
                 auto thread = id;

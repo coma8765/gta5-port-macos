@@ -321,12 +321,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const std::array threads{main_thread};
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
+    std::atomic_bool cancelled{};
     Session session(engine, threads, 100000, 100'000'000,
                     std::chrono::steady_clock::now() + std::chrono::seconds(options.seconds));
     if (const char* trace = std::getenv("PS5_TRACE_SCOPED_SLICES"); trace && std::string_view(trace) == "1")
         session.enable_scoped_slice_trace();
-    // Session::dispatch can execute many budget slices between services.
-    std::atomic_bool cancelled{};
+    session.bind_cancellation(cancelled);
+    // Also interrupt a CPU slice already running on the backend.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted && !(host && host->closed))
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -500,7 +501,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
-        auto event = pending ? std::move(*pending) : session.waits.next(allowed, &interrupted);
+        auto event = pending ? std::move(*pending) : session.waits.next(allowed);
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
         pending.reset();

@@ -26,10 +26,7 @@ void scaled_timer() {
     engine->map(text, page, 5);
     engine->write(text, std::array<uint8_t, 1>{0xcc});
     const auto id = engine->create({.rip=text, .fs=fs});
-    services::FallbackKernel kernel(nullptr, fs);
-    ScopedCallbacks bridge;
     runtime::Session session(*engine, std::array{id}, 64, 16, Host::now() + 2s);
-    ScopedSchedule schedule(session, kernel, {id, fs, fs, fs + page}, bridge, fs + 320);
     const std::array traps{runtime::Trap{text, text + 1}};
     const auto event = session.waits.next(traps);
     services::Counter counter;
@@ -222,8 +219,13 @@ int main() try {
     const std::array traps{runtime::Trap{parent_pc, parent_pc + 1},
                            runtime::Trap{parent_pc + 1, parent_pc + 2},
                            runtime::Trap{ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1}};
-    std::atomic_bool stop{true};
-    auto expect_cancel = [&] { expect([&] { session.waits.next(traps, &stop); }, "cancelled"); };
+    std::atomic_bool stop{};
+    session.bind_cancellation(stop);
+    auto expect_cancel = [&] {
+        stop = true;
+        expect([&] { session.waits.next(traps); }, "cancelled");
+        stop = false;
+    };
     expect_cancel();
     const auto pending = session.waits.next(traps);
     check(pending.thread == parent && pending.exit.trap_pc == parent_pc, "parent did not enter");
@@ -399,10 +401,8 @@ int main() try {
     expect([&] { session.waits.next(traps); }, "scoped_workers_blocked");
     // Simulate a delayed notification after restart with the same thread
     // identity. Each launch must wake only its own saved import.
-    services::FallbackKernel next_kernel(nullptr, parent_fs);
     runtime::Session next_session(*engine, std::array{parent}, 64, 16,
                                   std::chrono::steady_clock::now() + std::chrono::seconds(2));
-    ScopedSchedule restarted(next_session, next_kernel, {parent, parent_fs, data, data + page}, bridge, data + 320);
     next_session.waits.park(resumed, 99);
     session.waits.wake();
     expect([&] { next_session.waits.next(traps); }, "scoped_workers_blocked");

@@ -94,7 +94,11 @@ void run(uint32_t base, uint32_t tls, Mode mode) {
     const auto start = service(launch);
     session.launch_worker(start, entry, tls, sentinel);
     require(word(output) == tls && word(tls) == tls, "worker identity");
-    const auto signal = service(release);
+    // A general wake must not complete a directed launch handoff.
+    session.waits.wake();
+    const auto signal = session.waits.next(traps);
+    require(signal.exit.reason == cpu::Reason::service && signal.exit.trap_pc == release,
+            "unrelated wake released launch parent");
     require(signal.thread != parent && signal.exit.state.fs == tls && word(pad + 32) == 1 &&
             !word(pad + 24), "guest entry or parent suspension");
     if (mode == Mode::cancel_launch) {
@@ -133,9 +137,11 @@ void run(uint32_t base, uint32_t tls, Mode mode) {
         require(session.worker_call(detach, detached) == 4, "duplicate detach accepted");
     } else session.join_worker(wait);
     if (mode == Mode::cancel_join) {
-        engine->cancel();
+        std::atomic_bool stop{true};
+        session.bind_cancellation(stop);
+        const auto ticks = session.ticks();
         require(session.dispatch({}, sentinel).exit.reason == cpu::Reason::cancelled &&
-                !session.completed_joins() && word(pad + 32) == 0x101, "cancelled join completed");
+                session.ticks() == ticks && !session.completed_joins() && word(pad + 32) == 0x101, "cancelled join completed");
         return;
     }
     const auto done = session.dispatch({}, sentinel);

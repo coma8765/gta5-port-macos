@@ -1,6 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
-#include <atomic>
+#include <span>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -28,11 +28,13 @@ class ThreadWaits {
     std::deque<Pending> waiting, sleeping, queue_waits;
     using Clock = std::chrono::steady_clock;
     std::multimap<Clock::time_point, Pending> timers;
+    // A directed handoff can only be completed by the selected child.
+    std::optional<unsigned> handoff_child;
     size_t retries{};
     std::optional<uint64_t> saved_caller;
     explicit ThreadWaits(Session& owner) : session(owner) {}
-    bool owns(unsigned thread) const {
-        return !waiting.empty() && waiting.front().event.thread == thread;
+    bool owns_parent(unsigned thread) const {
+        return handoff_child && !waiting.empty() && waiting.front().event.thread == thread;
     }
     Pending resume_front();
     std::span<const unsigned> runnable_threads() const;
@@ -61,7 +63,7 @@ public:
     }
 
     bool delay(const Event&, uint64_t caller, uint32_t micros);
-    Event next(std::span<const Trap>, const std::atomic_bool* interrupted = nullptr);
+    Event next(std::span<const Trap>);
     void park(const Event&, uint64_t caller);
     void sleep_until_ready(const Event&, uint64_t caller, std::optional<Clock::time_point> deadline = {});
     void sleep_on_queue(const Event&, uint64_t caller);
@@ -98,6 +100,6 @@ public:
             it = queue_waits.erase(it);
         }
     }
-    void wake() { retries = waiting.size(); }
+    void wake() { if (!handoff_child) retries = waiting.size(); }
 };
 }

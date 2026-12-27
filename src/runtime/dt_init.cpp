@@ -418,10 +418,13 @@ bool drain_dynamic_services(Event& event, bool& pending_boundary, auto&& dispatc
 void Session::handoff(const Event& event, uint64_t caller, unsigned child) {
     suspend(event.thread);
     waits.waiting.push_back({event, caller});
+    waits.handoff_child = child;
     enqueue(child);
 }
 
 Event Session::resume_parent(const Event& child, bool finished) {
+    if (waits.handoff_child != child.thread) throw std::runtime_error("invalid_worker_handoff");
+    waits.handoff_child.reset();
     if (finished) retire(child.thread);
     else suspend(child.thread);
     auto pending = waits.resume_front();
@@ -660,7 +663,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                     const char* bad_return) {
         // Launch suspends the caller at its trap. Only _Release can
         // enable that caller's RET after the worker owns its arguments.
-        if (waits.owns(event.thread)) return true;
+        if (waits.owns_parent(event.thread)) return true;
         profile.set_rax(event.thread, status);
         last_state.rax = status;
         // Only a verified ordinary service may request this shortcut. The
@@ -963,7 +966,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& entry = services::progression_imports.at(import.operation);
                 if (entry.group == services::ProviderGroup::workers) {
                     const auto status = worker_call(entry.nid, event);
-                    if (joined_worker && waits.owns(event.thread)) {
+                    if (joined_worker && waits.owns_parent(event.thread)) {
                         active_fs = args.rdi;
                         if (main.decoder) engine.set_service_stop(joined_worker->thread, first_decoder_entry(*main.decoder));
                     }

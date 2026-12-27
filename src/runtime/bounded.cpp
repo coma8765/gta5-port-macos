@@ -508,7 +508,11 @@ void terminal_service_checkpoint(cpu::Engine& engine, const PreparedStartup& sta
 std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& startup,
                                Result& result, Limits limits, Clock::time_point deadline,
                                bool handoff) {
-    std::stop_callback cancel(limits.cancel, [&] { engine.cancel(); });
+    std::atomic_bool stop_requested{};
+    std::stop_callback cancel(limits.cancel, [&] {
+        stop_requested = true;
+        engine.cancel();
+    });
     std::vector<Trap> traps;
     for (const auto& [pc, binding] : startup.targets) traps.push_back({pc, pc + 1});
 
@@ -574,6 +578,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline, false, limits.dynamic_agc);
+        session.bind_cancellation(stop_requested);
         if (!result.in_initializer && startup.origin == gpu::Origin::live &&
             DrawTimeline::requested(std::getenv("PS5_EXPERIMENT_DRAW_TIMELINE")))
             session.draw_timeline.emplace();

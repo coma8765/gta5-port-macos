@@ -244,11 +244,10 @@ bool ThreadWaits::delay(const Event& event, uint64_t caller, uint32_t micros) {
     timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
     return true;
 }
-Event ThreadWaits::next(std::span<const Trap> traps, const std::atomic_bool* interrupted) {
-    if (interrupted && *interrupted) throw std::runtime_error("cancelled");
-    saved_caller.reset();
-    while (!timers.empty()) {
-        if (interrupted && *interrupted) throw std::runtime_error("cancelled");
+Event ThreadWaits::next(std::span<const Trap> traps) {
+    for (;;) {
+        if (session.cancelled()) throw std::runtime_error("cancelled");
+        if (timers.empty()) break;
         const auto now = Clock::now();
         if (now >= session.current_deadline()) throw std::runtime_error("deadline");
         const auto first = timers.begin();
@@ -266,6 +265,7 @@ Event ThreadWaits::next(std::span<const Trap> traps, const std::atomic_bool* int
         std::this_thread::sleep_until(std::min({wake, session.current_deadline(),
                                                 now + std::chrono::milliseconds(10)}));
     }
+    saved_caller.reset();
     if (!retries) {
         if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
         return session.dispatch(traps);
@@ -283,7 +283,7 @@ void ThreadWaits::park(const Event& e, uint64_t caller) {
 // After notification, normal retries still revalidate the saved return,
 // guest tokens and mutex ownership before resuming the thread.
 void ThreadWaits::sleep_until_ready(const Event& e, uint64_t caller,
-                        std::optional<Clock::time_point> deadline) {
+                                    std::optional<Clock::time_point> deadline) {
     session.retire(e.thread);
     if (deadline) timers.emplace(*deadline, Pending{e, caller});
     else sleeping.push_back({e, caller});
@@ -303,12 +303,13 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
     if (runnable.empty()) throw std::logic_error("no_runnable_threads");
     for (;;) {
         auto thread = runnable[next];
-        if (elapsed == max_ticks || deadline_expired()) {
+        const bool stopped = cancelled();
+        if (stopped || elapsed == max_ticks || deadline_expired()) {
             engine.cancel();
             // Before the first run only the proposed thread is known. After a
             // yield, attribute exhaustion to the context that actually ran.
             return {previous.value_or(thread), {Reason::cancelled, last_state,
-                    elapsed == max_ticks ? "dispatch_limit" : "deadline"}};
+                    stopped ? "cancelled" : elapsed == max_ticks ? "dispatch_limit" : "deadline"}};
         }
         ++elapsed;
         if (previous && *previous != thread) ++changes;
