@@ -38,6 +38,6 @@ Set `PS5_TRACE_COMPARISONS=1` for `ps5_live --execute-scoped` to summarize compl
 
 - `lt`, `eq` and `gt` count negative, zero and positive results. For bounded calls, `limits` counts requested lengths of 0, 1–16, 17–256 and over 256. Unbounded calls leave all four counts zero.
 - `pairs` counts distinct pointer pairs up to 64. `repeats` counts consecutive identical pairs. The left and right up/down counts compare each pointer with its predecessor within that group and batch.
-- The first 64 groups retain their site IDs for the session. `COMPARE_OVERFLOW` counts calls from additional groups. Logging reads no guest memory and emits no strings, addresses or content hashes. Checkpoint restore starts a fresh diagnostic session.
+- The tracker holds 64 groups. A new group can replace the least recently reported group that has no calls in the current batch. Each assignment gets a new increasing site ID, including when an evicted group returns. Retained groups keep their IDs. When all 64 groups are active, `COMPARE_OVERFLOW` counts calls from additional groups for that batch. Logging reads no guest memory and emits no strings, addresses or content hashes. Checkpoint restore starts a fresh diagnostic session.
 
 Repeated pairs can also refer to buffers whose contents have changed. Compare the trend with APR offsets and flip activity before inferring a stalled search. Logging time is included in service timing.
