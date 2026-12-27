@@ -164,6 +164,10 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         else:
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
+            # Byte validation alone cannot detect a stale helper body.
+            # Check the producer and its entire live range before rebinding.
+            if (j <= overwrite or (recipe and j >= len(seq)-2)) and body != lower(i)[0]:
+                raise ValueError('noncanonical graph flag helper')
             refusal = f'return save({literal(i.address)}, true);'
             if j <= overwrite:
                 refusal = plan_flags.exit(k, refusal)

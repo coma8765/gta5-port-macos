@@ -118,6 +118,25 @@ class GraphTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unexpected graph flag producer'):
             list(arm.emit(*args, lazy_flags=True))
 
+    def test_lazy_noncanonical_helpers(self):
+        # The decoded bytes and graph edges still match for every case.
+        # Only the previously lowered body has changed.
+        for mutation in ('wrong operation', 'extra flag write', 'unknown MOV helper', 'overwrite'):
+            with self.subTest(mutation=mutation):
+                blocks, spans = inventory([(0, '39d0 7520 8b0b 31c0 c3')])
+                graph, = choose(blocks, spans, [0, 4, None]*3)
+                source = blocks[BASE][0][1]
+                if mutation == 'wrong operation':
+                    source[0] = source[0].replace(', 32, 1)', ', 32, 0)')
+                elif mutation == 'extra flag write':
+                    source.append('m.flags |= 1;')
+                elif mutation == 'unknown MOV helper':
+                    blocks[BASE+4][0][1].append('unknown_helper(m);')
+                else:
+                    blocks[BASE+4][1][1].append('m.flags |= 1;')
+                with self.assertRaisesRegex(ValueError, 'noncanonical graph flag helper'):
+                    list(arm.emit(blocks, spans, set(), graphs=[graph], lazy_flags=True))
+
     def test_lazy_mixed_join(self):
         # CMP, TEST, eager JMP, and external entry join before a load,
         # a second faultable CMP and a store after the overwrite.
