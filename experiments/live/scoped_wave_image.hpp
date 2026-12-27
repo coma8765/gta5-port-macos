@@ -184,7 +184,8 @@ public:
         return (size_t(coords[2])*height + coords[1])*width + coords[0];
     }
 
-    void access(std::span<uint8_t> backing, std::span<const W> coords, std::span<W> data) const {
+    void access(std::span<uint8_t> backing, std::span<const W> coords, std::span<W> data,
+                std::span<uint64_t> written = {}) const {
         require(backing.size() == bytes && data.size() == size_t(std::popcount(mask)));
         if (!in_bounds(coords)) {
             if (!store) std::ranges::fill(data,0);
@@ -193,6 +194,12 @@ public:
         const auto at = offset(coords[0],coords[1],store ? coords[2] : 0);
         require(at <= bytes-pixel);
         if (store) {
+            // Track actual physical dwords, including stores that happen
+            // to leave a texel unchanged. Padding is never marked.
+            if (!written.empty()) {
+                require(!(at % pixel) && at / 256 < written.size());
+                written[at / 256] |= uint64_t(pixel == 8 ? 3 : 1) << ((at / 4) % 64);
+            }
             const auto raw = pack(data);
             std::memcpy(backing.data()+at,&raw,pixel);
         } else {

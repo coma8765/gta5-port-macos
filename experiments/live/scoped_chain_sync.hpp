@@ -15,7 +15,8 @@ namespace ps5::runtime::live_profile {
 template<class Wait = std::nullptr_t>
 inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& capture,
         const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw,
-        Wait render_wait = nullptr, const ScopedChainCompute* compute = nullptr) {
+        Wait render_wait = nullptr, const ScopedChainCompute* compute = nullptr,
+        ScopedWaveCache* wave_cache = nullptr) {
     const auto terminal = std::span<const uint32_t>(capture.commands.words);
     auto words = terminal;
     const gpu::WordBuffer* parent_segment = nullptr;
@@ -182,7 +183,7 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
     if (compute) {
         while (next < before_compute) stage(effects[next++]);
         words = terminal.subspan(compute->dispatch.offset);
-        try { stage_chain_dispatch(compute->capture, compute->dispatch, compute->program, journal); }
+        try { stage_chain_dispatch(compute->capture, compute->dispatch, compute->program, journal, wave_cache); }
         catch (...) { trace(__LINE__); throw; }
     }
     for (const auto& item : draws) {

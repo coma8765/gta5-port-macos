@@ -33,13 +33,50 @@ struct ScopedWaveProgram {
     }
 };
 
+// One derived entry per live session. No guest pointers, persistent state
+// or unverified execution keys. Restore always starts with a cold cache.
+class ScopedWaveCache {
+    friend void stage_chain_dispatch(const gpu::SubmissionCapture&, const ScopedDispatchState&,
+                                     const ScopedWaveProgram&, ScopedWriteSet&, ScopedWaveCache*);
+    struct Key {
+        uint32_t lo, hi, resource1, resource2;
+        std::array<uint32_t,3> threads, groups;
+        std::array<uint32_t,16> user;
+        uint64_t fp_control;
+        std::vector<uint32_t> code;
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry { Key key; ScopedWaveMemory::Snapshot snapshot; };
+    std::optional<Entry> saved;
+    uint64_t reused{}, cold{}, key_misses{}, user_misses{}, input_misses{};
+public:
+    uint64_t hits() const { return reused; }
+    ~ScopedWaveCache() {
+        const auto* flag = std::getenv("PS5_TRACE_GPU_FAILURE");
+        if (flag && std::string_view(flag) == "1")
+            std::fprintf(stderr,"GPU_WAVE_CACHE hits=%llu cold=%llu key_misses=%llu user_misses=%llu input_misses=%llu\n",
+                static_cast<unsigned long long>(reused), static_cast<unsigned long long>(cold),
+                static_cast<unsigned long long>(key_misses), static_cast<unsigned long long>(user_misses),
+                static_cast<unsigned long long>(input_misses));
+    }
+};
+
 inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
-        const ScopedDispatchState& state, const ScopedWaveProgram& program, ScopedWriteSet& writes) {
+        const ScopedDispatchState& state, const ScopedWaveProgram& program, ScopedWriteSet& writes,
+        ScopedWaveCache* cache = nullptr) {
     if (decode_scoped_image_store(state.code) || decode_scoped_extra(state.code) != ScopedExtraKernel::unknown) {
         stage_scoped_compute(capture, state, writes);
         return;
     }
-    ScopedWaveMemory memory(writes);
+    uint64_t fp_control = 0;
+#if defined(__aarch64__)
+    if (cache) asm volatile("mrs %0, fpcr" : "=r"(fp_control));
+#elif defined(__x86_64__)
+    if (cache) fp_control = __builtin_ia32_stmxcsr() & ~63u;
+#else
+    cache = nullptr;
+#endif
+    ScopedWaveMemory memory(writes,cache != nullptr);
     try {
         const auto words = std::span(capture.commands.words);
         if (state.offset > words.size() || words.size() - state.offset < 5)
@@ -64,10 +101,23 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
             lanes *= state.threads[i];
         }
         if (lanes != 64) throw std::runtime_error("invalid_scoped_wave_grid");
-        const auto code = program.code(capture);
+        auto code = program.code(capture);
         if (!std::equal(code.begin(), code.begin() + std::min(code.size(), state.code.size()), state.code.begin()))
             throw std::runtime_error("invalid_scoped_wave_code");
-        const ScopedWave wave(code);
+        ScopedWaveCache::Key key{program.lo,program.hi,*program.resource1,state.resource2,
+            state.threads,{p[1],p[2],p[3]},{},fp_control,std::move(code)};
+        std::copy_n(state.user.begin(),count,key.user.begin());
+        if (cache) {
+            if (!cache->saved) ++cache->cold;
+            else if (cache->saved->key.user != key.user) ++cache->user_misses;
+            else if (cache->saved->key != key) ++cache->key_misses;
+            else if (!memory.replay(cache->saved->snapshot)) ++cache->input_misses;
+            else {
+                ++cache->reused;
+                return;
+            }
+        }
+        const ScopedWave wave(key.code);
         if (!wave.size() || wave.size() > (2u << 20) / groups)
             throw std::runtime_error("scoped_wave_budget");
         auto scalar = [&](uint64_t at, std::span<uint32_t> out) { memory.scalar(at, out); };
@@ -86,6 +136,7 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
                     wave.run(std::span(initial).first(count + 3), state.threads, components, scalar, image);
                 }
         memory.stage();
+        if (cache) cache->saved.emplace(std::move(key),std::move(memory).save());
     } catch (...) {
         memory.diagnose(capture.sequence);
         throw;
