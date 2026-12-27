@@ -189,10 +189,55 @@ class ScopedApr {
         return ops;
     }
 
+    struct StagedRead {
+        content::Bytes data;
+        bool failed{};
+    };
+    static uint64_t available(const Read& read, const File& file) {
+        return std::min(read.size, file.size - std::min(file.size, read.offset));
+    }
+
+    // Consecutive small reads of one file can share path validation. Keep
+    // all bytes private until the file and its exact path are rechecked.
+    std::vector<StagedRead> stage_run(std::span<const Operation> ops, bool& enabled) const {
+        using Run = content::detail::DirectoryRun;
+        const auto id = std::get<Read>(ops.front()).file;
+        if (id >= files.size()) return {};
+        const auto& file = files[id];
+        size_t count = 0, remaining = Run::max_bytes;
+        for (const auto& op : ops) {
+            const auto* read = std::get_if<Read>(&op);
+            if (!read || read->file != id || !read->destination || read->offset >= file.size ||
+                read->size > remaining || count == Run::max_reads) break;
+            remaining -= read->size;
+            ++count;
+        }
+        // One resolution on open and another during verification.
+        if (count < 3) return {};
+        std::vector<StagedRead> staged(count);
+        try {
+            auto run = content::detail::open_directory_run(tree, file.name, file.size);
+            if (!run) {
+                enabled = false;
+                return {};
+            }
+            for (size_t i = 0; i < count; ++i) {
+                const auto& read = std::get<Read>(ops[i]);
+                try { staged[i].data = run->read(read.offset, available(read, file)); }
+                catch (const std::runtime_error&) { staged[i].failed = true; }
+            }
+            run->verify();
+        } catch (const std::runtime_error&) {
+            // No staged byte is trustworthy after a path or identity failure.
+            for (auto& item : staged) item.failed = true;
+        }
+        return staged;
+    }
+
     // Attempt only. A later command can still roll back the guest write.
-    uint32_t execute(cpu::GuestMemory& memory, const Read& read) const {
+    uint32_t execute(cpu::GuestMemory& memory, const Read& read, StagedRead* staged) const {
         size_t source = 0;
-        if (!trace_reads) return read_file(memory, read, source);
+        if (!trace_reads) return read_file(memory, read, source, staged);
         auto report = [&](int status) {
             const int saved = errno;
             std::fprintf(stderr, "APR_READ_ATTEMPT file=%u offset=%llu requested=%llu source=%zu status=%d\n",
@@ -201,7 +246,7 @@ class ScopedApr {
             errno = saved;
         };
         try {
-            const auto code = read_file(memory, read, source);
+            const auto code = read_file(memory, read, source, staged);
             report(static_cast<int>(code));
             return code;
         } catch (...) {
@@ -210,14 +255,18 @@ class ScopedApr {
         }
     }
 
-    uint32_t read_file(cpu::GuestMemory& memory, const Read& read, size_t& source) const {
+    uint32_t read_file(cpu::GuestMemory& memory, const Read& read, size_t& source, StagedRead* staged) const {
         if (read.file >= files.size()) return 2;
         if (!read.destination) return 14;
         const auto& file = files[read.file];
-        const auto count = std::min(read.size, file.size - std::min(file.size, read.offset));
+        const auto count = available(read, file);
         content::Bytes data;
         try {
-            if (read.size <= normal_budget) {
+            if (staged) {
+                source = staged->data.size();
+                if (staged->failed || source != count) return 5;
+                data = std::move(staged->data);
+            } else if (read.size <= normal_budget) {
                 if (count) data = tree.read(file.name, read.offset, count);
                 source = data.size();
                 if (data.size() != count) return 5;
@@ -272,7 +321,9 @@ class ScopedApr {
         if ((id_out && !store(memory, id_out, 0, id)) ||
             (result_out && !store(memory, result_out, 0, uint32_t{}))) return fail(14);
         uint32_t status = 0;
-        for (const auto& op : ops) {
+        bool batch = true;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const auto& op = ops[i];
             if (const auto* event = std::get_if<Event>(&op)) {
                 // Like Apr.cpp, signal in order even after a read failure.
                 (void)events->trigger_ampr(event->queue, event->ident, event->data);
@@ -281,8 +332,18 @@ class ScopedApr {
                 // Publish one aligned qword after all preceding guest copies.
                 if (!store(memory, write->destination, 0, write->value))
                     throw std::runtime_error("apr_write_address_denied");
-            } else if (const auto code = execute(memory, std::get<Read>(op)); code && !status) {
-                status = 0x80020000u | code;
+            } else {
+                std::vector<StagedRead> staged;
+                if (batch && ops.size() - i >= 3) staged = stage_run(std::span(ops).subspan(i), batch);
+                const auto publish_read = [&](const Operation& command, StagedRead* source) {
+                    const auto code = execute(memory, std::get<Read>(command), source);
+                    if (code && !status) status = 0x80020000u | code;
+                };
+                if (staged.empty()) publish_read(op, nullptr);
+                else {
+                    for (size_t j = 0; j < staged.size(); ++j) publish_read(ops[i+j], &staged[j]);
+                    i += staged.size() - 1;
+                }
             }
         }
         if (status) {

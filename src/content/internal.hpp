@@ -61,6 +61,17 @@ struct View {
     }
 };
 
+// A caller may stage a bounded series of reads while the Tree lives.
+// Call verify() before publishing any result. Only directories support
+// pinning; other adapters keep their existing per-read semantics.
+struct DirectoryRun {
+    static constexpr size_t max_reads = 4096, max_bytes = 4u << 20;
+    virtual ~DirectoryRun() = default;
+    virtual Bytes read(uint64_t offset, size_t count) = 0;
+    virtual void verify() const = 0;
+};
+std::unique_ptr<DirectoryRun> open_directory_run(const Tree&, std::string_view path, uint64_t expected_size);
+
 struct Volume {
     uint64_t length;
     std::function<Bytes(uint64_t, size_t)> read;

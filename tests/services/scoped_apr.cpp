@@ -2,6 +2,8 @@
 #include "services/batch4.hpp"
 
 #include <algorithm>
+#include <unistd.h>
+#include <fstream>
 
 using namespace ps5;
 
@@ -63,6 +65,62 @@ struct Memory : cpu::GuestMemory {
         return v;
     }
 };
+
+void consecutive_reads() {
+    using namespace services;
+    constexpr uint64_t object=64, commands=96, ticket=160, paths=192, id=208, out=512;
+    auto exercise = [&](const content::Tree& tree, const std::filesystem::path& path) {
+        Memory m;
+        ScopedFileMeta metadata;
+        ScopedApr apr(tree, metadata);
+        m.put(paths,256);
+        m.text(256,"/app0/dir/a");
+        check(!apr.dispatch("WT-5NKy42fw",m,{.rdi=paths,.rsi=1,.rdx=id}) && !m.get(id));
+        m.put(object,uint64_t{60}<<32);
+        m.put(object+8,uint64_t{60}<<32);
+        m.put(object+16,commands);
+        for (unsigned i=0; i<3; ++i) {
+            std::array<uint32_t,5> read{0x428u | (i<<12),3,0,uint32_t(out+4*i),0};
+            std::memcpy(m.data.data()+commands+20*i, read.data(), 20);
+        }
+        auto submit = [&] {
+            std::fill_n(m.data.begin()+out,12,0xab);
+            check(!apr.dispatch("qvMUCyyaCSI",m,{.rdi=object,.rdx=ticket}));
+            return apr.dispatch("rqwFKI4PAiM",m,{.rdi=m.get(ticket)});
+        };
+        if (path.empty()) {
+            // The non-directory adapter fails the middle source read.
+            check(submit() == 0x80020005 && m.get(out)==1 && m.get(out+4)==0xabababab && m.get(out+8)==3);
+            return;
+        }
+        m.denied = out+4;
+        check(submit() == 0x8002000e && m.get(out)==0x64636261 && m.get(out+4)==0xabababab &&
+              m.get(out+8)==0x6463);
+        m.denied = UINT64_MAX;
+        // A new submission resolves a fresh file, even under the same ID.
+        std::ofstream(path.parent_path()/"next") << "1234";
+        std::filesystem::rename(path.parent_path()/"next",path);
+        check(!submit() && m.get(out)==0x34333231 && m.get(out+4)==0x343332 && m.get(out+8)==0x3433);
+        std::filesystem::resize_file(path,3);
+        check(submit()==0x80020005 && m.get(out)==0xabababab && m.get(out+4)==0xabababab &&
+              m.get(out+8)==0xabababab);
+    };
+    struct Source final : Tree {
+        content::Bytes read(std::string_view, uint64_t at, size_t count) const override {
+            if (at==1) throw std::runtime_error("source_io");
+            check(count==4);
+            return {uint8_t(at+1),0,0,0};
+        }
+    } source;
+    exercise(source,{});
+    auto tmp = (std::filesystem::temp_directory_path()/"apr-read-XXXXXX").string();
+    check(mkdtemp(tmp.data()));
+    const auto path = std::filesystem::path(tmp)/"dir"/"a";
+    std::filesystem::create_directory(path.parent_path());
+    std::ofstream(path) << "abcd";
+    exercise(*content::open_tree(tmp),path);
+    std::filesystem::remove_all(tmp);
+}
 
 void large_reads() {
     using namespace services;
@@ -394,4 +452,5 @@ int main() {
     m.writable = false;
     rejects([&] { call(submit, object, 0); }, "apr_write_address_denied");
     check(m.get<uint64_t>(last) == value);
+    consecutive_reads();
 }

@@ -1,8 +1,10 @@
 // Host-side integration only. Pass a private split root to compare actual
 // archive ranges with independent reads. No guest execution or output bytes.
 #include "ps5/content.hpp"
+#include "content/internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -57,6 +59,66 @@ void verify(const fs::path& root) {
     expect_error("invalid_name", [&] { tree->stat("sce_module/../eboot.bin"); });
 }
 
+void directory_runs(const Tree& tree, const fs::path& app) {
+    using detail::DirectoryRun;
+    using detail::open_directory_run;
+    constexpr auto archive = "levels_concat.rpf";
+    const auto size = fs::file_size(app/archive);
+    auto run = open_directory_run(tree, archive, size);
+    check(run && run->read(high, 64) == Bytes(64, 'b') && run->read(0, 64) == Bytes(64, 'a'));
+    check(run->read(size-64, 64) == Bytes(64, 'c') && run->read(size, 0).empty());
+    expect_error("file_range", [&] { run->read(size-1, 2); });
+    expect_error("file_range", [&] { run->read(UINT64_MAX, 1); });
+    expect_error("file_too_large", [&] { run->read(0, (64 << 20)+1); });
+    run->verify();
+    expect_error("source_changed", [&] { open_directory_run(tree, archive, size-1); });
+    expect_error("not_regular_file", [&] { open_directory_run(tree, "sce_module", 0); });
+    expect_error("invalid_name", [&] { open_directory_run(tree, "sce_module/../eboot.bin", 64); });
+    for (auto path : {"sce_module/LIBC.PRX", "SCE_MODULE/libc.prx", "hidden", "app0/levels_concat.rpf"})
+        expect_error("missing_path", [&] { open_directory_run(tree, path, 64); });
+
+    run = open_directory_run(tree, "sce_module/libc.prx", 64);
+    check(run && run->read(0, 1) == Bytes{'l'});
+    for (size_t i = 1; i < DirectoryRun::max_reads; ++i) check(run->read(0, 1) == Bytes{'l'});
+    expect_error("directory_run_limit", [&] { run->read(0, 1); });
+    run->verify();
+    run = open_directory_run(tree, archive, size);
+    check(run->read(0, DirectoryRun::max_bytes-1).size() == DirectoryRun::max_bytes-1);
+    check(run->read(0, 1) == Bytes{'a'});
+    expect_error("directory_run_limit", [&] { run->read(0, 1); });
+    run->verify();
+
+    // A pinned descriptor still points at the old bytes after replacement.
+    const auto path = app/"part";
+    std::ofstream(path) << "old";
+    run = open_directory_run(tree, "part", 3);
+    std::ofstream(app/"replacement") << "new";
+    fs::rename(app/"replacement", path);
+    check(run->read(0, 1) == Bytes{'o'});
+    expect_error("source_changed", [&] { run->verify(); });
+    run = open_directory_run(tree, "part", 3);
+    check(run->read(0, 1) == Bytes{'n'});
+    std::ofstream(path) << "abc";
+    fs::last_write_time(path, fs::last_write_time(path) - std::chrono::seconds(2));
+    expect_error("source_changed", [&] { run->verify(); });
+    run = open_directory_run(tree, "part", 3);
+    fs::resize_file(path, 1);
+    expect_error("source_changed", [&] { run->verify(); });
+    run = open_directory_run(tree, "part", 1);
+    fs::remove(path);
+    fs::create_symlink(app/archive, path);
+    expect_error("not_regular_file", [&] { run->verify(); });
+    expect_error("not_regular_file", [&] { open_directory_run(tree, "part", size); });
+    fs::remove(path);
+
+    struct OtherTree final : Tree {
+        std::vector<Entry> list(std::string_view) const override { return {}; }
+        std::optional<Entry> stat(std::string_view) const override { return {}; }
+        Bytes read(std::string_view, uint64_t, size_t) const override { return {'x'}; }
+    } other;
+    check(!open_directory_run(other, "part", 1) && other.read("part", 0, 1) == Bytes{'x'});
+}
+
 void generated() {
     auto pattern = (fs::temp_directory_path() / "split-XXXXXX").string();
     check(mkdtemp(pattern.data()));
@@ -80,6 +142,7 @@ void generated() {
     }
     verify(root);
     auto tree = open_tree(root);
+    directory_runs(*tree, app);
     using Params = std::array<uint32_t, 4>;
     check(describe(*tree).user_defined_params == Params{});
     auto params = [&](std::string_view json) {

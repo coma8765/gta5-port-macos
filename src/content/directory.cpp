@@ -82,6 +82,20 @@ int child(int dir, const std::string& name) {
     return openat(dir, name.c_str(), flags);
 }
 
+bool same_file(const struct stat& initial, const struct stat& current) {
+    auto same = [](timespec a, timespec b) {
+        return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+    };
+    return initial.st_dev == current.st_dev && initial.st_ino == current.st_ino &&
+           initial.st_size == current.st_size &&
+#ifdef __APPLE__
+           same(initial.st_mtimespec, current.st_mtimespec) &&
+           same(initial.st_ctimespec, current.st_ctimespec);
+#else
+           same(initial.st_mtim, current.st_mtim) && same(initial.st_ctim, current.st_ctim);
+#endif
+}
+
 class Directory final : public Tree {
     Handle root;
     std::optional<Handle> modules;
@@ -113,6 +127,44 @@ class Directory final : public Tree {
     }
 
 public:
+    struct Run final : detail::DirectoryRun {
+        const Directory& directory;
+        std::string path;
+        Handle file;
+        struct stat initial{};
+        size_t calls{}, bytes{};
+
+        Run(const Directory& owner, std::string_view name, uint64_t expected)
+            : directory(owner), path(name), file(dup(owner.base(path))) {
+            auto item = directory.resolve(file, path);
+            if (!item) throw std::runtime_error("missing_path");
+            if (item->directory) throw std::runtime_error("not_regular_file");
+            if (fstat(file.fd, &initial)) throw std::runtime_error("source_io");
+            if (item->size != expected || uint64_t(initial.st_size) != expected)
+                throw std::runtime_error("source_changed");
+        }
+        Bytes read(uint64_t offset, size_t count) override {
+            detail::bounds(initial.st_size, offset, count);
+            if (calls >= max_reads || count > max_bytes - bytes)
+                throw std::runtime_error("directory_run_limit");
+            ++calls;
+            bytes += count;
+            return read_file(file.fd, offset, count);
+        }
+        void verify() const override {
+            // Recheck all path components including case collisions and split
+            // routing. A renamed file can still be read through its old fd.
+            Handle named(dup(directory.base(path)));
+            auto item = directory.resolve(named, path);
+            struct stat current, resolved;
+            if (!item || item->directory) throw std::runtime_error("source_changed");
+            if (fstat(named.fd, &resolved) || fstat(file.fd, &current))
+                throw std::runtime_error("source_io");
+            if (!same_file(initial, current) || !same_file(initial, resolved))
+                throw std::runtime_error("source_changed");
+        }
+    };
+
     explicit Directory(int fd) : root(dup(fd)) {}
     Directory(int app, int source) : Directory(app) {
         modules.emplace(dup(source));
@@ -159,6 +211,13 @@ Bytes snapshot(int fd, uint64_t size) {
 }
 }
 
+std::unique_ptr<detail::DirectoryRun> detail::open_directory_run(
+        const Tree& tree, std::string_view path, uint64_t expected_size) {
+    const auto* directory = dynamic_cast<const Directory*>(&tree);
+    if (!directory) return {};
+    return std::make_unique<Directory::Run>(*directory, path, expected_size);
+}
+
 struct ImageFile::State {
     std::filesystem::path path;
     Handle file;
@@ -170,25 +229,11 @@ struct ImageFile::State {
         if (!S_ISREG(initial.st_mode)) throw std::runtime_error("not_regular_file");
     }
 
-    bool matches(const struct stat& current) const {
-        auto same = [](timespec a, timespec b) {
-            return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
-        };
-        return initial.st_dev == current.st_dev && initial.st_ino == current.st_ino &&
-               initial.st_size == current.st_size &&
-#ifdef __APPLE__
-               same(initial.st_mtimespec, current.st_mtimespec) &&
-               same(initial.st_ctimespec, current.st_ctimespec);
-#else
-               same(initial.st_mtim, current.st_mtim) && same(initial.st_ctim, current.st_ctim);
-#endif
-    }
-
     void verify() const {
         struct stat current, named;
         if (fstat(file.fd, &current) || lstat(path.c_str(), &named))
             throw std::runtime_error("source_io");
-        if (!matches(current) || !matches(named))
+        if (!same_file(initial, current) || !same_file(initial, named))
             throw std::runtime_error("source_changed");
     }
 };
