@@ -666,10 +666,45 @@ void repeated_display_wait() {
           plan.draws == 1 && !plan.existing_display && plan.before_flip && plan.before_flip->child == child &&
           plan.display_metadata && plan.display_metadata->cmask == mask && plan.depth_entries.empty() &&
           plan.guard_inputs.size() == 5 && register_value(plan.final_state,0x2cc8) == 0x300);
+    // Growth precedes the entire display sequence. The branch discards
+    // the parent's suffix, so only consumed words advance logical offsets.
+    auto grown = [&](const Words& stream, size_t split, IndexedTailPolicy policy=IndexedTailPolicy::uma) {
+        constexpr Word target = 0x160000;
+        Words parent(draw.begin(),draw.end());
+        parent.insert(parent.end(),stream.begin(),stream.begin()+split);
+        const Words tail(stream.begin()+split,stream.end());
+        parent.insert(parent.end(),{0xc00c3f00,1,0,0,0,0,0,0,target,0,Word(tail.size()),0,0,0,
+                                    0x80000000,0x80000000});
+        std::vector<Snapshot> ranges(memory.begin(),memory.end());
+        ranges.push_back(snapshot(target,tail));
+        return plan_indexed_segments({parent,ranges},root,policy);
+    };
+    const auto chained = grown(w,0);
+    const auto origin = draw.size()+14;
+    check(chained.segments.size()==2 && chained.segments.front().consumed==origin &&
+          chained.segments.back().offset==origin && chained.draws==2 && !chained.existing_display &&
+          chained.wait && chained.wait->offset==origin && chained.repeated_wait &&
+          chained.repeated_wait->offset==origin+again && chained.flip && chained.flip->offset==origin+again+16 &&
+          chained.display_metadata && chained.display_metadata->cmask==mask &&
+          chained.guard_inputs.size()==5 && register_value(chained.final_state,0x2cc8)==0x300);
+    const auto& steps = chained.segments.back().queue.steps;
+    check(steps.size()==6 && std::get<GridStep>(steps[1]).offset==12 &&
+          std::get<IndexedDrawStep>(steps[3]).indices.draw_offset==40 &&
+          std::get<SyncStep>(steps.back()).offset==again+22);
+    auto reject_growth = [&](const Words& stream, size_t split, IndexedTailPolicy policy=IndexedTailPolicy::uma) {
+        try { (void)grown(stream,split,policy); }
+        catch (const Error&) { return; }
+        throw std::runtime_error("accepted split display sequence");
+    };
+    reject_growth(w,0,IndexedTailPolicy::reject);
+    reject_growth(w,4); // First wait in parent, otherwise valid child sequence.
+    reject_growth(w,again);
+    reject_growth(w,again+4); // Flip must stay in the same segment.
     for (auto i : {again+1,again+2,again+3}) {
         auto bad = w;
         bad[i] ^= 2;
         reject(bad);
+        reject_growth(bad,0);
     }
     auto bad = w;
     bad.erase(bad.begin()+again-8,bad.begin()+again);

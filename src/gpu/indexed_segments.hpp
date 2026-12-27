@@ -319,7 +319,10 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                     wait_step = segment.queue.steps.size();
                     before_wait = plan.draws;
                 } else {
-                    if (tail != IndexedTailPolicy::uma || total || plan.repeated_wait ||
+                    // The display sequence may follow command buffer growth.
+                    // wait_step indexes only this physical queue. Reject a
+                    // previous segment's wait before using its step index.
+                    if (tail != IndexedTailPolicy::uma || plan.wait->offset < segment.offset || plan.repeated_wait ||
                         !plan.copies.empty() || plan.wait->handle != wait.handle ||
                         plan.wait->index != wait.index) throw invalid;
                     // The first wait remains the display ownership boundary.
