@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -293,6 +294,145 @@ void streaming_stores(Engine& cpu, uint64_t pc) {
         throw std::runtime_error("VMOVNTPS streaming loop and SFENCE");
 }
 
+// A run of stores is interruptible at every instruction, including before
+// the fence. Check committed bytes at each cut and after resuming the thread.
+void streaming_prefixes(Engine& cpu) {
+    constexpr uint64_t text = 0x200000, base = 0x240000, top = base + 16384;
+    constexpr auto dst = base + 4096 + 32;
+    cpu.map(text,8192,5);
+    cpu.map(base,top-base,6);
+    cpu.protect_data(base,top-base,6);
+    Bytes source{}, other{}, guard{};
+    for (unsigned i=0; i<32; ++i) source[i]=uint8_t(i*7+9);
+    other.fill(0x92);
+    guard.fill(0x56);
+    cpu.write(base,source);
+    cpu.write(base+32,other);
+    std::vector<uint8_t> program{0xc5,0xfe,0x6f,0x02,       // ymm0 = [rdx]
+                                 0xc5,0xfe,0x6f,0x4a,32};  // ymm1 = [rdx+32]
+    std::array<unsigned,33> at{};
+    for (unsigned i=0; i<32; ++i) {
+        at[i]=program.size();
+        const unsigned offset=i*32;
+        program.insert(program.end(),{0xc5,0xfc,0x2b,uint8_t(!i ? 4 : i<4 ? 0x44 : 0x84),0x37});
+        if (i) program.push_back(uint8_t(offset));
+        if (i>=4) program.insert(program.end(),{uint8_t(offset>>8),0,0});
+    }
+    at.back()=program.size();
+    program.insert(program.end(),{0x0f,0xae,0xf8,0x48,0xff,0xc9,0x0f,0x85}); // sfence; dec rcx; jnz
+    const auto delta = at[0] - uint32_t(program.size()) - 4;
+    for (unsigned i=0; i<4; ++i) program.push_back(uint8_t(delta>>(8*i)));
+    program.push_back(0xcc);
+    cpu.write(text,program);
+    auto deadline=[] { return std::chrono::steady_clock::now()+3s; };
+    auto check=[](bool ok,int line=__builtin_LINE()) {
+        if (!ok) throw std::runtime_error("streaming prefix mismatch at " + std::to_string(line));
+    };
+    auto start=[&](uint64_t pc, uint64_t address, unsigned count=1) {
+        return cpu.create({.rip=pc,.rdi=address-32,.rsi=32,.rdx=base,.rcx=count});
+    };
+    using Region = std::array<Bytes,34>;
+    Region fill{}, expected{}, observed{};
+    fill.fill(guard);
+    auto reset=[&] {
+        cpu.write(dst-32,std::bit_cast<std::array<uint8_t,sizeof(fill)>>(fill));
+        expected=fill;
+    };
+    auto verify=[&] {
+        cpu.read(dst-32,{reinterpret_cast<uint8_t*>(observed.data()),sizeof(observed)});
+        check(observed==expected);
+    };
+    for (auto n : {0,1,3,4,13,31,32}) for (int mode : {0,1,2}) {
+        reset();
+        const auto id=start(text,dst);
+        const auto stop=text+at[n];
+        if (mode==2) cpu.set_service_stop(id,stop);
+        auto cut=cpu.run(id,mode ? 128 : 2+n,deadline(),mode==1 ? stop : 0);
+        check(cut.reason==(mode ? Reason::stopped : Reason::budget) && cut.state.rip==stop &&
+              cut.state.rdi==dst-32 && cut.state.rsi==32 && cut.state.rcx==1);
+        std::fill_n(expected.begin()+1,n,source);
+        verify();
+        if (mode==2) cpu.set_service_stop(id,0);
+        auto done=cpu.run(id,128,deadline());
+        check(done.reason==Reason::service && done.trap_pc==text+program.size()-1);
+        std::fill_n(expected.begin()+1,32,source);
+        verify();
+    }
+    // A deadline poll can cut a repeated run mid-prefix. Charge one
+    // instruction per store; every complete trip includes three more ops.
+    for (unsigned budget : {1023,1024,1025,2053}) {
+        reset();
+        const auto cut=cpu.run(start(text,dst,80),budget,deadline());
+        const auto n=(budget-2)%35;
+        check(n<=32 && cut.reason==Reason::budget && cut.state.rip==text+at[n] &&
+              cut.state.rcx==80-(budget-2)/35);
+        std::fill_n(expected.begin()+1,32,source);
+        verify();
+    }
+    // Replacing one source or one displacement terminates the contiguous run.
+    for (unsigned change : {0,1}) {
+        reset();
+        auto edited=program;
+        if (!change) edited[at[9]+3] |= 8; // ymm1
+        else edited[at[9]+5] += 32;        // duplicate slot 10
+        const auto pc=text+512*(1+change);
+        cpu.write(pc,edited);
+        check(cpu.run(start(pc,dst),128,deadline()).reason==Reason::service);
+        std::fill_n(expected.begin()+1,32,source);
+        expected[10]=change ? guard : other;
+        verify();
+    }
+    // The VEX.R bit selects the high source bank. Exercise a plain
+    // base operand, a scaled index and a code-page split in the next store.
+    for (unsigned mode : {0,1,2}) {
+        reset();
+        const auto pc=mode==2 ? text+4096-10 : text+1536+64*mode;
+        std::vector<uint8_t> pair{0xc5,0x7e,0x6f,0x1a}; // ymm11 = [rdx]
+        if (mode==1) {
+            pair.insert(pair.end(),{0xc5,0x7c,0x2b,0x1c,0xb7,       // [rdi+rsi*4]
+                                    0xc5,0x7c,0x2b,0x5c,0xb7,32});
+        } else {
+            pair.insert(pair.end(),{0xc5,0x7c,0x2b,0x1f,           // [rdi]
+                                    0xc5,0x7c,0x2b,0x5f,32});
+        }
+        pair.push_back(0xcc);
+        cpu.write(pc,pair);
+        const auto id=cpu.create({.rip=pc,.rdi=mode==1 ? dst-128 : dst,.rsi=32,.rdx=base});
+        check(cpu.run(id,128,deadline()).reason==Reason::service);
+        std::fill_n(expected.begin()+1,2,source);
+        verify();
+    }
+    reset();
+    const auto unaligned=cpu.run(start(text,dst+1),128,deadline());
+    check(unaligned.reason==Reason::fault && unaligned.state.rip==text+at[0] &&
+          unaligned.detail=="unaligned_vmovntps" && unaligned.fault_address==dst+1);
+    verify();
+    for (bool readonly : {false,true}) {
+        if (readonly) cpu.map(top,4096,4);
+        constexpr unsigned n=11;
+        const auto first=top-32*n;
+        for (auto p=first-32;p<top;p+=32) cpu.write(p,guard);
+        auto fault=cpu.run(start(text,first),128,deadline());
+        check(fault.reason==Reason::fault && fault.state.rip==text+at[n] && fault.fault_address==top &&
+              fault.detail==(readonly ? "write_protected" : "write_unmapped"));
+        Bytes bytes{};
+        for (auto p=first-32;p<top;p+=32) {
+            cpu.read(p,bytes);
+            check(bytes==(p<first ? guard : source));
+        }
+    }
+    reset();
+    unsigned retired=0;
+    check(cpu.defer_gpu_writes(std::array{GpuWriteRange{dst+13*32,32}},[&] {
+        ++retired;
+        cpu.write(dst+13*32,other);
+    }));
+    auto result=cpu.run(start(text,dst),128,deadline());
+    check(result.reason==Reason::service && retired==1);
+    std::fill_n(expected.begin()+1,32,source);
+    verify();
+}
+
 using DwordBlock = std::array<uint32_t,8>;
 constexpr DwordBlock unpack_left{0x00020001,0x7fff0003,0,0,0xfffe00c8,0x002c0003,0xffff0000,0x11223344};
 constexpr DwordBlock unpack_right{0x010000ff,0x00808000,0xffffffff,0x80808080,
@@ -459,6 +599,7 @@ int main(int argc, char** argv) try {
     unpack_signed_scale(*cpu,pc);
     packed_reduction(*cpu,pc);
     streaming_stores(*cpu,pc);
+    streaming_prefixes(*cpu);
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
