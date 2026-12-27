@@ -1,4 +1,4 @@
-#include "services/ngs2.hpp"
+#include "services/scoped_ngs2.hpp"
 
 #include <algorithm>
 
@@ -49,6 +49,21 @@ void binding_checks() {
     b.required = {"libSceNgs2.prx", 0x209, "257/1", SymbolKind::function, b.symbol};
     b.selected = Provider{b.required, ProviderSource::runtime, trap};
     check(services::ngs2_query_binding(b, trap));
+    Memory memory;
+    services::Ngs2 audio;
+    cpu::Registers regs{};
+    regs.rsi = 8;
+    for (bool loaded : {false, true}) {
+        try {
+            services::scoped_ngs2(audio, loaded, b, loaded ? trap + 1 : trap, memory, regs);
+            check(false);
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()) ==
+                  (loaded ? "unsupported_scoped_service" : "ngs2_module_not_loaded"));
+        }
+    }
+    check(!memory.writes && !services::scoped_ngs2(audio, true, b, trap, memory, regs));
+    check(memory.writes == 1 && !audio.lookup(services::Ngs2::system_handle));
     check(!services::ngs2_query_binding(b, trap + 1));
     b.selected->identity.version = "257/2";
     check(!services::ngs2_query_binding(b, trap));

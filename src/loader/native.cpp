@@ -156,6 +156,12 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
     for (const auto& c : m.candidates) {
         if (c.reason == "module_read_limit") return c.reason;
         if (c.reason == "missing_dependency") continue;
+        // A non-ELF, non-SELF .sprx alias in fakelib cannot supply any
+        // guest exports. Keep it visible to offline and duplicate checks.
+        // Only a matching stateless provider can satisfy the dependency.
+        if (c.reason == "unsupported_wrapper" && c.dependency.ends_with(".prx") &&
+            c.path == "fakelib/" + c.dependency.substr(0, c.dependency.size() - 4) + ".sprx" &&
+            observed.insert(c.dependency).second) continue;
         if (c.reason != "unsupported_library_type" || c.elf_type != 0xfe18 ||
             c.path != "sce_module/" + c.dependency || !observed.insert(c.dependency).second)
             return "ambiguous_dependency";

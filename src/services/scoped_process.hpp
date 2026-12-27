@@ -1,4 +1,5 @@
 #pragma once
+#include "loader/native_image.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -44,8 +45,8 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     const auto bias = image.bias;
-    require(m.module_kind == "elf" && m.elf_type == 0xfe10 && m.abi == 0x209 &&
-            m.entry_size == file.size() && !m.elf_offset && bias < limit && !(bias % 8),
+    require(loader::native_image(m) && m.elf_type == 0xfe10 && m.abi == 0x209 &&
+            m.entry_size == file.size() && bias < limit && !(bias % 8),
             "invalid_scoped_process_image");
 
     auto get = [&]<class T = uint64_t>(uint64_t offset, T value = {}) {
@@ -68,10 +69,12 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
     };
 
     ScopedProcess result;
-    require(get(0, uint32_t{}) == 0x464c457f && get(7, uint16_t{}) == m.abi &&
-            get(16, uint16_t{}) == m.elf_type && get(24) == m.entry, "invalid_scoped_process_image");
-    const auto ph = get(32);
-    require(get(54, uint16_t{}) == 56 && get(56, uint16_t{}) == m.program_headers &&
+    require(get(m.elf_offset, uint32_t{}) == 0x464c457f && get(m.elf_offset + 7, uint16_t{}) == m.abi &&
+            get(m.elf_offset + 16, uint16_t{}) == m.elf_type && get(m.elf_offset + 24) == m.entry, "invalid_scoped_process_image");
+    const auto relative = get(m.elf_offset + 32);
+    require(relative <= file.size() - m.elf_offset, "invalid_scoped_process_headers");
+    const auto ph = m.elf_offset + relative;
+    require(get(m.elf_offset + 54, uint16_t{}) == 56 && get(m.elf_offset + 56, uint16_t{}) == m.program_headers &&
             ph <= file.size() && m.program_headers * 56u <= file.size() - ph, "invalid_scoped_process_headers");
     uint64_t extent{};
     for (size_t i = 0; i < m.program_headers; ++i) {
@@ -83,13 +86,15 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
         require(extent >= 0x40 && extent <= get(at + 40) && vaddr < limit - bias && !(vaddr % 8),
                 "invalid_scoped_process_header");
         result.parameters = bias + vaddr;
-        require(offset(result.parameters, extent) == get(at + 8), "scoped_process_backing_mismatch");
+        const auto backing = loader::native_backing(m, file, vaddr, extent, get(at + 8),
+                                                    "scoped_process_backing_mismatch");
+        require(offset(result.parameters, extent) == backing, "scoped_process_backing_mismatch");
     }
     require(extent && result.parameters, "missing_scoped_process");
 
     // A callback or table pointer must have one complete, non-PLT RELATIVE
     // relocation. Reject competing writes even if their final bytes agree.
-    auto word = [&](uint64_t addr, bool pointer = false) {
+    auto word = [&](uint64_t addr, bool pointer = false, bool nullable = false) {
         require(!(addr % 8), "unaligned_scoped_process_word");
         uint64_t value = get(offset(addr, 8));
         const auto target = addr - bias;
@@ -108,7 +113,7 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
         }
         for (const auto& r : m.relocations)
             relocation(r.vaddr, r.addend, r.type == 8 && !r.plt && !r.symbol);
-        require(!pointer || (found && value), "missing_scoped_process_relocation");
+        require(!pointer || (found && value) || (nullable && !found && !value), "missing_scoped_process_relocation");
         if (memory) {
             std::array<uint8_t, 8> bytes{};
             require(memory->read(addr, bytes) == cpu::CopyResult::ok && std::bit_cast<uint64_t>(bytes) == value,
@@ -117,8 +122,8 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
         return value;
     };
     auto callback = [&](uint64_t at) {
-        const auto pc = word(at, true);
-        offset(pc, 1, true);
+        const auto pc = word(at, true, true);
+        if (pc) offset(pc, 1, true);
         return pc;
     };
 
@@ -149,6 +154,12 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
         result.operators[i] = callback(result.cxx + 0x10 + i * 8);
     for (size_t i = 0x70; i < 0xc0; i += 8)
         require(!word(result.cxx + i), "unsupported_scoped_aligned_operators");
+    // A complete pair of empty tables requests the platform allocator.
+    // One missing callback in a replacement table is still an error.
+    const bool installed = result.initialize != 0;
+    const auto consistent = [installed](uint64_t pc) { return bool(pc) == installed; };
+    require(consistent(result.finalize) && std::ranges::all_of(result.allocator, consistent) &&
+            std::ranges::all_of(result.operators, consistent), "missing_scoped_process_relocation");
     return result;
 }
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include "loader/native_image.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -53,7 +54,7 @@ public:
         if (libc_file.size() > 16u << 20) throw std::runtime_error("scoped_libc_limit");
         const auto m = loader::inspect(libc_file, false);
         if (m.soname != "libc.prx" || m.elf_type != 0xfe18 || m.abi != 0x209 ||
-            m.module_kind != "elf" || !m.symbol_error.empty() || m.versioned || m.compact_relative)
+            !loader::native_image(m) || !m.symbol_error.empty() || m.versioned || m.compact_relative)
             throw std::runtime_error("invalid_scoped_libc");
         for (const auto& s : m.symbols) {
             if (s.name != "bzQExy189ZI#D#A") continue;

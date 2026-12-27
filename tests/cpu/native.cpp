@@ -91,7 +91,26 @@ int main(int argc, char** argv) try {
             plan.bindings.size() == 1 && plan.bindings.front().deferred &&
             plan.bindings.front().symbol == "probe", "wrong native import");
     auto& main = plan.modules.front().module;
+    // Keep all RIP-relative destinations fixed while moving the entry body.
+    auto padded = bytes;
+    std::copy_n(bytes.begin() + 0x1000, 50, padded.begin() + 0x1005);
+    constexpr std::array<uint8_t, 5> header{0xf3, 0x0f, 0x1e, 0xfa, 0x90};
+    std::copy(header.begin(), header.end(), padded.begin() + 0x1000);
+    for (auto end : {25, 33, 40, 45, 50}) {
+        std::array<uint8_t, 4> offset{};
+        std::copy_n(bytes.begin() + 0x1000 + end - 4, 4, offset.begin());
+        offset = std::bit_cast<decltype(offset)>(std::bit_cast<uint32_t>(offset) - 5u);
+        std::copy(offset.begin(), offset.end(), padded.begin() + 0x1005 + end - 4);
+    }
+    const auto moved = verify_native_prefix(plan, padded);
+    require(moved.slot == prefix.slot && moved.resume_pc == prefix.resume_pc + 5,
+            "shifted native entry lost call site");
+    padded[0x1004] = 0xeb;
+    rejects("native_entry_unverified", [&] { verify_native_prefix(plan, padded); });
     auto bad = bytes;
+    bad[0x1000 + 34] = 0x8b; // A GOT load cannot qualify an address-only callback.
+    rejects("native_entry_unverified", [&] { verify_native_prefix(plan, bad); });
+    bad = bytes;
     bad[0x100a] = 0xcc;
     rejects("native_entry_unverified", [&] { verify_native_prefix(plan, bad); });
     bad = bytes;

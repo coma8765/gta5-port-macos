@@ -1,9 +1,10 @@
 #pragma once
+#include "loader/native_image.hpp"
 
 #include "scoped_providers.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
-#include "loader/initializers.hpp"
+#include "runtime/native_crt.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
@@ -41,73 +42,17 @@ inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, con
     return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
 }
 
-// Decode only the straight-line CRT prefix. Equivalent MOV and LEA forms
-// preserve the argument record, saved callback and stack alignment.
 inline NativePrefix entry_contract(const loader::Plan& plan, std::span<const uint8_t> elf) {
     const auto& image = plan.modules.front();
-    const auto& m = image.module;
-    auto code = [&](uint64_t pc, size_t size) {
-        for (const auto& s : m.segments)
-            if ((s.flags & 3) == 1 && pc >= s.vaddr && size <= s.filesz &&
-                pc - s.vaddr <= s.filesz - size && s.offset <= elf.size() && s.filesz <= elf.size() - s.offset)
-                return elf.subspan(s.offset + (pc - s.vaddr), size);
-        throw std::runtime_error("native_text_unverified");
-    };
-    auto pc = m.entry;
-    auto take = [&](std::initializer_list<uint8_t> op) {
-        if (!std::ranges::equal(code(pc, op.size()), op)) return false;
-        pc += op.size();
-        return true;
-    };
-    auto expect = [&](std::initializer_list<uint8_t> op) {
-        check(take(op), "native_entry_unverified");
-    };
-    auto relative = [&](uint64_t at) {
-        int32_t delta;
-        std::memcpy(&delta, code(at, 4).data(), 4);
-        const auto target = int64_t(at + 4) + delta;
-        check(target >= 0, "native_text_unverified");
-        return uint64_t(target);
-    };
-    auto displacement = [&] {
-        const auto target = relative(pc);
-        pc += 4;
-        return target;
-    };
-    expect({0x55});
-    if (!take({0x48, 0x89, 0xe5})) expect({0x48, 0x8b, 0xec}); // rbp = rsp
-    expect({0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x44, 0x8b, 0x37});
-    if (!take({0x48, 0x89, 0xf3})) expect({0x48, 0x8b, 0xde}); // rbx = rsi
-    if (!take({0x4c, 0x8d, 0x7f, 8})) expect({0x4c, 0x8d, 0xbf, 8, 0, 0, 0});
-    const bool via_plt = take({0xe8});
-    if (!via_plt) expect({0xff, 0x15}); // call [rip + disp32]
-    const auto first = displacement();
-    const auto resume = pc;
-    if (!take({0x48, 0x89, 0xdf})) expect({0x48, 0x8b, 0xfb}); // rdi = rbx
-    expect({0xe8});
-    const auto second = displacement();
-    if (!take({0x48, 0x8b, 0x3d})) expect({0x48, 0x8d, 0x3d});
-    pc += 4; // Callback value is verified by the registration handler.
-    expect({0xe8});
-    const auto third = displacement();
-    expect({0xe8});
-    const auto init = displacement();
-    code(m.entry, pc - m.entry); // Require one file-backed executable segment.
-    check(init < m.entry || init >= pc, "native_init_owner_unverified");
-    code(init, 1);
-    for (auto target : {second, third}) {
-        check(target != init, "duplicate_initializer");
-        code(target, 1);
-    }
-    check(loader::initializer_plan(plan, init).front().owner == loader::InitializerOwner::entry,
-          "native_init_owner_unverified");
-    if (via_plt) {
-        check(first != init, "duplicate_initializer");
-        const auto jump = code(first, 6);
+    const auto entry = crt::decode(plan, elf, crt::Profile::scoped);
+    auto slot = entry.environment.target;
+    if (!entry.indirect_environment) {
+        const auto jump = crt::text(image.module, elf, slot, 6).first(6);
         check(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
+        slot = crt::relative(jump, slot + 6);
     }
-    const auto slot = via_plt ? relative(first + 2) : first;
-    return {image.bias + slot, image.bias + resume};
+    check(slot <= UINT64_MAX - image.bias, "native_text_unverified");
+    return {image.bias + slot, image.bias + entry.environment.resume};
 }
 
 // Only an offer from the active catalog can grant a return instruction.
@@ -180,14 +125,16 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     constexpr uint64_t limit = 1ull << 47;
-    check(m.module_kind == "elf" && m.elf_type == 0xfe10 && m.abi == 0x209 &&
+    check(loader::native_image(m) && m.elf_type == 0xfe10 && m.abi == 0x209 &&
           m.entry_size == elf.size() && image.bias < limit && !m.unsupported_preinit &&
           m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
     // The caller supplies the same immutable snapshot used for the link plan.
     // Reject mismatched entry metadata before consuming any planned offsets.
-    check(elf.size() >= 64 && !std::memcmp(elf.data(), "\x7f" "ELF", 4) &&
-          !std::memcmp(elf.data() + 7, &m.abi, 2) && !std::memcmp(elf.data() + 16, &m.elf_type, 2) &&
-          !std::memcmp(elf.data() + 24, &m.entry, 8), "scoped_image_mismatch");
+    check(m.elf_offset <= elf.size() && elf.size() - m.elf_offset >= 64, "scoped_image_mismatch");
+    const auto header = elf.data() + m.elf_offset;
+    check(!std::memcmp(header, "\x7f" "ELF", 4) &&
+          !std::memcmp(header + 7, &m.abi, 2) && !std::memcmp(header + 16, &m.elf_type, 2) &&
+          !std::memcmp(header + 24, &m.entry, 8), "scoped_image_mismatch");
     check(!image.name.empty() && image.name.size() <= page - 64 && image.name.find('\0') == image.name.npos,
           "native_argument_invalid");
     check(!objects.traps().empty() && objects.traps().begin()->first == object_base + 3 * page,

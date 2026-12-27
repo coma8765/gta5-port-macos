@@ -150,5 +150,6 @@ inline void checkpoints(LiveReport& report, std::span<const LiveMode> stages,
         budget -= report.result.dispatches;
     }
 }
+bool compatibility_image(const std::filesystem::path&);
 LiveReport live(const std::filesystem::path&, LiveMode, Limits);
 }

@@ -1076,7 +1076,7 @@ void libc_calls() {
     r.rdi += 181;
     check(!fill(), "nested table overrun");
     ranges.stack_fill_run.reset();
-    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity);
+    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity, 0x901000);
     ranges.allocator->trap_pc = pc;
     r.rax = pc;
     r.rsp = frame - 88;
@@ -1515,12 +1515,12 @@ void voice_return_counts() {
 void continuation() {
     constexpr uint64_t bias = 0x800000;
     std::vector<PlatformCall> calls;
-    auto activate = [](Through step, uint64_t, std::string_view) {
+    auto activate = [](Through step) {
         return std::ranges::find(adapters, step, &Adapter::since)->trap;
     };
     for (auto through : {Through::texture_upload, Through::launch}) {
         calls.clear();
-        records(calls, through, bias, frame, activate);
+        records(calls, through, bias, frame, 0x901000, activate);
         const bool launch = through == Through::launch;
         auto registration = std::ranges::find(calls, bias + 0x16014, &PlatformCall::return_pc);
         check(registration != calls.end() && registration->service == Service::uds_register &&

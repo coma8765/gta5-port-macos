@@ -8,8 +8,25 @@
 #include <stdexcept>
 #include <string_view>
 
+#ifdef PS5_INDEXED_PARITY
+namespace ps5::gpu {
+decltype(render_scoped_indexed) reference_scoped_indexed;
+}
+#endif
+
 using namespace ps5::gpu;
 namespace {
+// Optional differential build links the pre-migration renderer as a test oracle.
+auto render(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw> draws) {
+    auto pixels = render_scoped_indexed(width, height, draws);
+#ifdef PS5_INDEXED_PARITY
+    if (pixels != reference_scoped_indexed(width, height, draws))
+        throw std::runtime_error("indexed_reference_mismatch");
+    std::cout << "matched draws=" << draws.size() << " bytes=" << pixels.size() << '\n';
+#endif
+    return pixels;
+}
+
 struct Vertex {
     std::array<float, 4> uv{0, 0, 1, 1};
     std::array<float, 2> auxiliary{};
@@ -62,7 +79,7 @@ int main() try {
     tinted[3 * sizeof(Vertex) + 35] = 254;
     reject_translucent({indices, tinted, identity, controls, red});
 
-    const auto pixels = render_scoped_indexed(width, height, draws);
+    const auto pixels = render(width, height, draws);
     if (!indexed_rgb_varies(pixels)) throw std::runtime_error("missed two-color flip");
     if (pixels.size() != width * height * 4) throw std::runtime_error("indexed_extent");
     for (size_t i = 0; i < width * height; ++i) {
@@ -84,7 +101,7 @@ int main() try {
     const auto coverage = bytes(std::array<float, 16>{0, 0, 0.5f, 0.5f, 0, 0.5f});
     auto settings = bytes(std::array<float, 8>{1, 1, 0, 1});
     const std::array masked{draws[0], ScopedIndexedDraw{indices, quad, identity, settings, mask, coverage}};
-    const auto blended = render_scoped_indexed(width, height, masked);
+    const auto blended = render(width, height, masked);
     if (blended.size() != pixels.size()) throw std::runtime_error("indexed_mask_extent");
     for (size_t i = 0; i < width * height; ++i) {
         // Scaled UV.y <= 0.5 selects the sample. The other branch adds
@@ -118,7 +135,7 @@ int main() try {
     settings = bytes(std::array<float, 8>{1, 1, 0, 2});
     const std::array rectangular{draws[0],
         ScopedIndexedDraw{indices, translucent, identity, settings, rect, shape}};
-    const auto result = render_scoped_indexed(width, height, rectangular);
+    const auto result = render(width, height, rectangular);
     if (result.size() != pixels.size()) throw std::runtime_error("indexed_rect_extent");
     // Contrast 2 about 0.25 produces RGB (0,0.75,0.25) over opaque red.
     for (size_t i = 0; i < result.size(); i += 4)
@@ -152,7 +169,7 @@ int main() try {
             small[i+1] = sample_green;
             small[i+2] = sample_red;
         }
-        const auto output = render_scoped_indexed(width, height, phased);
+        const auto output = render(width, height, phased);
         if (output.size() != pixels.size()) throw std::runtime_error("indexed_palette_extent");
         for (size_t i = 0; i < output.size(); i += 4)
             if (std::abs(output[i] - blue_out) > 2 || std::abs(output[i+1] - green_out) > 2 ||
@@ -162,6 +179,25 @@ int main() try {
     // Blue selects green, then red overrides that result with blue.
     check_palette(0, 255, 112, 0);
     check_palette(255, 0, 0, 112);
+
+    // Distinct uploads on both sides of the 32-overlay command boundary.
+    // Draws before the blue right half must leave their green left half intact.
+    const std::array<uint8_t, 4> lime{0,255,0,255};
+    const auto left = bytes(std::array<float,16>{
+        0.5f,0,0,0, 0,1,0,0, 0,0,1,0, -0.5f,0,0,1});
+    std::vector<ScopedIndexedDraw> many(32, draws.front());
+    many.push_back({indices, vertices, left, controls, lime});
+    many.push_back(draws.back());
+    const auto split = render(width, height, many);
+    for (size_t i = 0; i < width * height; ++i) {
+        const auto& expected = i % width < width / 2 ? lime : blue;
+        if (split[i*4] != expected[2] || split[i*4+1] != expected[1] ||
+            split[i*4+2] != expected[0] || split[i*4+3] != 255)
+            throw std::runtime_error("indexed_overlay_boundary");
+    }
+    const std::array mixed{draws[0], masked[1], rectangular[1], phased[1], draws[1]};
+    if (!indexed_rgb_varies(render(width, height, mixed)))
+        throw std::runtime_error("indexed_mixed_profiles");
 
     try {
         (void)render_scoped_indexed(width, height, std::span(draws).last(1));

@@ -9,6 +9,7 @@
 #include "scoped_indexed_plan.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_video.hpp"
+#include "scoped_readback.hpp"
 #include "scoped_release.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -49,7 +50,8 @@ inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engi
 inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
-        auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm) {
+        auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
+        ScopedReadback& readback) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -135,6 +137,7 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
     journal.commit();
     registers = pending;
     video.retire_validated_flip(plan.index, plan.argument, ticks);
+    dump_scoped_flip(engine, video, plan.handle, plan.index, readback);
     if (varied) *varied = gpu::indexed_rgb_varies(linear);
     return plan.sync;
 }

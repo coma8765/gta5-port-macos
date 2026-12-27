@@ -25,6 +25,7 @@
 #include "scoped_chain_draw.hpp"
 #include "scoped_chain_sync.hpp"
 #include "scoped_readback.hpp"
+#include "services/scoped_ngs2.hpp"
 #include "scoped_indexed.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
@@ -259,6 +260,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedApr apr(tree, files.metadata, &queues, &mapper.counters, options.large_mappings);
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
+    services::Ngs2 ngs2;
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
     engine.map(heap.secondary_base, heap.secondary_capacity, 6);
@@ -442,6 +444,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         services::ScopedFusionStorage::validate(engine, vm, direct, mappings, shaders);
     };
     auto transfer = [&](bool load) {
+        // The archive has no representation for live explicit NGS2 workspaces.
+        if (!load && ngs2.lookup(services::Ngs2::system_handle))
+            throw std::runtime_error("checkpoint_active_ngs2");
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
         if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
@@ -781,7 +786,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
+                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm, readback);
                             batch_flip(video.last_flip_argument(), video.last_flip_ticks());
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
@@ -999,6 +1004,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 else {
                     value = modules.unload(regs.rdi);
                     if (!value && !modules.loaded(regs.rdi)) {
+                        if (regs.rdi == 0x0b) ngs2 = {};
                         optional.reset(regs.rdi);
                         media.reset(uint32_t(regs.rdi));
                         if (regs.rdi == services::ScopedDialogs::save_module_id) dialogs.reset_save();
@@ -1324,6 +1330,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = regs.rax;
             } else if (b.required.module == "libc.prx" && nid == services::rand_nid)
                 value = random.next();
+            else if (services::strlcpy_binding(b, pc))
+                value = services::guest_strlcpy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
             else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
                 value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
             else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
@@ -1375,7 +1383,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = modules.supports(regs.rdi) ? modules.load(regs.rdi) : np.load(regs.rdi);
                     break;
                 }
-            } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
+            } else if (b.required.module == "libSceNgs2.prx")
+                value = services::scoped_ngs2(ngs2, modules.loaded(0x0b), b, pc, engine.memory(), regs);
+            else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
             else throw std::runtime_error("unsupported_scoped_service");
         } catch (const std::runtime_error& error) {
@@ -1473,7 +1483,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != "missing_scoped_process") throw;
         }
-        auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
+        // Without a replacement allocator, independently verify the libc RET stub.
+        auto cxx = process.initialize ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
             execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress, interrupted, options, hash.finish());
