@@ -8,6 +8,9 @@
 #include "services/scoped_equeue.hpp"
 #include "services/ampr_markers.hpp"
 #include "services/ampr_counter.hpp"
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <variant>
@@ -34,6 +37,10 @@ class ScopedApr {
     static constexpr uint64_t normal_budget = 64u << 20;
     static constexpr uint64_t large_budget = 256u << 20;
     uint64_t read_budget;
+    const bool trace_reads = [] {
+        const char* value = std::getenv("PS5_TRACE_APR_READS");
+        return value && std::string_view(value) == "1";
+    }();
     struct File { std::string name; uint64_t size; };
     std::vector<File> files;
     std::map<std::string, uint32_t, std::less<>> ids;
@@ -182,7 +189,28 @@ class ScopedApr {
         return ops;
     }
 
+    // Attempt only. A later command can still roll back the guest write.
     uint32_t execute(cpu::GuestMemory& memory, const Read& read) const {
+        size_t source = 0;
+        if (!trace_reads) return read_file(memory, read, source);
+        auto report = [&](int status) {
+            const int saved = errno;
+            std::fprintf(stderr, "APR_READ_ATTEMPT file=%u offset=%llu requested=%llu source=%zu status=%d\n",
+                         read.file, static_cast<unsigned long long>(read.offset),
+                         static_cast<unsigned long long>(read.size), source, status);
+            errno = saved;
+        };
+        try {
+            const auto code = read_file(memory, read, source);
+            report(static_cast<int>(code));
+            return code;
+        } catch (...) {
+            report(-1);
+            throw;
+        }
+    }
+
+    uint32_t read_file(cpu::GuestMemory& memory, const Read& read, size_t& source) const {
         if (read.file >= files.size()) return 2;
         if (!read.destination) return 14;
         const auto& file = files[read.file];
@@ -191,6 +219,7 @@ class ScopedApr {
         try {
             if (read.size <= normal_budget) {
                 if (count) data = tree.read(file.name, read.offset, count);
+                source = data.size();
                 if (data.size() != count) return 5;
             } else {
                 // Stream bounded source reads into one staging buffer. A late
@@ -200,6 +229,7 @@ class ScopedApr {
                 while (data.size() < count) {
                     const auto n = std::min(chunk, count - data.size());
                     auto part = tree.read(file.name, read.offset + data.size(), n);
+                    source += part.size();
                     if (part.size() != n) return 5;
                     data.insert(data.end(), part.begin(), part.end());
                 }
