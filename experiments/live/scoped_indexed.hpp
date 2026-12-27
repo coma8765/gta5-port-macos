@@ -1,6 +1,5 @@
 #pragma once
-#include "../gpu/scoped_indexed.hpp"
-#include "scoped_shader_key.hpp"
+#include "scoped_indexed_shader.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "scoped_indexed_draw.hpp"
 #include "scoped_indexed_compute.hpp"
@@ -13,40 +12,6 @@
 #include "scoped_release.hpp"
 
 namespace ps5::runtime::live_profile {
-// Exact compiler specialization keys, not an image or command-stream key.
-// Any changed instruction, entry or allocation needs independent lowering.
-inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engine& engine,
-                                const services::ScopedShader& shaders, auto&& owned,
-                                std::span<const uint8_t> code, uint32_t slot, size_t mask_bytes) {
-    auto it = std::ranges::find_if(capture.resources, [&](const auto& r) {
-        return code.data() == r.bytes.data() && code.size() == r.bytes.size();
-    });
-    if (it == capture.resources.end() || it->address % 256)
-        throw std::runtime_error("invalid_indexed_entry");
-    const auto addr = it->address;
-    const auto registered = shaders.verified_program(engine.memory(),
-        {slot, uint32_t(addr >> 8), slot + 1, uint32_t(addr >> 40)}, owned);
-    if (!registered || registered->record.code != addr || registered->sizes.code != code.size())
-        throw std::runtime_error("unverified_indexed_program");
-    constexpr std::string_view primitive = "1194ac4628cfb90977b25179546658540ec592e1b89554cffac822ba046f7122";
-    constexpr std::string_view pixel = "643cd3c278a60fa0a1c69d13eb6f2bb0ebc6297a936003c140812f53bfb91146";
-    const auto key = scoped_shader_key(code);
-    constexpr std::string_view coverage_vs = "2d2e86d5a74aa23de56dfd91645953a6adc4580d1920d26c685eab7087368f5f";
-    constexpr std::string_view coverage_ps = "5a499d3bf0ca63b9bc31d89ae80df45ff3261227893cb0c1476ef1611477a480";
-    // The rectangular variant has the same vertex instructions through
-    // S_ENDPGM and a separate tint/coverage fragment program.
-    constexpr std::string_view tint_vs = "a2d58865e2f8a12374b6a0b476f8736cb0fa6b079aab35220d87a6c0e9c13a21";
-    constexpr std::string_view tint_ps = "9ebff5902ca95e76c8ca3c149df0bde91ad2267dd8612ae06da55a3082505770";
-    constexpr std::string_view gradient_vs = "4c3cd5d2945d5676c637d0f2b7767b6272e991e414adbdd68c9ed2a788b53989";
-    constexpr std::string_view gradient_ps = "40698a119573b07aba8ab0a1febe13bff7dcadc8dcc622adc062cd54bbd416b6";
-    const auto expected = mask_bytes == 144 ? (slot == 0xc8 ? gradient_vs : gradient_ps) :
-                          mask_bytes == 96 ? (slot == 0xc8 ? tint_vs : tint_ps) :
-                          mask_bytes == 64 ? (slot == 0xc8 ? coverage_vs : coverage_ps) :
-                          mask_bytes == 0 ? (slot == 0xc8 ? primitive : pixel) : std::string_view{};
-    if (key != expected)
-        throw std::runtime_error("unsupported_indexed_program");
-}
-
 inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
@@ -56,8 +21,15 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
                      .indexed_dependencies(draw_offset, copy_offset);
-    if (!extra.missing.empty() || !extra.overflow.empty())
-        throw std::runtime_error("incomplete_indexed_dependencies");
+    if (!extra.missing.empty()) {
+        const auto& range = extra.missing.front();
+        throw gpu::Error{"missing_indexed_dependency", draw_offset, range.address, range.bytes, "resource"};
+    }
+    if (!extra.overflow.empty()) {
+        const auto& resource = extra.overflow.front();
+        throw gpu::Error{"indexed_dependency_overflow", draw_offset, resource.address,
+                         resource.bytes.size(), "resource"};
+    }
     const auto plan = plan_scoped_indexed(capture);
     // Validate the registered entry against paused memory, then decode the
     // same immutable bytes protected by the submission write journal.
@@ -100,14 +72,29 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
         throw std::runtime_error("incomplete_indexed_draws");
     const auto mask = draws.front().mask_address;
     const auto mask_size = draws.front().mask_bytes;
+    IndexedShaderLibrary programs;
     std::vector<gpu::ScopedIndexedDraw> inputs;
     for (const auto& draw : draws) {
         if (draw.offset != plan.draws[inputs.size()] || draw.mask_address != mask ||
             draw.mask_bytes != mask_size)
             throw std::runtime_error("inconsistent_indexed_attachment");
-        check_indexed_stage(capture, engine, shaders, owned, draw.vertex_code, 0xc8, draw.coverage.size());
-        check_indexed_stage(capture, engine, shaders, owned, draw.fragment_code, 8, draw.coverage.size());
-        inputs.push_back({draw.indices, draw.vertices, draw.vertex_uniform, draw.fragment_uniform, draw.texture, draw.coverage});
+        inputs.push_back(programs.prepare(draw, [&](uint32_t slot, uint32_t low, uint32_t high) {
+            const char* reason = nullptr;
+            std::vector<uint8_t> header;
+            const auto program = shaders.verified_program(engine.memory(), {slot,low,slot+1,high},
+                                                           owned, &reason, &header);
+            if (!program) throw std::runtime_error(reason);
+            const auto& record = program->record;
+            const auto& stage = slot == 8 ? draw.fragment : draw.vertex;
+            if (record.header != stage.header.address || stage.header.bytes != header ||
+                record.type != (slot == 8 ? 1 : 2) || record.code != stage.code.address ||
+                program->sizes.code != stage.code.bytes.size())
+                throw std::runtime_error("mismatched_indexed_shader_header");
+            std::vector<uint8_t> current(program->sizes.code);
+            if (engine.memory().read(record.code, current) != cpu::CopyResult::ok || current != stage.code.bytes)
+                throw std::runtime_error("changed_indexed_shader_code");
+            return stage;
+        }));
     }
     auto pending = registers;
     // The binder folds direct and indirect writes in issue order. Only

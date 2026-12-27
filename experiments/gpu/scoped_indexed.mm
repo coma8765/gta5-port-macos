@@ -23,9 +23,10 @@ struct MaskParameters {
     std::array<float,4> tint{1,1,1,0};
     std::array<float,4> blue{}, base{}, red{};
 };
-MaskParameters mask_parameters(std::span<const uint8_t> bytes) {
+MaskParameters mask_parameters(const ScopedIndexedDraw& draw) {
+    const auto bytes = draw.coverage;
     MaskParameters result;
-    if (bytes.size() == 144) {
+    if (draw.variant == IndexedVariant::gradient) {
         // Two scalar x8 reads at 0x20 and 0x50. Fourth lanes and the
         // final two words are unused by the fragment program.
         std::memcpy(result.blue.data(), bytes.data() + 32, 12);
@@ -33,12 +34,11 @@ MaskParameters mask_parameters(std::span<const uint8_t> bytes) {
         std::memcpy(result.red.data(), bytes.data() + 80, 12);
         std::memcpy(result.shape.data(), bytes.data() + 96, 8);
         result.tint[3] = 2;
-    } else if (bytes.size() == 96) {
+    } else if (draw.variant == IndexedVariant::tint) {
         std::memcpy(result.shape.data(), bytes.data() + 40, 12);
         std::memcpy(result.tint.data(), bytes.data() + 16, 12);
         result.tint[3] = 1;
     } else {
-        require(bytes.size() == 64, "invalid_indexed_mask");
         std::memcpy(result.shape.data(), bytes.data() + 8, 16);
     }
     return result;
@@ -50,21 +50,18 @@ void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw
     require(!draws.empty() && draws.size() <= 4096, "invalid_indexed_draw_count");
     size_t remaining = 64u << 20;
     for (const auto& draw : draws) {
-        const bool mask = !draw.coverage.empty();
-        require(draw.matrix.size() == 64 && draw.controls.size() == (mask ? 32 : 16) &&
-                draw.rgba.size() == (draw.coverage.size() == 144 ? scoped_small_mip_bytes :
-                                     draw.coverage.size() == 96 ? scoped_rect_mip_bytes : mask ? scoped_mip_bytes : 4) &&
-                !draw.vertices.empty() && draw.vertices.size() % 40 == 0 &&
+        validate_indexed_bindings(draw);
+        require(!draw.vertices.empty() && draw.vertices.size() % 40 == 0 &&
                 !draw.indices.empty() && draw.indices.size() % 3 == 0, "invalid_indexed_inputs");
-        if (mask) {
+        if (indexed_binding_layout(draw.variant).coverage) {
             require(&draw != &draws.front(), "invalid_indexed_mask");
             float effect;
             std::memcpy(&effect, draw.controls.data() + 16, 4);
             require(effect == 0, "unsupported_indexed_effect");
-            const auto params = mask_parameters(draw.coverage);
+            const auto params = mask_parameters(draw);
             for (auto lanes : {params.shape, params.tint, params.blue, params.base, params.red})
                 for (float f : lanes) require(std::isfinite(f), "invalid_indexed_mask");
-            require((draw.coverage.size() == 144 || params.shape[0] > 0) &&
+            require((draw.variant == IndexedVariant::gradient || params.shape[0] > 0) &&
                     draw.rgba.size() <= remaining, "invalid_indexed_mask");
             remaining -= draw.rgba.size();
         }
@@ -79,10 +76,12 @@ void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw
     // UNORM readback can round translucent alpha to 255. Prove opacity
     // before blending and use the transparent clear only to detect holes.
     const auto& first = draws.front();
-    uint32_t control_z;
-    std::memcpy(&control_z, first.controls.data() + 8, sizeof(control_z));
+    uint32_t control_z = 0;
+    if (first.variant != IndexedVariant::interpolated)
+        std::memcpy(&control_z, first.controls.data() + 8, sizeof(control_z));
     require(first.rgba[3] == 255 && (control_z & 0x7fffffffu) == 0,
             "nonopaque_indexed_first_draw");
+    if (first.clip_space) return;
     for (auto index : first.indices)
         require(first.vertices[size_t(index) * 40 + 35] == 255, "nonopaque_indexed_first_draw");
 }
@@ -124,6 +123,11 @@ vertex Varyings transform_vertex(uint index [[vertex_id]],
     v.tint = float4(linearize(c.b), linearize(c.g), linearize(c.r), c.a);
     v.uv = float4(vertices[index].uv);
     return v;
+}
+
+vertex Varyings clip_vertex(uint index [[vertex_id]],
+                           device const Vertex* vertices [[buffer(0)]]) {
+    return {float4(float2(vertices[index].position), 0, 1), float4(1), float4(vertices[index].uv)};
 }
 
 float encode_channel(float c, float exponent) {
@@ -197,7 +201,7 @@ fragment float4 coverage_mask(Varyings v [[stage_in]], constant float4& control 
 )msl";
 
 struct Pipeline : metal::ColorQueue {
-    id<MTLRenderPipelineState> state, maskState;
+    id<MTLRenderPipelineState> state, clipState, maskState, clipMaskState;
     id<MTLSamplerState> filtering;
 
     Pipeline() {
@@ -212,18 +216,21 @@ struct Pipeline : metal::ColorQueue {
         auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
                                             options:options error:nil];
         require(library != nil, "indexed_shader_compile_failed");
-        auto desc = [MTLRenderPipelineDescriptor new];
-        desc.vertexFunction = [library newFunctionWithName:@"transform_vertex"];
-        desc.fragmentFunction = [library newFunctionWithName:@"modulate"];
-        require(desc.vertexFunction && desc.fragmentFunction, "indexed_shader_missing");
-        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        configure_blend(desc.colorAttachments[0], decode_blend_equations(0x65010504, 0));
-        state = [device newRenderPipelineStateWithDescriptor:desc error:nil];
-        require(state != nil, "indexed_pipeline_unavailable");
-        desc.fragmentFunction = [library newFunctionWithName:@"coverage_mask"];
-        require(desc.fragmentFunction != nil, "indexed_mask_shader_missing");
-        configure_blend(desc.colorAttachments[0], decode_blend_equations(0x61070504, 0));
-        maskState = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        auto pipeline = [&](NSString* vertex, NSString* fragment, Word blend) {
+            auto desc = [MTLRenderPipelineDescriptor new];
+            desc.vertexFunction = [library newFunctionWithName:vertex];
+            desc.fragmentFunction = [library newFunctionWithName:fragment];
+            require(desc.vertexFunction && desc.fragmentFunction, "indexed_shader_missing");
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            configure_blend(desc.colorAttachments[0], decode_blend_equations(blend, 0));
+            auto result = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+            require(result != nil, "indexed_pipeline_unavailable");
+            return result;
+        };
+        state = pipeline(@"transform_vertex", @"modulate", 0x65010504);
+        clipState = pipeline(@"clip_vertex", @"modulate", 0x65010504);
+        maskState = pipeline(@"transform_vertex", @"coverage_mask", 0x61070504);
+        clipMaskState = pipeline(@"clip_vertex", @"coverage_mask", 0x61070504);
         auto sampler = [MTLSamplerDescriptor new];
         sampler.sAddressMode = sampler.tAddressMode = MTLSamplerAddressModeRepeat;
         sampler.magFilter = sampler.minFilter = MTLSamplerMinMagFilterLinear;
@@ -231,32 +238,37 @@ struct Pipeline : metal::ColorQueue {
         sampler.maxAnisotropy = 8;
         sampler.lodMaxClamp = 4095.f/256.f;
         filtering = [device newSamplerStateWithDescriptor:sampler];
-        require(maskState && filtering, "indexed_mask_pipeline_unavailable");
+        require(filtering != nil, "indexed_sampler_unavailable");
     }
 
     void operator()(metal::ColorBatch& batch, id<MTLTexture> target,
                     const ScopedIndexedDraw& draw, MTLLoadAction load) const {
-        const bool mask = !draw.coverage.empty();
-        const unsigned imageWidth = draw.coverage.size() == 144 ? 128 : 512;
-        const unsigned imageHeight = draw.coverage.size() == 96 ? 256 : imageWidth;
+        const auto layout = indexed_binding_layout(draw.variant);
+        const bool mask = layout.coverage != 0;
+        const auto pipeline = draw.clip_space ? (mask ? clipMaskState : clipState)
+                                             : (mask ? maskState : state);
         auto image = metal::sampled_color8(device,
             mask ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm,
-            mask ? imageWidth : 1, mask ? imageHeight : 1, mask, draw.rgba, scoped_mip_level);
+            layout.width, layout.height, mask, draw.rgba, scoped_mip_level);
         require(image != nil, "indexed_texture_unavailable");
         metal::Bindings bind;
         bind.vertex = {draw.matrix.data(), draw.matrix.size()};
         bind.fragments[0] = {draw.controls.data(), draw.controls.size()};
+        // A single nearest-clamped texel and neutral controls reduce modulation
+        // to the decoded sample/product and binary16 RTZ export.
+        constexpr std::array<float,4> identity{1,1,0,1};
+        if (draw.variant == IndexedVariant::interpolated) bind.fragments[0] = {identity.data(), sizeof(identity)};
         bind.images[0] = image;
         MaskParameters params;
         if (mask) {
             bind.sampler = filtering;
-            params = mask_parameters(draw.coverage);
+            params = mask_parameters(draw);
             bind.fragments[1] = {&params, sizeof(params)};
         }
         const RasterState raster{0, 0, double(target.width), double(target.height),
                                  0, 0, Word(target.width), Word(target.height),
                                  BlendMode::source_over, Word(draw.indices.size())};
-        require(batch.draw(target, mask ? maskState : state, load, raster, bind,
+        require(batch.draw(target, pipeline, load, raster, bind,
                            draw.vertices, draw.indices), "indexed_encoder_unavailable");
     }
 };

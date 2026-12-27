@@ -9,7 +9,7 @@
 #include "gpu/shader/color_program.hpp"
 #include "gpu/submission.hpp"
 
-#include <bitset>
+#include "gpu/shader/program_sections.hpp"
 #include <variant>
 
 namespace ps5::gpu {
@@ -132,47 +132,8 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
         if (!possible) return {};
     }
 
-    // Empty sections can point one past the header. Nonempty sections
-    // must stay after the fixed fields and must never overlap each other.
-    std::bitset<392> used;
-    auto section = [&](std::size_t field, Address bytes, unsigned alignment) {
-        const auto pointer = read(r, field, 8);
-        if (!pointer && !bytes) return true;
-        // Creation adds a nonzero unsigned offset to each pointer field.
-        // Even a nonnull empty array must be forward of its own field.
-        if (pointer <= r.address + field || pointer < r.address + 96 || pointer % alignment)
-            return false;
-        const auto start = pointer - r.address;
-        if (start > size || bytes > size - start) return false;
-        for (auto i = start; i < start + bytes; ++i) {
-            if (used[i]) return false;
-            used.set(i);
-        }
-        return true;
-    };
-    const unsigned count = r.bytes[92];
-    if (count < 2 || !section(8, 56, 8) || !section(24, 8 * r.bytes[91], 4) ||
-        !section(32, 8 * count, 4) || !section(40, read(r, 88, 2), 4) ||
-        !section(48, 4ull * word(80), 4) || !section(56, 4 * read(r, 86, 2), 4))
+    if (!program_detail::relocated_program(r, lo, program.lo, program.hi, program_detail::Sections::profiled))
         return {};
-    const auto user = read(r, 8, 8) - r.address;
-    for (unsigned i = 0; i < 5; ++i)
-        if (!section(user + 8*i, 2 * read(r, user + 44 + 2*i, 2), 2)) return {};
-
-    // A relocated shader header contains exactly one consecutive pair.
-    // Check all HI flag bits before extracting the address bits.
-    const auto sh = read(r, 32, 8) - r.address;
-    bool found = false;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto pos = sh + 8*i;
-        if (word(pos) == lo + 1) return {};
-        if (word(pos) != lo) continue;
-        if (found || i+1 >= count || word(pos+8) != lo + 1 ||
-            word(pos+4) != program.lo || word(pos+12) != program.hi) return {};
-        found = true;
-        ++i;
-    }
-    if (!found) return {};
     return Allocation{code, length};
 }
 
