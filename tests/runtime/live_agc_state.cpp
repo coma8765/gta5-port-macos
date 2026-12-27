@@ -82,28 +82,43 @@ int main() try {
 
     constexpr cpu::Registers args{.rdi=dst,.rsi=a,.rdx=b,.rcx=pattern};
     reject(fuse, args, "invalid_agc_shader_half");
-    for (auto header : {a,b}) {
-        const bool front = header == a;
+    auto half = [&](uint64_t header, uint8_t type, uint32_t code_size, const auto& regs) {
         write(header, std::array<uint8_t, 256>{});
         write(header, 0x0000001834333231ull);
         write(header + 32, 64ull);
         write(header + 40, 120ull);
         write(header + 64, 256u);
-        write(header + 68, 8u);
+        write(header + 68, code_size);
         write(header + 88, uint16_t{16});
-        write(header + 90, uint8_t(front ? 5 : 7));
-        write(header + 92, uint8_t(front ? 4 : 8));
-        using Regs = std::array<uint32_t, 16>;
-        write(header + 96, front ? Regs{0x100,1,0x100,2,0x10a,9,0x10b,14} :
-            Regs{0x108,0,0x109,0,0x100,0,0x100,0,0x10a,3,0x10b,0,0x148,0,0x149,0});
+        write(header + 90, type);
+        write(header + 92, uint8_t(sizeof(regs) / 8));
+        write(header + 96, regs);
         check(providers.halves.create(*engine, {.rdi=base+64,.rsi=header,.rdx=header+1024}) == 0);
-    }
+    };
+    half(a, 5, 8, std::array<uint32_t,8>{0x100,1,0x100,2,0x10a,9,0x10b,14});
+    half(b, 7, 8, std::array<uint32_t,16>{0x108,0,0x109,0,0x100,0,0x100,0,0x10a,3,0x10b,0,0x148,0,0x149,0});
     check(call(fuse, {.rdi=dst,.rsi=b,.rdx=a,.rcx=pattern}) == 0x8a6c0008u);
     check(call(fuse, args) == 0);
     check(read<uint8_t>(*engine, dst+90) == 3 && read<uint64_t>(*engine, dst+32) == pattern);
     check(read<uint32_t>(*engine, pattern+20) == 1 && read<uint32_t>(*engine, pattern+28) == 2);
     write(a + 100, 42u);
     reject(fuse, args, "invalid_agc_shader_half");
+
+    // A failed GS publication rolls back both SH scratch and program storage.
+    constexpr uint64_t c = b + 256, d = c + 256;
+    write(c+1024, std::array<uint32_t,9>{0xbe800380,0xbe802006,0xbf9f0000,0x65726162,0x746f6f66,0,0,0,12});
+    write(d+1024, 0xbf9f0000bf810000ull);
+    half(c, 4, 36, std::array<uint32_t,4>{0x8a,9,0x8b,14});
+    half(d, 6, 8, std::array<uint32_t,12>{0x88,0,0x89,0,0x8a,3,0x8b,0,0xc8,0,0xc9,0});
+    const auto before = read<Packet>(*engine, pattern);
+    reject(fuse, {.rdi=base+page,.rsi=c,.rdx=d,.rcx=pattern}, "invalid_agc_fusion_output");
+    check(read<Packet>(*engine, pattern) == before);
+    constexpr cpu::Registers gs{.rdi=dst,.rsi=c,.rdx=d,.rcx=pattern};
+    check(call(fuse, gs) == 0);
+    const auto program = read<uint64_t>(*engine, dst+16);
+    check(engine->gpu_readable(program,264) && !engine->gpu_writable(program,264));
+    check(read<uint64_t>(*engine, program+256) == read<uint64_t>(*engine, d+1024));
+    check(call(fuse, gs) == 0 && read<uint64_t>(*engine, dst+16) == program);
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
     std::cerr << e.what() << '\n';

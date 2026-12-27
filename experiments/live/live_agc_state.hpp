@@ -78,21 +78,25 @@ public:
     uint32_t fuse(cpu::Engine& engine, const cpu::Registers& r) {
         uint64_t pending{};
         auto allocate = [&](uint64_t bytes) -> uint64_t {
-            pending = (bytes + 0x3fff) & ~uint64_t{0x3fff};
-            if (pending > 0x52000000 - next) return 0;
-            engine.map(next, pending, 6);
+            const auto length = (bytes + 0x3fff) & ~uint64_t{0x3fff};
+            if (length > 0x52000000 - next) return 0;
+            engine.map(next, length, 6);
             try {
-                engine.protect_gpu_readonly(next, pending);
+                engine.protect_gpu_readonly(next, length);
             } catch (...) {
-                engine.unmap_data(next, pending);
+                engine.unmap_data(next, length);
                 throw;
             }
+            pending = length;
             return next;
         };
-        auto release = [&](uint64_t at, size_t) { engine.unmap_data(at, pending); };
+        auto release = [&](uint64_t at, size_t) {
+            engine.unmap_data(at, pending);
+            pending = 0;
+        };
         auto owned = [&](uint64_t at, size_t bytes, bool) { return engine.gpu_readable(at, bytes); };
         const auto status = services::fuse_shader(engine.memory(), r, shaders, owned, allocate, release);
-        next += pending;
+        if (!status) next += pending;
         return status;
     }
 };
