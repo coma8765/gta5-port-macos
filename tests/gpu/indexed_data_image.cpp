@@ -133,6 +133,40 @@ void small_r8() {
     check(indexed_small_texture_layout(image(1,1,1,0x90500204)).bytes == 4096);
 }
 
+void alpha_r8() {
+    const auto d = image(1024,1024,1,0x90900800);
+    const auto view = indexed_small_texture_layout(d);
+    check(view.address==base && view.width==1024 && view.height==1024 && view.layers==1 &&
+          view.texel_bytes==1 && view.block_width==256 && view.bytes==16*65536);
+    // Independent one-hot coordinates in TextureDetile.comp's Standard64KB
+    // byte equation, followed by the first texels in the next block and row.
+    constexpr Word xbits[]{1,2,4,8,512,2048,8192,32768,65536};
+    constexpr Word ybits[]{16,32,64,128,256,1024,4096,16384,4*65536};
+    std::vector<uint8_t> tiled(view.bytes);
+    for (Word i=0;i<9;++i) {
+        tiled[xbits[i]]=uint8_t(1+i);
+        tiled[ybits[i]]=uint8_t(17+i);
+    }
+    tiled.back()=255;
+    const auto result=indexed_small_texture(d,std::array{Snapshot{base,tiled}});
+    check(result.linear.size()==1024*1024 && result.linear.back()==255 &&
+          result.texel_bytes==1 && result.layers==1 && d[3]==0x90900800);
+    for (Word i=0;i<9;++i) {
+        check(result.linear[1u<<i]==1+i);
+        check(result.linear[1024u<<i]==17+i);
+    }
+    check(indexed_small_texture_layout(image(257,257,1,0x90900800)).bytes==4*65536);
+    reject("missing_range",[&] {
+        indexed_small_texture(d,std::array{Snapshot{base,std::span(tiled).first(view.bytes-1)}});
+    });
+    auto bad=d;
+    bad[0]+=16; // 4 KiB alignment alone is insufficient.
+    reject("invalid_indexed_unorm_array_base",[&] { indexed_small_texture_layout(bad); });
+    for (const auto& invalid : {image(16,16,7,0x90900800),image(16,16,1,0x90500800),
+                                image(16,16,1,0x90900204),image(16,16,1,0x90910800)})
+        reject("unsupported_indexed_small_texture",[&] { indexed_small_texture_layout(invalid); });
+}
+
 void exercise(Descriptor d, IndexedDataFormat format, Word pixel, size_t size) {
     const auto view = indexed_data_image(d);
     check(indexed_data_control(d[3]) && view.address == base && view.bytes == size &&
@@ -171,6 +205,7 @@ void exercise(Descriptor d, IndexedDataFormat format, Word pixel, size_t size) {
 int main() {
     r16_mip_views();
     small_r8();
+    alpha_r8();
     const auto half = image(257,129,7,0x90900204);
     exercise(half,IndexedDataFormat::r16_unorm,2,4*65536);
     const auto r16 = indexed_data_image(half);

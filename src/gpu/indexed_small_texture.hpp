@@ -4,12 +4,13 @@
 
 namespace ps5::gpu {
 inline constexpr bool indexed_small_texture_control(Word control) {
-    return control == 0x90500204; // 2D, Standard4KB, mip zero, R001.
+    // Single-level R8 2D views, Standard4KB R001 or Standard64KB 000R.
+    return control == 0x90500204 || control == 0x90900800;
 }
 
 namespace indexed_small_texture_detail {
 // AnyPS5 TextureTiling.cpp FillTiledMipLayout and TextureDetile.comp
-// standardOffset use the same 64x64 R8 blocks for 2D and array slice zero.
+// standardOffset use identical R8 blocks for 2D and array slice zero.
 // Adapt only the CPU decoder's local view. The shader binding stays 2D.
 inline std::array<Word,8> single_layer(std::span<const Word> d) {
     if (d.size() != 8 || !indexed_small_texture_control(d[3]) ||
@@ -17,7 +18,9 @@ inline std::array<Word,8> single_layer(std::span<const Word> d) {
         throw Error{"unsupported_indexed_small_texture",0};
     std::array<Word,8> view;
     std::ranges::copy(d,view.begin());
-    view[3] = 0xd0500204;
+    // The raw plane has one byte per texel. Selectors belong to the
+    // sampled view and never change the stored bytes.
+    view[3] = d[3] == 0x90900800 ? 0xd0900204 : 0xd0500204;
     return view;
 }
 }
