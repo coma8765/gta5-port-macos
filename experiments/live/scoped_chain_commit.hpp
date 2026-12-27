@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/graphics_sync.hpp"
 #include "gpu/indexed_limits.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_surface.hpp"
@@ -21,14 +22,20 @@ inline bool preclear_indexed_display(std::span<const uint32_t> words) {
         if (h == 0xc00c7600 && words[1] == 0x240 && words.size() > n && words[n] == 0xc0031500) {
             // Twelve user words, dispatch, CS_PARTIAL_FLUSH and global acquire.
             // A one-group store can be a single texel, with no whole-image authority.
-            if (clear || wait || words.size() < 29 || ((words[3] >> 20) & 511) != 56 ||
-                words[5] != 0xd1b00f2e || !words[15] || !words[16] || (words[15] == 1 && words[16] == 1) ||
-                words[17] != 1 || words[18] != 0x41 ||
-                words[19] != 0xc0004600 || words[20] != 0x407 || words[21] != 0xc0065800 ||
-                words[22] || words[23] != UINT32_MAX || words[24] != 0xff || words[25] ||
-                words[26] || words[27] != 0x19 || words[28] != 0x103c0) return false;
+            if (clear || wait || words.size() < n + 15 || words[5] != 0xd1b00f2e) return false;
+            const auto dispatch = words.subspan(n,5);
+            if (!dispatch[1] || !dispatch[2] || (dispatch[1] == 1 && dispatch[2] == 1) ||
+                dispatch[3] != 1 || dispatch[4] != 0x41) return false;
+            try {
+                (void)gpu::indexed_clear_extent(words.subspan<2,8>());
+                const auto sync = gpu::decode_graphics_sync(words.subspan(n+5,10));
+                if (sync.size() != 2 || sync[0].kind != gpu::SyncStep::event || sync[0].value != 0x407 ||
+                    sync[1].kind != gpu::SyncStep::acquire || !gpu::graphics_scratch_acquire(sync[1].value))
+                    return false;
+            } catch (const gpu::Error&) { return false; }
+              catch (const std::runtime_error&) { return false; }
             clear = true;
-            words = words.subspan(29);
+            words = words.subspan(n+15);
             continue;
         }
         if (h == 0xc0021018) {

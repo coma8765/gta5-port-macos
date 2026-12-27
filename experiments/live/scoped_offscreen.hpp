@@ -165,6 +165,8 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     }
     auto original = gpu::encode_submission(capture);
     const bool extended = !ranges.overflow.empty();
+    // The indexed chain loader consumes a frame plus its overflow stream.
+    if (preclear && !extended) return std::nullopt;
     if (extended) original = gpu::indexed_identity(original,gpu::stream::encode_ranges(ranges.overflow,{}));
     const auto path = std::filesystem::path(store) / scoped_shader_key(original);
     const bool absent = compatibility &&
