@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "service_timer.hpp"
 #include "window_frame.hpp"
 #include "scoped_validation.hpp"
 #include "scoped_compare_progress.hpp"
@@ -60,30 +61,7 @@
 
 namespace ps5::runtime::live_profile {
 namespace {
-// Diagnostic only. Stop the clock before emitting the sample.
-struct ServiceTimer {
-    static bool active() {
-        static const bool on = [] {
-            auto* value = std::getenv("PS5_SERVICE_TIMING");
-            return value && std::string_view(value) == "1";
-        }();
-        return on;
-    }
-    const std::string& nid;
-    std::string_view module;
-    const uint64_t& completed;
-    uint64_t before, flips, start;
-    ServiceTimer(const std::string& n, std::string_view m, const uint64_t& c, uint64_t f)
-        : nid(n), module(m), completed(c), before(c), flips(f),
-          start(active() ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0) {}
-    ~ServiceTimer() {
-        if (!active()) return;
-        auto end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-        std::fprintf(stderr, "SERVICE_NS %llu %llu %.*s %s %llu %d\n",
-                     before, flips, int(module.size()), module.empty() ? "" : module.data(), nid.c_str(), end-start,
-                     int(completed > before));
-    }
-};
+using ServiceTimer = BasicServiceTimer<[] { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }>;
 
 struct Progress {
     uint64_t workers_started{}, worker_create_errors{}, workers_exited{}, worker_calls{};

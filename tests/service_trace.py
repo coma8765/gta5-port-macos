@@ -22,6 +22,7 @@ class ServiceTrace(unittest.TestCase):
             sample(3, 3, 9_000_000),
         ])
         self.assertIn("estimates", report["note"])
+        self.assertIs(report["certification_allowed"], False)
         self.assertEqual(report["startup"], dict(flip=0, samples=1, estimated_ns=8_000_000))
         self.assertEqual(report["intervals"], [
             dict(flip=1, samples=1, estimated_ns=4_999_999, violates_limit=False),

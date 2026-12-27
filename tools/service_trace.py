@@ -33,7 +33,8 @@ def reduce_trace(lines):
     for interval in intervals:
         interval["violates_limit"] = interval["estimated_ns"] >= LIMIT_NS
     return dict(
-        note="SERVICE_NS estimates only. Cross-boundary and deferred accounting is unverified.",
+        certification_allowed=False,
+        note="SERVICE_NS estimates only. Nested, cross-flip and deferred CPU attribution is incomplete.",
         limit_ns=LIMIT_NS,
         startup=buckets[0],
         intervals=intervals,
