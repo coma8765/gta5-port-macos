@@ -451,7 +451,7 @@ done
 ```
 
 `neutral` queues the same number of samples with no buttons pressed.
-`--observe-pad-deliveries` requires `--pad-stdin` and explicitly enables
+`--observe-pad-deliveries` requires `--pad-stdin` or `--window` and enables
 private stderr diagnostics for the first 32 successful connected writes
 of this invocation. Each line gives the one-based `pad_delivery` ordinal,
 the decimal D-pad mask `directions` (Up 16, Right 32, Down 64, Left 128),
@@ -482,6 +482,14 @@ texture and six minutes between such flips. This interval measures guest
 progress even if macOS drops a drawable. Blank frames and offscreen work
 do not renew it. A window with a capture stop keeps its original deadline.
 An expired interval cannot be renewed.
+
+With `--observe-pad-deliveries`, the window also logs D-pad and Cross
+transitions after poll 32. For each indexed texture whose command buffer
+completes successfully and whose drawable reports a positive presentation
+time, look for `WINDOW presented_seq=… poll=… indexed_flip=… shared=…`.
+The poll is the latest successful connected write at submission. A queued
+draw may reflect earlier input. Confirm a selection change visually.
+Blank, dropped, failed and unconfirmed frames do not produce receipts.
 
 Only a completed indexed flip supplies a display texture. The presenter
 reads the selected BGRA8Unorm texture on the same unified-memory device
@@ -564,3 +572,10 @@ through the compatibility renderer since launch. To verify shared coverage,
 require at least one shared presentation and zero specialized presentations.
 For a resumed session, compare the sum of shared and specialized counts with
 the increase in `indexed_flips`. Direct batches are already included in shared.
+
+
+A single full tiled image clear followed by a compute flush and global
+acquire can precede the display wait without an intervening offscreen draw.
+The live journal rechecks the clear program, geometry, destination and
+output bytes independently. This path counts as shared when used and
+does not increment the direct batch counter.

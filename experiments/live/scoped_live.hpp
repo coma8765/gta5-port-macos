@@ -21,8 +21,8 @@ struct Checkpoints {
     bool observe_pad{};
     uint64_t capture_after_pad_poll{};
     void report_pad_delivery(std::ostream& out, uint64_t before, const services::Pad::Delivery& delivery,
-                             uint64_t indexed_flips) const {
-        if (observe_pad && before != delivery.ordinal && delivery.ordinal <= max_pad_polls)
+                             uint64_t indexed_flips, bool window_edge = false) const {
+        if (observe_pad && before != delivery.ordinal && (delivery.ordinal <= max_pad_polls || window_edge))
             out << "pad_delivery=" << delivery.ordinal << " directions=" << delivery.directions
                 << " indexed_flips=" << indexed_flips << " confirm=" << unsigned(delivery.confirm) << '\n';
     }
@@ -46,7 +46,7 @@ struct Checkpoints {
     }
 
     bool enabled() const { return load || save || observe; }
-    bool parse(int argc, const char* const* argv) {
+    bool parse(int argc, const char* const* argv, bool window = false) {
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
             if (flag == "--pad-stdin") {
@@ -97,7 +97,8 @@ struct Checkpoints {
         }
         // External input cannot be serialized or replayed on a failure retry.
         if (pad_stdin && save) return false;
-        if (observe_pad && !pad_stdin) return false;
+        if (window && (pad_stdin || save || restored_display)) return false;
+        if (observe_pad && !pad_stdin && !window) return false;
         if (capture_after_pad_poll && !varied_capture) return false;
         if (varied_capture && (save || capture || gpu_directory)) return false;
         // A restored display is read once before scheduling any guest work.

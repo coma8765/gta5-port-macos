@@ -442,7 +442,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
-        bool presented = false;
+        bool presented = false, shared_flip = false;
         auto event = pending ? std::move(*pending) : schedule.next(
             allowed, window ? &closed : &interrupted, &queues, equeue_wait_trap);
         pending.reset();
@@ -706,6 +706,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             if (presented) {
                                 ++progress.indexed_flips;
                                 if (shared) {
+                                    shared_flip = true;
                                     ++progress.shared_indexed_flips_this_run;
                                     if (direct_indexed_display(words)) ++progress.direct_indexed_flips_this_run;
                                 } else ++progress.specialized_indexed_flips_this_run;
@@ -754,7 +755,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     }
                     if (window && display_request.texture)
                         window->present({{},0,display_request.width,display_request.height,
-                                         std::move(display_request.texture)},
+                                         std::move(display_request.texture),false,delivery.ordinal,
+                                         options.observe_pad && presented ? progress.indexed_flips : 0,shared_flip},
                                         ++window_sequence,0,0);
                     else if (window && blank && window_sequence)
                         window->present({.blank=true},++window_sequence,0,0);
@@ -916,9 +918,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
                 value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
             else if (b.required.module == "libScePad.prx") {
-                const auto before = delivery.ordinal;
+                const auto before = delivery;
                 value = pad.dispatch(nid, engine.memory(), regs, monitor);
-                options.report_pad_delivery(std::cerr, before, delivery, progress.indexed_flips);
+                const bool edge = window && (before.directions != delivery.directions ||
+                                             before.confirm != delivery.confirm);
+                options.report_pad_delivery(std::cerr, before.ordinal, delivery, progress.indexed_flips, edge);
             } else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)

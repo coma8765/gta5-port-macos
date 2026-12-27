@@ -6,6 +6,7 @@
 #include "services/init_env.hpp"
 
 #include <iostream>
+#include <sstream>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -32,6 +33,20 @@ void mapping_options() {
     check(parse({external, "--checkpoint-load", "previous"}, true).second, "pad lost restore");
     parse({external, external}, false);
     constexpr auto deliveries = "--observe-pad-deliveries";
+    {
+        Checkpoints observed;
+        const char* args[]{nullptr,nullptr,nullptr,deliveries,external};
+        check(observed.parse(4,args,true) && observed.observe_pad, "window observation rejected");
+        check(!Checkpoints{}.parse(5,args,true), "window accepted two pad sources");
+        std::ostringstream out;
+        services::Pad::Delivery input{33,64,false};
+        observed.report_pad_delivery(out,32,input,12);
+        observed.report_pad_delivery(out,33,input,12,true);
+        check(out.str().empty(), "duplicate or unbounded pad trace");
+        observed.report_pad_delivery(out,32,input,12,true);
+        check(out.str() == "pad_delivery=33 directions=64 indexed_flips=12 confirm=0\n",
+              "late window input lost");
+    }
     parse({deliveries}, false);
     parse({external, deliveries, deliveries}, false);
     check(!parse({deliveries, external}, true).second, "pad observation enabled checkpoints");
