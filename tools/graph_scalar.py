@@ -92,3 +92,50 @@ def plan(graph, blocks, hits):
         return Plan()
     reg = score.index(max(score))
     return Plan(reg, frozenset(k for k, mask in enumerate(before) if mask & (1 << reg)))
+
+
+def load_bit(i):
+    """Only after verifying an exact canonical load_vec lowering."""
+    dst = i.operands[0]
+    if dst.type != X86_OP_REG or not i.reg_name(dst.reg).startswith('xmm'):
+        raise ValueError('unexpected graph vector destination')
+    return 1 << int(i.reg_name(dst.reg)[3:])
+
+
+def known_high(graph, blocks, scalar):
+    """Zeros established by all incoming paths in a narrow-only graph.
+
+    Inputs to every external entry remain unknown even on loop backedges.
+    A pending scalar has not necessarily cleared YMMH. Only a mandatory
+    publication or a successful canonical bank load establishes a fact.
+    """
+    parents = [[] for _ in graph.nodes]
+    clears = []
+    for u, node in enumerate(graph.nodes):
+        for v in node.successors:
+            parents[v].append(u)
+        pending = scalar is not None and u in scalar.incoming
+        mask = 0
+        for i, body, _, _ in blocks[node.pc]:
+            if not i.mnemonic.startswith('v'):
+                continue
+            if scalar and scalar.reg is not None:
+                access = move(i, body)
+                if access is None and pending:
+                    mask |= 1 << scalar.reg
+                    pending = False
+                if access and access.reg == scalar.reg and access.load:
+                    pending = True
+                    continue
+            if any(line.startswith('if (!m.load_vec<') for line in body):
+                mask |= load_bit(i)
+        clears.append(mask)
+
+    before = [0]*len(clears)
+    while True:
+        after = [v | mask for v, mask in zip(before, clears)]
+        merged = [reduce(and_, (after[u] for u in pred)) if pred and k not in graph.roots else 0
+                  for k, pred in enumerate(parents)]
+        if merged == before:
+            return before
+        before = merged

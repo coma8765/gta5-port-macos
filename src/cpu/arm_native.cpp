@@ -224,11 +224,13 @@ struct Machine {
         std::memcpy(p, &value, size);
         return true;
     }
+    // Clear=false is reserved for a graph with a previous proven zero.
     // read() zero-extended the scalar. The graph owns the sticky dirty bit.
+    template<bool Clear = true>
     void publish_scalar(unsigned dst, uint64_t value) {
         const uint64_t lanes[2]{value, 0};
         std::memcpy(xmm + 16 * dst, lanes, sizeof(lanes));
-        std::memset(high + 16 * dst, 0, 16);
+        if constexpr (Clear) std::memset(high + 16 * dst, 0, 16);
     }
     // The engine has a single active owner. All YMM banks are resident.
     // Only VEX moves use these helpers. A narrow destination clears YMMH.
@@ -236,7 +238,7 @@ struct Machine {
     bool load_vec(auto addr, unsigned dst) {
         return load_vec<Width, Aligned>(modified, addr, dst);
     }
-    template<unsigned Width, bool Aligned>
+    template<unsigned Width, bool Aligned, bool Clear = true>
     bool load_vec(uint16_t& dirty, auto addr, unsigned dst) {
         if (Aligned && (uint64_t(addr) & 15)) return false;
         auto* p = ram<false>(addr, Width);
@@ -252,7 +254,7 @@ struct Machine {
         std::memcpy(v, p, Width);
         if constexpr (Width < 16) std::memset(v + Width, 0, 16 - Width);
 #endif
-        std::memset(high + 16 * dst, 0, 16);
+        if constexpr (Clear) std::memset(high + 16 * dst, 0, 16);
         dirty |= 1u << dst;
         return true;
     }

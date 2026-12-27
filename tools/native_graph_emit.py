@@ -19,8 +19,31 @@ def fixed_read(i):
     return None
 
 
+def narrow_loads(graph, blocks, lower):
+    # These canonical lowerings only use the low bank. Other writes
+    # either preserve YMMH or clear it. In particular, VEX.128 alone
+    # isn't proof: a checked helper can inspect the old upper half.
+    safe = frozenset("""
+        vmovss vmovsd vmovlps vmovlpd vmovaps vmovups vmovdqu vmovd vmovq
+        vaddss vsubss vmulss vdivss vfmadd213ss vfnmadd213ss vsqrtss vucomiss
+        vaddps vsubps vmulps vcvtsi2ss vcvttss2si vcvtps2dq vcvtdq2ps
+        vxorps vxorpd vinsertps
+    """.split())
+    found = False
+    for node in graph.nodes:
+        for i, body, _, _ in blocks[node.pc]:
+            if body != lower(i)[0]:
+                raise ValueError('noncanonical graph vector helper')
+            if i.mnemonic.startswith('v'):
+                if i.mnemonic not in safe or any(op.size > 16 for op in i.operands):
+                    return False
+                found |= any(line.startswith('if (!m.load_vec<') for line in body)
+    return found
+
+
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False):
+         edge_accounting=False, known_high=False):
+    known_high = known_high and narrow_loads(graph, blocks, lower)
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -52,6 +75,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
             import graph_scalar
             scalar = graph_scalar.plan(graph, blocks, offsets)
+    if known_high:
+        import graph_scalar
+        high = graph_scalar.known_high(graph, blocks, scalar)
     for key, expr in probes:
         yield f'  const auto entry{key[-1]} = m.r[{key[-1]}];'
         yield f'  auto* const {key} = admit ? {expr} : nullptr;'
@@ -113,7 +139,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     pending = False
 
     def publish():
-        return f'm.publish_scalar({scalar.reg}, scalar);'
+        policy = '<false>' if known & (1 << scalar.reg) else ''
+        return f'm.publish_scalar{policy}({scalar.reg}, scalar);'
 
     def finish(stmt):
         return '{ ' + publish() + ' ' + stmt + ' }' if pending else stmt
@@ -152,6 +179,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         seq = blocks[node.pc]
         edges = {nodes[z].pc: z for z in node.successors}
         pending = scalar is not None and k in scalar.incoming
+        known = high[k] if known_high else 0
         steps, depth = distances[k] if distances else (0, 0)
 
         def save(target, done=None, *, fault=False):
@@ -225,6 +253,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 access = graph_scalar.move(i, body)
                 if access is None and pending:
                     yield '    ' + publish()
+                    if known_high:
+                        known |= 1 << scalar.reg
                     pending = False
                     fault = refusal
             if access and access.reg == scalar.reg and (access.load or pending):
@@ -254,6 +284,11 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 # Narrow loads can accumulate dirty bits in a graph-local
                 # value. All faults and edge exits merge them in save().
                 if line.startswith('if (!m.load_vec<'):
+                    if known_high:
+                        bit = graph_scalar.load_bit(i)
+                        if known & bit:
+                            line = line.replace('>(', ',false>(', 1)
+                        known |= bit
                     line = line.replace('>(', '>(loaded, ', 1)
                 compare = 'fp::compare(' in line
                 if compare:

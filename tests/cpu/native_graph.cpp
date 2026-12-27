@@ -116,7 +116,8 @@ void accounting_paths() {
     auto check = [](const State& s, Run cfg) {
         struct Pair { Runner control, run; };
         constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
-                               {lazy_offset, accounted_lazy_offset}};
+                               {lazy_offset, accounted_lazy_offset},
+                               {known_lazy_offset, accounted_known_lazy_offset}};
         for (const auto& [control, run] : pairs) {
             auto a = s, b = s;
             const auto expected = control(a,cfg);
@@ -166,7 +167,7 @@ void accounting_paths() {
         s.r[1] = arm;
         const unsigned steps = arm ? 7 : 4, blocks = arm ? 2 : 3;
         for (unsigned n = 0; n <= steps+2; ++n) check(s,{.budget=n});
-        for (Runner run : {accounted, accounted_granted, accounted_lazy_offset}) {
+        for (Runner run : {accounted, accounted_granted, accounted_lazy_offset, accounted_known_lazy_offset}) {
             for (Run cfg : {Run{.budget=steps}, Run{.cancel_at=blocks},
                             Run{.budget=UINT64_MAX,.fence=s.r[6]}}) {
                 compare(run,s,cfg);
@@ -336,7 +337,40 @@ void exercise(Runner run) {
     require(s == seed(0), "stale text");
 }
 
-void scalar_paths() {
+void high_grant_paths() {
+    struct Pair { Runner control, run; };
+    constexpr Pair pairs[]{{selected, known}, {granted, known_granted},
+                           {lazy_offset, known_lazy_offset},
+                           {accounted_lazy_offset, accounted_known_lazy_offset}};
+    for (const auto& [control, run] : pairs) {
+        for (unsigned span : {31, 32, 33}) for (bool alias : {false, true}) {
+            auto s = seed(24);
+            s.r[4] = data+span;
+            if (alias) s.r[6] = data;
+            const auto first = word(s,s.r[4]-8);
+            const auto last = alias ? s.r[2] : word(s,data);
+            for (unsigned cut = 0; cut <= 8; ++cut) compare(run,s,{.budget=cut});
+            for (unsigned n = 1; n <= 4; ++n) compare(run,s,{.cancel_at=n});
+            auto a = s, b = s;
+            const auto original = control(a,{});
+            const auto stats = run(b,{});
+            require(a == b && original == stats, "upper-lane stack policy mismatch");
+            ++checks;
+            // A short grant refuses admission. An unaligned second load
+            // faults even when the entire shared range is accessible.
+            if (run == known_granted)
+                require(stats.regions == (span >= 32), "incorrect shared stack admission");
+            const bool complete = span == 32;
+            require(b.modified == 0x100 && cleared(b,8) && b.retired == (complete ? 8 : 4) &&
+                    b.pc == s.pc+(complete ? 128 : 64) && b.lo[8][0] == (complete ? last : first) &&
+                    b.lo[8][1] == (complete ? word(s,data+8) : 0) &&
+                    word(b,s.r[7]) == (complete ? last : word(s,s.r[7])),
+                    "aligned reload lost committed vector state");
+        }
+    }
+}
+
+void scalar_paths(Runner offset, bool forwarding) {
     constexpr uint64_t first = 0xaabbccdd3fc00000ull, second = 0x7654321040200000ull;
     for (bool narrow : {false, true}) for (bool redefine : {false, true}) {
         auto s = seed(11);
@@ -355,7 +389,7 @@ void scalar_paths() {
             const auto final = redefine ? second : middle;
             require(a.retired == (redefine ? 19 : 18) && a.blocks == 7 && a.pc == s.pc+224 &&
                     stats.regions == 1 && stats.blocks == a.blocks && stats.steps == a.retired &&
-                    stats.groups == 1 && !stats.misses, "inactive scalar graph");
+                    stats.groups == unsigned(forwarding) && !stats.misses, "inactive scalar graph");
             require(word(a,a.r[7]) == (narrow ? uint32_t(second) : second) &&
                     word(a,sp-8) == middle && word(a,a.r[7]+8) == final &&
                     a.lo[8][0] == final && !a.lo[8][1] && cleared(a,8) &&
@@ -387,7 +421,7 @@ void scalar_paths() {
         compare(offset,miss,{});
         compare(offset,miss,{.cancel_at=3});
         const auto stats = offset(miss,{.cancel_at=3});
-        require(stats.misses == 1 && miss.pc == s.pc+96 && miss.retired == 8 &&
+        require(stats.misses == unsigned(forwarding) && miss.pc == s.pc+96 && miss.retired == 8 &&
                 cleared(miss,8) && miss.lo[8][0] == (narrow ? uint32_t(second) : second), "lost scalar on proof miss");
         // A failed four- or eight-byte replacement must publish the previous
         // full-width value. A refused store must publish its actual source.
@@ -403,10 +437,21 @@ void scalar_paths() {
                     fault.lo[8][0] == (store ? (narrow ? uint32_t(second) : second) : first),
                     "scalar fault lost committed prefix");
         }
+        if (redefine) {
+            // The first store fits. The post-barrier publication on a
+            // failed second store can omit its proven upper-lane clear.
+            auto fault = s;
+            fault.r[7] = data+8176;
+            compare(offset,fault,{});
+            offset(fault,{});
+            require(fault.pc == s.pc+144 && fault.retired == 15 && fault.modified == 0x104 &&
+                    fault.lo[8][0] == second && !fault.lo[8][1] && cleared(fault,8),
+                    "post-barrier fault lost the replacement scalar");
+        }
     }
 }
 
-void fixed_reads() {
+void fixed_reads(Runner offset) {
     constexpr auto slot = data+8184;
     for (bool alias : {false,true}) for (uint64_t input : {0x1234567887654321ull,0x8877665544332211ull}) {
         auto s = seed(12);
@@ -521,7 +566,8 @@ void flag_paths() {
             const bool taken = flag_branch(edge,op);
             arms |= 1u << taken;
             auto verify = [&](Run cfg, const State& expected) {
-                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
+                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,
+                                   known_lazy_offset,accounted_known_lazy_offset}) {
                     auto actual = s;
                     const auto stats = run(actual,cfg);
                     require(actual == expected,"flag edge differs from arithmetic oracle");
@@ -547,7 +593,8 @@ void flag_paths() {
             }
             // Compare whole paths against independent, non-graph blocks,
             // including a stale text epoch, side exit and every short cut.
-            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
+            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,
+                               known_lazy_offset,accounted_known_lazy_offset}) {
                 compare(run,s,{});
                 compare(run,s,{.cancel_at=3});
                 if (b == 1 || a == b) {
@@ -559,7 +606,8 @@ void flag_paths() {
             }
             if (!taken) {
                 put(s,s.r[6],s.r[3]+1);
-                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset}) {
+                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,
+                                   known_lazy_offset,accounted_known_lazy_offset}) {
                     compare(run,s,{});
                     auto side = s;
                     run(side,{});
@@ -583,7 +631,8 @@ void flag_paths() {
         expected.retired = 2*(path+1);
         expected.r[1] += path == 2;
         expected.flags = join_flags[path];
-        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset}) {
+        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,
+                           known_lazy_offset,accounted_known_lazy_offset}) {
             auto result = s;
             const auto stats = run(result,{.fence=s.r[6]});
             require(result == expected && (run == ordinary || stats.blocks == expected.blocks),
@@ -595,7 +644,7 @@ void flag_paths() {
     }
 }
 
-void offset_paths() {
+void offset_paths(Runner offset) {
     auto s = seed(6);
     auto stats = offset(s,{});
     require(stats.probes == 5 && stats.refreshes == 4 && stats.reuses == 15 &&
@@ -649,10 +698,21 @@ int main() try {
     exercise(accounted_granted);
     exercise(accounted_lazy_offset);
     accounting_paths();
+    exercise(known);
+    exercise(known_granted);
+    exercise(known_lazy_offset);
+    exercise(accounted_known_lazy_offset);
+    high_grant_paths();
     flag_paths();
-    offset_paths();
-    scalar_paths();
-    fixed_reads();
+    for (Runner run : {offset, accounted_lazy_offset, known_lazy_offset, accounted_known_lazy_offset}) {
+        offset_paths(run);
+        scalar_paths(run,true);
+        fixed_reads(run);
+    }
+    for (Runner run : {known, known_granted}) {
+        scalar_paths(run,false);
+        fixed_reads(run);
+    }
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_graph %s\n",e.what());

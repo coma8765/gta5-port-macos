@@ -409,6 +409,34 @@ When generating a private program with `--graph-offsets`, the compiler can keep 
 
 Every external entry starts without a pending value. A block can inherit one only if every incoming path has a definition. The incoming values may differ. A failed load leaves the previous value intact, and all guest memory reads and writes still occur in order with their original widths and permissions. A vector helper, an edge losing the definition or any exit publishes the last successful value first. This includes failed stack checks, ordinary execution on a short budget, and cancellation. Rebuild both the training and scoring releases when comparing generated programs.
 
+### Redundant upper-lane clears
+
+Add `--graph-known-high` to `--graph-trace` to omit a repeated 16-byte
+zero store to the upper half of a YMM register. The switch defaults to off
+and can be combined with `--graph-offsets`, `--graph-lazy-flags` and
+`--graph-edge-accounting`. It applies only to graph
+bodies with canonical lowerings and a closed set of narrow vector operations
+that preserve or clear the upper halves. A wide operand or an unfamiliar
+vector helper disables this optimization for the entire graph.
+
+Each external entry starts with no known zeros, even on a backedge. A
+successful narrow load into the bank or a mandatory scalar publication
+establishes a zero. A pending scalar alone proves nothing. A join keeps
+only facts established on every incoming path. The generator uses these
+facts solely to omit a redundant clear. Guest access checks, low lanes,
+dirty bits, cancellation and fault boundaries stay unchanged.
+
+In the synthetic fixture build described below, run both checks twice.
+They cover poisoned upper halves, alternate entries, joins, stale helper
+bodies and short or refused executions. Assess performance separately
+with matched profiles and replays. Counts of omitted stores cannot
+establish a frame-time saving.
+
+```sh
+cmake --build "$TEST_BUILD" --target native_graph_test
+ctest --test-dir "$TEST_BUILD" --repeat until-fail:2 --output-on-failure -R '^cpu\.native_graph(_plan)?$'
+```
+
 ### Register-only VEX round instructions
 
 For VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler accepts only register-only VEX.128 forms where the first source equals the destination. The helper also requires a zero upper destination at execution time. Both conditions make the checked and architectural results agree. It reads both operands before publishing the result. If the destination upper half is nonzero or the host feature is unavailable, the helper declines before modifying guest state. Memory forms and other widths remain on the existing path. Each accepted instruction still costs one guest charge.

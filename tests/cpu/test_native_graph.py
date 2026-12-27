@@ -88,6 +88,69 @@ class GraphTest(unittest.TestCase):
             subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
             self.assertIn('uint64_t credit = m.left, visits = 0;', header.read_text())
 
+    def test_known_high_cli(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            raw, trace, header = (folder / s for s in ('input', 'trace', 'output'))
+            raw.write_bytes(bytes.fromhex('c5fa1006 eb00 c5fa1006 c3'))
+            trace.write_bytes(struct.pack('<QQQ', BASE, BASE+6, 0)*3)
+            cmd = [sys.executable, '-B', arm.__file__, '--raw', raw, '--base', hex(BASE),
+                   '--output', header, '--graph-known-high']
+            rejected = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn('--graph-known-high requires --graph-trace', rejected.stderr)
+            self.assertFalse(header.exists())
+            subprocess.run(cmd + ['--graph-trace', trace, '--graph-offsets',
+                                  '--graph-lazy-flags', '--graph-edge-accounting'],
+                           check=True, capture_output=True)
+            self.assertIn('uint64_t credit = m.left, visits = 0;', header.read_text())
+
+    def test_known_high(self):
+        for second, eligible in (('c5fa1006', True), ('c5fa100e', False),
+                                 ('c5fc1107', False), ('c5fc1007', False),
+                                 ('c4c279dec0', False)):
+            blocks, spans = inventory([(0, 'c5fa1006 eb00 '+second+' c3')])
+            graph, = choose(blocks, spans, [0, 6, None]*3)
+            graph = replace(graph, roots=(0,))
+            args = blocks, spans, set(), None, [graph]
+            normal = list(arm.emit(*args))
+            known = list(arm.emit(*args, known_high=True))
+            if eligible:
+                self.assertEqual(sum('m.load_vec<4,0,false>(loaded,' in s for s in known), 1)
+                self.assertEqual(normal, [s.replace(',false>(loaded,', '>(loaded,') for s in known])
+                # External entry loses the proof supplied by its only predecessor.
+                multi = replace(graph, roots=(0, 1))
+                alt = blocks, spans, set(), None, [multi]
+                self.assertEqual(list(arm.emit(*alt)), list(arm.emit(*alt, known_high=True)))
+                for start in (BASE, BASE+6):
+                    body = blocks[start][0][1]
+                    body.append('unknown_helper(m);')
+                    with self.assertRaisesRegex(ValueError, 'noncanonical graph vector helper'):
+                        list(arm.emit(*args, known_high=True))
+                    body.pop()
+            else:
+                self.assertEqual(known, normal)
+
+    def test_known_high_barriers(self):
+        # Force a second load of the same register after a wide write,
+        # a wide read, or an upper-half observer. Decline the whole graph.
+        for barrier in ('c5fc1007', 'c5fc1107', 'c4c279dec0'):
+            blocks, spans = inventory([(0, 'c5fa1006 eb00 '+barrier+' c5fa1006 c3')])
+            graph, = choose(blocks, spans, [0, 6, None]*3)
+            args = blocks, spans, set(), None, [replace(graph, roots=(0,))]
+            self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, known_high=True)))
+
+    def test_known_high_diamond(self):
+        # Both predecessors clear XMM0 or only one does. The other may
+        # have any value on entry, even if its profile hit count is low.
+        for second, eligible in (('c5fa1007', True), ('c5fa100f', False)):
+            blocks, spans = inventory([(0, '7406 c5fa1006 eb06 '+second+' eb00 c5fa1006 c3')])
+            trace = [0, 2, 14, None]*20 + [0, 8, 14, None]*3
+            graph, = choose(blocks, spans, trace)
+            args = blocks, spans, set(), None, [replace(graph, roots=(0,))]
+            known = list(arm.emit(*args, known_high=True))
+            self.assertEqual(sum(',false>(loaded,' in s for s in known), int(eligible))
+
     def test_calls(self):
         # CALL +8, INC / RET, INC / RET. Neither the continuation nor an
         # observed unrelated return is an authorized direct CALL edge.

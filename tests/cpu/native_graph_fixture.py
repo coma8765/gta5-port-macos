@@ -133,6 +133,12 @@ PROGRAMS.append([(0, '39d0 723c 85db 7938 ffc1 eb34'),
 PROGRAMS.append([(0, '85c9 741c ffc0 ffc0 ffc0 ffc0 eb32'),
                  (32, 'eb0e'), (48, 'eb0e'), (64, '8b1e 41ffe2')])
 
+# A scalar load from RSP-8 clears XMM8's upper half. An aliasing store
+# may change the aligned 16-byte reload from RSP-32 under the same grant.
+GRANT_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, 'c57b104424f8 eb18'), (32, '488916 eb1b'),
+                 (64, 'c578284424e0 eb18'), (96, 'c57b1107 eb1a')])
+
 
 def program():
     image = bytearray([0xcc] * 8192)
@@ -188,19 +194,38 @@ def generate(folder):
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
-                 'accounted', 'accounted_granted', 'accounted_lazy_offset'):
+                 'accounted', 'accounted_granted', 'accounted_lazy_offset',
+                 'known', 'known_granted', 'known_lazy_offset',
+                 'accounted_known_lazy_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
         granted = name.endswith('granted')
         accounted = name.startswith('accounted')
+        known = 'known' in name
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted))
+                                    edge_accounting=accounted, known_high=known))
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
             raise ValueError('incorrect accounting mode in graph fixture')
         if accounted and ('--left;' in output or 'credit -=' not in output or 'visits +=' not in output):
             raise ValueError('missing edge adjustments')
+        # Slots 11 and 12 omit five direct clears or two scalar publications.
+        # The shared-stack slot always uses one direct clear omission when enabled.
+        expected = (1, 2) if known and name.endswith('offset') else (6, 0) if known else (0, 0)
+        if (output.count(',false>(loaded,'), output.count('m.publish_scalar<false>')) != expected:
+            raise ValueError('incorrect upper-lane mode in graph fixture')
+        if known:
+            control = name.replace('known_', '') if name != 'known' else 'selected'
+            normalized = output.replace(',false>(loaded,', '>(loaded,').replace(
+                'm.publish_scalar<false>(', 'm.publish_scalar(')
+            if (folder / f'native_graph_{control}.hpp').read_text() != normalized + '\n':
+                raise ValueError('upper-lane mode changed another operation')
+        if plans:
+            body = output.split(f'void graph{BASE + GRANT_SLOT*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if (body.count('m.load_vec<16,1,false>(loaded,') != int(known) or
+                    ('entry4 =' in body) != granted):
+                raise ValueError('incorrect aligned reload or shared stack grant')
         if lazy:
             for j in range(FLAG_BASE, FLAG_BASE + len(FLAG_CASES) + 1):
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
