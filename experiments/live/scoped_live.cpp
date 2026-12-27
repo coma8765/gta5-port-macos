@@ -1327,7 +1327,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (validation && value) validation->provider_error();
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
                 if (nid == services::scoped_direct_nids[2]) {
-                    value = mappings.release_direct(engine, direct, regs.rdi, regs.rsi);
+                    value = mappings.release_direct(engine, direct, regs.rdi, regs.rsi, video.pins());
                     progress.mapped_bytes = mappings.mapped_bytes();
                 } else value = direct.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libkernel.prx" &&

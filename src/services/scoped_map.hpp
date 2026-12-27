@@ -200,7 +200,9 @@ public:
     // AnyPS5 7251c7a8 DirectMemory/Export.cpp:195,525 and
     // DirectMemory.cpp:2390. Release all intersecting views before recycling
     // physical pages. The engine can retire one mapping per transaction.
-    uint32_t release_direct(cpu::Engine& engine, ScopedDirect& direct, uint64_t start, uint64_t length) {
+    struct Pin { uint64_t address, size; };
+    uint32_t release_direct(cpu::Engine& engine, ScopedDirect& direct, uint64_t start, uint64_t length,
+                            std::span<const Pin> pins = {}) {
         constexpr uint32_t busy = 0x80020010;
         if (!ScopedDirect::valid_span(start, length)) return invalid;
         if (!overlaps_physical(start, length)) return direct.release(start, length);
@@ -225,6 +227,8 @@ public:
             const auto left = lo - m.physical, right = hi - m.physical;
             first = m.address + left;
             removed = right - left;
+            for (const auto& pin : pins)
+                if (overlaps(first, removed, pin.address, pin.size)) return busy;
             if (left) next.push_back({m.address, m.physical, left, m.protection, m.flags, m.type_override});
             if (right < m.size)
                 next.push_back({m.address + right, hi, m.size - right, m.protection, m.flags, m.type_override});

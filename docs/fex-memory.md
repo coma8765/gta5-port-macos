@@ -19,7 +19,8 @@ allocation or its padding.
 committed direct view at a time. Named allocations use a bounded arena and
 live until engine teardown. `ReservedMemory` pairs explicit reservations
 with physical allocations. A reservation grants no access, and a mapped
-range must be released before its reservation can be removed.
+range must be released before its reservation can be removed. Registered
+display buffers pin their full footprint until the guest unregisters them.
 
 GPU callers use `gpu_readable` or `gpu_writable` with the paused engine.
 Even adjacent pages with matching permissions can have distinct owners.
