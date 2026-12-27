@@ -170,6 +170,8 @@ int main() {
         services::Random random, next;
         heap.enable_secondary_arena();
         auto ptr = heap.malloc(73);
+        const auto aligned = heap.candidate(55, 256);
+        heap.publish(aligned, 55, 256);
         random.seed(456);
         random.next();
         checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(files, heap, random); });
@@ -178,6 +180,10 @@ int main() {
         check(resumed.dispatch(rd, memory, {.rdi = fd, .rsi = out, .rdx = 1}) == 1 &&
               memory.data[4096] == 3);
         check(restored.owns(ptr, 73) && restored.malloc(123) == heap.malloc(123));
+        check(restored.owns(aligned, 55) && restored.releasable(aligned, 256) &&
+              !restored.releasable(aligned) && !restored.releasable(aligned, 128));
+        restored.free(aligned, 256);
+        check(!restored.owns(aligned) && heap.owns(aligned));
         check(next.next() == random.next());
     }
     check(call(pr, fd, out, 5, length - 2) == 2 && memory.data[4096] == (15 ^ 1));

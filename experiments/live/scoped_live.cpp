@@ -245,9 +245,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPlayGo playgo(tree);
     services::Random random;
     services::Counter counter;
+    services::Heap heap;
     std::stop_source file_stop;
     services::GuestFiles files(tree, file_stop.get_token());
-    ServiceRegistry registry{random, counter, system, intent, startup.targets, &files};
+    ServiceRegistry registry{random, counter, system, intent, heap, startup.targets, &files};
     // Scaled RDTSC and kernel counter imports share one session origin.
     // The engine outlives this stack frame, including on a diagnostic stop.
     struct TscBinding {
@@ -268,7 +269,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ThreadPad thread_pad;
     uint64_t pad_parent{};
     services::Ngs2 ngs2;
-    services::Heap heap;
     map_startup_heap(engine, StartupHeap::extended);
     heap.enable_secondary_arena();
     services::NativeLibc libc;
@@ -955,7 +955,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     } else if (nid == ids[20] || nid == ids[30])
                         engine.set_double_result(thread, crt.number(memory,regs,nid == ids[30]));
                     else if (nid == ids[28]) crt.trig(memory,regs,engine.double_arg(thread));
-                    else value = crt.dispatch(nid,memory,regs,heap,stdout_address,files.owns_stream(regs.rdi));
+                    else if (registry.contains(pc)) value = registry.invoke(pc, memory, regs);
+                    else value = crt.dispatch(nid,memory,regs,stdout_address,files.owns_stream(regs.rdi));
                     break;
                 }
                 }
@@ -1256,8 +1257,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 thread_pad.destroy(engine.memory(), regs.rdi);
                 pad_parent = 0;
                 value = regs.rax;
-            } else if (services::thread_id_binding(b, pc)) {
-                value = services::current_thread_id(engine.memory(), regs.fs);
             } else if (services::thread_join_binding(b, pc)) {
                 check(!regs.rsi, "unsupported_thread_join_result");
                 value = schedule.join(engine.memory(), regs.fs, regs.rdi, 0);
@@ -1365,7 +1364,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 check(vm.contains(regs.rdi, regs.rdx) && vm.contains(regs.rsi, regs.rdx),
                       "cross_reservation_copy");
                 value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
-            } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
+            } else if (b.required.module == "libc.prx" && std::ranges::count(services::transfer_nids, nid))
                 value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
@@ -1486,7 +1485,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services41-chain-flips/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services42-shared-heap/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

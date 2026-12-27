@@ -45,6 +45,10 @@ The optional test needs the original Animal Well input and the patched The Pathl
 
 Both launchers build a [session registry](../../../src/runtime/service_registry.hpp) from resolved function bindings. It handles random numbers, string comparison and copying, wide string formatting and copying, counter queries, splash and system status, game intent initialization and AGC size queries. Mutable provider state commits after return validation. Guest output buffers retain the individual service's checked write semantics.
 
+The registry also dispatches [heap operations](../../../src/services/allocation.hpp) and reads thread identity from the active guest TLS self-pointer. These calls retain their order. Guest allocator callbacks take precedence when installed. Both launchers validate relocated data slots and targets through guest memory. C++ guards and mutexes share object handling while the scheduler determines whether a contended thread can wait.
+
+Heap checkpoints now store alignment with each live block. Start a fresh session for the `services42-shared-heap` epoch. Earlier scoped checkpoints are incompatible. Throwing allocation still stops on exhaustion because guest exception unwinding is unavailable.
+
 The registry keeps [NGS2 calls](../../../src/runtime/audio_provider.hpp) ordered. Both launchers validate guest render destinations and advance voices once per successful 256-frame grain, including renders with multiple outputs. The scoped launcher releases explicit workspace state on final module unload. Staged creation retains its allocation checks. The optional [Core Audio sink](../../../src/services/audio_sink.hpp) consumes stereo PCM on a separate playback cursor. Silent sessions need no host device.
 
 The staged launcher accepts independent registered calls in any order within an adjacent group. It still checks caller frames and live slots. Other operations retain their existing dispatch and stage boundaries. The generated native boundary test reverses the registration order for frequency and status. The registry test exercises both catalogs, failed calls and isolated sessions.

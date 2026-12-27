@@ -1,8 +1,10 @@
 #include "runtime/service_registry.hpp"
 #include "services/guest_files.hpp"
 #include "provider_catalog.hpp"
+#include "services/fallback_kernel.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 
 using namespace ps5;
@@ -26,12 +28,14 @@ struct Memory final : cpu::GuestMemory {
     std::array<uint8_t, 144> bytes{};
 
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+        if (address >= services::Heap::base) address -= services::Heap::base;
         if (address > bytes.size() || out.size() > bytes.size() - address)
             return cpu::CopyResult::unmapped;
         std::copy_n(bytes.data() + address, out.size(), out.begin());
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t address, std::span<const uint8_t> in) override {
+        if (address >= services::Heap::base) address -= services::Heap::base;
         if (address > bytes.size() || in.size() > bytes.size() - address)
             return cpu::CopyResult::unmapped;
         std::copy(in.begin(), in.end(), bytes.data() + address);
@@ -64,6 +68,7 @@ loader::Binding binding(std::string_view nid, bool scoped = false) {
 }
 
 struct Session {
+    services::Heap heap;
     services::Random random;
     services::Counter counter{services::GuestClock::steady_now() - std::chrono::seconds(4)};
     services::SystemStatus system;
@@ -72,10 +77,12 @@ struct Session {
     bool scoped;
     runtime::ServiceRegistry registry;
     explicit Session(bool scoped = false)
-        : scoped(scoped), registry(random, counter, system, intent, targets()) {}
+        : scoped(scoped), registry(random, counter, system, intent, heap, targets()) {}
     std::map<uint64_t, const loader::Binding*> targets() {
         std::map<uint64_t, const loader::Binding*> result;
-        for (auto nid : {services::srand_nid, services::rand_nid, services::hide_splash_nid,
+        for (auto nid : {services::malloc_nid, services::free_nid, services::realloc_nid,
+                         services::operator_new_nid, services::operator_delete_nid, services::thread_id_nid,
+                         services::srand_nid, services::rand_nid, services::hide_splash_nid,
                          services::counter_nid, services::counter_frequency_nid,
                          services::system_status_nid, services::game_intent_nid,
                          services::strlcpy_nid, services::strcmp_nid,
@@ -84,6 +91,14 @@ struct Session {
                          services::ngs2_system_render_nid}) {
             auto b = binding(nid, scoped);
             result[b.value] = &bindings.emplace(b.value, b).first->second;
+        }
+        if (scoped) {
+            for (auto nid : {services::calloc_nid, services::array_new_nid, services::array_delete_nid,
+                             services::aligned_new_nid, services::aligned_delete_nid,
+                             services::sized_aligned_delete_nid}) {
+                auto b = binding(nid, true);
+                result[b.value] = &bindings.emplace(b.value, b).first->second;
+            }
         }
         for (const auto& query : services::agc_sizes) {
             auto b = binding(query.nid, scoped);
@@ -125,7 +140,7 @@ void file_bindings(Session& session) {
     std::map<uint64_t, const loader::Binding*> targets;
     for (const auto& b : imports) targets.emplace(b.value, &b);
     runtime::ServiceRegistry registry(session.random, session.counter, session.system,
-                                      session.intent, targets, &files);
+                                      session.intent, session.heap, targets, &files);
     Memory memory;
     std::ranges::copy(std::string_view("/app0/data"), memory.bytes.begin() + 1);
     auto call = [&](std::string_view nid, cpu::Registers regs) {
@@ -143,6 +158,49 @@ void file_bindings(Session& session) {
           "path and descriptor metadata disagree");
     rejects("unknown_service_handler", [&] { call(read, {.rdi = fd, .rsi = 16, .rdx = 1}); });
     check(call(close, {.rdi = fd}) == 0 && !files.owns_fd(fd), "file close");
+}
+
+void allocations(Session& session) {
+    using namespace services;
+    auto& heap = session.heap;
+    const auto pc = binding(malloc_nid, session.scoped).value;
+    auto& registry = session.registry;
+    auto& memory = session.memory;
+    auto call = [&](std::string_view nid, uint64_t a, uint64_t b = 0, uint64_t c = 0) {
+        return session.call(nid, {.rax = 77, .rdi = a, .rsi = b, .rdx = c});
+    };
+    const auto before = memory.bytes;
+    check(registry.contains(pc) && !registry.independent(pc), "heap call reordered");
+    const auto address = registry.invoke(pc, memory, {.rdi = 17});
+    check(address == Heap::base && !heap.owns(address), "published before return");
+    check(call(malloc_nid, 17) == address && heap.owns(address, 17), "aborted malloc consumed space");
+    memory.bytes[0] = 42;
+    check(!call(realloc_nid, address, UINT64_MAX) && heap.owns(address, 17), "failed resize freed source");
+    rejects("invalid_heap_free", [&] { call(free_nid, address + 1); });
+    check(heap.owns(address, 17) && memory.bytes[0] == 42, "bad free changed storage");
+    const auto moved = call(realloc_nid, address, 32);
+    check(moved == address + 32 && !heap.owns(address) && heap.owns(moved, 32) &&
+          memory.bytes[32] == 42, "resize prefix or alignment");
+    registry.invoke(binding(free_nid, session.scoped).value, memory, {.rdi = moved});
+    check(heap.owns(moved) && call(free_nid, moved) == 77, "premature release or wrong void result");
+    rejects("invalid_heap_free", [&] { call(free_nid, moved); });
+    const auto p = call(operator_new_nid, Heap::capacity);
+    rejects("operator_new_exhausted", [&] { call(operator_new_nid, 1); });
+    check(!call(malloc_nid, 1) && call(operator_delete_nid, p) == 77, "new/delete arena");
+    if (session.scoped) {
+        const auto head = call(calloc_nid, 1, 1);
+        const auto aligned = call(aligned_new_nid, 33, 256);
+        check(!memory.bytes[0] && aligned == head + 256 && heap.owns(aligned, 33), "aligned new");
+        const auto gap = call(array_new_nid, 240);
+        check(gap == head + 16 && heap.owns(gap, 240), "lost alignment gap");
+        rejects("invalid_aligned_delete", [&] { call(aligned_delete_nid, aligned, 128); });
+        rejects("invalid_heap_realloc", [&] { call(realloc_nid, aligned, 12); });
+        rejects("invalid_heap_free", [&] { call(free_nid, aligned); });
+        check(call(sized_aligned_delete_nid, aligned, 33, 256) == 77 &&
+              call(array_delete_nid, gap) == 77 && call(free_nid, head) == 77 &&
+              heap.candidate(Heap::capacity) == Heap::base, "aligned release coalescing");
+    }
+    memory.bytes = before;
 }
 
 void invalid_bindings(Session& session) {
@@ -182,6 +240,7 @@ int main() {
     Session first, other(true);
     for (auto* session : {&first, &other}) {
         file_bindings(*session);
+        allocations(*session);
         for (size_t i = 0; i < agc_sizes.size(); ++i) {
             const cpu::Registers args{.rdi = 1};
             check(session->call(agc_sizes[i].nid, args) == agc_size(i, args), "wrong AGC size handler");
@@ -260,4 +319,37 @@ int main() {
     check(!initialize() && first.intent.is_initialized() && !other.intent.is_initialized(), "intent retry");
     rejects("game_intent_already_initialized", initialize);
     check(first.intent.is_initialized(), "duplicate intent cleared session");
+
+    // Each catalog must read the active guest's TCB on every call. Use the
+    // returned identity to switch the same session's pthread key storage.
+    constexpr uint64_t parent = 64, worker = 96;
+    for (auto* session : {&first, &other}) {
+        auto& memory = session->memory;
+        auto put = [&](uint64_t at, uint64_t value) {
+            check(memory.write(at, std::bit_cast<std::array<uint8_t, 8>>(value)) == cpu::CopyResult::ok,
+                  "TLS fixture write");
+        };
+        auto self = [&](uint64_t fs) { return session->call(thread_id_nid, {.fs = fs}); };
+        put(parent, parent);
+        put(worker, worker);
+        check(self(parent) == parent && self(worker) == worker, "guest thread identity");
+        FallbackKernel kernel(nullptr, self(parent));
+        kernel.register_thread(self(worker));
+        check(!kernel.posix_key(scoped_posix_key_nids[0], memory, {.rdi = 32}) &&
+              !kernel.posix_key(scoped_posix_key_nids[3], memory, {.rdi = 1, .rsi = marker}), "parent TLS");
+        kernel.select_thread(self(worker));
+        check(!kernel.dispatch(fallback_kernel_nids[6], memory, {.rdi = 1}) &&
+              !kernel.dispatch(fallback_kernel_nids[7], memory, {.rdi = 1, .rsi = worker}), "worker TLS");
+        kernel.select_thread(self(parent));
+        check(kernel.posix_key(scoped_posix_key_nids[2], memory, {.rdi = 1}) == marker, "worker changed parent TLS");
+        put(worker, parent);
+        put(113, 113);
+        const auto saved = memory.bytes;
+        for (uint64_t fs : std::array<uint64_t, 5>{0, worker, 113, memory.bytes.size(), UINT64_MAX})
+            rejects("invalid_thread_self", [&] { self(fs); });
+        check(memory.bytes == saved && self(parent) == parent, "rejected TLS lookup changed state");
+    }
+    check(other.memory.write(worker, std::bit_cast<std::array<uint8_t, 8>>(worker)) == cpu::CopyResult::ok &&
+          other.call(thread_id_nid, {.fs = worker}) == worker, "other session TLS recovery");
+    rejects("invalid_thread_self", [&] { first.call(thread_id_nid, {.fs = worker}); });
 }

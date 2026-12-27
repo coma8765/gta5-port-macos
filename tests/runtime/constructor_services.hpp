@@ -75,6 +75,7 @@ static void constructor_service_checks() {
     call("YaHc3GS7y7g", 0x3ff8, 1, 0, 0, "unsupported_mutex_type");
     if (word(0x3ff8) != 0xaaaaaaaaaaaaaaaa) throw std::runtime_error("partial service write");
     call("YaHc3GS7y7g", 0x3ff8, 2, 0, 0);
+    call("YaHc3GS7y7g", 0x3ff8, 2, 0, 0, "invalid_mutex_handle");
     call("YaHc3GS7y7g", 0x3ff0, 2, 0, 0);
     if (word(0x3ff8) != 1 || word(0x3ff0) != 2) throw std::runtime_error("mutex handle leak");
     auto lock = binding("iS4aWbUonl0"), unlock = binding("gTuXQwP9rrs");

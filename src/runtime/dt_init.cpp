@@ -657,7 +657,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::Random random;
     std::optional<services::GuestFiles> guest_files;
     if (startup.content_tree) guest_files.emplace(*startup.content_tree, cancel);
-    ServiceRegistry registry{random, counter, system_status, game_intent, startup.targets,
+    ServiceRegistry registry{random, counter, system_status, game_intent, heap, startup.targets,
                              guest_files ? &*guest_files : nullptr};
     auto invoke_registered = [&](const cpu::Registers& args) {
         return registry.invoke(event.exit.trap_pc, engine.memory(), args);
@@ -2072,12 +2072,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     const bool allocate = object->service == Service::operator_new;
                     pending_boundary = true;
                     const auto matches = allocate ? services::operator_new_binding : services::operator_delete_binding;
-                    if (!platform_call(*object, matches,
-                            [&](const auto& args) {
-                                if (allocate) return heap.operator_new(args.rdi);
-                                heap.free(args.rdi);
-                                return args.rax;
-                            }, "invalid_live_heap_call", "invalid_live_heap_return")) return event;
+                    if (!platform_call(*object, matches, invoke_registered,
+                                       "invalid_live_heap_call", "invalid_live_heap_return")) return event;
                     if (allocate) {
                         scalar_objects.insert(event.exit.state.rax);
                         last_allocation = event.exit.state.rax;
@@ -2852,7 +2848,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // Don't retry a rejected frame as an ordinary memcpy or memset.
                 return event;
             } else if (lookup != launch_calls.end() &&
-                       (registry.contains(lookup->trap_pc)
+                       (registry.independent(lookup->trap_pc)
                             ? registry.select(lookup, launch_calls.end(), event.exit.trap_pc)
                             : ret == lookup->return_pc)) {
                 if (ret != lookup->return_pc) return event;
@@ -2883,7 +2879,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             pending_boundary = true;
         }
-        if (!next && registry.contains(site->trap_pc)) {
+        if (!next && registry.independent(site->trap_pc)) {
             if (stopped(main.return_pc)) throw std::runtime_error("invalid_platform_call");
             if (event.exit.reason != cpu::Reason::service ||
                 !registry.select(site, calls.end(), event.exit.trap_pc)) return event;
@@ -3700,7 +3696,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::realloc_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.length)
                     throw std::runtime_error("invalid_platform_call");
-                return heap.realloc(engine.memory(), args.rdi, args.rsi);
+                return invoke_registered(args);
             })) return event;
             // A failed resize leaves the original allocation and its extent live.
             if (!call.output || event.exit.state.rax) {
@@ -3716,8 +3712,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (last_allocation != args.rdi || !heap.contains(args.rdi, allocation_size) ||
                      !call.before_free(engine, args.rdi, allocation_size)))
                     throw std::runtime_error("invalid_release_source");
-                heap.free(args.rdi);
-                return args.rax;
+                return invoke_registered(args);
             })) return event;
             if (joined_worker) worker_allocations.erase(call.output);
             scalar_objects.erase(call.output);
@@ -3748,7 +3743,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::allocate:
             if (!run(call.service == Service::operator_new ? services::operator_new_binding : services::malloc_binding, [&](const auto& args) {
                 if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");
-                return call.service == Service::operator_new ? heap.operator_new(args.rdi) : heap.malloc(args.rdi);
+                return invoke_registered(args);
             })) return event;
             if (joined_worker) {
                 if (event.exit.state.rax) worker_allocations.insert(event.exit.state.rax);
@@ -4143,9 +4138,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::thread_id:
-            if (!run(services::thread_id_binding, [&](const auto& args) {
-                return services::current_thread_id(engine.memory(), args.fs);
-            })) return event;
+            if (!run(services::thread_id_binding, invoke_registered)) return event;
             break;
         case Service::scalar_math:
         case Service::float_math:

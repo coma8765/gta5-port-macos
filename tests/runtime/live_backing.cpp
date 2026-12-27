@@ -297,13 +297,59 @@ int main() try {
         b.symbol[12] = 'Q';
         b.required.identifier = b.selected->identity.identifier = b.symbol;
     }
-    if (verify_eager_backing(plan, startup) != plan.bindings[3].target)
+    LinkOptions options;
+    offer_primary(options, Through::first_call, false, false, false);
+    const EagerBacking backing(options);
+    if (verify_eager_backing(plan, startup, backing) != plan.bindings[3].target)
         throw std::runtime_error("wrong relocated malloc GOT");
 
 
+    // Move both data providers and both function traps independently of
+    // the imported slots, keeping the offered identities authoritative.
+    auto moved = plan;
+    PreparedStartup relocated;
+    for (auto& dep : options.native_dependencies)
+        for (auto& e : dep.exports) e.address += 0x20000;
+    for (auto& row : moved.bindings) {
+        row.value = row.selected->address += 0x20000;
+        if (row.type == 7) relocated.targets.emplace(row.value, &row);
+    }
+    if (verify_eager_backing(moved, relocated, EagerBacking(options)) != moved.bindings[3].target)
+        throw std::runtime_error("wrong relocated allocation offer");
+    struct Memory final : ps5::cpu::GuestMemory {
+        using Result = ps5::cpu::CopyResult;
+        std::map<uint64_t, uint64_t> words;
+        Result read(uint64_t at, std::span<uint8_t> out) override {
+            if (!words.contains(at) || out.size() > 8) return Result::unmapped;
+            auto bytes = std::bit_cast<std::array<uint8_t, 8>>(words.at(at));
+            std::copy_n(bytes.begin(), out.size(), out.begin());
+            return Result::ok;
+        }
+        Result write(uint64_t, std::span<const uint8_t>) override { return Result::protected_access; }
+    } memory;
+    for (const auto& row : moved.bindings) {
+        memory.words[row.target] = row.value;
+        memory.words[row.value] = 0;
+    }
+    ps5::services::verify_runtime_objects(memory, moved);
+    auto reject_object = [&] {
+        try { ps5::services::verify_runtime_objects(memory, moved); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "invalid_runtime_object") return;
+            throw;
+        }
+        throw std::logic_error("invalid installed object accepted");
+    };
+    auto& ref = moved.bindings.front();
+    ++memory.words[ref.target];
+    reject_object();
+    memory.words[ref.target] = ref.value;
+    memory.words.erase(ref.value);
+    reject_object();
+
     auto rejects = [&](std::string_view expected) {
         try {
-            verify_eager_backing(plan, startup);
+            verify_eager_backing(plan, startup, backing);
         } catch (const std::runtime_error& error) {
             if (error.what() == expected) return;
             throw;

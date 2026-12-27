@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "services/runtime_object.hpp"
 #include "runtime/generated_startup.hpp"
 #include <algorithm>
 #include <stdexcept>
@@ -75,11 +76,39 @@ inline void verify_atexit_definition(const loader::Module& lib, std::span<const 
         })) throw std::runtime_error("invalid_atexit_definition");
 }
 
-// The compatibility providers are fixed. The importer chooses its own symbol
-// indices, local module/library IDs and relocation addresses. Allow repeated
-// data references but require both halves of each callable GOT/PLT pair.
+// Use the same offers for installing storage and verifying GOT/PLT pairs.
+// A consistent but swapped pair of selected addresses must still fail.
+struct EagerBacking {
+    uint64_t constant, canary, allocate, release;
+
+    explicit EagerBacking(const loader::LinkOptions& options) {
+        using namespace loader;
+        auto lookup = [&](std::string_view module, std::string_view nid, SymbolKind kind) {
+            uint64_t address{};
+            for (const auto& dep : options.native_dependencies) {
+                if (dep.dependency != module || dep.abi != 0x209 || dep.module_bits != 257 ||
+                    dep.library_bits != 1) continue;
+                for (const auto& e : dep.exports) {
+                    if (e.nid != nid || e.kind != kind) continue;
+                    if (address || !e.address || e.address == UINT64_MAX)
+                        throw std::runtime_error("invalid_eager_offer");
+                    address = e.address;
+                }
+            }
+            if (!address) throw std::runtime_error("missing_eager_offer");
+            return address;
+        };
+        constant = lookup("libc.prx", "P330P3dFF68", SymbolKind::data);
+        canary = lookup("libkernel.prx", "f7uOxY9mM1U", SymbolKind::data);
+        allocate = lookup("libc.prx", services::malloc_nid, SymbolKind::function);
+        release = lookup("libc.prx", services::free_nid, SymbolKind::function);
+        if (constant % page || canary % page || constant == canary || allocate == release)
+            throw std::runtime_error("invalid_eager_offer");
+    }
+};
+
 inline uint64_t verify_eager_backing(const loader::Plan& plan, const PreparedStartup& startup,
-                                     bool callable_malloc = false, bool callable_free = false) {
+                                     const EagerBacking& backing) {
     using namespace loader;
     struct Expected {
         std::string_view nid, module;
@@ -90,10 +119,10 @@ inline uint64_t verify_eager_backing(const loader::Plan& plan, const PreparedSta
         uint64_t eager{}, plt{};
     };
     Expected expected[] = {
-        {"P330P3dFF68", "libc.prx", 1, SymbolKind::data, object},
-        {"f7uOxY9mM1U", "libkernel.prx", 6, SymbolKind::data, guard},
-        {services::malloc_nid, "libc.prx", 6, SymbolKind::function, callable_malloc ? allocation_trap : traps + 1},
-        {services::free_nid, "libc.prx", 6, SymbolKind::function, callable_free ? free_trap : traps + 2},
+        {"P330P3dFF68", "libc.prx", 1, SymbolKind::data, backing.constant},
+        {"f7uOxY9mM1U", "libkernel.prx", 6, SymbolKind::data, backing.canary},
+        {services::malloc_nid, "libc.prx", 6, SymbolKind::function, backing.allocate},
+        {services::free_nid, "libc.prx", 6, SymbolKind::function, backing.release},
     };
     const auto& image = plan.modules.at(0);
     std::set<uint64_t> seen;

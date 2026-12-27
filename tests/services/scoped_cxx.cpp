@@ -22,14 +22,19 @@ void reject(std::string_view reason, auto fn) {
 
 struct Memory final : cpu::GuestMemory {
     std::array<uint64_t, 512> words{};
+    uint64_t bias{};
     bool writable = true;
     cpu::CopyResult read(uint64_t addr, std::span<uint8_t> out) override {
+        if (addr < bias) return cpu::CopyResult::unmapped;
+        addr -= bias;
         if (addr > sizeof(words) || out.size() > sizeof(words) - addr) return cpu::CopyResult::unmapped;
         std::memcpy(out.data(), reinterpret_cast<uint8_t*>(words.data()) + addr, out.size());
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t addr, std::span<const uint8_t> in) override {
         if (!writable) return cpu::CopyResult::protected_access;
+        if (addr < bias) return cpu::CopyResult::unmapped;
+        addr -= bias;
         if (addr > sizeof(words) || in.size() > sizeof(words) - addr) return cpu::CopyResult::unmapped;
         std::memcpy(reinterpret_cast<uint8_t*>(words.data()) + addr, in.data(), in.size());
         return cpu::CopyResult::ok;
@@ -108,6 +113,31 @@ int main() {
     reject("scoped_exit_limit", [&] { call("8G2LB+A3rzg", code); });
 
     constexpr auto acquire = "3GPpjQdAMTw", release = "9rAeANT2tyE", abort_guard = "2emaaluWzUw";
+    // Relocate the same BSS fixture and exercise each caller on the
+    // same guest memory. Failed writes must never claim guard ownership.
+    for (uint64_t bias : {0x200000ull, 0x174000000ull}) {
+        Memory moved;
+        moved.bias = bias;
+        const auto slot = bias + 24;
+        auto invoke = [&](auto nid) {
+            return cxx.dispatch(nid, moved, {.fs = 1, .rax = 42, .rdi = slot});
+        };
+        services::StaticGuard pinned;
+        services::ContinuingStaticGuards continuing;
+        moved.writable = false;
+        reject("invalid_scoped_cxx_write", [&] { invoke(acquire); });
+        reject("invalid_scoped_cxx_write", [&] { pinned.acquire(moved, slot); });
+        check(!moved.words[3]);
+        moved.writable = true;
+        check(invoke(acquire) == 1 && moved.words[3] == 0x100);
+        check(invoke(abort_guard) == 42 && !moved.words[3]);
+        check(pinned.acquire(moved, slot) == 1 && moved.words[3] == 0x100);
+        check(!pinned.release(moved, slot) && moved.words[3] == 1);
+        check(!invoke(acquire));
+        check(!continuing.call(moved, slot, true, bias, bias + 32));
+        check(continuing.call(moved, bias, true, bias, bias + 32) == 1);
+        check(!continuing.call(moved, bias, false, bias, bias + 32) && moved.words[0] == 1);
+    }
     memory.words[1] = 0xab0000;
     check(call(acquire, 8) == 1 && memory.words[1] == 0xab0100);
     reject("scoped_guard_busy", [&] { call(acquire, 8); });
@@ -118,8 +148,8 @@ int main() {
     memory.writable = false;
     reject("invalid_scoped_cxx_write", [&] { call(release, 16); });
     memory.writable = true;
-    call(release, 16);
-    call(release, 8);
+    check(call(release, 16) == 42);
+    check(call(release, 8) == 42);
     check(memory.words[1] == 0xab0001 && !call(acquire, 8));
     reject("invalid_scoped_cxx_read", [&] { call(acquire, UINT64_MAX); });
 

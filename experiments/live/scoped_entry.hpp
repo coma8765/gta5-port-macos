@@ -1,6 +1,7 @@
 #pragma once
 
 #include "provider_catalog.hpp"
+#include "services/runtime_object.hpp"
 #include "startup_mapping.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
@@ -203,6 +204,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     auto verified = objects.addresses();
     verified.push_back(guard);
     relocate(engine, plan, startup, verified);
+    services::verify_runtime_objects(engine.memory(), plan);
     // Multiple slots may share one trap. Keep the exact CRT slot for the
     // first-call check even when another alias appears later in the plan.
     startup.targets.at(init->value) = &*init;
