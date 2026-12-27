@@ -26,7 +26,35 @@ static void rejects(std::string_view expected, F operation) {
     throw std::runtime_error("unexpected native startup acceptance");
 }
 
-static void service_return(const std::vector<uint8_t>& bytes, bool shifted) {
+static void malformed_entries(loader::Plan plan, const std::vector<uint8_t>& bytes) {
+    constexpr size_t start = 0x1000, calls = start + 48;
+    auto bad = bytes;
+    bad[start + 1] = 0x56; // Saved r14 instead of r12.
+    rejects("native_entry_unverified", [&] { verify_native_process(plan, bad); });
+    bad = bytes;
+    bad[start + 14] = 0x2f; // argc overwrites argv in r13d.
+    rejects("native_entry_unverified", [&] { verify_native_process(plan, bad); });
+    bad = bytes;
+    bad[calls - 1] = 0x50; // Extra push misaligns the first CALL.
+    rejects("native_entry_unverified", [&] { verify_native_process(plan, bad); });
+
+    auto truncated = plan;
+    for (auto& segment : truncated.modules.front().module.segments)
+        if (segment.offset == 0x1000) segment.filesz = calls + 29 - segment.offset;
+    rejects("native_entry_unverified", [&] { verify_native_process(truncated, bytes); });
+    auto unsupported = plan;
+    unsupported.modules.front().module.abi++;
+    rejects("native_abi_unverified", [&] { verify_native_process(unsupported, bytes); });
+    auto mismatch = plan;
+    mismatch.bindings.front().symbol_index++;
+    rejects("native_slot_unverified", [&] { verify_native_process(mismatch, bytes); });
+    plan.bindings.front().target += 8;
+    rejects("native_slot_unverified", [&] { verify_native_process(plan, bytes); });
+    plan.bindings.clear();
+    rejects("incomplete_bindings", [&] { verify_native_process(plan, bytes); });
+}
+
+static void service_return(const std::vector<uint8_t>& bytes, std::string_view base) {
     constexpr uint64_t service = 0x70001000, callbacks = 0x70000000;
     loader::LinkOptions options;
     options.native_dependencies.push_back({"libc.prx", "libc", "libc", 0x101, 1, 0x209,
@@ -43,7 +71,14 @@ static void service_return(const std::vector<uint8_t>& bytes, bool shifted) {
     const auto process = verify_native_process(plan, bytes);
     const auto prefix = process.environment;
     const auto& image = plan.modules.front();
-    require(image.module.entry == (shifted ? 0x9020 : 0x2000) &&
+    const bool shifted = base == "0x9000", frameless = base == "0x5000";
+    require(process.frame_bytes == (frameless ? 24 : 40), "wrong CRT stack depth");
+    if (frameless) {
+        require(prefix.resume_pc == process.entry_pc + 53 && process.init_return == process.entry_pc + 78,
+                "wrong frameless CRT call sites");
+        malformed_entries(plan, bytes);
+    }
+    require(image.module.entry == (shifted ? 0x9020 : frameless ? 0x5000 : 0x2000) &&
             plan.bindings.size() == (shifted ? 3 : 2), "unexpected native probe layout");
 
     auto engine = cpu::unicorn();
@@ -72,8 +107,8 @@ static void service_return(const std::vector<uint8_t>& bytes, bool shifted) {
     // check_marker requires zero before the guest CALL to begin. The guest
     // then loads the incremented sentinel before the final five-byte CALL.
     require(result.init_env_returned && result.reason == "unresolved_call" &&
-            result.target == "8G2LB+A3rzg#D#E" && result.return_pc == startup.entry.rip + 61 &&
-            result.exit.state.rax == 1 && result.exit.state.rsp == startup.entry.rsp - 48,
+            result.target == "8G2LB+A3rzg#D#E" && result.return_pc == startup.entry.rip + (frameless ? 89 : 61) &&
+            result.exit.state.rax == 1 && result.exit.state.rsp == startup.entry.rsp - (frameless ? 32 : 48),
             "native service did not return through guest-owned initialization");
 }
 
@@ -82,7 +117,7 @@ int main(int argc, char** argv) try {
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
     if (argc == 3) {
-        service_return(bytes, std::string_view(argv[2]) == "0x9000");
+        service_return(bytes, argv[2]);
         return 0;
     }
     auto plan = loader::plan("eboot.bin", [&](auto) { return bytes; });

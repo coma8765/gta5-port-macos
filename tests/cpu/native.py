@@ -217,6 +217,7 @@ def shader_mapping(site, index, label, output, source, size):
 
 def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False,
                 pad=False, return_probe=None, *, stubs=None):
+    frameless = return_probe == 0x5000
     flags = []
     if libc or return_probe:
         deps = ("libc.prx", "libc", "spare")
@@ -251,6 +252,16 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             .p2align 5
         .endif
         _start:
+        .if {int(frameless)}
+            push %r12
+            push %rbx
+            push %r13
+            lea 8(%rdi), %r13
+            mov %rsi, %rbx
+            mov (%rdi), %r12d
+            .byte 0x66, 0x90
+            .fill 31, 1, 0x90
+        .else
             push %rbp
             mov %rsp, %rbp
             push %r15
@@ -260,6 +271,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov (%rdi), %r14d
             mov %rsi, %rbx
             lea 8(%rdi), %r15
+        .endif
             call {"FirstImportXXXX" if libc or return_probe else "probe"}@PLT
             mov %rbx, %rdi
             call {"ExitHandlerXXXX@PLT" if libc else "check_callback"}
@@ -303,9 +315,9 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
         check_callback:
             cmp $0x70000001, %rdi
             jne fail
-            cmp $2, %r14d
+            cmp $2, {"%r12d" if frameless else "%r14d"}
             jne fail
-            mov (%r15), %rax
+            mov ({"%r13" if frameless else "%r15"}), %rax
             cmpb $'a', (%rax)
             jne fail
             mov %fs:0, %rax
@@ -1850,7 +1862,7 @@ if __name__ == "__main__":
 
         libc = sys.argv[3:] == ["--libc"]
         status = run(libc=libc)
-        for text in (0x2000, 0x9000):
+        for text in (0x2000, 0x5000, 0x9000):
             if status == 0 and not libc:
                 status = run(hex(text), return_probe=text)
         if status == 0 and libc:
