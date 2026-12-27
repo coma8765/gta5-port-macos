@@ -7,13 +7,13 @@ cmake --build build -j 8 --target ps5_live ps5_inventory_probe content_split_tes
 ctest --test-dir build -R '^(content.split|loader_plan|runtime.scoped_(archive|entry|validation_live|fex|providers)|services.(native_objects|fallback_files|scoped_apr))$' --output-on-failure
 ```
 
-The generated archive guest opens a file, requests four bytes at offset 37, and returns the loaded word and byte count as arguments to an intentional terminal call. Tests change the payload and check EOF on both backends. The optional sample run stages only the first 128 bytes of appdata0.rpf in a temporary directory. That test still runs generated guest code.
+The generated archive guest opens a file, requests four bytes at offset 37, and returns the loaded word and byte count as arguments to an intentional terminal call. Tests change the payload and check EOF on both backends. The optional sample run stages only the first 128 bytes of a supplied file in a temporary directory. That test still runs generated guest code.
 
 ```sh
 build/content_split_test "$GAME"
-python3 tests/runtime/scoped_archive.py build/ps5_live build/scoped_validation_fixture "$GAME"
+python3 tests/runtime/scoped_archive.py build/ps5_live build/scoped_validation_fixture "$GAME/app0/appdata0.rpf"
 build/ps5_inventory_probe --startup "$GAME"
-python3 tools/scoped_first_read.py build "$GAME"
+PS5_VERIFY_ARCHIVE_SUFFIX=.rpf python3 tools/scoped_first_read.py build "$GAME"
 ```
 
 The final command runs the actual executable once on Unicorn and twice on checked FEXCore. It requires native instruction retirement and matching first verified archive ranges. It exits with status 1 if no verified read occurs. The private game check is separate from CTest. Keep logs private.
@@ -21,10 +21,10 @@ The final command runs the actual executable once on Unicorn and twice on checke
 For one diagnostic run use the command below. Scoped FEX requires fresh execution. Checkpoint operations still require Unicorn. FEX supports [data unmapping](fex-memory.md).
 
 ```sh
-PS5_VERIFY_ARCHIVE_READ=1 build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtime
+PS5_VERIFY_ARCHIVE_READ=1 PS5_VERIFY_ARCHIVE_SUFFIX=.rpf build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtime
 ```
 
-The opt-in check compares guest memory with nonempty .rpf data copied by kernel read/pread, buffered stdio or APR. It excludes EOF padding and loader reads. A readback failure is diagnostic and does not change the service result. Matching offsets and lengths alone cannot identify the file. No graphics or playability claim follows from the check.
+Set `PS5_VERIFY_ARCHIVE_READ=1` to compare guest memory with nonempty data copied by kernel read/pread, buffered stdio or APR. The helper script enables this check automatically. The optional `PS5_VERIFY_ARCHIVE_SUFFIX` filters guest paths by a literal, case-sensitive suffix. An empty or unset suffix accepts any file. The first successful match ends verification for that thread. It excludes EOF padding and loader reads. A readback failure is diagnostic and does not change the service result. Matching offsets and lengths alone cannot identify the file. No graphics or playability claim follows from the check.
 
 ## Private diagnostics
 

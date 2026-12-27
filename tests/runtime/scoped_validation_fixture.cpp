@@ -128,7 +128,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         return elf;
     }
     if (archive) {
-        constexpr char path[] = "/app0/appdata0.rpf";
+        constexpr char path[] = "/app0/test.pack";
         std::memcpy(elf.bytes.data() + 0x4200, path, sizeof(path));
         emit({0x48, 0x8d, 0x3d}); displacement(0x4200); // rdi = path
         emit({0x31, 0xf6, 0x31, 0xd2});

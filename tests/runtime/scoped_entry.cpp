@@ -139,7 +139,9 @@ constexpr uint64_t bias = 0x800000, data = 0x4000, entry = 0x1100, hle = traps +
 struct Application {
     Elf elf{0xfe10};
     loader::Plan plan;
-    Application(const services::NativeObjects& objects, std::string_view defaults_nid = {}) {
+    uint64_t init_return{}, next_return{};
+    Application(const services::NativeObjects& objects, std::string_view defaults_nid = {},
+                bool alternate = false, bool indirect = false) {
         using namespace loader;
         elf.put(24, entry);
         elf.segment(1, 1, 0x1000, 4096, 4096);
@@ -149,18 +151,34 @@ struct Application {
         auto emit = [&](unsigned offset, std::initializer_list<uint8_t> code) {
             std::copy(code.begin(), code.end(), elf.bytes.begin() + entry + offset);
         };
-        emit(0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50,
-                 0x44, 0x8b, 0x37, 0x48, 0x89, 0xf3, 0x4c, 0x8d, 0x7f, 8});
-        emit(25, {0x48, 0x89, 0xdf});
-        emit(33, {0x48, 0x8b, 0x3d});
+        if (alternate)
+            emit(0, {0x55, 0x48, 0x8b, 0xec, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50,
+                     0x44, 0x8b, 0x37, 0x48, 0x8b, 0xde, 0x4c, 0x8d, 0xbf, 8, 0, 0, 0});
+        else
+            emit(0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50,
+                     0x44, 0x8b, 0x37, 0x48, 0x89, 0xf3, 0x4c, 0x8d, 0x7f, 8});
+        const unsigned first = alternate ? 23 : 20;
+        const auto resume = first + (indirect ? 6 : 5);
+        init_return = bias + entry + resume;
+        next_return = init_return + 8;
         auto call = [&](unsigned offset, int target) {
             emit(offset, {0xe8});
             elf.put(entry + offset + 1, int32_t(target - int(entry + offset + 5)));
         };
-        call(20, 0x1300);
-        call(28, 0x1310);
-        call(40, 0x1310);
-        call(45, 0x1200);
+        if (indirect) {
+            emit(first, {0xff, 0x15});
+            elf.put(entry + first + 2, int32_t(data + 16 - entry - resume));
+        } else call(first, 0x1300);
+        if (alternate) {
+            emit(resume, {0x48, 0x8b, 0xfb});
+            emit(resume + 8, {0x48, 0x8d, 0x3d});
+        } else {
+            emit(resume, {0x48, 0x89, 0xdf});
+            emit(resume + 8, {0x48, 0x8b, 0x3d});
+        }
+        call(resume + 3, 0x1310);
+        call(resume + 15, 0x1310);
+        call(resume + 20, 0x1200);
         // Each PLT entry jumps through its own relocated slot. Neither the
         // service PC nor the deferred stop address is embedded in guest text.
         auto plt = [&](int pc, int slot) {
@@ -387,6 +405,8 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
     const auto& init = app.plan.bindings[1];
     const auto& deferred = app.plan.bindings[3];
     const auto lazy = read(deferred.target);
+    check(startup.init_env && startup.init_env->trap_pc == init.value &&
+          startup.init_env->return_pc == app.init_return, "wrong verified CRT call");
     check(startup.targets.at(init.value) == &init && init.symbol.starts_with("bzQExy189ZI#") &&
           startup.targets.at(lazy) == &deferred && deferred.deferred, "wrong PLT identities");
     const std::array<runtime::Trap, 2> allowed{{{init.value, init.value + 1}, {lazy, lazy + 1}}};
@@ -398,20 +418,20 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
     check(before.thread == thread && before.exit.reason == cpu::Reason::service &&
           before.exit.trap_pc == init.value && frame.rip == init.value + 1 &&
           frame.rsp == r.rsp - 48 && frame.fs == r.fs && frame.rdi == r.rdi && frame.rsi == r.rsi &&
-          services::init_env(mem, frame, init.target, r.rip + 25), "wrong init_env boundary");
+          services::init_env(mem, frame, init.target, startup.init_env->return_pc), "wrong init_env boundary");
 
     // Simulate only the handler result. The engine must execute the actual
     // RET, then the guest must forward the saved exit callback to the next PLT.
     constexpr uint64_t result = 0x1234;
     engine.set_rax(thread, result);
-    const auto resumed = session.dispatch({}, r.rip + 25);
+    const auto resumed = session.dispatch({}, startup.init_env->return_pc);
     check(resumed.thread == thread && resumed.exit.reason == cpu::Reason::stopped &&
-          resumed.exit.state.rip == r.rip + 25 && resumed.exit.state.rsp == frame.rsp + 8 &&
+          resumed.exit.state.rip == startup.init_env->return_pc && resumed.exit.state.rsp == frame.rsp + 8 &&
           resumed.exit.state.rax == result && resumed.exit.state.fs == r.fs, "guest RET failed");
     const auto stop = session.dispatch(allowed);
     check(stop.thread == thread && stop.exit.reason == cpu::Reason::service &&
           stop.exit.trap_pc == lazy && stop.exit.state.rip == lazy + 1 &&
-          stop.exit.state.rsp == frame.rsp && read(stop.exit.state.rsp) == r.rip + 33 &&
+          stop.exit.state.rsp == frame.rsp && read(stop.exit.state.rsp) == app.next_return &&
           stop.exit.state.rax == result && stop.exit.state.rdi == r.rsi && stop.exit.state.fs == r.fs,
           "wrong deferred import boundary");
     return std::array{registers(frame), registers(resumed.exit.state), registers(stop.exit.state)};
@@ -491,6 +511,19 @@ int main() try {
                       "AGC defaults guard mapped");
         }
     }
+    for (auto [alternate, indirect] : {std::pair{true,false}, std::pair{false,true}, std::pair{true,true}}) {
+        Application variant(objects, {}, alternate, indirect);
+        if (indirect) {
+            // A non-PLT GOT slot can be bound eagerly.
+            variant.plan.bindings[1].type = 6;
+            auto& relocation = variant.plan.modules.front().module.relocations[1];
+            relocation.type = 6;
+            relocation.plt = false;
+        }
+        auto guest = cpu::unicorn();
+        const auto prepared = prepare_scoped_entry(*guest, variant.plan, variant.elf.bytes, objects);
+        run_entry(*guest, variant, prepared);
+    }
     Application app(objects);
     auto reject = [&](auto mutate, std::string_view reason) {
         auto bad = app;
@@ -507,6 +540,12 @@ int main() try {
         throw std::runtime_error("unsafe preparation accepted");
     };
     reject([](auto& a) { a.elf.bytes[24]++; }, "scoped_image_mismatch");
+    reject([](auto& a) { a.elf.bytes[entry + 19] = 16; }, "native_entry_unverified");
+    reject([](auto& a) { a.elf.bytes[entry + 20] = 0xe9; }, "native_entry_unverified");
+    reject([](auto& a) { a.elf.bytes[0x1301] = 0x15; }, "native_plt_unverified");
+    reject([](auto& a) { a.elf.put(0x1302, int32_t(data + 32 - 0x1306)); }, "invalid_scoped_init_env");
+    reject([](auto& a) { a.elf.put(entry + 21, int32_t(0x1200 - entry - 25)); }, "duplicate_initializer");
+    reject([](auto& a) { a.elf.put(entry + 21, INT32_MIN); }, "native_text_unverified");
     reject([](auto& a) { a.elf.bytes[entry + 45] = 0; }, "native_entry_unverified");
     reject([](auto& a) { a.plan.modules[0].module.init = 0x1210; }, "native_init_owner_unverified");
     reject([](auto& a) { a.plan.modules[0].module.tls->align = 3; }, "invalid_scoped_tls");
