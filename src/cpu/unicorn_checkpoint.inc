@@ -42,7 +42,8 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
         ar(m.start, end, m.flags, m.gpu);
         if (m.start < previous || end <= m.start || end - m.start > budget ||
             m.start % 4096 || (end % 4096 && end != tail) || m.flags > 7 ||
-            m.gpu > CheckedMemory::gpu_read_only || (m.gpu == CheckedMemory::gpu_read_only && m.flags != 6))
+            m.gpu > CheckedMemory::gpu_only || (m.gpu == CheckedMemory::gpu_read_only && m.flags != 6) ||
+            (m.gpu == CheckedMemory::gpu_only && m.flags != 0))
             throw std::runtime_error("checkpoint_mapping_range");
         previous = end;
         budget -= end - m.start;
@@ -76,13 +77,17 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             size_t j = i + 1;
             while (j < ranges.size() && ranges[j].mapping.start == ranges[j - 1].end &&
                    ranges[j].mapping.flags == m.flags &&
+                   (ranges[j].mapping.gpu == CheckedMemory::gpu_only) == (m.gpu == CheckedMemory::gpu_only) &&
                    (first == layout.end() || ranges[j].end <= first->second.start)) ++j;
-            map(m.start, ranges[j - 1].end - m.start, m.flags);
+            // Restore GPU-only pages as fresh data before revoking R/W.
+            // Existing guard pages must never qualify for protect_pages.
+            const auto flags = m.gpu == CheckedMemory::gpu_only ? 6u : m.flags;
+            map(m.start, ranges[j - 1].end - m.start, flags);
             if (j > i + 1) {
                 layout.erase(ranges[j - 1].end);
                 for (auto k = i; k < j; ++k) {
                     const auto& [part, stop] = ranges[k];
-                    checked.record(part.start, stop - part.start, part.flags);
+                    checked.record(part.start, stop - part.start, flags);
                 }
             }
             i = j;

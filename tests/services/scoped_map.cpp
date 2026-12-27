@@ -1,6 +1,7 @@
 #include "cpu/prt_detach.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_query.hpp"
+#include "services/scoped_system_extra.hpp"
 #include "services/batch1.hpp"
 #include "services/batch4.hpp"
 #include "scoped_video.hpp"
@@ -313,6 +314,73 @@ void sparse_release_limits(cpu::Engine& engine, bool large, bool whole = false) 
     check(memory.read(first, restored) == cpu::CopyResult::unmapped);
 }
 
+void gpu_only(cpu::Engine& engine) {
+    using namespace services;
+    constexpr auto page = ScopedDirect::page, size = 4*page, base = ScopedVm::base;
+    constexpr uint64_t slot = 0x100000, stack = slot+128;
+    constexpr uint32_t invalid = 0x80020016, exhausted = 0x8002000c, fault = 0x8002000e;
+    engine.map(slot, page, 6);
+    engine.map(slot+page, page, 4);
+    auto& memory = engine.memory();
+    ScopedVm vm;
+    ScopedMap mappings;
+    ScopedDirect direct;
+    ScopedSystemExtra extra;
+    auto put = [&](uint64_t at, uint64_t word) {
+        engine.write(at, std::bit_cast<std::array<uint8_t,8>>(word));
+    };
+    put(slot,base);
+    check(!vm.reserve(memory,slot,2*size,0x10,size));
+    check(!direct.dispatch(scoped_direct_nids[1],memory,{.rdi=2*size,.rdx=3,.rcx=slot}));
+    auto map = [&](const cpu::Registers& r) {
+        return mappings.map(engine,r,[&](auto a,auto n) { return vm.contains(a,n); },
+                                    [&](auto a,auto n) { return direct.contains(a,n); });
+    };
+    // MapDirectMemory2 takes alignment from the guest stack. The physical
+    // allocation supplies the memory type even when this call names another.
+    auto map2 = [&](uint64_t target, uint64_t physical, uint64_t alignment, bool readonly=false) {
+        const uint64_t output = readonly ? slot+page : slot;
+        put(output,target);
+        put(stack+8,alignment);
+        cpu::Registers args{.rsp=stack,.rdi=output,.rsi=size,.rdx=12,.rcx=0x30,.r8=0x10,.r9=physical};
+        auto unused = [](auto...) -> uint32_t { throw std::runtime_error("unexpected_map_callback"); };
+        const auto status = extra.dispatch(system_extra_nids[7],memory,args,unused,unused,map);
+        uint64_t result{};
+        check(scoped_io::get(memory,output,result) && result==target);
+        return status;
+    };
+    check(map2(base,size,3*page)==invalid && map2(base+page,size,size)==invalid);
+    check(map2(base,size+1,size)==invalid && map2(base,2*size,size)==exhausted);
+    check(map2(base+2*size,size,size)==exhausted && map2(base,size,size,true)==fault);
+    check(!mappings.mapped_bytes() && direct.contains(0,2*size) && !engine.gpu_readable(base,size));
+    check(!map2(base,size,size));
+    check(map2(base,0,size)==exhausted && map2(base+size,size,size)==exhausted);
+    check(mappings.mapped_bytes()==size && !mappings.overlaps_physical(0,size) &&
+          !mappings.overlaps_virtual(base+size,size) && !engine.gpu_writable(base+size-1,2));
+    using Info = std::array<uint64_t,9>;
+    Info info{};
+    check(!scoped_virtual_query(memory,{.rdi=base+size-1,.rdx=slot,.rcx=sizeof(info)},vm,mappings,direct));
+    check(scoped_io::get(memory,slot,info) && info==Info{base,base+size,size,(3ull<<32)|0x30,0x12});
+    put(slot,base+size);
+    check(!map({.rdi=slot,.rsi=size,.rdx=0x30,.rcx=0x400010}));
+    for (auto at : {base,base+size}) {
+        check(mappings.owns_virtual(at,size) && engine.gpu_readable(at,size) && engine.gpu_writable(at,size));
+        std::array<uint8_t,1> byte{0};
+        engine.write(at,std::array<uint8_t,1>{0xa5});
+        check(memory.read(at,byte)==cpu::CopyResult::protected_access && !byte[0]);
+        check(memory.write(at,byte)==cpu::CopyResult::protected_access);
+        check(memory.fill(at,0,size)==cpu::CopyResult::protected_access);
+        engine.read(at,byte);
+        check(byte[0]==0xa5);
+    }
+    check(!mappings.release_direct(engine,direct,size,size));
+    check(!engine.gpu_readable(base,1) && !engine.gpu_writable(base,1) && !direct.contains(size,size) &&
+          vm.contains(base,2*size) && mappings.mapped_bytes()==size && engine.gpu_writable(base+size,size));
+    auto thread = engine.create({.rip=base+size});
+    auto result = engine.run(thread,4,std::chrono::steady_clock::now()+std::chrono::seconds(2));
+    check(result.reason==cpu::Reason::fault && result.detail=="execute_protected");
+}
+
 void memory_types(cpu::Engine& engine) {
     using namespace services;
     constexpr auto page = ScopedDirect::page, base = ScopedVm::base, mid = base + page;
@@ -383,6 +451,8 @@ void memory_types(cpu::Engine& engine) {
 }
 
 int main() try {
+    gpu_only(*cpu::unicorn());
+    if (cpu::fexcore_primary_available()) gpu_only(*cpu::fexcore());
     whole_prt_release(*cpu::unicorn(), false);
     if (cpu::fexcore_primary_available()) whole_prt_release(*cpu::fexcore(), true);
     for (bool large : {false, true}) {
@@ -419,7 +489,7 @@ int main() try {
     check(map(base, bad) == fault);
     bad.rdi = UINT64_MAX - 3;
     check(mapper.map(*engine, bad, owns, allocated) == fault);
-    for (auto prot : {0, 4, 7, 0x30, 0x12, 0x36, 0x132, 0xc6, 0xff}) {
+    for (auto prot : {0, 4, 7, 0x34, 0x12, 0x36, 0x132, 0xc6, 0xff}) {
         bad = regs;
         bad.rdx = prot;
         check(map(base, bad) == invalid);

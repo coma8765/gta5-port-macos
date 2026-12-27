@@ -134,6 +134,11 @@ struct Engine {
     virtual void set_prt_ranges(std::span<const PrtRange>) {
         throw std::runtime_error("unsupported_prt");
     }
+    // Paused owner only. Give the GPU RW access while denying all guest
+    // CPU accesses. Privileged Engine::read/write still reach the backing.
+    virtual void protect_gpu_only(uint64_t, uint64_t) {
+        throw std::runtime_error("unsupported_data_protection");
+    }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
 // Neither creates another logical guest thread.

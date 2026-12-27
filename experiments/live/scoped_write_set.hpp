@@ -93,6 +93,32 @@ class ScopedWriteSet {
             throw std::runtime_error("invalid_scoped_write_target");
     }
 
+    // Only an explicitly GPU-only, fully owned target may use synchronized
+    // device access. Never retry a denied ordinary store as a privileged one.
+    bool device_target(uint64_t address, size_t n) const {
+        if (!address || !n || address > UINT64_MAX - n) return false;
+        for (const auto& m : mappings.query_mappings()) {
+            if (m.protection == 0x30 && address >= m.address && n <= m.size &&
+                address - m.address <= m.size - n)
+                return engine.gpu_readable(address, n) && engine.gpu_writable(address, n);
+        }
+        return false;
+    }
+    bool read_target(uint64_t address, std::span<uint8_t> bytes) const {
+        const auto result = engine.memory().read(address, bytes);
+        if (result == cpu::CopyResult::ok) return true;
+        if (result != cpu::CopyResult::protected_access || !device_target(address, bytes.size())) return false;
+        engine.read(address, bytes);
+        return true;
+    }
+    bool write_target(uint64_t address, std::span<const uint8_t> bytes) const {
+        const auto result = engine.memory().write(address, bytes);
+        if (result == cpu::CopyResult::ok) return true;
+        if (result != cpu::CopyResult::protected_access || !device_target(address, bytes.size())) return false;
+        engine.write(address, bytes);
+        return true;
+    }
+
     // Only a real packet boundary authorizes the fixed scratch NOP. A NOP
     // tag embedded in another packet's payload must not grant write access.
     void check_scratch(size_t offset, uint64_t address) {
@@ -166,7 +192,7 @@ class ScopedWriteSet {
             original.resize(off + n);
             before = std::span(original).subspan(off, n);
         }
-        if (!before.empty() && engine.memory().read(address, before) != cpu::CopyResult::ok)
+        if (!before.empty() && !read_target(address, before))
             throw std::runtime_error("unreadable_scoped_write_target");
         if (!transfer) pending.insert(pending.end(), data.begin(), data.end());
         writes.push_back({address, off, n, transfer != nullptr});
@@ -243,7 +269,7 @@ public:
                 if (overlaps(address, data.size(), w.address, w.size))
                     throw std::runtime_error("partial_scoped_write_overlap");
         } else protect_draw_input(address, data.size());
-        if (engine.memory().read(address, data) != cpu::CopyResult::ok)
+        if (!read_target(address, data))
             throw std::runtime_error("unreadable_scoped_wave_range");
     }
 
@@ -288,7 +314,7 @@ public:
         for (size_t off = 0; off < bytes; off += tile) {
             if (off) begin();
             check_target(address + off, tile);
-            if (engine.memory().read(address + off, data) != cpu::CopyResult::ok)
+            if (!read_target(address + off, data))
                 throw std::runtime_error("unreadable_scoped_write_target");
             for (size_t i = 0; i < tile; i += stride)
                 std::memcpy(data.data() + i, value.data(), value.size());
@@ -330,7 +356,7 @@ public:
         if (zero && *zero) result = zero_surface(n);
         else {
             data = std::make_unique_for_overwrite<uint8_t[]>(n);
-            if (engine.memory().read(address, {data.get(), n}) != cpu::CopyResult::ok)
+            if (!read_target(address, {data.get(), n}))
                 throw std::runtime_error("unreadable_scoped_write_target");
             result = {data.get(), n};
         }
@@ -416,7 +442,7 @@ public:
             live.resize(w.owned ? std::min<size_t>(w.size, 1u << 20) : w.size);
             for (size_t at = 0; at < w.size; at += live.size()) {
                 auto part = std::span(live).first(std::min(live.size(), w.size - at));
-                if (memory.read(w.address + at, part) != cpu::CopyResult::ok ||
+                if (!read_target(w.address + at, part) ||
                     std::memcmp(part.data(), before.data() + at, part.size()))
                     throw std::runtime_error("stale_scoped_write_target");
             }
@@ -426,7 +452,7 @@ public:
             for (const auto& w : writes) {
                 ++attempted;
                 if (unchanged(w)) continue;
-                if (memory.write(w.address, output(w)) != cpu::CopyResult::ok)
+                if (!write_target(w.address, output(w)))
                     throw std::runtime_error("scoped_write_failed");
             }
         } catch (...) {
@@ -435,7 +461,7 @@ public:
                 const auto& w = writes[--attempted];
                 if (unchanged(w)) continue;
                 try {
-                    if (memory.write(w.address, snapshot(w)) != cpu::CopyResult::ok)
+                    if (!write_target(w.address, snapshot(w)))
                         restored = false;
                 } catch (...) { restored = false; }
             }

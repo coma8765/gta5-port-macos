@@ -152,6 +152,9 @@ public:
     // Paused owner only. Stage fragments before calling the backing consumer.
     // The consumer must remove its own references before returning.
     void unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach);
+    // Internal protection tag, never an ELF map permission. No R/W/X
+    // bits, but unlike a guard page this data remains mutable by its owner.
+    static constexpr unsigned gpu_only = 8;
     void protect(uint64_t address, uint64_t size, unsigned elf);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
     void release_gpu_pages() {
