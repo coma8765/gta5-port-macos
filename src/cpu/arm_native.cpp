@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ps5::cpu::arm_native {
 struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
@@ -212,6 +213,20 @@ struct Machine {
         return p;
     }
     bool read(auto addr, unsigned size, uint64_t& value) const {
+#ifdef PS5_ARM_SCALAR_HITS
+        // Only ordinary dynamic addresses. Fixed reads and proved operands
+        // have different permission proofs and keep their original paths.
+        if constexpr (std::is_integral_v<decltype(addr)>) {
+            FexMemory::Window& window = windows.select(addr);
+            switch (size) {
+            case 1: return window.read_scalar<1>(memory, addr, value);
+            case 2: return window.read_scalar<2>(memory, addr, value);
+            case 4: return window.read_scalar<4>(memory, addr, value);
+            case 8: return window.read_scalar<8>(memory, addr, value);
+            default: if (size > sizeof(value)) return false;
+            }
+        }
+#endif
         auto* p = ram<false>(addr, size);
         if (!p) return false;
         value = 0;

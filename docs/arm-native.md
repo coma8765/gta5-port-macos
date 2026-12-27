@@ -642,6 +642,24 @@ required. The threshold counts describe this diagnostic only. Per-dispatch
 and per-handler clock reads and logging affect the result. Repeat performance
 measurements with the option off.
 
+### Direct scalar reads on checked window hits
+
+Configure a native build with `-DPS5_ARM_SCALAR_HITS=ON` to test this
+default-off experiment. For ordinary 1, 2, 4 and 8 byte reads, the engine
+consumes the value immediately after the existing window check succeeds.
+The miss helper performs the original checked refill and returns the value
+and success together. A refused read leaves its destination unchanged.
+The window lifetime, poll locations, fixed reads, proved operands and
+stores are unchanged. Frequent refills may cost more due to the extra call.
+Use ordinary windows with memory counters and window replay disabled.
+
+With `PS5_ARM_NATIVE_FIXTURE=ON`, build `native_scalar_hits_test` and
+`native_graph_test` and run `ctest -R '^cpu\.native_(scalar_hits|graph)$'`.
+The graph comparison keeps the ordinary dispatcher on the original read
+path. The scalar fixture compares against both the ordinary window and a
+separate checked translation across permission changes, GPU fences,
+remaps and failed operands.
+
 ### Sampled non-stack window replay
 
 Use a separate Release evaluation directory with the usual checked FEX and

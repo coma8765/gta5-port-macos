@@ -2,6 +2,7 @@
 
 #include "ps5/cpu.hpp"
 #include <array>
+#include <cstring>
 #include <map>
 #include <vector>
 
@@ -101,7 +102,35 @@ public:
 #ifdef PS5_ARM_WINDOW_REPLAY
         friend class arm_native::WindowReplay;
 #endif
+        // Return in registers. Passing the output by reference across a
+        // refill can force a stack slot on every successful inline read.
+        struct Scalar { uint64_t value; bool ok; };
+        template<unsigned Width>
+        [[gnu::noinline, gnu::cold]] Scalar scalar_miss(FexMemory& memory, uint64_t address) {
+            const auto* p = refill(memory, address, Width, false);
+            if (!p) return {};
+            uint64_t value = 0;
+            std::memcpy(&value, p, Width);
+            return {value, true};
+        }
     public:
+        // Consume the grant immediately so the hit path need not join
+        // the nullable refill result and check it again before loading.
+        template<unsigned Width>
+        [[nodiscard, gnu::always_inline]] bool read_scalar(FexMemory& memory, uint64_t address,
+                                                         uint64_t& out) {
+            static_assert(Width == 1 || Width == 2 || Width == 4 || Width == 8);
+            if (const auto* p = hit<false>(memory, address, Width)) {
+                uint64_t value = 0;
+                std::memcpy(&value, p, Width);
+                out = value;
+                return true;
+            }
+            const auto result = scalar_miss<Width>(memory, address);
+            if (!result.ok) return false;
+            out = result.value;
+            return true;
+        }
         // Borrow a previously checked writable range only until the
         // current engine dispatch returns. All permission changes, GPU
         // fences and rollbacks run at paused-engine boundaries.
