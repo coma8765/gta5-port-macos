@@ -1,4 +1,5 @@
 #pragma once
+#include "cpu_launch.hpp"
 #include "services/guest_clock.hpp"
 #include <atomic>
 #include <charconv>
@@ -12,7 +13,8 @@ struct Checkpoints {
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
-    bool extended_mappings{}, validate_runtime{}, fexcore{}, large_mappings{};
+    bool extended_mappings{}, validate_runtime{}, large_mappings{};
+    CpuRequest request{CpuRequest::automatic};
 
     static constexpr uint64_t max_seconds = 1800;
     uint64_t seconds = 360;
@@ -20,13 +22,13 @@ struct Checkpoints {
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
-        bool selected = false, timeout_set = false, divisor_set = false;
+        bool timeout_set = false, divisor_set = false;
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
-            if (flag == "--experimental-fexcore" || flag == "--unicorn") {
-                if (selected) return false;
-                selected = true;
-                fexcore = flag == "--experimental-fexcore";
+            if (auto cpu = cpu_selector(flag)) {
+                if (request != CpuRequest::automatic)
+                    throw std::invalid_argument("multiple_cpu_selectors");
+                request = *cpu;
                 continue;
             }
             if (flag == "--validate-runtime" && !validate_runtime) { validate_runtime = true; continue; }
@@ -73,9 +75,9 @@ struct Checkpoints {
         // Neither archive size profile covers the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Checkpoints assume Unicorn with deadlines relative to the unscaled host clock.
-        if (enabled() && (fexcore || guest_clock_divisor != 1)) return false;
+        if (enabled() && guest_clock_divisor != 1) return false;
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
-int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&);
+int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, Backend);
 }

@@ -1460,7 +1460,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 }
 
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options) {
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options, Backend backend) {
     Progress progress;
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
@@ -1519,8 +1519,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
                 hash.scalar(bool(b.selected));
             }
         }
-        engine = options.fexcore ? cpu::fexcore() : cpu::unicorn();
-        if (!options.fexcore) std::cerr << "CPU_BACKEND unicorn\n";
+        engine = make_engine(backend);
+        if (backend != Backend::fex) std::cerr << "CPU_BACKEND unicorn\n";
         cpu::enable_scoped_vdivss(*engine);
         const auto startup = prepare_scoped_entry(*engine, plan, *image, objects);
         services::ScopedProcess process;
@@ -1559,7 +1559,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
         engine.reset();
-        return run_scoped_live(source, interrupted, retry);
+        return run_scoped_live(source, interrupted, retry, backend);
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;

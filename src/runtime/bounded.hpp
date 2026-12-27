@@ -2,6 +2,7 @@
 #include "runtime/post_join.hpp"
 
 #include "ps5/cpu.hpp"
+#include "runtime/cpu_backend.hpp"
 #include "runtime/restore_checks.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
 #include "services/pad.hpp"
@@ -59,11 +60,7 @@ struct Limits {
     std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
-    bool experimental_fexcore{};
-    bool experimental_fexcore_aot{};
-    bool experimental_rosetta{};
-    bool experimental_arm64_batches{};
-    bool experimental_native_blocks{};
+    Backend backend{Backend::unicorn};
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
     // On the guest thread only. Signed stereo 48 kHz, borrowed for this call.
     std::function<void(std::span<const int16_t>)> audio_sink;

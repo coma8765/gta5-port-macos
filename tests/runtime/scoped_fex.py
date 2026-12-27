@@ -1,4 +1,4 @@
-"""Compare checked ARM64 and Unicorn through real scoped startup and service calls."""
+"""Compare scoped CPU selection and fallback through real startup and service calls."""
 import json
 import os
 from pathlib import Path
@@ -9,39 +9,53 @@ import tempfile
 live, fixture = sys.argv[1:]
 fex = "--experimental-fexcore"
 control = "--unicorn"
+blocks = "--experimental-native-blocks"
+batch = "--experimental-arm64-batching"
 env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_FEX_", "PS5_EXPERIMENT_ARM_"))}
 
 
-def run(root, *flags, status=1):
+def run(root, *flags, backend="unicorn", reject=None, **settings):
     p = subprocess.run([live, root, "--execute-scoped", "--validate-runtime", *flags],
-                       text=True, capture_output=True, timeout=180, env=env)
-    if '"reason":"backend_unqualified"' in p.stdout:
-        print(p.stderr[-2000:], file=sys.stderr)
-        sys.exit(77)
-    assert p.returncode == status, (flags, p.stdout, p.stderr[-2000:])
-    if status == 2:
+                       text=True, capture_output=True, timeout=180, env={**env, **settings})
+    lines = p.stderr.splitlines()
+    if reject:
+        assert p.returncode == 2 and f"reason={reject}" in lines, (flags, p.stdout, p.stderr[-2000:])
         assert "CPU_BACKEND " not in p.stderr and not p.stdout
         return
-    lines = p.stderr.splitlines()
-    assert ("CPU_BACKEND fexcore" if fex in flags else "CPU_BACKEND unicorn") in lines
-    if fex in flags:
+    if flags == (control,) and '"reason":"backend_unqualified"' in p.stdout:
+        print(p.stderr[-2000:], file=sys.stderr)
+        sys.exit(77)
+    assert p.returncode == 1, (flags, p.stdout, p.stderr[-2000:])
+    assert f"CPU_BACKEND {backend}" in lines, (flags, p.stderr[-2000:])
+    if backend == "fexcore":
         stats, = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("FEX_STATS ")]
-        assert stats["native_instructions"] > 0, stats
-        print("Native instructions", stats["native_instructions"], "fallback", stats["fallback_instructions"])
+        assert stats["native_instructions"] > 0 and stats["fallback_instructions"] > 0, stats
     validation, = [json.loads(line) for line in lines if line.startswith('{"type":"runtime_validation"')]
     return json.loads(p.stdout), validation
 
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp) / "guest"
-    subprocess.run([fixture, root, "300"], check=True)
-    for args in [(control, fex), (fex, fex), (fex, "--checkpoint-load", "missing"),
-                 ("--checkpoint-save", "unused", "--checkpoint-after-init", fex),
-                 (fex, "--checkpoint-observe-from", "1")]:
-        run(root, *args, status=2)
+    subprocess.run([fixture, root, "300", "fallback"], check=True)
+    for args in [(control, fex), (fex, fex), (blocks, batch)]:
+        run(root, *args, reject="multiple_cpu_selectors")
+    for selector in (fex, blocks, batch):
+        run(root, selector, "--checkpoint-load", "missing", reject="checkpoint_requires_unicorn")
+        run(root, "--checkpoint-save", root / "unused", "--checkpoint-after-init", selector,
+            reject="checkpoint_requires_unicorn")
+        run(root, selector, "--checkpoint-observe-from", "1", reject="checkpoint_requires_unicorn")
+    run(root, "--experimental-fexcore-aot", reject="scoped_fex_aot_unsupported")
+    run(root, "--experimental-rosetta", reject="scoped_rosetta_unsupported")
+    for key, value in (("PS5_FEX_CONTINUOUS", "0"), ("PS5_FEX_PRIMARY", "0"),
+                       ("PS5_FEX_COVERAGE", "1"), ("PS5_EXPERIMENT_ARM_NATIVE", "1")):
+        run(root, fex, reject="scoped_fex_configuration", **{key: value})
+
     baseline = run(root, control)
     assert baseline[0]["reason"] == "unresolved_call" and baseline[0]["service_count"] == 303
-    assert baseline[1]["event"] == 304
-    candidate = run(root, fex)
-    assert candidate[0] == baseline[0], (candidate[0], baseline[0])
-    assert candidate[1] == baseline[1], "service trace differs between checked FEX and Unicorn"
+    assert baseline[1]["event"] == 304 and baseline[1]["current"]["args"][1] == 0x46
+    assert run(root, backend="fexcore") == baseline
+    assert run(root, fex, backend="fexcore") == baseline
+    assert run(root, PS5_FEX_AUTO="0") == baseline
+    assert run(root, PS5_EXPERIMENT_ARM_NATIVE="1") == baseline
+    assert run(root, blocks) == baseline
+    assert run(root, batch) == baseline

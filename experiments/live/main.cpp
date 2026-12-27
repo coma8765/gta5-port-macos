@@ -44,7 +44,7 @@ void interrupt(int) { interrupted = 1; }
 
 // Keep qualification outside the guest deadline. Local Release launches may
 // reuse an exact verified qualification. Reserve stdout for the local report.
-bool qualify(bool pad, bool correctness_only = false) {
+bool qualify(bool pad, bool correctness_only) {
     if (std::string_view(LIVE_CONFIG) != "Release" ||
         (uc_version(nullptr, nullptr) >> 8) != 0x020104) return false;
     std::string id = live_build_id, controls = LIVE_CONTROLS;
@@ -412,54 +412,43 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window* window) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
-        ps5::runtime::live_profile::Checkpoints options;
-        if (!options.parse(argc, argv)) {
-            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --experimental-fexcore (no checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
-                         "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
-                         "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
-                         "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
-                         "--checkpoint-after-submission COUNT | --checkpoint-on-varied-flip | --checkpoint-before-event NUMBER | "
-                         "--checkpoint-before-failure)]\n";
-            return 2;
-        }
-        if (options.fexcore && !ps5::cpu::fexcore_primary_available()) {
-            std::cerr << "reason=checked_fexcore_unavailable\n";
-            return 2;
-        }
-        std::signal(SIGINT, interrupt);
-        if (!qualify(false, true) || interrupted) {
+    namespace profile = ps5::runtime::live_profile;
+    std::signal(SIGINT, interrupt);
+    const auto caps = profile::cpu_capabilities(std::getenv);
+    auto prepare_cpu = [&](profile::CpuPlan plan, bool pad, bool correctness_only) {
+        if (!qualify(pad, correctness_only) || interrupted) {
             ps5::runtime::LiveReport blocked;
             blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
             print(blocked);
             return 1;
         }
-        if (options.fexcore) {
-            // Reject conflicting settings instead of silently measuring a different backend.
-            auto setting = [](const char* name, std::string_view expected) {
-                const auto* value = std::getenv(name);
-                return !value || expected == value;
-            };
-            ps5::runtime::live_profile::GpuLaunch primary{};
-            primary.fexcore = primary.automatic_fex = true;
-            if (!setting("PS5_FEX_CONTINUOUS", "1") || !setting("PS5_FEX_PRIMARY", "1") ||
-                !setting("PS5_FEX_COVERAGE", "0") || !setting("PS5_EXPERIMENT_ARM_NATIVE", "0") ||
-                !ps5::runtime::live_profile::configure_primary_fex(
-                    primary, std::getenv, [](const char* name) { return ::setenv(name, "1", 0) == 0; })) {
-                std::cerr << "reason=scoped_fex_configuration\n";
+        if (!profile::configure_primary_fex(
+                plan, std::getenv, [](const char* name) { return ::setenv(name, "1", 0) == 0; })) {
+            std::cerr << "reason=fex_defaults_failed\n";
+            return 1;
+        }
+        return 0;
+    };
+    profile::GpuLaunch launch;
+    profile::RealtimeOptions realtime_config;
+    try {
+        if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
+            profile::Checkpoints options;
+            if (!options.parse(argc, argv)) {
+                std::cerr << "usage: ps5_live IMAGE --execute-scoped [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (no acceleration with checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
+                             "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
+                             "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
+                             "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
+                             "--checkpoint-after-submission COUNT | --checkpoint-on-varied-flip | --checkpoint-before-event NUMBER | "
+                             "--checkpoint-before-failure)]\n";
                 return 2;
             }
+            const auto plan = profile::select_cpu(options.request, caps,
+                profile::scoped_requirements(options.enabled()));
+            if (int status = prepare_cpu(plan, false, true)) return status;
+            return profile::run_scoped_live(argv[1], interrupted, options, plan.backend);
         }
-        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, options);
-    }
-    ps5::runtime::live_profile::GpuLaunch launch;
-    ps5::runtime::live_profile::RealtimeOptions realtime_config;
-    try {
-        const bool automatic = ps5::runtime::live_profile::automatic_fex_enabled(
-            ps5::cpu::fexcore_primary_available(), std::getenv);
-        launch = ps5::runtime::live_profile::select_launch(argc, argv, LIVE_BUILD, automatic);
-        if (launch.fexcore && !ps5::cpu::fexcore_available())
-            throw std::invalid_argument("fexcore_unavailable");
+        launch = profile::select_launch(argc, argv, LIVE_BUILD, caps);
         if (launch.realtime) realtime_config = realtime_options(argc, argv, launch, window != nullptr);
     } catch (const std::invalid_argument& error) {
         std::cerr << "reason=" << error.what() << '\n';
@@ -511,7 +500,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE [--auto [OPTIONS]]\n       ps5_live IMAGE --execute-scoped [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --experimental-fexcore (no checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE [--auto [OPTIONS]]\n       ps5_live IMAGE --execute-scoped [--scoped-seconds 1..1800] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (no acceleration with checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         std::cerr << "  --execute-launch [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--trace-menu NEW_DIR] [--benchmark-neutral] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--no-shader-prep] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "  --window IMAGE --execute-launch [--unicorn | --experimental-fexcore] --shader-library DIR [--headless-audio] [--shader-requests NEW_DIR --shader-exporter DIR] [--shader-store ABS_DIR | --no-shader-prep] [--trace-menu NEW_DIR] [--realtime-frames N]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";
@@ -524,11 +513,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     if (capture && !execute) return 2;
     if (dynamic_agc && (mode != LiveMode::launch || !execute)) return 2;
     ps5::runtime::Limits limits;
-    limits.experimental_fexcore = launch.fexcore;
-    limits.experimental_fexcore_aot = launch.fexcore_aot;
-    limits.experimental_rosetta = launch.rosetta;
-    limits.experimental_arm64_batches = launch.arm64_batches;
-    limits.experimental_native_blocks = launch.native_blocks;
+    limits.backend = launch.cpu.backend;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (window) limits.pad_input = ps5::macos::pad_source(window->pad);
     if (pad || runtime) {
@@ -540,17 +525,8 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
         } else limits.pad_input = ps5::macos::pad_source(STDIN_FILENO);
         if (!limits.pad_input) return 2;
     }
-    std::signal(SIGINT, interrupt);
-    if (execute && (!qualify(pad || runtime) || interrupted)) {
-        ps5::runtime::LiveReport blocked;
-        blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
-        print(blocked);
-        return 1;
-    }
-    if (execute && !ps5::runtime::live_profile::configure_primary_fex(
-            launch, std::getenv, [](const char* name) { return ::setenv(name, "1", 0) == 0; })) {
-        std::cerr << "reason=fex_defaults_failed\n";
-        return 1;
+    if (execute) {
+        if (int status = prepare_cpu(launch.cpu, pad || runtime, false)) return status;
     }
     std::stop_source cancel;
     std::jthread monitor([&](std::stop_token done) {
