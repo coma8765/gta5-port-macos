@@ -72,7 +72,8 @@ def launch(live, library, source, targets, expected, directory, warm):
     check(result.returncode == 0, f"session {directory.name} failed, inspect its private report")
     report = json.loads(result.stdout)
     check(report["executed"] and report["reason"] == "menu_probe_complete" and
-          report["menu_deliveries"] == 4 and report["indexed_flips"] == 0 and
+          report["menu_deliveries"] == 4 and report["specialized_attempts"] == 0 and
+          report["indexed_flips"] == report["shared_indexed_flips"] >= 0 and
           report["worker_create_errors"] == 0, "incomplete or specialized menu session")
     counts = evidence(log.read_text(), warm, targets[-1])
     for number, digest in zip(targets, expected):

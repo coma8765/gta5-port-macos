@@ -17,7 +17,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
-        QueueCompletion& completions, bool allow_specialized) {
+        QueueCompletion& completions, IndexedDispatchAudit* audit) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -32,8 +32,6 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
                          resource.bytes.size(), "resource"};
     }
     const auto plan = plan_scoped_indexed(capture);
-    if (!allow_specialized && (plan.handle || plan.offscreen_draw))
-        throw std::runtime_error("menu_probe_specialized_indexed");
     // Validate the registered entry against paused memory, then decode the
     // same immutable bytes protected by the submission write journal.
     std::vector<ScopedDispatchState> dispatches;
@@ -130,7 +128,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         }
     }, [&](auto original) {
         return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
-    });
+    }, audit);
     if (launch != dispatches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");
     const auto ticks = plan.handle ? counter() : 0;
@@ -138,6 +136,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         journal.commit();
         registers = pending;
     });
+    if (plan.handle && audit) ++audit->shared_flips;
     if (plan.handle && varied) *varied = gpu::indexed_rgb_varies(linear);
     return {plan.sync, plan.handle, plan.index, plan.argument};
 }

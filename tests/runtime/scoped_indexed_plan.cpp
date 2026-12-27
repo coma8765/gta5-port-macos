@@ -536,11 +536,15 @@ int main() try {
     }
     // Two adjacent draws, a timestamp, a draw, compute and a final draw.
     // A failed second run must leave no guest output and never retry.
-    for (bool reject_run : {true, false}) {
+    using Route = gpu::metal::OrderedRuns::Route;
+    for (auto [route, reject_run] : {std::pair{Route::specialized, false},
+                                    std::pair{Route::shared, true}, std::pair{Route::shared, false}}) {
+        IndexedDispatchAudit audit;
         struct Layers final : gpu::metal::OrderedRuns {
             std::string& trace;
             bool reject;
-            Layers(std::string& trace, bool reject) : trace(trace), reject(reject) {}
+            Layers(Route route, std::string& trace, bool reject)
+                : OrderedRuns(route), trace(trace), reject(reject) {}
             void append(size_t n) override {
                 trace += std::to_string(n);
                 if (reject && n == 1) throw std::runtime_error("rejected_layer");
@@ -563,11 +567,14 @@ int main() try {
                 [&](auto original) {
                     check(std::ranges::equal(original,block));
                     trace += 'P';
-                    return std::make_unique<Layers>(trace,reject_run);
-                });
+                    return std::make_unique<Layers>(route, trace, reject_run);
+                }, &audit);
             check(result == std::vector<uint8_t>(8,0x27));
         };
-        if (reject_run) {
+        if (route == Route::specialized) {
+            fails("menu_probe_specialized_indexed", stage);
+            check(trace == "P"); // No encode, journal commit or retry.
+        } else if (reject_run) {
             fails("rejected_layer",stage);
             check(trace == "P2T1");
         } else {
@@ -578,7 +585,9 @@ int main() try {
         }
         std::vector<uint8_t> actual(tile);
         engine->read(image,actual);
-        check(actual.front() == (reject_run ? 0xa5 : 0x27) && actual.back() == 0xa5);
+        check(audit.specialized_attempts == (route == Route::specialized));
+        const bool rejected = reject_run || route == Route::specialized;
+        check(actual.front() == (rejected ? 0xa5 : 0x27) && actual.back() == 0xa5);
         engine->write(image,std::vector<uint8_t>(tile));
     }
     // Forward a draw result to compute and then to both display draws.

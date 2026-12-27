@@ -58,7 +58,10 @@ regenerate references from the run under test.
 Each launch uses a new process with `--execute-session --menu-probe-flips A,B,C`.
 The probe starts neutral. After each of the first two captures the next two
 successful guest pad reads deliver the press and release. Missing reads, skipped
-surfaces and specialized indexed drawing stop the probe. The driver checks
+surfaces and specialized renderer attempts stop the probe. Indexed commands
+are eligible after shader and binding validation. The probe checks the selected
+renderer before its first append and counts shared flips after retirement.
+The driver requires every indexed flip to be accounted for and checks
 the three images exactly and requires generated ARM64 blocks and charges
 from the live engine. It reports checked FEX retirement separately. Normal
 window input and explicit checkpoint replay do not use this probe.

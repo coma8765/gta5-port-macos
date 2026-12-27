@@ -106,6 +106,7 @@ void exercise(id<MTLDevice> device, bool stale) {
         }
     };
     const auto surface = gpu::rgba_tiles(display,2,1);
+    IndexedDispatchAudit audit;
     const auto linear = stage_ordered_color(plan,journal,surface,[&] {
         hidden();
         order += 'L';
@@ -117,7 +118,8 @@ void exercise(id<MTLDevice> device, bool stale) {
         draws[1].rgba = std::span(texture).last(4);
         order += 'D';
         return prepare_indexed_display(journal,surface,original,base+4096,4096,draws);
-    });
+    }, &audit);
+    check(!audit.specialized_attempts);
     const std::vector<uint8_t> expected{0,255,0,255, 255,0,0,255};
     check(linear == expected && order == "DCDL");
     hidden();

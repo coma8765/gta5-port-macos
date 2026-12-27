@@ -74,6 +74,7 @@ struct Progress {
     // Diagnostic state belongs to this host pass only, never to the archive.
     std::unique_ptr<ScopedValidation> validation;
     MenuProbe menu;
+    IndexedDispatchAudit indexed_audit;
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
@@ -123,7 +124,11 @@ struct Progress {
         if (validation && reason != "checkpoint_saved")
             validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
-        if (menu.enabled()) std::cout << R"("menu_deliveries":)" << menu.deliveries << ',';
+        if (menu.enabled()) {
+            std::cout << R"("menu_deliveries":)" << menu.deliveries
+                      << R"(,"shared_indexed_flips":)" << indexed_audit.shared_flips
+                      << R"(,"specialized_attempts":)" << indexed_audit.specialized_attempts << ',';
+        }
         std::cout << std::boolalpha << "\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
                   << ",\"fallback_calls\":" << fallback_calls
@@ -848,7 +853,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case Work::indexed: {
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                         capture, descriptor, clock_ticks, owned, flip_ticks,
-                        options.varied ? &varied_flip : nullptr, vm, completions, !menu.enabled());
+                        options.varied ? &varied_flip : nullptr, vm, completions,
+                        menu.enabled() ? &progress.indexed_audit : nullptr);
                     result = completed.sync;
                     if (completed.handle) {
                         ++progress.indexed_flips;

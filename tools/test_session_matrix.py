@@ -44,7 +44,7 @@ class MatrixTests(unittest.TestCase):
             runs = []
 
             result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
-                          indexed_flips=0, worker_create_errors=0)
+                          specialized_attempts=0, worker_create_errors=0)
 
             def run(command, *, env, stderr, **kwargs):
                 live, source, mode, option, targets = command[:5]
@@ -57,17 +57,21 @@ class MatrixTests(unittest.TestCase):
                 for i, name in enumerate(samples, 1):
                     out = Path(env["PS5_SCOPED_READBACK_DIR"]) / f"flip-{10*i}.ppm"
                     out.write_bytes((source / name).read_bytes())
-                return subprocess.CompletedProcess(command, 0, json.dumps(result).encode())
+                indexed = 3 if source.name == "pathless" else 0
+                info = dict(indexed_flips=indexed, shared_indexed_flips=indexed)
+                info.update(result)
+                return subprocess.CompletedProcess(command, 0, json.dumps(info).encode())
 
             with patch("session_matrix.subprocess.run", run):
                 main(args)
             self.assertEqual(runs, ["animal", "pathless", "animal"] * 2)
             expected = references(root)
-            for key, value in (("indexed_flips", 1), ("menu_deliveries", 3),
+            for key, value in (("indexed_flips", 4), ("specialized_attempts", 1), ("menu_deliveries", 3),
+                               ("shared_indexed_flips", 0), ("reason", "unsupported_indexed_compute"),
                                ("reason", "submission_ready"), ("worker_create_errors", 1)):
                 with self.subTest(key=key), patch.dict(result, {key: value}), \
                         patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
-                    launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / key, True)
+                    launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / (key + str(value)), True)
             with patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
                 launch(build / "ps5_live", build, root, (10, 20, 30), expected[::-1], build / "wrong", True)
             for bad in (b"P6\n2 1\n255\n" + bytes(6), b"P6\n2 1\n255\n" + bytes(5),
