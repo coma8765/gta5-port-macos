@@ -635,17 +635,48 @@ public:
     }
 
     uint32_t headless_system_render(cpu::GuestMemory& memory, uint64_t handle, uint64_t buffers, uint64_t count) {
-        if (!lookup(handle) || count != 1) throw std::runtime_error("unsupported_ngs2_silent_render");
+        // Bound descriptor work independently of the requested channel count.
+        constexpr size_t max_outputs = 8;
+        if (!lookup(handle) || !count || count > max_outputs)
+            throw std::runtime_error("unsupported_ngs2_silent_render");
         struct Output { uint64_t address, bytes; uint32_t format, channels; };
         static_assert(sizeof(Output) == 24);
-        const auto output = sampler_command<Output>(memory, buffers);
-        const auto width = output.format == 0x12 || output.format == 0x13 ? 2u :
-                           output.format == 0x18 || output.format == 0x19 ? 4u : 0u;
-        const uint64_t size = uint64_t(output.channels) * width * grain;
-        if (!size || output.channels > 8 || size > output.bytes || overlap(buffers, sizeof(Output), output.address, size))
-            throw std::runtime_error("invalid_ngs2_silent_output");
-        const std::array<uint8_t, 8192> silence{};
-        write_result(memory, output.address, std::span(silence).first(size));
+        const auto extent = count * sizeof(Output);
+        if (!buffers || buffers > UINT64_MAX - extent)
+            throw std::runtime_error("ngs2_command_unreadable");
+        std::array<Output, max_outputs> outputs;
+        for (size_t i = 0; i < count; ++i) {
+            auto& output = outputs[i];
+            output = sampler_command<Output>(memory, buffers + i * sizeof(Output));
+            const auto width = output.format == 0x12 || output.format == 0x13 ? 2u :
+                               output.format == 0x18 || output.format == 0x19 ? 4u : 0u;
+            const uint64_t size = uint64_t(output.channels) * width * grain;
+            if (!size || output.channels > 8 || size > output.bytes ||
+                output.address > UINT64_MAX - output.bytes || overlap(buffers, extent, output.address, size))
+                throw std::runtime_error("invalid_ngs2_silent_output");
+            check_result(output.address, size);
+            for (size_t j = 0; j < i; ++j)
+                if (overlap(outputs[j].address, outputs[j].bytes, output.address, size))
+                    throw std::runtime_error("ngs2_buffer_overlap");
+            output.bytes = size; // Only the active grain is written.
+        }
+        // GuestMemory validates a single range per write. With execution
+        // paused, probe each destination using its own bytes before clearing
+        // any grain. A protected later output must leave earlier data intact.
+        std::array<uint8_t, 8 * 4 * grain> scratch{};
+        if (count > 1) {
+            for (const auto& output : std::span(outputs).first(count)) {
+                auto data = std::span(scratch).first(output.bytes);
+                if (memory.read(output.address, data) != cpu::CopyResult::ok ||
+                    memory.write(output.address, data) != cpu::CopyResult::ok)
+                    throw std::runtime_error("ngs2_output_unwritable");
+            }
+            scratch.fill(0);
+        }
+        for (const auto& output : std::span(outputs).first(count))
+            if (memory.write(output.address, std::span(scratch).first(output.bytes)) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_output_unwritable");
+
         // Supported sampler and system rates are both 48 kHz. Match the
         // reference's Q14 pitch step and four-frame lookahead without PCM.
         // AnyPS5 at 7251c7a, src/Sampler.cpp:72-116 and src/Render.cpp:139-157.
@@ -1003,13 +1034,18 @@ private:
         return *rack;
     }
 
-    void write_result(cpu::GuestMemory& memory, uint64_t output, std::span<const uint8_t> data) const {
-        if (overlap(system_->workspace, system_->size, output, data.size()))
+    void check_result(uint64_t output, uint64_t size) const {
+        if (overlap(system_->workspace, system_->size, output, size))
             throw std::runtime_error("ngs2_buffer_overlap");
         for (const auto& rack : racks_)
-            if (rack && overlap(rack->buffer.workspace, rack->buffer.size, output, data.size()))
+            if (rack && overlap(rack->buffer.workspace, rack->buffer.size, output, size))
                 throw std::runtime_error("ngs2_buffer_overlap");
-        if (!output || memory.write(output, data) != cpu::CopyResult::ok)
+        if (!output) throw std::runtime_error("ngs2_output_unwritable");
+    }
+
+    void write_result(cpu::GuestMemory& memory, uint64_t output, std::span<const uint8_t> data) const {
+        check_result(output, data.size());
+        if (memory.write(output, data) != cpu::CopyResult::ok)
             throw std::runtime_error("ngs2_output_unwritable");
     }
 
