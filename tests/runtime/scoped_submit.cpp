@@ -4,6 +4,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_write_set.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_chain_sync.hpp"
 #include "scoped_copy_plan.hpp"
 #include <string_view>
 
@@ -701,6 +702,97 @@ int main() try {
             std::memcpy(expected.data() + (dst - base), filled.data(), sizeof(filled));
             std::memcpy(expected.data() + (labels - base), &signal, sizeof(signal));
             check(page_bytes() == expected && capture == pristine);
+        }
+        // A chained compute prefix, render wait, draw and flip share one
+        // transaction. Use the same registered broadcast kernel as above.
+        constexpr std::array<uint32_t,53> chain_words{
+            0xc0064900,0x528,0x60010000,uint32_t(labels),uint32_t(labels>>32),0,0,0,
+            0xc0036300,uint32_t(sh),uint32_t(sh>>32),0x80000000,6,
+            0xc0087600,0x240,uint32_t(dst),(4u<<16)|uint32_t(dst>>32),64,0x14204,
+            uint32_t(scalar),(16u<<16)|uint32_t(scalar>>32),1,0x4dfac,
+            0xc0031500,1,1,1,0x41,
+            0xc0021018,7,2,0,
+            0xc0027600,0x8c,5,6,0xc0012d00,3,2,
+            0xc004105c,7,2,1,13,0,
+            0xc0064900,0x528,0x40010000,uint32_t(labels+8),uint32_t((labels+8)>>32),77,0,0};
+        constexpr std::array<uint32_t,4> parent{
+            0xc0023f00,uint32_t(child),uint32_t(child>>32),0x2f300000 | uint32_t(chain_words.size())};
+        {
+            // Dispatch-shaped payload words are data, never a compute prefix.
+            constexpr std::array<uint32_t,7> embedded{0xc0051000,0,0xc0031500,1,1,1,0x41};
+            store(child,embedded);
+            auto head=parent;
+            head.back()=0x2f300000 | uint32_t(embedded.size());
+            auto capture=capture_releases(head,head.size());
+            const auto chain=resolve_scoped_chain(*engine,mappings,capture,desc);
+            ScopedQueueRegisters pending;
+            check(!prepare_chain_compute(*engine,mappings,compute,desc,capture,chain,pending,owned));
+            check(std::ranges::none_of(pending.present,[](bool value) {return value;}));
+        }
+        enum class Trial { invalid, unbound, busy, input_alias, parent_alias, draw_error, stale, success };
+        for (auto trial : {Trial::invalid, Trial::unbound, Trial::busy, Trial::input_alias,
+                           Trial::parent_alias, Trial::draw_error, Trial::stale, Trial::success}) {
+            auto words=chain_words;
+            if (trial==Trial::invalid) words[27]=0;
+            if (trial==Trial::input_alias) words[15]=uint32_t(scalar);
+            if (trial==Trial::parent_alias) words[15]=uint32_t(dcb);
+            store(child,words);
+            store(labels,std::array{sentinel,sentinel});
+            store(dst,std::array<uint32_t,64>{});
+            auto capture=capture_releases(parent,parent.size());
+            const auto chain=resolve_scoped_chain(*engine,mappings,capture,desc);
+            const auto original=capture;
+            auto expected=page_bytes();
+            unsigned waits=0, draws=0;
+            ScopedQueueRegisters registers;
+            auto pending=registers;
+            services::ScopedShader empty;
+            try {
+                auto prefix=prepare_chain_compute(*engine,mappings,trial==Trial::unbound ? empty : compute,
+                                                  desc,capture,chain,pending,owned);
+                check(prefix && exact(prefix->capture,scalar,value) && exact(prefix->capture,code,kernel));
+                ScopedWriteSet journal(*engine,mappings,prefix->capture,desc);
+                auto frame=stage_scoped_chain(capture,chain,journal,[] {return tick;},
+                    [&](auto span,auto& writes,uint32_t handle,uint32_t index) {
+                        check(waits==1 && handle==7 && index==2 && writes.size()==2);
+                        check(std::ranges::equal(span,std::span(words).subspan(32,7)));
+                        check(page_bytes()==expected);
+                        ++draws;
+                        if (trial==Trial::draw_error) throw std::runtime_error("synthetic_draw_failure");
+                    },
+                    [&](uint32_t handle,uint32_t index) {
+                        check(!draws && handle==7 && index==2);
+                        ++waits;
+                        if (trial==Trial::busy) throw std::runtime_error("scoped_render_would_block");
+                    }, &*prefix);
+                check(frame.handle==7 && frame.index==2 && frame.argument==13 &&
+                      frame.sync.releases==2 && frame.sync.waits==1 && page_bytes()==expected);
+                if (trial==Trial::stale) {
+                    store(dst+252,0xffffffffu);
+                    expected=page_bytes();
+                }
+                journal.commit();
+                registers=pending;
+                check(trial==Trial::success && registers.present[0] && registers.words[0]==uint32_t(dst));
+                std::array<uint32_t,64> filled;
+                filled.fill(value);
+                const std::array<uint64_t,2> signals{tick,77};
+                std::memcpy(expected.data()+(dst-base),filled.data(),sizeof(filled));
+                std::memcpy(expected.data()+(labels-base),signals.data(),sizeof(signals));
+            } catch (const std::runtime_error& e) {
+                const std::string_view error=e.what();
+                check((trial==Trial::invalid && error=="unsupported_scoped_compute_prefix") ||
+                      (trial==Trial::unbound && error=="unverified_scoped_shader") ||
+                      (trial==Trial::busy && error=="scoped_render_would_block") ||
+                      ((trial==Trial::input_alias || trial==Trial::parent_alias) && error=="scoped_write_input_alias") ||
+                      (trial==Trial::draw_error && error=="synthetic_draw_failure") ||
+                      (trial==Trial::stale && error=="stale_scoped_write_target"));
+                check(!registers.present[0]);
+            }
+            check(capture==original && page_bytes()==expected);
+            const bool prepared=trial!=Trial::invalid && trial!=Trial::unbound;
+            const bool drew=trial==Trial::draw_error || trial==Trial::stale || trial==Trial::success;
+            check(waits==unsigned(prepared) && draws==unsigned(drew));
         }
     }
     {

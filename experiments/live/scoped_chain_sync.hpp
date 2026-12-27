@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scoped_chain.hpp"
+#include "scoped_chain_compute.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_gpu_failure.hpp"
 
@@ -14,7 +14,8 @@ namespace ps5::runtime::live_profile {
 // the flip before publishing any of the staged work.
 template<class Wait = std::nullptr_t>
 inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& capture,
-        const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw, Wait render_wait = nullptr) {
+        const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw,
+        Wait render_wait = nullptr, const ScopedChainCompute* compute = nullptr) {
     const auto terminal = std::span<const uint32_t>(capture.commands.words);
     auto words = terminal;
     const gpu::WordBuffer* parent_segment = nullptr;
@@ -116,6 +117,16 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         }
     };
     barriers();
+    const size_t before_compute = effects.size();
+    if (compute) {
+        const auto at = compute->dispatch.offset;
+        require(terminal.size() - words.size() == compute->first && at >= compute->first &&
+                at <= terminal.size() && terminal.size() - at >= 9 &&
+                compute->capture.commands == capture.commands && terminal[at+5] == 0xc0021018);
+        words = terminal.subspan(at + 5);
+        // A later wait must be proven by a new release after the dispatch.
+        labels.clear();
+    }
     if (!words.empty() && words[0] == 0xc0021018) {
         require(words.size() >= 4 && words[1] && !words[3]);
         if constexpr (std::is_same_v<Wait, std::nullptr_t>) require(false);
@@ -168,6 +179,12 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         journal.stage(step.address, std::span(bytes).first(step.mask == UINT32_MAX ? 4 : 8));
     };
     size_t next = 0;
+    if (compute) {
+        while (next < before_compute) stage(effects[next++]);
+        words = terminal.subspan(compute->dispatch.offset);
+        try { stage_scoped_compute(compute->capture, compute->dispatch, journal); }
+        catch (...) { trace(__LINE__); throw; }
+    }
     for (const auto& item : draws) {
         while (next < item.before) stage(effects[next++]);
         words = item.packets;
