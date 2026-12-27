@@ -108,7 +108,7 @@ int main() try {
     services::ScopedVm vm;
     auto all = [](uint64_t,uint64_t) { return true; };
     check(!mappings.map(*engine,{.rdi=slot,.rsi=4*tile,.rdx=0x32,.rcx=0x10},all,all));
-    auto install = [&](const gpu::SubmissionCapture& c, bool guarded = true) {
+    auto install = [&](const gpu::SubmissionCapture& c, bool guarded = true, size_t count = 2) {
         const auto& w = c.commands.words;
         engine->write(base,{reinterpret_cast<const uint8_t*>(w.data()),w.size()*4});
         std::vector<gpu::Snapshot> memory;
@@ -117,7 +117,7 @@ int main() try {
             memory.push_back({r.address,r.bytes});
         }
         auto plan = gpu::plan_indexed_segments({w,memory},base);
-        check(plan.segments.size() == 1 && plan.draws == 2 && plan.wait && plan.flip &&
+        check(plan.segments.size() == 1 && plan.draws == count && plan.wait && plan.flip &&
               bool(plan.before_flip) == guarded);
         if (guarded) check(plan.before_flip->predicate == predicate && plan.before_flip->child == child);
         return plan;
@@ -215,6 +215,78 @@ int main() try {
         std::ranges::copy(write.bytes,expected.begin() + (write.address-base));
     expected[label-base] = 9;
     check(snapshot() == expected && !engine->began_execution());
+
+    // Keep the prepass grid but move the entire draw batch after the wait.
+    // No earlier draw can supersede its independently encoded red clear.
+    regs = {};
+    auto preclear = prepass;
+    auto& batch = preclear.commands.words;
+    const auto grid = std::get<gpu::GridStep>(steps.front()).offset;
+    batch.resize(grid+5);
+    batch.insert(batch.end(),{0xc0004600,0x407,0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+    const auto prefix = batch.size();
+    batch.insert(batch.end(),c.commands.words.begin(),c.commands.words.end());
+    check(preclear_indexed_display(batch) && !preclear_indexed_display(prepass.commands.words));
+    auto& pixels = writes.front().bytes;
+    for (size_t i=0; i<pixels.size(); ++i) pixels[i] = i%4 >= 2 ? 255 : 0;
+    const auto clear_plan = install(preclear);
+    const auto& sequence = clear_plan.segments.front().queue.steps;
+    check(sequence.size() == 6 && clear_plan.wait->offset == prefix &&
+          std::get<gpu::IndexedDrawStep>(sequence[3]).indices.draw_offset > prefix &&
+          std::get<gpu::IndexedDrawStep>(sequence[4]).indices.draw_offset > prefix);
+    pixels.back() ^= 1;
+    reject(preclear,clear_plan,invalid);
+    pixels.back() ^= 1;
+    for (auto addr : {clear_header,clear_code}) {
+        programs.erase(addr);
+        reject(preclear,clear_plan,invalid);
+        programs.insert(addr);
+    }
+    auto forged = clear_plan;
+    --std::get<gpu::GridStep>(forged.segments.front().queue.steps.front()).x;
+    reject(preclear,forged,invalid);
+    engine->write(other+tile-1,std::array<uint8_t,1>{0x99});
+    reject(preclear,clear_plan,"stale_scoped_chain_snapshot");
+    auto alias = preclear;
+    alias.commands.words.at(18) = display>>8;
+    std::swap(writes[0].address,writes[1].address);
+    reject(alias,install(alias),invalid);
+    std::swap(writes[0].address,writes[1].address);
+    auto missing = preclear;
+    auto& m = missing.commands.words;
+    m.erase(m.begin()+prefix-8,m.begin()+prefix);
+    check(!preclear_indexed_display(m));
+    reject(missing,install(missing),invalid);
+    auto partial = preclear;
+    --partial.commands.words.at(grid+1);
+    const auto partial_plan = install(partial);
+    const auto prior = snapshot();
+    try { (void)commit(partial,partial_plan); check(false); }
+    catch (const gpu::Error& e) {
+        check(std::string_view(e.reason) == "invalid_indexed_clear_extent" && e.offset == grid &&
+              prior == snapshot() && !regs.present[0] && !regs.vertex_present[0] && !regs.pixel_present[0]);
+    }
+
+    auto verify_clear = [&](bool guarded, size_t count) {
+        regs = {};
+        const auto verified = install(preclear,guarded,count);
+        expected = snapshot();
+        const auto retired = commit(preclear,verified);
+        check(retired.interrupt && retired.acquires == 1 && retired.releases == 1 &&
+              !retired.dma && !retired.blank_flip && regs.present[0] && regs.words[0] == (other>>8) &&
+              regs.vertex_present[0] && regs.vertex[0] == 7 && regs.pixel_present[0] && regs.pixel[0] == 23);
+        for (const auto& write : writes)
+            std::ranges::copy(write.bytes,expected.begin()+(write.address-base));
+        expected[label-base] = 9;
+        check(snapshot() == expected && !engine->began_execution());
+    };
+    verify_clear(true,2);
+    batch.resize(prefix);
+    batch.insert(batch.end(),words.begin(),words.end());
+    const auto last = std::get<gpu::IndexedDrawStep>(sequence[4]).indices.draw_offset;
+    batch.erase(batch.begin()+last-10,batch.begin()+last+5);
+    check(preclear_indexed_display(batch));
+    verify_clear(false,1);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
