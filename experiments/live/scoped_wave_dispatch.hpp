@@ -41,23 +41,28 @@ class ScopedWaveCache {
     struct Key {
         uint32_t lo, hi, resource1, resource2;
         std::array<uint32_t,3> threads, groups;
-        std::array<uint32_t,16> user;
         uint64_t fp_control;
         std::vector<uint32_t> code;
         bool operator==(const Key&) const = default;
     };
-    struct Entry { Key key; ScopedWaveMemory::Snapshot snapshot; };
+    struct Entry { Key key; std::array<uint32_t,16> user; ScopedWaveMemory::Snapshot snapshot; };
     std::optional<Entry> saved;
-    uint64_t reused{}, cold{}, key_misses{}, user_misses{}, input_misses{};
+    uint64_t reused{}, cold{}, key_misses{}, user_misses{}, input_misses{}, user_changed_hits{};
+    std::array<uint64_t,16> sgpr_misses{};
 public:
     uint64_t hits() const { return reused; }
     ~ScopedWaveCache() {
         const auto* flag = std::getenv("PS5_TRACE_GPU_FAILURE");
-        if (flag && std::string_view(flag) == "1")
-            std::fprintf(stderr,"GPU_WAVE_CACHE hits=%llu cold=%llu key_misses=%llu user_misses=%llu input_misses=%llu\n",
+        if (flag && std::string_view(flag) == "1") {
+            std::fprintf(stderr,"GPU_WAVE_CACHE hits=%llu cold=%llu key_misses=%llu user_misses=%llu input_misses=%llu user_changed_hits=%llu sgpr_misses=",
                 static_cast<unsigned long long>(reused), static_cast<unsigned long long>(cold),
                 static_cast<unsigned long long>(key_misses), static_cast<unsigned long long>(user_misses),
-                static_cast<unsigned long long>(input_misses));
+                static_cast<unsigned long long>(input_misses),
+                static_cast<unsigned long long>(user_changed_hits));
+            for (unsigned n = 0; n < sgpr_misses.size(); ++n)
+                std::fprintf(stderr,"%s%llu",n ? "," : "",static_cast<unsigned long long>(sgpr_misses[n]));
+            std::fputc('\n',stderr);
+        }
     }
 };
 
@@ -76,7 +81,7 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
 #else
     cache = nullptr;
 #endif
-    ScopedWaveMemory memory(writes,cache != nullptr);
+    ScopedWaveMemory memory(writes);
     try {
         const auto words = std::span(capture.commands.words);
         if (state.offset > words.size() || words.size() - state.offset < 5)
@@ -105,17 +110,30 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
         if (!std::equal(code.begin(), code.begin() + std::min(code.size(), state.code.size()), state.code.begin()))
             throw std::runtime_error("invalid_scoped_wave_code");
         ScopedWaveCache::Key key{program.lo,program.hi,*program.resource1,state.resource2,
-            state.threads,{p[1],p[2],p[3]},{},fp_control,std::move(code)};
-        std::copy_n(state.user.begin(),count,key.user.begin());
+            state.threads,{p[1],p[2],p[3]},fp_control,std::move(code)};
+        std::array<uint32_t,16> user{};
+        std::copy_n(state.user.begin(),count,user.begin());
         if (cache) {
             if (!cache->saved) ++cache->cold;
-            else if (cache->saved->key.user != key.user) ++cache->user_misses;
             else if (cache->saved->key != key) ++cache->key_misses;
-            else if (!memory.replay(cache->saved->snapshot)) ++cache->input_misses;
             else {
-                ++cache->reused;
-                return;
+                const auto& old = *cache->saved;
+                const auto required = old.snapshot.required_user();
+                bool changed = false;
+                for (unsigned n = 0; n < count; ++n) {
+                    if (!(required & (1u << n)) || old.user[n] == user[n]) continue;
+                    ++cache->sgpr_misses[n];
+                    changed = true;
+                }
+                if (changed) ++cache->user_misses;
+                else if (!memory.replay(old.snapshot,user)) ++cache->input_misses;
+                else {
+                    ++cache->reused;
+                    cache->user_changed_hits += old.user != user;
+                    return;
+                }
             }
+            memory.begin_recording();
         }
         const ScopedWave wave(key.code);
         if (!wave.size() || wave.size() > (2u << 20) / groups)
@@ -133,10 +151,10 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
                     initial[count] = x;
                     initial[count+1] = y;
                     initial[count+2] = z;
-                    wave.run(std::span(initial).first(count + 3), state.threads, components, scalar, image);
+                    wave.run(std::span(initial).first(count + 3), state.threads, components, scalar, image, memory.provenance());
                 }
         memory.stage();
-        if (cache) cache->saved.emplace(std::move(key),std::move(memory).save());
+        if (cache) cache->saved.emplace(std::move(key),user,std::move(memory).save());
     } catch (...) {
         memory.diagnose(capture.sequence);
         throw;

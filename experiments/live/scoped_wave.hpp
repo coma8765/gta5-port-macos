@@ -217,10 +217,61 @@ public:
     }
     size_t size() const { return program.size(); }
 
+    // Each live SGPR can point to its original input word: row zero is
+    // user data, rows 1..256 are checked SMEM reads. A zero tag denotes
+    // a fixed value or a result whose inputs already had to match.
+    struct Provenance {
+        struct Address {
+            unsigned low{}, high{}, displacement{};
+            bool operator==(const Address&) const = default;
+        };
+        using Masks = std::array<uint16_t,257>;
+        Masks consumed{};
+        std::array<unsigned,108> tags{};
+        Address address{};
+        unsigned row{};
+        bool ambiguous{};
+
+        void begin(unsigned users) {
+            tags.fill(0);
+            for (unsigned n = 0; n < users; ++n) tags[n] = n+1;
+        }
+        void use(unsigned reg, unsigned count = 1) {
+            for (unsigned n = reg; n < reg+count; ++n)
+                if (const unsigned tag = tags[n]) consumed[(tag-1)/16] |= 1u << ((tag-1)%16);
+        }
+        void base(unsigned reg, unsigned displacement) {
+            if (tags[reg] && tags[reg+1]) address = {tags[reg],tags[reg+1],displacement};
+            else {
+                // A mixed pair cannot be relocated as a single pointer.
+                use(reg,2);
+                address = {};
+            }
+        }
+        void loaded(unsigned dest, unsigned count) {
+            require(row && row < consumed.size());
+            for (unsigned j = 0; j < count; ++j) tags[dest+j] = row*16+j+1;
+        }
+    };
+
+    static uint64_t scalar_address(uint64_t base, unsigned displacement, unsigned count) {
+        // SMEM uses a signed 21-bit byte displacement.
+        const bool negative = displacement & 0x100000;
+        const Word delta = negative ? 0x200000 - displacement : displacement;
+        require(!(base % 4) && (negative ? base >= delta : base <= UINT64_MAX - delta));
+        const uint64_t at = negative ? base - delta : base + delta;
+        require(at && at <= UINT64_MAX - count*4);
+        return at;
+    }
+
     // Memory callbacks enforce ownership, extent, alias and rollback rules.
     // Initial scalar registers include the ABI's enabled workgroup IDs.
     void run(std::span<const Word> initial, std::array<Word,3> threads, unsigned components,
-             auto&& scalar, auto&& image) const {
+             auto&& scalar, auto&& image, Provenance* inputs = nullptr) const {
+        if (inputs) {
+            require(initial.size() >= 3 && initial.size() <= 19);
+            inputs->begin(initial.size()-3);
+        }
         require(initial.size() <= 104 && components && components <= 3 &&
                 std::ranges::all_of(threads, [](Word n) { return n && n <= lanes; }) &&
                 threads[0]*threads[1]*threads[2] == lanes);
@@ -239,7 +290,8 @@ public:
             for (unsigned n = 0; n < count; ++n)
                 if (!set[reg+n]) throw std::runtime_error("uninitialized_scoped_wave_register");
         };
-        auto pair = [&](unsigned reg) {
+        auto pair = [&](unsigned reg, bool address = false) {
+            if (inputs && !address) inputs->use(reg,2);
             ready(s_set,reg,2);
             return s[reg] | (uint64_t(s[reg+1]) << 32);
         };
@@ -251,6 +303,7 @@ public:
             }
             if (reg >= 128) return reg <= 192 ? reg-128 : 192-reg;
             ready(s_set,reg,1);
+            if (inputs) inputs->use(reg);
             return s[reg];
         };
         bool scc = false, scc_set = false;
@@ -276,17 +329,14 @@ public:
                     continue;
                 case scalar_move:
                     s[d] = immediate(i.a,i.constant);
+                    if (inputs) inputs->tags[d] = 0;
                     s_set[d] = true;
                     continue;
                 case load: {
-                    const uint64_t base = pair(i.a);
-                    // SMEM uses a signed 21-bit byte displacement.
-                    const bool negative = i.constant & 0x100000;
-                    const Word delta = negative ? 0x200000 - i.constant : i.constant;
-                    require(!(base % 4) && (negative ? base >= delta : base <= UINT64_MAX - delta));
-                    const uint64_t at = negative ? base - delta : base + delta;
-                    require(at && at <= UINT64_MAX - i.count*4);
+                    const auto at = scalar_address(pair(i.a,true),i.constant,i.count);
+                    if (inputs) inputs->base(i.a,i.constant);
                     scalar(at,std::span(s).subspan(d,i.count));
+                    if (inputs) inputs->loaded(d,i.count);
                     std::fill_n(s_set.begin()+d,i.count,true);
                     continue;
                 }
@@ -294,6 +344,7 @@ public:
                     const bool store = i.op == image_store;
                     const unsigned count = std::popcount(i.constant);
                     ready(s_set,i.b,8);
+                    if (inputs) inputs->use(i.b,8);
                     ready(v_set,i.a,i.count);
                     if (store) ready(v_set,d,count);
                     const std::span<const Word,8> descriptor(s.data()+i.b,8);
@@ -336,6 +387,7 @@ public:
                         const bool yes = i.op == le ? x <= y : i.op == ge ? x >= y : x != y;
                         mask |= uint64_t(yes) << k;
                     }
+                    if (inputs) inputs->tags[d] = inputs->tags[d+1] = 0;
                     s[d] = Word(mask);
                     s[d+1] = Word(mask >> 32);
                     s_set[d] = s_set[d+1] = true;
