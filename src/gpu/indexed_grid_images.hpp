@@ -19,7 +19,7 @@ struct IndexedGridViews {
 inline bool grid_color_sample(Word binding,const std::array<Word,8>& d) {
     const auto format = (d[1]>>20)&511;
     return binding==3 && ((d[3]==0x91b00f2e && format==56) ||
-                          (d[3]==0x91b00fac && format==71) ||
+                          (d[3]==0x91b00fac && (format==71 || (format==77 && !d[6] && !d[7]))) ||
                           (d[3]==0x91b0022c && format==23));
 }
 
@@ -220,6 +220,12 @@ inline IndexedGridViews resolve_grid_views(const SubmissionCapture& capture, con
             require(it!=current.end() && it->data.size()==bytes.size(),"missing_grid_sample");
             mip({v.address,v.bytes},v.level,false);
         } else {
+            // Match the draw sampler's full uncompressed R_X extent,
+            // including padding even for a single float4 texel.
+            if (repeated && ((d[1]>>20)&511)==77) {
+                const auto layout = indexed_plain_rgba32_image(d);
+                (void)resource_range(layout.address,layout.size,current);
+            }
             // Track the whole captured range covering each plane, including
             // its padding. The sampler independently checks the typed extent.
             auto read = [&](Address a) {

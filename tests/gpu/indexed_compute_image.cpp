@@ -123,7 +123,8 @@ void repeated_grid_colors() {
     constexpr Image color{base>>8,56u<<20,0,0x91b00f2e,0,0x700000,0,0};
     constexpr Image half{base>>8,71u<<20,0,0x91b00fac,0,0x700000,0,0};
     constexpr Image rg{base>>8,23u<<20,0,0x91b0022c,0,0x700000,0,0};
-    for (auto d : {color,half,rg}) {
+    constexpr Image full{base>>8,77u<<20,0,0x91b00fac,0,0x700000,0,0};
+    for (auto d : {color,half,rg,full}) {
         check(grid_color_sample(3,d) && !grid_color_sample(10,d));
         d[1] ^= 1u<<20;
         check(!grid_color_sample(3,d));
@@ -171,6 +172,24 @@ void repeated_grid_colors() {
     views.back()=read;
     slot(1,half);
     fails("ambiguous_indexed_compute_image",resolve);
+
+    slot(0,full); slot(1,full);
+    views.front().descriptor=views.back().descriptor=full;
+    const auto floats = resolve();
+    check(floats.reads.size()==2 && floats.reads.front().address==base &&
+          floats.reads.front().bytes==65536);
+    auto invalid = full;
+    invalid[6]=1;
+    check(!grid_color_sample(3,invalid));
+    invalid=full;
+    invalid[5]=0;
+    slot(0,invalid);
+    views.front().descriptor=invalid;
+    fails("unsupported_plain_rgba32_image",resolve);
+    slot(0,full);
+    views.front().descriptor=full;
+    memory[3].data=memory[3].data.first(16);
+    fails("missing_range",resolve);
 }
 
 void standard_float_storage() {
