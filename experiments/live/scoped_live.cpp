@@ -1,6 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
-#include "window.hpp"
+#include "window_frame.hpp"
 #include "scoped_validation.hpp"
 #include "scoped_compare_progress.hpp"
 #include "runtime/additional_services.hpp"
@@ -187,7 +187,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity,
-             const Window* host) {
+             Window* host) {
     using scoped_detail::check;
     services::ReservedMemory address_space(options.large_mappings, options.extended_mappings);
     auto& [vm, direct, mappings] = address_space;
@@ -361,6 +361,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         services::Batch4::on_flip(queues, argument, ticks);
         session.waits.notify_queues(queues);
     };
+    uint32_t window_sequence{};
+    auto surface_flip = [&](const ScopedGraphicsResult& flip, uint64_t ticks) {
+        batch_flip(flip.argument, ticks);
+        session.begin_scoped_flip_interval();
+        output_scoped_flip(engine, video, flip.handle, flip.index, readback,
+            host && !host->closed && !interrupted, [&](uint32_t width, uint32_t height, auto&& rgba) {
+                host->present(make_window_frame(width, height, rgba), ++window_sequence, 0, 0);
+            });
+    };
     const auto clock_ticks = [&] {
         const auto elapsed = services::GuestClock::steady_now().time_since_epoch();
         const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
@@ -420,10 +429,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             queue_registers = pending_registers;
         });
         if (flip.handle) {
-            batch_flip(flip.argument, ticks);
             ++progress.chain_flips;
-            session.begin_scoped_flip_interval();
-            dump_scoped_flip(engine, video, flip.handle, flip.index, readback);
+            surface_flip(flip, ticks);
         } else {
             parked.emplace(Parked{std::move(chain), std::move(capture), descriptor, std::move(state)});
         }
@@ -819,12 +826,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case Work::indexed: {
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                         capture, descriptor, clock_ticks, owned, flip_ticks,
-                        options.varied ? &varied_flip : nullptr, vm, readback, completions);
+                        options.varied ? &varied_flip : nullptr, vm, completions);
                     result = completed.sync;
                     if (completed.handle) {
-                        batch_flip(video.last_flip_argument(), video.last_flip_ticks());
                         ++progress.indexed_flips;
-                        session.begin_scoped_flip_interval();
+                        surface_flip(completed, video.last_flip_ticks());
                     }
                     break;
                 }
@@ -837,7 +843,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
                     const auto ticks = flip_ticks();
                     video.complete_graphics(completions, pending_flip, ticks, [&] { journal.commit(); });
-                    batch_flip(pending_flip.argument, ticks);
+                    surface_flip(pending_flip, ticks);
                     result = pending_flip.sync;
                     break;
                 }
@@ -1469,7 +1475,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 
 int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
-                    Backend backend, const Window* host) {
+                    Backend backend, Window* host) {
     Progress progress;
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
@@ -1559,6 +1565,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
     } catch (const std::exception& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());
+        if (host && host->closed && std::string_view(error.what()) == "cancelled") return 0;
     }
     if (options.observe) progress.report_trace();
     if (options.failure && progress.executed && progress.events && !interrupted && !(host && host->closed)) {

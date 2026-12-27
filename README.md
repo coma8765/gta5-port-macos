@@ -207,6 +207,18 @@ directory per run, leave `PS5_SCOPED_READBACK_CHANGES` unset and run
 This checks the complete sequence of saved RGB frames and requires at
 least one nonuniform frame. Keep all checkpoints and readbacks private.
 
+Use `build/ps5_live --window "$SOURCE" --execute-scoped` on a foreground
+macOS desktop. The window snapshots each retired display surface before
+guest reuse. Offscreen work and blank flips supply no image. Resizing
+fits the guest aspect ratio above the controls. Closing cancels the session.
+Omit `--window` for headless execution. The readback options work in both modes.
+Only a positive Metal presentation timestamp produces `WINDOW first_presented=1`.
+
+For an interactive check, build `window_lifecycle_test` explicitly and run
+`build/window_lifecycle_test`. It requires a visible desktop and verifies
+presentation before and after resize, close, and a second launch in the
+same process. The default CTest suite stays headless.
+
 For repeated debugging with `--execute-scoped`, see [saving and restoring
 guest checkpoints](docs/scoped-checkpoints.md). Add [runtime validation](docs/scoped-runtime-validation.md) to inspect failed imports, provider errors and the preceding 256 call attempts.
 

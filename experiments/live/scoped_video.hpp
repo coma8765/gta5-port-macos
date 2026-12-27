@@ -47,7 +47,6 @@ public:
         return {{{group->addresses[0], size}, {group->addresses[1], size}}};
     }
 
-    uint64_t last_flip_argument() const { return last_argument; }
     uint64_t last_flip_ticks() const { return last_counter; }
     uint64_t retired_surface_sequence(uint32_t index) const {
         return graphics_started && index != UINT32_MAX && index == current_index ? flip_count : 0;

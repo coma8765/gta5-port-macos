@@ -141,8 +141,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_apr_trace.py" "$<TARGET_FILE:scoped_apr_test>")
 
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
-        experiments/gpu/scoped_indexed.mm)
-    set_source_files_properties(experiments/gpu/scoped_indexed.mm PROPERTIES
+        experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
+    set_source_files_properties(experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(live_session PRIVATE "-framework Foundation" "-framework Metal")
     target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
@@ -202,6 +202,12 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         set_tests_properties(runtime.sample_stream PROPERTIES FIXTURES_REQUIRED vorbis_tone
                             TIMEOUT 10 SKIP_RETURN_CODE 77)
     endif()
+
+    # Requires a foreground desktop and a visible drawable.
+    add_executable(window_lifecycle_test EXCLUDE_FROM_ALL tests/runtime/window_lifecycle.mm experiments/live/window.mm)
+    target_compile_options(window_lifecycle_test PRIVATE -fobjc-arc)
+    ps5_sign_cpu(window_lifecycle_test)
+    target_link_libraries(window_lifecycle_test PRIVATE live_session "-framework AppKit" "-framework QuartzCore")
 
     add_executable(window_checkpoint_test tests/live/window_checkpoint.cpp)
     target_include_directories(window_checkpoint_test PRIVATE experiments/live src include)

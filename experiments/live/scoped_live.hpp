@@ -80,5 +80,5 @@ struct Checkpoints {
     }
 };
 struct Window;
-int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, Backend, const Window*);
+int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*);
 }
