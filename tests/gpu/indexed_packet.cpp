@@ -133,7 +133,7 @@ void indexed_occlusion() {
     } catch (const Error& e) { check(std::string_view(e.reason) == "unsupported_indexed_query_flip"); }
     auto child = w;
     child.insert(child.end(),draw.begin(),draw.end());
-    constexpr Word next = 0x400000;
+    static constexpr Word next = 0x400000;
     const Words root{0xc0017600,0xd,11,0xc00c3f00,1,0,0,0,0,0,0,next,0,Word(child.size()),0,0,0};
     const Snapshot snapshot{next,{reinterpret_cast<const uint8_t*>(child.data()),child.size()*4}};
     auto chain = [&] { return plan_indexed_segments({root,{&snapshot,1}},base,uma); };
@@ -148,6 +148,48 @@ void indexed_occlusion() {
           b.occlusion_address == 0 && b.indices.draw_offset == w.size()+10 &&
           register_value(a.registers,0x2c0d) == 11 && register_value(a.registers,0x2c0c) == 22 &&
           register_value(b.registers,0x2c0c) == 33);
+    // A terminal conditional jump can separate the end registers from
+    // RELEASE_MEM. Only the first eight child words complete the query.
+    const Words release(w.end()-8,w.end());
+    auto split = [&](const Words& tail, IndexedTailPolicy policy, Address target = next, Word mode = 1) {
+        Words parent(w.begin(),w.end()-8);
+        parent.insert(parent.end(),{0xc00c3f00,mode,0,0,0,0,0,0,
+                                    Word(target),Word(target>>32),Word(tail.size()),0,0,0});
+        const Snapshot data{target,{reinterpret_cast<const uint8_t*>(tail.data()),tail.size()*4}};
+        return plan_indexed_segments({parent,{&data,1}},base,policy);
+    };
+    constexpr size_t boundary = 97+14;
+    auto continued = release;
+    continued.insert(continued.end(),draw.begin(),draw.end());
+    const auto across = split(continued,uma);
+    check(across.draws == 2 && across.queries.size() == 1 && across.segments.size() == 2 &&
+          across.queries.front() == IndexedOcclusionQuery{result,0,85,boundary,0x200000001ull});
+    const auto& parent = across.segments.front();
+    const auto& resumed = across.segments.back();
+    check(parent.consumed == boundary && parent.queue.steps.size() == 1 &&
+          resumed.offset == boundary && resumed.address == next && resumed.queue.steps.size() == 1);
+    const auto& measured = std::get<IndexedDrawStep>(parent.queue.steps.front());
+    const auto& later = std::get<IndexedDrawStep>(resumed.queue.steps.front());
+    check(measured.occlusion_address == result && measured.indices.draw_offset == 85 &&
+          register_value(measured.registers,0x2c0c) == 22 && later.occlusion_address == 0 &&
+          later.indices.draw_offset == 8+10 && register_value(later.registers,0x2c0c) == 33);
+    const auto exact = split(release,uma);
+    check(exact.queries == across.queries && exact.segments.at(1).queue.steps.empty());
+    reject([&] { split(continued,IndexedTailPolicy::reject); });
+    reject([&] { split(continued,uma,next,0x301); });
+    reject([&] { split({},uma); });
+    reject([&] { split(continued,uma,result+256); });
+    for (auto index : {0,1,2,3,4,7}) {
+        auto wrong = continued;
+        wrong[index] ^= 1;
+        reject([&] { split(wrong,uma); });
+    }
+    auto delayed = continued;
+    delayed.insert(delayed.begin(),{0xc0017600,0xc,44});
+    reject([&] { split(delayed,uma); });
+    reject([&] { split(Words(draw.begin(),draw.end()),uma); });
+    reject([&] { split(Words(release.begin(),release.end()-1),uma); });
+
     const auto alias = query(base);
     std::copy(alias.begin(),alias.end(),child.begin());
     reject(chain);
