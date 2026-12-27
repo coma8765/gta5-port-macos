@@ -1429,7 +1429,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     break;
                 }
             } else if (b.required.module == "libSceNgs2.prx")
-                value = services::scoped_ngs2(ngs2, modules.loaded(0x0b), b, pc, engine.memory(), regs);
+                value = services::scoped_ngs2(ngs2, modules.loaded(0x0b), b, pc, engine.memory(), regs,
+                    mappings, nid == services::ngs2_pan_init_nid ? engine.scalar_args(thread)[0] : 0);
             else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
             else throw std::runtime_error("unsupported_scoped_service");

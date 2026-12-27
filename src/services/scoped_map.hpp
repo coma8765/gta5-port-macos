@@ -106,6 +106,16 @@ public:
     uint64_t mapped_bytes() const { return used; }
     std::span<const Mapping> query_mappings() const { return mappings; }
 
+    // Audio blocks must fit one ordinary CPU-only direct mapping. Do not
+    // admit sparse, shader-owned, retyped or GPU-visible storage here.
+    bool cpu_contains(uint64_t address, uint64_t size) const {
+        return size && std::ranges::any_of(mappings, [&](const auto& m) {
+            return (m.flags == 0x10 || m.flags == 0x400010) && m.type_override == UINT32_MAX &&
+                   (m.protection == 2 || m.protection == 3 || m.protection == 0xc2) &&
+                   address >= m.address && size <= m.size && address - m.address <= m.size - size;
+        });
+    }
+
     // One heap slab can span multiple adjacent physical allocations.
     // map() forbids virtual overlap, so disjoint intersections must sum
     // to the entire request. The live caller separately verifies that

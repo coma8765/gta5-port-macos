@@ -51,18 +51,19 @@ void binding_checks() {
     check(services::ngs2_query_binding(b, trap));
     Memory memory;
     services::Ngs2 audio;
+    services::DirectMemory mappings;
     cpu::Registers regs{};
     regs.rsi = 8;
     for (bool loaded : {false, true}) {
         try {
-            services::scoped_ngs2(audio, loaded, b, loaded ? trap + 1 : trap, memory, regs);
+            services::scoped_ngs2(audio, loaded, b, loaded ? trap + 1 : trap, memory, regs, mappings);
             check(false);
         } catch (const std::runtime_error& error) {
             check(std::string_view(error.what()) ==
                   (loaded ? "unsupported_scoped_service" : "ngs2_module_not_loaded"));
         }
     }
-    check(!memory.writes && !services::scoped_ngs2(audio, true, b, trap, memory, regs));
+    check(!memory.writes && !services::scoped_ngs2(audio, true, b, trap, memory, regs, mappings));
     check(memory.writes == 1 && !audio.lookup(services::Ngs2::system_handle));
     check(!services::ngs2_query_binding(b, trap + 1));
     b.selected->identity.version = "257/2";
@@ -340,7 +341,19 @@ void create_checks() {
     fails("invalid_ngs2_voice_backing", setup_sampler);
     mem.bytes[rack_info + 168] ^= 1;
     corrupt(pcm, 36, setup_sampler);
-    check(!setup_sampler());
+    {
+        // Scoped voice control must reach the sampler state machine, not a mixer.
+        constexpr uint64_t trap = 0x72000000;
+        loader::Binding b{};
+        b.symbol = std::string(services::ngs2_voice_control_nid) + "#B#A";
+        b.type = 7;
+        b.value = trap;
+        b.decision = loader::BindingDecision::bound;
+        b.required = {"libSceNgs2.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
+        b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, trap};
+        check(!services::scoped_ngs2(system, true, b, trap, mem, {.rdi=0x1000, .rsi=pcm},
+                                      services::DirectMemory{}));
+    }
     fails("invalid_ngs2_sampler_sequence", patch_sampler);
     fails("unsupported_ngs2_voice_count", [&] { system.sampler_run(mem, 0x1000, matrix, 2); });
     fails("ngs2_command_unreadable", [&] { system.sampler_run(mem, 0x1000, UINT64_MAX, 1); });

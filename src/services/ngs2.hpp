@@ -459,7 +459,7 @@ public:
     // AnyPS5 Ngs2Types.hpp:560-569,579-585. Only a single checked I16
     // block is accepted. Keep only its validated guest address for optional playback.
     uint32_t sampler_block(cpu::GuestMemory& memory, uint64_t handle, uint64_t command,
-                           uint64_t expected_block, const DirectMemory& direct, bool headless = false) {
+                           uint64_t expected_block, const auto& direct, bool headless = false) {
         auto& sample = checked_sample(memory, handle);
         if (!headless && (sample.queued || voice_playing(handle)))
             throw std::runtime_error("invalid_ngs2_sampler_sequence");
@@ -517,7 +517,7 @@ public:
     // Headless continuation uses the same owned handles, typed records and
     // metadata as startup. The guest render buffer stays silent.
     uint32_t headless_voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command,
-                                    const DirectMemory& direct) {
+                                    const auto& direct) {
         const auto header = sampler_command<std::array<uint32_t, 2>>(memory, command);
         if (handle < sampler_id || handle - sampler_id >= sampler_voices)
             return voice_control(memory, handle, command);
