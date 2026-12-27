@@ -27,6 +27,12 @@ void deadline_options() {
     };
     constexpr auto flag = "--scoped-seconds";
     parse({}, 360);
+    parse({"--shader-library", "cache"}, 360);
+    parse({"--shader-library", "cache", "--shader-requests", "new",
+           "--shader-exporter", "tools", "--shader-store", "store"}, 360);
+    parse({"--shader-requests", "new"}, 0);
+    parse({"--shader-library", "cache", "--shader-exporter", "tools"}, 0);
+    parse({"--shader-library", "cache", "--shader-library", "other"}, 0);
     parse({flag, "1", "--unicorn"}, 1);
     parse({"--experimental-fexcore", "--large-mappings", flag, "1800"}, 1800);
     parse({flag, "360", flag, "5"}, 0);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "runtime/bounded.hpp"
+#include "realtime.hpp"
 
 #include <filesystem>
 
@@ -27,5 +27,6 @@ struct RealtimeOptions {
     bool benchmark_advance{}, benchmark_record{};
 };
 
+SessionRender session_renderer(RealtimeOptions);
 void bind_realtime(Limits&, const RealtimeOptions&);
 }

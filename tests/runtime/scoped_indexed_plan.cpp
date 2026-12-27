@@ -1,5 +1,8 @@
 #include "scoped_queue.hpp"
 #include "scoped_feedback.hpp"
+#include "scoped_automatic.hpp"
+#include <iostream>
+#include "../gpu/observed_fixture.hpp"
 
 #include <algorithm>
 #include "scoped_chain_draw.hpp"
@@ -62,6 +65,69 @@ public:
 }
 
 int main() try {
+    {
+        auto live = observed_fixture();
+        auto& words = live.commands.words;
+        for (size_t i = 0; i < words.size(); i += ((words[i] >> 16) & 0x3fff) + 2) {
+            if (words[i] != 0xc0036300) continue;
+            auto table = std::ranges::find(live.resources, words[i + 1], &gpu::Resource::address);
+            const std::array<uint32_t, 4> counts{0x8b, 24, 0xb, words[i + 4] > 28 ? 40u : 24u};
+            auto size = table->bytes.size();
+            table->bytes.resize(size + sizeof(counts));
+            std::memcpy(table->bytes.data() + size, counts.data(), sizeof(counts));
+            words[i + 4] += 2;
+        }
+        auto paused = live;
+        std::erase_if(paused.resources, [](const auto& r) {
+            return r.address < 0x30000 || (r.address >= 0x1000000 && r.address <= 0x2000000);
+        });
+        auto alias = paused;
+        try {
+            plan_automatic_inputs(alias, 0x10000, [](uint64_t, std::span<uint8_t>) { check(false); });
+            check(false);
+        } catch (const gpu::Error& error) {
+            check(std::string_view(error.reason) == "agc_descriptor_alias");
+        }
+        const auto inputs = plan_automatic_inputs(paused, 0, [&](uint64_t address, std::span<uint8_t> data) {
+            // The scalar planner covers the entire V# allocation.
+            if (address == 0x15000 && data.size() == 91 * 16) return;
+            if (address == 0x16000 && data.size() == 16) return;
+            const auto it = std::ranges::find(live.resources, address, &gpu::Resource::address);
+            check(it != live.resources.end() && it->bytes.size() == data.size());
+            std::ranges::copy(it->bytes, data.begin());
+        });
+        check(inputs.sampled.empty() && paused.resources.size() == live.resources.size());
+        struct Labels {
+            unsigned scratch{};
+            void stage_scratch(size_t, uint64_t, uint32_t value) { check(value == scratch++ % 2); }
+            void stage(uint64_t, std::span<const uint8_t>) { check(false); }
+        } labels;
+        auto sync = stage_automatic_labels(inputs.frame, paused.commands, labels);
+        check(labels.scratch == 6 && sync.waits == 3 && sync.releases == 3 && sync.acquires == 6);
+    }
+    for (bool fresh : {false, true}) {
+        using Work = ScopedQueueWork;
+        auto frame = observed_fixture();
+        auto& words = frame.commands.words;
+        check(scoped_queue_work(frame, fresh) == Work::automatic);
+        auto resumed = frame;
+        resumed.commands.words.erase(resumed.commands.words.begin(), resumed.commands.words.begin()+2);
+        check(scoped_queue_work(resumed, fresh) == Work::automatic);
+        words.insert(words.end(), {0xc0021018, 1, 1, 0});
+        check(scoped_queue_work(frame, fresh) == Work::automatic);
+        words.insert(words.end(), {0xc0033500, 3, 0, 3, 0});
+        check(scoped_queue_work(frame, fresh) == Work::indexed);
+        words.insert(words.end(), {0xc0023f00, 0x700000, 0, 0x0f200003});
+        check(scoped_queue_work(frame, fresh) == Work::chain);
+        words = {0xc004105c, 1, 0, 1, 0, 0, 0xc0064900, 0, 0, 0, 0, 0, 0, 0};
+        check(scoped_queue_work(frame, fresh) == Work::sync);
+        // Header-shaped data in a register write cannot select automatic work.
+        words = {0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0, 0xc0017600, 9, 0xc0012d00};
+        check(scoped_queue_work(frame, fresh) == (fresh ? Work::initial : Work::indexed));
+        words.insert(words.end(), {0xc0012d00, 3, 2});
+        frame.queue_id = 2;
+        check(scoped_queue_work(frame, fresh) == Work::sync);
+    }
     constexpr uint32_t base = 0x1000000, dcb = base + 0x100, label = base + 0x1000;
     constexpr uint32_t pred = base + 0x2000, descriptor = base + 0x3000;
     gpu::SubmissionCapture capture{};
@@ -771,6 +837,9 @@ int main() try {
     expected[scratch - base] = 1;
     check(snapshot() == expected && !engine->began_execution());
     return 0;
+} catch (const gpu::Error& e) {
+    std::cerr << e.reason << " " << e.offset << '\n';
+    return 1;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;

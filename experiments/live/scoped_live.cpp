@@ -32,6 +32,7 @@
 #include "scoped_indexed.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_queue.hpp"
+#include "scoped_automatic.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "startup_mapping.hpp"
@@ -190,6 +191,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    uint32_t suspended_serial{};
     QueueCompletion completions{services::VideoBuffers::Registration{}.addresses.size()};
     ScopedReadback readback;
     ScopedQueueRegisters queue_registers;
@@ -825,6 +827,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                                      capture, descriptor, clock_ticks, owned);
                     });
                     break;
+                case Work::automatic: {
+                    const auto completed = execute_scoped_automatic(engine, mappings, shaders, video,
+                        capture, descriptor, owned, flip_ticks, completions, suspended_serial, options.render,
+                        options.varied ? &varied_flip : nullptr);
+                    result = completed.sync;
+                    surface_flip(completed, video.last_flip_ticks());
+                    break;
+                }
                 case Work::indexed: {
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                         capture, descriptor, clock_ticks, owned, flip_ticks,
@@ -999,6 +1009,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                        nid == agc_suspend_point_nid) {
                 if (parked) throw std::runtime_error("scoped_rewind_pending");
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
+                suspended_serial = progress.serials[0];
             } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
                                             ? scoped_driver_progression_index(b, pc)
                                             : services::progression_index(b, pc);
