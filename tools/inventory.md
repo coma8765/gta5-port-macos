@@ -50,7 +50,7 @@ execution. Check the action column before prioritizing error and exit paths.
 
 Primary indicates a base profile binding. Local, adapted and offline come
 from the progression registry. Scoped and fallback identify extra routes
-in the scoped profile. The two profiles are planned independently.
+in the scoped profile. Both plans use the shared catalog with the capabilities of each runtime.
 An apostrophe protects NIDs beginning with a sign in spreadsheet applications.
 
 After the inventory scan above, build the optional read-only probe with

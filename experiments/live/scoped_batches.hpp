@@ -246,7 +246,7 @@ inline constexpr BatchImport batch_imports[] = {
     {6, "libSceTextToSpeech2.prx", "libSceTextToSpeech2", "8ntsRd07EQA", 257},
     {6, "libSceTextToSpeech2.prx", "libSceTextToSpeech2", "08JSg9p6bgQ", 257},
 };
-// Reserve the tail of the RX trampoline page. scoped_profile checks the
+// Reserve the tail of the RX trampoline page. The catalog checks the
 // end of its 16-byte callback slots before installing any of these pairs.
 inline constexpr auto batch_first = traps + 3 * page + 0xc00;
 inline constexpr auto batch_end = batch_first + 2 * std::size(batch_imports);

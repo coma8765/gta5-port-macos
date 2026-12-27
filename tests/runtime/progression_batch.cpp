@@ -1,5 +1,5 @@
 #include "live_reuse.hpp"
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
 #include "runtime/dynamic_import.hpp"
 #include <charconv>
 #include <iostream>
@@ -61,8 +61,8 @@ int main(int argc, char** argv) {
     unsigned batch{};
     if (argc != 2 || std::from_chars(argv[1], argv[1]+std::char_traits<char>::length(argv[1]), batch).ec != std::errc{})
         return 2;
-    auto live = profile(Through::launch, true, true, true);
-    auto scoped = scoped_profile(nullptr);
+    auto live = provider_catalog(realtime_providers);
+    auto scoped = provider_catalog(session_providers(nullptr));
     offer_progression(live);
     offer_progression(scoped, true);
     // First 20 size queries predate this expansion. Skip the older libc/UDS

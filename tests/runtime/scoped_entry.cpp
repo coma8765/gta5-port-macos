@@ -226,7 +226,7 @@ struct Application {
         };
         const auto vt = std::ranges::find(objects.exports(), "byV+FWlAnB4", &NativeExport::nid);
         bind(vt->nid, vt->address, SymbolKind::data, 16);
-        const auto catalog = scoped_profile(&objects);
+        const auto catalog = provider_catalog(session_providers(&objects));
         const auto libc = std::ranges::find(catalog.native_dependencies, "libc.prx", &NativeDependency::dependency);
         for (auto nid : {"bzQExy189ZI", "Qazy8LmXTvw"}) {
             const auto offer = std::ranges::find(libc->exports, nid, &NativeExport::nid);

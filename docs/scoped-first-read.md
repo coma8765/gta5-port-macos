@@ -28,7 +28,7 @@ Set `PS5_VERIFY_ARCHIVE_READ=1` to compare guest memory with nonempty data copie
 
 ## Private diagnostics
 
-Set `PS5_IMPORT_REPORT=1` for `ps5_inventory_probe --startup` to emit import records on stderr. Each record gives the symbol index, module, library, identifier, type, binding state and two version words. The normal JSON result stays on stdout.
+Set `PS5_IMPORT_REPORT=1` for `ps5_inventory_probe --startup` to emit import records on stderr. Each record gives the symbol index, module, library, identifier, type, binding state and two version words. The optional inventory regression uses `PS5_IMPORT_REPORT=providers` to append the selected guest address, or zero for a missing provider. Keep this output local. The normal JSON result stays on stdout.
 
 Set `PS5_SERVICE_TIMING=1` for `ps5_live --execute-scoped` to log service attempts on stderr. A `SERVICE_NS` line contains the prior completed count, indexed flips, module, identifier, handler thread CPU nanoseconds and completion flag. The timer includes service validation and excludes guest execution, waiting and printing the log line. Timing perturbs short calls. A failed or deferred call measures only the attempted dispatch. Keep diagnostics disabled for ordinary runs.
 

@@ -1,3 +1,4 @@
+#include "provider_catalog.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/direct_service_calls.hpp"
 #include "live.hpp"
@@ -210,8 +211,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
-    const auto options = profile(through, prep.limits.dynamic_agc, progression,
-                                 prep.limits.headless_audio || bool(prep.limits.audio_sink));
+    const auto options = provider_catalog({
+        .through = through, .dynamic_agc = prep.limits.dynamic_agc, .progression = progression,
+        .headless_audio = prep.limits.headless_audio || bool(prep.limits.audio_sink)});
     auto plan = plan_typed(result.module, reader, options);
     constexpr std::array optional_progression_imports{
         std::pair{swprintf_trap, services::swprintf_binding},

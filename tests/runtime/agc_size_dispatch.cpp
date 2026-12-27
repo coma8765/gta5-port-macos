@@ -1,4 +1,4 @@
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
 #include "runtime/dynamic_import.hpp"
 
 #include <stdexcept>
@@ -29,9 +29,9 @@ void reject(const loader::Binding& b, uint64_t pc) {
 }
 
 int main() {
-    const auto live = profile(Through::launch, true, true);
-    const auto scoped = scoped_profile(nullptr);
-    const auto disabled = profile(Through::launch, true, false);
+    const auto live = provider_catalog({Through::launch, true, true});
+    const auto scoped = provider_catalog(session_providers(nullptr));
+    const auto disabled = provider_catalog({Through::launch, true, false});
     for (size_t i = 0; i < services::agc_sizes.size(); ++i) {
         const auto nid = services::agc_sizes[i].nid;
         const auto pc = address(live, nid);

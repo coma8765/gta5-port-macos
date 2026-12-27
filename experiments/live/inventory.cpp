@@ -51,6 +51,7 @@ void entry_relocations(const char* source, std::span<const ps5::loader::NativeDe
               << R"(,"libraries":)" << counts.libraries
               << R"(,"exact":)" << counts.exact
               << R"(,"missing":)" << counts.missing
+              << R"(,"ambiguous":)" << counts.ambiguous
               << R"(,"incompatible":)" << counts.incompatible
               << R"(,"eager":)" << counts.eager
               << R"(,"eager_unmatched":)" << counts.eager_unmatched << '}';
@@ -70,8 +71,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--compare") {
         auto bare = preflight(argv[2], Request::check);
         // bind_realtime sets continue_submission, enabling progression in start.cpp.
-        auto options = live_profile::profile(live_profile::Through::launch, /*dynamic_agc=*/true,
-                                  /*progression=*/true, /*headless_audio=*/true);
+        auto options = live_profile::provider_catalog(live_profile::realtime_providers);
         auto launch = preflight(argv[2], Request::check, options);
         options.select_requested_dependencies = true;
         auto catalog = preflight(argv[2], Request::check, options);
@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
         return bare.complete && launch.complete && catalog.complete && std::cout ? 0 : 1;
     }
     if (argc != 2) return 2;
-    auto report = preflight(argv[1], Request::check, live_profile::profile(live_profile::Through::video_out));
+    auto report = preflight(argv[1], Request::check, live_profile::provider_catalog({live_profile::Through::video_out}));
     std::cout << report.json << '\n';
     return report.complete && std::cout ? 0 : 1;
 }

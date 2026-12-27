@@ -14,7 +14,7 @@ Keep the source unchanged while the probe runs. It compares bare preflight, the 
 
 The report separates raw entry relocation counts from binding decisions across mapped modules. For large ordinary tables, add `compact_relative_count` to the sum of decision counts to account for every planned record. Compact entries have no individual binding decision and the count does not prove execution.
 
-The `native_imports` diagnostic counts referenced undefined symbol indices once each. It resolves the library and module IDs in scoped names independently, including single-character IDs beyond A–Z. It compares dependency, module, library, version words, ABI, symbol identifier and kind. An exact catalog match supplies no binding authority. A missing identifier and a known identifier with incompatible metadata are reported separately.
+The `native_imports` diagnostic counts referenced undefined symbol indices once each. It resolves the library and module IDs in scoped names independently, including single-character IDs beyond A–Z. It compares dependency, module, library, version words, ABI, symbol identifier and kind. An exact catalog match supplies no binding authority. The diagnostic separates missing identifiers, incompatible metadata and ambiguous offers.
 
 A successful inspection can report a blocked launch. Null decision counts mean planning stopped early. No static result establishes GPU completion, presentation or input.
 
@@ -30,22 +30,18 @@ A successful inspection can report a blocked launch. Null decision counts mean p
 | U5 | Interactive input is neutral on cancellation. Only explicit `--realtime-gameplay` uses the Animal Well menu hashes and scripted Cross input. | Prove visible interactive restarts on the shared UI. |
 | U6–U7 | The previous compatibility path and its golden hashes remain available. | Remove the remaining title assumptions and run the full cold, warm and A → B → A checks. |
 
-## Second-title startup providers
+## Shared startup providers
 
-Run the provider check separately from the baseline comparison.
+Both launchers request the [provider catalog](../../../experiments/live/provider_catalog.hpp) with the services and storage they can install. The staged launcher keeps its exact dependency contract and fixed trap addresses. Session services add independent library IDs, callbacks, offline policies and optional libc object backing. Both layouts require the same exact module and library versions, ABI, NID and symbol kind. Functions use the guest System V AMD64 convention. Data has no calling convention. Duplicate exact matches block planning.
+
+The static startup probe always uses session capabilities. It reports rejected eager imports and deferred lazy slots before execution. Compare two local inventories with the following commands.
 
 ```sh
 build/ps5_inventory_probe --startup "$SOURCE"
+python3 -B tests/provider_inventories.py build/ps5_inventory_probe "$ANIMAL_WELL" "$PATHLESS"
 ```
 
-This static check selects the existing exact catalog for its original dependency set. The scoped catalog resolves each referenced module/library pair independently. A matching executable, metadata and a supported `sce_module/libc.prx` ELF are required for the extended libc data profile. All inputs stay local. A successful check can still report unresolved imports, deferred calls or unverified initialization.
-
-| Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,187 | 0 |
-
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 449 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+The optional test needs the original Animal Well input and the patched The Pathless modules with application metadata. It reads the coverage CSV only in the test and compares shared identities across both inputs. Keep reports and inputs local. The interactive coverage columns measure the fixed trap layout separately. Handler dispatch remains specific to the active runtime.
 
 ### Adaptation and limits
 

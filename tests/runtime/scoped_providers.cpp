@@ -1,4 +1,4 @@
-#include "scoped_providers.hpp"
+#include "provider_catalog.hpp"
 #include "scoped_compare_progress.hpp"
 #include "scoped_driver.hpp"
 #include "runtime/generated_startup.hpp"
@@ -708,7 +708,7 @@ int main() try {
     stops("unsupported_float_math_arguments", [] { services::fallback_math("Q+xU11-h0xQ", -1.f); });
     stops("unsupported_float_math_arguments", [] { services::fallback_math("ZE6RNL+eLbk", INFINITY); });
     stops("unsupported_float_math_result", [] { services::fallback_math("8zsu04XNsZ4", 1000.f); });
-    const auto actual = scoped_profile(nullptr);
+    const auto actual = provider_catalog(session_providers(nullptr));
     {
         const auto dep = std::ranges::find_if(actual.native_dependencies, [](const auto& item) {
             return item.library == "libkernel" && item.dependency == "libkernel.prx";

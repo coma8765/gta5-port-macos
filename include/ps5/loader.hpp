@@ -41,10 +41,16 @@ enum class NativeStartup {
     // or, for offline_unused, no references to either ID.
     offline_lazy, offline_unused
 };
+enum class NativeCallingConvention { none, sysv_amd64 };
+constexpr NativeCallingConvention native_convention(SymbolKind kind) {
+    return kind == SymbolKind::function ? NativeCallingConvention::sysv_amd64
+                                        : NativeCallingConvention::none;
+}
 struct NativeExport {
     std::string nid;
     SymbolKind kind{SymbolKind::unknown};
     uint64_t address{};
+    NativeCallingConvention convention{native_convention(kind)};
 };
 struct NativeDependency {
     std::string dependency, module, library;
@@ -68,7 +74,7 @@ struct LinkOptions {
     // keeps the exact dependency contract for pinned launchers.
     bool select_requested_dependencies{};
     // Opt in to independent native module and library IDs. Supply one
-    // NativeDependency per catalog pair. Only referenced pairs offer symbols.
+    // NativeDependency per pair, version and ABI. Only exact matches offer symbols.
     bool scoped_native{};
 };
 
