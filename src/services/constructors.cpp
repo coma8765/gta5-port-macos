@@ -10,8 +10,8 @@ void ConstructorServices::destroy_mutex(cpu::GuestMemory& memory, uint64_t addre
     sync.dispatch(mutex_destroy_nid, memory, {.rdi = address}, 0);
 }
 
-uint32_t ConstructorServices::mutex(cpu::GuestMemory& memory, unsigned thread, uint64_t address, bool unlock) {
-    return uint32_t(sync.dispatch(unlock ? mutex_unlock_nid : mutex_lock_nid, memory, {.rdi = address}, thread));
+uint32_t ConstructorServices::mutex(cpu::GuestMemory& memory, uint64_t fs, uint64_t address, bool unlock) {
+    return uint32_t(sync.dispatch(unlock ? mutex_unlock_nid : mutex_lock_nid, memory, {.rdi = address}, fs));
 }
 
 void ConstructorServices::invoke(cpu::Engine& engine, unsigned thread, const loader::Binding& b,
@@ -32,7 +32,7 @@ void ConstructorServices::invoke(cpu::Engine& engine, unsigned thread, const loa
     } else if (libc_function_binding(b, trap, "8zTFvBIAIN8")) { // memset
         engine.set_rax(thread, guest_memset(memory, regs.rdi, regs.rsi, regs.rdx));
     } else if (libc_function_binding(b, trap, mutex_init_nid)) {
-        engine.set_rax(thread, sync.dispatch(mutex_init_nid, memory, regs, thread));
+        engine.set_rax(thread, sync.dispatch(mutex_init_nid, memory, regs, regs.fs));
     } else if (libc_function_binding(b, trap, cxa_atexit_nid)) {
         if (!regs.rdi) throw std::runtime_error("invalid_destructor");
         if (destructors.size() >= capacity) throw std::runtime_error("destructor_limit");

@@ -7,7 +7,6 @@
 #include "services/scoped_audio.hpp"
 #include "services/scoped_wide.hpp"
 #include "services/memory.hpp"
-#include <thread>
 
 namespace ps5::runtime::live_profile {
 // Same packet encoders as scoped launch. The live path uses fixed buffers
@@ -64,13 +63,6 @@ public:
         if (nid == services::wcslen_nid) return services::scoped_wide(nid, mem, r);
         if (nid == services::memmove_nid) return services::guest_memmove(mem, r.rdi, r.rsi, r.rdx);
         if (nid == "mXlxhmLNMPg") return services::scoped_integer(nid, mem, r, 0);
-        if (nid == "1jfXLRVzisc") {
-            // Bound the serialized guest wait. Never sleep the presentation thread.
-            const auto us = uint32_t(r.rdi);
-            if (us > 1000000) throw std::runtime_error("live_sleep_limit");
-            std::this_thread::sleep_for(std::chrono::microseconds(us));
-            return 0;
-        }
         throw std::runtime_error("unsupported_live_provider");
     }
 };

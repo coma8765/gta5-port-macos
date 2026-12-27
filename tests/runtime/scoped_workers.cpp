@@ -38,6 +38,28 @@ void scaled_timer() {
     check(counter.read() - ticks >= services::Counter::frequency() * 3 / 1000, "scaled TSC elapsed");
     check(resumed.thread == id && !session.waits.delay(resumed, 33, 3000), "scaled timer double park");
     session.waits.validate(33);
+
+    services::ScopedEqueue queues;
+    auto sleep = event;
+    runtime::Session serial(*engine, std::array{id}, 64, 16, Host::now() + 2s);
+    auto delay = [&](uint32_t us, std::stop_token stop = {}) {
+        sleep.exit.state.rdi = us;
+        return serial.waits.serialized_wait(sleep, 34, stop, [&] {
+            return runtime::kernel_wait(serial.waits, queues, engine->memory(), scoped_usleep_nid, sleep, 34);
+        });
+    };
+    check(!delay(0), "zero sleep failed");
+    const auto began = Guest::steady_now();
+    check(!delay(500) && !delay(500) && Guest::steady_now() - began >= 1ms,
+          "serialized sleep lost guest deadline or skipped second delay");
+    std::stop_source cancel;
+    cancel.request_stop();
+    try {
+        delay(2000000, cancel.get_token());
+        throw std::runtime_error("cancelled sleep completed");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "cancelled", "wrong sleep cancellation");
+    }
 }
 }
 
@@ -385,8 +407,7 @@ int main() try {
     check(!receive(), "consume previous notification");
     for (uint64_t timeout : {500u, 30000000u}) {
         check(memory.write(request.r8, std::bit_cast<Word>(timeout)) == cpu::CopyResult::ok, "set timeout");
-        expect(receive, "equeue_would_block");
-        session.waits.sleep_until_ready(idle, 45, queues.deadline(parent_fs));
+        check(!runtime::kernel_wait(session.waits, queues, memory, ops.back(), idle, 45), "queue did not park");
         if (timeout > 500) {
             check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "timed event");
             session.waits.notify_queues(queues);
@@ -397,6 +418,17 @@ int main() try {
         check(receive() == (timeout == 500 ? 0x8002003cu : 0u) && !queues.has_timed_waits(),
               "timed queue completion");
     }
+    runtime::Session serial(*engine, std::array{parent}, 64, 16,
+                            std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    auto serial_receive = [&] {
+        return serial.waits.serialized_wait(idle, 46, {}, [&] {
+            return runtime::kernel_wait(serial.waits, queues, memory, ops.back(), idle, 46);
+        });
+    };
+    check(memory.write(request.r8, std::bit_cast<Word>(uint64_t{500})) == cpu::CopyResult::ok, "timeout");
+    check(serial_receive() == 0x8002003cu && !queues.has_timed_waits(), "serialized queue timeout");
+    check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}) && !serial_receive(),
+          "serialized queue signal");
     session.waits.park(resumed, 43);
     expect([&] { session.waits.next(traps); }, "scoped_workers_blocked");
     // Simulate a delayed notification after restart with the same thread
