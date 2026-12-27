@@ -411,7 +411,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
     const bool logic = map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x64 || opcode == 0x66);
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
-    const bool shuffle_pd = map == 3 && pp == 1 && !w && !lhs && opcode == 0x05;
+    const bool mix_pd = map == 1 && pp == 1 && opcode == 0xc6;
+    const bool shuffle_pd = mix_pd || (map == 3 && pp == 1 && !w && !lhs && opcode == 0x05);
     const bool insert_byte = map == 3 && pp == 1 && !w && !wide && opcode == 0x20;
     // Do not delegate malformed insert/extract instructions to the host
     // decoder, which can execute a reserved encoding as a legacy form.
@@ -854,7 +855,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (merge_memory || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if (mix_pd || merge_memory || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1395,9 +1396,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             std::copy_n(rhs.begin() + lane, 2, value.begin() + lane + 2);
         }
     } else if (kind == Kind::shuffle_pairs) {
+        // VSHUFPD selects even outputs from VEX.vvvv and odd outputs from
+        // ModRM. VPERMILPD uses ModRM throughout. One bit per output qword.
+        Vector left{};
+        if (mix_pd && !read(UC_X86_REG_YMM0 + lhs, left)) return {};
         for (unsigned pair = 0; pair < length / 8; ++pair) {
+            const auto& input = mix_pd && !(pair & 1) ? left : rhs;
             const auto src = (pair & ~1u) | ((selector >> pair) & 1);
-            std::copy_n(rhs.begin() + 2 * src, 2, value.begin() + 2 * pair);
+            std::copy_n(input.begin() + 2 * src, 2, value.begin() + 2 * pair);
         }
     } else if (kind == Kind::insert_half) {
         if (!read(UC_X86_REG_YMM0 + lhs, value)) return {};
