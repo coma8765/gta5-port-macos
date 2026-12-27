@@ -4,7 +4,7 @@
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
 #include "services/scoped_shader.hpp"
-#include "loader/initializers.hpp"
+#include "runtime/native_crt.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/startup.hpp"
 
@@ -39,44 +39,6 @@ inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, con
                address >= s.vaddr && bytes <= s.memsz && address - s.vaddr <= s.memsz - bytes;
     }), "invalid_image_protection");
     return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
-}
-
-// A checked CRT subset. Both LEA and a GOT load can supply the second
-// registration argument. Its value is still the service handler's concern.
-inline void entry_contract(const loader::Plan& plan, std::span<const uint8_t> elf) {
-    const auto& m = plan.modules.front().module;
-    auto code = [&](uint64_t pc, size_t size) {
-        for (const auto& s : m.segments)
-            if ((s.flags & 3) == 1 && pc >= s.vaddr && size <= s.filesz &&
-                pc - s.vaddr <= s.filesz - size)
-                return elf.subspan(s.offset + pc - s.vaddr, size);
-        throw std::runtime_error("native_text_unverified");
-    };
-    const auto entry = code(m.entry, 50);
-    auto expect = [&](size_t at, std::initializer_list<uint8_t> op) {
-        check(std::ranges::equal(entry.subspan(at, op.size()), op), "native_entry_unverified");
-    };
-    expect(0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50});
-    expect(10, {0x44, 0x8b, 0x37, 0x48, 0x89, 0xf3, 0x4c, 0x8d, 0x7f, 8, 0xe8});
-    expect(25, {0x48, 0x89, 0xdf, 0xe8});
-    check(entry[33] == 0x48 && (entry[34] == 0x8b || entry[34] == 0x8d) && entry[35] == 0x3d,
-          "native_entry_unverified");
-    expect(40, {0xe8});
-    expect(45, {0xe8});
-    auto target = [&](size_t end) {
-        int32_t delta;
-        std::memcpy(&delta, entry.data() + end - 4, 4);
-        return m.entry + end + delta;
-    };
-    const auto init = target(50);
-    check(init < m.entry || init >= m.entry + entry.size(), "native_init_owner_unverified");
-    code(init, 1);
-    for (size_t end : {25, 33, 45}) {
-        check(target(end) != init, "duplicate_initializer");
-        code(target(end), 1);
-    }
-    check(loader::initializer_plan(plan, init).front().owner == loader::InitializerOwner::entry,
-          "native_init_owner_unverified");
 }
 
 // Only an offer from the active catalog can grant a return instruction.
@@ -138,9 +100,13 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
 }
 }
 
+struct ScopedStartup : PreparedStartup {
+    uint64_t init_env_return_pc{};
+};
+
 // A fresh engine owns every mapping. Discard it on any error. The plan must
 // outlive PreparedStartup, which borrows bindings for the service dispatcher.
-inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::Plan& plan,
+inline ScopedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::Plan& plan,
                                            std::span<const uint8_t> elf,
                                            const services::NativeObjects& objects) {
     using scoped_detail::check;
@@ -236,7 +202,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         budget -= rounded - start;
         reserve(start, rounded);
     }
-    scoped_detail::entry_contract(plan, elf);
+    const auto entry = crt::decode(plan, elf, crt::Callback::address_or_load);
     const auto returns = scoped_detail::callable(plan, objects);
     const bool needs_defaults = returns.contains(user_trap + 68) || returns.contains(user_trap + 70);
     if (needs_defaults) {
@@ -264,7 +230,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     arc4random_buf(canary.data(), canary.size());
     engine.map(guard, page, 4);
     engine.write(guard, canary);
-    PreparedStartup startup;
+    ScopedStartup startup;
+    startup.init_env_return_pc = image.bias + entry.environment.resume;
     startup.origin = gpu::Origin::live;
     auto verified = objects.addresses();
     verified.push_back(guard);

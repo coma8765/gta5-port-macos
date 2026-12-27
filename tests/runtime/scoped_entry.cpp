@@ -585,7 +585,8 @@ auto registers(const cpu::Registers& r) {
     return std::array{r.rip, r.rsp, r.fs, r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp};
 }
 
-auto run_entry(cpu::Engine& engine, const Application& app, const runtime::PreparedStartup& startup) {
+auto run_entry(cpu::Engine& engine, const Application& app, const ScopedStartup& startup,
+               uint64_t shift = 0) {
     auto& mem = engine.memory();
     auto read = [&](uint64_t address) {
         std::array<uint8_t, 8> bytes;
@@ -593,6 +594,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
         return std::bit_cast<uint64_t>(bytes);
     };
     const auto& r = startup.entry;
+    check(startup.init_env_return_pc == r.rip + 25 + shift, "wrong decoded init_env return");
     const auto& init = app.plan.bindings[1];
     const auto& deferred = app.plan.bindings[3];
     const auto lazy = read(deferred.target);
@@ -607,20 +609,20 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
     check(before.thread == thread && before.exit.reason == cpu::Reason::service &&
           before.exit.trap_pc == init.value && frame.rip == init.value + 1 &&
           frame.rsp == r.rsp - 48 && frame.fs == r.fs && frame.rdi == r.rdi && frame.rsi == r.rsi &&
-          services::init_env(mem, frame, init.target, r.rip + 25), "wrong init_env boundary");
+          services::init_env(mem, frame, init.target, startup.init_env_return_pc), "wrong init_env boundary");
 
     // Simulate only the handler result. The engine must execute the actual
     // RET, then the guest must forward the saved exit callback to the next PLT.
     constexpr uint64_t result = 0x1234;
     engine.set_rax(thread, result);
-    const auto resumed = session.dispatch({}, r.rip + 25);
+    const auto resumed = session.dispatch({}, startup.init_env_return_pc);
     check(resumed.thread == thread && resumed.exit.reason == cpu::Reason::stopped &&
-          resumed.exit.state.rip == r.rip + 25 && resumed.exit.state.rsp == frame.rsp + 8 &&
+          resumed.exit.state.rip == startup.init_env_return_pc && resumed.exit.state.rsp == frame.rsp + 8 &&
           resumed.exit.state.rax == result && resumed.exit.state.fs == r.fs, "guest RET failed");
     const auto stop = session.dispatch(allowed);
     check(stop.thread == thread && stop.exit.reason == cpu::Reason::service &&
           stop.exit.trap_pc == lazy && stop.exit.state.rip == lazy + 1 &&
-          stop.exit.state.rsp == frame.rsp && read(stop.exit.state.rsp) == r.rip + 33 &&
+          stop.exit.state.rsp == frame.rsp && read(stop.exit.state.rsp) == r.rip + 33 + shift &&
           stop.exit.state.rax == result && stop.exit.state.rdi == r.rsi && stop.exit.state.fs == r.fs,
           "wrong deferred import boundary");
     return std::array{registers(frame), registers(resumed.exit.state), registers(stop.exit.state)};
@@ -717,6 +719,29 @@ int main() try {
         }
         throw std::runtime_error("unsafe preparation accepted");
     };
+    {
+        // Execute alternate register MOV encodings and a padded first CALL.
+        auto variant = app;
+        auto& code = variant.elf.bytes;
+        std::copy_n(app.elf.bytes.begin() + entry + 20, 30, code.begin() + entry + 21);
+        code[entry + 20] = 0x90;
+        for (auto end : {25, 33, 40, 45, 50}) {
+            const auto operand = entry + end - 4;
+            std::array<uint8_t, 4> displacement{};
+            std::copy_n(app.elf.bytes.begin() + operand, 4, displacement.begin());
+            variant.elf.put(operand + 1, std::bit_cast<uint32_t>(displacement) - 1u);
+        }
+        code[entry + 2] = 0x8b;
+        code[entry + 3] = 0xec;
+        code[entry + 14] = 0x8b;
+        code[entry + 15] = 0xde;
+        code[entry + 27] = 0x8b;
+        code[entry + 28] = 0xfb;
+        auto guest = cpu::unicorn();
+        const auto prepared = prepare_scoped_entry(*guest, variant.plan, code, objects);
+        run_entry(*guest, variant, prepared, 1);
+    }
+    reject([](auto& a) { std::fill_n(a.elf.bytes.begin() + entry, 17, 0x90); }, "native_entry_unverified");
     reject([](auto& a) { a.elf.bytes[24]++; }, "scoped_image_mismatch");
     reject([](auto& a) { a.elf.bytes[entry + 45] = 0; }, "native_entry_unverified");
     reject([](auto& a) { a.plan.modules[0].module.init = 0x1210; }, "native_init_owner_unverified");
