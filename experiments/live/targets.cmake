@@ -123,6 +123,9 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         set_tests_properties(${group}.${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_test(NAME runtime.scoped_apr_trace COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_apr_trace.py" "$<TARGET_FILE:scoped_apr_test>")
+
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
         experiments/gpu/scoped_indexed.mm)
     set_source_files_properties(experiments/gpu/scoped_indexed.mm PROPERTIES
