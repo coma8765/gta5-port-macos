@@ -102,6 +102,44 @@ int main() try {
         }
     }
 
+    // RELEASE_MEM retains its ABI arguments across the allocator callback,
+    // while revalidating the replacement descriptor and destination.
+    constexpr auto gpu = base + 6 * page;
+    engine->map(gpu, page, 6);
+    engine->protect_data(gpu, page, 6);
+    const auto release = scoped_release_words(*engine, args, stack);
+    reject([&] { scoped_release_words(*engine, args, {base, args.rsp + 51}); }, "invalid_scoped_dcb_stack");
+    auto begin_release = [&] {
+        ScopedContextOp op;
+        op.begin_packet(args, stack, {{release.begin(), release.end()}});
+        return op;
+    };
+    auto scratch = initial;
+    scratch[2] = top - 28;
+    put(dcb, scratch);
+    auto temporary = begin_release();
+    reject([&] { temporary.advance(*engine, false); }, "invalid_agc_scratch_cursor");
+    check(!temporary.requested && get(dcb, Descriptor{}) == scratch);
+    put(dcb, initial);
+    check(begin_release().record_in_callback(*engine) == bottom && get(bottom, release) == release);
+
+    constexpr Descriptor short_buffer{gpu, gpu + 36, gpu, gpu + 36, 0x401000, 9, 2};
+    put(dcb, short_buffer);
+    reject([&] { begin_release().record_in_callback(*engine); }, "unsupported_agc_command_capacity");
+    auto op = begin_release();
+    check(!op.advance(*engine, false) && op.requested == 10 && op.callback == 0x401000 && op.user == 9);
+    check(get(dcb, Descriptor{}) == short_buffer);
+    auto into_stack = begin_release();
+    check(!into_stack.advance(*engine, false));
+    put(dcb, initial);
+    reject([&] { into_stack.advance(*engine, true); }, "invalid_agc_scratch_descriptor");
+    check(get(dcb, Descriptor{}) == initial);
+    put(args.rsp + 16, uint64_t{42});
+    put(dcb, Descriptor{gpu + 64, gpu + 104, gpu + 64, gpu + 104, 0x401000, 9, 2});
+    check(op.advance(*engine, true) == gpu + 64 && get(gpu + 64, release) == release);
+    check(get(dcb + 16, uint64_t{}) == gpu + 96);
+    reject([&] { op.advance(*engine, true); }, "invalid_agc_context_resume");
+
     // Force failed cursor publication with writable storage across a page boundary.
     constexpr auto split = base + 4 * page;
     engine->map(split - page, page, 4);

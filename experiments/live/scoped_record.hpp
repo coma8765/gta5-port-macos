@@ -169,7 +169,15 @@ public:
     uint32_t requested{};
 
     void begin_range(cpu::Engine& engine, const cpu::Registers& r, ScopedStackBounds stack, uint32_t header) {
-        auto range = scoped_detail::prepare_range(engine, r, header);
+        begin_packet(r, stack, scoped_detail::prepare_range(engine, r, header));
+    }
+
+    // Keep the encoded packet alive across a guest allocator callback. As
+    // with register ranges, only the checked temporary stack ABI may use
+    // non-GPU storage, and that temporary descriptor can never grow.
+    void begin_packet(const cpu::Registers& r, ScopedStackBounds stack, scoped_detail::RegisterRange range) {
+        if (range.words.empty() || range.words.size() > 0x4001 || range.preserved > 0x4001 - range.words.size())
+            throw std::runtime_error("invalid_agc_record_plan");
         *this = ScopedContextOp{};
         dcb = r.rdi;
         stack_ = stack;

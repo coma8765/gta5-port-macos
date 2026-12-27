@@ -502,6 +502,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             check(engine.memory().read(regs.rsp, link) == cpu::CopyResult::ok &&
                   std::bit_cast<uint64_t>(link) == pending->second.caller, "changed_scoped_return");
             if (pending->second.fallback) ++progress.fallback_calls;
+            if (pending->second.nid == scratch_release_nid) ++progress.release_packets;
             growing.erase(pending);
             engine.set_rax(thread, result);
             schedule.wake();
@@ -936,17 +937,27 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 for (const auto& [id, pending] : growing)
                     check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 const ScopedStackBounds stack{context.worker.bottom, context.worker.top};
-                auto record = [&](const ScopedContextWords& words, bool fallback = false, uint32_t header = 0) {
+                auto record_op = [&](ScopedContextOp op, bool fallback) {
                     Growth work{};
                     work.caller = progress.caller;
                     work.nid = nid;
                     work.fallback = fallback;
-                    if (header) work.op.begin_range(engine, regs, stack, header);
-                    else work.op.begin(regs.rdi, words);
+                    work.op = std::move(op);
                     value = growing.contains(thread) ? work.op.record_in_callback(engine)
                                                      : advance_context(work, false);
                     if (!value) growing.emplace(thread, std::move(work));
                     return value != 0;
+                };
+                auto record = [&](const ScopedContextWords& words, bool fallback = false, uint32_t header = 0) {
+                    ScopedContextOp op;
+                    if (header) op.begin_range(engine, regs, stack, header);
+                    else op.begin(regs.rdi, words);
+                    return record_op(std::move(op), fallback);
+                };
+                auto record_packet = [&](std::vector<uint32_t> words) {
+                    ScopedContextOp op;
+                    op.begin_packet(regs, stack, {std::move(words)});
+                    return record_op(std::move(op), false);
                 };
                 if (pc >= fallback_base && pc < fallback_end) {
                     const auto& offer = checked_fallback_offer(pc, b);
@@ -1001,7 +1012,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 else if (pc == user_trap + 202 && nid == scratch_write_nid)
                     value = scoped_write_data(engine, regs, stack);
                 else if (pc == user_trap + 204 && nid == scratch_release_nid) {
-                    value = scoped_release_mem(engine, regs, stack);
+                    const auto words = scoped_release_words(engine, regs, stack);
+                    if (!record_packet({words.begin(), words.end()})) continue;
                     ++progress.release_packets;
                 } else if (pc == user_trap + 206 && nid == scratch_wait_nid)
                     value = scoped_wait_reg_mem(engine, regs, stack);
