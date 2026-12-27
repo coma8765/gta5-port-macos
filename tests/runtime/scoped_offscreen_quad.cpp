@@ -30,7 +30,7 @@ struct Fixture {
     };
     Bank uc{{0x242,4},{0x243,0x400},{0x24a,0},{0x262,0}};
     std::map<uint64_t,std::vector<uint8_t>> memory;
-    uint64_t index = indices;
+    ps5::gpu::DrawPacket index{.base=indices, .address=indices, .bytes=12, .capacity=6, .count=6, .width=2};
     bool truncate = false;
 
     void put(uint64_t address, const auto& data) {
@@ -94,7 +94,22 @@ int main() try {
     reject([](Fixture& f) { f.cx[0x3b8] |= 9u << 14; });
     reject([](Fixture& f) { f.cx[0x390] = 256; });
     reject([](Fixture& f) { f.cx[0x390] = 255; f.cx[0x318] = UINT32_MAX; });
-    reject([](Fixture& f) { f.index = target - 2; });
+    for (auto width : {1u, 2u, 4u}) {
+        Fixture f;
+        f.uc[0x243] = width == 1 ? 0x402 : width == 2 ? 0x400 : 0x401;
+        f.index = {.base=indices, .address=indices+width, .bytes=6*width,
+                   .capacity=7, .first=1, .count=6, .width=width};
+        auto& selected = f.memory[f.index.address];
+        for (uint32_t v : {0,1,2,2,1,3}) {
+            const auto bytes = std::bit_cast<std::array<uint8_t,4>>(v);
+            selected.insert(selected.end(),bytes.begin(),bytes.begin()+width);
+        }
+        if (f.validate() != target) throw std::runtime_error("selected quad rejected");
+    }
+    reject([](Fixture& f) { f.index.address = target - 2; });
+    reject([](Fixture& f) { f.index.count = 3; f.index.bytes = 6; });
+    reject([](Fixture& f) { f.index.instances = 2; });
+    reject([](Fixture& f) { f.index.bytes = 11; });
     reject([](Fixture& f) { f.memory.at(indices)[10] = 2; });
     reject([](Fixture& f) { f.memory.at(uniforms)[32] ^= 1; });
     reject([](Fixture& f) { f.memory.at(metadata)[4] ^= 1; });

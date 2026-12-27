@@ -295,6 +295,7 @@ int main() try {
         b.address -= prefix.size() * 4;
         for (auto pos : {14, 20, 28, 31}) prefix[pad + pos] = uint32_t(b.address + (pad + 1) * 4);
         b.words.insert(b.words.begin(), prefix.begin(), prefix.end());
+        mixed.resources.push_back({0x900000, {0x42, 2, 0, 0, 4, 0, 0, 0}});
         const auto checked = plan_scoped_indexed(mixed);
         auto raw = mixed;
         raw.resources.clear();
@@ -311,6 +312,32 @@ int main() try {
             bad.commands.words[pos] = 0;
             reject(bad);
         }
+        // Structural eligibility does not imply the feedback evaluator
+        // supports this geometry. Keep the copy and barrier offsets intact.
+        auto varied = mixed;
+        auto& v = varied.commands.words;
+        v[0] = 0xc00e7600;
+        v[16] = 0xc00e7600;
+        v[17] = 0x1a;
+        v[38] = 2;
+        v[40] = 0x800000;
+        v[46] = 0x401;
+        v[48] = v[50] = 3;
+        v[49] = 6;
+        check(plan_scoped_indexed(varied).offscreen_draw == 47);
+        ++v[49];
+        reject(varied);
+        // The last indirect UC write sets width, overriding an earlier
+        // direct write even when snapshots are unavailable in pass one.
+        auto indirect = mixed;
+        auto& u = indirect.commands.words;
+        std::rotate(u.begin()+32, u.begin()+37, u.begin()+47);
+        u[41] = 0x401; // unaligned for 32-bit, valid after the UC load
+        indirect.resources.back().bytes = {0x43, 2, 0, 0, 0, 4, 0, 0};
+        check(scoped_feedback_offsets(indirect).first == 47);
+        check(plan_scoped_indexed(indirect).offscreen_draw == 47);
+        indirect.resources.back().bytes[4] = 1;
+        reject(indirect);
         auto reordered = mixed;
         auto& stream = reordered.commands.words;
         std::rotate(stream.begin() + 37, stream.begin() + 42, stream.begin() + 47);
@@ -340,8 +367,16 @@ int main() try {
     mutate(20, 0x42000000); // premature interrupt
     mutate(21, pred); // release invalidates predicate
     mutate(nop + 33, 2); // unsatisfied wait
-    mutate(offsets[0] - 9, 2); // renderer supports one instance
-    mutate(offsets[0] - 1, 0x400);
+    for (auto type : {0x400u, 0x401u, 0x402u}) {
+        auto varied = capture;
+        varied.commands.words[offsets[0] - 9] = 2;
+        varied.commands.words[offsets[0] - 1] = type;
+        check(plan_scoped_indexed(varied).draws == offsets);
+    }
+    mutate(offsets[0] - 9, 0);
+    mutate(offsets[0] - 9, gpu::generic_vertex_budget / 6); // second draw exceeds total
+    mutate(offsets[0] - 1, 0x440); // byte swap
+    mutate(offsets[0] - 1, 0x403);
     mutate(offsets[0] + 4, 0x20); // unsupported initiator modifier
     mutate(offsets[0], 0xc0031500); // dispatch
     mutate(offsets[1] + 2, UINT32_MAX); // index overrun

@@ -2,6 +2,7 @@
 #include "../gpu/scoped_mip.hpp"
 #include "../gpu/shader_preparation.hpp"
 #include "scoped_scissors.hpp"
+#include "scoped_graphics_user.hpp"
 
 #include "gpu/draw_packet.hpp"
 #include "gpu/indexed_attributes.hpp"
@@ -96,7 +97,7 @@ inline gpu::ShaderAllocation program(const gpu::SubmissionCapture& capture, cons
 // program or user bank overwrites it. The caller verifies both programs.
 struct OffscreenBindings {
     size_t draw{}, dispatch{};
-    uint64_t index{};
+    gpu::DrawPacket index{};
     indexed_detail::Bank cx, sh, uc;
     std::vector<uint8_t> sampled;
 
@@ -136,7 +137,6 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     };
     if (handle) disjoint(target, surface.size);
     Bank cx, sh, uc;
-    W pixel_words = 0;
     cx.insert(initial_scissors.begin(), initial_scissors.end());
     auto c = [&](W i) { return get(cx, i); };
     auto address = [&](W lo, W hi) {
@@ -153,6 +153,12 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         size_t n = 2 + ((op >> 16) & 0x3fff);
         require(n <= words.size() - i);
         const auto p = words.subspan(i, n);
+        if (scoped_graphics_user_write(p)) {
+            require(!flipped && !child);
+            for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+            i += n;
+            continue;
+        }
         switch (op) {
         case 0xc0039f00: case 0xc0036300: case 0xc0036400: {
             require(!flipped && !child && p[3] == 0x80000000 && p[4] && p[4] <= pairs_left);
@@ -167,14 +173,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             }
             break;
         }
-        case 0xc0087600:
-            if (p[1] == 0x8c) {
-                require(!flipped && !child);
-                for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
-                break;
-            }
-            [[fallthrough]];
-        case 0xc00e7600: case 0xc00c7600:
+        case 0xc0087600: case 0xc00e7600: case 0xc00c7600:
             // Only cross compute packets matched by the structural plan.
             // The caller validates and stages each corresponding dispatch.
             require(!waited && p[1] == 0x240);
@@ -186,18 +185,22 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             n += 5;
             break;
         case 0xc0031500:
-            require(offscreen && offscreen->index && i == offscreen->dispatch && !waited);
+            require(offscreen && offscreen->index.address && i == offscreen->dispatch && !waited);
             break;
-        case 0xc01e7600:
-            require(offscreen && !waited && p[1] == 12);
-            [[fallthrough]];
-        case 0xc0107600: case 0xc0147600:
-            require(!flipped && !child && (p[1] == 12 || (n == 18 && p[1] == 0x240)));
-            if (p[1] == 12) pixel_words = n - 2;
+        case 0xc0107600:
+            require(!flipped && !child && p[1] == 0x240);
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+            break;
+        case 0xc0017900:
+            require(!flipped && !child && p[1] == 0x24a);
+            uc[p[1]] = p[2];
             break;
         case 0xc0002f00: case 0xc0012600: case 0xc0001300: case 0xc0017a00:
             require(!flipped && !child);
+            if (op == 0xc0017a00 && p[1] == 0x10000242) {
+                uc[0x242] = p[2];
+                break;
+            }
             try {
                 require(index_state.update(p, i));
             } catch (const gpu::Error&) {
@@ -228,28 +231,31 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             } catch (const gpu::Error&) {
                 throw std::runtime_error("unsupported_scoped_indexed_draw");
             }
-            require(!packet.predicated && !packet.initiator && packet.instances == 1);
+            require(!flipped && !child && !packet.predicated && !packet.initiator &&
+                    !(index_state.type & 0xc0) && get(uc,0x242) == 4 &&
+                    packet.count % 3 == 0 && packet.count <= indices_left / packet.instances);
+            const size_t total = size_t(packet.count) * packet.instances;
+            indices_left -= total;
+            const W vertex_offset = get(uc,0x24a);
             if (offscreen && i == offscreen->draw) {
-                require(!waited && !child && pixel_words == 30 && get(uc,0x243) == 0x400 &&
-                        packet.width == 2 && packet.count == 6 && !packet.first);
-                offscreen->index = packet.address;
+                // Retain the complete selected interval. The feedback path
+                // proves geometry against its evaluator before rendering.
+                require(!waited);
+                offscreen->index = packet;
                 offscreen->cx = cx;
                 offscreen->sh = sh;
                 offscreen->uc = uc;
                 break;
             }
-            require(waited && !flipped && !child && packet.width == 4);
-            require(get(uc,0x242) == 4 && get(uc,0x243) == 0x401 && get(uc,0x24a) == 0);
-            const W count = packet.count;
-            require(count && count % 3 == 0 && count <= indices_left);
-            indices_left -= count;
+            require(waited);
             require(address(0x318,0x390) == target && c(0x31b) == 0 && c(0x31c) == 0xa828 &&
                     c(0x31d) == 0 && c(0x31e) == 0x48 && c(0x3b8) == 0x4dc6c000 &&
                     c(0x3b0) == (((width-1) << 14) | (height-1)));
             require(address(0x321,0x3a0) == target && !c(0x323) && !c(0x324) && !c(0x325));
-            const bool coverage = pixel_words == 20;
-            require(pixel_words == 16 || coverage);
-            require(c(0x1e0) == (coverage ? 0x61070504 : 0x65010504) && c(0x8e) == 15 && c(0x8f) == 15 && c(0x1c5) == 4 &&
+            // The blend state selects the supported binding layout. Shader
+            // preparation verifies the matching variant before submission.
+            const bool coverage = c(0x1e0) == 0x61070504;
+            require((coverage || c(0x1e0) == 0x65010504) && c(0x8e) == 15 && c(0x8f) == 15 && c(0x1c5) == 4 &&
                     !c(0x200) && !c(0x201) && c(0x203) == 0x10 && c(0x204) == 0x1080000 &&
                     c(0x205) == 0x240 && c(0x292) == 2);
             require(c(0x191) == 0 && c(0x192) == 3 && c(0x1b6) == 2 &&
@@ -277,21 +283,38 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             disjoint(draw.mask_address, draw.mask_bytes);
             require(draw.mask_address >= target + surface.size || draw.mask_address + draw.mask_bytes <= target);
             require(draws.empty() || draws.front().mask_address == draw.mask_address);
-            require(get(sh,0x8b) == 0x30010 && get(sh,0xb) == (coverage ? 0x28 : 0x20));
+            const W ps_resource = get(sh,0xb);
+            require(get(sh,0x8b) == 0x30010 && !(ps_resource & ~0x3eu));
+            const W ps_end = 12 + (ps_resource >> 1);
             draw.programs = {get(sh,0xc8), get(sh,0xc9), get(sh,8), get(sh,9)};
-            const auto raw = fetch(packet.address, packet.bytes);
-            draw.indices.resize(count);
-            std::memcpy(draw.indices.data(), raw.data(), raw.size());
+            // DrawState already checked element alignment and capacity.
+            // A selected byte or halfword need not be dword-aligned.
+            const auto raw = gpu::resource_range(packet.address, packet.bytes, memory);
+            draw.indices.resize(total);
+            for (size_t j = 0; j < packet.count; ++j) {
+                auto& index = draw.indices[j];
+                std::memcpy(&index, raw.data() + j * packet.width, packet.width);
+                require(index <= UINT32_MAX - vertex_offset);
+                index += vertex_offset;
+            }
             std::array<W,8> vs{};
             for (W j = 0; j < vs.size(); ++j) vs[j] = get(sh,0x8c+j);
-            const auto view = gpu::resolve_indexed_attributes(vs, draw.indices, fetch,
+            auto first = std::span(draw.indices).first(packet.count);
+            const auto view = gpu::resolve_indexed_attributes(vs, first, fetch,
                                                                gpu::AttributeMetadata::scoped_padding);
             draw.stream_id = view.stream_id;
             draw.vertices = fetch(view.selected_address, view.selected_bytes);
             draw.vertex_uniform = fetch(view.uniform, 64);
-            for (auto& index : draw.indices) index -= view.first;
+            // All supported vertex inputs are per-vertex. Replay identical
+            // triangles in instance order to preserve blending multiplicity.
+            for (auto& index : first) index -= view.first;
+            for (size_t j = packet.count; j < total; j += packet.count)
+                std::ranges::copy(first, draw.indices.begin() + j);
 
             auto uniform = [&](W slot, W records) {
+                // The final descriptor must fit the shader's declared user
+                // range even when a previous draw left values in later slots.
+                require(slot + 4 <= ps_end);
                 const W ctrl = get(sh,slot+1);
                 require((ctrl >> 16) == 16 && get(sh,slot+2) == records && get(sh,slot+3) == 0x4dfac);
                 return fetch(get(sh,slot) | (A(ctrl & 65535) << 32), 16 * records);

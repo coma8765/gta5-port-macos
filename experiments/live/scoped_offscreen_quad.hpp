@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu/commands.hpp"
+
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -9,13 +11,13 @@
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
-// The caller authenticates both shader binaries, proves a single six-index
-// draw at index offset zero, and validates the PS textures and constants.
+// The caller authenticates both shader binaries, decodes the selected
+// interval and validates the PS textures and constants.
 // The banks include inherited queue scissors and direct index-type writes.
 inline uint64_t validate_offscreen_quad(const std::map<uint32_t,uint32_t>& cx,
                                          const std::map<uint32_t,uint32_t>& sh,
                                          const std::map<uint32_t,uint32_t>& uc,
-                                         uint64_t index, auto&& read) {
+                                         const gpu::DrawPacket& index, auto&& read) {
     static_assert(std::endian::native == std::endian::little);
     using W = uint32_t;
     auto require = [](bool ok) {
@@ -42,7 +44,7 @@ inline uint64_t validate_offscreen_quad(const std::map<uint32_t,uint32_t>& cx,
     require(c(0x8e) == 15 && c(0x8f) == 15 && c(0x1e0) == 0x20010001 &&
             !c(0x200) && !c(0x201) && c(0x203) == 0x10 && c(0x204) == 0x1080000 &&
             c(0x205) == 0x240 && !c(0x207) && c(0x292) == 2 && !c(0x2f8));
-    require(get(uc,0x242) == 4 && get(uc,0x243) == 0x400 && !get(uc,0x24a) && !get(uc,0x262));
+    require(get(uc,0x242) == 4 && !get(uc,0x24a) && !get(uc,0x262));
     // Exactly one interpolated attribute, XY linear center, compressed MRT0.
     require(!c(0x191) && c(0x1b3) == 0x20 && c(0x1b4) == 0x20 &&
             c(0x1b6) == 1 && c(0x1b8) == 0x1000000 && c(0x1c2) == 1 &&
@@ -66,9 +68,23 @@ inline uint64_t validate_offscreen_quad(const std::map<uint32_t,uint32_t>& cx,
         require(owned.size() == sizeof(T));
         std::memcpy(&result, owned.data(), sizeof(T));
     };
-    std::array<uint16_t,6> indices{};
-    fetch(index, indices);
-    require(indices == std::array<uint16_t,6>{0,1,2,2,1,3});
+    // Only this evaluator needs a full quad. Prove its exact geometry
+    // using the selected bytes, including any nonzero first index.
+    constexpr std::array<W,6> corners{0,1,2,2,1,3};
+    require(index.instances == 1 && index.count == corners.size() &&
+            !index.automatic && !index.predicated && !index.initiator);
+    auto check_indices = [&]<class T>() {
+        std::array<T,corners.size()> selected{};
+        require(index.width == sizeof(T) && index.bytes == sizeof(selected));
+        fetch(index.address, selected);
+        for (size_t i = 0; i < selected.size(); ++i) require(selected[i] == corners[i]);
+    };
+    switch (get(uc,0x243)) {
+    case 0x400: check_indices.template operator()<uint16_t>(); break;
+    case 0x401: check_indices.template operator()<uint32_t>(); break;
+    case 0x402: check_indices.template operator()<uint8_t>(); break;
+    default: require(false);
+    }
 
     // VS reads three float4s. Position scales by 128 then 1/128 and
     // maps to clip space via 2*p-1. UV is passed through unchanged.

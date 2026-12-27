@@ -225,6 +225,79 @@ void reject(auto mutate, std::string_view expected = "unsupported_scoped_indexed
     throw std::runtime_error("invalid draw accepted at line " + std::to_string(line));
 }
 
+void indexed_intervals() {
+    auto pack = [](Fixture& f, Word type, size_t width) {
+        auto& w = f.capture.commands.words;
+        w[f.first-1] = type;
+        w[f.first-9] = 2;
+        auto& bytes = f.bytes(indices);
+        bytes.clear();
+        for (Word v : {99,0,2,1,1,2,3,3,2,1}) {
+            const auto raw = std::bit_cast<std::array<uint8_t,4>>(v);
+            bytes.insert(bytes.end(), raw.begin(), raw.begin()+width);
+        }
+        f.change(uc,0x242,7);
+        w.insert(w.begin()+f.first, {0xc0017a00,0x10000242,4, 0xc0017900,0x24a,2});
+    };
+    for (auto [type,width] : {std::pair{0x400u,2u}, {0x401u,4u}, {0x402u,1u}}) {
+        Fixture f;
+        pack(f,type,width);
+        const auto bound = f.bind();
+        check(bound.front().indices == Words{0,2,1,1,2,3,0,2,1,1,2,3});
+        check(bound.back().indices == Words{2,1,0,2,1,0});
+        check(bound.front().vertices.data() == f.bytes(vertices+80).data());
+        reject([&](Fixture& x) {
+            pack(x,type,width);
+            x.bytes(indices).pop_back();
+        }, "missing_range");
+    }
+    reject([](Fixture& x) { x.change(uc,0x242,7); });
+    reject([](Fixture& x) { x.change(uc,0x24a,UINT32_MAX); });
+    reject([](Fixture& x) { x.capture.commands.words[x.first-9] = gpu::generic_vertex_budget / 6 + 1; });
+    reject([](Fixture& x) {
+        auto& w = x.capture.commands.words;
+        w[x.first+1] = w[x.first+3] = 5;
+    });
+
+    Fixture split;
+    auto& w = split.capture.commands.words;
+    w[split.pixel] = 0xc00c7600;
+    w.insert(w.begin()+split.pixel+14, {0xc0047600,24});
+    w.insert(w.begin()+split.pixel+20, {0xc0017600,43,77});
+    split.change(sh,0xb,0x22);
+    check(split.bind().front().fragment_uniform.data() == split.bytes(controls).data());
+    reject([](Fixture& x) {
+        auto& w = x.capture.commands.words;
+        w[x.pixel] = 0xc00f7600;
+        w.erase(w.begin()+x.pixel+17);
+    });
+    reject([](Fixture& x) {
+        auto& w = x.capture.commands.words;
+        w.insert(w.begin()+x.first, {0xc0027600,43,77,88});
+    }, "unsupported_scoped_indexed_packet");
+}
+
+void feedback_interval() {
+    auto bind = [](Word type, Word count, Word instances) {
+        Fixture f;
+        auto& w = f.capture.commands.words;
+        w.resize(f.second);
+        w[f.first-1] = type;
+        w[f.first-9] = instances;
+        w[f.first+1] = w[f.first+3] = count;
+        w.erase(w.begin(),w.begin()+4);
+        OffscreenBindings pass{.draw=f.first-4, .dispatch=w.size()};
+        w.insert(w.end(), {0xc0031500,16,16,1,0x41});
+        check(scoped_indexed_draws(f.capture,0,0,0,0,0,nullptr,{},&pass).empty());
+        return pass.index;
+    };
+    const auto quad = bind(0x400,6,1);
+    check(quad.address == indices+2 && quad.bytes == 12 && quad.first == 1);
+    const auto triangle = bind(0x401,3,2);
+    check(triangle.address == indices+4 && triangle.bytes == 12 &&
+          triangle.count == 3 && triangle.instances == 2);
+}
+
 struct Mask {
     Word dimensions, layout, levels, records;
     size_t bytes;
@@ -298,6 +371,8 @@ void test_mask_draw(Mask kind) {
 }
 
 int main() try {
+    indexed_intervals();
+    feedback_interval();
     prepared_draws();
     test_mask_draw({0x007fc07f, 0x90990f2e, 0x700090, 4, gpu::scoped_mip_bytes});
     test_mask_draw({0x003fc07f, 0x90990f2e, 0x700090, 6, gpu::scoped_rect_mip_bytes});
@@ -358,8 +433,8 @@ int main() try {
     reject([](Fixture& x) { x.capture.commands.words.pop_back(); });
     reject([](Fixture& x) { x.put(predicate,1,1); });
     reject([](Fixture& x) { x.capture.commands.words[x.second+2]++; });
-    reject([](Fixture& x) { x.capture.commands.words[x.first-1] = 0x400; });
-    reject([](Fixture& x) { x.change(uc,0x24a,1); });
+    reject([](Fixture& x) { x.capture.commands.words[x.first-1] = 0x440; });
+    reject([](Fixture& x) { x.change(uc,0x24a,1); }, "invalid_attribute_stream");
     reject([](Fixture& x) { x.change(cx,0x318,0); });
     reject([](Fixture& x) { x.change(cx,0x31f,0); });
     reject([](Fixture& x) { x.change(cx,0x31f,(mask>>8)+1); });

@@ -1,10 +1,14 @@
 #pragma once
 
+#include "gpu/buffer_view.hpp"
 #include "gpu/draw_packet.hpp"
+#include "scoped_graphics_user.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_write_set.hpp"
+
+#include <cstring>
 
 namespace ps5::runtime::live_profile {
 struct ScopedIndexedPlan {
@@ -20,7 +24,7 @@ struct ScopedIndexedPlan {
 // Structural planning only. The caller must prove the register bindings,
 // attachment, resource ownership and successful draws before publication.
 namespace scoped_detail {
-inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, auto&& check_predicate) try {
+inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, bool preliminary) try {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_indexed_submission");
     };
@@ -31,9 +35,13 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
             words.size() <= (UINT64_MAX - base) / 4);
     ScopedIndexedPlan plan;
     gpu::DrawState index{.instances = 0}; // Unknown until NUM_INSTANCES.
+    std::vector<gpu::Snapshot> memory;
+    if (!preliminary)
+        for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+    size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
     uint64_t predicate = 0;
     size_t buffer_acquire = SIZE_MAX;
-    bool flipped = false, fresh_sh = false, awaiting_quad = false;
+    bool flipped = false, fresh_sh = false, pending_type = false;
     auto table = [&](auto t, uint32_t header) {
         require(t.size() >= 5 && t[0] == header);
         const auto address = t[1] | (uint64_t(t[2]) << 32);
@@ -45,7 +53,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
         const bool after_sh = fresh_sh;
         fresh_sh = p[0] == 0xc0036300;
         if (const auto n = scoped_graphics_sync_words(p)) {
-            require(!awaiting_quad && n <= p.size());
+            require(n <= p.size());
             uint32_t label = 0;
             for (auto step : decode_scoped_graphics_sync(p.first(n), base + at * 4, at == buffer_acquire)) {
                 step.offset += at;
@@ -75,26 +83,45 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
         require(!flipped && (!predicate || p[0] == 0xc004105c));
         const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
         require(n <= p.size());
-        if (p[0] == 0xc0002f00 || p[0] == 0xc0012600 || p[0] == 0xc0001300 || p[0] == 0xc0017a00) {
-            require(index.update(p.first(n), at));
+        if ((p[0] == 0xc0017a00 && p[1] == 0x10000242) ||
+            (p[0] == 0xc0017900 && p[1] == 0x24a) || scoped_graphics_user_write(p.first(n))) {
             at += n;
             continue;
         }
-        require(!awaiting_quad || p[0] == 0xc0033500 || p[0] == 0xc0042700);
+        if (p[0] == 0xc0002f00 || p[0] == 0xc0012600 || p[0] == 0xc0001300 || p[0] == 0xc0017a00) {
+            require(index.update(p.first(n), at));
+            if (p[0] == 0xc0017a00) pending_type = false;
+            at += n;
+            continue;
+        }
         switch (p[0]) {
         case 0xc0021018:
             require(!plan.handle && p[1] && p[2] < 2 && !p[3]);
             plan.handle = p[1];
             plan.index = p[2];
             break;
-        case 0xc0039f00: case 0xc0036300: case 0xc0036400:
+        case 0xc0039f00: case 0xc0036300: case 0xc0036400: {
             table(p, p[0]);
+            if (p[0] != 0xc0036400) break;
+            if (preliminary) {
+                pending_type = true;
+                break;
+            }
+            // Indirect UC writes and direct INDEX_TYPE share one register.
+            require(p[4] <= pairs_left);
+            pairs_left -= p[4];
+            const auto bytes = gpu::resource_range(p[1] | (uint64_t(p[2]) << 32), 8ull * p[4], memory);
+            for (size_t j = 0; j < bytes.size(); j += 8) {
+                uint32_t pair[2];
+                std::memcpy(pair, bytes.data() + j, sizeof(pair));
+                if (pair[0] == 0x243) index.type = pair[1];
+            }
             break;
+        }
         case 0xc00e7600: // Restore the previous compute user bank without launching.
             require(!plan.handle && p[1] == 0x240);
             break;
         case 0xc0087600: {
-            if (p[1] == 0x8c) break;
             // A previous buffer launch leaves an eight-word restore at
             // the head of the next stream. It cannot authorize a launch.
             if (!at && p[1] == 0x240 && p.size() > n && p[n] != 0xc0031500) break;
@@ -111,24 +138,20 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
             at += 15;
             continue;
         }
-        case 0xc01e7600:
-            // A pre-display quad requires its own pixel bank and UC table.
-            // Index state is persistent and may arrive in any order.
-            require(!plan.handle && !plan.offscreen_draw && p[1] == 0xc);
-            table(p.subspan(n), 0xc0036400);
-            awaiting_quad = true;
-            at += n + 5;
-            continue;
         case 0xc0033500: case 0xc0042700: {
-            const auto draw = index.decode(p.first(n), at);
-            require(!draw.predicated && !draw.initiator && draw.instances == 1);
-            if (!awaiting_quad) {
-                require(plan.handle && draw.width == 4 && index.type == 0x401);
+            // The offset-only pass precedes capture of indirect index state.
+            // The executable plan always validates the resolved interval.
+            if (!pending_type) {
+                const auto draw = index.decode(p.first(n), at);
+                require(!draw.predicated && !draw.initiator && !(index.type & 0xc0) &&
+                        draw.count <= indices_left / draw.instances);
+                indices_left -= size_t(draw.count) * draw.instances;
+            }
+            if (plan.handle) {
                 plan.draws.push_back(at);
                 break;
             }
-            require(draw.width == 2 && index.type == 0x400 && draw.count == 6 && !draw.first);
-            awaiting_quad = false;
+            require(at && !plan.offscreen_draw);
             // A fresh SH table and 14 compute words precede the full barrier
             // and single 128x128 copy. The executor proves resource ownership.
             const auto q = p.subspan(n);
@@ -151,8 +174,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
             require(at == plan.offscreen_dispatch && plan.offscreen_draw && !plan.handle &&
                     p[1] == 16 && p[2] == 16 && p[3] == 1 && p[4] == 0x41);
             break;
-        case 0xc0147600: require(p[1] == 0xc); break;
-        case 0xc0107600: require(p[1] == 0xc || p[1] == 0x240); break;
+        case 0xc0107600: require(p[1] == 0x240); break;
         case 0xc00c7600: {
             // A fresh compute user bank, direct grid, partial flush and
             // global acquire. Leave both sync packets for the usual decoder.
@@ -170,7 +192,12 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
             require(!plan.draws.empty() && p.size() >= 12);
             const auto jump = scoped_predicated_jump(p.first(12));
             predicate = jump.predicate;
-            check_predicate(predicate);
+            if (!preliminary) {
+                // The journal treats these eight predicate bytes as immutable.
+                const auto it = std::ranges::find(capture.resources, predicate, &gpu::Resource::address);
+                require(it != capture.resources.end() && it->bytes.size() == 8 &&
+                        std::ranges::all_of(it->bytes, [](auto b) { return b == 0; }));
+            }
             at += 12;
             continue;
         }
@@ -183,7 +210,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
         }
         at += n;
     }
-    require(!awaiting_quad && (!plan.offscreen_draw || plan.dispatches.empty()));
+    require(!plan.offscreen_draw || plan.dispatches.empty());
     if (plan.handle) require(flipped && plan.sync.interrupt);
     else require(plan.offscreen_draw || !plan.dispatches.empty());
     if (predicate)
@@ -199,19 +226,12 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
 // Determine which inputs must be evaluated in order. This preliminary
 // scan returns no executable plan: predicate bytes are still unavailable.
 inline std::pair<size_t,size_t> scoped_feedback_offsets(const gpu::SubmissionCapture& capture) {
-    const auto p = scoped_detail::scan_indexed(capture, [](uint64_t) {});
+    const auto p = scoped_detail::scan_indexed(capture, true);
     return {p.offscreen_draw, p.offscreen_dispatch};
 }
 
 inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& capture) {
-    return scoped_detail::scan_indexed(capture, [&](uint64_t predicate) {
-        // Only the proven inactive branch is supported. The journal
-        // also treats these eight bytes as an immutable dependency.
-        const auto it = std::ranges::find(capture.resources, predicate, &gpu::Resource::address);
-        if (it == capture.resources.end() || it->bytes.size() != 8 ||
-            !std::ranges::all_of(it->bytes, [](auto b) { return b == 0; }))
-            throw std::runtime_error("unsupported_scoped_indexed_submission");
-    });
+    return scoped_detail::scan_indexed(capture, false);
 }
 
 // Merge work and synchronization by packet offset, including batches
