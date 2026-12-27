@@ -92,6 +92,16 @@ inline IndexedMeshTargets indexed_mesh_layout(const IndexedDrawStep& draw) try {
     throw;
 }
 
+// AnyPS5 7251c7a8 State.cpp DecodeState and DrawDecode.cpp decodeDraw.
+// Packed ancillary carries the rasterized layer only when the color view
+// is layered and PA_CL_VS_OUT_CNTL enables the render target index export.
+inline bool indexed_mesh_pixel_layer(const IndexedDrawStep& draw, bool ancillary) {
+    if (!ancillary) return false;
+    const auto control = register_value(draw.registers,0xa207);
+    if (!control) throw Error{"missing_indexed_register",draw.indices.draw_offset,0xa207,4};
+    return indexed_mesh_layout(draw).depth > 1 && (*control & (1u << 18)) != 0;
+}
+
 inline IndexedMeshTargets indexed_mesh_targets(const IndexedDrawStep& draw,
                                                std::span<const Snapshot> memory) try {
     auto result = indexed_mesh_layout(draw);

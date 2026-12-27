@@ -367,11 +367,34 @@ void mesh_targets() {
     single[0x1c5] = 4;
     check(indexed_mesh_targets(step(single),std::span(memory).first(2)).targets.size() == 1);
     {
+        check(indexed_mesh_pixel_layer(step(cx),true));
+        check(!indexed_mesh_pixel_layer(step(cx),false));
+        auto disabled = single;
+        disabled[0x207] &= ~(1u << 18);
+        check(!indexed_mesh_pixel_layer(step(disabled),true));
+        auto flat = single;
+        flat[0x3b8] = 0x4ec6c000;
+        flat[0x31b] = 0;
+        check(!indexed_mesh_pixel_layer(step(flat),true));
+        auto missing = single;
+        missing.erase(0x207);
+        const auto d = step(missing);
+        check(!indexed_mesh_pixel_layer(d,false));
+        try {
+            (void)indexed_mesh_pixel_layer(d,true);
+            throw std::runtime_error("accepted missing layer export control");
+        } catch (const Error& e) {
+            check(std::string_view(e.reason)=="missing_indexed_register" &&
+                  e.offset==d.indices.draw_offset && e.address==0xa207 && e.bytes==4);
+        }
+    }
+    {
         // Same layer export and addresses as FP16, different physical format.
         auto packed = single;
         packed[0x31c] = 0x10008024;
         packed[0x1e0] = 0x20010001;
         const auto d = step(packed);
+        check(indexed_mesh_pixel_layer(d,true) && !indexed_mesh_pixel_layer(d,false));
         check(!same_indexed_attachment(step(single),d) && same_indexed_attachment(d,d));
         std::vector<uint8_t> raw(bytes,0xad), meta(bytes/256);
         const std::array planes{Snapshot{color,raw},Snapshot{keys,meta}};
