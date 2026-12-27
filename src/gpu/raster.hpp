@@ -58,6 +58,17 @@ inline Word resolve_write_mask(const CommandEvent& draw) {
     return mask;
 }
 
+// AMD PAL CB_BLEND0_CONTROL. The packed batch pipeline uses RGB ADD
+// with SRC_ALPHA. ALPHA_COMB_FCN[23:21] = 3 selects MAX.
+// Reject other enabled equations instead of rendering them as disabled.
+inline BlendMode batch_blend_mode(Word control, std::size_t offset) {
+    if (control == 0x65010504) return BlendMode::source_over;
+    if (control == 0x61610504) return BlendMode::max_alpha;
+    if (control == 0x61010104) return BlendMode::additive;
+    if (control & 0xc000e000) throw Error{"unsupported_blend", offset};
+    return BlendMode::disabled;
+}
+
 struct RasterState {
     double x, y, width, height;
     Word left, top, scissor_width, scissor_height;
@@ -149,20 +160,11 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
         intersect_scissor(draw.require(0xa094), draw.require(0xa095), false);
     if (right <= left || bottom <= top) throw Error{"unsupported_scissor", draw.offset};
 
-    // AMD PAL gfx9_plus_merged_registers.h CB_BLEND0_CONTROL and
-    // gfx9_plus_merged_enum.h CombFunc. All enabled profiles use RGB
-    // ADD with SRC_ALPHA. The additive profile uses ONE for destination
-    // RGB and both alpha factors. ALPHA_COMB_FCN[23:21] = 3 selects MAX.
     const Word control = draw.require(0xa1e0);
     BlendMode blend = BlendMode::disabled;
     std::optional<BlendEquations> equations;
     if (policy == FramePolicy::generic) equations = decode_blend_equations(control, draw.offset);
-    else if (control == 0x65010504) blend = BlendMode::source_over;
-    else if (control == 0x61610504) blend = BlendMode::max_alpha;
-    else if (control == 0x61010104) blend = BlendMode::additive;
-    // ENABLE clear ignores factors, including the observed 0x21010101.
-    // Still reject reserved bits and DISABLE_ROP3.
-    else if (control & 0xc000e000) throw Error{"unsupported_blend", draw.offset};
+    else blend = batch_blend_mode(control, draw.offset);
 
     RasterState result{ox - sx, oy + sy, 2 * sx, -2 * sy,
                        left, top, right - left, bottom - top, blend, draw.count, draw.first_vertex(),

@@ -31,6 +31,14 @@ void generic_capacity_and_range() {
     require(range.base == 0x1234567000ull && range.capacity == 32 &&
                 range.selected_address == range.base + 9 * 32 && range.selected_bytes == 7 * 32,
             "generic vertex range planning");
+    const auto large = descriptors(UINT32_MAX);
+    const auto tail = plan_vertex_range(large, 3, UINT32_MAX - 3, FramePolicy::generic);
+    require(tail.selected_address == tail.base + (Address(UINT32_MAX) - 3) * 32,
+            "large vertex offset truncated");
+    reject([&] { plan_vertex_range(large, 3, UINT32_MAX - 2, FramePolicy::generic); },
+           "wrapped vertex interval accepted");
+    reject([&] { plan_vertex_range(large, generic_vertex_budget + 1, 0, FramePolicy::generic); },
+           "oversized vertex interval accepted");
     auto bad = words;
     bad[6] = 31;
     reject([&] { plan_vertex_range(bad, 7, 9, FramePolicy::generic); },

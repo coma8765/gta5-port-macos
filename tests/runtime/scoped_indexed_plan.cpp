@@ -65,7 +65,7 @@ public:
 }
 
 int main() try {
-    {
+    for (bool shifted : {false, true}) {
         auto live = observed_fixture();
         auto& words = live.commands.words;
         for (size_t i = 0; i < words.size(); i += ((words[i] >> 16) & 0x3fff) + 2) {
@@ -77,10 +77,37 @@ int main() try {
             std::memcpy(table->bytes.data() + size, counts.data(), sizeof(counts));
             words[i + 4] += 2;
         }
+        // A nonzero first vertex need not be a multiple of the list size.
+        // Expose only the selected bytes, ending exactly at capacity.
+        const auto first_draw = std::ranges::find(words, 0xc0012d00u);
+        check(first_draw != words.end());
+        if (shifted) {
+            auto resource = [&](uint64_t address) -> gpu::Resource& {
+                auto it = std::ranges::find(live.resources, address, &gpu::Resource::address);
+                check(it != live.resources.end());
+                return *it;
+            };
+            constexpr uint32_t first = 5, count = 9, capacity = first + count;
+            first_draw[1] = count;
+            std::memcpy(resource(0x32000).bytes.data() + 12, &first, 4);
+            auto& descriptors = resource(0x10000).bytes;
+            for (size_t offset : {8, 24}) std::memcpy(descriptors.data() + offset, &capacity, 4);
+            auto& vertices = resource(0x1000000);
+            vertices.address += first * 32;
+            vertices.bytes.resize(count * 32);
+        }
         auto paused = live;
         std::erase_if(paused.resources, [](const auto& r) {
             return r.address < 0x30000 || (r.address >= 0x1000000 && r.address <= 0x2000000);
         });
+        auto incomplete = paused;
+        incomplete.commands.words[first_draw - words.begin() + 1] = 5;
+        try {
+            plan_automatic_inputs(incomplete, 0, [](uint64_t, std::span<uint8_t>) { check(false); });
+            check(false);
+        } catch (const gpu::Error& error) {
+            check(std::string_view(error.reason) == "unsupported_draw");
+        }
         auto alias = paused;
         try {
             plan_automatic_inputs(alias, 0x10000, [](uint64_t, std::span<uint8_t>) { check(false); });
@@ -97,6 +124,21 @@ int main() try {
             std::ranges::copy(it->bytes, data.begin());
         });
         check(inputs.sampled.empty() && paused.resources.size() == live.resources.size());
+        std::vector<gpu::Snapshot> memory;
+        for (const auto& r : paused.resources) memory.push_back({r.address, r.bytes});
+        const auto& packet = std::get<gpu::CommandEvent>(inputs.frame.events.back());
+        const auto last = gpu::PrimitiveViews(packet, memory, gpu::FramePolicy::generic).checked_vertices();
+        check(last.address == 0x2000000 + 24 * 32 && last.records == 12);
+        for (const auto& event : inputs.frame.events) {
+            const auto* draw = std::get_if<gpu::CommandEvent>(&event);
+            if (!draw || draw->kind != gpu::CommandKind::draw) continue;
+            const auto raster = gpu::resolve_raster(*draw, 320, 180, gpu::WindowOffset::unknown,
+                                                     gpu::FramePolicy::generic);
+            const auto view = gpu::PrimitiveViews(*draw, memory, gpu::FramePolicy::generic).checked_vertices();
+            check(raster.first_vertex == (shifted ? 5 : 0) && raster.vertex_count == (shifted ? 9 : 6));
+            check(view.address == 0x1000000 + 32 * raster.first_vertex && view.records == raster.vertex_count);
+            break;
+        }
         struct Labels {
             unsigned scratch{};
             void stage_scratch(size_t, uint64_t, uint32_t value) { check(value == scratch++ % 2); }
