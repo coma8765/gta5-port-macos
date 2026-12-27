@@ -1,0 +1,80 @@
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -806,7 +806,8 @@
+     const bool ScalarReg = Map == 1 && PP >= 2 && !(Ctrl & 4) && !(C4 && (Ctrl & 128)) && Bytes[N + 1] >= 0xc0;
+     const bool ResizeFP = ScalarReg && Opcode == 0x5a;
+     const bool MaskFP = ScalarReg && Opcode == 0xc2;
+-    if (Map2 && !Expand && ((!Fused && !ShuffleB) || Bytes[N + 1] < 0xc0)) return Stop();
++    const bool RegisterPTest = Map2 && Ctrl == 0x7d && Opcode == 0x17 && Bytes[N + 1] >= 0xc0;
++    if (Map2 && !Expand && !RegisterPTest && ((!Fused && !ShuffleB) || Bytes[N + 1] < 0xc0)) return Stop();
+     // Register VMULSD uses VEX.vvvv, even when ModRM aliases the destination.
+     const bool MulSD = !C4 && (Ctrl & 7) == 3 && Opcode == 0x59 && Bytes[N + 1] >= 0xc0;
+     const bool Arithmetic = Fused || Divide || MulSD || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
+@@ -831,7 +832,7 @@
+     const bool Packed = (PP <= 1 && (Opcode == 0x10 || Opcode == 0x11)) ||
+                         ((PP == 0 || (!Wide && PP == 1)) && (Opcode == 0x28 || Opcode == 0x29)) ||
+                         ((PP == 2 || (!Wide && PP == 1)) && (Opcode == 0x6f || Opcode == 0x7f)) ||
+-                        (Wide && PP == 1 && Opcode == 0x6f && Memory && Mem.IsRIPRelative());
++                        (Map == 1 && Wide && PP == 1 && Memory && (Opcode == 0x6f || Opcode == 0x7f));
+     const bool RegisterMove = !Memory && (Scalar || Packed || QuadMove);
+     uint64_t Inputs = 0, Outputs = 0;
+     // Some forms still use the pinned SSE helper. Match vector_step for corrected VEX forms.
+@@ -878,6 +879,8 @@
+     const auto& UnarySource = Op->Src[ScalarUnary ? 1 : 0];
+     const unsigned UnaryWidth = ScalarUnary ? (UnaryDouble ? 8 : 4) : 16;
+     // Admit only memory widths covered by the pinned vector corrections.
++    // VORPS uses the same bitwise operation and unaligned lane loads as VPOR.
++    const bool WideOrPS = Memory && Map == 1 && Wide && PP == 0 && Opcode == 0x56;
+     const bool PackedIntegerMemory = Memory && Map == 1 && PP == 1 &&
+       (Opcode == 0xfd || Opcode == 0xdb || Opcode == 0xeb || Opcode == 0x75 ||
+        Opcode == 0x64 || Opcode == 0x66 || Opcode == 0x6c || Opcode == 0x67 ||
+@@ -886,7 +889,20 @@
+     const bool LegacyDup = Map == 1 && !Wide && Opcode == 0x12 && PP >= 2;
+     const bool HighDup = Map == 1 && Opcode == 0x16 && PP == 2;
+     const bool Permil = Map == 3 && (Opcode == 0x04 || Opcode == 0x05) && PP == 1;
+-    if (LegacyDup || HighDup || Permil) {
++    if (RegisterPTest) {
++      // VPTEST reads both operands and writes flags only. Guard both
++      // complete input vectors before the ordinary AVX128_PTest lowering.
++      using namespace X86Tables::DecodeFlags;
++      const unsigned R = (Bytes[N + 1] & 7) | ((~Bytes[1] & 32) >> 2);
++      if (!(Bytes[1] & 64) || Op->InstSize != N + 2 ||
++          !(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
++          !Op->Dest.IsGPR() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) ||
++          !Op->Src[0].IsGPR() || VectorBit(Op->Src[0].Data.GPR.GPR) != (1ULL << R) ||
++          !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
++          GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++      Inputs = (1ULL << FPIndex) | (1ULL << R);
++    } else if (LegacyDup || HighDup || Permil) {
+       using namespace X86Tables::DecodeFlags;
+       if (Int64 || Merge || !(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
+           (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
+@@ -907,7 +923,7 @@
+             !Source.IsGPR() || VectorBit(Source.Data.GPR.GPR) != (1ULL << R)) return Stop();
+         Inputs |= 1ULL << R;
+       }
+-    } else if (PackedIntegerMemory) {
++    } else if (PackedIntegerMemory || WideOrPS) {
+       using namespace X86Tables::DecodeFlags;
+       const auto& Right = Op->Src[1];
+       if (!CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
+@@ -1468,7 +1484,7 @@
+         Ref Value = Memory ? Loaded : AVX128_LoadXMMRegister(Operand.Data.GPR.GPR - X86State::REG_XMM_0, false);
+         StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, FloatSize, Opcode == 0x2d));
+       }
+-    } else if (PackedIntegerMemory) {
++    } else if (PackedIntegerMemory || WideOrPS) {
+       // Validate the entire operand before either ordered lane load. Keep
+       // pack and unpack local to each 128-bit half, including when D == A.
+       CheckedSuffix = Suffix;
+@@ -1481,7 +1497,7 @@
+         case 0xd4: return _VAdd(V, OpSize::i64Bit, A, B);
+         case 0xfa: return _VSub(V, OpSize::i32Bit, A, B);
+         case 0xdb: return _VAnd(V, OpSize::i8Bit, A, B);
+-        case 0xeb: return _VOr(V, OpSize::i8Bit, A, B);
++        case 0x56: case 0xeb: return _VOr(V, OpSize::i8Bit, A, B);
+         case 0x75: return _VCMPEQ(V, OpSize::i16Bit, A, B);
+         case 0x64: return _VCMPGT(V, OpSize::i8Bit, A, B);
+         case 0x65: return _VCMPGT(V, OpSize::i16Bit, A, B);
