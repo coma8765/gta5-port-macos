@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_wave_image.hpp"
+#include "scoped_wave.hpp"
 #include "scoped_write_set.hpp"
 
 #include <array>
@@ -26,17 +27,27 @@ class ScopedWaveMemory {
     // First accesses only. The checked dispatcher rejects zero scalar
     // addresses, so address zero denotes an image binding by index.
     struct Access { uint64_t address; size_t bytes_or_index; };
-    using Scalars = std::map<std::pair<uint64_t,size_t>,std::array<uint32_t,16>>;
+    using Words = std::array<uint32_t,16>;
+    struct Read {
+        Words value{};
+        ScopedWave::Provenance::Address source{};
+        unsigned row{};
+    };
+    using Scalars = std::map<std::pair<uint64_t,size_t>,Read>;
 public:
     class Snapshot {
         friend class ScopedWaveMemory;
+        ScopedWave::Provenance::Masks consumed{};
         Scalars scalars;
         std::vector<Access> order;
         std::vector<Binding> images;
+    public:
+        uint16_t required_user() const { return consumed[0]; }
     };
 private:
     ScopedWriteSet& journal;
     bool recording;
+    ScopedWave::Provenance inputs;
     std::vector<Access> order;
     Scalars scalars;
     std::vector<Binding> images;
@@ -78,8 +89,18 @@ private:
     }
 
 public:
-    explicit ScopedWaveMemory(ScopedWriteSet& writes, bool record = false)
-        : journal(writes), recording(record) {}
+    explicit ScopedWaveMemory(ScopedWriteSet& writes) : journal(writes), recording(false) {}
+
+    void begin_recording() {
+        // Recompute provenance from the actual run after a miss. The
+        // checked input prefix is still protected in the same journal.
+        scalars.clear();
+        images.clear();
+        bytes = 0;
+        recording = true;
+    }
+
+    ScopedWave::Provenance* provenance() { return recording ? &inputs : nullptr; }
 
     void scalar(uint64_t address, std::span<uint32_t> out) {
         const auto n = out.size_bytes();
@@ -92,11 +113,18 @@ public:
                 throw std::runtime_error("invalid_scoped_wave_scalar");
             std::array<uint32_t,16> value{};
             journal.read_wave_range(address, {reinterpret_cast<uint8_t*>(value.data()), n}, false);
-            it = scalars.emplace(key, value).first;
+            const unsigned row = scalars.size()+1;
+            it = scalars.emplace(key, Read{value,inputs.address,row}).first;
             if (recording) order.push_back({address,n});
             read_size = 0;
         }
-        std::copy_n(it->second.begin(), out.size(), out.begin());
+        if (recording) {
+            inputs.row = it->second.row;
+            // Two pointer expressions reached the same extent. They could
+            // split after relocation, so require a strict snapshot instead.
+            if (inputs.address != it->second.source) inputs.ambiguous = true;
+        }
+        std::copy_n(it->second.value.begin(), out.size(), out.begin());
     }
 
     void image(bool store, std::span<const uint32_t,8> descriptor, std::span<const uint32_t> coordinates,
@@ -126,21 +154,41 @@ public:
 
     Snapshot save() && {
         Snapshot out;
+        out.consumed = inputs.consumed;
+        if (inputs.ambiguous) out.consumed.fill(UINT16_MAX);
         out.scalars = std::move(scalars);
         out.order = std::move(order);
         out.images = std::move(images);
         return out;
     }
 
-    // Replay reads in first-access order. On a changed pointer or predicate,
-    // never follow later references from the old path. On a miss, the
-    // interpreter can reuse the already checked prefix on this paused queue.
-    bool replay(const Snapshot& saved) {
+    // Reconstruct pointers only from current, already checked reads. Stop
+    // before following a later reference when any observed data differs.
+    // The caller discards this tentative memory view on a miss.
+    bool replay(const Snapshot& saved, const Words& user) {
+        std::array<Words,257> rows;
+        rows[0] = user;
+        unsigned next = 1;
+        auto word = [&](unsigned tag) {
+            if (!tag || (tag-1)/16 >= next) throw std::runtime_error("invalid_scoped_wave_dependency");
+            return rows[(tag-1)/16][(tag-1)%16];
+        };
         for (const auto& entry : saved.order) {
             if (entry.address) {
-                std::array<uint32_t,16> words{};
-                scalar(entry.address,std::span(words).first(entry.bytes_or_index/4));
-                if (words != saved.scalars.at({entry.address,entry.bytes_or_index})) return false;
+                const auto& old = saved.scalars.at({entry.address,entry.bytes_or_index});
+                const auto& src = old.source;
+                const auto count = entry.bytes_or_index/4;
+                uint64_t at = entry.address;
+                if (src.low) {
+                    const auto base = word(src.low) | (uint64_t(word(src.high)) << 32);
+                    at = ScopedWave::scalar_address(base,src.displacement,count);
+                }
+                auto& current = rows[next];
+                current.fill(0);
+                scalar(at,std::span(current).first(count));
+                for (unsigned n = 0; n < count; ++n)
+                    if ((saved.consumed[next] & (1u << n)) && current[n] != old.value[n]) return false;
+                ++next;
             } else {
                 const auto& old = saved.images[entry.bytes_or_index];
                 auto& now = bind(old.store,old.descriptor,old.mask);

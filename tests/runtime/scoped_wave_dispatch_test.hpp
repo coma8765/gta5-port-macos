@@ -134,7 +134,8 @@ void test_wave_dispatch(cpu::Engine& engine, const services::ScopedMap& mappings
     // Add a real read-only image dependency on a separately owned page.
     // Revoke it on a hit, then redirect the descriptor to another valid
     // input. A mismatch must stop traversal before visiting the old page.
-    constexpr uint64_t external = base + guest_page;
+    // Exercise both halves of relocated pointers.
+    constexpr uint64_t external = base + (1ull<<32) + guest_page;
     auto extended = mappings;
     store(slot,external);
     auto all = [](uint64_t,uint64_t) { return true; };
@@ -173,5 +174,110 @@ void test_wave_dispatch(cpu::Engine& engine, const services::ScopedMap& mappings
     store(base+0x3000,uint32_t{0x21436587});
     dispatch_cached(state,mappings);
     check(cache.hits() == 4 && snapshot()[image-base] == 0x87);
+
+    // Follow a table at +32 and a descriptor at -16. Only the second
+    // group uses s3. The flag at s18 controls red, and s2/s19 are dead.
+    constexpr uint64_t root = table+128, leaf = table+256;
+    constexpr std::array<uint32_t,18> nested{
+        0xf4080400,0xfa000020, // s[16:19] = [s[0:1]+32]
+        0xf40c0208,0xfa1ffff0, // s[8:15] = [s[16:17]-16]
+        mov(2,6),mov(3,128),mov(4,128),mov(5,128),mov(6,242),
+        0xbf078012,0xbf840001,mov(3,242), // if s18 != 0
+        0xbf078006,0xbf840001,mov(4,3),   // if group Z != 0
+        0xf0200f10,0x20300,0xbf810000};
+    auto install = [&](const auto& shader) {
+        const auto raw = std::bit_cast<std::array<uint8_t,sizeof(shader)>>(shader);
+        capture.resources[0].bytes.assign(raw.begin(),raw.end());
+        store(code,shader);
+        state.code.fill(0);
+        std::copy(shader.begin(),shader.end(),state.code.begin());
+    };
+    install(nested);
+    capture.commands.words[3] = 2;
+    store(dcb,dispatch);
+    state.resource2 = 0xb88;
+    state.present[2] = state.present[3] = true;
+    state.user[3] = 0x3f800000;
+    auto point = [&](uint64_t address) {
+        state.user[0] = lo(address);
+        state.user[1] = hi(address);
+    };
+    auto record = [&](uint64_t address, uint64_t target, uint32_t flag, uint32_t dead) {
+        store(address+32,std::array<uint32_t,4>{lo(target+16),hi(target+16),flag,dead});
+    };
+    auto verify = [&](const auto& owners, bool hit) {
+        const auto hits = cache.hits();
+        store(image,changed);
+        dispatch_cached(state,owners);
+        const auto actual = snapshot();
+        check(cache.hits() == hits + hit);
+        // Compare every byte, including both slices and unwritten padding,
+        // to a fresh uncached evaluation from the same starting image.
+        store(image,changed);
+        ScopedWriteSet fresh(engine,owners,capture,descriptor);
+        stage_chain_dispatch(capture,state,binding,fresh);
+        fresh.commit();
+        check(actual == snapshot());
+    };
+    point(external);
+    record(external,external+128,1,0);
+    store(external+128,view);
+    verify(extended,false);
+    state.user[2] = 7;
+    verify(extended,true);
+    record(external,external+128,1,42);
+    verify(extended,true);
+    record(external,external+192,1,42);
+    store(external+192,view);
+    verify(extended,true);
+    point(root);
+    record(root,leaf,1,0);
+    store(leaf,view);
+    verify(mappings,true); // old root and leaf are both inaccessible
+    record(root,leaf+64,1,0);
+    store(leaf+64,view);
+    verify(mappings,true);
+    state.user[3] = 0;
+    verify(mappings,false);
+    record(root,leaf+64,0,0);
+    verify(mappings,false);
+    store(leaf+64,narrow);
+    verify(mappings,false);
+    record(root,external,0,0);
+    const auto intact = snapshot();
+    const auto hits = cache.hits();
+    unavailable = false;
+    try { dispatch_cached(state,mappings); }
+    catch (const std::runtime_error& e) {
+        unavailable = std::string_view(e.what()) == "invalid_scoped_draw_input";
+    }
+    check(unavailable && cache.hits() == hits && snapshot() == intact);
+
+    // The root also participates in a comparison. Even when the nested
+    // data is identical, relocating it can change the selected color.
+    auto mixed_use = nested;
+    mixed_use[9] = 0xbf070200; // s_cmp_lg_u32 s0, s2
+    install(mixed_use);
+    state.user[2] = lo(root);
+    record(root,leaf,1,0);
+    verify(mappings,false);
+    point(root+32);
+    record(root+32,leaf,1,0);
+    verify(mappings,false);
+
+    // Two address expressions initially alias. Changing only the second
+    // must re-evaluate its descriptor even when the first remains valid.
+    auto split = nested;
+    split[0] = 0xf40c0400; // s[16:23] = [s[0:1]]
+    split[1] = 0xfa000000;
+    split[2] = 0xf40c0201; // s[8:15] = [s[2:3]]
+    split[3] = 0xfa000000;
+    install(split);
+    point(leaf);
+    state.user[2] = lo(leaf);
+    state.user[3] = hi(leaf);
+    verify(mappings,false);
+    state.user[2] = lo(leaf+64);
+    verify(mappings,false);
 }
 }
