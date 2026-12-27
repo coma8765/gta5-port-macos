@@ -20,6 +20,7 @@ inline std::optional<CpuRequest> cpu_selector(std::string_view flag) {
 
 struct CpuCapabilities {
     bool fex{}, checked{}, automatic{}, primary_compatible{true};
+    bool generated_arm{};
 };
 
 struct CpuRequirements {
@@ -38,6 +39,7 @@ inline CpuRequirements scoped_requirements(bool checkpoints) {
 struct CpuPlan {
     Backend backend{Backend::unicorn};
     bool primary_defaults{};
+    bool native_first{};
 };
 
 inline CpuPlan select_cpu(CpuRequest request, CpuCapabilities caps, CpuRequirements needs) {
@@ -50,7 +52,7 @@ inline CpuPlan select_cpu(CpuRequest request, CpuCapabilities caps, CpuRequireme
     switch (request) {
     case automatic:
         if (caps.automatic && caps.checked && caps.fex && (!needs.checked_primary_only || caps.primary_compatible))
-            return {Backend::fex, true};
+            return {Backend::fex, true, caps.generated_arm};
         [[fallthrough]];
     case unicorn:
         return {needs.unicorn_default};
@@ -69,7 +71,8 @@ inline CpuPlan select_cpu(CpuRequest request, CpuCapabilities caps, CpuRequireme
         if (!caps.fex) throw std::invalid_argument("fexcore_unavailable");
         if (needs.checked_primary_only && !caps.primary_compatible)
             throw std::invalid_argument("scoped_fex_configuration");
-        return {request == fex ? Backend::fex : Backend::fex_aot, needs.checked_primary_only};
+        return {request == fex ? Backend::fex : Backend::fex_aot, needs.checked_primary_only,
+                needs.checked_primary_only && caps.generated_arm};
     }
 }
 }

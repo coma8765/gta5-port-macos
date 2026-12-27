@@ -19,9 +19,17 @@ CpuCapabilities cpu_capabilities(Get get) {
         return !value || expected == value;
     };
     const bool checked = cpu::fexcore_primary_available();
+    const auto* plan = get("PS5_FEX_CHECKED_PLAN");
+    const auto* invert = get("PS5_FEX_EXPERIMENT_INVERT");
+    const bool generated = cpu::generated_arm_available(plan && *plan) &&
+        compatible("PS5_FEX_TRAIN_EDGES", "0") && compatible("PS5_FEX_N0", "0") &&
+        (!invert || !*invert || std::string_view(invert) == "0");
+    const bool primary = compatible("PS5_FEX_CONTINUOUS", "1") && compatible("PS5_FEX_PRIMARY", "1") &&
+                         compatible("PS5_FEX_COVERAGE", "0");
+    const bool native_ok = compatible("PS5_EXPERIMENT_ARM_NATIVE", "0") ||
+                           (generated && compatible("PS5_EXPERIMENT_ARM_NATIVE", "1"));
     return {cpu::fexcore_available(), checked, automatic_fex_enabled(checked, get),
-            compatible("PS5_FEX_CONTINUOUS", "1") && compatible("PS5_FEX_PRIMARY", "1") &&
-            compatible("PS5_FEX_COVERAGE", "0") && compatible("PS5_EXPERIMENT_ARM_NATIVE", "0")};
+            primary && native_ok, primary && generated && !get("PS5_EXPERIMENT_ARM_NATIVE")};
 }
 
 // Resolve primary launch once before any JIT policy is cached.
@@ -41,6 +49,9 @@ bool configure_primary_fex(const CpuPlan& launch, Get get, Enable enable) {
         !is("PS5_FEX_PRIMARY", "1") || is("PS5_FEX_COVERAGE", "1") ||
         is("PS5_FEX_PRIMARY_DEFAULTS", "0"))
         return true;
+
+    if (launch.native_first && !get("PS5_EXPERIMENT_ARM_NATIVE") &&
+        !enable("PS5_EXPERIMENT_ARM_NATIVE")) return false;
 
     if (is("PS5_FEX_GOAL30", "1")) {
         // Admission uses a different representation of the interior cut.

@@ -1,4 +1,8 @@
 #include "ps5/cpu.hpp"
+#ifdef PS5_TEST_NATIVE_LAUNCH
+#include "fex_defaults.hpp"
+#include <cstdlib>
+#endif
 #include <array>
 #include <bit>
 #include <chrono>
@@ -27,7 +31,17 @@ int main() {
     std::array<uint8_t,43> image{};
     if (std::fread(image.data(),1,image.size(),stdin) != image.size())
         throw std::runtime_error("missing test image");
+#ifdef PS5_TEST_NATIVE_LAUNCH
+    using namespace ps5::runtime::live_profile;
+    const auto caps = cpu_capabilities(std::getenv);
+    const auto plan = select_cpu(CpuRequest::automatic, caps, scoped_requirements(false));
+    if (plan.backend != ps5::runtime::Backend::fex ||
+        !configure_primary_fex(plan, std::getenv, [](const char* key) { return setenv(key, "1", 0) == 0; }))
+        throw std::runtime_error("native launch configuration");
+    auto ref = unicorn(), trial = ps5::runtime::make_engine(plan.backend);
+#else
     auto ref = unicorn(), trial = fexcore();
+#endif
     for (auto cpu : {ref.get(), trial.get()}) {
         cpu->map(code,4096,5);
         cpu->write(code,image);
@@ -109,8 +123,25 @@ int main() {
     check(1024,4,src,dst,0,false,code+18);
     check(1024,4,src,dst,0,false,code+8192);
     trial->profile_frame(5);
+    unsigned frame = 6;
+#ifdef PS5_TEST_NATIVE_LAUNCH
+    // A generated callee returns to an instruction outside the compiled image.
+    // Its result and popped stack must reach the checked continuation intact.
+    constexpr uint64_t continuation = code+64;
+    auto handoff = [continuation](Engine& cpu) {
+        cpu.write(continuation, std::array<uint8_t,4>{0x83,0xc0,7,0xcc}); // add eax,7; int3
+        cpu.write(sp, std::bit_cast<Word>(continuation));
+        const auto id = cpu.create({.rip=code+31,.rsp=sp,.rax=5,.rdx=11});
+        return cpu.run(id, 16, std::chrono::steady_clock::now()+3s);
+    };
+    const auto reference = handoff(*ref), mixed = handoff(*trial);
+    if (observation(reference) != observation(mixed) || mixed.reason != Reason::service ||
+        mixed.state.rax != 23 || mixed.state.rsp != sp+8)
+        throw std::runtime_error("native return to checked continuation");
+    trial->profile_frame(frame++);
+#endif
     ref->cancel();
     trial->cancel();
     if (check(1024) != Reason::cancelled) throw std::runtime_error("cancel");
-    trial->profile_frame(6);
+    trial->profile_frame(frame);
 }
