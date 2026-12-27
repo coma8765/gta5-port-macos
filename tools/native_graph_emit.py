@@ -37,7 +37,9 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False):
+         edge_accounting=False, flag_flow=False, frame_offsets=False):
+    if frame_offsets and offsets is None:
+        raise ValueError('frame offsets require graph offsets')
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -56,6 +58,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
     probes, slots = [], {}
     ranges, carry = {}, set()
+    frame, derived = None, {}
+    frame_misses = set()
     scalar = None
     if stack or offsets is not None:
         import graph_grants
@@ -67,6 +71,18 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                 raise ValueError('select only one graph stack policy')
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
+            if frame_offsets:
+                frame = graph_offsets.plan(graph, blocks, fuse, offsets, frame=True)
+                if slots.keys() & frame.slots.keys():
+                    raise ValueError('conflicting graph stack proofs')
+                slots = {**slots, **frame.slots}
+                derived = graph_offsets.from_stack(graph, blocks, plan, frame)
+                # A separate miss label preserves the target's accounting,
+                # deferred flags and pending scalar before ordinary resume.
+                for u in (None, *range(len(nodes))):
+                    for v in (graph.roots if u is None else nodes[u].successors):
+                        if v in frame.ranges and (u, v) not in frame.carry and (u, v) not in derived:
+                            frame_misses.add(v)
             import graph_scalar
             scalar = graph_scalar.plan(graph, blocks, offsets)
     for key, expr in probes:
@@ -82,8 +98,13 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     # different dirty registers on each predecessor, including back edges.
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
-    plan_flags = None
-    if lazy_flags:
+    plan_flags = flow = None
+    if flag_flow:
+        import graph_flag_flow
+        plan_flags = flow = graph_flag_flow.Flow(graph, blocks)
+        if flow.writers:
+            yield from flow.declarations()
+    elif lazy_flags:
         import graph_flags
         plan_flags = graph_flags.plan(graph, blocks)
         if plan_flags.sources:
@@ -120,6 +141,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     refresh.intersection_update(ranges)
     if ranges:
         yield '  uint64_t anchor; uint8_t* proof;'
+    if frame and frame.ranges:
+        yield '  uint64_t frame_anchor; uint8_t* frame_proof;'
 
     def event(field):
         return f'm.offset_event<&Dispatcher::Links::offset_{field}>();'
@@ -142,6 +165,23 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             stmt = f'{event("reuses")} goto L{v};'
         else:
             stmt = f'goto P{v};'
+        if frame and v in frame.ranges:
+            if (u, v) in frame.carry:
+                setup = event('reuses')
+            elif (u, v) in derived:
+                # Bind before P can overwrite the predecessor's RSP grant.
+                off = derived[u, v]
+                setup = (f'{event("reuses")} frame_anchor = anchor + {literal(off)}; '
+                         f'frame_proof = proof + {off};')
+            else:
+                # Use the live value after all preceding guest writes and
+                # POPs. A failed speculative RW grant has no guest effect.
+                low, width = frame.ranges[v]
+                count = event('probes') + (event('refreshes') if u is not None else '')
+                setup = (f'{count} frame_anchor = regs[5] + {literal(low)}; '
+                         f'frame_proof = m.stack_ram<true, true>(frame_anchor, {width}); '
+                         f'if (!frame_proof) goto F{v};')
+            stmt = '{ ' + setup + ' ' + stmt + ' }'
         if distances and u is not None:
             # Shortest distances make both differences nonnegative. A full
             # retirement guarantees credit >= steps[u] + nodes[u].steps.
@@ -190,11 +230,20 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
 
         resume = finish(f'{save(pc)} {ordinary(node.pc)}')
         cancel = finish(f'return {save(pc)}')
-        recipe = plan_flags.sources.get(k) if plan_flags else None
-        overwrite = plan_flags.targets.get(k, -1) if plan_flags else -1
+        recipe, overwrite = None, -1
+        if flow:
+            resume = flow.recover(flow.incoming[k], resume)
+            cancel = flow.recover(flow.incoming[k], cancel)
+            if seq[-1][3] is not None:
+                recipe = flow.condition(k)
+        elif plan_flags:
+            recipe = plan_flags.sources.get(k)
+            overwrite = plan_flags.targets.get(k, -1)
         if overwrite >= 0:
             resume = plan_flags.exit(k, resume)
             cancel = plan_flags.exit(k, cancel)
+        if k in frame_misses:
+            yield f'F{k}: {{ {event("misses")} {resume} }}'
         if k in refresh:
             low, width = ranges[k]
             yield f'P{k}:'
@@ -221,14 +270,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
             # Byte validation alone cannot detect a stale helper body.
-            # Accounting spans the whole graph. Deferred flags cover the
-            # producer through the first overwrite on a selected successor.
-            flag_range = j <= overwrite or (recipe and j >= len(seq)-2)
-            if (distances or flag_range) and body != lower(i)[0]:
-                policy = 'accounting' if distances else 'flag'
+            # Flow and accounting can span the entire graph. The simpler
+            # policy only needs the selected producer and overwrite range.
+            flag_range = flow or j <= overwrite or (recipe and j >= len(seq)-2)
+            if (distances or flag_range or frame_offsets) and body != lower(i)[0]:
+                policy = 'accounting' if distances else 'flag' if flag_range else 'frame'
                 raise ValueError(f'noncanonical graph {policy} helper')
             refusal = f'return {save(literal(i.address), j, fault=True)}'
-            if j <= overwrite:
+            if flow:
+                refusal = flow.recover(flow.states[k][j], refusal)
+            elif j <= overwrite:
                 refusal = plan_flags.exit(k, refusal)
             fault = finish(refusal)
             if j in removed:
@@ -255,11 +306,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                     body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
             elif j in operands:
                 body, _, _ = lower(i, operands[j])
-            if j < overwrite and not graph_flags.transparent(i, body):
-                raise ValueError('changed instruction before graph flag overwrite')
-            if recipe and j == len(seq)-2:
-                if graph_flags.producer(i, body) != recipe:
+            if flow:
+                flow.check(k, j, i, body, cc)
+                defer = (k, j) in flow.writers
+            else:
+                if j < overwrite and not graph_flags.transparent(i, body):
+                    raise ValueError('changed instruction before graph flag overwrite')
+                defer = recipe and j == len(seq)-2
+                if defer and graph_flags.producer(i, body) != recipe:
                     raise ValueError('changed deferred flag producer')
+            if defer:
                 body = [line.replace('m.add(', 'deferred_add(').replace('m.logic(', 'deferred_logic(')
                         for line in body]
             for line in body:
@@ -291,7 +347,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
-                    yield '    ' + finish('return ' + save('target', len(seq)))
+                    unknown = finish('return ' + save('target', len(seq)))
+                    yield '    ' + (flow.edge(k, None, unknown) if flow else unknown)
                 elif cc is not None:
                     test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'
                     yield f'    if ({test}) {{ {jump(out[0])} }}'

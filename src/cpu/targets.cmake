@@ -166,6 +166,10 @@ if(PS5_ARM_SERVICE_PROBE AND NOT PS5_FEXCORE)
     message(FATAL_ERROR "PS5_ARM_SERVICE_PROBE needs checked FEX")
 endif()
 option(PS5_ARM_WINDOW_REPLAY "Measure sampled native window hits in memory" OFF)
+option(PS5_ARM_SERVICE_RESUME "Reuse checked resident controls after a native service" OFF)
+if(PS5_ARM_SERVICE_RESUME AND NOT PS5_FEXCORE)
+    message(FATAL_ERROR "Service resume requires checked FEX")
+endif()
 option(PS5_ARM_FIXED_PAGES "Share proved fixed read pages within a native dispatch" OFF)
 if(PS5_ARM_FIXED_PAGES AND (NOT PS5_FEXCORE OR PS5_ARM_WINDOW_REPLAY OR PS5_ARM_MEMORY_STATS))
     message(FATAL_ERROR "Fixed pages require checked FEX without memory counters or replay")
@@ -236,6 +240,9 @@ if(PS5_FEXCORE)
     if(PS5_ARM_HOST_SPAN_STATS AND NOT PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "Host span counters require a native program or fixture")
     endif()
+    if(PS5_ARM_SERVICE_RESUME AND NOT PS5_ARM_NATIVE_HEADER)
+        message(FATAL_ERROR "Service resume requires a native program or fixture")
+    endif()
     if(PS5_ARM_FIXED_PAGES AND NOT PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "PS5_ARM_FIXED_PAGES requires a generated native program")
     endif()
@@ -260,6 +267,9 @@ if(PS5_FEXCORE)
             target_compile_definitions(${adapter} PRIVATE PS5_FEXCORE)
             if(PS5_ARM_NATIVE_HEADER)
                 target_sources(${adapter} PRIVATE src/cpu/arm_native.cpp)
+                if(PS5_ARM_SERVICE_RESUME)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_SERVICE_RESUME)
+                endif()
                 if(PS5_ARM_FIXED_PAGES)
                     target_compile_definitions(${adapter} PRIVATE PS5_ARM_FIXED_PAGES)
                 endif()
@@ -339,6 +349,14 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_service_xmm COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/native_service_xmm.py" "$<TARGET_FILE:native_service_xmm_test>")
             set_tests_properties(cpu.native_service_xmm PROPERTIES TIMEOUT 30)
+            if(PS5_ARM_SERVICE_RESUME)
+                add_executable(native_service_resume_test tests/cpu/native_service_resume.cpp)
+                target_link_libraries(native_service_resume_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(native_service_resume_test)
+                add_test(NAME cpu.native_service_resume COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_service_resume.py" "$<TARGET_FILE:native_service_resume_test>")
+                set_tests_properties(cpu.native_service_resume PROPERTIES TIMEOUT 60)
+            endif()
             add_executable(native_service_calls_test tests/cpu/native_service_calls.cpp)
             target_compile_definitions(ps5_cpu PRIVATE PS5_ARM_NATIVE_READ_STATS)
             include("${PROJECT_SOURCE_DIR}/tests/cpu/host_spans.cmake")
@@ -423,7 +441,11 @@ if(PS5_FEXCORE)
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_lazy_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_granted.cpp"
-                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_lazy_offset.cpp")
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_lazy_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_flow.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.cpp")
             add_custom_command(OUTPUT ${graph_sources}
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.hpp"
@@ -434,12 +456,16 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_lazy_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_flow.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
                         "${CMAKE_CURRENT_BINARY_DIR}"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
-                        tools/graph_scalar.py tools/graph_flags.py
+                        tools/graph_scalar.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})

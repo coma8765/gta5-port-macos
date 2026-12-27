@@ -200,6 +200,35 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
 
+### Checked service continuations
+
+Build the private program or CPU fixture with
+`-DPS5_ARM_SERVICE_RESUME=ON` (default OFF). Enable native primary
+execution and `PS5_FEX_LAZY_STATE=1`. In the same binary use
+`PS5_EXPERIMENT_ARM_SERVICE_RESUME=verify` for correctness, `1` for
+the experiment and `0` for the control. The signed fixture test is
+`ctest -R '^cpu[.]native_service_resume$' --output-on-failure`.
+
+A generated service exit can offer its exported EFLAGS and MXCSR when
+the full register bank remains resident. The original checked C3 must
+reread the stack and successfully commit on the same primary owner.
+The resulting RIP and preserved controls can replace the next dispatch's
+register reads once. The host FP mode is still checked. Guest code,
+mapping and permission checks run at the new RIP. No code pointer or guest
+memory value is retained. A failed return, context switch, spilled bank or
+intervening control write prevents reuse. A zero budget, cancellation or
+expired deadline consumes the opportunity even when no instruction runs.
+The scheduler, service body, checked return and next dispatch stay separate.
+
+`ARM_RESUME_CONTROLS` reports cumulative counts at executor destruction.
+`offered` counts eligible native service exits, `resumed` counts reused
+RIP/EFLAGS pairs and `mxcsr` counts avoided FP-control imports. A
+continuation can stop or fall back before an FP check. In verification
+mode the engine independently reads all three controls from Unicorn
+before reuse and fails on any mismatch. Require a positive `resumed`
+count equal to `verified` in this mode. Compare complete signed replays
+including scheduler transitions, outputs and final state in both orders.
+
 ### Worker-local register checks
 
 Build with `-DPS5_ARM_WORKER_SHADOW=ON` and a native program or fixture.
@@ -347,6 +376,22 @@ ordinary entry. A successful overwrite discards it. Keep the trace and
 profile fixed when comparing headers. Block entries alone cannot establish
 that an overwrite succeeded or that the experiment reduced CPU time.
 
+Use `--graph-flag-flow` with `--graph-trace` to extend the experiment
+within a block and across multiple verified transfers. This option includes
+the adjacent branch optimization. It can also run with the existing
+`--graph-lazy-flags` switch. Omitting it preserves the original policy.
+
+The generator first finds paths to a complete overwrite without a flag
+observer. It then propagates the possible incoming calculations over every
+legal edge. A mixed join keeps a tag until the next overwrite. Direct calls
+and returns may carry a calculation through the checked path. The actual
+stack word and target are still checked. A different destination, refusal
+or stop recovers the precise preceding state. Partial writes such as INC,
+carry consumers such as ADC and unrecognized helpers require concrete flags.
+Alternate roots start with concrete flags even when a backedge can bring a
+deferred value to the same block. The synthetic graph tests cover both
+the original and extended policies with and without edge accounting.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing
@@ -377,6 +422,16 @@ The compiler determines how each block changes RSP. It tries the most frequent i
 A check obtains one writable, non-executable host allocation through the normal permission and GPU-fence checks. If it fails, execution publishes the already completed prefix and resumes ordinary code at the destination without recording a second entry. Budget, cancellation, target and service guards remain in force. Every store remains visible to subsequent accesses, including reads of aliased return words.
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
+
+### Carrying a frame range
+
+Add `--graph-frame-offsets` to `--graph-trace` and `--graph-offsets` for this offline experiment. Regenerate the private header before building the native dispatcher. The default generator keeps the original RSP policy.
+
+Each graph may carry a second checked range for operands relative to RBP. A prologue can derive the entire frame interval from its incoming RSP grant before the next block replaces that grant. Other entries bind the live RBP through the same checked writable stack path. Compatible edges preserve the frame only when the register adjustment and the destination interval agree exactly. A join can reuse one predecessor's grant and require a fresh one on another edge.
+
+A saved frame pointer can be overwritten through an alias. POP and memory loads still read the actual bytes. A restored RBP needs a fresh proof before subsequent blocks can use it. An unproved operand within the restoring block keeps its ordinary check. A failed frame probe resumes ordinary execution before the destination block, including any pending scalar and arithmetic flags. Read-only mappings can therefore still serve legal reads. No pointer outlives its graph invocation.
+
+With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
 
 ### Native data validation counts
 
