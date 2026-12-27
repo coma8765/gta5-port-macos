@@ -633,6 +633,41 @@ void storage_volume() {
     fails("invalid_dcc_range",[&] { indexed_storage_view(alias,memory); });
 }
 
+void sampled_packed_cube() {
+    constexpr Address keys = 0x800000;
+    constexpr Image d{base>>8,0xc2400000,0x3fc03f,0xb1b803ac,5,0x700080,0x6b0000,keys>>16};
+    // Independent SW_64KB_R_X offsets for (0,0) in each mip. Each face
+    // starts with the thin tail, then the 128-square and 256-square levels.
+    constexpr size_t origins[]{0x20000,0x10000,0x8400,0x4800,0x800,0x400,0x2200,0x300,0x1300};
+    constexpr size_t face_xor[]{0,0x800,0x400,0xc00,0x200,0xa00};
+    constexpr size_t stride = 6*65536;
+    std::vector<uint8_t> color(6*stride), meta(color.size()/256,0xff);
+    std::array memory{Snapshot{base,color},Snapshot{keys,meta}};
+    for (Word face=0; face<6; ++face) {
+        std::fill_n(color.begin()+face*stride,stride,face+1);
+        for (Word level=0; level<=8; ++level) {
+            const Word marker = 0x781e03c0u + level*8 + face;
+            std::memcpy(color.data()+face*stride+(origins[level]^face_xor[face]),&marker,4);
+        }
+    }
+    const auto cube = indexed_packed_cube(d,memory);
+    for (Word level=0; level<=8; ++level) {
+        const size_t side = 256 >> level, bytes = side*side*4;
+        std::vector<uint8_t> expected(6*bytes);
+        for (Word face=0; face<6; ++face) {
+            std::fill_n(expected.begin()+face*bytes,bytes,face+1);
+            const Word marker = 0x781e03c0u + level*8 + face;
+            std::memcpy(expected.data()+face*bytes,&marker,4);
+        }
+        if (!level) check(indexed_storage_linear(cube) == expected);
+        check(indexed_packed_cube_level(cube,level) == expected);
+    }
+    fails("invalid_indexed_cube_level",[&] { indexed_packed_cube_level(cube,9); });
+    meta.back() = 0;
+    fails("mixed_dcc_keys",[&] { indexed_packed_cube(d,memory); });
+    fails("mixed_dcc_keys",[&] { indexed_packed_cube_level(cube,8); });
+}
+
 void storage_array() {
     constexpr Address keys = 0x800000;
     constexpr Image d{base>>8,0xc2200000,0x3fc03f,0xd1b00fac,5,0x700080,0x6b0000,keys>>16};
@@ -677,6 +712,7 @@ int main() {
     storage_linear_rg16_2d();
     storage_rg16();
     storage_volume();
+    sampled_packed_cube();
     storage_array();
     Fixture f;
     const auto v = f.resolve();
