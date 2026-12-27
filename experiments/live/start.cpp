@@ -231,11 +231,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const auto prefix = process.environment;
     require(plan.stateless_dependencies.size() == options.native_dependencies.size(), "incomplete_dependency_set");
     prep.check();
-    auto engine = prep.limits.experimental_fexcore
-        ? cpu::fexcore(prep.limits.experimental_fexcore_aot) : cpu::unicorn();
-    if (prep.limits.experimental_rosetta) cpu::enable_rosetta(*engine);
-    if (prep.limits.experimental_arm64_batches) cpu::enable_arm64_batches(*engine);
-    if (prep.limits.experimental_native_blocks) cpu::enable_native_blocks(*engine);
+    auto engine = make_engine(prep.limits.backend);
     result.stage = "mapping";
     const auto storage = static_storage(plan.modules.front());
     map_main(*engine, plan.modules.front(), file, prep, storage);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu_launch.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <optional>
@@ -20,12 +21,7 @@ inline bool shader_preparation(bool optimized, bool exporter, bool library_only_
 struct GpuLaunch {
     bool realtime{};
     bool legacy{};
-    bool fexcore{};
-    bool fexcore_aot{};
-    bool automatic_fex{};
-    bool rosetta{};
-    bool arm64_batches{};
-    bool native_blocks{};
+    CpuPlan cpu;
     int first_option{3};
     std::filesystem::path library;
 };
@@ -48,39 +44,26 @@ inline GpuLaunch gpu_launch(int argc, const char* const* argv, const std::filesy
 
 // The CPU selector precedes the GPU mode, including the legacy and stepped protocols.
 inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::path& build,
-                               bool automatic_fex = false) {
-    auto fexcore = [](std::string_view arg) {
-        return arg == "--experimental-fexcore" || arg == "--experimental-fexcore-aot";
-    };
-    auto selector = [fexcore](std::string_view arg) {
-        return arg == "--unicorn" || fexcore(arg) || arg == "--experimental-rosetta" ||
-               arg == "--experimental-arm64-batching" ||
-               arg == "--unset-experimental-arm64-batching" || arg == "--experimental-native-blocks";
-    };
+                               CpuCapabilities caps = {}) {
     const bool execute = argc > 2 && std::string_view(argv[2]) == "--execute-launch";
-    const std::string_view cpu = argc > 3 ? argv[3] : "";
-    if (selector(cpu)) {
-        if (!execute && cpu == "--unicorn")
+    const auto request = argc > 3 ? cpu_selector(argv[3]) : std::nullopt;
+    if (request) {
+        if (!execute && *request == CpuRequest::unicorn)
             throw std::invalid_argument("unicorn_requires_execute_launch");
-        if (!execute && fexcore(cpu))
+        if (!execute && (*request == CpuRequest::fex || *request == CpuRequest::fex_aot))
             throw std::invalid_argument("fexcore_requires_execute_launch");
         if (!execute)
-            throw std::invalid_argument(cpu == "--experimental-rosetta"
+            throw std::invalid_argument(*request == CpuRequest::rosetta
                 ? "rosetta_requires_execute_launch" : "arm64_batches_require_execute_launch");
-        if (argc > 4 && selector(argv[4]))
+        if (argc > 4 && cpu_selector(argv[4]))
             throw std::invalid_argument("multiple_cpu_selectors");
         std::move(argv + 4, argv + argc + 1, argv + 3);
         --argc;
     }
     auto launch = gpu_launch(argc, argv, build);
-    launch.automatic_fex = execute && automatic_fex && !selector(cpu);
-    launch.fexcore = launch.automatic_fex || fexcore(cpu);
-    launch.fexcore_aot = cpu == "--experimental-fexcore-aot";
-    launch.rosetta = cpu == "--experimental-rosetta";
-    launch.native_blocks = cpu == "--experimental-native-blocks" ||
-                           (launch.realtime && !launch.fexcore && (!selector(cpu) || cpu == "--unicorn"));
-    launch.arm64_batches = execute && !launch.fexcore && !launch.rosetta &&
-                           cpu != "--unset-experimental-arm64-batching";
+    if (execute)
+        launch.cpu = select_cpu(request.value_or(CpuRequest::automatic), caps,
+            {.unicorn_default = launch.realtime ? Backend::native_blocks : Backend::batches});
     return launch;
 }
 }

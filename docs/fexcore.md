@@ -4,8 +4,8 @@ On macOS ARM64 with the checked FEX frontend, Automatic and
 `ps5_live IMAGE --execute-launch` select the primary continuous FEX JIT.
 This includes the window and shared runtime channel. FEX translates guest
 code to ARM64 and retains checked Unicorn fallback. The worker logs
-`CPU_BACKEND fexcore` when it constructs the engine. Prepare, diagnostic
-stops and scoped execution keep their own paths.
+`CPU_BACKEND fexcore` when it constructs the engine. Prepare and diagnostic
+stops do not opt into automatic FEX.
 
 Use `--execute-launch --unicorn` or set `PS5_FEX_AUTO=0` in the launching
 process for the legacy backend. Builds without the checked frontend keep
@@ -16,8 +16,10 @@ It does not enable the optional restored experiments.
 
 ## Scoped ARM64 startup
 
-Scoped mode defaults to Unicorn. On a checked Apple silicon Release build,
-compare fresh processes using the same application tree.
+Fresh scoped launches also select checked primary FEX automatically. Without
+the checked frontend, with `PS5_FEX_AUTO=0`, or with incompatible primary
+settings, automatic selection falls back to plain Unicorn. Compare fresh
+processes using the same application tree.
 
 ```sh
 build/ps5_live "$GAME" --execute-scoped --unicorn --validate-runtime
@@ -25,14 +27,21 @@ build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtim
 ctest --test-dir build -R '^runtime[.]scoped_fex$' --output-on-failure
 ```
 
-The FEX selector requires the checked continuous primary frontend and keeps
+The explicit scoped FEX selector requires the checked continuous primary frontend and keeps
 Unicorn fallback. Conflicting continuous, primary, coverage or offline native
 settings fail before execution. Check stderr for `CPU_BACKEND fexcore` and a
 positive `native_instructions` value in `FEX_STATS`. Engine construction alone
 does not prove native retirement. The generated test compares the terminal
 import, service counts and retained call history against Unicorn.
 
-Use Unicorn for checkpoint save, load and observation. The FEX engine supports
+For scoped Unicorn, `--experimental-arm64-batching` enables checked loops and
+`--experimental-native-blocks` adds native blocks. Both `--unicorn` and
+`--unset-experimental-arm64-batching` select plain Unicorn. Rosetta and FEX
+AOT remain compatibility launch options.
+
+Checkpoint save, load and observation automatically use plain Unicorn.
+Explicit acceleration requests fail with `checkpoint_requires_unicorn`
+before qualification or file access. The FEX engine supports
 [scoped data unmapping and address reuse](fex-memory.md) during fresh execution.
 
 Rebuild older FEX dependencies in a **fresh prefix** before qualifying

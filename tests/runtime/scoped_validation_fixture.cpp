@@ -156,6 +156,10 @@ Elf app(uint32_t iterations, std::string_view mode) {
     if (mode != "slices") call(on_exit); // CPU-only loop for budget tracing
     emit({0x41, 0xff, 0xcc, 0x0f, 0x85}); // dec r12d; jnz loop
     displacement(loop);
+    if (mode == "fallback") {
+        // LAHF runs in Unicorn. Expose the flags from CMP to the final import.
+        emit({0x39, 0xc0, 0x9f, 0x0f, 0xb6, 0xf4}); // cmp eax,eax; lahf; movzx esi,ah
+    }
     if (mode == "fault") {
         emit({0x31, 0xc0, 0x48, 0x8b, 0x00}); // xor eax,eax; mov rax,[rax]
     }
@@ -175,7 +179,8 @@ void write_image(const std::filesystem::path& path, const Elf& image) {
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
-    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" && mode != "recycle" && mode != "clock" && mode != "slices") return 2;
+    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" &&
+        mode != "recycle" && mode != "clock" && mode != "slices" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

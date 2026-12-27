@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 
 using namespace ps5::runtime;
 
@@ -330,8 +331,8 @@ static void post_join_timing() {
 void primary_fex_defaults() {
     using Env = std::map<std::string, std::string>;
     const Env primary{{"PS5_FEX_PRIMARY", "1"}, {"PS5_FEX_CONTINUOUS", "1"}};
-    const live_profile::GpuLaunch jit{.fexcore = true};
-    auto run = [](const live_profile::GpuLaunch& launch, Env env) {
+    const live_profile::CpuPlan jit{.backend = Backend::fex};
+    auto run = [](const live_profile::CpuPlan& launch, Env env) {
         auto get = [&](const char* name) -> const char* {
             auto it = env.find(name);
             return it == env.end() ? nullptr : it->second.c_str();
@@ -341,7 +342,7 @@ void primary_fex_defaults() {
             throw std::logic_error("attempted to overwrite an explicit FEX setting");
         return env;
     };
-    if (run({}, primary) != primary || run({.fexcore = true, .fexcore_aot = true}, primary) != primary ||
+    if (run({}, primary) != primary || run({.backend = Backend::fex_aot}, primary) != primary ||
         !run(jit, {}).empty())
         throw std::logic_error("changed reference or AOT defaults");
     for (const auto& [name, value] : Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "0"},
@@ -357,7 +358,7 @@ void primary_fex_defaults() {
         expected[std::string("PS5_FEX_") + feature] = "1";
     if (run(jit, primary) != expected) throw std::logic_error("unexpected primary FEX feature set");
     auto automatic = jit;
-    automatic.automatic_fex = true;
+    automatic.primary_defaults = true;
     if (run(automatic, {}) != expected || run(automatic, expected) != expected ||
         run(automatic, {{"PS5_FEX_PRIMARY", "1"}}) != expected ||
         run(automatic, {{"PS5_FEX_CONTINUOUS", "1"}}) != expected)
@@ -386,7 +387,7 @@ void primary_fex_defaults() {
                                     "ADJACENT", "COLD_UNALIGNED", "VECTOR_PROOFS", "INLINE_DIVSS"};
     for (auto option : options) enabled[std::string("PS5_FEX_") + option] = "1";
     if (run(jit, preset) != enabled || run(jit, enabled) != enabled ||
-        run({}, preset) != preset || run({.fexcore = true, .fexcore_aot = true}, preset) != preset)
+        run({}, preset) != preset || run({.backend = Backend::fex_aot}, preset) != preset)
         throw std::logic_error("unexpected Goal30 preset");
     for (auto value : {"0", "", "true"}) {
         auto off = primary, unchanged = expected;
@@ -426,7 +427,53 @@ void primary_fex_defaults() {
         throw std::logic_error("overrode individual FEX opt-out");
 }
 
+void backend_requirements() {
+    using namespace live_profile;
+    const CpuCapabilities full{.fex = true, .checked = true, .automatic = true};
+    const CpuCapabilities unchecked{.fex = true};
+    const auto scoped = scoped_requirements(false);
+    const auto checkpoint = scoped_requirements(true);
+    auto expect = [](CpuRequest request, CpuCapabilities caps, CpuRequirements needs,
+                     Backend expected, bool primary = false) {
+        const auto plan = select_cpu(request, caps, needs);
+        if (plan.backend != expected || plan.primary_defaults != primary)
+            throw std::logic_error("incorrect CPU selection for session requirements");
+    };
+    auto reject = [](CpuRequest request, CpuCapabilities caps, CpuRequirements needs) {
+        try {
+            select_cpu(request, caps, needs);
+        } catch (const std::invalid_argument& error) {
+            if (*error.what()) return;
+        }
+        throw std::logic_error("missing incompatible CPU diagnostic");
+    };
+    expect(CpuRequest::automatic, {}, {}, Backend::batches);
+    expect(CpuRequest::automatic, {}, scoped, Backend::unicorn);
+    expect(CpuRequest::automatic, full, scoped, Backend::fex, true);
+    expect(CpuRequest::unicorn, full, scoped, Backend::unicorn);
+    expect(CpuRequest::batches, full, scoped, Backend::batches);
+    expect(CpuRequest::native_blocks, full, scoped, Backend::native_blocks);
+    expect(CpuRequest::fex, full, scoped, Backend::fex, true);
+    expect(CpuRequest::fex, unchecked, {}, Backend::fex);
+    expect(CpuRequest::fex_aot, unchecked, {}, Backend::fex_aot);
+    reject(CpuRequest::fex, {}, {});
+    reject(CpuRequest::fex_aot, {}, {});
+    reject(CpuRequest::fex, unchecked, scoped);
+    reject(CpuRequest::fex_aot, full, scoped);
+    reject(CpuRequest::rosetta, full, scoped);
+    auto conflict = full;
+    conflict.primary_compatible = false;
+    expect(CpuRequest::automatic, conflict, scoped, Backend::unicorn);
+    reject(CpuRequest::fex, conflict, scoped);
+    for (auto request : {CpuRequest::automatic, CpuRequest::unicorn, CpuRequest::plain})
+        expect(request, full, checkpoint, Backend::unicorn);
+    for (auto request : {CpuRequest::batches, CpuRequest::native_blocks, CpuRequest::rosetta,
+                         CpuRequest::fex, CpuRequest::fex_aot})
+        reject(request, full, checkpoint);
+}
+
 void cpu_gpu_selection() {
+    const live_profile::CpuCapabilities full{.fex = true, .checked = true, .automatic = true};
     char bin[] = "ps5_live", image[] = "image", mode[] = "--execute-launch";
     char rosetta[] = "--experimental-rosetta", native[] = "--experimental-arm64-batching";
     char off[] = "--unset-experimental-arm64-batching", blocks[] = "--experimental-native-blocks";
@@ -435,8 +482,8 @@ void cpu_gpu_selection() {
         char* plain[]{bin, image, action, nullptr};
         int argc = 3;
         const auto launch = live_profile::select_launch(argc, plain, "/local/build");
-        if (launch.fexcore || launch.fexcore_aot || launch.arm64_batches != (action == mode) || launch.rosetta ||
-            launch.native_blocks != (action == mode) || argc != 3)
+        if (launch.cpu.backend != (action == mode ? Backend::native_blocks : Backend::unicorn) ||
+            launch.cpu.primary_defaults || argc != 3)
             throw std::logic_error("incorrect CPU default");
     }
     auto absent = [](const char*) -> const char* { return nullptr; };
@@ -454,10 +501,10 @@ void cpu_gpu_selection() {
             if (action == prepare && protocol) continue;
             char* args[]{bin, image, action, protocol, nullptr};
             int argc = protocol ? 4 : 3;
-            const auto launch = live_profile::select_launch(argc, args, "/local/build", true);
-            if (launch.fexcore != (action == mode) || launch.automatic_fex != launch.fexcore ||
-                launch.realtime != (action == mode && !protocol) || launch.fexcore_aot ||
-                launch.arm64_batches || launch.native_blocks || launch.rosetta ||
+            const auto launch = live_profile::select_launch(argc, args, "/local/build", full);
+            if (launch.cpu.backend != (action == mode ? Backend::fex : Backend::unicorn) ||
+                launch.cpu.primary_defaults != (action == mode) ||
+                launch.realtime != (action == mode && !protocol) ||
                 argc != (protocol ? 4 : 3) || args[3] != protocol || args[argc])
                 throw std::logic_error("automatic FEX changed the launch protocol");
         }
@@ -477,14 +524,18 @@ void cpu_gpu_selection() {
     char legacy[] = "--legacy-gpu-support";
     char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
     auto check = [&](int count, char* first, char* second, bool realtime, bool old, bool automatic) {
-        for (char* cpu : {rosetta, native, off, blocks, fex, aot, unicorn}) {
+        auto caps = full;
+        caps.automatic = automatic;
+        const std::pair<char*, Backend> selectors[]{
+            {rosetta, Backend::rosetta}, {native, Backend::batches}, {off, Backend::unicorn},
+            {blocks, Backend::native_blocks}, {fex, Backend::fex}, {aot, Backend::fex_aot},
+            {unicorn, realtime ? Backend::native_blocks : Backend::batches},
+        };
+        for (auto [cpu, expected] : selectors) {
             char* args[]{bin, image, mode, cpu, first, second, nullptr};
             auto argc = count;
-            const auto launch = live_profile::select_launch(argc, args, "/local/build", automatic);
-            if (launch.fexcore != (cpu == fex || cpu == aot) || launch.fexcore_aot != (cpu == aot) ||
-                launch.rosetta != (cpu == rosetta) ||
-                launch.automatic_fex || launch.arm64_batches != (cpu == native || cpu == blocks || cpu == unicorn) ||
-                launch.native_blocks != (cpu == blocks || (cpu == unicorn && realtime)) ||
+            const auto launch = live_profile::select_launch(argc, args, "/local/build", caps);
+            if (launch.cpu.backend != expected || launch.cpu.primary_defaults ||
                 launch.realtime != realtime || launch.legacy != old ||
                 argc != count - 1 || args[argc] || args[3] != first ||
                 (first == library && (launch.first_option != 5 || launch.library != dir)))
@@ -697,6 +748,7 @@ int main(int argc, char** argv) {
     }
     gameplay_policies();
     gpu_selection();
+    backend_requirements();
     cpu_gpu_selection();
     primary_fex_defaults();
     clockless_launch_limits();
