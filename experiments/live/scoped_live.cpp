@@ -49,7 +49,7 @@
 #include "services/game_intent.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
-#include "services/scoped_stat.hpp"
+#include "services/guest_files.hpp"
 #include "services/scalar_math.hpp"
 
 #include <iostream>
@@ -245,7 +245,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPlayGo playgo(tree);
     services::Random random;
     services::Counter counter;
-    ServiceRegistry registry{random, counter, system, intent, startup.targets};
+    std::stop_source file_stop;
+    services::GuestFiles files(tree, file_stop.get_token());
+    ServiceRegistry registry{random, counter, system, intent, startup.targets, &files};
     // Scaled RDTSC and kernel counter imports share one session origin.
     // The engine outlives this stack frame, including on a diagnostic stop.
     struct TscBinding {
@@ -259,10 +261,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         });
     const TscBinding tsc{engine, options.guest_clock_divisor != 1};
     services::FallbackKernel kernel(nullptr, scoped_fs);
-    services::FallbackFiles files(tree);
-    services::ScopedStat file_stat(tree, files.metadata);
     services::ScopedEqueue queues;
-    services::ScopedApr apr(tree, files.metadata, &queues, &mapper.counters, options.large_mappings);
+    services::ScopedApr apr(files, &queues, &mapper.counters, options.large_mappings);
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
     services::ThreadPad thread_pad;
@@ -333,6 +333,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (!stop.stop_requested()) {
             cancelled = true;
+            file_stop.request_stop();
             engine.cancel();
         }
     });
@@ -346,7 +347,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     std::optional<Event> pending;
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
-    // scoped providers live here, including the state behind file_stat.
+    // scoped providers live here, including the file table.
     auto batch_flip = [&](uint64_t argument, uint64_t ticks) {
         services::Batch4::on_flip(queues, argument, ticks);
         session.waits.notify_queues(queues);
@@ -861,7 +862,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             if (nid == services::Batch1::mtypeprotect_nid)
                                 return h.mtypeprotect(engine, mappings, direct, r);
                             auto result = h.session(nid, memory, r, startup.entry.rdi, counter, flags, attrs, kernel,
-                                                    schedule, posix, file_stat, app.path(), apr, context.error_slot);
+                                                    schedule, posix, files, app.path(), apr, context.error_slot);
                             if (nid == "4czppHBiriw" || nid == "R1Jvn8bSCW8")
                                 session.waits.notify_sleepers([&](uint64_t fs) { return h.ready(fs); });
                             return result;
@@ -1295,7 +1296,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         continue;
                     }
                     value = *result;
-                } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
+                } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &registry, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
                 // Both AMPR completions and user events originate in the fallback providers.
                 session.waits.notify_queues(queues);
                 ++progress.fallback_calls;
@@ -1312,7 +1313,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_scheduler_nids, nid))
                 value = services::scoped_scheduler(nid, engine.memory(), uint32_t(regs.rdi), context.error_slot);
             else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
-                value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi, app.path());
+                value = registry.invoke_file(pc, engine.memory(), regs, app.path());
             else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
                 value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
             else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)

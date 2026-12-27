@@ -245,7 +245,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     PreparedStartup startup;
     startup.origin = gpu::Origin::live;
     if (progression && prep.limits.dynamic_agc) {
-        auto providers = std::make_shared<LiveReuse>(tree);
+        startup.content_tree = &tree;
+        auto providers = std::make_shared<LiveReuse>();
         startup.live_queues = {providers, &providers->queues};
         startup.shader_half_call = [providers](cpu::Engine& engine, const cpu::Registers& r) {
             return providers->halves.create(engine, r);

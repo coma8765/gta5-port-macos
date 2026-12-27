@@ -1,7 +1,7 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "services/scoped_time.hpp"
-#include "services/fallback_files.hpp"
+#include "services/guest_files.hpp"
 #include "services/scoped_numbers.hpp"
 #include <algorithm>
 #include <bit>
@@ -454,7 +454,7 @@ struct Batch2 {
         return word;
     }
     uint64_t dispatch_live(Id nid, cpu::Engine& e, unsigned thread, Regs& r,
-                           FallbackFiles* files=nullptr, uint64_t error_slot=0) {
+                           GuestFiles* files=nullptr, uint64_t error_slot=0) {
         if (nid=="CjQROLB88a4") return (std::bit_cast<uint32_t>(e.scalar_args(thread)[0])>>31)*0x8000;
         SaveErrno guard;
         if (nid=="Y5DhuDKGlnQ") {
@@ -484,11 +484,7 @@ struct Batch2 {
             const auto diff=int64_t(r.rdi)>=int64_t(r.rsi) ? double(r.rdi-r.rsi) : -double(r.rsi-r.rdi);
             e.set_double_result(thread,diff);
         } else if (nid=="3QIPIh-GDjw" && files) {
-            auto it=files->streams.find(r.rdi);
-            if (it==files->streams.end()) throw std::runtime_error("invalid_guest_stream");
-            auto& stream=it->second;
-            stream.file.position=0;
-            stream.failed=stream.eof=false;
+            files->rewind(r.rdi);
         } else return dispatch(nid,e.memory(),r);
         return r.rax;
     }

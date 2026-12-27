@@ -26,7 +26,7 @@
 #include "services/fallback_kernel.hpp"
 #include "services/scoped_apr.hpp"
 #include "services/scoped_thread_attrs.hpp"
-#include "services/fallback_files.hpp"
+#include "runtime/service_registry.hpp"
 #include "services/fallback_libc.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -259,7 +259,7 @@ inline void publish_scoped_scalar(cpu::Engine& engine, unsigned thread, float re
 
 inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMemory& memory,
                                   uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
-                                  services::FallbackFiles* files = nullptr,
+                                  ServiceRegistry* registry = nullptr,
                                   cpu::Engine* engine = nullptr, unsigned thread = 0,
                                   services::Random* random = nullptr, uint64_t stdout_address = 0,
                                   services::ScopedThreadAttrs* attrs = nullptr,
@@ -346,8 +346,8 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         return regs.rax;
     }
     if (f.file) {
-        if (!files) throw std::runtime_error("missing_fallback_files");
-        return files->dispatch(f.nid, memory, regs);
+        if (!registry) throw std::runtime_error("missing_fallback_files");
+        return registry->invoke_file(pc, memory, regs);
     }
     if (f.library == "libc") return services::fallback_libc(f.nid, memory, regs);
     return kernel.dispatch(f.nid, memory, regs);

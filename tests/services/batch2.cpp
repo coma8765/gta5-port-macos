@@ -172,7 +172,7 @@ int main() {
     reject("NU-T4QowTNA","unsupported_libc_invalid_argument");
     reject("3QIPIh-GDjw","unsupported_guest_rewind_stream");
     Tree tree;
-    services::FallbackFiles files(tree);
+    services::GuestFiles files(tree);
     m.put(100,"/app0/test"); m.put(200,"rb");
     auto stdio=[&](size_t i) { return files.dispatch(services::fallback_stdio_nids.at(i),m,r); };
     r.rdi=100; r.rsi=200;

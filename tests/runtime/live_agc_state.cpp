@@ -5,14 +5,6 @@ using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
 namespace {
-struct EmptyTree final : content::Tree {
-    std::vector<content::Entry> list(std::string_view) const override { return {}; }
-    std::optional<content::Entry> stat(std::string_view) const override { return {}; }
-    content::Bytes read(std::string_view, uint64_t, size_t) const override {
-        throw std::runtime_error("unexpected file access");
-    }
-};
-
 void check(bool ok) {
     if (!ok) throw std::runtime_error("live_agc_state_failed");
 }
@@ -25,8 +17,7 @@ template<class T> T read(cpu::Engine& e, uint64_t address) {
 }
 
 int main() try {
-    const EmptyTree tree;
-    LiveReuse providers(tree);
+    LiveReuse providers;
     auto engine = cpu::unicorn();
     constexpr uint64_t base = 0x200000, page = 16384, packets = base + 256;
     constexpr uint64_t pattern = base + 512, dst = base + 768;

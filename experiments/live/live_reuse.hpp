@@ -43,12 +43,10 @@ inline uint64_t live_packet(std::string_view nid, cpu::Engine& engine,
 }
 
 class LiveReuse {
-    services::FallbackFiles files;
     services::ScopedAudio audio;
 public:
     services::ScopedEqueue queues;
     LiveShaderHalves halves;
-    explicit LiveReuse(const content::Tree& tree) : files(tree) {}
     uint64_t call(const services::ProgressionImport& entry, cpu::Engine& engine,
                   const cpu::Registers& r, ScopedStackBounds stack, bool port) {
         const auto nid = entry.nid;
@@ -73,7 +71,7 @@ public:
             std::this_thread::sleep_for(std::chrono::microseconds(us));
             return 0;
         }
-        return files.dispatch(nid, mem, r);
+        throw std::runtime_error("unsupported_live_provider");
     }
 };
 }

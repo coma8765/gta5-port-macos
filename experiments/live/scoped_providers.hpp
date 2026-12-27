@@ -474,7 +474,7 @@ inline bool scoped_value(const loader::Binding& b, const services::NativeObjects
 
 inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                                 const loader::Binding& b, uint64_t pc, const cpu::Registers& regs,
-                                services::FallbackFiles* files = nullptr,
+                                services::GuestFiles* files = nullptr,
                                 services::ScopedAppContent* app = nullptr,
                                 services::ScopedPlayGo* playgo = nullptr,
                                 services::ScopedDialogs* dialogs = nullptr) {

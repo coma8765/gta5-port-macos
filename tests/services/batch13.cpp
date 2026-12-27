@@ -1,7 +1,6 @@
-#include "services/fallback_files.hpp"
 #include "services/fallback_math.hpp"
 #include "services/scoped_direct.hpp"
-#include "services/scoped_stat.hpp"
+#include "services/guest_files.hpp"
 #include <cstdio>
 #include <ctime>
 #include <cstring>
@@ -126,12 +125,11 @@ int main() {
     Memory m;
     allocations(m);
     Tree source;
-    services::FallbackFiles files(source);
-    services::ScopedStat stat(source,files.metadata);
+    services::GuestFiles files(source);
     auto open=[&]{ return files.dispatch("1G3lF1Gg1k8",m,{.rdi=32}); };
     auto both=[&](const std::string& path,uint32_t error) {
         m.path(path);
-        check(open()==error && stat.stat(m,32,2048)==error);
+        check(open()==error && files.stat(m,32,2048)==error);
     };
     both("",0x80020002);
     both("/app0/"+std::string(256,'x'),0x8002003f);
@@ -141,7 +139,7 @@ int main() {
     both("/app0/"+std::string(255,'x'),0x80020002);
     m.path("/app0/file");
     const auto fd=open();
-    check(fd==3 && !stat.stat(m,32,2048));
+    check(fd==3 && !files.stat(m,32,2048));
     check(!files.dispatch("kBwCPsYX-m4",m,{.rdi=fd,.rsi=2176}));
     check(!std::memcmp(m.data.data()+2048,m.data.data()+2176,120));
     auto read=[&](std::string_view nid,uint64_t offset=0) {
@@ -167,7 +165,7 @@ int main() {
     measure("+r3rMFwItV4",[&](unsigned i){return files.dispatch("+r3rMFwItV4",m,
         {.rdi=token,.rsi=4096,.rdx=8,.rcx=i%9});});
     measure("kBwCPsYX-m4",[&](unsigned){return files.dispatch("kBwCPsYX-m4",m,{.rdi=token,.rsi=2048});});
-    measure("eV9wAD2riIA",[&](unsigned){return stat.stat(m,32,2048);});
+    measure("eV9wAD2riIA",[&](unsigned){return files.stat(m,32,2048);});
     measure("88Vv-AzHVj8",[](unsigned i){return guest_fmodf(float(i%83)*.25f,2.5f);});
     measure("Q4rRL34CEeE",[](unsigned i){return guest_sinf(float(i%83)*.25f);});
     measure("lhpd6Wk6ccs",[](unsigned i){return fallback_math("lhpd6Wk6ccs",float(i%83+1));});

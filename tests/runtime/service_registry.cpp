@@ -1,4 +1,5 @@
 #include "runtime/service_registry.hpp"
+#include "services/guest_files.hpp"
 #include "provider_catalog.hpp"
 
 #include <algorithm>
@@ -100,6 +101,50 @@ struct Session {
     }
 };
 
+void file_bindings(Session& session) {
+    struct Tree final : content::Tree {
+        std::vector<content::Entry> list(std::string_view) const override {
+            throw std::logic_error("unexpected list");
+        }
+        std::optional<content::Entry> stat(std::string_view path) const override {
+            check(path == "data", "file path");
+            return content::Entry{"data", 8};
+        }
+        content::Bytes read(std::string_view, uint64_t, size_t) const override {
+            throw std::logic_error("unqualified read");
+        }
+    } tree;
+    services::GuestFiles files(tree);
+    const auto& [open, read, pread, seek, close, dents, entries] = services::fallback_file_nids;
+    const auto fstat = services::scoped_fd_meta_nids[0];
+    std::array imports{binding(open, session.scoped), binding(seek, session.scoped),
+                       binding(fstat, session.scoped), binding(close, session.scoped),
+                       binding(services::kernel_stat_nid, session.scoped),
+                       binding(read, session.scoped)};
+    imports.back().selected->source = loader::ProviderSource::guest;
+    std::map<uint64_t, const loader::Binding*> targets;
+    for (const auto& b : imports) targets.emplace(b.value, &b);
+    runtime::ServiceRegistry registry(session.random, session.counter, session.system,
+                                      session.intent, targets, &files);
+    Memory memory;
+    std::ranges::copy(std::string_view("/app0/data"), memory.bytes.begin() + 1);
+    auto call = [&](std::string_view nid, cpu::Registers regs) {
+        const auto pc = binding(nid, session.scoped).value;
+        check(!registry.contains(pc), "ordered file call exposed to launch reordering");
+        return registry.invoke_file(pc, memory, regs);
+    };
+    const auto fd = call(open, {.rdi = 1});
+    check(files.owns_fd(fd), "missing session descriptor");
+    check(call(seek, {.rdi = fd, .rsi = 2}) == 2, "file seek");
+    check(call(fstat, {.rdi = fd, .rsi = 16}) == 0 && memory.bytes[16 + 72] == 8, "descriptor stat");
+    const auto descriptor = memory.bytes;
+    memory.bytes[16 + 72] = 0;
+    check(!call(services::kernel_stat_nid, {.rdi = 1, .rsi = 16}) && descriptor == memory.bytes,
+          "path and descriptor metadata disagree");
+    rejects("unknown_service_handler", [&] { call(read, {.rdi = fd, .rsi = 16, .rdx = 1}); });
+    check(call(close, {.rdi = fd}) == 0 && !files.owns_fd(fd), "file close");
+}
+
 void invalid_bindings(Session& session) {
     const auto valid = binding(services::rand_nid);
     const auto pc = valid.value;
@@ -136,6 +181,7 @@ int main() {
     using namespace services;
     Session first, other(true);
     for (auto* session : {&first, &other}) {
+        file_bindings(*session);
         for (size_t i = 0; i < agc_sizes.size(); ++i) {
             const cpu::Registers args{.rdi = 1};
             check(session->call(agc_sizes[i].nid, args) == agc_size(i, args), "wrong AGC size handler");

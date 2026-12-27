@@ -4,6 +4,7 @@
 #include "services/fallback_libc.hpp"
 #include "services/uds_events.hpp"
 #include "services/live_reuse.hpp"
+#include "services/file_imports.hpp"
 #include "services/extra_driver.hpp"
 #include "services/extra_libc.hpp"
 #include "services/extra_save.hpp"
@@ -35,8 +36,25 @@ struct ProgressionImport {
     }
 };
 inline constexpr std::array<std::string_view, 2> worker_nids{"5Lf51jvohTQ", "L7f7zYwBvZA"};
+// Existing reuse slots are part of the trap layout. Append only the file
+// imports without a slot, leaving every pre-existing PC unchanged.
+constexpr void additional_file_imports(auto emit) {
+    for (const auto& [module, nids] : file_groups)
+        for (auto nid : nids) {
+            bool present = false;
+            for (const auto& entry : live_reuse)
+                if (entry.module == module && entry.nid == nid) { present = true; break; }
+            if (!present) emit(module, nid);
+        }
+}
+
 inline constexpr auto progression_imports = [] {
-    std::array<ProgressionImport, worker_nids.size() + std::size(terminal_imports) +
+    constexpr size_t extra_files = [] {
+        size_t count = 0;
+        additional_file_imports([&](auto, auto) { ++count; });
+        return count;
+    }();
+    std::array<ProgressionImport, extra_files + worker_nids.size() + std::size(terminal_imports) +
         fallback_libc_nids.size() + std::size(uds_events) + agc_sizes.size() +
         std::size(live_reuse) + extra_driver_nids.size() + runtime::extra_agc_nids.size() +
         extra_libc_nids.size() + extra_kernel_nids.size() + extra_save_nids.size() +
@@ -62,6 +80,9 @@ inline constexpr auto progression_imports = [] {
         out[index++] = {entry.module, entry.nid, {}, {}, ProviderGroup::terminal};
     add("libSceAgcDriver.prx", auxiliary_submit_nids, ProviderGroup::submit);
     add("libc.prx", worker_nids, ProviderGroup::workers);
+    additional_file_imports([&](auto module, auto nid) {
+        out[index++] = {module, nid, {}, {}, ProviderGroup::reuse};
+    });
     return out;
 }();
 inline constexpr uint64_t progression_base = 0x70000800;

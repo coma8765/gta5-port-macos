@@ -3,7 +3,7 @@
 #include "services/archive_probe.hpp"
 
 #include "content/internal.hpp"
-#include "services/scoped_file_meta.hpp"
+#include "services/guest_files.hpp"
 
 #include "services/scoped_equeue.hpp"
 #include "services/ampr_markers.hpp"
@@ -30,10 +30,9 @@ inline constexpr std::array<std::string_view, 4> scoped_apr_submit_nids{
 // AnyPS5 7251c7a8 libkernel/Apr/src/Apr.cpp _entryPath, _resolveAll,
 // _resolve and _fail. One serialized session with a stable, read-only /app0.
 class ScopedApr {
-    const content::Tree& tree;
+    GuestFiles& guest;
     ScopedEqueue* queues;
     AmprCounters* counters;
-    ScopedFileMeta& metadata;
     static constexpr uint64_t normal_budget = 64u << 20;
     static constexpr uint64_t large_budget = 256u << 20;
     uint64_t read_budget;
@@ -82,22 +81,15 @@ class ScopedApr {
         if (path.size() >= path_limit || !path.starts_with("/app0/")) return missing;
         path.remove_prefix(6);
         if (path.empty() || path.find(':') != path.npos) return missing;
-        try { content::detail::validate(path); }
-        catch (const std::runtime_error&) { return missing; }
-        auto rest = path;
-        for (;;) {
-            const auto slash = rest.find('/');
-            if (rest.substr(0, slash).size() > 255) return missing;
-            if (slash == rest.npos) break;
-            rest.remove_prefix(slash + 1);
-        }
+        if (GuestFilePath::validate_relative(path)) return missing;
         if (const auto it = ids.find(path); it != ids.end()) return it->second;
         std::optional<content::Entry> entry;
-        try { entry = tree.stat(path); }
+        try { entry = guest.source().stat(path); }
         catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) == "not_directory") return missing;
             throw;
         }
+        guest.check_cancel();
         if (!entry || entry->directory) return missing;
         if (files.size() >= 65536 || path.size() > (16u << 20) - retained)
             throw std::runtime_error("apr_registry_limit");
@@ -216,18 +208,20 @@ class ScopedApr {
         if (count < 3) return {};
         std::vector<StagedRead> staged(count);
         try {
-            auto run = content::detail::open_directory_run(tree, file.name, file.size);
+            auto run = content::detail::open_directory_run(guest.source(), file.name, file.size);
             if (!run) {
                 enabled = false;
                 return {};
             }
             for (size_t i = 0; i < count; ++i) {
+                guest.check_cancel();
                 const auto& read = std::get<Read>(ops[i]);
                 try { staged[i].data = run->read(read.offset, available(read, file)); }
                 catch (const std::runtime_error&) { staged[i].failed = true; }
             }
             run->verify();
         } catch (const std::runtime_error&) {
+            guest.check_cancel();
             // No staged byte is trustworthy after a path or identity failure.
             for (auto& item : staged) item.failed = true;
         }
@@ -267,7 +261,7 @@ class ScopedApr {
                 if (staged->failed || source != count) return 5;
                 data = std::move(staged->data);
             } else if (read.size <= normal_budget) {
-                if (count) data = tree.read(file.name, read.offset, count);
+                if (count) data = guest.source().read(file.name, read.offset, count);
                 source = data.size();
                 if (data.size() != count) return 5;
             } else {
@@ -277,13 +271,18 @@ class ScopedApr {
                 data.reserve(read.size);
                 while (data.size() < count) {
                     const auto n = std::min(chunk, count - data.size());
-                    auto part = tree.read(file.name, read.offset + data.size(), n);
+                    guest.check_cancel();
+                    auto part = guest.source().read(file.name, read.offset + data.size(), n);
                     source += part.size();
                     if (part.size() != n) return 5;
                     data.insert(data.end(), part.begin(), part.end());
                 }
             }
-        } catch (const std::runtime_error&) { return 5; }
+        } catch (const std::runtime_error&) {
+            guest.check_cancel();
+            return 5;
+        }
+        guest.check_cancel();
         data.resize(read.size, 0); // _readFile zero-fills only the EOF suffix.
         if (memory.write(read.destination, data) != cpu::CopyResult::ok) return 14;
         archive_probe(memory, file.name, read.offset, read.destination, std::span(data).first(count));
@@ -403,7 +402,7 @@ public:
         retained = 0;
         for (const auto& file : files) {
             content::detail::validate(file.name);
-            const auto entry = tree.stat(file.name);
+            const auto entry = guest.source().stat(file.name);
             if (!entry || entry->directory || entry->size != file.size || ids.size() >= 65536 ||
                 file.name.size() > (16u << 20) - retained ||
                 !ids.emplace(file.name, uint32_t(ids.size())).second)
@@ -412,9 +411,9 @@ public:
         }
     }
 
-    ScopedApr(const content::Tree& source, ScopedFileMeta& meta, ScopedEqueue* events = nullptr,
-              AmprCounters* bank = nullptr, bool large_mappings = false)
-        : tree(source), queues(events), counters(bank), metadata(meta),
+    explicit ScopedApr(GuestFiles& session, ScopedEqueue* events = nullptr,
+                       AmprCounters* bank = nullptr, bool large_mappings = false)
+        : guest(session), queues(events), counters(bank),
           read_budget(large_mappings ? large_budget : normal_budget) {}
 
     // On EAX == -1 the dispatcher must copy this positive errno to guest
@@ -422,6 +421,7 @@ public:
     uint32_t last_error() const { return error; }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        guest.check_cancel();
         static_assert(std::endian::native == std::endian::little);
         const auto& [plain_submit, with_id, with_result, wait] = scoped_apr_submit_nids;
         if (nid == plain_submit) return submit(memory, r.rdi, 0, 0);
@@ -439,7 +439,7 @@ public:
             if (!r.rsi) return fail(22);
             const auto& file = files[id];
             if (nid == get_size) return store(memory, r.rsi, 0, file.size) ? 0 : fail(14);
-            const auto result = metadata.copy_out(memory, r.rsi, file.name, file.size, false);
+            const auto result = guest.metadata.copy_out(memory, r.rsi, file.name, file.size, false);
             return result ? fail(result & 0xffff) : 0;
         }
 

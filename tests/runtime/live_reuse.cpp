@@ -7,22 +7,13 @@ using namespace ps5::runtime;
 using namespace ps5::runtime::live_profile;
 
 namespace {
-struct EmptyTree final : content::Tree {
-    std::vector<content::Entry> list(std::string_view) const override { return {}; }
-    std::optional<content::Entry> stat(std::string_view) const override { return {}; }
-    content::Bytes read(std::string_view, uint64_t, size_t) const override {
-        throw std::runtime_error("unexpected file access");
-    }
-};
-
 void check(bool ok) {
     if (!ok) throw std::runtime_error("live reuse failed");
 }
 }
 
 int main() try {
-    const EmptyTree tree;
-    LiveReuse providers(tree), other(tree);
+    LiveReuse providers, other;
     auto engine = cpu::unicorn();
     constexpr uint64_t dcb = 0x100000, p = 0x200000, page = 16384;
     engine->map(dcb, page, 6);
