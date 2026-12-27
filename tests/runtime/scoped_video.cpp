@@ -86,6 +86,7 @@ void readback_layout() {
         auto& guest = memory.guest;
         guest.resize(display.allocation_size(), 0xee);
         std::vector<uint8_t> expected(header.begin(), header.end());
+        std::vector<uint8_t> rgba;
         const auto surface = gpu::rgba_tiles(display.addresses[1], 3, 2);
         for (uint32_t y = 0; y < 2; ++y) for (uint32_t x = 0; x < 3; ++x) {
             const auto offset = mode ? (y * 5 + x) * 4 : gpu::guest_surface_offset(surface, x, y);
@@ -94,8 +95,10 @@ void readback_layout() {
             guest[offset + 1] = 60;
             guest[offset + 2] = format ? 90 : red;
             expected.insert(expected.end(), {red, 60, 90});
+            rgba.insert(rgba.end(), {red, 60, 90, 0xee});
         }
         check(live::scoped_readback_ppm(display, 1, guest) == expected);
+        check(live::scoped_display_pixels<live::DisplayOutput::rgba>(display, 1, guest) == rgba);
 
         live::ScopedReadback cache;
         unsigned saves{}, flips{};
@@ -444,8 +447,19 @@ int main() try {
     live::QueueCompletion completions{replacement->addresses.size()};
     struct Frame { uint32_t handle, index; uint64_t argument; };
     const Frame first_frame{uint32_t(handle), 1, high | 7};
+    unsetenv("PS5_SCOPED_READBACK_DIR");
+    live::ScopedReadback readback;
+    unsigned presentations{};
+    auto output = [&](Frame frame, bool visible) {
+        live::output_scoped_flip(*engine, video, frame.handle, frame.index, readback, visible,
+            [&](uint32_t width, uint32_t height, const auto& rgba) {
+                check(width == 8 && height == 8 && rgba.size() == 8 * 8 * 4);
+                ++presentations;
+            });
+    };
     auto complete = [&](Frame frame, auto write) {
         video.complete_graphics(completions, frame, services::Counter::frequency(), write);
+        output(frame, true);
     };
     try {
         complete(first_frame, [] { throw std::runtime_error("failed_write"); });
@@ -454,7 +468,13 @@ int main() try {
         check(std::string_view(e.what()) == "failed_write" && video.fresh_graphics());
     }
     status(flip_status, blank);
+    check(!presentations);
     complete(first_frame, [] {});
+    check(presentations == 1);
+    output(first_frame, false);
+    // A subsequent offscreen submission must not replay the active slot.
+    complete({0, 1, 0}, [] {});
+    check(presentations == 1);
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
     auto reject_wait = [&](uint32_t port, uint32_t index, std::string_view reason) {
         try { video.validate_render_wait(*engine, mappings, port, index); }
@@ -486,6 +506,7 @@ int main() try {
     status(flip_status, active);
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
     complete({uint32_t(handle), 0, high | 8}, [&] { status(flip_status, active); });
+    check(presentations == 2);
     active[0] = 3;
     active[6] = 8;
     active[14] = 0;

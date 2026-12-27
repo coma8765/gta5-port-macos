@@ -9,7 +9,7 @@
 #include "scoped_indexed_plan.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_video.hpp"
-#include "scoped_readback.hpp"
+#include "../gpu/offline_display.hpp"
 #include "scoped_release.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -17,7 +17,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
-        ScopedReadback& readback, QueueCompletion& completions) {
+        QueueCompletion& completions) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -140,10 +140,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         journal.commit();
         registers = pending;
     });
-    if (plan.handle) {
-        dump_scoped_flip(engine, video, plan.handle, plan.index, readback);
-        if (varied) *varied = gpu::indexed_rgb_varies(linear);
-    }
+    if (plan.handle && varied) *varied = gpu::indexed_rgb_varies(linear);
     return {plan.sync, plan.handle, plan.index, plan.argument};
 }
 }

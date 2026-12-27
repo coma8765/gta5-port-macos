@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #include "window.hpp"
 #include <array>
 #include <chrono>
@@ -26,7 +27,10 @@ vertex float4 screen(uint index [[vertex_id]]) {
 }
 fragment float4 show(float4 p [[position]], device const uchar4* pixels [[buffer(0)]],
                      constant uint4& dims [[buffer(1)]]) {
-    uint2 xy = min(uint2(p.xy * float2(dims.xy) / float2(dims.zw)), dims.xy - 1);
+    float2 scale = float2(dims.zw) / float2(dims.xy);
+    float2 source = (p.xy - 0.5 * float2(dims.zw)) / min(scale.x, scale.y) + 0.5 * float2(dims.xy);
+    if (any(source < 0.0) || any(source >= float2(dims.xy))) return float4(0, 0, 0, 1);
+    uint2 xy = uint2(source);
     return float4(float3(pixels[xy.y * dims.x + xy.x].rgb) / 255.0, 1.0);
 }
 )";
@@ -36,8 +40,9 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline;
     dispatch_queue_t encoder = dispatch_queue_create("live.display", DISPATCH_QUEUE_SERIAL);
-    dispatch_semaphore_t slots = dispatch_semaphore_create(2);
-    std::atomic<uint64_t> submitted{}, shown{}, dropped{}, failed{}, completed{};
+    static constexpr int capacity = 2;
+    dispatch_semaphore_t slots = dispatch_semaphore_create(capacity);
+    std::atomic<uint64_t> submitted{}, dropped{}, failed{}, completed{};
     std::atomic<uint64_t> cpu_us{}, gpu_us{}, enqueue_ns{}, encode_ns{}, wait_ns{}, blit_ns{}, hud_ns{};
     std::atomic<uint64_t> over_budget{}, sampled{}, gpu_samples{}, gpu_over{};
     std::atomic<bool> visible{true};
@@ -47,12 +52,11 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     uint64_t first_ns{};
 
 
-    bool setup(NSSize size) {
+    bool setup() {
         auto device = MTLCreateSystemDefaultDevice();
         queue = [device newCommandQueue];
         layer.device = device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        layer.drawableSize = size;
         layer.maximumDrawableCount = 3;
         layer.allowsNextDrawableTimeout = YES;
         NSError* error = nil;
@@ -98,7 +102,7 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         auto waited = ns() - start;
         wait_ns += waited;
-        if (!drawable) { ++dropped; return false; }
+        if (!drawable || closed || !visible) { ++dropped; return false; }
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -207,7 +211,25 @@ constexpr std::array<unsigned,128> keymap = [] {
 - (void)windowDidResignKey:(NSNotification*)notification {
     held.fill(false); [self publish:YES];
 }
-- (void)windowWillClose:(NSNotification*)notification { state->closed = true; }
+- (void)windowWillClose:(NSNotification*)notification {
+    state->closed = true;
+    held.fill(false);
+    [self publish:YES];
+}
+- (void)layoutPreview {
+    // Bound preview bandwidth above the HUD. The shader fits each guest
+    // frame to the actual drawable, including during live resize.
+    const auto width = self.bounds.size.width, height = self.bounds.size.height - 54;
+    if (width < 1 || height < 1) return;
+    const auto scale = std::min({1., 960. / width, 540. / height});
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    state->layer.frame = CGRectMake(0, 54, width, height);
+    state->layer.drawableSize = CGSizeMake(std::max(1., round(width * scale)),
+                                          std::max(1., round(height * scale)));
+    [CATransaction commit];
+}
+- (void)windowDidResize:(NSNotification*)notification { [self layoutPreview]; }
 - (void)windowDidChangeOcclusionState:(NSNotification*)notification {
     state->visible = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
@@ -251,25 +273,24 @@ int run_window(std::function<int(Window&)> launch) {
         const auto height = width*9/16;
         if (width < 320) return 2;
         auto state = std::make_shared<Presenter>();
-        // Keep the layer at window size while bounding display bandwidth on
-        // Retina panels. This affects only the preview, never guest pixels.
-        const auto preview = std::min(width, 960.);
-        if (!state->setup(NSMakeSize(preview,preview*9/16))) return 2;
+        if (!state->setup()) return 2;
         state->layer.magnificationFilter = kCAFilterNearest;
         auto box = NSMakeRect(0,0,width,height+54);
         NSWindow* __attribute__((objc_precise_lifetime)) win = [[NSWindow alloc] initWithContentRect:box styleMask:NSWindowStyleMaskTitled |
-            NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO screen:screen];
+            NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+            backing:NSBackingStoreBuffered defer:NO screen:screen];
         win.releasedWhenClosed = NO;
+        win.contentMinSize = NSMakeSize(320, 180 + 54);
         win.title = @"PS5 Runner   •   Interactive Metal";
         auto view = [[LiveView alloc] initWithFrame:box];
         view->state = state;
         view.wantsLayer = YES;
         view.layer.backgroundColor = NSColor.blackColor.CGColor;
-        state->layer.frame = CGRectMake(0,54,width,height);
         [view.layer addSublayer:state->layer];
-        state->layer.drawableSize = CGSizeMake(preview, preview*9/16);
+        [view layoutPreview];
         auto label = ^(double y, NSString* text, NSColor* color) {
             auto field = [NSTextField labelWithString:text];
+            field.autoresizingMask = NSViewWidthSizable;
             field.frame = NSMakeRect(14,y,width-28,21);
             field.font = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium];
             field.textColor = color;
@@ -291,8 +312,12 @@ int run_window(std::function<int(Window&)> launch) {
                 int result = launch(*state);
                 // Drain off the main thread, while AppKit can still display.
                 dispatch_sync(state->encoder, ^{});
-                for (int i = 0; i < 2; ++i)
+                for (int i = 0; i < Presenter::capacity; ++i)
                     dispatch_semaphore_wait(state->slots, DISPATCH_TIME_FOREVER);
+                // All commands have finished. Balance the drain before ARC
+                // releases the semaphore when the window closes.
+                for (int i = 0; i < Presenter::capacity; ++i)
+                    dispatch_semaphore_signal(state->slots);
                 for (int i=0; i<100 && !state->closed && state->shown < state->completed; ++i)
                     [NSThread sleepForTimeInterval:0.002];
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -309,10 +334,14 @@ int run_window(std::function<int(Window&)> launch) {
         // windows. Occlusion still suppresses presentation and idle sleep is allowed.
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                                                                   reason:@"Running an interactive Metal session"];
-        [thread start];
+        // Commit the layer before a fast guest can submit its only frame.
+        [CATransaction flush];
+        dispatch_async(dispatch_get_main_queue(), ^{ [thread start]; });
         [NSApp run];
         [NSProcessInfo.processInfo endActivity:activity];
         [timer invalidate];
+        if (!state->closed) [win close];
+        win.delegate = nil;
         state->report();
         return status;
     }
