@@ -1,4 +1,5 @@
 #include "scoped_providers.hpp"
+#include "scoped_compare_progress.hpp"
 #include "scoped_driver.hpp"
 #include "runtime/generated_startup.hpp"
 #include "services/scoped_json.hpp"
@@ -16,6 +17,40 @@ constexpr uint64_t model = slots + 0x400, token = 0x100000100;
 
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+void comparison_progress() {
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::tmpfile(), &std::fclose);
+    check(bool(file), "comparison trace file");
+    {
+        ScopedCompareProgress stats(file.get());
+        constexpr uint64_t site = 987654321, left = 123456789, right = 987123654;
+        auto add = [&](uint64_t flip, uint64_t a, uint64_t b, uint64_t count, uint32_t value) {
+            stats.observe(flip, 3, site, "pXvbDfchu6k", {.rdi=a, .rsi=b, .rdx=count}, value);
+        };
+        add(125, left, right, 0, 0);
+        add(127, left, right, 16, UINT32_MAX);
+        add(127, left+1, right-1, 256, 1);
+        add(127, left, right, 257, 0);
+        stats.observe(128, 4, site, "ignored", {}, 0);
+        for (unsigned i=0; i<65; ++i) add(128, left+i, right, 1, 0);
+        stats.observe(128, 3, site, "Ovb2dSJOAuE", {}, UINT32_MAX-1);
+        for (unsigned i=0; i<63; ++i) stats.observe(129, 4, site+i, "AV6ipCNa4Rw", {}, 1);
+        for (unsigned i=0; i<32769; ++i) add(256, left, right, 4, 1);
+    }
+    std::rewind(file.get());
+    char line[512];
+    std::string trace;
+    while (std::fgets(line, sizeof(line), file.get())) trace += line;
+    check(trace.starts_with("COMPARE_PROGRESS batch=1 first=125 last=127 site=1 thread=3 op=strncasecmp "
+        "calls=4 lt=1 eq=2 gt=1 pairs=2 repeats=1 left_up=1 left_down=1 right_up=1 right_down=1 limits=1,1,1,1\n"),
+        "comparison result buckets");
+    for (auto expected : {"batch=2 first=128 last=129 site=1", "pairs=64 repeats=0",
+                          "op=strcmp calls=1 lt=1", "COMPARE_OVERFLOW batch=2 first=128 last=129 dropped=1",
+                          "op=strncasecmp calls=32768", "batch=4 first=256 last=256 site=1"})
+        check(trace.find(expected) != std::string::npos, "comparison progress windows");
+    for (auto secret : {"987654321", "123456789", "987123654", "ignored", "pXvbDfchu6k"})
+        check(trace.find(secret) == std::string::npos, "comparison diagnostic exposure");
 }
 
 void stops(std::string_view reason, auto invoke) {
@@ -620,6 +655,7 @@ loader::Plan make_plan() {
 }
 
 int main() try {
+    comparison_progress();
     scoped_module_counts();
     optional_lifecycle();
     // Only an absent function on a qualified pair can receive a fallback.
