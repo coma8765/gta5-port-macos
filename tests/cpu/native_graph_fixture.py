@@ -109,9 +109,28 @@ PROGRAMS = [
      (96, rip(13, 96, '488b1d', DATA+8192) + ' eb17')],
 ]
 
+# The fallthrough stores EAX and clobbers it before a faultable flag
+# overwrite. The taken arm needs CF through INC, then ADC and parity.
+# Both paths can join at SUB and take its conditional back edge.
+FLAG_CASES = ('38d0 72', '6629d0 7c', '01d0 74', '4885d0 78',
+              '4821d0 75', '09d0 7e', '31d0 7d', '4839d0 7f')
+FLAG_BASE = len(PROGRAMS)
+for prefix in FLAG_CASES:
+    end = len(bytes.fromhex(prefix)) + 1
+    PROGRAMS.append([
+        (0, f'{prefix} {32-end:02x} 8907 89d8 3b06 74{64-end-8:02x} 41ffe2'),
+        (32, 'ffc3 11d3 7a1a eb18'),
+        (64, '83e901 75bb'),
+    ])
+
+# A single faultable node with three incoming states. The first edge
+# defers CMP, the second defers TEST and the third has already run INC.
+PROGRAMS.append([(0, '39d0 723c 85db 7938 ffc1 eb34'),
+                 (64, '8b06 83c001 eb19'), (96, '41ffe2')])
+
 
 def program():
-    image = bytearray([0xcc] * 4096)
+    image = bytearray([0xcc] * 8192)
     rows = []
     for j, fragments in enumerate(PROGRAMS):
         for offset, raw in fragments:
@@ -163,14 +182,26 @@ def generate(folder):
     source = source.replace(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
-    for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs)]:
+    for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset'):
+        plans = () if name == 'ordinary' else graphs
+        lazy = name.startswith('lazy')
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
-                                    offsets={} if name == 'offset' else None))
+                                    offsets={} if name.endswith('offset') else None, lazy_flags=lazy))
+        if lazy:
+            for j in range(FLAG_BASE, len(PROGRAMS)):
+                body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+                if not any(marker in body.split('L1:', 1)[0] for marker in ('deferred_add(', 'deferred_logic(')):
+                    raise ValueError(f'flag case {j} did not exercise deferral')
+                if j == FLAG_BASE + len(FLAG_CASES) and (
+                        'deferred_logic(' not in body or 'deferred_add(' not in body):
+                    raise ValueError('mixed join missing a deferred predecessor')
+        elif 'deferred_add(' in output or 'deferred_logic(' in output:
+            raise ValueError('lazy flags in control dispatcher')
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
         marker = 'm.publish_scalar(8, scalar)'
-        if name == 'offset':
+        if name.endswith('offset'):
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')

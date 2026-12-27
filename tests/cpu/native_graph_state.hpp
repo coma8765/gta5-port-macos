@@ -31,6 +31,8 @@ Stats ordinary(State&, Run);
 Stats selected(State&, Run);
 Stats granted(State&, Run);
 Stats offset(State&, Run);
+Stats lazy(State&, Run);
+Stats lazy_offset(State&, Run);
 
 #ifdef RUN_GRAPH
 #include "native_graph_image.hpp"

@@ -71,6 +71,104 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(graph.nodes[-1].kind, 'indirect')
         self.assertEqual(graph.nodes[-1].successors, ())
 
+    def test_lazy_branches(self):
+        # Only fallthrough stays in the graph. The taken edge leaves
+        # immediately and must publish the deferred flags.
+        for op, jcc, test in (
+                ('38d0', '72', 'flag_a < flag_b'),
+                ('6639d0', '7f', '!(int16_t(flag_a) <= int16_t(flag_b))'),
+                ('29d0', '7c', 'int32_t(flag_a) < int32_t(flag_b)'),
+                ('4883f8ff', '76', 'flag_a <= flag_b'),
+                ('00d0', '75', '!(uint8_t(flag_a + flag_b) == 0)'),
+                ('85d0', '79', '!(int32_t(flag_a) < 0)'),
+                ('09d0', '74', 'flag_a == 0'),
+                ('21d0', '75', '!(flag_a == 0)'),
+                ('4831d0', '7e', 'int64_t(flag_a) <= 0')):
+            with self.subTest(op=op):
+                after = len(bytes.fromhex(op))+2
+                blocks, spans = inventory([(0, op+jcc+'20 31c0 c3')])
+                graph, = choose(blocks, spans, [0, after, None]*3)
+                lines = list(arm.emit(blocks, spans, {BASE+after-2}, graphs=[graph], lazy_flags=True))
+                edge = next(line for line in lines if f'if ({test})' in line)
+                self.assertIn('integer::', edge)
+                self.assertIn('save(', edge)
+                self.assertIn('& mask(bits)', '\n'.join(lines))
+
+    def test_lazy_barriers(self):
+        # Partial or conditional writes, flag consumers, floating compare
+        # and an unsupported branch all retain ordinary emission.
+        for jcc, prefix in (('75', 'ffc0'), ('75', 'd3e0'), ('75', '11d0'),
+                            ('75', '0f94c0'), ('75', '0f45c1'), ('75', 'c5f82ec1'),
+                            ('7a', '90')):
+            with self.subTest(prefix=prefix):
+                blocks, spans = inventory([(0, '39d0'+jcc+'20 '+prefix+' 31c0 c3')])
+                graph, = choose(blocks, spans, [0, 4, None]*3)
+                args = blocks, spans, set(), None, [graph]
+                self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, lazy_flags=True)))
+
+    def test_lazy_changed_lowering(self):
+        blocks, spans = inventory([(0, '39d0 7520 90 31c0 c3')])
+        graph, = choose(blocks, spans, [0, 4, None]*3)
+        args = blocks, spans, set(), None, [graph]
+        # A new flag reference in a normally transparent instruction
+        # disables the edge. A fault after a producer is unsupported.
+        blocks[BASE+4][0][1].append('m.flags |= 1;')
+        self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, lazy_flags=True)))
+        blocks[BASE][0][1].append('return;')
+        with self.assertRaisesRegex(ValueError, 'unexpected graph flag producer'):
+            list(arm.emit(*args, lazy_flags=True))
+
+    def test_lazy_noncanonical_helpers(self):
+        # The decoded bytes and graph edges still match for every case.
+        # Only the previously lowered body has changed.
+        for mutation in ('wrong operation', 'extra flag write', 'unknown MOV helper', 'overwrite'):
+            with self.subTest(mutation=mutation):
+                blocks, spans = inventory([(0, '39d0 7520 8b0b 31c0 c3')])
+                graph, = choose(blocks, spans, [0, 4, None]*3)
+                source = blocks[BASE][0][1]
+                if mutation == 'wrong operation':
+                    source[0] = source[0].replace(', 32, 1)', ', 32, 0)')
+                elif mutation == 'extra flag write':
+                    source.append('m.flags |= 1;')
+                elif mutation == 'unknown MOV helper':
+                    blocks[BASE+4][0][1].append('unknown_helper(m);')
+                else:
+                    blocks[BASE+4][1][1].append('m.flags |= 1;')
+                with self.assertRaisesRegex(ValueError, 'noncanonical graph flag helper'):
+                    list(arm.emit(blocks, spans, set(), graphs=[graph], lazy_flags=True))
+
+    def test_lazy_mixed_join(self):
+        # CMP, TEST, eager JMP, and external entry join before a load,
+        # a second faultable CMP and a store after the overwrite.
+        blocks, spans = inventory([(0, '39d0 741c 85d2 7418 eb16'), (32, '8b0b 3903 890a c3')])
+        graph, = choose(blocks, spans, [0, 32, None, 0, 4, 32, None, 0, 4, 8, 32, None]*3)
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], lazy_flags=True))
+        for tag in (0, 1, 2):
+            self.assertIn(f'flag_tag = {tag}; goto L3;', text)
+        join = text.split('L3: {')[1].split('\n}')[0]
+        self.assertEqual(join.count('m.read('), 3)  # Load, CMP, RET.
+        for line in join.splitlines():
+            if 'if (left' in line or 'm.cancel' in line or 'uint64_t value; if (!m.read(' in line:
+                self.assertIn('if (flag_tag == 1) integer::add', line)
+                self.assertIn('if (flag_tag == 2) integer::logic', line)
+                self.assertNotIn('[[clang::always_inline]]', line)
+        self.assertNotIn('flag_tag', next(line for line in join.splitlines() if 'm.write(' in line))
+
+    def test_lazy_backedge(self):
+        # The backedge reaches a root. A miss in the stack proof, a
+        # budget cut or cancellation preserves flags only on reentry.
+        blocks, spans = inventory([(0, '488b0424 83e901 75f7 31c0 c3')])
+        graph, = choose(blocks, spans, [0, 0, 9, None]*3)
+        graph = replace(graph, roots=(0,))
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], offsets={}, lazy_flags=True))
+        self.assertIn('if (!proof)', text)
+        for line in text.split('L1: {')[0].splitlines():
+            if 'if (!proof)' in line or 'if (left' in line or 'm.cancel' in line:
+                self.assertIn('if (flag_tag == 1) integer::add', line)
+        self.assertIn('flag_tag = 1;', text)
+        # Fallthrough is a single-predecessor, non-root destination.
+        self.assertIn('integer::add(flags, flag_a, flag_b, 32, 1); return save(', text.split('L1: {')[1])
+
     def test_scalar_weights(self):
         # Each arm forwards one load to a store, XMM0 vs XMM8.
         blocks, spans = inventory([(0, '750a c5fa1006 c5fa1107 eb0a c57b1006 c57b1107 eb00 ffe0')])

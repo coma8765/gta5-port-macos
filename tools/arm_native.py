@@ -223,7 +223,7 @@ def verified_ret(slot, options, refusal, remaining):
 
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
-         warm=None, warm_fallback_only=False):
+         warm=None, warm_fallback_only=False, lazy_flags=False):
     # Plan the exact public entries once. A single observed interior PC
     # enables every interior boundary for cold resumes after budget cuts.
     entrypoints, split_blocks = {}, set()
@@ -288,7 +288,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
+                                          lazy_flags=lazy_flags)
     for pc, seq in blocks.items():
         last = seq[-1][0]
         end = last.address + last.size
@@ -404,6 +405,8 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--graph-lazy-flags', action='store_true',
+                     help='defer integer flags across graph edges to a full overwrite')
     cli.add_argument('--graph-prefix-study', type=int, metavar='N',
                      help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
     cli.add_argument('--graph-prefix-replay', type=Path, action='append', default=[], metavar='TRACE',
@@ -422,6 +425,8 @@ def main():
         cli.error('--include-startup requires --profile and --warm-sites')
     if args.startup_text and not args.include_startup:
         cli.error('--startup-text requires --include-startup')
+    if args.graph_lazy_flags and not args.graph_trace:
+        cli.error('--graph-lazy-flags requires --graph-trace')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -507,7 +512,8 @@ def main():
     os.umask(0o077)
     with args.output.open('x') as f:
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
-                         offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only):
+                         offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
+                         lazy_flags=args.graph_lazy_flags):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

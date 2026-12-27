@@ -19,7 +19,7 @@ def fixed_read(i):
     return None
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -64,6 +64,12 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     # different dirty registers on each predecessor, including back edges.
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
+    plan_flags = None
+    if lazy_flags:
+        import graph_flags
+        plan_flags = graph_flags.plan(graph, blocks)
+        if plan_flags.sources:
+            yield from plan_flags.declarations()
     yield '  uint16_t loaded = 0;'
     if scalar and scalar.reg is not None:
         yield '  uint64_t scalar;'
@@ -109,8 +115,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             stmt = f'goto P{v};'
         if scalar and v in scalar.incoming:
             assert pending
-            return stmt
-        return finish(stmt)
+        else:
+            stmt = finish(stmt)
+        return plan_flags.edge(u, v, stmt) if plan_flags else stmt
 
     for k in graph.roots:
         yield f'  if (m.pc == {literal(nodes[k].pc)}) {ingress(None, k)}'
@@ -125,10 +132,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             if target in edges:
                 return ingress(k, edges[target])
             tail = f'[[clang::musttail]] return b{target}(m);' if target in blocks else 'return;'
-            return finish(f'save({literal(target)}); {tail}')
+            stmt = finish(f'save({literal(target)}); {tail}')
+            return plan_flags.edge(k, None, stmt) if plan_flags else stmt
 
         resume = finish(f'save({pc}); {ordinary(node.pc)}')
         cancel = finish(f'return save({pc});')
+        recipe = plan_flags.sources.get(k) if plan_flags else None
+        overwrite = plan_flags.targets.get(k, -1) if plan_flags else -1
+        if overwrite >= 0:
+            resume = plan_flags.exit(k, resume)
+            cancel = plan_flags.exit(k, cancel)
         if k in refresh:
             low, width = ranges[k]
             yield f'P{k}:'
@@ -151,7 +164,14 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
         else:
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
-            fault = finish(f'return save({literal(i.address)}, true);')
+            # Byte validation alone cannot detect a stale helper body.
+            # Check the producer and its entire live range before rebinding.
+            if (j <= overwrite or (recipe and j >= len(seq)-2)) and body != lower(i)[0]:
+                raise ValueError('noncanonical graph flag helper')
+            refusal = f'return save({literal(i.address)}, true);'
+            if j <= overwrite:
+                refusal = plan_flags.exit(k, refusal)
+            fault = finish(refusal)
             if j in removed:
                 yield '  '+event('groups')
             if j in guards:
@@ -164,7 +184,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 if access is None and pending:
                     yield '    ' + publish()
                     pending = False
-                    fault = f'return save({literal(i.address)}, true);'
+                    fault = refusal
             if access and access.reg == scalar.reg and (access.load or pending):
                 addr = operands.get(j, access.address)
                 if access.load:
@@ -176,6 +196,13 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                     body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
             elif j in operands:
                 body, _, _ = lower(i, operands[j])
+            if j < overwrite and not graph_flags.transparent(i, body):
+                raise ValueError('changed instruction before graph flag overwrite')
+            if recipe and j == len(seq)-2:
+                if graph_flags.producer(i, body) != recipe:
+                    raise ValueError('changed deferred flag producer')
+                body = [line.replace('m.add(', 'deferred_add(').replace('m.logic(', 'deferred_logic(')
+                        for line in body]
             for line in body:
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().
@@ -189,8 +216,11 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 compare = 'fp::compare(' in line
                 if compare:
                     yield '    m.flags = flags;'
-                line = local(line).replace('return;', fault)
-                yield '    ' + ('[[clang::always_inline]] ' if 'integer::' in line else '') + line
+                # A fault may recover flags. Its helper does not belong to
+                # the statement being annotated (which can be a declaration).
+                line = local(line)
+                inline = '[[clang::always_inline]] ' if 'integer::' in line else ''
+                yield '    ' + inline + line.replace('return;', fault)
                 if compare:
                     yield '    flags = m.flags;'
             yield '    --left;'
@@ -203,7 +233,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                         yield f'    if (target == {literal(t)}) {dest}'
                     yield '    ' + finish('return save(target);')
                 elif cc is not None:
-                    yield f'    if (integer::cond(flags, {cc})) {{ {jump(out[0])} }}'
+                    test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'
+                    yield f'    if ({test}) {{ {jump(out[0])} }}'
                     yield '    '+jump(out[1])
                 else:
                     yield '    '+jump(out[0])
