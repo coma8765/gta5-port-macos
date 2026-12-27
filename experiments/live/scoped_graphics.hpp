@@ -24,7 +24,7 @@ inline ScopedGraphicsResult stage_scoped_graphics(const gpu::SubmissionCapture& 
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_graphics_state");
     };
-    require(capture.queue_id == 1 && !dispatches.empty());
+    require(capture.queue_id == 1);
     const auto words = std::span(capture.commands.words);
     size_t next = 0;
     for (const auto& unit : units) {
@@ -84,6 +84,8 @@ inline ScopedGraphicsResult stage_scoped_graphics(const gpu::SubmissionCapture& 
                 }
             } else {
                 require(p[1] >= 0x240 && p[1] + p.size() - 2 <= 0x250);
+                for (size_t i = 2; i < p.size(); ++i)
+                    state.shader[p[1] + i - 2] = p[i];
             }
             break;
         case Unit::dispatch:
@@ -108,7 +110,9 @@ inline ScopedGraphicsResult stage_scoped_graphics(const gpu::SubmissionCapture& 
             break;
         }
     }
-    require(next == dispatches.size() && result.handle && result.sync.interrupt);
+    // The flip completes through the queue ticket. Only an interrupting
+    // release requests notification, independently of compute.
+    require(next == dispatches.size() && result.handle);
     return result;
 }
 }
