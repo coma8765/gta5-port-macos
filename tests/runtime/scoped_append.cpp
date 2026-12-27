@@ -1,3 +1,4 @@
+#include "scoped_dma.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_record.hpp"
 
@@ -139,6 +140,42 @@ int main() try {
     check(op.advance(*engine, true) == gpu + 64 && get(gpu + 64, release) == release);
     check(get(dcb + 16, uint64_t{}) == gpu + 96);
     reject([&] { op.advance(*engine, true); }, "invalid_agc_context_resume");
+
+    // NOP, WRITE_DATA and both WAIT_REG_MEM widths reserve one whole
+    // packet. A callback may change the original payload before returning.
+    auto resume_packet = [&](std::vector<uint32_t> words, auto expected) {
+        ScopedContextOp pending;
+        pending.begin_packet(args, stack, {std::move(words)});
+        put(dcb, Descriptor{gpu, gpu + 4, gpu + 4, gpu + 4, 0x401000});
+        check(!pending.advance(*engine, false) && pending.requested == expected.size());
+        put(gpu + 512, uint32_t{0xdeadbeef});
+        put(dcb, Descriptor{gpu, gpu + sizeof(expected), gpu, gpu + sizeof(expected), 0x401000});
+        check(pending.advance(*engine, true) == gpu && get(gpu, expected) == expected);
+        check(get(dcb + 16, uint64_t{}) == gpu + sizeof(expected));
+    };
+    args.rsi = 64;
+    resume_packet(scoped_nop_words(args), std::array<uint32_t, 64>{0xc03e1000});
+    args.rsi = 4;
+    args.rcx = 0;
+    args.r8 = gpu + 512;
+    args.r9 = 1;
+    put(args.rsp + 8, std::array<uint64_t, 3>{0, 1, 0});
+    put(args.r8, uint32_t{17});
+    resume_packet(scoped_detail::write_data_packet(*engine, args, stack, false),
+                  std::array<uint32_t, 5>{0xc0033700, 0x100200, 0, 0, 17});
+    args.rsi = 0;
+    args.rdx = 3;
+    args.r8 = args.r9 = 0;
+    put(args.rsp + 8, std::array<uint64_t, 3>{1, UINT64_MAX, 0x190});
+    resume_packet(scoped_wait_words(*engine, args, stack), std::array<uint32_t, 14>{
+        0xc0027904, 0x342, 0xc8010000, 0, 0xc0053c00, 0x13, 0, 0, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000});
+    args.rsi = 1;
+    resume_packet(scoped_wait_words(*engine, args, stack), std::array<uint32_t, 16>{
+        0xc0027904, 0x342, 0xc8020000, 0, 0xc0079300, 0x13, 0, 0, 1, 0, UINT32_MAX, UINT32_MAX,
+        0x19, 0xc0017904, 0x342, 0xc8000000});
+    args.rsi = 2;
+    check(scoped_wait_words(*engine, args, stack).empty());
 
     // Force failed cursor publication with writable storage across a page boundary.
     constexpr auto split = base + 4 * page;

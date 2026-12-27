@@ -39,7 +39,7 @@ inline std::array<uint32_t, 7> dma_packet(bool compute, uint32_t unit, uint32_t 
         uint32_t(destination), uint32_t(destination >> 32), command};
 }
 
-inline uint64_t append_wait(cpu::Engine& engine, const cpu::Registers& args, ScopedStackBounds stack,
+inline std::vector<uint32_t> wait_packet(
         bool compute, uint8_t size, uint8_t compare, uint8_t op, uint32_t cache, uint64_t address,
         uint64_t reference, uint64_t mask, uint32_t interval) {
     if (compare > 6 || op > (size ? 7 : 15) || interval > 0xffff ||
@@ -52,16 +52,23 @@ inline uint64_t append_wait(cpu::Engine& engine, const cpu::Registers& args, Sco
     // The 64-bit wrapper keeps the original address while the wait aligns down.
     if (size) {
         const auto bits = ((op & 1u) << 8) | ((op & 6u) << 5);
-        return scoped_append(engine, args, std::array<uint32_t, 16>{
+        return {
             0xc0027900u | tag, 0x342, 0xc8020000u | hi, lo,
             0xc0079300, control | bits, lo & ~7u, hi, uint32_t(reference), uint32_t(reference >> 32),
-            uint32_t(mask), uint32_t(mask >> 32), interval, 0xc0017900u | tag, 0x342, 0xc8000000}, stack);
+            uint32_t(mask), uint32_t(mask >> 32), interval, 0xc0017900u | tag, 0x342, 0xc8000000};
     }
     const auto bits = ((op & 3u) << 8) | ((op & 12u) << 4);
-    return scoped_append(engine, args, std::array<uint32_t, 14>{
+    return {
         0xc0027900u | tag, 0x342, 0xc8010000u | hi, lo,
         0xc0053c00, control | bits, lo, hi, uint32_t(reference), uint32_t(mask), interval,
-        0xc0017900u | tag, 0x342, 0xc8000000}, stack);
+        0xc0017900u | tag, 0x342, 0xc8000000};
+}
+
+inline uint64_t append_wait(cpu::Engine& engine, const cpu::Registers& args, ScopedStackBounds stack,
+        bool compute, uint8_t size, uint8_t compare, uint8_t op, uint32_t cache, uint64_t address,
+        uint64_t reference, uint64_t mask, uint32_t interval) {
+    return scoped_append(engine, args, wait_packet(compute, size, compare, op, cache, address,
+                                                  reference, mask, interval), stack);
 }
 }
 
@@ -85,11 +92,11 @@ inline uint64_t scoped_dma_data(cpu::Engine& engine, const cpu::Registers& args,
         src, src_cache, source, size, wait, confirm, block), stack);
 }
 
-inline uint64_t scoped_wait_reg_mem(cpu::Engine& engine, const cpu::Registers& args,
-                                ScopedStackBounds stack = {}) {
+inline std::vector<uint32_t> scoped_wait_words(cpu::Engine& engine, const cpu::Registers& args,
+                                                ScopedStackBounds stack) {
     using scoped_detail::dcb_stack;
     const auto size = uint8_t(args.rsi);
-    if (size > 1) return 0; // DCB WriteWait returns nullptr without allocating.
+    if (size > 1) return {}; // DCB WriteWait returns nullptr without allocating.
     const auto compare = uint8_t(args.rdx);
     const auto op = uint8_t(args.rcx);
     const auto cache = uint32_t(args.r8) & 3u;
@@ -97,12 +104,17 @@ inline uint64_t scoped_wait_reg_mem(cpu::Engine& engine, const cpu::Registers& a
     const auto reference = dcb_stack<uint64_t>(engine, args.rsp, 8);
     const auto mask = dcb_stack<uint64_t>(engine, args.rsp, 16);
     const auto interval = dcb_stack<uint32_t>(engine, args.rsp, 24) >> 4;
-    return scoped_detail::append_wait(engine, args, stack, false, size, compare, op, cache,
-                                      args.r9, reference, mask, interval);
+    return scoped_detail::wait_packet(false, size, compare, op, cache, args.r9, reference, mask, interval);
+}
+
+inline uint64_t scoped_wait_reg_mem(cpu::Engine& engine, const cpu::Registers& args,
+                                    ScopedStackBounds stack = {}) {
+    const auto words = scoped_wait_words(engine, args, stack);
+    return words.empty() ? 0 : scoped_append(engine, args, words, stack);
 }
 
 namespace scoped_detail {
-inline uint64_t append_write_data(cpu::Engine& engine, const cpu::Registers& args,
+inline std::vector<uint32_t> write_data_packet(cpu::Engine& engine, const cpu::Registers& args,
                                 ScopedStackBounds stack, bool compute) {
     using scoped_detail::dcb_stack;
     const auto dst = uint8_t(args.rsi);
@@ -126,7 +138,12 @@ inline uint64_t append_write_data(cpu::Engine& engine, const cpu::Registers& arg
     std::span payload(reinterpret_cast<uint8_t*>(packet.data() + 4), count * sizeof(uint32_t));
     if (engine.memory().read(args.r8, payload) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_scoped_write_payload");
-    return scoped_append(engine, args, packet, stack);
+    return packet;
+}
+
+inline uint64_t append_write_data(cpu::Engine& engine, const cpu::Registers& args,
+                                  ScopedStackBounds stack, bool compute) {
+    return scoped_append(engine, args, write_data_packet(engine, args, stack, compute), stack);
 }
 }
 

@@ -27,13 +27,17 @@ inline uint64_t scoped_event_write(cpu::Engine& engine, const cpu::Registers& ar
 
 // AnyPS5 7251c7a8, libSceAgc/Command/src/Packet.cpp, WriteNop.
 // The count includes the header. A single word has a special encoding.
-inline uint64_t scoped_nop(cpu::Engine& engine, const cpu::Registers& args,
-                           ScopedStackBounds stack = {}) {
+inline std::vector<uint32_t> scoped_nop_words(const cpu::Registers& args) {
     const auto count = uint32_t(args.rsi);
     if (!count || count > 0x4001) throw std::runtime_error("invalid_agc_nop_count");
     std::vector<uint32_t> words(count, 0);
     words[0] = count == 1 ? 0xffff1000u : (0xc0001000u | ((count - 2u) << 16));
-    return scoped_append(engine, args, words, stack);
+    return words;
+}
+
+inline uint64_t scoped_nop(cpu::Engine& engine, const cpu::Registers& args,
+                           ScopedStackBounds stack = {}) {
+    return scoped_append(engine, args, scoped_nop_words(args), stack);
 }
 
 inline auto scoped_release_words(cpu::Engine& engine, const cpu::Registers& args, ScopedStackBounds stack) {

@@ -1007,17 +1007,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = scoped_payload(engine, regs);
                 else if (pc == user_trap + 198 && nid == event_write_nid) {
                     if (!record(scoped_event_words(regs))) continue;
-                } else if (pc == user_trap + 200 && nid == scratch_nop_nid)
-                    value = scoped_nop(engine, regs, stack);
-                else if (pc == user_trap + 202 && nid == scratch_write_nid)
-                    value = scoped_write_data(engine, regs, stack);
-                else if (pc == user_trap + 204 && nid == scratch_release_nid) {
+                } else if (pc == user_trap + 200 && nid == scratch_nop_nid) {
+                    if (!record_packet(scoped_nop_words(regs))) continue;
+                } else if (pc == user_trap + 202 && nid == scratch_write_nid) {
+                    if (!record_packet(scoped_detail::write_data_packet(engine, regs, stack, false))) continue;
+                } else if (pc == user_trap + 204 && nid == scratch_release_nid) {
                     const auto words = scoped_release_words(engine, regs, stack);
                     if (!record_packet({words.begin(), words.end()})) continue;
                     ++progress.release_packets;
-                } else if (pc == user_trap + 206 && nid == scratch_wait_nid)
-                    value = scoped_wait_reg_mem(engine, regs, stack);
-                else if (pc == user_trap + 210 && nid == patch_wait_nid)
+                } else if (pc == user_trap + 206 && nid == scratch_wait_nid) {
+                    auto words = scoped_wait_words(engine, regs, stack);
+                    if (words.empty()) value = 0;
+                    else if (!record_packet(std::move(words))) continue;
+                } else if (pc == user_trap + 210 && nid == patch_wait_nid)
                     value = scoped_patch_wait(engine, regs);
                 else if (pc == user_trap + 212 && nid == patch_release_nid)
                     value = scoped_patch_release(engine, regs);
