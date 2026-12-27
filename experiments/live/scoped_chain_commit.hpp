@@ -14,7 +14,7 @@ namespace ps5::runtime::live_profile {
 // Routing hint for a complete tiled IMAGE_STORE launch before the wait.
 // Only the reducer, bound kernel and journal can authorize its effects.
 inline bool preclear_indexed_display(std::span<const uint32_t> words) {
-    bool clear = false, wait = false, draw = false;
+    bool clear = false, wait = false, draw = false, fresh_shader = false;
     while (!words.empty()) {
         const auto h = words.front();
         const size_t n = h == 0x80000000 ? 1 : 2 + ((h >> 16) & 0x3fff);
@@ -28,7 +28,9 @@ inline bool preclear_indexed_display(std::span<const uint32_t> words) {
                 dispatch[3] != 1 || dispatch[4] != 0x41) return false;
             try {
                 (void)gpu::indexed_clear_extent(words.subspan<2,8>());
-                const auto sync = gpu::decode_graphics_sync(words.subspan(n+5,10));
+                // Match the reducer's launch rule for the additional writeback
+                // bit. An indirect SH list must immediately precede the user bank.
+                const auto sync = gpu::decode_graphics_sync(words.subspan(n+5,10),0,fresh_shader);
                 if (sync.size() != 2 || sync[0].kind != gpu::SyncStep::event || sync[0].value != 0x407 ||
                     sync[1].kind != gpu::SyncStep::acquire || !gpu::graphics_scratch_acquire(sync[1].value))
                     return false;
@@ -38,6 +40,7 @@ inline bool preclear_indexed_display(std::span<const uint32_t> words) {
             words = words.subspan(n+15);
             continue;
         }
+        fresh_shader = h == 0xc0036300 && (words[1] || words[2]) && words[4];
         if (h == 0xc0021018) {
             if (wait || !clear) return false;
             wait = true;

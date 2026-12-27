@@ -287,6 +287,20 @@ int main() try {
     batch.erase(batch.begin()+last-10,batch.begin()+last+5);
     check(preclear_indexed_display(batch));
     verify_clear(false,1);
+
+    // A flush with writeback requires a fresh, populated indirect SH list.
+    batch.at(prefix-1) = 0x103e0;
+    check(!preclear_indexed_display(batch));
+    const auto user = std::ranges::find(batch,0xc00c7600u);
+    check(user != batch.end());
+    constexpr Word sh = cx + 512;
+    const auto table = batch.insert(user,{0xc0036300,sh,0,0x80000000,0});
+    check(!preclear_indexed_display(batch));
+    table[4] = 2;
+    const auto pair = std::bit_cast<std::array<uint8_t,16>>(std::array<Word,4>{0x20c,clear_code>>8,0x20d,0});
+    preclear.resources.push_back({sh,{pair.begin(),pair.end()}});
+    check(preclear_indexed_display(batch));
+    verify_clear(false,1);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
