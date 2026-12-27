@@ -19,6 +19,7 @@ public:
         switch (entry.group) {
         case G::driver: return driver.call(entry.nid, memory, r);
         case G::agc: return commands.call(entry.nid, engine, r, driver.registered(uint32_t(r.rsi)), video_registered);
+        case G::terminal: services::terminal_call(entry.nid, memory, r);
         case G::libc: return services::extra_libc(entry.nid, memory, r, stdout_address);
         case G::intent: return intent.call(entry.nid, memory, r);
         case G::save: return save.call(entry.nid, memory, r, initialized, dialog);

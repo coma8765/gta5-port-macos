@@ -1,5 +1,6 @@
 #pragma once
 #include "services/agc_sizes.hpp"
+#include "services/terminal.hpp"
 #include "services/fallback_libc.hpp"
 #include "services/uds_events.hpp"
 #include "services/live_reuse.hpp"
@@ -13,13 +14,17 @@
 
 namespace ps5::services {
 // Select once at link time. Never retry an operation after the provider ran.
-enum class ProviderGroup { basic, reuse, driver, agc, libc, save, intent, gs };
+enum class ProviderGroup { basic, reuse, driver, agc, libc, save, intent, gs, workers, submit, terminal };
 enum class ProgressionTier { local, adapted, offline };
 struct ProgressionImport {
     std::string_view module, nid;
     std::optional<UdsOp> event;
     std::optional<size_t> size_query{};
     ProviderGroup group{ProviderGroup::basic};
+    constexpr bool interactive_only() const {
+        using G = ProviderGroup;
+        return group == G::reuse || group == G::workers || group == G::terminal || group == G::submit;
+    }
     constexpr ProgressionTier tier() const {
         if (group == ProviderGroup::reuse) return ProgressionTier::local;
         if (group == ProviderGroup::save || group == ProviderGroup::intent) return ProgressionTier::offline;
@@ -29,11 +34,13 @@ struct ProgressionImport {
         return *event == UdsOp::stats ? ProgressionTier::adapted : ProgressionTier::offline;
     }
 };
+inline constexpr std::array<std::string_view, 2> worker_nids{"5Lf51jvohTQ", "L7f7zYwBvZA"};
 inline constexpr auto progression_imports = [] {
-    std::array<ProgressionImport, fallback_libc_nids.size() + std::size(uds_events) + agc_sizes.size() +
+    std::array<ProgressionImport, worker_nids.size() + std::size(terminal_imports) +
+        fallback_libc_nids.size() + std::size(uds_events) + agc_sizes.size() +
         std::size(live_reuse) + extra_driver_nids.size() + runtime::extra_agc_nids.size() +
         extra_libc_nids.size() + extra_kernel_nids.size() + extra_save_nids.size() +
-        extra_dialog_nids.size() + extra_intent_nids.size() + gs_query_nids.size()> out{};
+        extra_dialog_nids.size() + extra_intent_nids.size() + gs_query_nids.size() + auxiliary_submit_nids.size()> out{};
     size_t index = 0;
     for (auto nid : fallback_libc_nids) out[index++] = {"libc.prx", nid, {}};
     for (auto [nid, op] : uds_events) out[index++] = {uds_module, nid, op};
@@ -51,6 +58,10 @@ inline constexpr auto progression_imports = [] {
     add("libSceSaveDataDialog.native.prx", extra_dialog_nids, ProviderGroup::save);
     add("libSceNpGameIntent.prx", extra_intent_nids, ProviderGroup::intent);
     add("libSceAgc.prx", gs_query_nids, ProviderGroup::gs);
+    for (const auto& entry : terminal_imports)
+        out[index++] = {entry.module, entry.nid, {}, {}, ProviderGroup::terminal};
+    add("libSceAgcDriver.prx", auxiliary_submit_nids, ProviderGroup::submit);
+    add("libc.prx", worker_nids, ProviderGroup::workers);
     return out;
 }();
 inline constexpr uint64_t progression_base = 0x70000800;

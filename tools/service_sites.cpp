@@ -22,7 +22,9 @@ std::string route(const loader::Binding& b, bool scoped) {
     if (!b.selected || b.decision != loader::BindingDecision::bound)
         throw std::runtime_error("unexpected binding");
     if (auto index = services::progression_index(b, b.value)) {
-        switch (services::progression_imports[*index].tier()) {
+        const auto& entry = services::progression_imports[*index];
+        if (entry.group == services::ProviderGroup::terminal) return "terminal";
+        switch (entry.tier()) {
             case services::ProgressionTier::local: return "local";
             case services::ProgressionTier::adapted: return "adapted";
             case services::ProgressionTier::offline: return "offline";

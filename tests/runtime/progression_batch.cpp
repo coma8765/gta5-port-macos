@@ -30,11 +30,26 @@ void check_route(size_t index, const loader::LinkOptions& live, const loader::Li
     const auto& entry = services::progression_imports.at(index);
     const auto pc = find_offer(live, entry);
     const auto other = find_offer(scoped, entry);
-    check(pc == progression_base + 2 * index && other, "missing provider");
-    // A compatible scoped provider must keep its original slot.
-    const bool primary = entry.group == services::ProviderGroup::reuse ||
-                         entry.nid == services::extra_save_nids.front();
-    check(primary ? other != pc : other == pc, "unexpected provider priority");
+    check(pc == progression_base + 2 * index, "missing live provider");
+    // The interactive providers below do not share state with scoped launch.
+    constexpr std::string_view live_only[]{
+        "-QgqOT5u2Vk", "W0j6vCxh9Pc", // _Assert and _Throw_Cpp_error
+        "L7f7zYwBvZA", // _Thrd_detach
+        "6nths4DHNrs", "AAeX-U5-P3M", "vieBRwlh1Lw", // AGC helpers
+        services::submit_multi_acbs, services::submit_multi_dcbs, services::submit_agr_multi_dcbs,
+    };
+    constexpr std::string_view existing_slots[]{
+        "5Lf51jvohTQ", // _Mtx_destroy
+        services::submit_acb, services::submit_agr,
+        "Ou3iL1abvng", "qYhnoevd9bI", "bRujIheWlB0", "XKRegsFpEpk", "uMei1W9uyNo",
+        services::extra_save_nids.front(),
+    };
+    if (std::ranges::count(live_only, entry.nid))
+        check(!other, "unexpected scoped provider");
+    else if (entry.group == services::ProviderGroup::reuse || std::ranges::count(existing_slots, entry.nid))
+        check(other && other != pc, "lost scoped provider priority");
+    else
+        check(other == pc, "missing shared provider");
     loader::Binding b;
     b.symbol = std::string(entry.nid) + "#A#B";
     b.type = 7;

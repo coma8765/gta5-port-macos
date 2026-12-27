@@ -312,7 +312,7 @@ inline void offer_progression(loader::LinkOptions& options, bool scoped = false)
     for (auto tier : {Tier::local, Tier::adapted, Tier::offline}) {
         for (size_t i = 0; i < services::progression_imports.size(); ++i) {
             const auto& entry = services::progression_imports[i];
-            if (entry.tier() != tier || (scoped && entry.group == services::ProviderGroup::reuse)) continue;
+            if (entry.tier() != tier || (scoped && entry.interactive_only())) continue;
             for (auto& dep : options.native_dependencies) {
                 if (dep.dependency != entry.module || dep.startup != loader::NativeStartup::stateless ||
                     dep.abi != 0x209 || dep.module_bits != 0x101 || dep.library_bits != 1 ||

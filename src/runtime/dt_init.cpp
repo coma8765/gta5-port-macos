@@ -26,6 +26,7 @@
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_wait_safe.hpp"
 #include "runtime/agc_submit.hpp"
+#include "runtime/auxiliary_submit.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_relocate.hpp"
@@ -287,6 +288,7 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
         {uc_indirect_nid, Service::uc_indirect, uc_indirect_binding},
         {uc_address_nid, Service::uc_address, uc_address_binding},
         {uc_add_nid, Service::uc_add, uc_add_binding},
+        {services::shader_nid, Service::shader, services::shader_binding},
         {interpolant_nid, Service::interpolant, interpolant_binding},
         {prim_nid, Service::prim, prim_binding},
         {sh_direct_nid, Service::sh_direct, sh_direct_binding},
@@ -467,11 +469,30 @@ Event Session::resume_launch(const Event& event, uint64_t pad, uint64_t payload)
     return result;
 }
 
+uint64_t Session::worker_call(std::string_view nid, const Event& event) {
+    const auto& args = event.exit.state;
+    if (nid == services::worker_nids.front()) {
+        constructor_services.destroy_mutex(engine.memory(), args.rdi);
+        return args.rax; // void
+    }
+    if (nid != services::worker_nids.back()) throw std::runtime_error("invalid_worker_service");
+    // AnyPS5 7251c7a8 Threads.cpp: _Thrd_detach takes one handle, returns _Thrd_error on failure.
+    return schedule_worker(event) ? 0 : 4;
+}
+
 void Session::join_worker(const Event& event) {
+    if (event.exit.state.rsi || !event.exit.state.rdi || event.exit.state.rdi == event.exit.state.fs)
+        throw std::runtime_error("invalid_join");
+    if (!schedule_worker(event)) throw std::runtime_error("unknown_join_worker");
+}
+
+// The serialized launcher can run a detached worker to retirement before
+// scheduling its caller again. No result is copied out or left joinable.
+bool Session::schedule_worker(const Event& event) {
     const auto& args = event.exit.state;
     if (event.exit.reason != cpu::Reason::service || runnable.size() != 1 || runnable.front() != event.thread ||
-        waiting_parent || joining || !args.rdi || args.rsi || args.rdi == args.fs)
-        throw std::runtime_error("invalid_join");
+        waiting_parent || joining || !args.rdi || args.rdi == args.fs)
+        return false;
     for (size_t i = 0; i < parked_count; ++i) {
         if (parked[i].state.fs != args.rdi) continue;
         services::current_thread_id(engine.memory(), args.rdi);
@@ -479,9 +500,9 @@ void Session::join_worker(const Event& event) {
         joined_worker = &parked[i];
         runnable.front() = joined_worker->thread;
         last_state = joined_worker->state;
-        return;
+        return true;
     }
-    throw std::runtime_error("unknown_join_worker");
+    return false;
 }
 
 Event Session::resume_join(const Event& event) {
@@ -780,7 +801,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     AdditionalServices additional;
     services::ExtraSave extra_save;
     auto invoke_dynamic = [&](const DynamicImport& import) -> std::optional<bool> {
-        if (!dynamic_agc_active || !import.service) return std::nullopt;
+        if (!import.service) return std::nullopt;
+        // Worker lifetime and process termination are independent of frame recording.
+        if (!dynamic_agc_active) {
+            if (*import.service != Service::progression_fallback) return std::nullopt;
+            const auto group = services::progression_imports.at(import.operation).group;
+            if (group != services::ProviderGroup::workers && group != services::ProviderGroup::terminal)
+                return std::nullopt;
+        }
         const auto pc = event.exit.trap_pc;
         const auto before = event.exit.state;
         const auto& binding = *import.binding;
@@ -917,9 +945,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
             });
         }
+        case Service::shader:
+            if (!startup.shader_half_call || !agc.initialized()) return std::nullopt;
+            return run([&](const auto& args) { return startup.shader_half_call(engine, args); });
         case Service::progression_fallback:
             return run([&](const auto& args) -> uint64_t {
                 const auto& entry = services::progression_imports.at(import.operation);
+                if (entry.group == services::ProviderGroup::workers) {
+                    const auto status = worker_call(entry.nid, event);
+                    if (joining && joining->thread == event.thread) {
+                        active_fs = args.rdi;
+                        if (main.decoder) engine.set_service_stop(joined_worker->thread, first_decoder_entry(*main.decoder));
+                    }
+                    return status;
+                }
+                if (entry.group == services::ProviderGroup::submit)
+                    return submit_auxiliary(entry.nid, engine, direct_memory, counter, args, [&](uint32_t queue) {
+                        if (startup.live_queues) startup.live_queues->trigger_graphics(queue, 0);
+                    });
                 if (entry.group == services::ProviderGroup::reuse) {
                     if (!startup.reuse_call || !main.continuation)
                         throw std::runtime_error("missing_live_provider");
@@ -5967,6 +6010,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!stopped(main.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");
     event.exit.detail = "main_returned";
+    return event;
+} catch (const services::GuestProcessExit& exit) {
+    engine.cancel();
+    event.exit.detail = exit.what();
+    event.exit.reason = cpu::Reason::stopped;
     return event;
 } catch (const std::exception& error) {
     // Preserve the last checkpoint or service trap for fault diagnostics.

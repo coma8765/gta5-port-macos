@@ -383,6 +383,8 @@ public:
     void launch_worker(const Event&, uint64_t entry, uint64_t tls, uint64_t sentinel);
     void signal_worker(const Event&);
     Event resume_launch(const Event&, uint64_t pad, uint64_t payload = 0);
+    bool schedule_worker(const Event&);
+    uint64_t worker_call(std::string_view nid, const Event&);
     void join_worker(const Event&);
     Event resume_join(const Event&);
     void enqueue(unsigned thread);

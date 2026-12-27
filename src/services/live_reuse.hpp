@@ -6,6 +6,10 @@ namespace ps5::services {
 // entry points. NIDs from ps5rs 6122a08e data/stubs/by_library.
 struct LocalOffer { std::string_view module, nid; };
 inline constexpr LocalOffer live_reuse[]{
+    {"libSceAgc.prx", "6nths4DHNrs"}, // sceAgcCbMemsetExclusive
+    {"libSceAgc.prx", "fd5Bp5tGTgo"}, // sceAgcFuseShaderHalves
+    {"libSceAgc.prx", "AAeX-U5-P3M"}, // sceAgcGetDefaultCxStateFlat
+    {"libSceAgc.prx", "vieBRwlh1Lw"}, // sceAgcUpdateInterpolantMapping
     {"libSceAgc.prx", "KT-hTp-Ch14"}, // sceAgcAcbAcquireMem
     {"libSceAgc.prx", "gQkqkLttcpw"}, // sceAgcAcbAtomicGds
     {"libSceAgc.prx", "XKKuA6VkSRc"}, // sceAgcAcbAtomicMem
@@ -104,6 +108,11 @@ inline constexpr LocalOffer live_reuse[]{
     {"libc.prx", "+P6FRGH4LfA"}, // memmove
     {"libc.prx", "mXlxhmLNMPg"}, // strtol
     {"libc.prx", "WkkeywLJcgU"}, // wcslen
+    {"libSceAgcDriver.prx", "w2rJhmD+dsE"}, // sceAgcDriverAddEqEvent
+    {"libSceAgcDriver.prx", "DL2RXaXOy88"}, // sceAgcDriverDeleteEqEvent
+    {"libkernel.prx", "D0OdFMjp46I"}, // sceKernelCreateEqueue
+    {"libkernel.prx", "jpFjmgAC5AE"}, // sceKernelDeleteEqueue
+    {"libkernel.prx", "fzyMKs9kim0"}, // sceKernelWaitEqueue
     {"libkernel.prx", "UK2Tl2DWUns"}, // sceKernelClose
     {"libkernel.prx", "1G3lF1Gg1k8"}, // sceKernelOpen
     {"libkernel.prx", "Cg4srZ6TKbU"}, // sceKernelRead
