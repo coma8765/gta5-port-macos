@@ -23,6 +23,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <mach-o/dyld.h>
 #include <pthread/qos.h>
 #include <sstream>
 #include <sys/stat.h>
@@ -738,8 +739,18 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     throw std::runtime_error(e.reason);
 }
 
+std::string read_validation_profile(const char* filename) {
+    char executable[PATH_MAX];
+    uint32_t size = sizeof(executable);
+    require(!_NSGetExecutablePath(executable, &size), "profile_executable_path_failed");
+    const auto path = std::filesystem::canonical(executable).parent_path() / "fixtures" / filename;
+    const auto bytes = read_file(path, ProfileReader::max_bytes);
+    return {bytes.begin(), bytes.end()};
+}
+
 RealtimeGameplay::RealtimeGameplay(Path path, bool compact_readbacks, bool advance, bool record)
-    : directory(std::move(path)), benchmark(std::in_place, advance, record),
+    : directory(std::move(path)), benchmark(std::in_place,
+          GameplayProfile::parse(read_validation_profile("gameplay.profile")), advance, record),
       source([this] { return sample_script(); }), compact(compact_readbacks) {
     require(mkdir(directory.c_str(), 0700) == 0, "realtime_gameplay_directory_create_failed");
 }
