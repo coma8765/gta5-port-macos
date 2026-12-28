@@ -481,6 +481,7 @@ struct Program {
     std::span<const uint64_t> hints{};
     std::span<const Span> bridge_text{};
     std::span<const Entry> bridges{};
+    enum class Data { off, standalone, owner } data{};
 };
 #include PS5_ARM_NATIVE_HEADER
 #if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
@@ -494,7 +495,14 @@ static constexpr Program programs[] = {{spans, entries,
     {},
 #endif
 #ifdef PS5_ARM_PAGE_BRIDGES
-    bridge_spans, bridge_entries
+    bridge_spans, bridge_entries,
+#else
+    {}, {},
+#endif
+#ifdef PS5_ARM_OWNER_GRAPHS
+    Program::Data::owner
+#elif defined(PS5_ARM_DATA_OFFSETS)
+    Program::Data::standalone
 #endif
 }};
 #endif
@@ -531,12 +539,10 @@ const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 Dispatcher::Dispatcher() {
-#ifdef PS5_ARM_DATA_OFFSETS
     const auto* preset = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     data_offsets = preset && std::string_view(preset) == "1" &&
                    (!option || std::string_view(option) == "1");
-#endif
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -587,7 +593,7 @@ void Dispatcher::fallback(uint64_t pc, uint64_t retired) {
 #ifdef PS5_ARM_MEMORY_STATS
 void Dispatcher::report_memory(uint64_t frame) {
     auto& s = memory_stats;
-    if (data_offsets) {
+    if (data_offsets && arena_probed) {
         auto report = [&](const char* name, const auto& k) {
             std::fprintf(stderr, "ARM_ACCESS %llu %s %llu %llu %llu %llu %llu\n", frame,
                          name, k.accesses, k.validations, k.refills, k.denials, k.bytes);
@@ -796,6 +802,11 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     if (trace_links) exit = b ? "generation" : "unknown";
 #endif
     if (!b || !validate_generation(memory)) return 0;
+    // A finite call or a rejected owner admission also uses the shared
+    // ordinary blocks. Preserve their original refusal and retry policy.
+    if (owned && owner_generation != generation) return 0;
+    const bool use_offsets = data_offsets && (selected->data == Program::Data::standalone ||
+                                              (owned && selected->data == Program::Data::owner));
 #ifdef PS5_ARM_NATIVE_REGISTRY
     if (b != (owned ? owned_lookup(pc) : lookup(pc))) return 0; // Caller may hold a block from a previous generation.
 #endif
@@ -806,7 +817,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
         ~Restore() { owner.native_stats = previous; }
     } restore{memory, memory.native_stats};
     memory.native_stats = &memory_stats;
-    if (data_offsets && !arena_probed) {
+    if (use_offsets && !arena_probed) {
         memory.probe_arena().report();
         arena_probed = true;
     }
@@ -815,9 +826,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
               mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
     m.scalar = scalar;
     m.owned = owned;
-#ifdef PS5_ARM_DATA_OFFSETS
-    m.data_offsets = data_offsets;
-#endif
+    m.data_offsets = use_offsets;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued

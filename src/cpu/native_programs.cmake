@@ -12,7 +12,9 @@ function(ps5_native_registry output)
             "#error \"Generate each ARM program with --dispatch-stats\"\n#endif\n"
             "static constexpr Program program{spans, entries,\n"
             "#ifdef PS5_ARM_WARM_SITES\n warm_sites,\n#undef PS5_ARM_WARM_SITES\n#else\n {},\n#endif\n"
-            "#ifdef PS5_ARM_PAGE_BRIDGES\n bridge_spans, bridge_entries\n#undef PS5_ARM_PAGE_BRIDGES\n#endif\n};\n}\n")
+            "#ifdef PS5_ARM_PAGE_BRIDGES\n bridge_spans, bridge_entries,\n#undef PS5_ARM_PAGE_BRIDGES\n#else\n {}, {},\n#endif\n"
+            "#ifdef PS5_ARM_OWNER_GRAPHS\n Program::Data::owner\n#elif defined(PS5_ARM_DATA_OFFSETS)\n Program::Data::standalone\n#endif\n"
+            "#undef PS5_ARM_OWNER_GRAPHS\n#undef PS5_ARM_DATA_OFFSETS\n};\n}\n")
         string(APPEND records "    program_${index}::program,\n")
         math(EXPR index "${index}+1")
     endforeach()

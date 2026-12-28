@@ -264,6 +264,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 yield f'  {literal(pc)},'
             yield '};'
     yield '// Generated private code. Do not commit.'
+    if arm_runtime:
+        yield '#define PS5_ARM_OWNER_GRAPHS 1'
     if data_offsets:
         yield '#define PS5_ARM_DATA_OFFSETS 1'
     for j, (_, data) in enumerate(spans):
@@ -571,15 +573,15 @@ def main():
     bridges, bridge_spans = (), []
     if args.page_bridges:
         gaps = text.page_bridges(blocks, lower)
-        if not gaps:
+        if not gaps and not args.arm_runtime:
             cli.error('no verified page bridges')
-        extra, bridge_spans, _ = inventory(gaps, len(gaps))
+        extra, bridge_spans, _ = inventory(gaps, len(gaps), allow_empty=args.arm_runtime)
         if len(extra) != len(gaps) or any(len(extra.get(r['pc'], ())) != r['insns'] for r in gaps):
             raise ValueError('invalid page bridges')
         bridges = sorted(extra.items())
         print('page bridges', len(bridges))
     added = text.fallthroughs(blocks, lower) if text else []
-    if text and not added and not bridges:
+    if text and not added and not bridges and not args.arm_runtime:
         cli.error('no verified startup fallthroughs')
     if added:
         print('static fallthrough instructions', len(added))
