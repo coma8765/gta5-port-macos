@@ -112,6 +112,9 @@ If the gameplay selection omitted the entire prefix, the compiler can add
 it to the same entry after an existing compiled fallthrough. The preceding
 publication must be complete and count-matched. The prefix must be isolated
 from other publications and decode fully to supported straight-line code.
+Only after such a prefix can the crossing instruction also be a direct CALL.
+Both callee and return must have complete, independently compiled entries.
+The ordinary stack guard applies and RET reads the live return address.
 Including the page crossing must reproduce the declared count. Each entry
 is limited to 64 instructions and the table to 1,024 instructions in total.
 
