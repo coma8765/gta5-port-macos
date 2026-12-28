@@ -214,6 +214,84 @@ void exercise(id<MTLDevice> device, bool stale) {
         }
         check(tiled.back() == 0x91);
     }
+
+    // The prefix changes the pending CMASK from clear to preserve. Both
+    // display draws cover only the right half and straddle a timestamp.
+    capture.commands.words.resize(54,0xffff1000);
+    engine->write(base,{reinterpret_cast<const uint8_t*>(capture.commands.words.data()),54*4});
+    const ScopedIndexedPlan mixed{.handle=1, .dispatches={1}, .draws={6,11,28,41},
+        .pre_wait_count=2, .render_wait=16,
+        .effects={{SyncStep::release,20,8,label+8,0,UINT64_MAX,true},
+                  {SyncStep::release,33,8,label+16,0,UINT64_MAX,true},
+                  {SyncStep::release,46,8,label+24,0,UINT64_MAX,true}}};
+    std::vector<uint8_t> original_tile(tile,0x91);
+    std::ranges::copy(prior,original_tile.begin()+pixel);
+    engine->write(display,original_tile);
+    const std::vector<uint8_t> cleared(4096), expanded(4096,0xff);
+    engine->write(base+4096,cleared);
+    // The ordinary entry point still requires a single attachment mode.
+    ScopedWriteSet ordinary(*engine,mappings,capture,base+512);
+    try {
+        (void)stage_ordered_color(mixed,ordinary,partial,[] { check(false); return 0ull; },
+            [](size_t) { check(false); }, [](auto) -> std::unique_ptr<gpu::metal::OrderedRuns> {
+                throw std::runtime_error("unexpected_display_prepare");
+            }, &audit);
+        check(false);
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "invalid_scoped_operation_order" && !ordinary.size());
+    }
+    const std::array suffix{draws.back(),draws.back()};
+    for (bool fail : {true,false}) {
+        ScopedWriteSet pending(*engine,mappings,capture,base+512);
+        std::string trace;
+        unsigned ticks = 0;
+        auto clock = [&] {
+            check(pending.size() == 1 + 2*ticks);
+            trace += 'T';
+            if (++ticks == 3 && fail) throw std::runtime_error("late_timestamp_failure");
+            return uint64_t{100} + ticks;
+        };
+        auto dispatch = [&](size_t at) {
+            check(at == 1 && trace.empty());
+            trace += 'C';
+        };
+        auto prefix = [&](auto offsets) {
+            check(trace == "C" && std::ranges::equal(offsets,std::array{6u,11u}));
+            pending.stage(base+4096,expanded);
+            trace += 'O';
+        };
+        auto prepare = [&](auto original, auto offsets) {
+            check(trace == "COT" && std::ranges::equal(original,original_tile) &&
+                  std::ranges::equal(offsets,std::array{28u,41u}));
+            trace += 'P';
+            return prepare_indexed_display(pending,partial,original,base+4096,4096,suffix);
+        };
+        try {
+            const auto rows = stage_ordered_color(mixed,pending,partial,clock,dispatch,prefix,prepare,&audit);
+            check(!fail && std::ranges::equal(std::span(rows).subspan((2*8+2)*4,4),prior));
+        } catch (const std::runtime_error& e) {
+            if (!fail || std::string_view(e.what()) != "late_timestamp_failure") throw;
+            try { pending.commit(); check(false); }
+            catch (const std::runtime_error& closed) {
+                check(std::string_view(closed.what()) == "closed_scoped_write_set");
+            }
+        }
+        check(trace == "COTPTT" && !audit.specialized_attempts);
+        std::vector<uint8_t> tiled(tile);
+        std::array<uint8_t,24> stamps{};
+        engine->read(label+8,stamps);
+        engine->read(display,tiled);
+        engine->read(base+4096,mask);
+        check(stamps == std::array<uint8_t,24>{} && tiled == original_tile && mask == cleared);
+        if (fail) continue;
+        pending.commit();
+        engine->read(label+8,stamps);
+        engine->read(display,tiled);
+        engine->read(base+4096,mask);
+        check(stamps == bytes(std::array<uint64_t,3>{101,102,103}) && mask == expanded &&
+              std::ranges::equal(std::span(tiled).subspan(pixel,4),prior) && tiled.back() == 0x91 &&
+              std::ranges::equal(std::span(tiled).subspan(touched,4),std::span(expected).last(4)));
+    }
 }
 }
 

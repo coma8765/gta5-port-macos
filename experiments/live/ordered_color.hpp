@@ -5,6 +5,7 @@
 #include "../gpu/scoped_indexed.hpp"
 #include "../gpu/realtime_surface_write.hpp"
 
+#include <concepts>
 #include <memory>
 
 namespace ps5::runtime::live_profile {
@@ -28,17 +29,15 @@ inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface s
                                      load == ScopedWriteSet::ColorLoad::require_overwrite);
 }
 
+namespace ordered_color_detail {
 // All passes share one journal. Take the original display image once, before
 // rendering, so padding and the stale-write check use the same snapshot.
-inline std::vector<uint8_t> stage_ordered_color(const ScopedIndexedPlan& plan, ScopedWriteSet& journal,
-        gpu::TiledSurface surface, auto&& clock_ticks, auto&& execute, auto&& prepare,
-        IndexedDispatchAudit* audit = nullptr) {
-    if (bool(plan.handle) != !plan.draws.empty())
-        throw std::runtime_error("incomplete_indexed_draws");
+inline std::vector<uint8_t> stage_display(const ScopedIndexedPlan& plan, ScopedWriteSet& journal,
+        gpu::TiledSurface surface, auto&& prepare, IndexedDispatchAudit* audit, auto&& stage) {
     std::unique_ptr<gpu::metal::OrderedRuns> layers;
     std::span<const uint8_t> original;
     std::vector<uint8_t> linear;
-    stage_scoped_runs(plan, journal, clock_ticks, execute, [&](auto run) {
+    stage([&](auto run) {
         if (!layers) {
             original = journal.capture_chain_surface(surface.address, surface.size);
             layers = prepare(original);
@@ -53,5 +52,31 @@ inline std::vector<uint8_t> stage_ordered_color(const ScopedIndexedPlan& plan, S
         journal.stage_owned_chain_surface(surface.address, std::move(tiled));
     });
     return linear;
+}
+} // namespace ordered_color_detail
+
+inline std::vector<uint8_t> stage_ordered_color(const ScopedIndexedPlan& plan, ScopedWriteSet& journal,
+        gpu::TiledSurface surface, auto&& clock_ticks, auto&& execute, auto&& prepare,
+        IndexedDispatchAudit* audit = nullptr) {
+    if (bool(plan.handle) != !plan.draws.empty())
+        throw std::runtime_error("incomplete_indexed_draws");
+    return ordered_color_detail::stage_display(plan, journal, surface, prepare, audit, [&](auto display) {
+        stage_scoped_runs(plan, journal, clock_ticks, execute, display);
+    });
+}
+
+// The mixed walker validates the split before invoking either owner. Defer
+// display preparation until the first display run so it sees prefix writes.
+// The renderer borrows only the display suffix, across all its sync breaks.
+inline std::vector<uint8_t> stage_ordered_color(const ScopedIndexedPlan& plan, ScopedWriteSet& journal,
+        gpu::TiledSurface surface, auto&& clock_ticks, auto&& execute, auto&& offscreen,
+        auto&& prepare, IndexedDispatchAudit* audit = nullptr)
+    requires std::invocable<decltype(prepare)&, std::span<const uint8_t>, std::span<const size_t>> {
+    auto prepare_display = [&](auto original) {
+        return prepare(original, std::span(plan.draws).subspan(plan.pre_wait_count));
+    };
+    return ordered_color_detail::stage_display(plan, journal, surface, prepare_display, audit, [&](auto display) {
+        stage_scoped_runs(plan, journal, clock_ticks, execute, offscreen, display);
+    });
 }
 }
