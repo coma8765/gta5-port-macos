@@ -21,8 +21,8 @@ ANYPS5_NO_SHADER_CACHE=1 /private/tmp/first-draw-build/first_draw \
 spirv-val --target-env vulkan1.1 /private/path/vertex.spv
 ```
 
-The compiler slice must provide `libshader_recompiler_private.a`,
-`liblibc.dylib`, and the glslang SPIRV and glslang static libraries.
+The compiler slice must provide `libshader_recompiler_private.a` and the glslang
+SPIRV and glslang static libraries. CMake also links `liblibc.dylib` when present.
 The capture decoder is rebuilt from this checkout rather than imported from an
 unrelated build. The metadata mode never invokes the compiler. Compile errors
 return nonzero and retain the compiler diagnostic. Artifact paths are optional;
@@ -396,3 +396,33 @@ shader requests and 457 Pathless sparse wave64 fixtures. It measures
 cold preparation, persistent restoration and resident hits, then checks
 exact GPU readback. The full run requires private inputs. The report
 contract tests run without them.
+
+## Independent indexed draws
+
+Use `first_draw --indexed-pair CAPTURE.ps5s ORDINAL NEW_DIRECTORY` for a single
+zero-based draw in the command segment of a live PS5S file. The common plan and
+register reducer must agree on every draw offset. Dispatches preserve their
+place in the plan and do not consume draw ordinals. This offline path supports
+independent non-mesh passes and does not execute queue effects.
+
+To validate and export every pair into a fresh private directory, run
+
+```sh
+python3 tools/anyps5/indexed_pack.py CAPTURE.ps5s NEW_DIRECTORY \
+  --sha256 "$CAPTURE_SHA256" --first-draw "$FIRST_DRAW" \
+  --spirv-val "$SPIRV_VAL" --translate-stage "$TRANSLATE_STAGE"
+```
+
+Each `pairN/manifest.json` records the SHA-256 of eight local files, covering
+SPIR-V, version 2 reflection, MSL and Metal ABI for both stages. The draw records
+include the command segment address, ordinal, packet offset and effective
+vertex range. Fragment `color_exports` records the original shader mask, target
+mask and export formats. The exporter verifies all declared float4 outputs,
+including masked outputs. Consumers must authenticate the pack against the
+current submission, revalidate bindings and attachments, and apply the current
+write masks. A manifest alone cannot authorize rendering. Unproved auxiliary
+buffers and array images remain unsupported. Keep all artifacts private.
+
+Configure this directory with `INDEXED_TRANSLATE_STAGE` and `INDEXED_SPIRV_VAL`
+set to the corresponding executable paths to include end-to-end Metal pack
+validation in `ctest -R indexed.compile`. The test generates its own inputs.

@@ -82,10 +82,12 @@ struct Stage {
     }
 };
 
+struct VertexRange { Word base, minimum, maximum; };
+
 // Resolve non-static semantics against the effective index interval. A
 // resource can be shared by multiple attributes with different offsets.
 inline ShaderVertexStageInfo vertex_inputs(const Stage& vs, const IndexedPassBindings& pass,
-                                          std::span<const ps5::gpu::Snapshot> memory) {
+                                          std::span<const ps5::gpu::Snapshot> memory, VertexRange& range) {
     using ps5::gpu::resource_range;
     const auto& h = vs.allocation.header;
     auto field = [&](size_t at, size_t bytes) { return ps5::gpu::program_detail::read_field(h, at, bytes); };
@@ -114,6 +116,7 @@ inline ShaderVertexStageInfo vertex_inputs(const Stage& vs, const IndexedPassBin
         minimum = std::min(minimum, value+base);
         maximum = std::max(maximum, value+base);
     }
+    range = {base, minimum, maximum};
     const auto inputs = field(48,8) - h.address;
     for (Word i = 0; i < count; ++i) {
         static_assert(sizeof(ShaderSemantic) == 4);
@@ -178,7 +181,8 @@ inline void with_requests(const SubmissionCapture& capture, const IndexedPassBin
         snapshots.push_back({resource.address,resource.bytes});
         memory.push_back({resource.address,std::as_bytes(std::span(resource.bytes))});
     }
-    const auto vertex = vertex_inputs(vs,pass,snapshots);
+    VertexRange range{};
+    const auto vertex = vertex_inputs(vs,pass,snapshots,range);
     const std::array linked{
         LinkedProgram{ProgramRole::Main,vs.binary(ShaderStage::Vertex),0x8c,8,vs.users},
         LinkedProgram{ProgramRole::Fragment,ps.binary(ShaderStage::Fragment),0xc,0,ps.users}};
@@ -190,7 +194,7 @@ inline void with_requests(const SubmissionCapture& capture, const IndexedPassBin
     const GuestContext pc{pixel.wave32 ? 32u : 64u,0,ps.users,std::nullopt,pixel,
                           std::nullopt,memory,ps.mode,{},{}};
     consume(RecompileRequest{linked[0].binary,vc,Target(),{0,0,0,124},vg,false},
-            RecompileRequest{linked[1].binary,pc,Target(true),{0,0,0,128},pg,false});
+            RecompileRequest{linked[1].binary,pc,Target(true),{0,0,0,128},pg,false}, range);
 }
 }
 }

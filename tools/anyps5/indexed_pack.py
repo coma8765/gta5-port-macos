@@ -1,0 +1,150 @@
+"""Export independent non-mesh indexed pairs from a single private PS5S segment."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+import zlib
+
+from frame_manifest import require, sha
+from metal_pack import CROSS_REVISION, STAGES, check_reflection, check_varyings, run, stage_abi
+
+ARTIFACTS = {stage + ext for stage in STAGES for ext in (".json", ".abi.json", ".spv", ".metal")}
+
+
+def identities(data):
+    """Independently verify the packet identity, skipping payloads (including NOP scratch)."""
+    require(48 <= len(data) <= 4 * 1024 * 1024, "invalid_capture_size")
+    magic, version, origin, queue, sequence = struct.unpack_from("<4sIIII", data)
+    require((magic, version, origin, queue) == (b"PS5S", 1, 2, 1) and sequence and
+            zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data)-4)[0], "invalid_capture")
+    segment, length = struct.unpack_from("<QI", data, 32)
+    require(segment and not segment % 4 and 0 < length <= 65536 and 48 + length*4 <= len(data),
+            "invalid_command_segment")
+    words = struct.unpack_from(f"<{length}I", data, 44)
+    draws = []
+    at = 0
+    while at < length:
+        op = words[at]
+        end = at + 2 + ((op >> 16) & 0x3fff)
+        require(op >> 30 == 3 and end <= length, "invalid_packet_extent")
+        if op in (0xc0033500, 0xc0042700):
+            draws.append(dict(queue=queue, sequence=sequence, segment_address=segment, ordinal=len(draws),
+                              packet_word_offset=at, index_count=words[end-2],
+                              first_index=words[at+2] if op == 0xc0033500 else 0))
+        at = end
+    require(0 < len(draws) <= 256, "invalid_indexed_count")
+    return draws
+
+
+def check_exports(state, abi, msl):
+    # A declared output is a shader interface, even when the corresponding
+    # attachment has all writes masked. Never prune it or enable it here.
+    shader, target, formats = (state[k] for k in ("shader_mask", "target_mask", "export_formats"))
+    require(all(type(n) is int and 0 <= n <= 0xffffffff for n in (shader, target, formats))
+            and shader & target, "invalid_indexed_masks")
+    enabled = shader & target
+    slots = [i for i in range(8) if shader >> (4*i) & 15]
+    declared = [i for i in range(8) if formats >> (4*i) & 15]
+    require(declared == list(range(len(slots))), "unsupported_indexed_export_mapping")
+    emitted = [int(i) for i in re.findall(r"\[\[color\((\d+)\)\]\]", msl)]
+    reflected = [row["location"] for row in abi["outputs"]]
+    require(all(row["scalar"] == "float" and row["width"] == 32 and row["components"] == 4
+                for row in abi["outputs"]), "unsupported_indexed_output_type")
+    require(all(type(i) is int for i in reflected) and sorted(reflected) == sorted(emitted) == declared,
+            "indexed_export_mismatch")
+    return [i for i, slot in enumerate(slots) if enabled >> (4*slot) & 15]
+
+
+def check_module(module, stage, identity, digest, spv):
+    require(module["version"] == 2 and module["entry_point"] == "main" and module["stage"] == stage and
+            module["capture_sha256"] == digest and module["spirv_sha256"] == sha(spv) and
+            module["spirv_words"] * 4 == len(spv), "indexed_module_mismatch")
+    draw = module["draw"]
+    require(all(type(draw[k]) is int and draw[k] == v for k, v in identity.items()) and
+            draw["index_width"] in (2, 4) and draw["instance_count"] > 0 and
+            0 <= draw["base_vertex"] <= draw["minimum_vertex"] <= draw["maximum_vertex"] <= 0xffffffff,
+            "indexed_draw_mismatch")
+    for binding in module["bindings"]:
+        kind = binding["kind"]
+        require((kind, binding["role"]) in ((1, 0), (4, 1), (6, 2)) and binding["set"] == 0,
+                "unsupported_indexed_binding")
+        words = binding["guest_descriptor"]
+        stride = 8 if kind == 4 else 4
+        require(0 < binding["count"] <= 128 and len(words) == stride * binding["count"] and
+                all(any(words[i:i+stride]) for i in range(0, len(words), stride)), "invalid_indexed_descriptor")
+        if kind == 1:
+            require(all(binding[k] == [False] * binding["count"] for k in ("buffer_written", "buffer_atomic"))
+                    and all(words[i] or words[i+1] & 0xffff for i in range(0, len(words), 4)),
+                    "invalid_indexed_storage")
+
+
+def build_pair(args, snapshot, pair, identity):
+    command = [args.first_draw, "--indexed-pair", snapshot, str(identity["ordinal"]), pair]
+    subprocess.run(command, check=True, env=dict(os.environ, ANYPS5_NO_SHADER_CACHE="1"))
+    require(pair.is_dir() and not pair.is_symlink(), "invalid_pair_directory")
+    vertex_draw = None
+    for stage in STAGES:
+        spv = pair / (stage + ".spv")
+        module = json.loads(spv.with_suffix(".json").read_bytes())
+        check_module(module, stage, identity, args.sha256, spv.read_bytes())
+        if stage == "fragment":
+            require(module["draw"] == vertex_draw, "indexed_pair_mismatch")
+        metal, abi = spv.with_suffix(".metal"), spv.with_suffix(".abi.json")
+        run(args.spirv_val, "--target-env", "vulkan1.1", spv)
+        run(args.translate_stage, spv, stage, metal, abi, "--inline-precise", "--scalar-regions")
+        require(sha(spv.read_bytes()) == module["spirv_sha256"], "indexed_spirv_changed")
+        msl = metal.read_text()
+        reflection = stage_abi(json.loads(abi.read_bytes()), msl)
+        require(reflection["entry_point"] == stage + "_main", "invalid_indexed_entry")
+        check_reflection(stage, reflection, module)
+        if stage == "vertex":
+            vertex_draw = module["draw"]
+            vertex = reflection
+        else:
+            check_varyings(vertex, reflection, module["fragment_parameters"])
+            check_exports(module["color_exports"], reflection, msl)
+    require({p.name for p in pair.iterdir()} == ARTIFACTS, "unexpected_indexed_artifacts")
+    manifest = {}
+    for name in sorted(ARTIFACTS):
+        path = pair / name
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size, "invalid_indexed_artifact")
+        manifest[name] = sha(path.read_bytes())
+    (pair / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+
+
+def pack(args):
+    require(not os.path.lexists(args.output), "output_exists")
+    with args.capture.open("rb") as stream:
+        data = stream.read(4 * 1024 * 1024 + 1)
+    require(sha(data) == args.sha256, "capture_digest_mismatch")
+    draws = identities(data)
+    require(run(args.translate_stage, "--revision") == CROSS_REVISION, "wrong_spirv_cross_revision")
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+        snapshot = Path(tmp) / "frame.ps5s"
+        snapshot.write_bytes(data)
+        snapshot.chmod(0o400)
+        result = Path(tmp) / "result"
+        result.mkdir(mode=0o700)
+        for draw in draws:
+            build_pair(args, snapshot, result / f"pair{draw['ordinal']}", draw)
+        require(snapshot.read_bytes() == data, "indexed_snapshot_changed")
+        require(not os.path.lexists(args.output), "output_exists")
+        result.rename(args.output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--sha256", required=True)
+    for flag in ("--first-draw", "--spirv-val", "--translate-stage"):
+        parser.add_argument(flag, required=True, type=Path)
+    try:
+        pack(parser.parse_args())
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"indexed_pack: {error}\n")
