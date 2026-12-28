@@ -323,7 +323,22 @@ inline bool rounded(auto& m, unsigned d, Float x) {
     return true;
 }
 template<unsigned Op, bool Inclusive = false>
-inline bool select_ss(auto& m, unsigned d, uint32_t rhs) {
+inline bool select_ss(auto& m, unsigned d, uint32_t rhs, unsigned source = 16) {
+    if constexpr (Op == 0x5d || Op == 0x5f) {
+        if (m.scoped_ss) {
+            // Older generated bodies omitted VEX.vvvv. Let checked execution
+            // handle those blocks before publishing any register or flag.
+            if (source >= 16 || (m.mxcsr & 0x1f80u) != 0x1f80u) return false;
+            auto left = word(m, source);
+            auto status = m.mxcsr;
+            prepare_scoped_fp(true, status, left, rhs);
+            const auto result = detail::compare_binary(left, rhs, Op, status, 0);
+            copy<false>(m, d, source);
+            std::memcpy(m.xmm + 16*d, &result, sizeof(result));
+            m.mxcsr |= status;
+            return true;
+        }
+    }
     if (!enabled(m)) return false;
     const auto lhs = word(m, d);
     const auto x = std::bit_cast<float>(lhs), y = std::bit_cast<float>(rhs);

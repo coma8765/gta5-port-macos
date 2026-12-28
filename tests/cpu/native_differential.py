@@ -225,6 +225,8 @@ def forms():
     yield from packed_forms()
     yield from packed_lane_forms()
     yield from vaes_forms()
+    # Distinct high destination and high second source, first source in xmm0.
+    yield from ('c4417a5dc1', 'c4417a5fc1')
 
 
 def generate():

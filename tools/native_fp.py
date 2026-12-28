@@ -172,12 +172,12 @@ def lower(i, operand=None):
         statement = f'if (!fp::rounded<{mode}>(m, {xmm(args[0])}, {value})) return;'
     elif op in ('vminss', 'vmaxss', 'vcmpltss', 'vcmpless'):
         require(len(args) == 3)
-        xmm(args[1])
+        lhs = xmm(args[1])
         if op in ('vcmpltss', 'vcmpless'):
             require(args[2].type == X86_OP_REG and i.bytes[-1] == (2 if op == 'vcmpless' else 1))
         opcode = {'vminss': 0x5d, 'vmaxss': 0x5f}.get(op, 0xc2)
         inclusive = int(op == 'vcmpless')
-        statement = f'if (!fp::select_ss<{opcode}, {inclusive}>(m, {xmm(args[0])}, {word(args[2])})) return;'
+        statement = f'if (!fp::select_ss<{opcode}, {inclusive}>(m, {xmm(args[0])}, {word(args[2])}, {lhs})) return;'
     elif op == 'vcvttss2si':
         reserved()
         require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == (8 if w else 4))
