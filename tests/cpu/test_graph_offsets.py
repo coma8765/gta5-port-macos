@@ -7,14 +7,14 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 from graph_grants import bind_node
-from graph_offsets import frame_prefixes, from_stack, plan
+from graph_offsets import from_stack, plan
 from native_graph import Block, Graph
 
 SP = '488b0424'
 BP = '488b4500'
 
 
-def build(*nodes, roots=(0,), weights=(), frames=False, prefixes=False):
+def build(*nodes, roots=(0,), weights=(), frames=False):
     def pc(k):
         return 0x100000 + 256*k
     blocks = {}
@@ -30,8 +30,6 @@ def build(*nodes, roots=(0,), weights=(), frames=False, prefixes=False):
     result = plan(graph, blocks, arm.fuse, hits) if hits else plan(graph, blocks, arm.fuse)
     if frames:
         frame = plan(graph, blocks, arm.fuse, hits, frame=True)
-        if prefixes:
-            return frame_prefixes(graph, blocks, result, frame)
         return result, frame, from_stack(graph, blocks, result, frame)
     return result, list(blocks.values())
 
@@ -48,19 +46,6 @@ class GraphOffsetsTest(unittest.TestCase):
         # Crossing the admitted high end by one byte needs a fresh grant.
         _, _, direct = build(('554889e5', (1,)), ('488b4501', ()), frames=True)
         self.assertFalse(direct)
-
-    def test_lower_frame_prefix(self):
-        def expand(*nodes):
-            return build(*nodes, frames=True, prefixes=True)
-        # A root may carry the pointer through a predecessor without a use.
-        lower = ('488b45f0', ())
-        self.assertEqual(expand(('90', (1,)), ('554889e5', (2,)), lower),
-                         ({0: 16, 1: 16}, {(1, 2): 16}))
-        for change in ('5d', '4088c5', '488b2e'):
-            self.assertEqual(expand(('554889e5'+change, (1,)), lower), ({}, {}))
-        # Crossing either the cap or the original upper bound is excluded.
-        for disp in ('00fcffff', '01000000'):
-            self.assertEqual(expand(('554889e5', (1,)), ('488b85'+disp, ())), ({}, {}))
 
     def test_restored_frames_do_not_inherit_authority(self):
         for change in ('5d', '4088c5', '6689c5', '89c5', '488b2e', 'c5fa2ce8'):

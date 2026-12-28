@@ -64,7 +64,6 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, arm_runtime=False, comp
     probes, slots = [], {}
     ranges, carry = {}, set()
     frame, derived = None, {}
-    prefixes, extended = {}, {}
     frame_misses = set()
     scalar = None
     if stack or offsets is not None:
@@ -83,8 +82,6 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, arm_runtime=False, comp
                     raise ValueError('conflicting graph stack proofs')
                 slots = {**slots, **frame.slots}
                 derived = graph_offsets.from_stack(graph, blocks, plan, frame)
-                if data_offsets:
-                    prefixes, extended = graph_offsets.frame_prefixes(graph, blocks, plan, frame)
                 # A separate miss label preserves the target's accounting,
                 # deferred flags and pending scalar before ordinary resume.
                 for u in (None, *range(len(nodes))):
@@ -199,10 +196,6 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, arm_runtime=False, comp
                 setup = (f'{count} frame_anchor = regs[5] + {literal(low)}; '
                          f'frame_proof = m.stack_ram<true, true>(frame_anchor, {width}); '
                          f'if (!frame_proof) goto F{v};')
-                if (u, v) in extended:
-                    extra = extended[u, v]
-                    setup = (f'if (m.direct_memory) {{ {event("reuses")} frame_anchor = anchor - {extra}; '
-                             f'frame_proof = proof - {extra}; }} else {{ {setup} }}')
             stmt = '{ ' + setup + ' ' + stmt + ' }'
         if distances and u is not None:
             # Shortest distances make both differences nonnegative. A full
@@ -291,12 +284,6 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, arm_runtime=False, comp
             guard = '' if depth else ('if (visits) ' if distances else 'if (count) ')
             yield f'  {event("probes")} {guard}{event("refreshes")}'
             yield f'  anchor = regs[4] + {literal(low)};'
-            if k in prefixes:
-                extra = prefixes[k]
-                yield f'  if (m.direct_memory) {{'
-                yield f'    proof = anchor < {extra} ? nullptr : m.stack_ram<true, false>(anchor - {extra}, {width+extra});'
-                yield f'    if (proof) proof += {extra};'
-                yield f'  }} else'
             yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
             yield f'  if (!proof) {{ {event("misses")} {resume} }}'
         first = min(direct, default=-1)

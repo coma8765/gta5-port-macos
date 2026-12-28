@@ -973,23 +973,6 @@ void frame_paths(Runner run) {
     }
 }
 
-void stack_prefix() {
-    auto initial = seed(prefix_slot);
-    for (unsigned b = 0; b <= 11; ++b) compare(data_graph,initial,{.budget=b});
-    for (unsigned n = 1; n <= 4; ++n) compare(data_graph,initial,{.cancel_at=n});
-    compare(data_graph,initial,{.fence=sp-24});
-    auto result = initial;
-    auto stats = data_graph(result,{});
-    require(stats.probes == 1 && !stats.misses && result.r[4] == sp &&
-            result.r[5] == initial.r[5] && result.r[0] == initial.r[7],
-            "combined stack and frame interval");
-    for (auto position : {data+8, data+4104, data+4112}) {
-        initial.r[4] = position;
-        compare(data_graph,initial,{});
-        compare(data_graph,initial,{.protect=true});
-    }
-}
-
 void repeated_frame_reads() {
     constexpr Runner run = data_graph;
     auto initial = seed(frame_slot);
@@ -1284,7 +1267,6 @@ int main(int argc, char** argv) try {
     frame_paths(accounted_frame_lazy_offset);
     frame_paths(accounted_frame_flow_offset);
     frame_paths(combined_graph);
-    stack_prefix();
     repeated_frame_reads();
     mixed_frame_flags();
     dispatch_paths();

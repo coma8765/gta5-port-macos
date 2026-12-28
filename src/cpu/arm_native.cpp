@@ -39,7 +39,6 @@ struct Machine {
     uint8_t& cancel;
     bool scoped_ss;
     bool data_offsets{};
-    bool direct_memory{};
     uint16_t modified{};
     uint64_t blocks{};
 
@@ -590,8 +589,6 @@ Dispatcher::Dispatcher() {
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     data_offsets = preset && std::string_view(preset) == "1" &&
                    (!option || std::string_view(option) == "1");
-    const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
-    direct_memory = data_offsets && direct && std::string_view(direct) == "1";
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -901,7 +898,6 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     m.scalar = scalar;
     m.owned = owned;
     m.data_offsets = use_offsets;
-    m.direct_memory = direct_memory && use_offsets && owned && selected->data == Program::Data::owner;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued

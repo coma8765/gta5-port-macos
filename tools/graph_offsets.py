@@ -196,13 +196,14 @@ def plan(graph, blocks, fuse, hits=None, *, frame=False):
     return Plan(ranges, carry, slots)
 
 
-def _frame_edges(graph, blocks, stack, frame):
+def from_stack(graph, blocks, stack, frame):
     """Find frame refreshes proved by the predecessor's live stack range.
 
     A prologue can set RBP from RSP and then shift or replace RSP. Use
     the source anchor before any target rebase. A POP or aliased memory
     load never establishes this relation, even on a predicted return.
     """
+    direct = {}
     for u, node in enumerate(graph.nodes):
         if u not in stack.ranges:
             continue
@@ -218,34 +219,6 @@ def _frame_edges(graph, blocks, stack, frame):
                 continue
             low, width = frame.ranges[v]
             offset = bp[1] + low - start
-            yield (u, v), offset, width, size
-
-
-def from_stack(graph, blocks, stack, frame):
-    return {edge: offset for edge, offset, width, size in _frame_edges(graph, blocks, stack, frame)
-            if 0 <= offset <= size - width}
-
-
-def frame_prefixes(graph, blocks, stack, frame):
-    """Extend a stack grant downward for frames derived from its RSP.
-
-    All predecessors carrying the grant must cover the same prefix. A
-    restored BP or a target above the upper bound still needs a fresh check.
-    """
-    incoming = [[] for _ in graph.nodes]
-    for u, v in stack.carry:
-        incoming[v].append(u)
-    prefixes, edges = {}, {}
-    for (u, v), offset, width, size in _frame_edges(graph, blocks, stack, frame):
-        extra = -offset
-        if 0 < extra <= 1024 - size and width <= size + extra:
-            edges[u, v] = extra
-            prefixes[u] = max(prefixes.get(u, 0), extra)
-    pending = deque(prefixes)
-    while pending:
-        v = pending.popleft()
-        for u in incoming[v]:
-            if prefixes.get(u, 0) < prefixes[v]:
-                prefixes[u] = prefixes[v]
-                pending.append(u)
-    return prefixes, edges
+            if 0 <= offset <= size - width:
+                direct[u, v] = offset
+    return direct
