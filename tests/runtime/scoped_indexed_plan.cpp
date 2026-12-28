@@ -72,6 +72,7 @@ public:
 #include "scoped_indexed_import_test.hpp"
 #include "scoped_ordered_indexed_test.hpp"
 #include "scoped_split_compute_test.hpp"
+#include "scoped_tiled_store_test.hpp"
 
 int main() try {
     for (bool shifted : {false, true}) {
@@ -349,6 +350,50 @@ int main() try {
         offscreen.commands.words.resize(2 * prefix.size());
         const auto stores = plan_scoped_indexed(offscreen);
         check(!stores.handle && !stores.sync.interrupt && stores.dispatches == checked.dispatches);
+        // State setup belongs to the next draw. Packet-like payloads must
+        // neither end the state interval nor authorize another launch.
+        auto staged = offscreen;
+        auto& stream = staged.commands.words;
+        stream.insert(stream.begin()+19, {
+            0xc0039f00, 0x920000, 0, 0x80000000, 2,
+            0xc0036300, 0x930000, 0, 0x80000000, 2,
+            0xc0036400, 0x940000, 0, 0x80000000, 1,
+            0xc0087600, 0x8c, 0xc0004600, 0x407, 0xc0031500, 0, 0, 0, 0, 0});
+        (void)scoped_feedback_offsets(staged);
+        reject(staged); // Executable planning must resolve the UC table.
+        staged.resources.push_back({0x940000, std::vector<uint8_t>(8)});
+        const auto ordered = plan_scoped_indexed(staged);
+        check(ordered.dispatches == std::vector<size_t>{14,68} && ordered.sync.acquires == 2 &&
+              ordered.effects.size() == 4 && ordered.effects[0].kind == SyncStep::event &&
+              ordered.effects[0].offset == 44 && ordered.effects[1].kind == SyncStep::acquire &&
+              ordered.effects[1].offset == 46 && ordered.effects[2].offset == 73 &&
+              ordered.effects[3].offset == 75);
+        auto invalid = [&](size_t pos, uint32_t value, size_t packet) {
+            auto bad = staged;
+            bad.commands.words[pos] = value;
+            for (bool preflight : {true,false}) diagnostic(bad, preflight, packet, unsupported);
+        };
+        invalid(20, 1, 19); // unaligned CX
+        invalid(27, 0, 24); // malformed SH
+        invalid(33, 0, 29); // empty UC
+        invalid(35, 0xa5, 34); // crosses the graphics user bank
+        invalid(35, 0x240, 34); // compute state
+        for (auto op : {0xc0031500u, 0xc0033500u, 0xc0064900u, 0xc0065800u, 0xc0081000u})
+            invalid(34, op, 34);
+        invalid(45, 0x410, 44);
+        invalid(46, 0xc0036300, 46); // no state between flush and acquire
+        invalid(47, 0x4000, 46);
+        auto stronger = staged;
+        stronger.commands.words[53] = 0x103e0;
+        for (bool preflight : {true,false})
+            diagnostic(stronger, preflight, 46, "unsupported_scoped_submission");
+        constexpr std::pair<size_t,size_t> truncations[] = {
+            {19,19}, {28,24}, {43,34}, {44,44}, {45,44}, {46,46}, {53,46}};
+        for (auto [end, packet] : truncations) {
+            auto bad = staged;
+            bad.commands.words.resize(end);
+            for (bool preflight : {true,false}) diagnostic(bad, preflight, packet, unsupported);
+        }
         auto completed = offscreen;
         completed.commands.words.insert(completed.commands.words.end(), w.end() - 8, w.end());
         check(plan_scoped_indexed(completed).sync.interrupt);
@@ -606,6 +651,74 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    {
+        // Reuse the same UC and index state across a long offscreen run.
+        // The display suffix retains its own two draws, jump and flip.
+        auto mixed_run = [&](size_t count) {
+            auto input = capture;
+            input.commands.address = base + 0x4000;
+            input.resources.push_back({0x940000, {0x43,2,0,0,0,4,0,0}});
+            auto& v = input.commands.words;
+            v = {0xc00c7600,0x240};
+            v.resize(14);
+            v.insert(v.end(), {0xc0031500,8,8,1,0x41, 0xc0017600,0x8c,7,
+                0xc0004600,0x407, 0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0,
+                0xc0002f00,2, 0xc0012600,0x800000,0, 0xc0001300,12});
+            for (size_t j = 0; j < count; ++j)
+                v.insert(v.end(), {0xc0017600,0x8c,uint32_t(j), 0xc0036400,0x940000,0,0x80000000,1,
+                                   0xc0033500,6,0,6,0});
+            v.insert(v.end(), {0xc0039f00,0x930000,0,0x80000000,1,
+                0xc0064900,0x528,0x60000000,label,0,0,0,0,
+                0xc0021018,4,1,0, 0xc0064900,0x528,0x60000000,label+8,0,0,0,0,
+                0xc0004600,0x407, 0xc0004600,0x410, 0xc0004600,0x2e, 0xc0004600,0x2c});
+            const auto start = v.size();
+            v.insert(v.end(), w.begin()+nop, w.end());
+            for (auto j : {14,20,28,31}) v[start+j] = input.commands.address + 4*(start+1);
+            return input;
+        };
+        auto input = mixed_run(4094);
+        check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
+        check(!independent_inputs);
+        const auto ordered = plan_scoped_indexed(input);
+        const auto wait = ordered.render_wait;
+        check(ordered.handle == 4 && ordered.pre_wait_count == 4094 && ordered.draws.size() == 4096 &&
+              ordered.draws.front() == 47 && ordered.draws[4093]+18 == wait &&
+              ordered.draws[4094] == wait+20+offsets.front()-nop &&
+              ordered.draws.back() == wait+20+offsets.back()-nop &&
+              ordered.dispatches == std::vector<size_t>{14} && !ordered.offscreen_draw &&
+              ordered.effects[2].timestamp && ordered.effects[2].offset == wait-8 &&
+              ordered.effects[3].timestamp && ordered.effects[3].offset == wait+4 &&
+              ordered.sync.waits == 1 && ordered.sync.interrupt);
+        ScopedWriteSet journal(*engine,mappings,capture,descriptor);
+        fails("invalid_scoped_operation_order", [&] {
+            stage_scoped_runs(ordered,journal,[] { check(false); return 0ull; },
+                              [](auto) { check(false); }, [](auto) { check(false); });
+        });
+        auto invalid = [&](const auto& stream) {
+            reject(stream);
+            try { (void)scoped_feedback_offsets(stream); }
+            catch (const gpu::Error&) { return; }
+            throw std::runtime_error("invalid_mixed_preflight");
+        };
+        invalid(mixed_run(4095));
+        auto corrupt = [&](size_t pos, uint32_t value) {
+            auto changed = input;
+            changed.commands.words[pos] = value;
+            invalid(changed);
+        };
+        corrupt(33,gpu::generic_vertex_budget / 6); // unresolved UC still costs expanded indices
+        corrupt(53,0x240); // compute bank between draws
+        corrupt(55,0xc0064900); // release inside an unfinished draw run
+        corrupt(wait-6,0x40000000);
+        corrupt(wait,0xc0021019);
+        corrupt(wait+6,0x40000000);
+        corrupt(wait+13,0x410);
+        auto& v = input.commands.words;
+        v.erase(v.begin()+wait+67, v.begin()+wait+20+flip-nop);
+        invalid(input); // pre-wait draws cannot satisfy a display flip
+        v.resize(55);
+        invalid(input); // dangling graphics bank
+    }
     // Independent draws bracket a full linear clear. Observe the private
     // result at the second draw without supplying a production renderer.
     {
@@ -720,6 +833,7 @@ int main() try {
                 move(0,16),move(1,17),move(2,18),move(3,19),0xf0200f28,4,0xbf810000};
         });
         engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(stream.data()), stream.size()*4});
+        tiled_store_test(*engine,mappings,input,descriptor,cx,image,states.at(0));
         ordered_indexed_test(*engine,mappings,input,descriptor,ordered,bindings,states.at(0));
         split_compute_test(input,descriptor,label,states.at(0));
         ScopedWriteSet journal(*engine,mappings,input,descriptor);

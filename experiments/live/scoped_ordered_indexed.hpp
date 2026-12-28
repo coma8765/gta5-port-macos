@@ -87,14 +87,18 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         boundary(offset);
         const auto& launch = work.launches.at(work.next);
         const auto& user = launch.state.user;
-        // Only a full linear BGRA8 image store can supply this attachment.
+        // Uniform full-tile BGRA8 stores have the same bytes in either layout.
         // stage_scoped_compute checks the program, all descriptor fields,
         // group dimensions and exact byte extent before issuing a token.
-        if (launch.copy || !decode_scoped_image_store(launch.state.code) || user[3] != 0xd0000f2e)
+        if (launch.copy || !decode_scoped_image_store(launch.state.code) ||
+            (user[3] != 0xd0000f2e && user[3] != 0xd1b00f2e))
             throw gpu::Error{"unsupported_indexed_pass_grid",offset};
         const auto producer = journal.stage_dense_compute([&] {
             work.stage(engine,mappings,capture,journal,offset);
         });
+        // A tiled producer grants no authority to replace a linear attachment,
+        // even when its address, dimensions and byte length match.
+        if (user[3] != 0xd0000f2e) return;
         clears.push_back({(uint64_t(user[0])<<8) | (uint64_t(user[1]&255)<<40),
                           1+(user[1]>>30)+((user[2]&4095)<<2), 1+(user[2]>>14), producer});
     };

@@ -1,0 +1,77 @@
+#pragma once
+
+// Generated register lists only. No submission is executed.
+static void indexed_inventory_test(cpu::Engine& engine, const services::ScopedMap& mappings,
+                                   const services::ScopedShader& shaders, uint32_t base) {
+    services::ScopedVm vm;
+    const auto commands = base + (6u << 20), lists = base + (7u << 20);
+    const auto descriptor = base + 32768;
+    auto make = [&](uint32_t count, uint32_t address, uint32_t pairs = 1, uint32_t step = 8) {
+        gpu::SubmissionCapture root{gpu::Origin::live,1,7,0x7000,{commands,{}}};
+        auto& words = root.commands.words;
+        for (uint32_t i = 0; i < count; ++i)
+            words.insert(words.end(),{0xc0036400,address+i*step,0,0x80000000,pairs});
+        engine.write(commands,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        return root;
+    };
+    auto fails = [&](std::string_view reason, auto action) {
+        try { action(); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == reason);
+            return;
+        }
+        check(false);
+    };
+    auto capture = [&](const auto& root) {
+        return IndexedLiveInventory::capture(engine,mappings,shaders,root,descriptor,vm,false);
+    };
+    constexpr uint32_t count = gpu::max_submission_resources + 1;
+    const auto last = lists + (count-1)*8;
+    const std::array<uint8_t,8> pair{1,0,0,0,42};
+    engine.write(last,pair);
+    const auto root = make(count,lists);
+    auto diagnostic = root;
+    ScopedResourceState queue;
+    const auto extra = resource_detail::Snapshotter(engine,mappings,diagnostic,shaders,queue,nullptr)
+                           .display_dependencies(vm,0,0);
+    check(extra.missing.empty() && extra.overflow.size() == 1 && extra.overflow.front().address == last);
+    const auto inventory = capture(root);
+    check(root.resources.empty() && inventory.memory().size() == count);
+    check(inventory.diagnostic().resources.size() == gpu::max_submission_resources);
+    check(gpu::encode_submission(inventory.diagnostic()) == gpu::encode_submission(diagnostic));
+    check(std::ranges::equal(inventory.table(last,1),pair));
+    check(std::ranges::equal(gpu::resource_range(last,8,inventory.memory()),pair));
+    fails("invalid_indexed_table",[&] { inventory.table(last-8,2); });
+    fails("invalid_indexed_table",[&] { inventory.table(last,SIZE_MAX); });
+    fails("missing_range",[&] { gpu::resource_range(last-8,16,inventory.memory()); });
+    fails("invalid_indexed_inventory",[&] { capture(diagnostic); });
+    fails("agc_descriptor_alias",[&] {
+        IndexedLiveInventory::capture(engine,mappings,shaders,root,last,vm,true);
+    });
+    inventory.validate(engine);
+    engine.write(last,std::array<uint8_t,8>{});
+    check(std::ranges::equal(inventory.table(last,1),pair));
+    fails("stale_indexed_dependency",[&] { inventory.validate(engine); });
+    engine.write(last,pair);
+    engine.write(commands,pair);
+    fails("stale_agc_commands",[&] { capture(root); });
+    fails("stale_agc_commands",[&] { inventory.validate(engine); });
+    fails("missing_indexed_dependency",[&] { capture(make(1,commands)); });
+    fails("missing_indexed_dependency",[&] { capture(make(1,base+(16u<<20))); });
+    const auto full = capture(make(4096,lists));
+    check(full.memory().size() == 4096 && full.table(lists+4095*8,1).size() == 8);
+    fails("missing_indexed_dependency",[&] { capture(make(4097,lists)); });
+    // Each use of the same cached list still consumes table scan budget.
+    fails("capture_table_limit",[&] { capture(make(9,lists,0x3fff,0)); });
+
+    // A single oversized dependency consumes no PS5S slot. Its data must
+    // remain available without giving arbitrary bytes register-list status.
+    auto large = make(1,lists);
+    auto& w = large.commands.words;
+    w.insert(w.end(),{0xc0055000,0,base,0,base,0,5u<<20});
+    engine.write(commands,{reinterpret_cast<const uint8_t*>(w.data()),w.size()*4});
+    const auto big = IndexedLiveInventory::capture(engine,mappings,shaders,large,lists+64,vm,true);
+    check(big.diagnostic().resources.size() == 1 && big.memory().size() == 2);
+    check(gpu::resource_range(base,5u<<20,big.memory()).size() == (5u<<20));
+    fails("invalid_indexed_table",[&] { big.table(base,1); });
+}

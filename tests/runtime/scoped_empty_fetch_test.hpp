@@ -40,7 +40,7 @@ void empty_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, auto m
     };
     auto observe = [&](auto capture, auto owner) {
         ScopedResourceState state;
-        auto result = resource_detail::Snapshotter(engine,mappings,capture,registry,state,nullptr,owner)
+        auto result = resource_detail::Snapshotter(engine,mappings,capture,registry,state,nullptr,nullptr,owner)
                           .indexed_dependencies();
         check(result.overflow.empty());
         for (const auto& path : state.paths)
@@ -51,6 +51,25 @@ void empty_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, auto m
     check(missing.empty());
     for (auto address : {header,code,child,sh})
         check(std::ranges::find(resources,address,&gpu::Resource::address)!=resources.end());
+    // The complete inventory uses the same ownership proof as the bounded
+    // observer. Without an owner it must still report the stale pointer.
+    services::ScopedVm vm;
+    const auto descriptor = base+32768;
+    const auto& words = input.commands.words;
+    engine.write(input.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+    for (bool independent : {false,true}) {
+        try {
+            IndexedLiveInventory::capture(engine,mappings,registry,input,descriptor,vm,independent);
+            check(false);
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason)=="missing_indexed_dependency" && e.address==stale);
+        }
+        const auto inventory = IndexedLiveInventory::capture(engine,mappings,registry,input,descriptor,
+                                                             vm,independent,0,0,owned);
+        check(inventory.diagnostic().resources==resources);
+        check(inventory.table(sh,4).size()==sizeof(live));
+        inventory.validate(engine);
+    }
     auto resource = *std::ranges::find(resources,header,&gpu::Resource::address);
     auto valid = [&] { return resource_detail::empty_primitive_fetch(resource,code>>8,0).has_value(); };
     check(valid());
@@ -58,6 +77,17 @@ void empty_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, auto m
         resource.bytes[pos] ^= 1;
         check(!valid());
         resource.bytes[pos] ^= 1;
+    }
+    // Corrupt each relocated section pointer independently. Reject before
+    // subtracting the base or reading section contents.
+    for (size_t field : {8,32,128}) {
+        const auto original = resource;
+        for (uint64_t address : std::array<uint64_t,6>{0,header-8,header+97,header+200,
+                                                        header+h.size(),UINT64_MAX}) {
+            std::memcpy(resource.bytes.data()+field,&address,sizeof(address));
+            check(!valid());
+        }
+        resource = original;
     }
     auto stale_reads = [&](const auto& gaps) {
         check(gaps.size()>=2 && gaps[gaps.size()-2].address==stale &&

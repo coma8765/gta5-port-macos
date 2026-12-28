@@ -13,6 +13,7 @@ void check(bool value, int line = __builtin_LINE()) {
 
 #include "scoped_fetch_test.hpp"
 #include "scoped_empty_fetch_test.hpp"
+#include "scoped_inventory_test.hpp"
 
 int main() try {
     constexpr uint32_t slot = 0x100000, base = 0x40000000, code = base + 4096;
@@ -51,6 +52,7 @@ int main() try {
     write(header, blob);
     write(code, uint32_t(0xbf810000));
     services::ScopedShader shaders;
+    indexed_inventory_test(*engine,mappings,shaders,base);
     {
         namespace fs = std::filesystem;
         char dir[] = "agc-stream-XXXXXX";

@@ -10,7 +10,9 @@ namespace ps5::runtime::live_profile::resource_detail {
 inline std::optional<std::array<gpu::Word,2>> empty_primitive_fetch(
         const gpu::Resource& header, gpu::Word low, gpu::Word high) {
     using namespace gpu::program_detail;
-    if (header.bytes.size() < 96 || header.bytes[90] != 2 ||
+    if (!header.address || header.address % 8 || header.bytes.size() < 96 ||
+        header.bytes.size() > 65536 || header.address > (gpu::Address{1} << 48) - header.bytes.size() ||
+        header.bytes[90] != 2 ||
         !relocated_program(header,0xc8,low,high,Sections::indexed)) return {};
     auto read = [&](size_t pos, unsigned bytes) { return read_field(header,pos,bytes); };
     if (read(80,4) || !read(8,8)) return {};
