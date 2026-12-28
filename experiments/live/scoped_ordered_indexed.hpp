@@ -103,11 +103,13 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
             return; // Only a dense compute clear can grant replacement authority.
         }
         const auto& user = launch.state.user;
-        // Uniform full-tile BGRA8 stores have the same bytes in either layout.
+        // A uniform float store is an ordered producer, but cannot authorize
+        // replacement of a BGRA attachment even with identical byte bounds.
         // stage_scoped_compute checks the program, all descriptor fields,
         // group dimensions and exact byte extent before issuing a token.
         if (!decode_scoped_image_store(launch.state.code) ||
-            (user[3] != 0xd0000f2e && user[3] != 0xd1b00f2e))
+            (user[3] != 0xd0000f2e && user[3] != 0xd1b00f2e &&
+             user[3] != 0xd000022c && user[3] != 0xd0000204))
             throw gpu::Error{"unsupported_indexed_pass_grid",offset};
         const auto producer = journal.stage_dense_compute([&] {
             work.stage(engine,mappings,capture,journal,offset);

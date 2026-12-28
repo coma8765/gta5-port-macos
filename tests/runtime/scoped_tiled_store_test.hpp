@@ -111,12 +111,27 @@ void tiled_store_test(cpu::Engine& engine, const services::ScopedMap& mappings,
                                          std::span(initial).first(tile),std::span(result).first(tile));
         });
     }
-    for (std::string_view mode : {"linear","kernel","swizzle","local","grid","metadata","owner","rollback","commit"}) {
+    // R32 preserves a NaN payload. RG16 truncates half-way values toward
+    // zero independently and ignores the two unbound channels.
+    for (bool rg : {true,false}) {
+        const std::array<uint32_t,8> view{output>>8,0xc0000000u|((rg?29u:22u)<<20),
+            (127u<<14)|31,rg ? 0xd000022cu : 0xd0000204u,0,0x700000,0,0};
+        const auto [base,bytes] = encode_dense_image(view,
+            {rg ? 0x3f803fffu : 0x7fc0abcdu,0xc0000000,1,2},16,16,1);
+        check(base==output && bytes.size()==tile);
+        const auto pixel = std::bit_cast<std::array<uint8_t,4>>(rg ? 0xc0003c01u : 0x7fc0abcdu);
+        for (size_t i=0;i<bytes.size();++i) check(bytes[i]==pixel[i%4]);
+    }
+    for (std::string_view mode : {"rg16","r32","float_alias","wrong_format","linear","kernel","swizzle","local","grid","metadata","owner","rollback","commit"}) {
         auto input = original;
         auto& w = input.commands.words;
         const auto at = kernel.offset;
         w[at-9] = mode=="swizzle" ? 0xd1b00fac : 0xd1b00f2e;
-        if (mode != "linear") {
+        if (mode=="rg16" || mode=="float_alias" || mode=="r32" || mode=="wrong_format") {
+            w[at-11] = 0xc0000000u | ((mode=="r32" ? 22u : 29u)<<20);
+            w[at-9] = mode=="r32" || mode=="wrong_format" ? 0xd0000204 : 0xd000022c;
+        }
+        if (mode != "linear" && mode != "float_alias") {
             w[at-12] = (mode=="owner" ? image+80*tile : output)>>8;
             w[at-10] = (767u<<14)|191;
             w[at+1] = mode=="grid" ? 95 : 96;
@@ -153,8 +168,9 @@ void tiled_store_test(cpu::Engine& engine, const services::ScopedMap& mappings,
         auto draw = [&](const IndexedPassRequest& request) {
             if (seen++) {
                 request.memory.read_ordered_image(output,staged);
-                for (size_t i=0;i<size;i+=4)
-                    check(!staged[i] && !staged[i+1] && staged[i+2]==255 && staged[i+3]==255);
+                const auto pixel = std::bit_cast<std::array<uint8_t,4>>(
+                    mode=="rg16" ? 0x3c00u : mode=="r32" ? 0x3f800000u : 0xffff0000u);
+                for (size_t i=0;i<size;++i) check(staged[i]==pixel[i%4]);
                 pristine();
             }
             return std::vector<uint8_t>(tile,0x35);
@@ -163,13 +179,13 @@ void tiled_store_test(cpu::Engine& engine, const services::ScopedMap& mappings,
             stage_ordered_indexed(host,mappings,input,descriptor,plan,journal,[]{return 0ull;},work,passes,draw);
             check(seen==2 && work.next==1);
             journal.commit();
-            check(mode=="commit" && read(output,size)==staged && read(label,8).front()==31);
+            check((mode=="commit" || mode=="rg16" || mode=="r32") && read(output,size)==staged && read(label,8).front()==31);
             write_commands(input);
             engine.write(image,before);
             engine.write(label,std::array<uint8_t,8>{});
         } catch (const gpu::Error& e) {
             const std::string_view reason = e.reason;
-            if (mode=="linear") check(reason=="missing_indexed_pass_clear" && work.next==1);
+            if (mode=="linear" || mode=="float_alias") check(reason=="missing_indexed_pass_clear" && work.next==1);
             else if (mode=="kernel" || mode=="swizzle") check(reason=="unsupported_indexed_pass_grid" && !work.next);
             else throw;
             check(seen==1);
@@ -177,7 +193,7 @@ void tiled_store_test(cpu::Engine& engine, const services::ScopedMap& mappings,
             const std::string_view reason = e.what();
             if (mode=="local") check(reason=="unsupported_scoped_compute_layout");
             else if (mode=="grid") check(reason=="invalid_scoped_dense_extent");
-            else if (mode=="metadata") check(reason=="unsupported_scoped_dense_image");
+            else if (mode=="metadata" || mode=="wrong_format") check(reason=="unsupported_scoped_dense_image");
             else if (mode=="owner") check(reason=="scoped_dense_missing_owner");
             else if (mode=="rollback") check(reason=="scoped_write_failed" && interrupted.failed_address()==output);
             else throw;
