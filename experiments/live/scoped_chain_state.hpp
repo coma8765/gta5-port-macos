@@ -11,6 +11,7 @@ struct ChainDraw {
     std::array<uint32_t,32> vertex{}, pixel{}, interpolants{};
     uint32_t vertex_count{}, pixel_count{}, input_count{};
     bool rectangle{};
+    std::span<const uint32_t> ids;
 };
 
 // Resolve the register banks after all table and direct writes.
