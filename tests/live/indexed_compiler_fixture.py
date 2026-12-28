@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import os
+import json
+import shutil
 from pathlib import Path
 import struct
 import time
@@ -23,6 +25,22 @@ if args.sha256 != capture.hexdigest():
 
 header = struct.pack("<4s32sI", b"IPN1", capture.digest(), 2)
 reply = bytearray(header)
+# Exercise the actual live queue using generated shader pairs. The
+# fixture stages the generated files into the job-owned directory.
+if args.first_draw.is_dir():
+    shutil.copytree(args.first_draw, args.output)
+    for ordinal in range(2):
+        pair = args.output / f"pair{ordinal}"
+        data = json.loads((pair / "vertex.json").read_bytes())
+        if data["capture_sha256"] != capture.hexdigest():
+            raise ValueError("wrong indexed input")
+        pin = hashlib.sha256((pair / "manifest.json").read_bytes()).digest()
+        reply += struct.pack("<II32s", ordinal, data["draw"]["packet_word_offset"], pin)
+    if Path(args.spirv_val).name == "stale":
+        reply[-1] ^= 1
+    os.write(args.receipt_fd, reply)
+    raise SystemExit(0)
+
 forged = bytearray(header)
 args.output.mkdir()
 for ordinal, (offset, original) in enumerate(((2, b"first\n"), (7, b"second\n"))):

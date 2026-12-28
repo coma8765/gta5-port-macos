@@ -189,16 +189,24 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_compile_options(feedback_metal PRIVATE -fobjc-arc)
     target_link_libraries(feedback_metal PRIVATE ps5_gpu "-framework Foundation" "-framework Metal")
     target_link_libraries(scoped_constant_pixel_test PRIVATE feedback_metal)
+    add_library(live_indexed_metal STATIC experiments/live/scoped_indexed_live.mm)
+    set_target_properties(live_indexed_metal PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+    target_compile_options(live_indexed_metal PRIVATE -fobjc-arc)
+    target_compile_definitions(live_indexed_metal PRIVATE LIVE_INDEXED_PYTHON="${Python3_EXECUTABLE}"
+        LIVE_INDEXED_PACK="${PROJECT_SOURCE_DIR}/tools/anyps5/indexed_pack.py")
+    target_link_libraries(live_indexed_metal PUBLIC live_indexed_compiler gpu_compiled_artifact PRIVATE ps5_runtime)
+    target_compile_definitions(scoped_indexed_plan_test PRIVATE INDEXED_TEST_PYTHON="${Python3_EXECUTABLE}"
+        INDEXED_TEST_EXPORTER="${PROJECT_SOURCE_DIR}/tests/live/indexed_compiler_fixture.py")
     target_sources(scoped_indexed_plan_test PRIVATE tests/runtime/scoped_indexed_functions.mm)
     set_source_files_properties(tests/runtime/scoped_indexed_functions.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_target_properties(scoped_indexed_plan_test PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
-    target_link_libraries(scoped_indexed_plan_test PRIVATE feedback_metal gpu_compiled_artifact)
+    target_link_libraries(scoped_indexed_plan_test PRIVATE feedback_metal live_indexed_metal)
 
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
         experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
     set_source_files_properties(experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(live_session PRIVATE feedback_metal "-framework Foundation" "-framework Metal")
+    target_link_libraries(live_session PRIVATE live_indexed_metal feedback_metal "-framework Foundation" "-framework Metal")
     target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
     target_include_directories(live_session PUBLIC experiments/live)
     add_executable(gpu_scoped_mip_test tests/gpu/scoped_mip.cpp)
@@ -309,11 +317,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         ps5run bounded_test traps_test loader_plan_test native_startup_test
         native_boundary_test live_backing_test live_limits_test)
     set(stamp "${CMAKE_CURRENT_BINARY_DIR}/live_build.cpp")
-    set(archives "$<TARGET_FILE:live_session>;$<TARGET_FILE:feedback_metal>;$<TARGET_FILE:ps5_runtime>;$<TARGET_FILE:ps5_gpu>;$<TARGET_FILE:ps5_cpu>;$<TARGET_FILE:ps5_loader>;$<TARGET_FILE:ps5_content>;${CPU_LIBRARY}")
+    set(archives "$<TARGET_FILE:live_session>;$<TARGET_FILE:live_indexed_metal>;$<TARGET_FILE:live_indexed_compiler>;$<TARGET_FILE:gpu_compiled_artifact>;$<TARGET_FILE:ps5_gpu_metal>;$<TARGET_FILE:feedback_metal>;$<TARGET_FILE:ps5_runtime>;$<TARGET_FILE:ps5_gpu>;$<TARGET_FILE:ps5_cpu>;$<TARGET_FILE:ps5_loader>;$<TARGET_FILE:ps5_content>;${CPU_LIBRARY}")
     add_custom_command(OUTPUT "${stamp}"
         COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${stamp}" "-DCONFIG=$<CONFIG>"
             "-DARCHIVES=${archives}" -P "${CMAKE_CURRENT_LIST_DIR}/build_id.cmake"
-        DEPENDS live_session feedback_metal ps5_runtime ps5_gpu ps5_cpu ps5_loader ps5_content "${CPU_LIBRARY}"
+        DEPENDS live_session live_indexed_metal live_indexed_compiler gpu_compiled_artifact ps5_gpu_metal feedback_metal ps5_runtime ps5_gpu ps5_cpu ps5_loader ps5_content "${CPU_LIBRARY}"
             "${CMAKE_CURRENT_LIST_DIR}/build_id.cmake" VERBATIM)
     add_library(live_build_id OBJECT "${stamp}")
     foreach(control IN LISTS controls ITEMS ps5_live)
