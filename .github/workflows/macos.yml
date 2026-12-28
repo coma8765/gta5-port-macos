@@ -103,3 +103,7 @@ jobs:
           sort -u .github/macos-standard.txt execution.txt > selected.txt
           ctest --test-dir build --parallel 4 --tests-from-file "$PWD/selected.txt" \
             --no-tests=error --output-on-failure
+      - name: Verify FEX startup before GPU dispatch (synthetic guest)
+        run: |
+          build/scoped_validation_fixture "$RUNNER_TEMP/graphics" 1 graphics
+          python3 -B tools/first_submission.py build/ps5_live "$RUNNER_TEMP/graphics" | tee -a "$GITHUB_STEP_SUMMARY"
