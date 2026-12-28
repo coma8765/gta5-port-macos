@@ -349,6 +349,50 @@ int main() try {
         offscreen.commands.words.resize(2 * prefix.size());
         const auto stores = plan_scoped_indexed(offscreen);
         check(!stores.handle && !stores.sync.interrupt && stores.dispatches == checked.dispatches);
+        // State setup belongs to the next draw. Packet-like payloads must
+        // neither end the state interval nor authorize another launch.
+        auto staged = offscreen;
+        auto& stream = staged.commands.words;
+        stream.insert(stream.begin()+19, {
+            0xc0039f00, 0x920000, 0, 0x80000000, 2,
+            0xc0036300, 0x930000, 0, 0x80000000, 2,
+            0xc0036400, 0x940000, 0, 0x80000000, 1,
+            0xc0087600, 0x8c, 0xc0004600, 0x407, 0xc0031500, 0, 0, 0, 0, 0});
+        (void)scoped_feedback_offsets(staged);
+        reject(staged); // Executable planning must resolve the UC table.
+        staged.resources.push_back({0x940000, std::vector<uint8_t>(8)});
+        const auto ordered = plan_scoped_indexed(staged);
+        check(ordered.dispatches == std::vector<size_t>{14,68} && ordered.sync.acquires == 2 &&
+              ordered.effects.size() == 4 && ordered.effects[0].kind == SyncStep::event &&
+              ordered.effects[0].offset == 44 && ordered.effects[1].kind == SyncStep::acquire &&
+              ordered.effects[1].offset == 46 && ordered.effects[2].offset == 73 &&
+              ordered.effects[3].offset == 75);
+        auto invalid = [&](size_t pos, uint32_t value, size_t packet) {
+            auto bad = staged;
+            bad.commands.words[pos] = value;
+            for (bool preflight : {true,false}) diagnostic(bad, preflight, packet, unsupported);
+        };
+        invalid(20, 1, 19); // unaligned CX
+        invalid(27, 0, 24); // malformed SH
+        invalid(33, 0, 29); // empty UC
+        invalid(35, 0xa5, 34); // crosses the graphics user bank
+        invalid(35, 0x240, 34); // compute state
+        for (auto op : {0xc0031500u, 0xc0033500u, 0xc0064900u, 0xc0065800u, 0xc0081000u})
+            invalid(34, op, 34);
+        invalid(45, 0x410, 44);
+        invalid(46, 0xc0036300, 46); // no state between flush and acquire
+        invalid(47, 0x4000, 46);
+        auto stronger = staged;
+        stronger.commands.words[53] = 0x103e0;
+        for (bool preflight : {true,false})
+            diagnostic(stronger, preflight, 46, "unsupported_scoped_submission");
+        constexpr std::pair<size_t,size_t> truncations[] = {
+            {19,19}, {28,24}, {43,34}, {44,44}, {45,44}, {46,46}, {53,46}};
+        for (auto [end, packet] : truncations) {
+            auto bad = staged;
+            bad.commands.words.resize(end);
+            for (bool preflight : {true,false}) diagnostic(bad, preflight, packet, unsupported);
+        }
         auto completed = offscreen;
         completed.commands.words.insert(completed.commands.words.end(), w.end() - 8, w.end());
         check(plan_scoped_indexed(completed).sync.interrupt);
