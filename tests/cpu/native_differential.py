@@ -60,6 +60,15 @@ def move_compare_forms():
     yield from ('c4412957d3', 'c4412ac2d302', 'c5fd10c2', 'c5fd11c2')
 
 
+def add_and_bit_forms():
+    for op in ('fc', 'fe'):
+        # Destination is RHS, distinct, equal inputs, or high LHS.
+        for rm in ('c0', 'c2', 'c9'):
+            yield f'c5f5{op}{rm}'
+        yield f'c4412d{op}d3'
+    yield from ('48ff07', '48ff0f', '480fb3d0', '480fb3d2')
+
+
 def packed_forms():
     # Split AVX banks, overlapping sources, unaligned loads and extended SIB.
     for op, prefixes in (('db', ('f1', 'f5')), ('ef', ('f1', 'f5')), ('55', ('f0', 'f4'))):
@@ -227,12 +236,13 @@ def forms():
     yield from vaes_forms()
     # Distinct high destination and high second source, first source in xmm0.
     yield from ('c4417a5dc1', 'c4417a5fc1')
+    yield from add_and_bit_forms()
 
 
-def generate():
+def generate(encodings=None):
     check_vaes_exclusions()
     yield 'static const Op ops[] = {'
-    for j, encoded in enumerate(forms()):
+    for j, encoded in enumerate(forms() if encodings is None else encodings):
         raw = bytes.fromhex(encoded)
         pc = 0x100000 + j*32
         if encoded in ('ff25', 'ff15', 'ff35', 'c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205'):

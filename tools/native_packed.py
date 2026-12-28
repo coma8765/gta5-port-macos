@@ -5,6 +5,7 @@ from fex_regions_aot import REG, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, literal, re
 OPS = {
     'vpand': (1, 1, 0xdb), 'vpxor': (1, 1, 0xef), 'vandnps': (1, 0, 0x55),
     'vpcmpeqd': (1, 1, 0x76), 'vpsubd': (1, 1, 0xfa), 'vpor': (1, 1, 0xeb),
+    'vpaddb': (1, 1, 0xfc), 'vpaddd': (1, 1, 0xfe),
     'vpshufd': (1, 1, 0x70), 'vpextrd': (3, 1, 0x16),
     'vshufps': (1, 0, 0xc6), 'vblendvps': (3, 1, 0x4a),
     'vpbroadcastd': (2, 1, 0x58), 'vpinsrd': (3, 1, 0x22),
@@ -45,6 +46,12 @@ def lower(i, operand=None):
         if x.index:
             terms.append(f'{gpr(x.index)} * {x.scale}')
         return operand or ' + '.join(terms)
+
+    if op in ('vpaddb', 'vpaddd'):
+        require(wide)
+        dst, lhs, rhs = map(vector, args)
+        lane = 'uint8_t' if op == 'vpaddb' else 'uint32_t'
+        return [f'fp::vpadd<{lane}>(m, {dst}, {lhs}, {rhs});'], [end], None
 
     if op in ('vaesdec', 'vaesdeclast'):
         # The checked XMM helper reads old dst. Accept only VEX forms
