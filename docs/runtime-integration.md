@@ -48,6 +48,11 @@ python3 -B tools/session_matrix.py --build "$BUILD" --shader-library "$LIB" --ou
   --pathless "$TP" --pathless-reference "$TP_REVIEWED" --pathless-flips "$TP_FLIPS"
 ```
 
+For an extended shader library, add `--shader-exporter "$EXPORTER"` with
+the [trusted local exporter](live-window.md). All six sessions use the same
+exporter. Each gets a fresh `shader-requests` path inside its private output
+directory, created by the renderer on first use. Keep these files local.
+
 Each flip argument is a comma-separated triple of increasing retired surface
 IDs. Supply independently reviewed P6 files named `menu.ppm`, `navigation.ppm`
 and `confirmation.ppm` in each private reference directory. Select a visible

@@ -41,6 +41,12 @@ class MatrixTests(unittest.TestCase):
                            required_flips="automatic_flips")
 
     def test_restart(self):
+        self.check_restart(False)
+
+    def test_restart_with_exporter(self):
+        self.check_restart(True)
+
+    def check_restart(self, extended):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
             cache = build / ".cpu-qualification"
@@ -53,6 +59,15 @@ class MatrixTests(unittest.TestCase):
                     (root / name).write_bytes(b"P6\n2 1\n255\n" + bytes(5) + bytes([offset + i]))
                 args.extend(["--" + guest, str(root), "--" + guest + "-reference", str(root),
                              "--" + guest + "-flips", "10,20,30"])
+            exporter = build / "trusted exporter"
+            if extended:
+                for bad in (exporter, root / samples[0]):
+                    with self.assertRaisesRegex(RuntimeError, "expected a shader exporter directory"):
+                        main(args + ["--shader-exporter", str(bad)])
+                    self.assertFalse((build / "results").exists())
+                exporter.mkdir()
+                args.extend(["--shader-exporter", str(exporter)])
+            requests = set()
             runs = []
 
             result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
@@ -64,6 +79,16 @@ class MatrixTests(unittest.TestCase):
                 self.assertEqual((live, mode, option, targets),
                                  (build / "ps5_live", "--execute-session", "--menu-probe-flips", "10,20,30"))
                 self.assertEqual(command[5:7], ["--shader-library", build])
+                tail = ["--validate-runtime", "--extended-mappings", "--scoped-seconds", "1800"]
+                if extended:
+                    directory = Path(env["PS5_SCOPED_READBACK_DIR"])
+                    self.assertEqual(directory.stat().st_mode & 0o077, 0)
+                    path = directory / "shader-requests"
+                    self.assertNotIn(path, requests)
+                    requests.add(path)
+                    tail.extend(["--shader-requests", path, "--shader-exporter", exporter.resolve()])
+                    path.mkdir(mode=0o700)
+                self.assertEqual(command[7:], tail)
                 runs.append(source.name)
                 stderr.write(report(cache.exists()).encode())
                 cache.mkdir(exist_ok=True)
@@ -80,18 +105,20 @@ class MatrixTests(unittest.TestCase):
             with patch("session_matrix.subprocess.run", run):
                 main(args)
             self.assertEqual(runs, ["animal", "pathless", "animal"] * 2)
+            self.assertEqual(len(requests), 6 if extended else 0)
             expected = references(root)
+            options = dict(shader_exporter=exporter.resolve() if extended else None)
             # Completed shared feedback alone cannot satisfy the indexed test slot.
             with patch("session_matrix.subprocess.run", run), \
                     patch.dict(result, indexed_flips=0, shared_indexed_flips=0), \
                     self.assertRaisesRegex(RuntimeError, "no presentation via shared_indexed_flips"):
                 launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / "zero",
-                       True, required_flips="shared_indexed_flips")
+                       True, required_flips="shared_indexed_flips", **options)
             # Chain and indexed flips are not automatic Metal execution.
             with patch("session_matrix.subprocess.run", run), \
                     self.assertRaisesRegex(RuntimeError, "no presentation via automatic_flips"):
                 launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / "no_auto",
-                       True, required_flips="automatic_flips")
+                       True, required_flips="automatic_flips", **options)
             for key, value in (("indexed_flips", 4), ("specialized_attempts", 1), ("menu_deliveries", 3),
                                ("chain_flips", 3), ("automatic_dispatches", 1),
                                ("cpu_feedback_draws", 1), ("shared_feedback_draws", -1), ("feedback_dispatches", 8),
@@ -100,10 +127,10 @@ class MatrixTests(unittest.TestCase):
                 with self.subTest(key=key), patch.dict(result, {key: value}), \
                         patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
                     launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / (key + str(value)),
-                           True, required_flips="shared_indexed_flips")
+                           True, required_flips="shared_indexed_flips", **options)
             with patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
                 launch(build / "ps5_live", build, root, (10, 20, 30), expected[::-1], build / "wrong", True,
-                       required_flips="shared_indexed_flips")
+                       required_flips="shared_indexed_flips", **options)
             for bad in (b"P6\n2 1\n255\n" + bytes(6), b"P6\n2 1\n255\n" + bytes(5),
                         (root / samples[0]).read_bytes()):
                 (root / samples[2]).write_bytes(bad)
