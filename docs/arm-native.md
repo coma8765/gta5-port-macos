@@ -6,6 +6,8 @@ This is a research backend for the checked CPU runtime on Apple silicon. Automat
 
 [Frame, CPU, memory and service diagrams](arm-frame-flow.md)
 
+[Direct memory experiments and replay results](arm-direct-memory.md)
+
 A generated build runs the optimized native path automatically. Use automatic
 selection or the checked FEX selector. Other execution selectors fail with
 `arm_runtime_requires_native`. A conflicting component setting fails with
