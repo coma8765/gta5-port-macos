@@ -55,10 +55,19 @@ public:
     };
     // Diagnostic snapshot of the paused owner's current mappings. No
     // reservation or borrowed pointer escapes the probe.
+    struct ArenaActivity {
+        uint64_t maps{}, unmaps{}, rollbacks{}, protects{}, fences{}, releases{}, watches{};
+        uint64_t write_ranges{}, read_ranges{};
+        void report(uint64_t sequence) const;
+    } arena_activity;
     struct ArenaProbe {
-        uint64_t extent{}, mapped{}, reserved{}, reservations{}, reserve_ns{};
-        int64_t rss_before{-1}, rss_reserved{-1};
-        bool zero_based{}, success{};
+        uint64_t extent{}, mapped{}, spans{}, occupied{}, partial{}, mixed{}, split{}, gpu_only_pages{};
+        struct Trial {
+            uint64_t reserved{}, reservations{}, reserve_ns{}, released{};
+            int64_t rss_before{-1}, rss_reserved{-1};
+            int error{};
+        };
+        std::array<Trial, 2> contiguous{}, segmented{};
         void report() const;
     };
     [[nodiscard]] ArenaProbe probe_arena() const;
@@ -229,6 +238,7 @@ public:
         if (gpu_ranges.empty()) return;
 #ifdef PS5_ARM_MEMORY_STATS
         Invalidation timer{invalidation_ns};
+        ++arena_activity.releases;
 #endif
         data_epoch = next_epoch();
         gpu_ranges.clear();

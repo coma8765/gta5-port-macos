@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #ifdef PS5_ARM_MEMORY_STATS
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <mach/mach.h>
@@ -32,35 +33,96 @@ FexMemory::ArenaProbe FexMemory::probe_arena() const {
     std::unique_ptr<Reservation[]> held(new (std::nothrow) Reservation[regions.size()]);
     if (!held) return result;
     const uint64_t mask = getpagesize() - 1;
-    auto reserve = [&](uint64_t size) {
-        if (size > PTRDIFF_MAX - mask) return false;
-        size = (size + mask) & ~mask;
-        auto* p = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) return false;
-        held[result.reservations++] = {p, size};
-        result.reserved += size;
-        return true;
-    };
-    result.rss_before = resident();
-    const auto start = std::chrono::steady_clock::now();
-    result.zero_based = reserve(result.extent);
-    if (!result.zero_based) {
-        for (const auto& [end, region] : regions)
-            if (!reserve(end - region.start)) break;
+    result.spans = regions.size();
+    // Group occupied guest offsets by prospective host page without walking holes.
+    uint64_t current = UINT64_MAX, used = 0;
+    unsigned rights = 0;
+    bool mixed = false, split = false;
+    for (const auto& [end, region] : regions) {
+        for (auto at = region.start; at < end; at += page) {
+            const auto flags = region.permissions[(at - region.start) / page];
+            result.gpu_only_pages += flags == gpu_only;
+            if ((at & ~mask) != current) {
+                current = at & ~mask;
+                ++result.occupied;
+                ++result.partial;
+                used = 0;
+                rights = flags;
+                mixed = split = false;
+            }
+            if (!mixed && flags != rights) {
+                ++result.mixed;
+                mixed = true;
+            }
+            if (!split && used && at == region.start) {
+                ++result.split;
+                split = true;
+            }
+            used += page;
+            if (used == mask + 1) --result.partial;
+        }
     }
-    result.reserve_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - start).count();
-    result.success = result.zero_based || result.reservations == regions.size();
-    result.rss_reserved = resident();
-    for (size_t i = 0; i < result.reservations; ++i) munmap(held[i].first, held[i].second);
+
+    auto run = [&](ArenaProbe::Trial& trial, bool contiguous) {
+        auto reserve = [&](uint64_t size) {
+            if (size > PTRDIFF_MAX - mask) {
+                trial.error = EOVERFLOW;
+                return false;
+            }
+            size = (size + mask) & ~mask;
+            auto* p = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) {
+                trial.error = errno;
+                return false;
+            }
+            held[trial.reservations++] = {p, size};
+            trial.reserved += size;
+            return true;
+        };
+        trial.rss_before = resident();
+        const auto start = std::chrono::steady_clock::now();
+        if (contiguous) {
+            reserve(result.extent);
+        } else {
+            for (const auto& [end, region] : regions)
+                if (!reserve(end - region.start)) break;
+        }
+        trial.reserve_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        trial.rss_reserved = resident();
+        for (size_t i = 0; i < trial.reservations; ++i)
+            trial.released += munmap(held[i].first, held[i].second) == 0;
+    };
+    for (size_t i = 0; i < result.contiguous.size(); ++i) {
+        run(result.contiguous[i], true);
+        run(result.segmented[i], false);
+    }
     return result;
 }
 
 void FexMemory::ArenaProbe::report() const {
-    std::fprintf(stderr, "ARM_ARENA extent=%llu mapped=%llu host_page=%d zero_based=%d success=%d "
-                 "reservations=%llu reserved=%llu reserve_ns=%llu rss_before=%lld rss_reserved=%lld\n",
-                 extent, mapped, getpagesize(), zero_based, success, reservations, reserved, reserve_ns,
-                 rss_before, rss_reserved);
+    auto print = [&](const Trial& t, size_t round, bool contiguous) {
+        std::fprintf(stderr, "ARM_ARENA extent=%llu mapped=%llu host_page=%d zero_based=%d success=%d "
+                     "reservations=%llu reserved=%llu reserve_ns=%llu rss_before=%lld rss_reserved=%lld "
+                     "round=%zu released=%llu error=%d spans=%llu holes=%llu occupied=%llu partial=%llu "
+                     "mixed=%llu split=%llu gpu_only_pages=%llu\n",
+                     extent, mapped, getpagesize(), contiguous,
+                     !t.error && t.reservations && t.released == t.reservations,
+                     t.reservations, t.reserved, t.reserve_ns, t.rss_before, t.rss_reserved,
+                     round, t.released, t.error, spans, extent - mapped, occupied, partial,
+                     mixed, split, gpu_only_pages);
+    };
+    for (size_t i = 0; i < contiguous.size(); ++i) {
+        print(contiguous[i], i, true);
+        print(segmented[i], i, false);
+    }
+}
+
+void FexMemory::ArenaActivity::report(uint64_t sequence) const {
+    std::fprintf(stderr, "ARM_ARENA_ACTIVITY %llu maps=%llu unmaps=%llu rollbacks=%llu "
+                 "protects=%llu fences=%llu releases=%llu watches=%llu write_ranges=%llu read_ranges=%llu\n",
+                 sequence, maps, unmaps, rollbacks, protects, fences, releases, watches,
+                 write_ranges, read_ranges);
 }
 #endif
 
@@ -178,6 +240,9 @@ uint8_t* FexMemory::map_region(uint64_t address, uint64_t size, unsigned elf) {
     if (size > mapping_budget - live_bytes) throw std::runtime_error("fex_mapping_limit");
     auto* bytes = regions.try_emplace(next, address + size, address, size, elf)->second.bytes;
     live_bytes += size;
+#ifdef PS5_ARM_MEMORY_STATS
+    ++arena_activity.maps;
+#endif
     if (elf & 1) bump_text_epoch();
     return bytes;
 }
@@ -194,6 +259,9 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
     data_epoch = code_epoch = next_epoch();
     live_bytes -= size;
     regions.erase(it);
+#ifdef PS5_ARM_MEMORY_STATS
+    ++arena_activity.rollbacks;
+#endif
 }
 
 void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach) {
@@ -243,6 +311,9 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
     }
     regions.erase(first, last);
     regions.merge(fragments);
+#ifdef PS5_ARM_MEMORY_STATS
+    ++arena_activity.unmaps;
+#endif
     live_bytes -= size;
 }
 
@@ -259,6 +330,9 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
         // No negative translations are cached. Mapping disjoint new
         // storage needs no invalidation, but permissions are in the tag.
         if (commit) {
+#ifdef PS5_ARM_MEMORY_STATS
+            ++arena_activity.protects;
+#endif
             tlb.fill({});
             data_epoch = code_epoch = next_epoch();
         }
@@ -296,6 +370,9 @@ bool FexMemory::gpu_page(uint64_t address) const {
 
 void FexMemory::watch_gpu_reads(std::span<const GpuWriteRange> sorted_union) {
     if (sorted_union.empty() && watched_reads.empty()) return;
+#ifdef PS5_ARM_MEMORY_STATS
+    Invalidation timer{invalidation_ns};
+#endif
     uint64_t end = 0;
     for (const auto& r : sorted_union) {
         if (!r.size || r.address < end || r.size > UINT64_MAX - r.address)
@@ -303,6 +380,10 @@ void FexMemory::watch_gpu_reads(std::span<const GpuWriteRange> sorted_union) {
         end = r.address + r.size;
     }
     watched_reads.assign(sorted_union.begin(), sorted_union.end());
+#ifdef PS5_ARM_MEMORY_STATS
+    ++arena_activity.watches;
+    arena_activity.read_ranges += watched_reads.size();
+#endif
     data_epoch = next_epoch();
     for (auto& entry : tlb)
         if (entry.tag && watched_page(entry.tag)) entry = {};
@@ -316,6 +397,10 @@ void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
     // A single cached tag grants access to the entire guest page. Evict
     // even partial overlaps, including an outstanding virtual ticket.
     gpu_ranges.assign(ranges.begin(), ranges.end());
+#ifdef PS5_ARM_MEMORY_STATS
+    ++arena_activity.fences;
+    arena_activity.write_ranges += gpu_ranges.size();
+#endif
     data_epoch = next_epoch();
     for (auto& entry : tlb)
         if (entry.tag && gpu_page(entry.tag)) entry = {};

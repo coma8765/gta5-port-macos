@@ -2405,6 +2405,9 @@ void FexExecutor::frame(uint64_t sequence) {
         }
 #ifdef PS5_ARM_MEMORY_STATS
         if (a.data_offsets && a.arena_probed) {
+            x.memory.arena_activity.report(sequence);
+            // Startup dispatch precedes most service allocations.
+            if (sequence == 1) x.memory.probe_arena().report();
             std::fprintf(stderr, "ARM_CHECK_NS %llu %llu %llu\n", sequence,
                          a.memory_stats.validation_ns, x.memory.invalidation_ns);
         }
