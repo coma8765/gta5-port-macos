@@ -66,6 +66,8 @@ public:
 };
 }
 
+#include "scoped_ordered_indexed_test.hpp"
+
 int main() try {
     for (bool shifted : {false, true}) {
         auto live = observed_fixture();
@@ -607,7 +609,11 @@ int main() try {
             r.bytes.resize(data.size()*4);
             std::memcpy(r.bytes.data(), data.data(), r.bytes.size());
         };
-        add(cx, {0x318, image >> 8});
+        constexpr uint32_t initial_cx = cx + 0x200;
+        add(initial_cx, {0x8e,15,0x8f,15,0x1c5,4,0x318,(image+tile)>>8,0x390,0,
+            0x31b,0,0x31c,0x10008024,0x31d,0,0x31e,0x180028,0x31f,0,0x398,0,
+            0x321,0,0x3a0,0,0x325,(image+2*tile)>>8,0x3a8,0,0x3b0,(127u<<14)|127,0x3b8,0x4dc6c000});
+        add(cx, {0x318,image>>8,0x31c,0x8828,0x31e,0x48,0x325,0,0x3b8,0x4dc00000});
         add(sh, {0x20c, 0x120, 0x20d, 0, 0x213, 0xb98, 0x207, 8, 0x208, 8, 0x209, 1});
         add(constants, {0x3f800000, 0, 0, 0x3f800000});
         auto barrier = [&] {
@@ -619,9 +625,9 @@ int main() try {
         };
         stream = {0xc0017a00,0x10000242,4, 0xc0017900,0x24a,0, 0xc0002f00,1,
                   0xc0012600,0x800000,0, 0xc0001300,6, 0xc0017a00,0x20000243,0x400,
-                  0xc0017600,0xc,17};
+                  0xc0017600,0xc,17, 0xc0039f00,initial_cx,0,0x80000000,17};
         const auto first = stream.size();
-        stream.insert(stream.end(), {0xc0033500,3,0,3,0, 0xc0039f00,cx,0,0x80000000,1});
+        stream.insert(stream.end(), {0xc0033500,3,0,3,0, 0xc0039f00,cx,0,0x80000000,5});
         barrier();
         stream.insert(stream.end(), {0xc0036300,sh,0,0x80000000,6, 0xc00c7600,0x240,
             image>>8,0xc3800000,(127u<<14)|31,0xd0000f2e,0,0,0,0,constants,16<<16,1,0x4dfac});
@@ -654,7 +660,7 @@ int main() try {
         std::vector<IndexedPassBindings> bindings;
         check(scoped_indexed_draws(input,0,0,0,0,0,nullptr,ordered.dispatches,nullptr,&bindings).empty());
         check(bindings.size() == 2 && bindings[0].sh.at(12) == 17 && bindings[1].sh.at(12) == 23 &&
-              !bindings[0].cx.contains(0x318) && bindings[1].cx.at(0x318) == image>>8 &&
+              bindings[0].cx.at(0x318) == (image+tile)>>8 && bindings[1].cx.at(0x318) == image>>8 &&
               bindings[0].index.first == 0 && bindings[1].index.first == 3);
         const auto states = capture_indexed_compute(input,ordered.dispatches,[&](auto pair) {
             check(pair[1] == 0x120);
@@ -666,6 +672,7 @@ int main() try {
                 move(0,16),move(1,17),move(2,18),move(3,19),0xf0200f28,4,0xbf810000};
         });
         engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(stream.data()), stream.size()*4});
+        ordered_indexed_test(*engine,mappings,input,descriptor,ordered,bindings,states.at(0));
         ScopedWriteSet journal(*engine,mappings,input,descriptor);
         std::vector<size_t> trace;
         std::optional<ScopedWriteSet::DenseProducer> producer;
