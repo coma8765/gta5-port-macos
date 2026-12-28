@@ -16,7 +16,8 @@ int main() {
         descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         auto mask = [device newTextureWithDescriptor:descriptor];
         auto scene = [device newTextureWithDescriptor:descriptor];
-        if (!queue || !mask || !scene) return 1;
+        auto scratch = [device newTextureWithDescriptor:descriptor];
+        if (!queue || !mask || !scene || !scratch) return 1;
 
         auto library = [device newLibraryWithSource:@R"metal(
             #include <metal_stdlib>
@@ -33,6 +34,14 @@ int main() {
                 return float4(red[uint(p.x)], 0, 0, 1);
             }
             fragment float4 assemble() { return float4(1, 1.0f/3, 0, 1); }
+            fragment float4 smoothMask(float4 p [[position]], texture2d<float, access::read> tex [[texture(0)]],
+                                       constant int2& step [[buffer(0)]]) {
+                int2 xy = int2(p.xy);
+                int2 limit = int2(tex.get_width(), tex.get_height()) - 1;
+                return 0.5f * tex.read(uint2(xy)) +
+                    0.25f * (tex.read(uint2(clamp(xy - step, int2(0), limit))) +
+                             tex.read(uint2(clamp(xy + step, int2(0), limit))));
+            }
             fragment float4 multiply(float4 p [[position]], texture2d<float, access::read> tex [[texture(0)]]) {
                 return float4(float3(tex.read(uint2(p.xy)).r), 1);
             }
@@ -51,22 +60,26 @@ int main() {
         };
         auto tiles = pipeline(@"tiles", 0x61610504, 15);
         auto assembly = pipeline(@"assemble", 0x21010101, 14);
+        auto full = pipeline(@"assemble", 0x21010101, 15);
+        auto smooth = pipeline(@"smoothMask", 0x21010101, 15);
         auto multiply = pipeline(@"multiply", 0x61010008, 15);
         auto other = pipeline(@"other", 0x61010008, 15);
-        if (!tiles || !assembly || !multiply || !other) return 3;
+        if (!tiles || !assembly || !full || !smooth || !multiply || !other) return 3;
 
         using Pixel = std::array<uint8_t, 4>;
         constexpr Pixel dark{0, 0, 0, 255}, dim{12, 30, 58, 255}, lit{36, 90, 174, 255};
         for (NSUInteger count : {3u, 6u}) {
             // Even a transparent clear can carry a nonzero red value.
-            enum class Producer { clear_zero, clear_one, partial };
-            for (auto producer : {Producer::clear_zero, Producer::clear_one, Producer::partial}) {
+            enum class Producer { clear_zero, clear_one, opaque_black, full_write, partial };
+            for (auto producer : {Producer::clear_zero, Producer::clear_one, Producer::opaque_black,
+                                  Producer::full_write, Producer::partial}) {
                 auto commands = [queue commandBuffer];
                 auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 auto color = pass.colorAttachments[0];
                 color.texture = mask;
                 color.loadAction = MTLLoadActionClear;
-                color.clearColor = MTLClearColorMake(producer == Producer::clear_one ? 1 : 0, 0, 0, 0);
+                color.clearColor = MTLClearColorMake(producer == Producer::clear_one, 0, 0,
+                                                     producer == Producer::opaque_black);
                 color.storeAction = MTLStoreActionStore;
                 auto writer = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!writer) return 4;
@@ -78,9 +91,27 @@ int main() {
                     [writer drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start vertexCount:count];
                     [writer setScissorRect:MTLScissorRect{0, 0, 4, 1}];
                 }
-                [writer setRenderPipelineState:assembly];
+                [writer setRenderPipelineState:(producer == Producer::full_write ? full : assembly)];
                 [writer drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start vertexCount:count];
                 [writer endEncoding];
+
+                // The same constant red export is either masked or stored. A
+                // separable filter must preserve either uniform channel value.
+                if (producer != Producer::partial) {
+                    for (bool vertical : {false, true}) {
+                        color.texture = vertical ? mask : scratch;
+                        color.loadAction = MTLLoadActionDontCare;
+                        auto filter = [commands renderCommandEncoderWithDescriptor:pass];
+                        if (!filter) return 9;
+                        const int step[2] = {!vertical, vertical};
+                        [filter setFragmentBytes:step length:sizeof(step) atIndex:0];
+                        [filter setFragmentTexture:(vertical ? scratch : mask) atIndex:0];
+                        [filter setRenderPipelineState:smooth];
+                        [filter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start vertexCount:count];
+                        [filter endEncoding];
+                    }
+                    color.loadAction = MTLLoadActionClear;
+                }
 
                 // The same blend and geometry can also consume an unrelated channel.
                 for (bool green : {false, true}) {
@@ -102,7 +133,8 @@ int main() {
                           fromRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0];
                     const auto expected = green ? std::array{dim, dim, dim, dim} :
                         producer == Producer::partial ? std::array{dark, dim, lit, dark} :
-                        producer == Producer::clear_one ? std::array{lit, lit, lit, lit} :
+                        (producer == Producer::clear_one || producer == Producer::full_write) ?
+                            std::array{lit, lit, lit, lit} :
                         std::array{dark, dark, dark, dark};
                     if (actual != expected) return green ? 8 : 7;
                 }
