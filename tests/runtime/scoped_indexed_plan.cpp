@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "scoped_chain_draw.hpp"
 #include "ordered_color.hpp"
+#include "scoped_indexed.hpp"
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -593,6 +594,115 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    // Independent draws bracket a full linear clear. Observe the private
+    // result at the second draw without supplying a production renderer.
+    {
+        auto input = capture;
+        auto& stream = input.commands.words;
+        constexpr uint32_t constants = base + 0x5000, cx = base + 0x5100, sh = base + 0x5200;
+        input.commands.address = base + 0x4000;
+        auto add = [&](uint32_t address, std::vector<uint32_t> data) {
+            auto& r = input.resources.emplace_back();
+            r.address = address;
+            r.bytes.resize(data.size()*4);
+            std::memcpy(r.bytes.data(), data.data(), r.bytes.size());
+        };
+        add(cx, {0x318, image >> 8});
+        add(sh, {0x20c, 0x120, 0x20d, 0, 0x213, 0xb98, 0x207, 8, 0x208, 8, 0x209, 1});
+        add(constants, {0x3f800000, 0, 0, 0x3f800000});
+        auto barrier = [&] {
+            stream.insert(stream.end(), {0xc0004600, 0x407, 0xc0004600, 0x410,
+                                         0xc0004600, 0x2e, 0xc0004600, 0x2c});
+            const auto start = stream.size();
+            stream.insert(stream.end(), w.begin()+nop, w.begin()+nop+47);
+            for (auto j : {14,20,28,31}) stream[start+j] = input.commands.address + 4*(start+1);
+        };
+        stream = {0xc0017a00,0x10000242,4, 0xc0017900,0x24a,0, 0xc0002f00,1,
+                  0xc0012600,0x800000,0, 0xc0001300,6, 0xc0017a00,0x20000243,0x400,
+                  0xc0017600,0xc,17};
+        const auto first = stream.size();
+        stream.insert(stream.end(), {0xc0033500,3,0,3,0, 0xc0039f00,cx,0,0x80000000,1});
+        barrier();
+        stream.insert(stream.end(), {0xc0036300,sh,0,0x80000000,6, 0xc00c7600,0x240,
+            image>>8,0xc3800000,(127u<<14)|31,0xd0000f2e,0,0,0,0,constants,16<<16,1,0x4dfac});
+        const auto grid = stream.size();
+        stream.insert(stream.end(), {0xc0031500,16,16,1,0x41, 0xc0004600,0x407,
+                                     0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+        barrier();
+        stream.insert(stream.end(), {0xc0017600,0xc,23});
+        const auto second = stream.size();
+        stream.insert(stream.end(), {0xc0033500,3,3,3,0});
+        barrier();
+        stream.insert(stream.end(), {0xc0064900,0x528,0x40000000,label,0,31,0,0});
+        check(scoped_feedback_offsets(input) == std::pair<size_t,size_t>{0,0});
+        const auto ordered = plan_scoped_indexed(input);
+        check(!ordered.handle && !ordered.sync.interrupt && !ordered.offscreen_draw &&
+              ordered.draws == std::vector<size_t>{first,second} &&
+              ordered.dispatches == std::vector<size_t>{grid} &&
+              ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
+        for (auto at : {first+9, first+11, grid+1, second+6}) {
+            auto invalid = input;
+            invalid.commands.words[at] = 0;
+            reject(invalid);
+        }
+        auto invalid = input;
+        invalid.commands.words.resize(stream.size()-8);
+        reject(invalid);
+        invalid = input;
+        invalid.commands.words.insert(invalid.commands.words.end(), {0xc0021018,4,1,0});
+        reject(invalid);
+        std::vector<IndexedPassBindings> bindings;
+        check(scoped_indexed_draws(input,0,0,0,0,0,nullptr,ordered.dispatches,nullptr,&bindings).empty());
+        check(bindings.size() == 2 && bindings[0].sh.at(12) == 17 && bindings[1].sh.at(12) == 23 &&
+              !bindings[0].cx.contains(0x318) && bindings[1].cx.at(0x318) == image>>8 &&
+              bindings[0].index.first == 0 && bindings[1].index.first == 3);
+        const auto states = capture_indexed_compute(input,ordered.dispatches,[&](auto pair) {
+            check(pair[1] == 0x120);
+            // Assemble a scalar float4 broadcast and 8x8 image store.
+            auto move = [](uint32_t dst, uint32_t src) { return 0x7e000200u | (dst << 17) | src; };
+            return std::array<uint32_t,scoped_extra_words>{
+                0xd7460004,12|(131<<9)|(256<<18),0xf4280404,125u<<25,
+                0xd7460005,13|(131<<9)|(257<<18),move(6,14),0xbf8cc07f,
+                move(0,16),move(1,17),move(2,18),move(3,19),0xf0200f28,4,0xbf810000};
+        });
+        engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(stream.data()), stream.size()*4});
+        ScopedWriteSet journal(*engine,mappings,input,descriptor);
+        std::vector<size_t> trace;
+        auto tick = [] { return 0ull; };
+        stage_indexed_passes(ordered,journal,tick,[&](size_t at) {
+            trace.push_back(at);
+            stage_scoped_compute(input,states.at(0),journal);
+        },bindings,[&](const auto& pass, size_t ordinal) {
+            check(ordinal == (pass.draw == first ? 0u : 1u));
+            trace.push_back(pass.draw);
+            if (pass.draw == second) {
+                std::vector<uint8_t> data(tile);
+                journal.read_ordered_image(image,data);
+                for (size_t i = 0; i < tile; i += 4)
+                    check(!data[i] && !data[i+1] && data[i+2] == 255 && data[i+3] == 255);
+                engine->read(image,data);
+                check(std::ranges::all_of(data,[](auto v) { return !v; }));
+            }
+        });
+        check(trace == std::vector<size_t>{first,grid,second} && snapshot() == expected);
+        std::swap(bindings.front(), bindings.back());
+        ScopedWriteSet mismatched(*engine,mappings,input,descriptor);
+        fails("mismatched_indexed_pass", [&] {
+            stage_indexed_passes(ordered,mismatched,tick,[](size_t) { check(false); },bindings,
+                                 [](const auto&, size_t) { check(false); });
+        });
+        check(!mismatched.size());
+        std::swap(bindings.front(), bindings.back());
+        ScopedWriteSet refused(*engine,mappings,input,descriptor);
+        try {
+            stage_indexed_passes(ordered,refused,tick,[](size_t){ check(false); },bindings,
+                [&](const auto& pass, size_t){ reject_unbound_indexed_pass(input,pass); });
+            check(false);
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "unsupported_indexed_offscreen_draw" &&
+                  e.offset == first && e.operation == stream[first] && !refused.size());
+        }
+    }
     // A consumer must see the latest complete version, even when neither
     // producer has reached guest memory. Offset 65536 begins tile two.
     {

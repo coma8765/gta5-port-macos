@@ -20,7 +20,7 @@ struct ScopedIndexedPlan {
     uint64_t argument{};
     size_t offscreen_draw{}, offscreen_dispatch{};
     std::vector<size_t> dispatches; // DISPATCH_DIRECT offsets before the rendering wait
-    std::vector<size_t> draws; // Display draw header offsets in dwords
+    std::vector<size_t> draws; // Display draws or independent offscreen draws, never both
     std::vector<SyncStep> effects;
     ScopedSyncResult sync;
 };
@@ -61,6 +61,17 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         const auto address = t[1] | (uint64_t(t[2]) << 32);
         require(address && !(address % 4) && t[3] == 0x80000000 && t[4] && t[4] <= 0x3fff &&
                 address <= (uint64_t{1} << 48) - 8ull * t[4], relative);
+    };
+    // Verify the complete graphics barrier envelope. The sync decoder still
+    // checks and journals every event, scratch operation and acquire in order.
+    auto barrier = [&](size_t relative) {
+        const auto rest = words.subspan(at + relative);
+        size_t j = 0;
+        for (auto event : {0x407u, 0x410u, 0x2eu, 0x2cu}) {
+            require(rest.size() >= j + 2 && rest[j] == 0xc0004600 && rest[j + 1] == event, relative + j);
+            j += 2;
+        }
+        require(rest.size() >= 55 && rest[j] == 0xc0081000, relative + j);
     };
     const auto start = empty_context_prefix(words);
     for (at = start; at < words.size();) {
@@ -115,7 +126,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         switch (p[0]) {
         case 0xc0021018:
-            require(!plan.handle && p[1] && p[2] < gpu::video_slot_count && !p[3]);
+            require(!plan.handle && plan.draws.empty() && p[1] && p[2] < gpu::video_slot_count && !p[3]);
             plan.handle = p[1];
             plan.index = p[2];
             break;
@@ -187,20 +198,24 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 break;
             }
             require(at && !plan.offscreen_draw);
-            // A fresh SH table and 14 compute words precede the full barrier
-            // and one 2D copy. The executor proves the exact grid and ownership.
             const auto q = p.subspan(n);
+            if (!q.empty() && (q.front() == 0xc0039f00 || q.front() == 0xc0004600)) {
+                // An independent pass ends at a full barrier, optionally
+                // after restoring context. No image copy is implied. Keep
+                // subsequent grids in the ordinary dispatch sequence.
+                const bool restore = q.front() == 0xc0039f00;
+                if (restore) table(n, 0xc0039f00);
+                barrier(n + (restore ? 5 : 0));
+                require(plan.draws.size() < gpu::max_submission_resources);
+                plan.draws.push_back(at);
+                break;
+            }
+            // The paired feedback pass has distinct ownership rules.
+            require(plan.draws.empty());
             table(n, 0xc0036300);
             require(q.size() >= 21 && q[5] == 0xc00e7600 && q[6] == 0x240, n + 5);
-            const auto barrier = q.subspan(21);
-            size_t j = 0;
-            for (auto event : {0x407u, 0x410u, 0x2eu, 0x2cu}) {
-                require(barrier.size() >= j + 2 && barrier[j] == 0xc0004600 && barrier[j + 1] == event,
-                        n + 21 + j);
-                j += 2;
-            }
-            require(barrier.size() >= 55 && barrier[j] == 0xc0081000, n + 21 + j);
-            require(barrier.size() >= 60, n + 21 + 55);
+            barrier(n + 21);
+            require(q.size() >= 21 + 55 + 5, n + 21 + 55);
             plan.offscreen_draw = at;
             at += n + 21; // Leave all sync effects to the shared decoder.
             plan.offscreen_dispatch = at + 55;
@@ -226,7 +241,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             continue;
         }
         case 0xc0022000: {
-            require(!plan.draws.empty() && p.size() >= 12);
+            require(plan.handle && !plan.draws.empty() && p.size() >= 12);
             const auto jump = decode("invalid_scoped_jump", [&] { return scoped_predicated_jump(p.first(12)); });
             predicate = jump.predicate;
             if (!preliminary) {
@@ -239,7 +254,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             continue;
         }
         case 0xc004105c:
-            require(!plan.draws.empty() && p[1] == plan.handle && p[2] == plan.index && p[3] == 1);
+            require(plan.handle && !plan.draws.empty() && p[1] == plan.handle && p[2] == plan.index && p[3] == 1);
             plan.argument = p[4] | (uint64_t(p[5]) << 32);
             flipped = true;
             break;
@@ -251,7 +266,12 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         throw gpu::Error{"unsupported_scoped_indexed_submission",
                          std::max(plan.offscreen_draw, plan.dispatches.front())};
     if (plan.handle) require(flipped && plan.sync.interrupt);
-    else require(plan.offscreen_draw || !plan.dispatches.empty());
+    else if (!plan.draws.empty()) {
+        require(!plan.effects.empty());
+        const auto& last = plan.effects.back();
+        require(last.kind == SyncStep::release && last.address && !last.timestamp &&
+                last.mask == UINT64_MAX && last.offset + last.length == words.size());
+    } else require(plan.offscreen_draw || !plan.dispatches.empty());
     if (predicate)
         for (const auto& step : plan.effects)
             if (step.kind == SyncStep::release && step.address == predicate)

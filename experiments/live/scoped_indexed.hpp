@@ -1,7 +1,7 @@
 #pragma once
 #include "scoped_indexed_shader.hpp"
 #include "ordered_color.hpp"
-#include "scoped_indexed_draw.hpp"
+#include "scoped_indexed_passes.hpp"
 #include "scoped_indexed_work.hpp"
 #include "scoped_feedback.hpp"
 #include "scoped_graphics.hpp"
@@ -55,9 +55,12 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     OffscreenBindings pass{};
     pass.draw = plan.offscreen_draw;
     pass.dispatch = plan.offscreen_dispatch;
+    std::vector<IndexedPassBindings> passes;
+    const bool independent = !plan.handle && !plan.draws.empty();
     const auto draws = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
-        &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr);
-    if ((plan.handle && draws.empty()) || draws.size() != plan.draws.size())
+        &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr,
+        independent ? &passes : nullptr);
+    if ((plan.handle && draws.empty()) || draws.size() + passes.size() != plan.draws.size())
         throw std::runtime_error("incomplete_indexed_draws");
     IndexedShaderLibrary programs;
     const auto mask = draws.empty() ? 0 : draws.front().mask_address;
@@ -92,7 +95,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         (void)pending.update(reg, std::span(&value, 1));
     ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
     FeedbackCopy feedback{};
-    const auto linear = stage_ordered_color(plan, journal, surface, clock_ticks, [&](size_t offset) {
+    auto execute = [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {
             if (audit) ++audit->feedback_dispatches;
             feedback = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass, journal, owned, audit);
@@ -107,9 +110,17 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         } else {
             work.stage(engine, mappings, capture, journal, offset);
         }
-    }, [&](auto original) {
-        return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
-    }, audit);
+    };
+    std::vector<uint8_t> linear;
+    if (independent) {
+        stage_indexed_passes(plan, journal, clock_ticks, execute, passes, [&](const IndexedPassBindings& draw, size_t) {
+            reject_unbound_indexed_pass(capture, draw);
+        });
+    } else {
+        linear = stage_ordered_color(plan, journal, surface, clock_ticks, execute, [&](auto original) {
+            return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
+        }, audit);
+    }
     if (work.next != work.launches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");
     const auto ticks = plan.handle ? counter() : 0;
