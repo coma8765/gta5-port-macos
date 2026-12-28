@@ -891,6 +891,7 @@ private:
             }
         case 2:
             switch (opcode) {
+            case 0xf5: return (op[2] & 0x83) == 0x80 && op[4] >= 0xc0; // BZHI r64
             case 0x28: return (op[2] & 3) == 1; // VPMULDQ
             case 0x2c: case 0x2d: case 0x2e: case 0x2f: // VMASKMOVPS/PD
             case 0x8c: case 0x8e: return (op[2] & 3) == 1; // VPMASKMOVD/Q
