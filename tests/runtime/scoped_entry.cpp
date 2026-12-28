@@ -35,6 +35,15 @@ void deadline_options() {
     parse({"--shader-library", "cache", "--shader-library", "other"}, 0);
     parse({flag, "1", "--unicorn"}, 1);
     parse({"--experimental-fexcore", "--large-mappings", flag, "1800"}, 1800);
+    constexpr auto menu = "--menu-probe-flips";
+    parse({menu, "1,2,3"}, 360);
+    parse({flag, "5400", menu, "1,2,3"}, 5400);
+    parse({menu, "1,2,3", flag, "1801"}, 1801);
+    parse({menu, "1,2,3", flag, "5401"}, 0);
+    parse({flag, "5400"}, 0);
+    parse({flag, "1801", "--stop-after-first-submission"}, 0);
+    parse({menu, "1,2,3", flag, "0"}, 0);
+    parse({flag, "1", menu, "1,2,3", flag, "5400"}, 0);
     parse({flag, "360", flag, "5"}, 0);
     parse({flag}, 0);
     for (const char* bad : {"", "0", "01", "1801", "-3", "+3", " 3", "3 ", "3s", "1.5",

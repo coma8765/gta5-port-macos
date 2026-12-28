@@ -48,6 +48,13 @@ python3 -B tools/session_matrix.py --build "$BUILD" --shader-library "$LIB" --ou
   --pathless "$TP" --pathless-reference "$TP_REVIEWED" --pathless-flips "$TP_FLIPS"
 ```
 
+The matrix allows 1,800 seconds per session by default. Use
+`--session-seconds 5400` for longer menu probes. The matrix accepts 1 to
+5,400 seconds and gives each subprocess an additional 120 seconds for
+startup and reporting. Direct launches retain the 360-second default.
+Only an explicit `--menu-probe-flips` raises the `--scoped-seconds` ceiling
+from 1,800 to 5,400 seconds. Dispatch limits and cancellation still apply.
+
 For an extended shader library, add `--shader-exporter "$EXPORTER"` with
 the [trusted local exporter](live-window.md). All six sessions use the same
 exporter. Each gets a fresh `shader-requests` path inside its private output
