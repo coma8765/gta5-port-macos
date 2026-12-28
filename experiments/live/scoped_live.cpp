@@ -878,10 +878,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     std::vector<ScopedDispatchState> states;
                     capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned, &states);
                     ScopedWriteSet journal(engine, mappings, capture, descriptor);
+                    auto next_raster = indexed_queue.pending_initial(capture, journal);
                     const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
                     video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
                     const auto ticks = flip_ticks();
-                    video.complete_graphics(completions, pending_flip, ticks, [&] { journal.commit(); });
+                    video.complete_graphics(completions, pending_flip, ticks, [&] {
+                        journal.commit();
+                        indexed_queue.publish(std::move(next_raster));
+                    });
                     surface_flip(pending_flip, ticks);
                     result = pending_flip.sync;
                     break;
@@ -889,7 +893,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 // A chain can replace the parent capture. Automatic replay
                 // reduces its own stream and does not prove terminal CX.
-                if (!compute && work != Work::indexed)
+                if (!compute && work != Work::indexed && work != Work::initial)
                     indexed_queue.retired_other(capture,work != Work::chain && work != Work::automatic);
                 if (result.blank_flip) {
                     const auto ticks = counter.read();

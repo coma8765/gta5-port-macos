@@ -1,6 +1,9 @@
 #include "scoped_indexed_raster_queue.hpp"
 #include "scoped_indexed_raster.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_indexed_live.hpp"
+#include "scoped_queue.hpp"
+#include "queue_completion.hpp"
 
 #include <array>
 #include <bit>
@@ -147,6 +150,83 @@ void initial_graphics() {
     resource(untaken,predicate).assign(8,0);
     exercise(untaken,0);
     exercise(untaken,predicate);
+
+    // The fresh executor can prove the taken call. A generic post-retire
+    // observation of this same parent would invalidate its successor.
+    check(scoped_queue_work(capture,true) == ScopedQueueWork::initial);
+    check(scoped_queue_work(capture,false) != ScopedQueueWork::initial);
+    const auto third = submission(3,{0xc0004600,0x407});
+    const auto probe = submission(1,{0xc0004600,0x407});
+    for (std::string_view mode : {"commit","stale","disabled","resume","unproved","stage_error"}) {
+        auto input = capture;
+        // An untracked CX offset is legal for the ordinary executor but
+        // cannot be used as evidence by the stricter history observer.
+        if (mode=="unproved") {
+            const W reg = 0x400;
+            std::memcpy(resource(input,after).data(),&reg,sizeof(reg));
+        }
+        for (const auto& r : input.resources) engine->write(r.address,r.bytes);
+        store(label,UINT64_MAX);
+        store(output,UINT64_MAX);
+        IndexedLiveQueue live(mode=="disabled" ? std::nullopt : std::optional{IndexedCompilerTools{}},
+                              mode=="resume",{});
+        ScopedWriteSet journal(*engine,mappings,input,descriptor);
+        auto candidate = live.pending_initial(input,journal);
+        QueueCompletion completions(3);
+        bool flipped = false;
+        try {
+            auto states = std::span(dispatches);
+            if (mode=="stage_error") states = states.first(0);
+            auto frame = stage_scoped_graphics(input,units,states,journal,[] { return uint64_t{}; });
+            if (mode=="stale") store(predicate,uint64_t{0});
+            auto ticket = completions.reserve(frame.index);
+            completions.publish(ticket,[&] {
+                journal.commit();
+                live.publish(std::move(candidate));
+            },[&](W index) { check(index==2); flipped=true; });
+        } catch (const std::runtime_error& error) {
+            const auto reason = std::string_view(error.what());
+            check((mode=="stale" && reason=="stale_scoped_commands") ||
+                  (mode=="stage_error" && reason=="unsupported_scoped_graphics_state"));
+            check(!flipped && load(label)==UINT64_MAX && load(output)==UINT64_MAX);
+            check(completions.reserve(2).slot_ticket==1);
+            const auto prior = live.pending(probe,true);
+            check(prior.inherited(next)==initial);
+            continue;
+        }
+        check(flipped && load(label)==77 && load(output)==0x2a0000002aull);
+        check(completions.reserve(2).slot_ticket==2);
+        if (mode=="commit") {
+            const auto following = live.pending(next,true);
+            check(following.inherited(third)==expected);
+            reject("unverified_indexed_raster_queue",[&] { (void)live.pending(probe,true); });
+        } else if (mode!="disabled") {
+            check(mode=="resume" || mode=="unproved");
+            reject("unverified_indexed_raster_queue",[&] { (void)live.pending(next,true); });
+        }
+    }
+
+    // A valid decoded table outside the queue's mapped ownership fails
+    // while pinning. That journal error cannot become optional history.
+    {
+        auto unowned = capture;
+        constexpr W outside = 0x900000;
+        auto& root = unowned.commands.words;
+        auto at = std::ranges::find(root,after);
+        check(at!=root.end());
+        *at=outside;
+        auto table = std::ranges::find(unowned.resources,after,&gpu::Resource::address);
+        check(table!=unowned.resources.end());
+        table->address=outside;
+        IndexedLiveQueue live(IndexedCompilerTools{},false,{});
+        ScopedWriteSet journal(*engine,mappings,unowned,descriptor);
+        try {
+            (void)live.pending_initial(unowned,journal);
+            check(false);
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what())=="invalid_scoped_image_input");
+        }
+    }
 
     auto invalid = [&](auto change, int line = __builtin_LINE()) {
         auto bad = capture;
