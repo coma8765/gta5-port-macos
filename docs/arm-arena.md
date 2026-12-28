@@ -318,19 +318,178 @@ entry function including recovery code.
 | Variant | Instruction bytes | SP-relative instructions | Call sites |
 | --- | ---: | ---: | ---: |
 | Checked control | 1,488 | 8 | 4 |
-| Compiler-managed base | 1,472 | 7 | 4 |
-| X28 at use | 1,496 | 7 | 4 |
+| Compiler-managed base | 1,864 | 7 | 4 |
+| X28 at use | 1,516 | 9 | 4 |
 
-Both immediate-access variants call the same read helper at two sites
-even on success. Their other two calls are fallback refills. Counting
-the out-of-line helper once adds 244 bytes to the compiler-managed
-entry and 264 bytes to the X28 entry. The latter helper also saves and
-restores X28. Keep the compiler-managed base. The payload uses native
-LDR, LDRB and STRB instructions without changes to the mappings.
-These counts include stack traffic beyond spills and cannot predict
-gameplay speedup.
+The compiler-managed entry inlines both dynamic reads. Its four calls
+are fallback refills. The admitted path uses native LDR, LDRB and
+STRB instructions and makes no mapping changes. Constraining X28
+moves the two reads into an out-of-line `Machine::read` helper called
+even on success. That helper saves and restores X28 and adds 328 bytes,
+bringing the X28 total to 1,844 bytes. Keep the compiler-managed base
+to avoid those calls. The SP-relative counts include stack traffic
+beyond spills and cannot predict gameplay speedup.
 
 Release and UBSan arena tests covered the rounded claim, private-page
 bounds, neighboring storage, protection changes, overlapping watches
 and fences, failed detach, remapping under a retained lease and rollback.
 Release tests for the generated owner and access counters also passed.
+
+### Replay and coverage
+
+The aligned allocation variant admitted 121,861,645 of 238,402,382
+immediate attempts. A failed grant transferred to the original path.
+There were 116,540,737 refusals, including checked failures. The original
+2,142 checked denials stayed unchanged. Direct hits rose to 2,039,479,036
+of 2,156,787,680 completed payloads (94.56%). Each immediate attempt
+still performs one domain, width and rights check. Counting the outer
+queries once gives 445,023,816 validations, unchanged. Mean instrumented
+invalidation took 9.59 µs per return.
+
+| Class | Direct payloads | Attempts |
+| --- | ---: | ---: |
+| Changing | 8,385,649 | 14,787,211 |
+| First | 144,353 | 192,587 |
+| Fixed | 8,458,600 | 11,703,158 |
+| Indexed | 14,032,748 | 28,813,771 |
+| Literal | 58,072,305 | 69,953,916 |
+| Object | 10,143,443 | 12,321,145 |
+| Other | 39,865 | 79,730 |
+| Replacing | 21,427,078 | 99,393,260 |
+| Stack | 1,157,604 | 1,157,604 |
+
+Only 6,444,798 of the 45,300,869 replacing loads in the hottest graph
+used the arena. The literal row measures uncached diagnostics. Existing
+graph page reads remain enabled in the timing runs. Neither conversion
+rate nor timing savings can be inferred for those cached reads.
+
+Two independent owner PC profiles matched the reference frames, work,
+terminal state, files and digests. Use the [inventory](arm-inventory.md)
+classification with the isolated arena helper also counted as a check.
+
+| Seed | Samples | Accepted pairs | Check share | Owner gap |
+| --- | ---: | ---: | ---: | ---: |
+| 7193 | 87,445 | 37,323 | 14.50% | 38.00% |
+| 8219 | 99,477 | 41,951 | 15.39% | 26.75% |
+
+Neither met the 2% diagnostic goal. Mixed bodies, gaps and unmeasured
+worker costs leave the active-thread upper bound unresolved.
+
+### Follow-up experiments
+
+The original low-domain allocator declined an entire range for a partial
+last host page. Claiming rounded storage and granting only complete pages
+added two allocations without widening guest bounds. This lifted direct
+hits to 2,090,973,444 (96.95%) and covered all 28,813,771 indexed
+accesses. Separately admitting 16 displaced allocations or short aligned
+allocations did not add any further direct hits. Drop the extra geometry
+and tag logic. Three launches whose source metadata changed were
+discarded and repeated using a private file verified against the pinned
+SHA-256. No integrity check was disabled.
+
+Of the remaining successful replacing loads, 64,636,197 used one
+unaligned read-only guest page and 9,282 crossed a host page boundary.
+None of these successful fallback loads were attributable to GPU fences.
+
+### Bounded read-only segment
+
+Keep at most one live grant for an entire private read-only guest page
+and compare its page number on a read miss. This variant reached
+2,156,006,802 direct completions among 2,156,787,680 observed payloads
+(99.964%). The 238,402,382 immediate attempts included 238,389,411
+direct payloads and 12,971 refusals. Of the refusals 2,142 transferred
+to checked recovery without an immediate payload. The read-only segment
+and arena covered 99,383,740 of 99,393,022 successful replacing loads
+and 45,296,585 of 45,300,869 in the hottest graph. Mean instrumented
+invalidation was 9.43 µs per return.
+
+All 23 graph, memory, thread, service and GPU tests passed twice.
+Independent sampling replays matched the same identities, work and
+137 digests. Identifiable helpers accounted for 14.83% of sampled
+generated weight with seed 7193 and 14.56% with seed 8219. Owner gaps
+were 5.82% and 11.02% respectively. This misses the diagnostic target
+even before attributing ambiguous operations or measuring worker costs.
+
+### Timing decision
+
+The original read-only grant regressed both orders. The final trial
+checked the one-page range before indexing the page table, inlined the
+generic immediate read entry and trained the shared binary on equal
+weights of both settings. This comparison cannot isolate the individual
+effects of profile feedback and inlining. Both training launches used
+1813–1820 and verified 1,820 returns. The independent memory inventory
+still gave 99.964% coverage, with 8.07 µs mean instrumented invalidation.
+The final two sampling runs without PGO gave helper shares of
+15.25% and 15.33%, owner gaps of 1.31% and 2.49%, and 41,525 and 41,489
+eligible pairs. These samples leave mixed code and scheduling
+uncertainty unresolved for the active-thread bound.
+
+All 23 compatibility tests passed twice. Both signed Release replays
+matched the checked outputs, service and logical work, and 137 digests.
+Release diagnostic compilation was 6.32 ms initially and at most
+0.153 ms later. No sampled trial justifies default enablement.
+
+
+### Comparison protocol
+
+Use the combined ARM runtime, service resume, scratch storage and lag one
+from the [inventory](arm-inventory.md). Keep the control optimized.
+Train Clang on the earlier 1813–1820 window with the candidate switch
+unset except for the equal-weight trial and verify all 1,820 training returns. Use one signed Release binary
+with graph fixed pages for both modes. A leaves the switch unset. B sets
+`PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1`. Compare fresh A/B/B/A processes in
+an exclusive host session. Include all returns 1822–1940 and both final
+waits. The CPU upper bound includes unclassified execution costs.
+Adjusted host deducts only verified blocked GPU execution. Times are in
+milliseconds. Counts are out of 119 per run.
+
+Separate statistics and Release digest replays matched 1,940 identities,
+15 outputs, 137 available digests, guest work, service and scheduling
+counts, terminal state and final drain. The [same reconciliation](arm-inventory.md)
+accounts for compiled scalar calls. Neither diagnostic run enters the
+timing table.
+
+#### Short aligned allocations
+
+| Run | CPU mean | p50 | p95 | Max | Host mean | p50 | p95 | Max | CPU ≤10 | Host ≤16 | Both |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 | 17.243 | 16.142 | 22.771 | 34.741 | 27.406 | 25.696 | 36.171 | 58.628 | 0 | 0 | 0 |
+| B1 | 18.354 | 17.269 | 27.532 | 31.831 | 28.163 | 26.389 | 41.924 | 47.268 | 0 | 0 | 0 |
+| B2 | 17.107 | 17.072 | 17.698 | 18.598 | 25.883 | 25.764 | 26.990 | 30.055 | 0 | 0 | 0 |
+| A2 | 16.682 | 16.404 | 18.817 | 20.646 | 26.420 | 25.985 | 30.020 | 32.123 | 0 | 0 | 0 |
+
+B minus A in the forward and reverse pairs respectively gave
+CPU changes of +1.111 and +0.425 ms and adjusted host changes
+of +0.758 and -0.537 ms.
+
+#### Read-only segment
+
+| Run | CPU mean | p50 | p95 | Max | Host mean | p50 | p95 | Max | CPU ≤10 | Host ≤16 | Both |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 | 15.160 | 15.033 | 15.809 | 21.255 | 23.833 | 23.525 | 26.122 | 33.293 | 0 | 0 | 0 |
+| B1 | 16.496 | 16.320 | 16.756 | 33.037 | 25.279 | 25.009 | 26.098 | 45.994 | 0 | 0 | 0 |
+| B2 | 16.442 | 16.326 | 16.788 | 26.397 | 25.188 | 25.039 | 25.782 | 35.063 | 0 | 0 | 0 |
+| A2 | 14.982 | 14.943 | 15.594 | 16.188 | 23.517 | 23.372 | 24.767 | 27.449 | 0 | 0 | 0 |
+
+B minus A in the forward and reverse pairs respectively gave
+CPU changes of +1.336 and +1.460 ms and adjusted host changes
+of +1.447 and +1.671 ms.
+
+#### Read-only segment with balanced training
+
+| Run | CPU mean | p50 | p95 | Max | Host mean | p50 | p95 | Max | CPU ≤10 | Host ≤16 | Both |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 | 16.188 | 15.841 | 19.425 | 25.189 | 25.588 | 25.040 | 30.843 | 37.372 | 0 | 0 | 0 |
+| B1 | 16.011 | 14.942 | 25.167 | 34.195 | 25.475 | 23.730 | 34.845 | 61.237 | 0 | 0 | 0 |
+| B2 | 15.280 | 14.991 | 16.796 | 22.330 | 24.485 | 23.937 | 27.603 | 34.024 | 0 | 0 | 0 |
+| A2 | 15.713 | 15.146 | 17.743 | 39.225 | 24.776 | 23.764 | 30.470 | 58.004 | 0 | 0 | 0 |
+
+B minus A in the forward and reverse pairs respectively gave
+CPU changes of -0.176 and -0.432 ms and adjusted host changes
+of -0.113 and -0.291 ms.
+
+Keep the final candidate for integration only. CPU and adjusted host
+means improved in both orders, although the first treatment run had
+a worse CPU p95 and maximum. No return in the final pairs met both
+deadlines. These isolated trials precede the combined replay with the
+newer ARM dispatcher and ordinary fixed reads.
