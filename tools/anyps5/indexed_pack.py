@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import tempfile
@@ -87,19 +88,28 @@ def build_pair(args, snapshot, pair, identity):
     command = [args.first_draw, "--indexed-pair", snapshot, str(identity["ordinal"]), pair]
     subprocess.run(command, check=True, env=dict(os.environ, ANYPS5_NO_SHADER_CACHE="1"))
     require(pair.is_dir() and not pair.is_symlink(), "invalid_pair_directory")
+    manifest = {}
+
+    def artifact(path):
+        require(not path.is_symlink() and path.is_file(), "invalid_indexed_artifact")
+        data = path.read_bytes()
+        require(data, "invalid_indexed_artifact")
+        manifest[path.name] = sha(data)
+        return data
+
     vertex_draw = None
     for stage in STAGES:
         spv = pair / (stage + ".spv")
-        module = json.loads(spv.with_suffix(".json").read_bytes())
-        check_module(module, stage, identity, args.sha256, spv.read_bytes())
+        module = json.loads(artifact(spv.with_suffix(".json")))
+        check_module(module, stage, identity, args.sha256, artifact(spv))
         if stage == "fragment":
             require(module["draw"] == vertex_draw, "indexed_pair_mismatch")
         metal, abi = spv.with_suffix(".metal"), spv.with_suffix(".abi.json")
         run(args.spirv_val, "--target-env", "vulkan1.1", spv)
         run(args.translate_stage, spv, stage, metal, abi, "--inline-precise", "--scalar-regions")
         require(sha(spv.read_bytes()) == module["spirv_sha256"], "indexed_spirv_changed")
-        msl = metal.read_text()
-        reflection = stage_abi(json.loads(abi.read_bytes()), msl)
+        msl = artifact(metal).decode()
+        reflection = stage_abi(json.loads(artifact(abi)), msl)
         require(reflection["entry_point"] == stage + "_main", "invalid_indexed_entry")
         check_reflection(stage, reflection, module)
         if stage == "vertex":
@@ -109,20 +119,24 @@ def build_pair(args, snapshot, pair, identity):
             check_varyings(vertex, reflection, module["fragment_parameters"])
             check_exports(module["color_exports"], reflection, msl)
     require({p.name for p in pair.iterdir()} == ARTIFACTS, "unexpected_indexed_artifacts")
-    manifest = {}
-    for name in sorted(ARTIFACTS):
+    for name, digest in manifest.items():
         path = pair / name
-        require(not path.is_symlink() and path.is_file() and path.stat().st_size, "invalid_indexed_artifact")
-        manifest[name] = sha(path.read_bytes())
-    (pair / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+        require(not path.is_symlink() and path.is_file() and sha(path.read_bytes()) == digest,
+                "indexed_artifact_changed")
+    # Pin the exact bytes produced from the checked artifacts, never a file in the published pack.
+    encoded = (json.dumps(manifest, sort_keys=True) + "\n").encode()
+    (pair / "manifest.json").write_bytes(encoded)
+    return bytes.fromhex(sha(encoded))
 
 
 def pack(args):
     require(not os.path.lexists(args.output), "output_exists")
     with args.capture.open("rb") as stream:
         data = stream.read(4 * 1024 * 1024 + 1)
-    require(sha(data) == args.sha256, "capture_digest_mismatch")
+    digest = sha(data)
+    require(digest == args.sha256, "capture_digest_mismatch")
     draws = identities(data)
+    receipt = bytearray(struct.pack("<4s32sI", b"IPN1", bytes.fromhex(digest), len(draws)))
     require(run(args.translate_stage, "--revision") == CROSS_REVISION, "wrong_spirv_cross_revision")
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         snapshot = Path(tmp) / "frame.ps5s"
@@ -131,10 +145,12 @@ def pack(args):
         result = Path(tmp) / "result"
         result.mkdir(mode=0o700)
         for draw in draws:
-            build_pair(args, snapshot, result / f"pair{draw['ordinal']}", draw)
+            pin = build_pair(args, snapshot, result / f"pair{draw['ordinal']}", draw)
+            receipt.extend(struct.pack("<II32s", draw["ordinal"], draw["packet_word_offset"], pin))
         require(snapshot.read_bytes() == data, "indexed_snapshot_changed")
         require(not os.path.lexists(args.output), "output_exists")
         result.rename(args.output)
+    return bytes(receipt)
 
 
 if __name__ == "__main__":
@@ -142,9 +158,18 @@ if __name__ == "__main__":
     parser.add_argument("capture", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--receipt-fd", type=int, help="inherited compiler pipe for ordered manifest pins")
     for flag in ("--first-draw", "--spirv-val", "--translate-stage"):
         parser.add_argument(flag, required=True, type=Path)
     try:
-        pack(parser.parse_args())
+        args = parser.parse_args()
+        if args.receipt_fd is None:
+            pack(args)
+        else:
+            fd = args.receipt_fd
+            require(fd >= 3 and stat.S_ISFIFO(os.fstat(fd).st_mode), "invalid_indexed_receipt_pipe")
+            os.set_inheritable(fd, False)
+            with os.fdopen(fd, "wb") as pipe:
+                pipe.write(pack(args))
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"indexed_pack: {error}\n")

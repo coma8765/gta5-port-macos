@@ -8,6 +8,16 @@ if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_T
     message(FATAL_ERROR "PS5_ARM_PC_SAMPLE requires a native macOS arm64 ps5_live build")
 endif()
 
+if(APPLE AND BUILD_TESTING)
+    add_library(live_indexed_compiler STATIC experiments/live/scoped_indexed_compiler.cpp)
+    target_link_libraries(live_indexed_compiler PUBLIC ps5_gpu)
+    add_executable(indexed_compiler_test tests/live/indexed_compiler.cpp)
+    target_link_libraries(indexed_compiler_test PRIVATE live_indexed_compiler gpu_compiled_artifact)
+    add_test(NAME live.indexed.compiler COMMAND indexed_compiler_test
+        "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/live/indexed_compiler_fixture.py")
+    set_tests_properties(live.indexed.compiler PROPERTIES TIMEOUT 30)
+endif()
+
 if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_executable(queue_completion_test tests/runtime/queue_completion.cpp)
     target_include_directories(queue_completion_test PRIVATE experiments/live)
