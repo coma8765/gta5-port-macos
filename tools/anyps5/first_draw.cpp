@@ -1,4 +1,9 @@
-#include "capture_request.hpp"
+#include "indexed_stage_request.hpp"
+#include "../../experiments/live/scoped_indexed_plan.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include "Optimization/RequestMemoryView.hpp"
+#include <charconv>
+#include <type_traits>
 
 #include "CacheKey.hpp"
 #include "SceShaders.hpp"
@@ -196,7 +201,29 @@ std::string sha256(std::span<const std::byte> bytes) {
     return result;
 }
 
-void write_metadata(const char* path, const RecompileResult& result, const CommandEvent& draw,
+struct IndexedSelection {
+    const indexed_request::IndexedPassBindings& pass;
+    indexed_request::VertexRange vertices;
+    Address segment;
+    size_t ordinal;
+};
+
+void write_draw(std::ostream& out, const CommandEvent& draw) {
+    out << R"(,"packet_word_offset":)" << draw.offset
+        << R"(,"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count;
+}
+
+void write_draw(std::ostream& out, const IndexedSelection& draw) {
+    const auto& packet = draw.pass.index;
+    out << R"(,"packet_word_offset":)" << draw.pass.draw
+        << R"(,"index_address":)" << packet.address << R"(,"index_count":)" << packet.count
+        << R"(,"first_index":)" << packet.first << R"(,"index_width":)" << packet.width
+        << R"(,"base_vertex":)" << draw.vertices.base << R"(,"minimum_vertex":)" << draw.vertices.minimum
+        << R"(,"maximum_vertex":)" << draw.vertices.maximum << R"(,"instance_count":)" << packet.instances
+        << R"(,"segment_address":)" << draw.segment << R"(,"ordinal":)" << draw.ordinal;
+}
+
+void write_metadata(const char* path, const RecompileResult& result, const auto& draw,
                     const SubmissionCapture& capture, std::string_view capture_hash,
                     const ShaderBinary& binary) {
     const bool fragment = binary.stage == ShaderStage::Fragment;
@@ -211,10 +238,18 @@ void write_metadata(const char* path, const RecompileResult& result, const Comma
         << R"(","guest_entry":)" << binary.codeAddress
         << R"(,"push_constant_offset_bytes":0)"
         << R"(,"draw":{"queue":)" << capture.queue_id
-        << R"(,"sequence":)" << capture.sequence
-        << R"(,"packet_word_offset":)" << draw.offset
-        << R"(,"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count
-        << R"(},"runtime_abi_version":)" << result.runtimeAbiVersion
+        << R"(,"sequence":)" << capture.sequence;
+    write_draw(out, draw);
+    out << '}';
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(draw)>, IndexedSelection>) {
+        if (fragment) {
+            const indexed_request::Registers regs{draw.pass};
+            out << R"(,"color_exports":{"shader_mask":)" << require_context(regs, 0x8f)
+                << R"(,"target_mask":)" << require_context(regs, 0x8e)
+                << R"(,"export_formats":)" << require_context(regs, 0x1c5) << '}';
+        }
+    }
+    out << R"(,"runtime_abi_version":)" << result.runtimeAbiVersion
         << R"(,"bda_abi_version":)" << result.bdaAbiVersion
         << R"(,"runtime_image_count":)" << result.runtimeImageCount
         << R"(,"vertex_offset_sgpr":)" << result.vertexOffsetSgpr
@@ -603,6 +638,60 @@ int run_frame(const char* path, const std::filesystem::path& directory) {
     return draws && available == draws ? 0 : 3;
 }
 
+auto compile_indexed(const RecompileRequest& request) {
+    RequestMemoryView bounded(request.context.memory);
+    const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    if (!runtime.readMemory || !runtime.accessible)
+        throw std::runtime_error("bounded_runtime_callbacks_missing");
+    const auto resources = CaptureResources(request, runtime);
+    if (!resources) throw std::runtime_error("indexed_capture_failed");
+    auto result = Recompile(request, *resources);
+    if (!result || result->poisonedSrtReads || result->imageTableFaults)
+        throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+    if (request.shader.stage == ShaderStage::Vertex) {
+        // FoldDrawOffsets must not change the already proved fetch interval.
+        for (auto sgpr : {result->vertexOffsetSgpr, result->instanceOffsetSgpr}) {
+            if (sgpr < 0) continue;
+            const auto slot = Word(sgpr) - request.context.userDataBaseRegister;
+            if (slot >= request.context.userData.size() || request.context.userData[slot])
+                throw std::runtime_error("unsupported_indexed_shader_offset");
+        }
+    }
+    return result;
+}
+
+int run_indexed(const char* path, std::string_view selector, const std::filesystem::path& directory) {
+    using namespace ps5::runtime::live_profile;
+    size_t ordinal = 0;
+    const auto end = selector.data() + selector.size();
+    const auto parsed = std::from_chars(selector.data(), end, ordinal);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::runtime_error("invalid_indexed_ordinal");
+    const auto bytes = read_file(path);
+    const auto capture = ps5::gpu::decode_submission(bytes);
+    const auto plan = plan_scoped_indexed(capture);
+    if (plan.handle || plan.offscreen_draw || ordinal >= plan.draws.size())
+        throw std::runtime_error("unsupported_indexed_selection");
+    std::vector<IndexedPassBindings> passes;
+    scoped_indexed_draws(capture, 0, 0, 0, 0, 0, nullptr, plan.dispatches, nullptr, &passes);
+    if (!std::ranges::equal(plan.draws, passes, {}, std::identity{}, &IndexedPassBindings::draw))
+        throw std::runtime_error("indexed_plan_mismatch");
+    const auto& pass = passes[ordinal];
+    indexed_request::with_requests(capture, pass, [&](const auto& vs, const auto& ps, auto vertices) {
+        const auto vertex = compile_indexed(vs);
+        const auto fragment = compile_indexed(ps);
+        const auto hash = sha256(std::as_bytes(std::span{bytes}));
+        const IndexedSelection draw{pass, vertices, capture.commands.address, ordinal};
+        if (!std::filesystem::create_directory(directory))
+            throw std::runtime_error("indexed_output_directory_exists");
+        write_module((directory / "vertex.spv").c_str(), *vertex);
+        write_metadata((directory / "vertex.json").c_str(), *vertex, draw, capture, hash, vs.shader);
+        write_module((directory / "fragment.spv").c_str(), *fragment);
+        write_metadata((directory / "fragment.json").c_str(), *fragment, draw, capture, hash, ps.shader);
+    });
+    return 0;
+}
+
 int run_control(const char* path, bool compile_mode, const char* output, const char* metadata, const char* pair_dir) {
     if (same_path(path, output) || same_path(path, metadata) || same_path(output, metadata))
         throw std::runtime_error("artifact_paths_must_be_distinct");
@@ -675,15 +764,17 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool indexed = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
-    const char* path = compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
+    const char* path = indexed || compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
+        if (indexed) return run_indexed(path, argv[3], argv[4]);
         if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
                            compile_mode && argc == 5 ? argv[4] : nullptr, pair_mode ? argv[3] : nullptr);

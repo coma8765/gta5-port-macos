@@ -1,5 +1,7 @@
 #include "indexed_stage_request.hpp"
+#include "../../experiments/live/scoped_indexed_plan.hpp"
 
+#include <fstream>
 #include <iostream>
 
 namespace {
@@ -18,7 +20,7 @@ struct Fixture {
         r.bytes.resize(words.size()*4);
         std::memcpy(r.bytes.data(),words.data(),r.bytes.size());
     }
-    void stage(Word header, Word code, bool vertex) {
+    void stage(Word header, Word code, bool vertex, const Words& body) {
         const Word slot = vertex ? 0xc8 : 8;
         const Word resource = vertex ? 0x8a : 0xa;
         const Word offset = vertex ? 256 : 0;
@@ -28,7 +30,7 @@ struct Fixture {
         h[4] = code;
         h[8] = header+96;
         h[16] = h.size()*4;
-        h[17] = offset+8;
+        h[17] = offset+body.size()*4;
         h[22] = (vertex ? 2u : 1u)<<16;
         h[23] = 4;
         h[24] = slot;
@@ -53,14 +55,16 @@ struct Fixture {
         }
         add(header,h);
         Words program(offset/4,0xdeadbeef);
-        program.insert(program.end(), {0xbf800000,0xbf810000});
+        program.insert(program.end(),body.begin(),body.end());
         add(code,program);
     }
-    Fixture() {
-        stage(0x2000,0x3000,true);
-        stage(0x4000,0x5000,false);
+    Fixture(const Words& vs = {0xbf800000,0xbf810000}, const Words& ps = {0xbf800000,0xbf810000}) {
+        stage(0x2000,0x3000,true,vs);
+        stage(0x4000,0x5000,false,ps);
         add(0x6000,{0x7000,16<<16,4,0x5204});
-        add(0x7000,Words(16));
+        // Skip vertex zero via INDEX_OFFSET, XY starts one float into each vertex.
+        add(0x7000,{0,0,0,0, 0,0xbf800000,0xbf800000,0, 0,0x3f800000,0xbf800000,0,
+                    0,0xbf800000,0x3f800000,0});
         add(0x8000,{0,0,(4<<14)|(64<<7)|(1<<5)});
         add(0x9000,{0x000000ff,0x00010002}); // skip first u16, then 0,2,1
         add(0xa000,{0x2d5,0x02002000,0x207,0,0x1b6,1,0x1b3,2,0x1b4,2,0x191,0,
@@ -85,12 +89,63 @@ struct Fixture {
     }
 };
 
+// Simulate the live packet layout offline. No frame submission or display.
+std::vector<uint8_t> synthetic_pair() {
+    // Explicit constant position (0,0,0,1). Export a constant packed
+    // fragment color to each declared MRT. Only MRT0 has writes enabled.
+    const Words vs{0x7e120280,0x7e140280,0x7e040280,0x7e0602f2,0xf80008cf,0x03020a09,0xbf810000};
+    Words ps{0x7e040280,0x7e0602f2,0x5e080503,0x5e0a0702};
+    for (Word i = 0; i < 6; ++i) {
+        const Word done = i == 5 ? 0x1800 : 0;
+        ps.insert(ps.end(), {0xf800040f | (i << 4) | done,0x0504});
+    }
+    ps.push_back(0xbf810000);
+    Fixture f(vs,ps);
+    auto& capture = f.capture;
+    capture.origin = ps5::gpu::Origin::live;
+    auto& stream = capture.commands.words;
+    const Words draw(stream.end()-5,stream.end());
+    stream.resize(stream.size()-draw.size());
+    std::vector<size_t> offsets;
+    for (int i = 0; i < 2; ++i) {
+        offsets.push_back(stream.size());
+        stream.insert(stream.end(),draw.begin(),draw.end());
+        // Each independent pass ends in a complete graphics barrier.
+        for (Word event : {0x407,0x410,0x2e,0x2c})
+            stream.insert(stream.end(), {0xc0004600,event});
+        const Word scratch = capture.commands.address + 4*(stream.size()+1);
+        stream.insert(stream.end(), {
+            0xc0081000,0,0,0,0,0,0,0,0,0,
+            0xc0055000,0x40000000,0,0,scratch,0,4,
+            0xc0064900,0x514,0x20000000,scratch,0,1,0,0,
+            0xc0027904,0x342,0xc8010000,scratch,
+            0xc0053c00,0x13,scratch,0,1,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000,
+            0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103e0});
+    }
+    stream.insert(stream.end(), {0xc0064900,0x528,0x40000000,0xd000,0,31,0,0});
+    const auto bytes = ps5::gpu::encode_submission(capture);
+    const auto replay = ps5::gpu::decode_submission(bytes);
+    const auto plan = ps5::runtime::live_profile::plan_scoped_indexed(replay);
+    check(plan.draws == offsets && !plan.handle && plan.dispatches.empty());
+    std::vector<IndexedPassBindings> passes;
+    ps5::runtime::live_profile::scoped_indexed_draws(replay,0,0,0,0,0,nullptr,{},nullptr,&passes);
+    check(passes.size() == offsets.size());
+    for (size_t i = 0; i < passes.size(); ++i) {
+        check(passes[i].draw == offsets[i]);
+        indexed_request::with_requests(replay,passes[i],[&](const auto& vertex,const auto& pixel,const auto&) {
+            check(std::ranges::equal(vertex.shader.code,vs) && std::ranges::equal(pixel.shader.code,ps));
+        });
+    }
+    return bytes;
+}
+
 void reject(std::string_view reason, auto change) {
     Fixture f;
     auto pass = f.pass();
     change(f.capture.resources,pass);
     try {
-        indexed_request::with_requests(f.capture,pass,[](const auto&,const auto&) { check(false); });
+        indexed_request::with_requests(f.capture,pass,[](const auto&,const auto&,const auto&) { check(false); });
     } catch (const Error& e) {
         check(e.reason == reason);
         return;
@@ -130,11 +185,21 @@ void ordinary_draw() {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    const auto bytes = synthetic_pair();
+    if (argc == 3 && std::string_view(argv[1]) == "--write-synthetic") {
+        std::ofstream out(argv[2],std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+        out.close();
+        if (!out) throw std::runtime_error("cannot write synthetic submission");
+        return 0;
+    }
+    if (argc != 1) throw std::runtime_error("usage: indexed_stage_request_test [--write-synthetic PATH]");
     Fixture f;
     auto pass = f.pass();
     unsigned visits = 0;
-    auto verify = [&](const RecompileRequest& vs, const RecompileRequest& ps) {
+    auto verify = [&](const RecompileRequest& vs, const RecompileRequest& ps, const auto& range) {
+        check(range.base == 1 && range.minimum == 1 && range.maximum == 3);
         ++visits;
         check(vs.shader.stage == ShaderStage::Vertex && ps.shader.stage == ShaderStage::Fragment);
         check(vs.shader.codeAddress == 0x3100 && vs.shader.code.size() == 2 && vs.shader.code[0] == 0xbf800000);
