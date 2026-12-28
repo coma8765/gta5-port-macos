@@ -231,7 +231,9 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=False, stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False, data_offsets=False):
+         flag_flow=False, frame_offsets=False, data_offsets=False, data_ranges=0):
+    if data_ranges not in (0, 1, 2) or (data_ranges and not data_offsets):
+        raise ValueError('range controls require data offsets and one or two slots')
     if data_offsets and offsets is None:
         raise ValueError('data offsets require graph offsets')
     if frame_offsets and offsets is None:
@@ -309,7 +311,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=Fal
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
                                           flag_flow=flag_flow, frame_offsets=frame_offsets,
-                                          data_offsets=data_offsets)
+                                          data_offsets=data_offsets, data_ranges=data_ranges)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     yield '#ifdef PS5_ARM_FIXED_PAGES'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'

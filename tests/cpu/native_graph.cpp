@@ -876,17 +876,22 @@ void data_paths() {
         require(result.pc == s.pc+100 && result.retired == 85 && stats.blocks == 20 &&
                 result.r[3] == s.r[3]+11*(alternate ? 8 : 15) &&
                 result.r[6] == word(s,s.r[6]+8) && result.page == s.page, "dependent graph reads");
-        auto single = s;
+        auto single = s, dual = s;
         auto enabled = cfg;
         enabled.data_offsets = true;
         const auto one = accounted_frame_flow_single_offset(single,enabled);
-        require(single == result && one.blocks == stats.blocks, "single range changed guest work");
+        const auto two = accounted_frame_flow_double_offset(dual,enabled);
+        require(single == result && dual == result && one.blocks == stats.blocks && two.blocks == stats.blocks,
+                "data range cache changed guest work");
 #ifdef PS5_ARM_MEMORY_STATS
-        for (const auto& counts : {one,stats})
+        for (const auto& counts : {stats,one,two})
             require(counts.accesses == 30 && counts.validations == 15 && !counts.denials &&
-                    counts.refills <= 2 && counts.bytes == 240 && counts.range_hits+counts.range_misses == 15,
+                    counts.refills <= 2 && counts.bytes == 240 && !counts.ordinary_validations,
                     "revalidated proven graph loads");
-        require(stats.range_hits == (alternate ? 13u : 14u) && one.range_hits == (alternate ? 0u : 14u),
+        require(stats.proven_accesses == 30 && stats.proven_validations == 15 && !stats.proven_denials &&
+                stats.proven_bytes == 240 && !stats.range_hits && !stats.range_misses, "unexpected span coverage");
+        require(one.range_hits+one.range_misses == 15 && two.range_hits+two.range_misses == 15 &&
+                two.range_hits == (alternate ? 13u : 14u) && one.range_hits == (alternate ? 0u : 14u),
                 "incorrect graph data range reuse");
 #endif
         // Revoke and replace the same guest range with new rights and data.
@@ -941,7 +946,14 @@ void data_paths() {
     compare(data_graph,suffix,{});
     compare(data_graph,suffix,{.cancel_at=1});
     compare(data_graph,suffix,{.fence=data+4100});
-    data_graph(suffix,{.fence=data+4100});
+    [[maybe_unused]] const auto retry = data_graph(suffix,{.fence=data+4100});
+#ifdef PS5_ARM_MEMORY_STATS
+    // One singleton store precedes the pair. On refusal the two reads
+    // retry in order, and only the first one moves bytes.
+    require(retry.proven_validations == 1 && retry.proven_denials == 1 && !retry.proven_accesses &&
+            !retry.proven_bytes && retry.ordinary_validations == 3 && retry.ordinary_accesses == 2,
+            "incorrect checked suffix coverage");
+#endif
     require(suffix.retired == 5 && suffix.pc == code+34*256+16 && word(suffix,data+64) == 4 &&
             suffix.r[0] == word(suffix,data+4088) && suffix.r[2] == data+4080,
             "suffix retry replayed prefix or ignored partial write");
@@ -962,18 +974,20 @@ void data_paths() {
 
 void benchmark_data() {
     constexpr unsigned loops = 200003;
-    constexpr Runner runners[]{accounted_frame_flow_offset,accounted_frame_flow_single_offset,
-                               accounted_frame_flow_data_offset};
-    constexpr unsigned orders[][3]{{0,1,2},{2,1,0},{1,2,0},{0,2,1},{2,0,1},{1,0,2}};
+    constexpr Runner runners[]{accounted_frame_flow_offset,accounted_frame_flow_data_offset,
+                               accounted_frame_flow_single_offset,accounted_frame_flow_double_offset};
+    constexpr const char* names[]{"graph","spans","single","two"};
+    // Each group visits every position and every ordered neighbor pair once.
+    constexpr unsigned orders[][4]{{0,1,3,2},{3,0,2,1},{1,2,0,3},{2,3,1,0}};
     for (bool alternate : {false,true}) {
         const auto initial = chain(loops,alternate);
         Run cfg{.budget=UINT64_MAX,.extra_permissions=6,.extra_value=initial.r[6],.trace_links=false};
         auto expected = initial;
         checked(expected,cfg);
         require(expected.retired == 17*loops && expected.blocks == 4*loops, "incomplete reference chain");
-        std::array<double,18> times[3]{};
-        for (int round = -6; round < 18; ++round) {
-            for (unsigned mode : orders[(round+6)%6]) {
+        std::array<double,24> times[4]{};
+        for (int round = -4; round < 24; ++round) {
+            for (unsigned mode : orders[(round+4)%4]) {
                 auto state = initial;
                 cfg.data_offsets = mode != 0;
                 using Clock = std::chrono::steady_clock;
@@ -986,16 +1000,17 @@ void benchmark_data() {
         }
         auto median = [](auto a) {
             std::sort(a.begin(),a.end());
-            return (a[8]+a[9])/2;
+            return (a[11]+a[12])/2;
         };
-        std::printf("%s ns/load, graph %.3f, single %.3f, two %.3f\n",alternate ? "alternating" : "repeated",
-                    median(times[0]),median(times[1]),median(times[2]));
-        for (unsigned mode : {1u,2u}) {
+        std::printf("%s ns/load, graph %.3f, spans %.3f, single %.3f, two %.3f\n",
+                    alternate ? "alternating" : "repeated",
+                    median(times[0]),median(times[1]),median(times[2]),median(times[3]));
+        for (unsigned mode : {1u,2u,3u}) {
             auto differences = times[0];
             for (size_t i = 0; i < differences.size(); ++i) differences[i] -= times[mode][i];
             const auto wins = std::count_if(differences.begin(),differences.end(),[](double x) { return x > 0; });
-            std::printf("  %s vs graph, paired savings %.3f, wins %zu/18\n",
-                        mode == 1 ? "single" : "two", median(differences), size_t(wins));
+            std::printf("  %s vs graph, paired savings %.3f, wins %zu/24\n",
+                        names[mode],median(differences),size_t(wins));
         }
     }
 }

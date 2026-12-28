@@ -273,28 +273,28 @@ def generate(folder):
     for name in ('ordinary', 'checked', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
                  'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset',
                  'accounted_frame_lazy_offset', 'accounted_frame_flow_offset', 'accounted_frame_flow_data_offset',
-                 'accounted_frame_flow_single_offset'):
+                 'accounted_frame_flow_single_offset', 'accounted_frame_flow_double_offset'):
         plans = () if name in ('ordinary', 'checked') else graphs
         lazy = 'lazy' in name
         flow = 'flow' in name
         granted = name.endswith('granted')
         accounted = name.startswith('accounted')
         diagnostic = name in ('ordinary', 'selected', 'accounted')
-        data = 'data' in name or 'single' in name
+        ranges = 1 if 'single' in name else 2 if 'double' in name else 0
+        data = 'data' in name or ranges != 0
         header = f'native_graph_{name}.hpp'
         with patch.object(arm, 'fuse', stack_only) if name == 'checked' else nullcontext():
             output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
                                         offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
                                         edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name,
-                                        data_offsets=data))
-        ranges = 'Machine::DataRanges<2> data_ranges{};'
-        if (ranges in output) != data:
-            raise ValueError('incorrect graph data span mode')
-        if 'single' in name:
-            output = output.replace(ranges, 'Machine::DataRanges<1> data_ranges{};')
+                                        data_offsets=data, data_ranges=ranges))
+        if ranges and f'Machine::DataRanges<{ranges}>' not in output:
+            raise ValueError('missing synthetic graph data cache')
+        if not ranges and ('Machine::DataRanges<' in output or 'm.data_address(' in output):
+            raise ValueError('unexpected graph data cache')
         if data:
             body = output.split(f'void graph{BASE + 30*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-            if body.count('m.affine_ram<') != 3:
+            if body.count('m.affine_ram<' if ranges else 'm.proven_ram<') != 3:
                 raise ValueError('expected one proof per dependent load pair')
         if ('frame_proof = proof +' in output) != ('frame' in name):
             raise ValueError('incorrect frame derivation mode')

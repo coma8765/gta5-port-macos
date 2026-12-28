@@ -36,6 +36,7 @@ class GraphTest(unittest.TestCase):
         # overwrite RSI after using its old value to address the operand.
         blocks, spans = inventory([(0, '488b4608 4889f2 488b7610 eb00 ebf1')])
         graph, = choose(blocks, spans, [0, 13, 0, None]*3)
+        self.assertFalse(arm.fuse(blocks[BASE]))  # Two ordinary checks.
 
         def render(**options):
             return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))
@@ -51,14 +52,27 @@ class GraphTest(unittest.TestCase):
         self.assertIn(f'return graph{BASE}(m);', text)
         fast, retry = text.split('L0: {')[1].split('L1: {')[0].split('R0:')
         self.assertIn('if (m.data_offsets)', fast)
-        self.assertEqual(fast.count('m.affine_ram<'), 1)
-        self.assertIn('m.affine_ram<0>(regs[6], 8LL, 16, data_ranges)', fast)
+        self.assertNotIn('data_ranges', text)
+        self.assertNotIn('m.data_address(', text)
+        self.assertNotIn('DataRanges<', text)
+        self.assertEqual(fast.count('m.proven_ram<'), 1)
+        self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16)', fast)
         self.assertIn('if (!data6) goto R0;', fast)
         self.assertEqual(fast.count('m.read(m.operand<false, true>'), 2)
         self.assertIn('data6, 0, 8, 0)', fast)
         self.assertIn('data6, 8, 8, 0)', fast)
-        self.assertEqual(retry.count('m.read(m.data_address('), 2)
+        self.assertEqual(retry.count('m.read('), 2)
         self.assertNotIn('m.operand<', retry)
+        for n in (1, 2):
+            control = render(offsets={}, data_offsets=True, data_ranges=n)
+            self.assertIn(f'Machine::DataRanges<{n}>', control)
+            self.assertNotIn('m.proven_ram', control)
+            self.assertIn('m.affine_ram<0>(regs[6], 8LL, 16, data_ranges)', control)
+            self.assertEqual(control.count('m.read(m.data_address('), 2)
+        with self.assertRaisesRegex(ValueError, 'range controls'):
+            render(offsets={}, data_ranges=1)
+        with self.assertRaisesRegex(ValueError, 'range controls'):
+            render(offsets={}, data_offsets=True, data_ranges=3)
         blocks[BASE][1][1].append('m.r[6] = 0;')
         with self.assertRaisesRegex(ValueError, 'noncanonical graph data helper'):
             render(offsets={}, data_offsets=True)
@@ -72,7 +86,7 @@ class GraphTest(unittest.TestCase):
 
         # The span includes the entire final operand and needs write access.
         probes, slots = plan('488946f9 4889f2 8b5e0c')
-        self.assertEqual(probes, [('data6', 'm.affine_ram<1>(regs[6], -7LL, 23, data_ranges)')])
+        self.assertEqual(probes, [('data6', 'm.proven_ram<1>(regs[6], -7LL, 23)')])
         self.assertIn('data6, 19, 4, 1)', slots[2])
         for raw in ('488b4608 4088d6 488b7610',      # partial SIL write
                     '488b4608 c5fa2cf1 488b7610',    # helper writes ESI
@@ -89,13 +103,14 @@ class GraphTest(unittest.TestCase):
                                    (32, 'c5791307 c3')])
         graph, = choose(blocks, spans, [0, 32, None]*3)
         graph = replace(graph, roots=(0,))
+        self.assertEqual(len(arm.fuse(blocks[BASE])), 1)  # Already fused.
         text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], offsets={},
                                   data_offsets=True, flag_flow=True))
         body = text.split('L0: {')[1].split('L1: {')[0]
         self.assertEqual(body.count('m.record_entry('), 1)
         self.assertEqual(body.count('loaded |= 1u << 8;'), 1)
         self.assertEqual(body.count('regs[6] ='), 1)
-        self.assertLess(body.index('regs[6] ='), body.index('m.affine_ram<1>'))
+        self.assertLess(body.index('regs[6] ='), body.index('m.proven_ram<1>'))
         fast, retry = body.split('R0:')
         self.assertIn('m.data_offsets ? nullptr : m.affine_ram<1>', retry)
         for variant in (fast, retry):

@@ -40,6 +40,8 @@ struct Stats {
 #ifdef PS5_ARM_MEMORY_STATS
     uint64_t accesses{}, validations{}, refills{}, denials{}, bytes{};
     uint64_t range_hits{}, range_misses{};
+    uint64_t ordinary_accesses{}, ordinary_validations{};
+    uint64_t proven_accesses{}, proven_validations{}, proven_denials{}, proven_bytes{};
 #endif
     bool operator==(const Stats&) const = default;
 };
@@ -59,6 +61,7 @@ Stats accounted_frame_lazy_offset(State&, Run);
 Stats accounted_frame_flow_offset(State&, Run);
 Stats accounted_frame_flow_data_offset(State&, Run);
 Stats accounted_frame_flow_single_offset(State&, Run);
+Stats accounted_frame_flow_double_offset(State&, Run);
 
 #ifdef RUN_GRAPH
 Stats RUN_GRAPH(State& s, Run cfg) {
@@ -121,6 +124,13 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     result.bytes = affine.bytes;
     result.range_hits = dispatch.memory_stats.range_hits;
     result.range_misses = dispatch.memory_stats.range_misses;
+    result.ordinary_accesses = dispatch.memory_stats.arbitrary.accesses;
+    result.ordinary_validations = dispatch.memory_stats.arbitrary.validations;
+    const auto& proven = dispatch.memory_stats.proven;
+    result.proven_accesses = proven.accesses;
+    result.proven_validations = proven.validations;
+    result.proven_denials = proven.denials;
+    result.proven_bytes = proven.bytes;
 #endif
     return result;
 }

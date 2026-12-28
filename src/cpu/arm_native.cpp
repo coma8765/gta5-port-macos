@@ -20,6 +20,11 @@ namespace ps5::cpu::arm_native {
 struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
 using integer::mask;
 using integer::sext;
+#ifdef PS5_ARM_MEMORY_SAMPLE
+#define PS5_MEMORY_BOUNDARY [[gnu::noinline]]
+#else
+#define PS5_MEMORY_BOUNDARY
+#endif
 struct Machine {
     FexMemory& memory;
     WindowCache& windows;
@@ -114,7 +119,7 @@ struct Machine {
     }
 #endif
     template<bool Write>
-    uint8_t* window(uint64_t addr, unsigned size) const {
+    PS5_MEMORY_BOUNDARY uint8_t* window(uint64_t addr, unsigned size) const {
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) return replay->access<Write>(windows, memory, addr, size);
 #endif
@@ -202,6 +207,16 @@ struct Machine {
 #endif
         return query();
     }
+    template<bool Write>
+    PS5_MEMORY_BOUNDARY uint8_t* proven_ram(uint64_t base, int64_t disp, unsigned size) const {
+        auto* p = affine_ram<Write>(base, disp, size);
+#ifdef PS5_ARM_MEMORY_STATS
+        auto& proof = memory.native_stats->proven;
+        ++proof.validations;
+        proof.denials += !p;
+#endif
+        return p;
+    }
     template<bool Stack>
     void frame_payload([[maybe_unused]] unsigned size) const {
 #ifdef PS5_ARM_MEMORY_STATS
@@ -244,7 +259,7 @@ struct Machine {
 #endif
         return fixed_ram(access, size);
     }
-    const uint8_t* fixed_ram(FixedRead access, unsigned size) const {
+    PS5_MEMORY_BOUNDARY const uint8_t* fixed_ram(FixedRead access, unsigned size) const {
         constexpr uint64_t end = uint64_t{1} << 47;
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) ++replay->stats.fixed;
@@ -293,7 +308,7 @@ struct Machine {
         return p;
     }
     template<bool Write, bool BP>
-    uint8_t* stack_ram(uint64_t addr, unsigned size) {
+    PS5_MEMORY_BOUNDARY uint8_t* stack_ram(uint64_t addr, unsigned size) {
 #ifdef PS5_ARM_MEMORY_STATS
         if (data_offsets)
             return checked(memory.native_stats->stack, 0, [&] { return stack_lookup<Write, BP>(addr, size); });
@@ -368,21 +383,54 @@ struct Machine {
         if (data_offsets && p) {
             auto& s = *memory.native_stats;
             (Affine ? s.affine : s.stack).payload(size);
+            if constexpr (Affine && !Retry) s.proven.payload(size);
         }
 #endif
         return p;
     }
+#ifdef PS5_ARM_MEMORY_SAMPLE
+    // Keep scalar payload instructions in identifiable symbols for PC
+    // attribution. A variable-width memcpy can escape to a shared helper.
+    PS5_MEMORY_BOUNDARY static uint64_t payload_load(const uint8_t* p, unsigned size) {
+        uint64_t value{};
+        switch (size) {
+        case 1: std::memcpy(&value, p, 1); break;
+        case 2: std::memcpy(&value, p, 2); break;
+        case 4: std::memcpy(&value, p, 4); break;
+        case 8: std::memcpy(&value, p, 8); break;
+        default: std::memcpy(&value, p, size);
+        }
+        return value;
+    }
+    PS5_MEMORY_BOUNDARY static void payload_store(uint8_t* p, unsigned size, uint64_t value) {
+        switch (size) {
+        case 1: std::memcpy(p, &value, 1); break;
+        case 2: std::memcpy(p, &value, 2); break;
+        case 4: std::memcpy(p, &value, 4); break;
+        case 8: std::memcpy(p, &value, 8); break;
+        default: std::memcpy(p, &value, size);
+        }
+    }
+#endif
     bool read(auto addr, unsigned size, uint64_t& value) const {
         auto* p = ram<false>(addr, size);
         if (!p) return false;
+#ifdef PS5_ARM_MEMORY_SAMPLE
+        value = payload_load(p, size);
+#else
         value = 0;
         std::memcpy(&value, p, size);
+#endif
         return true;
     }
     bool write(auto addr, unsigned size, uint64_t value) const {
         auto* p = ram<true>(addr, size);
         if (!p) return false;
+#ifdef PS5_ARM_MEMORY_SAMPLE
+        payload_store(p, size, value);
+#else
         std::memcpy(p, &value, size);
+#endif
         return true;
     }
     // read() zero-extended the scalar. The graph owns the sticky dirty bit.
@@ -436,6 +484,7 @@ struct Machine {
     }
     bool cond(unsigned cc) const { return integer::cond(flags, cc); }
 };
+#undef PS5_MEMORY_BOUNDARY
 struct Program {
     std::span<const Span> text;
     std::span<const Entry> code;
@@ -550,7 +599,8 @@ void Dispatcher::report_memory(uint64_t frame) {
         report("fixed", s.fixed);
         report("affine", s.affine);
         report("arbitrary", s.arbitrary);
-        std::fprintf(stderr, "ARM_REBIND %llu %llu %llu\n", frame, s.range_hits, s.range_misses);
+        std::fprintf(stderr, "ARM_PROVEN %llu %llu %llu %llu %llu\n", frame,
+                     s.proven.validations, s.proven.denials, s.proven.accesses, s.proven.bytes);
     }
     std::fprintf(stderr, "ARM_MEMORY %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
                  frame, s.charges, s.direct_hits, s.direct_misses, s.stack_hits, s.stack_misses,

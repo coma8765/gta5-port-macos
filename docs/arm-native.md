@@ -489,8 +489,9 @@ the experiment. `PS5_EXPERIMENT_ARM_DATA_OFFSETS=0` overrides the preset.
 An ordinary header keeps the existing path. Neither option enables native
 execution on a caller that has disabled it.
 
-At the first eligible operand, the graph checks the smallest interval
-covering the selected accesses, up to 1 KiB, against one allocation.
+At the first eligible operand, the graph checks one interval per selected
+base. Each interval covers the selected constant offsets from one stable
+register definition and must fit within 1 KiB and one allocation.
 Two eight-byte loads at +8 and +16 need [8, 24). A store anywhere in the
 group requires a writable interval. The guest register stays unchanged
 by the translation. A signed displacement that wraps, a hole, a fenced
@@ -500,22 +501,24 @@ store can commit before a later fault. Debug builds independently resolve
 the pointer through the mapping table.
 
 Proofs end at a base write, including partial and implicit writes, or at
-the end of a basic block. The graph can retain two checked writable
-ranges until it exits. A new span or eligible scalar move must check its
-live address and entire width again before reusing either range. A miss
-uses the existing epoch-checked window. Services, mapping changes, GPU
-fence publication and ownership transfers require leaving the graph.
+the end of a basic block. Unproven accesses keep their existing checks.
+The generated application does not probe an extra cache of writable
+ranges on scalar accesses. Services, mapping changes, GPU fence
+publication and ownership transfers require leaving the graph.
 
 Run `cpu.native_graph` and `cpu.native_graph_plan` in a generated fixture
 build. The independent data reference disables non-stack fusion. Under
 the exclusive host benchmark lease, run `native_graph_test --benchmark-data`
-in Release without memory counters. This compares the original graph,
-one range and two ranges on repeated and alternating allocations. The
-median time per load includes loop and dispatch work.
+in Release without memory diagnostics. This compares the original graph
+and the spans-only path on repeated and alternating allocations. Two
+synthetic controls also try one or two graph-local writable ranges,
+checking the live address and full width again on each lookup before
+falling back to the ordinary window on a miss. The median time per load
+includes loop and dispatch work.
 
 ### Native data validation counts
 
-For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.
+For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Collect the `ARM_MEMORY` rows and the applicable diagnostics below from stderr. The option defaults to OFF. Leave it off for timing comparisons.
 
 Each row covers one frame since the previous report, including startup in the first row. Columns after the marker are
 
@@ -532,18 +535,27 @@ With the data experiment active, the memory diagnostic also emits
 
 ```
 ARM_ACCESS sequence kind accesses validations refills denials bytes
-ARM_REBIND sequence hits misses
+ARM_PROVEN sequence attempts denials successful_payloads bytes
 ARM_CHECK_NS sequence validation_ns invalidation_ns
 ```
 
 Kinds reflect the generated access path. Stack includes RSP and frame
 grants, fixed covers specialized constant reads, affine covers grouped
-data and rebindable scalar addresses, and arbitrary covers the remaining
+data and its checked retries, and arbitrary covers the remaining
 ordinary window accesses. Payload counts and bytes include successful
 accesses only. Validation counts include unsuccessful probes and checked
 retries. Refills count nested calls to the mapping lookup on a miss.
 A denied probe can be followed by successful individual accesses.
-`ARM_REBIND` includes only queries of the graph-local ranges.
+
+`ARM_PROVEN` is a subset of the affine row for the same return. It counts
+attempted span checks, rejected checks and the successful accesses and
+bytes through admitted spans. Individual retries after rejection do not
+contribute to the last two fields. For coverage, divide the sum of
+successful span accesses by the sum of accesses across the four
+`ARM_ACCESS` kinds. Count each return once. To determine which checks a
+span can eliminate, compare its operands with the original fused groups
+and individually checked accesses. Replacing one existing fused check
+with one span check saves no validation, even with many payloads.
 
 The two intervals in `ARM_CHECK_NS` use the host uptime clock. An outer
 native data query includes its nested rights, bounds, refill and fence
@@ -561,6 +573,25 @@ reserved bytes, host page size, reservation time and resident bytes before
 and during reservation. It immediately releases its reservations. CPU,
 services and GPU continue to share the existing backing. A successful
 reservation establishes address space availability at that instant only.
+
+### Sampling scalar transfers separately from checks
+
+For an unscored [owner CPU sample](../experiments/live/arm_pc_sample.md),
+configure a separate build with the generated `PS5_ARM_NATIVE_HEADER`,
+`-DPS5_ARM_PC_SAMPLE=ON` and `-DPS5_ARM_MEMORY_SAMPLE=ON`. The latter
+defaults to OFF and requires `PS5_ARM_FIXED_PAGES`, `PS5_ARM_MEMORY_STATS`
+and `PS5_ARM_WINDOW_REPLAY` to be OFF. Use independent sampling seeds
+and match guest work against the counter run.
+
+This build prevents inlining of selected checks and wraps scalar loads
+and stores in `payload_load` and `payload_store`. Inspect the matching
+binary to identify the actual 1-, 2-, 4- and 8-byte transfer instructions
+inside those wrappers. Count their PCs as payload work. Separate calls,
+width selection, spills and returns from both transfers and validation
+instructions. Leave ambiguous native code in `mixed` and PCs of uncertain
+scope unclassified. Vector accesses and inlined work can remain unresolved.
+The extra calls and changed code layout affect execution. Samples cannot
+establish the cost of removing checks from a normal build.
 
 ### Fixed RIP-relative reads
 

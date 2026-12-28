@@ -152,6 +152,11 @@ if(BUILD_TESTING)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/fex_build.cmake")
+option(PS5_ARM_MEMORY_SAMPLE "Separate ARM checks and scalar payloads for diagnostic PC sampling" OFF)
+if(PS5_ARM_MEMORY_SAMPLE AND (NOT PS5_ARM_PC_SAMPLE OR NOT PS5_ARM_NATIVE_HEADER OR
+                            PS5_ARM_MEMORY_STATS OR PS5_ARM_FIXED_PAGES OR PS5_ARM_WINDOW_REPLAY))
+    message(FATAL_ERROR "ARM memory sampling requires a native PC sample build without counters, fixed pages or window replay")
+endif()
 option(PS5_ARM_MEMORY_STATS "Count native data checks and region searches per frame" OFF)
 option(PS5_ARM_DISPATCH_STATS "Trace native edges and checked calls per frame" OFF)
 if(PS5_ARM_DISPATCH_STATS AND NOT PS5_FEXCORE)
@@ -278,6 +283,9 @@ if(PS5_FEXCORE)
             target_compile_definitions(${adapter} PRIVATE PS5_FEXCORE)
             if(PS5_ARM_NATIVE_HEADER)
                 target_sources(${adapter} PRIVATE src/cpu/arm_native.cpp)
+                if(PS5_ARM_MEMORY_SAMPLE)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_MEMORY_SAMPLE)
+                endif()
                 if(PS5_ARM_SERVICE_RESUME)
                     target_compile_definitions(${adapter} PRIVATE PS5_ARM_SERVICE_RESUME)
                 endif()
@@ -466,6 +474,7 @@ if(PS5_FEXCORE)
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_single_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_double_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_data_offset.cpp")
             add_custom_command(OUTPUT ${graph_sources}
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
@@ -483,6 +492,7 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_single_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_double_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_data_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"

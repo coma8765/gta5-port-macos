@@ -19,13 +19,15 @@ class Plan:
     slots: dict[tuple[int, int], str]
 
 
-def data_spans(seq, fuse):
+def data_spans(seq, fuse, *, data_ranges=0):
     """Return first-use probes and direct operands for stable data bases.
 
     A read of a base can split ordinary fusion without changing the pointer.
     Merge only complete groups. No proof is live on any incoming edge, even
     a backedge. An instruction can overwrite its own base after its last use.
     """
+    if data_ranges not in (0, 1, 2):
+        raise ValueError('invalid range control')
     before, last = [], [-1] * 16
     for j, (i, body, *_) in enumerate(seq):
         before.append(tuple(last))
@@ -62,7 +64,10 @@ def data_spans(seq, fuse):
         lo, hi = min(g[0] for g in chosen), max(g[1] for g in chosen)
         write = int(any(store for _, _, _, store in uses))
         name = f'data{reg}'
-        probes.append((name, f'm.affine_ram<{write}>(regs[{reg}], {lo}LL, {hi-lo}, data_ranges)'))
+        args = f'regs[{reg}], {lo}LL, {hi-lo}'
+        probe = (f'm.affine_ram<{write}>({args}, data_ranges)' if data_ranges
+                 else f'm.proven_ram<{write}>({args})')
+        probes.append((name, probe))
         for j, disp, width, _ in uses:
             if not 0 < width <= hi-lo or not lo <= disp <= hi-width:
                 raise ValueError('invalid graph data offset')

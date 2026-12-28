@@ -38,7 +38,9 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False):
+         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, data_ranges=0):
+    if data_ranges not in (0, 1, 2) or (data_ranges and not data_offsets):
+        raise ValueError('range controls require data offsets and one or two slots')
     if data_offsets:
         if offsets is None:
             raise ValueError('data offsets require graph offsets')
@@ -101,8 +103,9 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
     yield '  }'
     # Every ingress initializes the same local bank. A join can see
     # different dirty registers on each predecessor, including back edges.
-    if data_offsets:
-        yield '  [[maybe_unused]] Machine::DataRanges<2> data_ranges{};'
+    # One and two-slot range caches are synthetic benchmark controls.
+    if data_ranges:
+        yield f'  [[maybe_unused]] Machine::DataRanges<{data_ranges}> data_ranges{{}};'
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
     plan_flags = flow = None
@@ -218,7 +221,8 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
         # Clone just the suffix from the first use. Prefix side effects,
         # cancellation, accounting and scalar state belong to both paths.
         for k, node in enumerate(nodes):
-            checks, direct = graph_offsets.data_spans(blocks[node.pc], fuse) if data_offsets else ([], {})
+            checks, direct = (graph_offsets.data_spans(blocks[node.pc], fuse, data_ranges=data_ranges)
+                              if data_offsets else ([], {}))
             if checks:
                 yield k, node, checks, direct, False
             yield k, node, (), direct, bool(checks)
@@ -296,7 +300,7 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
             for j, expr in direct.items():
                 guards.pop(j, None)
                 operands[j] = expr
-        if data_offsets:
+        if data_ranges:
             # Re-bind a dynamic singleton from its live guest address. It
             # has no stable-base proof, even after an earlier cache hit.
             for g in fuse(seq, data_singles=True):
