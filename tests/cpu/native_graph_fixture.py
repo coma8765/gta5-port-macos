@@ -290,11 +290,11 @@ def generate(folder):
                                         data_offsets=data, data_ranges=ranges))
         if ranges and f'Machine::DataRanges<{ranges}>' not in output:
             raise ValueError('missing synthetic graph data cache')
-        if not ranges and ('Machine::DataRanges<' in output or 'm.data_address(' in output):
+        if (not ranges and 'Machine::DataRanges<' in output) or 'm.data_address(' in output:
             raise ValueError('unexpected graph data cache')
         if data:
             body = output.split(f'void graph{BASE + 30*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-            if body.count('m.affine_ram<' if ranges else 'm.proven_ram<') != 3:
+            if body.count('m.proven_ram<') != 3:
                 raise ValueError('expected one proof per dependent load pair')
         if ('frame_proof = proof +' in output) != ('frame' in name):
             raise ValueError('incorrect frame derivation mode')

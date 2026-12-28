@@ -23,7 +23,7 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
     check(!m.ram<false>(m.fixed_read(data + 8192), 4));
     check(m.ram<false>(m.fixed_read(data + 4094), 4) == base + 4094);
     if (m.data_offsets) {
-        auto* span = m.affine_ram<false>(data, 8, 16);
+        auto* span = m.proven_ram<false>(data, 8, 16);
         check(span == base + 8);
         for (unsigned off : {0u, 8u})
             check(m.ram<false>(m.operand<false, true>(data+8+off, span, off, 8, false), 8) == span+off);
@@ -77,7 +77,10 @@ int main() {
     check(s.fixed.accesses == 3 && s.fixed.bytes == 16 && s.fixed.validations == 4 && s.fixed.denials == 1);
     check(s.affine.accesses == 3 && s.affine.bytes == 20 && s.affine.validations == 3 && s.affine.denials == 1);
     check(s.arbitrary.accesses == 1 && s.arbitrary.bytes == 4 && s.arbitrary.validations == 1);
+    check(s.proven.accesses == 2 && s.proven.bytes == 16 &&
+          s.proven.validations == 1 && !s.proven.denials);
     check(s.fills == s.stack.refills + s.fixed.refills + s.affine.refills + s.arbitrary.refills);
     dispatcher.report_memory(3);
     check(!s.stack.accesses && !s.fixed.bytes && !s.affine.validations && !s.arbitrary.refills);
+    check(!s.proven.accesses && !s.proven.bytes && !s.proven.validations && !s.proven.denials);
 }

@@ -300,16 +300,6 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
             for j, expr in direct.items():
                 guards.pop(j, None)
                 operands[j] = expr
-        if data_ranges:
-            # Re-bind a dynamic singleton from its live guest address. It
-            # has no stable-base proof, even after an earlier cache hit.
-            for g in fuse(seq, data_singles=True):
-                reg = g['base']
-                if reg in (4, 5) or len(g['uses']) != 1:
-                    continue
-                j, disp, _, _ = g['uses'][0]
-                if j not in operands and seq[j][0].mnemonic in ('mov', 'movzx', 'movsx', 'movsxd'):
-                    operands[j] = f'm.data_address(data_ranges, regs[{reg}] + {literal(disp)})'
         for j, (i, body, out, cc) in enumerate(seq):
             if retry and j < first:
                 continue

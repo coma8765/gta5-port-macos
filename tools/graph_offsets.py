@@ -65,9 +65,9 @@ def data_spans(seq, fuse, *, data_ranges=0):
         write = int(any(store for _, _, _, store in uses))
         name = f'data{reg}'
         args = f'regs[{reg}], {lo}LL, {hi-lo}'
-        probe = (f'm.affine_ram<{write}>({args}, data_ranges)' if data_ranges
-                 else f'm.proven_ram<{write}>({args})')
-        probes.append((name, probe))
+        if data_ranges:
+            args += ', data_ranges'
+        probes.append((name, f'm.proven_ram<{write}>({args})'))
         for j, disp, width, _ in uses:
             if not 0 < width <= hi-lo or not lo <= disp <= hi-width:
                 raise ValueError('invalid graph data offset')

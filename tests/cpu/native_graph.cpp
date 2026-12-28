@@ -888,8 +888,10 @@ void data_paths() {
             require(counts.accesses == 30 && counts.validations == 15 && !counts.denials &&
                     counts.refills <= 2 && counts.bytes == 240 && !counts.ordinary_validations,
                     "revalidated proven graph loads");
-        require(stats.proven_accesses == 30 && stats.proven_validations == 15 && !stats.proven_denials &&
-                stats.proven_bytes == 240 && !stats.range_hits && !stats.range_misses, "unexpected span coverage");
+        for (const auto& counts : {stats,one,two})
+            require(counts.proven_accesses == 30 && counts.proven_validations == 15 && !counts.proven_denials &&
+                    counts.proven_bytes == 240, "unexpected span coverage");
+        require(!stats.range_hits && !stats.range_misses, "unexpected range cache probe");
         require(one.range_hits+one.range_misses == 15 && two.range_hits+two.range_misses == 15 &&
                 two.range_hits == (alternate ? 13u : 14u) && one.range_hits == (alternate ? 0u : 14u),
                 "incorrect graph data range reuse");
@@ -1061,7 +1063,7 @@ void offset_paths() {
 
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--benchmark-data") {
-#if defined(PS5_ARM_MEMORY_STATS) || !defined(NDEBUG)
+#if defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_MEMORY_SAMPLE) || !defined(NDEBUG)
         throw std::runtime_error("benchmark requires Release without memory diagnostics");
 #else
         benchmark_data();

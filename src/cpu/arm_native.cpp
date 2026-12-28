@@ -133,7 +133,7 @@ struct Machine {
             return width && width <= size && offset <= size - width ? host + offset : nullptr;
         }
     };
-    // A graph invocation has one owner. Rebinding after a register write
+    // Synthetic cache controls only. A graph invocation has one owner. Rebinding after a register write
     // requires a new full-width check against the live guest address.
     // Only RW grants can serve either direction without checking rights.
     template<unsigned N>
@@ -161,24 +161,6 @@ struct Machine {
             ranges.next = (ranges.next + 1) % N;
         });
         return p;
-    }
-    template<unsigned N>
-    struct DataAddress {
-        DataRanges<N>& ranges;
-        uint64_t addr;
-        explicit operator uint64_t() const { return addr; }
-    };
-    template<unsigned N>
-    static DataAddress<N> data_address(DataRanges<N>& ranges, uint64_t addr) { return {ranges, addr}; }
-    template<bool Write, unsigned N>
-    uint8_t* ram(DataAddress<N> access, unsigned size) const {
-        if (!data_offsets) return window<Write>(access.addr, size);
-        auto query = [&] { return window<Write>(access.addr, size, access.ranges); };
-#ifdef PS5_ARM_MEMORY_STATS
-        return checked(memory.native_stats->affine, size, query);
-#else
-        return query();
-#endif
     }
     template<bool Write>
     uint8_t* ram(uint64_t addr, unsigned size) const {
@@ -208,8 +190,9 @@ struct Machine {
         return query();
     }
     template<bool Write>
-    PS5_MEMORY_BOUNDARY uint8_t* proven_ram(uint64_t base, int64_t disp, unsigned size) const {
-        auto* p = affine_ram<Write>(base, disp, size);
+    PS5_MEMORY_BOUNDARY uint8_t* proven_ram(uint64_t base, int64_t disp, unsigned size,
+                                            auto&... ranges) const {
+        auto* p = affine_ram<Write>(base, disp, size, ranges...);
 #ifdef PS5_ARM_MEMORY_STATS
         auto& proof = memory.native_stats->proven;
         ++proof.validations;

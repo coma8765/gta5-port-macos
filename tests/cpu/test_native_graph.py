@@ -66,9 +66,8 @@ class GraphTest(unittest.TestCase):
         for n in (1, 2):
             control = render(offsets={}, data_offsets=True, data_ranges=n)
             self.assertIn(f'Machine::DataRanges<{n}>', control)
-            self.assertNotIn('m.proven_ram', control)
-            self.assertIn('m.affine_ram<0>(regs[6], 8LL, 16, data_ranges)', control)
-            self.assertEqual(control.count('m.read(m.data_address('), 2)
+            self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16, data_ranges)', control)
+            self.assertNotIn('m.data_address(', control)
         with self.assertRaisesRegex(ValueError, 'range controls'):
             render(offsets={}, data_ranges=1)
         with self.assertRaisesRegex(ValueError, 'range controls'):
