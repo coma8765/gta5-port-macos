@@ -11,6 +11,8 @@ void check(bool value, int line = __builtin_LINE()) {
 }
 }
 
+#include "scoped_fetch_test.hpp"
+
 int main() try {
     constexpr uint32_t slot = 0x100000, base = 0x40000000, code = base + 4096;
     constexpr uint32_t label = base + 64, indices = base + 128, table = base + 192;
@@ -166,6 +168,7 @@ int main() try {
         auto proof = capture_resources(*engine, mappings, draw, shaders);
         check(proof.missing.size() == 1 && proof.missing[0].address == indices && draw.resources.empty());
     }
+    declared_fetch_test(*engine,mappings,make,write,slot+32,base+0x600000,base+(8<<20));
     auto first = make({0xc0036300, table, 0, 0x80000000, 4,
                        0xc0087600, 0x0c, texture >> 8, 56u << 20, 0, 0x91b00fac, 0, 0x700000, 0, 0,
                        0xc0016900, 0x318, target >> 8,
