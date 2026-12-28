@@ -1,6 +1,7 @@
 #include "checkpoint/archive.hpp"
 #include "cpu/native_session.hpp"
 #include "scoped_live.hpp"
+#include "runtime/selected_executable.hpp"
 #include "service_timer.hpp"
 #include "window_frame.hpp"
 #include "scoped_validation.hpp"
@@ -1583,7 +1584,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 
 int run_live_session(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
-                    Backend backend, Window* host) {
+                    Backend backend, Window* host, std::string_view selected) {
     Progress progress;
     progress.capture_path = options.capture;
     progress.menu = options.menu;
@@ -1625,6 +1626,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         uint64_t remaining = module_read_budget;
         constexpr std::string_view path = "sce_module/libc.prx";
         const auto image = read_planned_module(*tree, entry, remaining);
+        if (image) verify_selected_executable(*image, selected);
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
@@ -1730,7 +1732,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         retry.failure = false;
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
-        return run_live_session(source, interrupted, retry, backend, host);
+        return run_live_session(source, interrupted, retry, backend, host, selected);
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;
