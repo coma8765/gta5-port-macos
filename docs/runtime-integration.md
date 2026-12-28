@@ -70,6 +70,17 @@ menu, the changed selection after Down and the resulting screen after Cross.
 Keep the files, logs and captures local. A mismatch needs review. Never
 regenerate references from the run under test.
 
+Review the full resolution images alongside the input log. A loading symbol
+can make a black image nonuniform, and background animation can produce three
+distinct files without any response to input. Check the selection marker on
+both rows and identify the new screen after confirmation. Compare with a
+neutral run at the same retired surface IDs when animation obscures the change.
+A returned highlight or an input receipt alone does not prove confirmation.
+Check repeatability at the selected IDs before relying on the images. If the
+same selection animates differently on repeat, record the mismatch and review
+the timing. Keep the exact full-image comparison. Checkpoint-local indexed
+counts need independent alignment to the session’s retired surface IDs.
+
 Each launch uses a new process with `--execute-session --menu-probe-flips A,B,C`.
 The probe starts neutral. After each of the first two captures the next two
 successful guest pad reads deliver the press and release. Missing reads, skipped
