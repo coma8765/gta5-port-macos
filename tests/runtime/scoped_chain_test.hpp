@@ -2,9 +2,10 @@
 
 #include "scoped_chain_sync.hpp"
 #include "scoped_chain_draw.hpp"
+#include "scoped_queue.hpp"
 
 namespace {
-void test_chain_geometry() {
+void test_chain_geometry(auto dispatch) {
     using W = uint32_t;
     const auto surface = gpu::rgba_tiles(0x800000,16,16);
     std::map<W,W> cx{initial_scissors.begin(),initial_scissors.end()};
@@ -20,7 +21,7 @@ void test_chain_geometry() {
     cx[0x192]=0x403;
     const std::array viewport{4.f,8.f,-4.f,8.f,1.f,0.f};
     for (W i=0;i<6;++i) cx[0x10f+i]=std::bit_cast<W>(viewport[i]);
-    constexpr uint64_t buffer=0x1234567800;
+    constexpr uint64_t buffer=base+0x3000;
     std::map<W,W> sh{{0x8b,0x30004},{0x8c,W(buffer>>4)},{0x8d,W(buffer>>36)|(7<<12)},
                      {0xb,4},{0xc,0x76540000},{0xd,0}};
     auto resolve=[&](W first,W count) {
@@ -102,6 +103,7 @@ void test_chain_geometry() {
     image.pixels=original;
     execute();
     check(image.pixels==expected);
+    dispatch(cx,sh,bytes(vs),bytes(ps),bytes(values),surface,original,expected);
     draw.pixel_count=0;
     ps[0]=0xbefc0300; // primitive mask immediately follows the empty PS bank
     image.pixels=original;
@@ -363,7 +365,6 @@ void test_chain_rectangles() {
 
 void test_chain_forwarding() {
     test_chain_rectangles();
-    test_chain_geometry();
     constexpr uint64_t source=0x10000, destination=0x20000;
     ScopedChainState state;
     auto& pixels=state.images[source].pixels;
@@ -460,6 +461,103 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     store(child,0u);
     check(captured.commands.words.front()==terminal[0]);
     engine.protect_data(base,guest_page,6);
+
+    // Reuse the two-face oracle with a real root -> child submission.
+    // The root supplies the vertex offset, the child loads both register
+    // banks and the shader selects the second pair of vertex user words.
+    test_chain_geometry([&](auto cx, auto sh, auto vs, auto ps, auto vertices,
+                            auto surface, const auto& original, const auto& expected) {
+        using W = uint32_t;
+        auto maps = mappings;
+        store(slot,surface.address);
+        auto all = [](uint64_t,uint64_t) { return true; };
+        check(!maps.map(engine,{.rdi=slot,.rsi=surface.size,.rdx=0x32,.rcx=0x10,.r8=guest_page},all,all));
+        store(slot,base);
+        engine.write(surface.address,original);
+        engine.write(base+0x3000,vertices);
+        auto owned = [&](uint64_t at,size_t n,bool) { return maps.owns_virtual(at,n); };
+        services::ScopedShader shaders;
+        auto program = [&](W type,W reg,uint64_t header,auto code) {
+            std::array<W,28> meta{};
+            meta[0]=0x34333231;
+            meta[1]=0x18;
+            meta[8]=64;
+            meta[16]=sizeof(meta);
+            meta[17]=code.size();
+            meta[22]=type<<16;
+            meta[23]=2;
+            meta[24]=reg;
+            meta[26]=reg+1;
+            store(header,meta);
+            const auto at=header+256;
+            engine.write(at,code);
+            check(!shaders.create(engine.memory(),slot+8,header,at,owned));
+            sh[reg]=lo(at>>8);
+            sh[reg+1]=hi(at>>8);
+        };
+        program(2,0xc8,base+0x1000,vs);
+        program(1,8,base+0x1200,ps);
+        cx.insert({{0x318,W(surface.address>>8)},{0x390,0},{0x3b0,(15<<14)|15},
+                   {0x31c,0x8028},{0x31e,0x48},{0x3b8,0x4dc6c000},{0x8e,15},{0x8f,15},
+                   {0x206,0x43f},{0x1c5,4},{0x203,0x10},{0x204,0x80000}});
+        for (W key : {0x31b,0x31d,0x31f,0x321,0x398,0x3a0,0x323,0x324,0x325,0x200,0x205})
+            cx[key]=0;
+        constexpr auto context=base+0x2000, shader=base+0x2800;
+        auto table=[&](uint64_t at,const auto& bank) {
+            for (auto [reg,value] : bank) {
+                store(at,std::array<W,2>{reg,value});
+                at+=8;
+            }
+        };
+        table(context,cx);
+        const std::array<W,40> packets{
+            0xc0064900,0x528,0x20010000,lo(labels),hi(labels),9,0,0,
+            0xc0039f00,lo(context),hi(context),0x80000000,W(cx.size()),
+            0xc0036300,lo(shader),hi(shader),0x80000000,W(sh.size()),
+            0xc0017900,0x242,4,0xc0002f00,1,0xc0012d00,6,2,
+            0xc004105c,5,1,1,0,0,
+            0xc0064900,0x528,0x20010000,lo(labels+8),hi(labels+8),8,0,0};
+        store(child,packets);
+        const auto target=jump(child,packets.size());
+        auto pixels=[&] {
+            std::vector<uint8_t> data(surface.size);
+            engine.read(surface.address,data);
+            return data;
+        };
+        auto render=[&] {
+            table(shader,sh);
+            auto capture=submit(std::array<W,7>{0xc0017900,0x24a,1,target[0],target[1],target[2],target[3]});
+            check(scoped_queue_work(capture,false)==ScopedQueueWork::chain);
+            auto parents=resolve_scoped_chain(engine,maps,capture,descriptor);
+            ScopedQueueRegisters registers;
+            ScopedChainState state;
+            ScopedWriteSet journal(engine,maps,capture,descriptor);
+            const auto before=snapshot();
+            const auto flip=stage_scoped_chain(capture,parents,journal,[]{return tick;},
+                [&](auto packets,auto& writes,W,W) {
+                    stage_scoped_chain_draw(engine,maps,shaders,state,registers,packets,writes,owned);
+                });
+            state.stage(journal);
+            check(flip.handle==5 && flip.index==1 && state.last_target==surface.address);
+            check(before==snapshot() && pixels()==original);
+            journal.commit();
+        };
+        store(labels,std::array<uint64_t,2>{});
+        ++sh[8]; // unregistered pixel program after a staged release
+        try { render(); throw std::logic_error("accepted_unregistered_chain_program"); }
+        catch (const std::runtime_error& e) {
+            check(e.what()==std::string_view("unverified_scoped_chain_shader"));
+        }
+        auto signals=[&] {
+            std::array<uint8_t,16> data{};
+            engine.read(labels,data);
+            return std::bit_cast<std::array<uint64_t,2>>(data);
+        };
+        check(signals()==std::array<uint64_t,2>{} && pixels()==original);
+        --sh[8];
+        render();
+        check(signals()==std::array<uint64_t,2>{9,8} && pixels()==expected);
+    });
 
     // Inherit SET_BASE and GE_INDX_OFFSET, then override both in the child.
     // With no SGPR destination, the argument startVertex is not a vertex ID.
