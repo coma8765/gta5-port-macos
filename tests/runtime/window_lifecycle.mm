@@ -11,6 +11,10 @@ using namespace ps5;
 using namespace ps5::runtime::live_profile;
 using namespace std::chrono_literals;
 
+@interface NSView (LiveHUDTest)
+- (void)updateHUD;
+@end
+
 namespace {
 NSWindow* live_window() {
     for (NSWindow* window in NSApp.windows)
@@ -66,10 +70,27 @@ struct Guest {
             });
             output_scoped_flip(*engine, video, 1, frame.index, readback, true,
                 [&](auto width, auto height, const auto& pixels) {
-                    window.present(make_window_frame(width, height, pixels), ++sequence, 0, 0);
+                    // Deterministic telemetry, independent of the host GPU speed.
+                    window.present(make_window_frame(width, height, pixels), ++sequence,
+                                   12340, before ? 0 : 5670, 890);
                 });
             std::this_thread::sleep_for(100ms);
-            if (window.shown > before) return true;
+            if (window.shown > before) {
+                __block bool matched = false;
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    NSView* view = live_window().contentView;
+                    [view updateHUD];
+                    for (NSView* child in view.subviews) {
+                        if (![child isKindOfClass:NSTextField.class]) continue;
+                        NSString* text = ((NSTextField*)child).stringValue;
+                        if ([text containsString:@"Guest CPU 12.34 ms"] &&
+                            [text containsString:@"Runtime 0.89 ms"] &&
+                            [text containsString:(before ? @"GPU —" : @"GPU 5.67 ms")])
+                            matched = true;
+                    }
+                });
+                return matched;
+            }
         }
         return false;
     }

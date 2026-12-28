@@ -1,5 +1,6 @@
 #include "live.hpp"
 #include "scoped_live.hpp"
+#include "scoped_frame_timing.hpp"
 #include "window.hpp"
 #include "gpu_launch.hpp"
 #include "fex_defaults.hpp"
@@ -865,8 +866,31 @@ void gameplay_policies() {
     }
 }
 
+static void unified_frame_timing() {
+    using namespace std::chrono_literals;
+    using ps5::runtime::live_profile::ScopedFrameTiming;
+    const std::chrono::steady_clock::time_point start{};
+    ScopedFrameTiming frames(start);
+    // Two submissions, including an eleven-second shader wait between them.
+    frames.pause(start + 5ms);
+    frames.resume(start + 11s + 5ms);
+    frames.pause(start + 11s + 10ms);
+    auto first = frames.flip(7500us);
+    if (first.guest_us != 7500 || first.runtime_us != 2500)
+        throw std::logic_error("graphics wait included in runtime");
+    frames.resume(start + 12s);
+    frames.pause(start + 12s + 4ms);
+    auto second = frames.flip(10500us);
+    if (second.guest_us != 3000 || second.runtime_us != 1000)
+        throw std::logic_error("cumulative engine time leaked across flips");
+    auto empty = frames.flip(10500us);
+    if (empty.guest_us || empty.runtime_us)
+        throw std::logic_error("empty flip reused previous timing");
+}
+
 int main(int argc, char** argv) {
     using namespace ps5::runtime::live_profile;
+    unified_frame_timing();
     if (argc == 3) {
         const auto read = [](const char* path) {
             std::ifstream file(path, std::ios::binary);

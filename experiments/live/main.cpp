@@ -469,6 +469,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 if (options.shader_store) shaders.shader_store = options.shader_store;
                 shaders.prepare_shaders = !shaders.shader_exporter.empty();
                 shaders.async_gpu = false;
+                shaders.window = window;
                 options.render = profile::session_renderer(std::move(shaders));
             }
             return profile::run_live_session(argv[1], interrupted, options, plan.backend, window);

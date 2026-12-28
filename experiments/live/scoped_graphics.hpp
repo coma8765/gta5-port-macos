@@ -10,6 +10,7 @@ struct ScopedGraphicsResult {
     ScopedSyncResult sync;
     uint32_t handle{}, index{};
     uint64_t argument{};
+    uint64_t gpu_us{}; // Metal execution only when reported for this flip.
 };
 
 // Fresh graphics state only. Every write is checked against every captured

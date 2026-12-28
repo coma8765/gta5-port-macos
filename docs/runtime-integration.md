@@ -2,6 +2,20 @@
 
 Start with a clean FEX prefix. Follow [FEXCore setup](fexcore.md) to build the pinned dependency with this checkout's patches. Point a Release build at that prefix and a compatible Unicorn installation. Enable BUILD_TESTING, PS5_FEXCORE and PS5_FEX_CHECKED_IR. Use a host with Metal and permission to run signed JIT binaries. Keep old prefixes for comparisons.
 
+## Unified window timing
+
+With `--window IMAGE --execute-session`, FPS counts frames macOS reports as
+presented. Guest CPU shows elapsed time inside guest engine calls, including
+worker handoffs. Runtime shows the rest of the non-graphics interval, including
+service handling and scheduler waits. Both counters reset at each window flip.
+The first interval includes guest startup. Graphics submissions, shader waits
+during submission, readback and presentation are excluded from these counters.
+
+GPU shows Metal command-buffer execution time for automatic draws. A dash
+means that the flip supplied no GPU timestamp, including indexed and CPU-only
+paths. Shader stalls count blocking waits and synchronous deferred shader loads.
+The HUD shows their cumulative duration. These figures do not sum to frame time.
+
 ## Generated tests
 
 ```sh
