@@ -27,6 +27,7 @@ struct Machine {
     uint64_t pc, left, stop, service;
     uint32_t flags;
     uint8_t& cancel;
+    bool scoped_ss;
     uint16_t modified{};
     uint64_t blocks{};
 
@@ -484,7 +485,7 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                             uint64_t service, uint8_t& cancel) {
+                             uint64_t service, uint8_t& cancel, bool scoped_ss) {
     if (!b || !validate_generation(memory)) return 0;
 #ifdef PS5_ARM_NATIVE_REGISTRY
     if (b != lookup(pc)) return 0; // Caller may hold a block from a previous generation.
@@ -498,7 +499,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     memory.native_stats = &memory_stats;
 #endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
-              mxcsr, pc, limit, stop, service, flags, cancel};
+              mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued

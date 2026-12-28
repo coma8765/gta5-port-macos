@@ -434,6 +434,59 @@ struct Cases {
               prior,source,scoped,std::bit_cast<Lanes>(forms[0].result),0);
     }
 
+    void divide_single() {
+        using Words = std::array<uint32_t,8>;
+        auto lanes = [](uint32_t x) {
+            return std::bit_cast<Lanes>(Words{x,0xff800011,12,13,14,15,16,17});
+        };
+        auto result = [](uint32_t x) {
+            return std::bit_cast<Lanes>(Words{x,0xff800011,12,13});
+        };
+        constexpr uint32_t one = 0x3f800000, two = 0x40000000;
+        // The high divisor aliases the destination. Merge the first source's
+        // remaining XMM lanes and clear the upper half of YMM8.
+        probe({0xc5,0x7e,0x6f,0x47,32,
+               0xc4,0x41,0x7a,0x5e,0xc0,
+               0xc5,0x7e,0x7f,7,0xc5,0xfe,0x6f,7},
+              lanes(one),{two,33,44,55},scoped | 4,result(0x3f000000),0);
+        // Sticky precision admits ordinary values to the native FEX guard.
+        probe({0xc4,0xe1,0x7a,0x5e,0xc9,0xc5,0xfe,0x6f,0xc1},
+              lanes(one),{two,33,44,55},0x1fa0,result(0x3f000000),0);
+        for (const auto& mem : {std::vector<uint8_t>{0xc4,0xe1,0x7a,0x5e,0x44,0x0a,108},
+                                std::vector<uint8_t>{0xc5,0xfa,0x5e,6}}) {
+            probe(mem,lanes(one),{two},0x1fa0,result(0x3f000000),0,UINT64_MAX,3,{},4);
+            probe(mem,lanes(one),{0},0x1fa0,result(0x7f800000),4,UINT64_MAX,3,{},4);
+            probe(mem,lanes(one),{0x40400000},0x1f84,result(0x3eaaaaab),0x20,UINT64_MAX,3,{},4);
+            probe(mem,lanes(one),{0xff812345},scoped,result(0xffc12345),1,UINT64_MAX,3,{},4);
+            probe(mem,lanes(one),{0x80000001},0x1fc0,result(0xff800000),4,UINT64_MAX,3,{},4);
+            probe(mem,lanes(0x80800000),{two},0x9f80,result(0x80000000),0x30,UINT64_MAX,3,{},4);
+            probe(mem,lanes(one),{two},0x3f80,lanes(one),0,UINT64_MAX,3,"unsupported_vdivss",4);
+            probe(mem,lanes(one),{two},scoped,lanes(one),0,UINT64_MAX,3,"read_unmapped",4);
+        }
+    }
+
+    void blend_bytes() {
+        Bytes a{}, b{};
+        for (unsigned i = 0; i < 32; ++i) {
+            a[i] = uint8_t(i * 53);
+            b[i] = uint8_t(255 - i);
+        }
+        const auto left = std::bit_cast<Lanes>(a), right = std::bit_cast<Lanes>(b);
+        for (bool wide : {true,false}) {
+            const uint8_t vex = wide ? 0x7d : 0x79;
+            const unsigned width = wide ? 32 : 16;
+            Bytes bytes{};
+            for (unsigned i = 0; i < width; ++i) bytes[i] = a[i] & 128 ? b[i] : a[i];
+            const auto expected = std::bit_cast<Lanes>(bytes);
+            // Mask aliases destination and first input. Ignore the low immediate nibble.
+            probe({0xc4,0xe3,vex,0x4c,0xc1,0x0f},left,right,scoped | 4,expected,0);
+            const std::vector<uint8_t> mem{0xc4,0xe3,vex,0x4c,0x44,0x0a,108,0x03};
+            probe(mem,left,right,scoped,expected,0,UINT64_MAX,3,{},width);
+            // Even an all-clear mask must read the complete memory operand.
+            probe(mem,{},right,scoped,{},0,UINT64_MAX,3,"read_unmapped",width);
+        }
+    }
+
     void unpack_qwords() {
         // PD and QDQ copy raw qwords even with DAZ/FTZ and signaling NaNs.
         const Lanes a{0x7ff0000000000042, sign | 2, sign | 1, 4};
@@ -564,6 +617,8 @@ int main(int argc, char** argv) try {
     auto cpu = make_cpu();
     enable_scoped_vdivss(*cpu);
     Cases cases{*cpu};
+    cases.blend_bytes();
+    cases.divide_single();
     cases.arithmetic();
     cases.truncate();
     cases.widen();

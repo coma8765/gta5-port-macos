@@ -339,8 +339,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool scalar_minmax = scoped_vdivss && map == 1 && !wide && pp >= 2 && (opcode == 0x5d || opcode == 0x5f);
     const bool scalar_double = map == 1 && pp == 3 && !wide &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e);
+    const bool scalar_divide = scoped_vdivss && map == 1 && pp == 2 && !wide && opcode == 0x5e;
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
-        (opcode == 0x5c || ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
+        (opcode == 0x5c || scalar_divide || ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
     const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
         (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
     const bool scalar_fma = map == 2 && pp == 1 && !wide && ((opcode & 0xf9) == 0x99 ||
@@ -467,9 +468,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VPBLENDW repeats its eight word selectors per lane and ignores W.
     const bool blend_immediate = map == 3 && pp == 1 &&
         (opcode == 0x0e || (!w && (opcode == 0x02 || opcode == 0x0c || opcode == 0x0d)));
-    // VBLENDVPS and VBLENDVPD both consume a full register or m128/m256
+    // VBLENDVPS, VBLENDVPD and VPBLENDVB consume a full register or m128/m256
     // operand, even when no element is selected by the mask.
-    const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b);
+    const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b || opcode == 0x4c);
     // VBROADCASTF128 and VBROADCASTI128 duplicate the same checked m128 bits.
     const bool broadcast_half = map == 2 && (opcode == 0x1a || opcode == 0x5a);
     if (broadcast_half && (pp != 1 || w || !wide || direct || lhs)) return {};
@@ -656,8 +657,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = opcode == 0x78 ? 1 : opcode == 0x79 ? 2 : 4;
     } else if (blend_variable) {
         kind = Kind::blend;
-    } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4c) {
-        kind = Kind::blend; // VPBLENDVB xmm, xmm, xmm, xmm
     } else if (insert_dword || insert_byte) {
         kind = Kind::insert;
         length = insert_byte ? 1 : 4;
@@ -885,7 +884,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if ((duplicate_float && wide) || mix_pd || merge_memory || unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if ((duplicate_float && wide) || mix_pd || merge_memory || scalar_divide || (blend_variable && opcode == 0x4c) || unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1078,12 +1077,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!commit_scalar(lanes.data(), status, original)) return {};
         return {next};
     }
-    // VADDSS/VMULSS m32 or VEX3 register and VSUBSS register or memory take the first operand and lanes 1..3 from
-    // VEX.vvvv. The zero-initialized upper half clears YMMH on commit.
+    // Scalar operations merge lanes 1..3 from VEX.vvvv and clear YMMH.
     if (scalar_binary) {
         uint32_t mxcsr{};
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
         const auto original = mxcsr;
+        if (scalar_divide) {
+            if ((mxcsr & ~0x807fu) != 0x1f80) return {0, {}, "unsupported_vdivss"};
+            value[0] = detail::scoped_divide_bits(value[0], rhs[0], mxcsr);
+            if (!commit_scalar(value.data(), mxcsr, original)) return {};
+            return {next};
+        }
         const bool modes = prepare_scoped_fp(scoped_vdivss, mxcsr, value[0], rhs[0]);
         if (modes && (mxcsr & ~63u) != 0x1f80) return {0, {}, "unsupported_scoped_ss_mxcsr"};
         if (opcode == 0x59) {
@@ -1414,10 +1418,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         // The mask register (imm8[7:4]) may alias either input or destination.
         using Bytes = std::array<uint8_t, 32>;
         alignas(uint64_t) Bytes bytes{}, mask{};
-        if (!read(UC_X86_REG_XMM0 + lhs, bytes) ||
-            !read(UC_X86_REG_XMM0 + (selector >> 4), mask)) return {};
+        const auto bank = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
+        if (!read(bank + lhs, bytes) || !read(bank + (selector >> 4), mask)) return {};
         const auto right = std::bit_cast<Bytes>(rhs);
-        for (unsigned i = 0; i < 16; ++i)
+        for (unsigned i = 0; i < length; ++i)
             if (mask[i] & 0x80) bytes[i] = right[i];
         value = std::bit_cast<Vector>(bytes);
     } else if (kind == Kind::blend) {
