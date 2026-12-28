@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 #include <array>
 #include <map>
+#include <optional>
 #include <vector>
 #ifdef PS5_ARM_MEMORY_STATS
 #include <time.h>
@@ -59,6 +60,8 @@ private:
     // Unicorn borrows direct pointers into a demand-paged anonymous mapping.
     // Slices of it can share a 16 KiB host page even after a 4 KiB unmap.
     struct Allocation {
+        const uint64_t host_length;
+        bool registered{};
         std::vector<uint8_t> flags;
         uint8_t* base;
         Allocation(uint64_t size, unsigned elf);
@@ -178,6 +181,16 @@ public:
 private:
     uint8_t* map_region(uint64_t address, uint64_t size, unsigned flags);
 public:
+    // Paused owner only. Retention protects the reservation, not permission
+    // or contents. Reacquire after mapping changes. No live GPU submission.
+    struct SharedSpan {
+        std::shared_ptr<const void> owner;
+        uint64_t generation;
+        uint8_t* base;
+        uint64_t host_length, guest_length, offset, size;
+        unsigned permissions;
+    };
+    [[nodiscard]] std::optional<SharedSpan> shared_span(uint64_t address, uint64_t size, bool write) const;
     uint8_t* map(uint64_t address, uint64_t size, unsigned elf);
     uint8_t* map_gpu_only(uint64_t address, uint64_t size) {
         return map_region(address, size, gpu_only);

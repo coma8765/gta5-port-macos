@@ -58,6 +58,13 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     ps5_sign_cpu(protect_test)
     add_test(NAME cpu.protect COMMAND protect_test)
     set_tests_properties(cpu.protect PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(shared_buffer_test tests/live/shared_buffer.mm src/cpu/fex_memory.cpp)
+    target_include_directories(shared_buffer_test PRIVATE experiments/live src include)
+    target_compile_options(shared_buffer_test PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+    target_link_libraries(shared_buffer_test PRIVATE "-framework Metal" "-framework Foundation")
+    add_test(NAME live.shared_buffer COMMAND shared_buffer_test)
+    set_tests_properties(live.shared_buffer PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+
     add_executable(cross_frame_test tests/cpu/cross_frame.mm)
     target_link_libraries(cross_frame_test PRIVATE ps5_cpu "-framework Metal" "-framework Foundation")
     target_compile_options(cross_frame_test PRIVATE -fobjc-arc)
@@ -305,7 +312,9 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.arm_outer_clock COMMAND arm_outer_clock_test)
         add_test(NAME runtime.arm_outer_clock_report COMMAND "${Python3_EXECUTABLE}" -IB
             "${PROJECT_SOURCE_DIR}/tests/runtime/test_outer_clock.py")
-        set_tests_properties(runtime.arm_outer_clock runtime.arm_outer_clock_report
+        add_test(NAME runtime.uma_transfers COMMAND "${Python3_EXECUTABLE}" -IB
+            "${PROJECT_SOURCE_DIR}/tests/runtime/test_uma_transfers.py")
+        set_tests_properties(runtime.arm_outer_clock runtime.arm_outer_clock_report runtime.uma_transfers
             PROPERTIES TIMEOUT 15 LABELS diagnostic)
     endif()
     if(PS5_ARM_PC_SAMPLE)

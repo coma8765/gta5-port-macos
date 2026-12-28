@@ -147,6 +147,7 @@ inline std::optional<gpu::SubmissionCapture> capture_fragment_storage_prefixes(
             Resource resource{address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(bytes))};
             if (engine.memory().read(address, resource.bytes) != cpu::CopyResult::ok)
                 throw Error{"unreadable_fragment_storage", 0, address, bytes, "resource"};
+            uma::read(direct, capture, "scalar", address, resource.bytes);
             return resource;
         }, [&](const BufferExtent& output, std::size_t offset) {
             validate_dynamic_fill_output(direct, engine, authority.bottom, authority.top, output, offset);

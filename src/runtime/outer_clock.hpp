@@ -124,6 +124,7 @@ public:
         ~Scope() { if (owner) finish(ns(Clock::now())); }
     };
 
+    static unsigned current_return() { return active ? active->sequence + 1 : 0; }
     static bool measuring() { return active != nullptr; }
 
     static void retry() {

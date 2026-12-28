@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <span>
+#include <utility>
 #include <stdexcept>
 
 namespace ps5::services {
@@ -101,6 +102,15 @@ public:
             if (view.contains(address, size)) return view;
         }
         return std::nullopt;
+    }
+
+    // Diagnostic identity for an entire span. The session high-water mark
+    // changes when unrelated allocations are mapped.
+    std::pair<uint64_t, uint64_t> mapping_identity(uint64_t address, uint64_t size) const {
+        for (const auto& [_, a] : allocations)
+            if (DirectView{a.address, a.size, 0}.contains(address, size))
+                return {a.address, a.generation};
+        return {};
     }
 
     // Named allocations are immutable until engine teardown.

@@ -98,17 +98,23 @@ uint8_t* FexMemory::Window::refill(FexMemory& memory, uint64_t address,
     return p;
 }
 
+static uint64_t host_extent(uint64_t size) {
+    static const uint64_t mask = getpagesize() - 1;
+    if (size > PTRDIFF_MAX - mask) throw std::bad_alloc();
+    return (size + mask) & ~mask;
+}
+
 FexMemory::Allocation::Allocation(uint64_t size, unsigned elf)
-    : flags(size / page, static_cast<uint8_t>(elf)) {
+    : host_length(host_extent(size)), flags(size / page, static_cast<uint8_t>(elf)) {
     // macOS may round this up to 16 KiB. Only the requested 4 KiB guest
     // pages are visible, and guest code bytes are never host executable.
-    auto* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    auto* p = mmap(nullptr, host_length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) throw std::bad_alloc();
     base = static_cast<uint8_t*>(p);
 }
 
 FexMemory::Allocation::~Allocation() {
-    munmap(base, page * flags.size());
+    munmap(base, host_length);
 }
 
 FexMemory::Region::Region(uint64_t address, uint64_t size, unsigned elf)
@@ -119,6 +125,25 @@ FexMemory::Region::Region(const Region& source, uint64_t address, uint64_t end)
     : start(address), owner(source.owner),
       permissions(source.permissions.subspan((address - source.start) / page, (end - address) / page)),
       bytes(source.bytes + (address - source.start)), uniform(source.uniform) {}
+
+std::optional<FexMemory::SharedSpan> FexMemory::shared_span(
+        uint64_t address, uint64_t size, bool write) const {
+    constexpr uint64_t limit = 1ull << 47;
+    if (!size || address >= limit || size > limit - address || has_gpu_fences()) return std::nullopt;
+    const auto it = regions.upper_bound(address);
+    if (it == regions.end() || size > it->first - address) return std::nullopt;
+    const auto& r = it->second;
+    // Registration wraps the entire allocation. Reject holes and mixed
+    // permissions even if the requested slice itself would be accessible.
+    const auto length = it->first - r.start;
+    if (address < r.start || length != r.owner->flags.size() * page || !r.uniform)
+        return std::nullopt;
+    const unsigned elf = r.permissions.front();
+    if (elf != 6 && (write || elf != 4)) return std::nullopt;
+    r.owner->registered = true;
+    return SharedSpan{r.owner, data_epoch, r.bytes, r.owner->host_length, length,
+                      address - r.start, size, elf};
+}
 
 uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
     if (elf > 7) throw std::invalid_argument("invalid_mapping");
@@ -186,7 +211,8 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
     data_epoch = code_epoch = next_epoch();
     for (auto it = first; it != last; ++it) {
         auto& r = it->second;
-        if (r.owner.use_count() == 1) continue; // The erase below returns the entire reservation.
+        // Registered storage may remain pinned after the last guest detach.
+        if (r.owner.use_count() == 1 || r.owner->registered) continue;
         // Keep the virtual reservation for surviving slices. Discard only
         // whole host pages inside the hole. This is a residency hint, never
         // a substitute for a new zero-filled mapping on guest address reuse.
