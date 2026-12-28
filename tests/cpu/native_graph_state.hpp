@@ -39,6 +39,7 @@ struct Run {
     uint64_t extra_value{};
     Path* path{};
     bool data_offsets{};
+    bool object_study{};
     bool trace_links{true};
     Observation* observe{};
 };
@@ -102,6 +103,7 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     dispatch.trace_links = cfg.trace_links;
     dispatch.links = {};
     dispatch.data_offsets = cfg.data_offsets;
+    M::object_study = cfg.object_study;
 #ifdef PS5_ARM_MEMORY_STATS
     dispatch.memory_stats = {};
 #endif
