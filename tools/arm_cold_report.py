@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import json
+import statistics
 from pathlib import Path
 
 from arm_host_time import require, stats, unique
@@ -87,6 +88,14 @@ def summary(lines):
     links = [unique([(k, int(v)) for k, v in (x.split('=') for x in row)]) for row in rows('ARM_COLD_LINKS')]
     if links:
         require([r['frame'] for r in links] == sequence, 'incomplete link counts')
+    fractions = []
+    if links:
+        previous = previous_calls = 0
+        for link, row in zip(links, cold):
+            visits, calls = link['invocations'] - previous, row['checked'] - previous_calls
+            require(visits >= 0 and calls >= 0 and visits+calls > 0, 'invalid per-frame counts')
+            fractions.append(100*calls/(calls+visits))
+            previous, previous_calls = link['invocations'], row['checked']
     for name, start, end in [('startup', 1, 1), ('session', 1, len(times)), ('gameplay', 1822, 1940)]:
         if end > len(times):
             continue
@@ -107,7 +116,10 @@ def summary(lines):
         if links:
             invocations = difference([r['invocations'] for r in links])
             require(invocations >= 0 and invocations+attempts > 0, 'invalid invocation count')
-            result[name].update(invocations=invocations, checked_call_pct=100*attempts/(invocations+attempts))
+            window = fractions[start-1:end]
+            result[name].update(invocations=invocations, checked_call_pct=100*attempts/(invocations+attempts),
+                                worst_frame=start+window.index(max(window)), worst_call_pct=max(window),
+                                call_violations=sum(x >= 1 for x in window))
     return result
 
 
@@ -130,10 +142,15 @@ def compare(run, reference, build):
     mismatch = next((i for i, (a, b) in enumerate(zip(candidate[2], control[2]), 1) if a != b), None)
     result.update(parity=candidate == control, first_frame_difference=mismatch,
                   matching_guest=candidate[1] == control[1], matching_files=candidate[3] == control[3])
-    timing = measure(lines, 1822, 1940, rows=True)
+    try:
+        timing = measure(lines, 1822, 1940, rows=True)
+    except ValueError as error:
+        return dict(result, timing_verified=False, timing_error=str(error))
+    result['timing_verified'] = True
     for key, limit in [('cpu_upper_ns', 10_000_000), ('host_ns', 16_000_000)]:
         ns = [row[key] for row in timing['rows']]
-        result[key.removesuffix("_ns")] = dict(stats(ns), passing=sum(x <= limit for x in ns))
+        result[key.removesuffix("_ns")] = dict(stats(ns), median_ms=statistics.median(ns)/1e6,
+                                                violations=sum(x > limit for x in ns))
     return result
 
 
@@ -143,4 +160,4 @@ if __name__ == '__main__':
         parser.add_argument(name, type=Path)
     report = compare(**vars(parser.parse_args()))
     print(json.dumps(report, indent=2))
-    raise SystemExit(0 if report['parity'] and report['trace_complete'] else 1)
+    raise SystemExit(0 if report['parity'] and report['trace_complete'] and report['timing_verified'] else 1)
