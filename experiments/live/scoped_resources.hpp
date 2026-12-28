@@ -1,5 +1,6 @@
 #pragma once
 #include "../gpu/scoped_mip.hpp"
+#include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "scoped_extra_inputs.hpp"
@@ -61,7 +62,7 @@ class Snapshotter {
     bool indexed_inputs = false;
     bool copy_inputs = false;
     size_t feedback_draw{}, feedback_copy{};
-    Address feedback_texture{};
+    gpu::TiledSurface feedback_texture{};
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
     std::set<Address> active_buffers;
@@ -348,16 +349,11 @@ class Snapshotter {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
                 } else if ((d[3] == 0x90990f2e || d[3] == 0x90970f2e) && bank == 0xc && !i) {
                     if (auto image = at<8>(state.sh, bank)) {
-                        if (gpu::scoped_mip_descriptor(*image))
-                            fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
-                        else if (gpu::scoped_rect_mip_descriptor(*image))
-                            fetch(Address(d[0]) << 8, gpu::scoped_rect_mip_bytes);
-                        else if (gpu::scoped_small_mip_descriptor(*image)) {
-                            // The feedback copy replaces mip zero. Only the tail
-                            // is an immutable input to subsequent display draws.
+                        const auto bytes = gpu::scoped_mip_allocation(*image);
+                        if (bytes) {
                             const auto base = Address(d[0]) << 8;
-                            const auto skip = base == feedback_texture ? 65536u : 0u;
-                            fetch(base + skip, gpu::scoped_small_mip_bytes - skip);
+                            const auto skip = feedback_prefix(feedback_texture, base, bytes);
+                            if (skip < bytes) fetch(base + skip, bytes - skip);
                         }
                     }
                     i += 4;
@@ -498,8 +494,9 @@ class Snapshotter {
         if (feedback_draw && p.data() == submission.commands.words.data() + feedback_draw) {
             program(state, 8);
             program(state, 0xc8);
-            if (auto pixel = at<2>(state.sh, 12))
-                feedback_texture = (pointer(*pixel) & 0xffffffffffull) << 8;
+            const auto pixel = at<8>(state.sh, 12);
+            if (!pixel) throw std::runtime_error("missing_feedback_descriptor");
+            feedback_texture = feedback_surface(*pixel);
             return;
         }
         if (feedback_copy && p.data() == submission.commands.words.data() + feedback_copy) {

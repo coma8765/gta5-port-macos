@@ -355,6 +355,21 @@ int main() try {
             bad.commands.words[pos] = 0;
             reject(bad);
         }
+        // Structural scans admit alternate bounded grids. The copy proof
+        // later requires exact equality with both live image views.
+        for (const auto x : {16u,32u}) {
+            auto rectangle = mixed;
+            auto& words = rectangle.commands.words;
+            words[dispatch+1] = x;
+            words[dispatch+2] = 512/x;
+            check(scoped_feedback_offsets(rectangle).second == dispatch);
+            check(plan_scoped_indexed(rectangle).offscreen_dispatch == dispatch);
+            words[dispatch+3] = 2;
+            reject(rectangle);
+            words[dispatch+3] = 1;
+            words[dispatch+1] = UINT32_MAX;
+            reject(rectangle);
+        }
         // Structural eligibility does not imply the feedback evaluator
         // supports this geometry. Keep the copy and barrier offsets intact.
         auto varied = mixed;

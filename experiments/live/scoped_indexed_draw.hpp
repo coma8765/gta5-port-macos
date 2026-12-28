@@ -2,6 +2,7 @@
 #include "../gpu/scoped_mip.hpp"
 #include "../gpu/shader_preparation.hpp"
 #include "scoped_scissors.hpp"
+#include "scoped_feedback_layout.hpp"
 #include "scoped_graphics_user.hpp"
 
 #include "gpu/draw_packet.hpp"
@@ -102,9 +103,10 @@ struct OffscreenBindings {
     indexed_detail::Bank cx, sh, uc;
     std::vector<uint8_t> sampled;
 
-    uint64_t texture_address() const {
-        return (uint64_t(indexed_detail::get(sh, 12)) << 8) |
-               (uint64_t(indexed_detail::get(sh, 13) & 255) << 40);
+    gpu::TiledSurface producer() const {
+        std::array<uint32_t,8> image;
+        for (unsigned i = 0; i < image.size(); ++i) image[i] = indexed_detail::get(sh, 12+i);
+        return feedback_surface(image);
     }
 };
 
@@ -325,20 +327,21 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
                 for (W j = 0; j < image.size(); ++j) image[j] = get(sh,12+j);
                 const bool rectangular = gpu::scoped_rect_mip_descriptor(image);
                 const bool small = gpu::scoped_small_mip_descriptor(image);
-                require(small || rectangular || gpu::scoped_mip_descriptor(image));
+                const auto bytes = gpu::scoped_mip_allocation(image);
+                require(bytes != 0);
                 require(get(sh,20) == 0x600 && get(sh,21) == 0xfff000 &&
                         get(sh,22) == 0x6f00000 && !get(sh,23));
-                const auto bytes = small ? gpu::scoped_small_mip_bytes :
-                                   rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes;
                 const auto base = A(image[0]) << 8;
-                if (small && offscreen && base == offscreen->texture_address()) {
-                    // Keep one stable allocation for every draw using this
-                    // texture. The ordered copy supplies mip zero before Metal.
+                const auto skip = offscreen ? feedback_prefix(offscreen->producer(), base, bytes) : 0;
+                if (skip) {
+                    // Later draws borrow the same storage. Never resize an
+                    // already bound span or substitute a different mip chain.
                     if (offscreen->sampled.empty()) {
-                        const auto tail = fetch(base + 65536, bytes - 65536);
+                        const auto suffix = skip < bytes ? fetch(base + skip, bytes - skip) : Bytes{};
                         offscreen->sampled.resize(bytes);
-                        std::ranges::copy(tail, offscreen->sampled.begin() + 65536);
+                        std::ranges::copy(suffix, offscreen->sampled.begin() + skip);
                     }
+                    require(offscreen->sampled.size() == bytes);
                     draw.texture = offscreen->sampled;
                 } else draw.texture = fetch(base, bytes);
                 draw.coverage = uniform(28, small ? 9 : rectangular ? 6 : 4);
