@@ -16,14 +16,14 @@ concurrency:
 jobs:
   checks:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 250M
+      CCACHE_MAXSIZE: 500M
       FIXTURE_TOOLS: ${{ github.workspace }}/fixture-tools
     steps:
       - uses: actions/checkout@v7
@@ -48,7 +48,21 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: macos-26-xcode-26.5-${{ github.sha }}
           restore-keys: macos-26-xcode-26.5-
-      - name: Configure Release without guest execution
+      - uses: actions/cache@v6
+        with:
+          path: |
+            build/deps/checked-*/prefix
+            build/deps/checked-*/*/opt
+            build/deps/fex-*/prefix
+            build/deps/fex-*/*/lib
+            build/deps/fex-*/*/include
+            build/deps/fex-*/*/generated
+            build/deps/fex-*/*/build/include
+            build/deps/fex-*/*/source/FEXCore
+            build/deps/fex-*/*/source/External/fmt/include
+            build/deps/fex-*/*/source/External/unordered_dense/include
+          key: cpu-xcode26.5-${{ hashFiles('experiments/fex/**', 'experiments/jit-lock/**', 'experiments/cpu/optimized.cmake', 'src/cpu/fex_build.cmake') }}
+      - name: Configure Release with checked Unicorn and FEXCore
         run: |
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
           cd "$RUNNER_TEMP"
@@ -57,7 +71,11 @@ jobs:
           tar -xzf ccache.tgz --strip-components=1 ccache-4.14.4-darwin/ccache
           cd "$GITHUB_WORKSPACE"
           xcodebuild -version
-          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF \
+          python3 -m pip install --target build/deps --only-binary=:all: unicorn==2.1.4
+          curl -fsSL --retry 3 https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4 \
+            -o build/deps/unicorn-2.1.4.tar.gz
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
@@ -65,23 +83,12 @@ jobs:
         run: |
           cmake --build build --parallel 4
           "$RUNNER_TEMP/ccache" --show-stats
-      - name: Sample synthetic archive timings
-        run: |
-          {
-            echo '### Archive streaming (diagnostic only, OS cache uncontrolled)'
-            echo '~~~'
-            for sample in 1 2 3 4 5; do
-              echo "Sample $sample"
-              ./build/archive_stream_bench
-            done
-            echo '~~~'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Test benchmark analysis with synthetic inputs
         run: |
           python3 -B tools/test_cpu_bench.py
           PYTHONPATH=. python3 -B tools/test_session_bench.py
-          python3 -B tests/cpu/test_fex_bench.py
-      - name: Run standard checks
+          # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
+      - name: Run standard, CPU and runtime checks
         run: |
           # CTest silently ignores unknown names in --tests-from-file.
           ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > registered.txt
@@ -89,5 +96,10 @@ jobs:
             echo 'Missing expected tests'
             exit 1
           fi
-          ctest --test-dir build --parallel 4 --tests-from-file "$PWD/.github/macos-standard.txt" \
+          grep -E '^(cpu[._]|runtime[.]|services[.]|ps5_(rosetta|unicorn)_smoke$|synthetic_startup$|integration[.])' registered.txt > execution.txt
+          for test in cpu.fex_vectors cpu.fex_fallback ps5_unicorn_smoke synthetic_startup runtime.startup runtime.session; do
+            grep -Fx "$test" execution.txt
+          done
+          sort -u .github/macos-standard.txt execution.txt > selected.txt
+          ctest --test-dir build --parallel 4 --tests-from-file "$PWD/selected.txt" \
             --no-tests=error --output-on-failure
