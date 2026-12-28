@@ -8,6 +8,7 @@
 #include "scoped_video.hpp"
 #include "scoped_write_set.hpp"
 #include "services/scoped_shader.hpp"
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -215,18 +216,30 @@ struct ScopedChainState {
 inline void stage_chain_triangles(const ChainDraw& draw, std::span<const uint8_t> vs,
         std::span<const uint8_t> ps, auto&& read, auto&& emit) {
     const auto& r = draw.raster;
-    if (draw.vertex_count < 2 || !draw.pixel_count)
+    if (draw.vertex_count > draw.vertex.size() || draw.pixel_count > draw.pixel.size() ||
+        draw.input_count > draw.interpolants.size())
         throw std::runtime_error("unsupported_scoped_chain_triangles");
-    const auto base = (uint64_t(draw.vertex[0]) << 4) | (uint64_t(draw.vertex[1] & 0xfff) << 36);
-    const auto size = uint64_t(draw.vertex[1] >> 12) << 4;
-    if (!base || !size || base > (1ull<<48)-size)
-        throw std::runtime_error("invalid_scoped_chain_input");
-    const auto data = read(base,size);
-    if (data.size() != size) throw std::runtime_error("invalid_scoped_chain_input");
+    const auto user = std::span(draw.vertex).first(draw.vertex_count);
+    // A load must match a complete packed view in the declared user bank.
+    // Reuse one protected snapshot across lanes and primitives. A second
+    // allocation would invalidate the borrowed input scratch span.
+    decltype(read(uint64_t{},size_t{})) data{};
+    uint64_t base{};
+    auto fetch = [&](uint64_t at, uint32_t size) -> std::span<const uint8_t> {
+        if (data.empty()) {
+            const std::array view{uint32_t(at>>4),uint32_t(at>>36) | ((size>>4)<<12)};
+            if (!at || std::search(user.begin(),user.end(),view.begin(),view.end()) == user.end())
+                throw std::runtime_error("invalid_scoped_chain_input");
+            data = read(at,size);
+            base = at;
+        }
+        if (at!=base || data.size()!=size) throw std::runtime_error("invalid_scoped_chain_input");
+        return data;
+    };
     if (!draw.ids.empty() && draw.ids.size()!=r.vertex_count)
         throw std::runtime_error("invalid_scoped_chain_indices");
     for (uint32_t i = 0; i < r.vertex_count; i += 3) {
-        auto triangle = run_scoped_chain_shader(vs,ps,data,base,r.first_vertex+i,
+        auto triangle = execute_chain_triangle(vs,ps,user,fetch,r.first_vertex+i,
             std::span(draw.interpolants).first(draw.input_count), std::span(draw.pixel).first(draw.pixel_count),
             draw.ids.empty() ? draw.ids : draw.ids.subspan(i,3));
         triangle.scissor = draw.scissor;

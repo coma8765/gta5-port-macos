@@ -62,7 +62,7 @@ void test_chain_geometry() {
     // Load by absolute vertex ID, export PARAM3 and select it through
     // ATTR1. The leading record must be skipped. Two complementary faces
     // use different provoking colors, exposing repeated local IDs.
-    const std::array<W,26> vs{
+    std::array<W,26> vs{
         0xbefc03ff,0x1003,0xbf900009,0xbefe0381,0xbeff0380,0xf8000941,0,0xbefe0387,
         0x8f808408,0x8701ff01,65535,0x8801ff01,65536,0xbe8203ff,112,0xbe8303ff,0x30005004,
         0xd569000a,(261u<<9)|144u,0xe0381000,0x80000c0a,0xf80008cf,0x0f0e0d0c,
@@ -91,6 +91,35 @@ void test_chain_geometry() {
         std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&color,4);
     }
     check(image.pixels==expected);
+    // Select the same buffer through s[10:11]. The unused leading
+    // pair is null and must never trigger a speculative guest read.
+    sh[0x8b]=0x30008;
+    sh[0x8e]=sh[0x8c];
+    sh[0x8f]=sh[0x8d];
+    sh[0x8c]=sh[0x8d]=0;
+    vs[8]=0x8f80840a;
+    draw=resolve(1,6);
+    image.pixels=original;
+    execute();
+    check(image.pixels==expected);
+    draw.pixel_count=0;
+    ps[0]=0xbefc0300; // primitive mask immediately follows the empty PS bank
+    image.pixels=original;
+    execute();
+    check(image.pixels==expected);
+    ps[0]=0xbefc0302;
+    reject(execute); // s2 is now undefined
+    draw=resolve(1,6);
+    draw.vertex[3]-=1u<<12; // shader descriptor exceeds the bound view
+    reject(execute);
+    draw=resolve(1,6);
+    draw.vertex_count=3; // s11 unavailable
+    reject(execute);
+    check(image.pixels==expected);
+    sh[0x8b]=0x30004;
+    sh[0x8c]=sh[0x8e];
+    sh[0x8d]=sh[0x8f];
+    vs[8]=0x8f808408;
     // Turn the two faces into one indexed list. Reverse winding without
     // changing the provoking vertices. The selected interval starts one
     // element into the buffer. The disabled SGPR ignores vertexOffset.
