@@ -12,9 +12,11 @@ from threading import Event
 import time
 
 if __package__:
+    from .arm_runtime_criteria import coverage
     from .session_matrix import indexed_executable
     from . import ssh_bench as bench
 else:
+    from arm_runtime_criteria import coverage
     from session_matrix import indexed_executable
     import ssh_bench as bench
 
@@ -28,7 +30,18 @@ OPTIONS = ["--execute-session", "--extended-mappings", "--validate-runtime",
            "--stop-after-first-submission", "--scoped-seconds", "1200"]
 
 
-def score(report, log, returncode, *, warmup=False):
+def startup_coverage(log):
+    sample = coverage(log.splitlines())
+    if sample["status"] != "pass" or sample["sequence"] != 0:
+        raise ValueError("startup coverage failed: " + sample.get(
+            "reason", "require sequence zero, owner execution, no rejections and >=98% precompiled"))
+    return dict(precompiled_charges=sample["precompiled"], checked_charges=sample["fex"],
+                other_charges=sample["other"], total_charges=sample["total"],
+                precompiled_pct=sample["precompiled_pct"], rejected=sample["rejected"],
+                owner_runs=sample["owner_runs"], adapter_runs=sample["adapter_runs"])
+
+
+def score(report, log, returncode, *, warmup=False, require_coverage=False):
     if (returncode != 0 or report.get("executed") is not True or
             report.get("reason") != "submission_ready" or
             report.get("graphics_submission") != "graphics" or
@@ -44,6 +57,11 @@ def score(report, log, returncode, *, warmup=False):
         raise ValueError("qualification cache miss")
     if re.findall(r"^CPU_BACKEND (.+)$", log, re.M)[-1:] != ["fexcore"]:
         raise ValueError("unexpected backend")
+    counters = {}
+    if require_coverage:
+        counters = startup_coverage(log)
+        # Match coverage() and exclude engines used for CPU qualification.
+        log = log.rsplit("\nCPU_BACKEND ", 1)[-1]
     line, = [s for s in log.splitlines() if s.startswith("ARM_NATIVE ")]
     seq, probes, entries, charges, blocks, validations, rejected, fex, ticks = map(int, line.split()[1:])
     if (seq or rejected or min(entries, blocks, validations) <= 0 or
@@ -51,7 +69,7 @@ def score(report, log, returncode, *, warmup=False):
         raise ValueError("invalid native execution evidence")
     return dict(command_words=report["command_words"], entries=entries, blocks=blocks,
                 fex_retired=fex, observed_packets=1, retired_submissions=0, rendered_frames=0,
-                presented_frames=0, gpu_ms=None, presentation_fps=None)
+                presented_frames=0, gpu_ms=None, presentation_fps=None, **counters)
 
 
 def summary(rows):
@@ -93,17 +111,27 @@ def launch_env(indexed):
     return env
 
 
-def native_program(header, scoped_sources, version=0):
+def native_program(header, scoped_sources, version=0, *, image_range=False):
     # Code generation may change. Match the immutable guest bytes, their
     # addresses, and the ordered entry table independently of block bodies.
     identity = hashlib.sha256()
     table = None
     populated = set()
     markers = []
+    range_count = 0
     with header.open("rb") as lines:
         for line in lines:
             if b"PS5_ARM_OWNER_GRAPHS" in line or b"PS5_ARM_DATA_OFFSETS" in line:
                 markers.append(line.strip())
+            if image_range and b"PS5_ARM_IMAGE_RANGE" in line:
+                match = re.fullmatch(rb"#define PS5_ARM_IMAGE_RANGE (0x[0-9a-f]+)ULL, ([0-9]+)ULL", line.strip())
+                if not match:
+                    raise ValueError("malformed native image range")
+                base, size = int(match[1], 16), int(match[2])
+                if not 0 < base < base + size <= 1 << 47:
+                    raise ValueError("invalid native image range")
+                range_count += 1
+                identity.update(line)
             if version == 2 and b"control_graph" in line:
                 raise ValueError("stale control graph")
             if scoped_sources and b"fp::select_ss<" in line and not re.search(
@@ -124,6 +152,8 @@ def native_program(header, scoped_sources, version=0):
         raise ValueError("missing generated program tables")
     expected = [f"#define PS5_ARM_OWNER_GRAPHS {version}".encode(),
                 b"#define PS5_ARM_DATA_OFFSETS 1"] if version else []
+    if image_range and range_count != 1:
+        raise ValueError("native image range differs from generator")
     if markers != expected:
         raise ValueError("native graph mode differs from generator")
     return identity.hexdigest()
@@ -144,7 +174,7 @@ def native_headers(settings, single):
     return headers, False
 
 
-def generated(build, source, headers, recipe, *, direct=False):
+def generated(build, source, headers, recipe, *, direct=False, single=False):
     registry = build / "native_registry.hpp"
     if direct:
         if len(headers) != 1 or registry.exists():
@@ -155,7 +185,9 @@ def generated(build, source, headers, recipe, *, direct=False):
             raise ValueError("native registry differs from configured headers")
     emitter = source / "tools/arm_native.py"
     graph = source / "tools/native_graph_emit.py"
-    versions = re.findall(r"#define PS5_ARM_OWNER_GRAPHS (\d+)", emitter.read_text())
+    source_text = emitter.read_text()
+    image_range = single and "#define PS5_ARM_IMAGE_RANGE " in source_text
+    versions = re.findall(r"#define PS5_ARM_OWNER_GRAPHS (\d+)", source_text)
     if versions not in ([], ["1"], ["2"]):
         raise ValueError("unknown owner graph generator")
     version = int(versions[0]) if versions else 0
@@ -170,7 +202,10 @@ def generated(build, source, headers, recipe, *, direct=False):
         raise ValueError("unknown scalar generator")
     scoped_sources = "{lhs}" in calls[0]
     paths = list(map(Path, headers))
-    modified = max(p.stat().st_mtime_ns for p in (emitter, generator, graph))
+    dependencies = [emitter, generator, graph]
+    if single and "native_warm.fallback_paths(" in source_text:
+        dependencies.append(source / "tools/native_warm.py")
+    modified = max(p.stat().st_mtime_ns for p in dependencies)
     built = (build / "ps5_live").stat().st_mtime_ns
     if ((recipe and not recipe.stat().st_size) or (not direct and registry.stat().st_mtime_ns > built) or
             any(not modified <= p.stat().st_mtime_ns <= built for p in paths)):
@@ -179,7 +214,7 @@ def generated(build, source, headers, recipe, *, direct=False):
                 mode=f"owner-v{version}" if version else "legacy", graph=bench.digest(graph),
                 generator=bench.digest(generator), emitter=bench.digest(emitter),
                 registry=None if direct else bench.digest(registry),
-                programs=[native_program(p, scoped_sources, version) for p in paths])
+                programs=[native_program(p, scoped_sources, version, image_range=image_range) for p in paths])
 
 
 def comparable(ctx, revision, *, single=False):
@@ -221,7 +256,7 @@ def check_match(left, right, before, after, *, single=False):
         raise Unmatched("different conditions or identical revisions")
 
 
-def measure(binary, source, folder, lease, *, warmup, indexed=None):
+def measure(binary, source, folder, lease, *, warmup, indexed=None, require_coverage=False):
     bench.preflight()
     folder.mkdir(mode=0o700)
     (folder / "thermal").write_text(bench.output("pmset", "-g", "therm"))
@@ -262,7 +297,8 @@ def measure(binary, source, folder, lease, *, warmup, indexed=None):
     try:
         report = json.loads((folder / "stdout").read_bytes())
         row["reason"] = report["reason"]
-        row.update(score(report, (folder / "stderr").read_text(), proc.returncode, warmup=warmup))
+        row.update(score(report, (folder / "stderr").read_text(), proc.returncode, warmup=warmup,
+                         require_coverage=require_coverage))
         if row["peers"]:
             raise ValueError("concurrent runner")
     except (KeyError, TypeError, ValueError) as exc:
@@ -286,7 +322,7 @@ def context(build, sources, paths=(), recipe=None):
         raise ValueError("missing build source")
     headers, direct = native_headers(settings, len(sources) == 1)
     boot = bench.output("sysctl", "-n", "kern.bootsessionuuid")
-    native = generated(build, source, headers, recipe, direct=direct)
+    native = generated(build, source, headers, recipe, direct=direct, single=len(sources) == 1)
     return dict(generated=native, indexed=indexed_config(paths), boot=hashlib.sha256(boot.encode()).hexdigest(),
                 cpu=bench.output("sysctl", "-n", "machdep.cpu.brand_string"),
                 os=bench.output("sw_vers", "-buildVersion"), args=OPTIONS,
@@ -392,7 +428,8 @@ def main():
                 key = slots[index]
                 folder = args.output / f"{key}-{n}"
                 try:
-                    row = measure(binary, source, folder, lease, warmup=n == 0, indexed=conditions["indexed"])
+                    row = measure(binary, source, folder, lease, warmup=n == 0, indexed=conditions["indexed"],
+                                  require_coverage=args.single and args.revision != BASE)
                 except TimeoutError:
                     row = dict(error="timeout")
                 result[key if n else "warmup"].append(row)
