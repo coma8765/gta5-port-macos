@@ -27,3 +27,17 @@ function(ps5_native_registry output)
     string(APPEND body "static constexpr Program programs[] = {\n${records}};\n")
     file(CONFIGURE OUTPUT "${output}" CONTENT "${body}" @ONLY)
 endfunction()
+
+function(ps5_warm_packages target header)
+    get_filename_component(prefix "${header}" NAME_WE)
+    set(outputs "${header}")
+    set(index 0)
+    foreach(input IN LISTS ARGN)
+        list(APPEND outputs "${CMAKE_CURRENT_BINARY_DIR}/${prefix}-${index}.bin")
+        math(EXPR index "${index}+1")
+    endforeach()
+    add_custom_command(OUTPUT ${outputs}
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_modules.py" "${header}" ${ARGN}
+        DEPENDS tools/arm_modules.py ${ARGN} VERBATIM)
+    add_custom_target(${target} DEPENDS ${outputs})
+endfunction()
