@@ -136,7 +136,11 @@ void block_move_test() {
     words[15]=source;
     reject(prepare,"block_move_alias");
     words[15]=dst;
-    for (std::string_view mode : {"collision","bounds","stale","valid"}) {
+    reject([&]{ block_move_grid(0,64,std::array<W,4>{0,9,0,0},map,70,77); },
+           "invalid_block_move_bounds");
+    reject([&]{ block_move_grid(0,64,std::array<W,4>{1,9,UINT32_MAX,0},map,70,77); },
+           "invalid_block_move_bounds");
+    for (std::string_view mode : {"collision","bounds","budget","stale","valid"}) {
         auto indices=map;
         if (mode=="collision") indices[1]=indices[0];
         if (mode=="bounds") indices[1]=UINT32_MAX;
@@ -145,10 +149,28 @@ void block_move_test() {
         auto work=prepare();
         ScopedWriteSet journal(*host,mappings,frame,base+512);
         auto stage=[&]{work.stage(*host,mappings,frame,journal,grids[0]);};
-        if (mode=="collision" || mode=="bounds") {
-            reject(stage,mode=="collision" ? "block_move_collision" : "invalid_block_move_bounds");
+        if (mode=="budget") {
+            work.budget=work.launches[0].move->bytes-1;
+            reject(stage,"block_move_budget");
             check(work.next==0 && read()==original);
             continue;
+        }
+        if (mode=="collision" || mode=="bounds") {
+            // Failure must discard even an earlier, unrelated private write.
+            journal.stage(base+32768,std::array<uint8_t,4>{1,2,3,4});
+            reject(stage,mode=="collision" ? "block_move_collision" : "invalid_block_move_bounds");
+            check(work.next==0 && read()==original);
+            try { journal.commit(); check(false); } catch (const std::runtime_error&) {}
+            std::array<uint8_t,4> untouched{};
+            host->read(base+32768,untouched);
+            check(untouched==std::array<uint8_t,4>{});
+            continue;
+        }
+        if (mode=="valid") {
+            // An earlier producer has staged the table but guest memory
+            // still contains colliding indices. Only ordered reads work.
+            host->write(table,bytes(std::array<W,9>{}));
+            journal.stage(table,bytes(map));
         }
         stage();
         check(work.next==1 && read()==original);
