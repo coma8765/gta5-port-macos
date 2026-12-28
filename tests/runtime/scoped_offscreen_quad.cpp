@@ -114,6 +114,7 @@ struct Fixture {
         return validate_offscreen_quad(cx, sh, uc, index, [&](uint64_t address, size_t bytes) {
             // No readable padding between attributes. Require that each
             // fetch requests exactly its independent logical input.
+            if (!memory.contains(address)) throw std::runtime_error("unowned_feedback_input");
             auto data = memory.at(address);
             if (bytes != data.size()) throw std::logic_error("unexpected read width");
             if (truncate && address == vertices + 112) data.pop_back();
@@ -121,6 +122,23 @@ struct Fixture {
         }, width, height);
     }
 };
+
+// Independent V# slots, selector padding, different strides and offsets.
+// The original slot and interleaved stream are deliberately absent.
+void split(Fixture& f) {
+    f.memory.erase(table);
+    f.put(metadata, std::array<uint32_t,2>{
+        0xf8000000u | (4u<<14) | (74u<<7) | (2u<<5) | 31u,
+        (8u<<14) | (3u<<5) | 5u}); // format zero keeps the raw RG32F
+    f.put(table+31*16, std::array<uint32_t,4>{0x1000,20u<<16,4,0x5204});
+    f.put(table+5*16, std::array<uint32_t,4>{0x2000,16u<<16,4,0x4022c});
+    for (unsigned i = 0; i < 4; ++i) {
+        f.memory[0x1004+i*20] = f.memory.at(vertices+i*32);
+        f.memory[0x2008+i*16] = f.memory.at(vertices+i*32+16);
+        f.memory.erase(vertices+i*32);
+        f.memory.erase(vertices+i*32+16);
+    }
+}
 
 void reject(auto change) {
     Fixture fixture;
@@ -182,7 +200,38 @@ int main() try {
     reject([](Fixture& f) { f.index.bytes = 11; });
     reject([](Fixture& f) { f.memory.at(indices)[10] = 2; });
     reject([](Fixture& f) { f.memory.at(uniforms)[32] ^= 1; });
-    reject([](Fixture& f) { f.memory.at(metadata)[4] ^= 1; });
+    Fixture separate;
+    split(separate);
+    if (separate.validate() != target) throw std::runtime_error("split attributes rejected");
+    Fixture interleaved;
+    interleaved.put(metadata, std::array<uint32_t,2>{0x2027,0x42027});
+    interleaved.memory[table+7*16] = interleaved.memory.at(table);
+    interleaved.memory.erase(table);
+    if (interleaved.validate() != target) throw std::runtime_error("alternate V# rejected");
+    try {
+        interleaved.memory.at(metadata)[4] ^= 1;
+        interleaved.validate();
+        throw std::logic_error("read missing descriptor");
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "unowned_feedback_input") throw;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        reject([i](Fixture& f) { split(f); f.memory.at(0x1004+i*20)[0] ^= 1; });
+        reject([i](Fixture& f) { split(f); f.memory.at(0x2008+i*16)[4] ^= 1; });
+    }
+    for (unsigned i : {3u,7u})
+        reject([i](Fixture& f) { f.memory.at(metadata)[i] |= 4; });
+    reject([](Fixture& f) { f.memory.at(metadata)[0] ^= 32; }); // wrong selectors
+    reject([](Fixture& f) { f.put(metadata, std::array<uint32_t,2>{(27u<<7)|32u,0x42020}); });
+    reject([](Fixture& f) { split(f); f.memory.at(table+5*16)[8] = 3; });
+    reject([](Fixture& f) { split(f); f.memory.at(table+31*16)[6] = 12; });
+    reject([](Fixture& f) { split(f); f.memory.at(table+5*16)[15] = 1; });
+    reject([](Fixture& f) { split(f); f.memory.at(metadata)[5] |= 0x40; });
+    reject([](Fixture& f) { f.sh[0x90] = f.sh[0x91] = 0; });
+    reject([](Fixture& f) { split(f); f.sh[0x90] = 0xfffffff0; f.sh[0x91] = 65535; });
+    reject([](Fixture& f) { split(f); f.sh[0x90] = uint32_t(target)-31*16; f.sh[0x91] = target>>32; });
+    reject([](Fixture& f) { f.put(table, std::array<uint32_t,4>{0xfffffff0,0x20ffff,4,0x5204}); });
+    reject([](Fixture& f) { f.put(table, std::array<uint32_t,4>{uint32_t(target),0x200000 | uint32_t(target>>32),4,0x5204}); });
     reject([](Fixture& f) { f.memory.at(table)[8] = 3; });
     reject([](Fixture& f) { f.memory.at(vertices+32)[0] ^= 1; });
     reject([](Fixture& f) { f.memory.at(vertices+112)[0] ^= 1; });

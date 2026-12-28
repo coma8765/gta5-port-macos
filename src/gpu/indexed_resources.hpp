@@ -2,6 +2,7 @@
 #include "gpu/compiled_draw.hpp"
 #include "gpu/dcc_sample.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_vertex_fetch.hpp"
 #include "gpu/indexed_bgra.hpp"
 #include <functional>
 #include <variant>
@@ -111,39 +112,15 @@ class Resolver {
             require(location < used.size() && !used[location] && it != declared.end(),"invalid_indexed_attributes");
             used.set(location);
             const Word attr = fetch<Word>(attrs+location*4);
-            auto d = fetch<std::array<Word,4>>(table+(attr&31)*16);
-            // DecodeVertexStageInfo replaces format and selectors before
-            // adding the selected attribute offset to the V# address.
-            if (const Word packed = (attr>>5)&511) {
-                const Word n = (packed&3)+1;
-                const Word selectors = 4 | ((n>1?5:0)<<3) | ((n>2?6:0)<<6) | ((n>3?7:1)<<9);
-                d[3] = (d[3]&~0x7ffffu) | ((packed>>2)<<12) | selectors;
-            }
-            Word components, bytes = 4;
-            switch (d[3]) {
-            case 0x14204: components = 1; break;
-            case 0x1b22c: case 0x1d22c: components = 2; break;
-            case 0x38fac: case 0x39fac: case 0x3cfac: components = 4; break;
-            case 0x4022c: components = 2; bytes = 8; break;
-            case 0x4a3ac: components = 3; bytes = 12; break;
-            case 0x4dfac: components = 4; bytes = 16; break;
-            default: throw Error{"unsupported_indexed_vertex_format",in.draw.packet_word_offset};
-            }
-            const Word offset = (attr>>14)&4095, stride = d[1]>>16;
-            const bool instance = (attr>>26)&1;
-            const Word first = instance ? 0 : minimum, last = instance ? p.instances-1 : maximum;
-            const Address base = d[0] | (Address(d[1]&65535)<<32);
-            require(base && !(base%4) && !(offset%4) && !(stride%4) && stride <= 2048 &&
-                    offset+bytes <= stride && last < d[2],"invalid_indexed_vertex_extent");
-            check_resource_range(base,Address(stride)*d[2]);
-            d[0] = Word(base+offset);
-            d[1] = (stride<<16) | Word((base+offset)>>32);
+            const auto raw = fetch<std::array<Word,4>>(table+(attr&31)*16);
+            const auto [d,address,components,bytes,stride,instance,first,last] =
+                decode_indexed_vertex_fetch(attr,raw,minimum,maximum,p.instances,in.draw.packet_word_offset);
             require(it->components == 4 && it->format_components && it->format_components <= components &&
                     it->fetch_index == instance && std::ranges::equal(d,it->guest_descriptor),
                     "indexed_attribute_mismatch");
             const auto prefix = Address(first)*stride;
             out.streams.push_back({location,(d[3]>>12)&127,stride,instance,prefix,
-                read(base+offset+prefix,Address(last-first)*stride+bytes,prefix)});
+                read(address+prefix,Address(last-first)*stride+bytes,prefix)});
         }
     }
 

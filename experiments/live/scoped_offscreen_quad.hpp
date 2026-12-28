@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/commands.hpp"
+#include "gpu/indexed_vertex_fetch.hpp"
 
 #include <array>
 #include <bit>
@@ -102,22 +102,36 @@ inline uint64_t validate_offscreen_quad(const std::map<uint32_t,uint32_t>& cx,
     constexpr W one = 0x3f800000;
     const std::array<float,12> transform{w,h,0,0,1,1,0,0,1.f/w,1.f/h,1,1};
     require(constants == std::bit_cast<decltype(constants)>(transform));
-    // Both attributes use descriptor slot zero, per vertex. The metadata
-    // replaces the raw format with RGBA32F at +0 and RG32F at +16.
+    // The verified VS reads two consecutive selectors. Each independently
+    // selects a V# and an offset. Only bit 26 selects instance indexing.
     std::array<W,2> metadata{};
     fetch(pointer(0x92), metadata);
-    require(metadata == std::array<W,2>{0x26e0,0x42020});
+    const auto table = pointer(0x90);
+    require(table && table < end);
+    W previous = 32;
     std::array<W,4> buffer{};
-    fetch(pointer(0x90), buffer);
-    require((buffer[1] >> 16) == 32 && buffer[2] >= 4 && buffer[3] == 0x5204);
-    const auto base = buffer[0] | (uint64_t(buffer[1] & 65535) << 32);
-    require(base && uint64_t(buffer[2]) * 32 <= end - base);
-    // Read only the XY components selected by the two format loads.
-    for (W i = 0; i < 4; ++i) {
-        const std::array<W,2> corner{i & 1 ? 0u : one, i & 2 ? 0u : one};
-        for (W offset : {0u,16u}) {
+    for (W attr : metadata) {
+        require(!(attr & (1u << 26)));
+        const W slot = attr & 31;
+        if (slot != previous) fetch(table + 16 * slot, buffer);
+        previous = slot;
+        // Reader::format selects the original V# when the seven format
+        // bits are zero, regardless of the component selector bits.
+        if (!((attr >> 7) & 127)) attr &= ~(3u << 5);
+        gpu::IndexedVertexFetch view{};
+        try {
+            view = gpu::decode_indexed_vertex_fetch(attr,buffer,0,3,1,0);
+        } catch (const gpu::Error&) {
+            throw std::runtime_error("unsupported_offscreen_quad");
+        }
+        // BUFFER_LOAD_FORMAT_XY consumes exactly two float32 lanes from
+        // RG32F, RGB32F or RGBA32F. The decoder bounds the full format.
+        const W format = view.descriptor[3];
+        require(format == 0x4022c || format == 0x4a3ac || format == 0x4dfac);
+        for (W i = 0; i < 4; ++i) {
+            const std::array<W,2> corner{i & 1 ? 0u : one, i & 2 ? 0u : one};
             std::array<W,2> xy{};
-            fetch(base + i*32 + offset, xy);
+            fetch(view.address + i*view.stride, xy);
             require(xy == corner);
         }
     }
