@@ -140,7 +140,11 @@ struct Machine {
     [[gnu::noinline]] uint8_t* dynamic_ram(uint64_t addr, unsigned size) const {
         auto& s = *memory.native_stats;
         const auto fills = s.fills;
-        auto* p = checked(s.arbitrary, size, [&] { return window<Write>(addr, size); });
+        uint8_t* direct{};
+        auto* p = checked(s.arbitrary, size, [&] {
+            direct = arena<Write>(addr, size);
+            return direct ? direct : window<Write>(addr, size);
+        });
         auto kind = site.kind;
         if (kind == Kind::first) {
             auto it = s.previous.find(site.pc);
@@ -149,6 +153,13 @@ struct Machine {
             if (p) s.previous[site.pc] = addr;
         }
         const auto index = static_cast<size_t>(kind);
+        auto& grant = s.arena_dynamic[index];
+        grant.validations += memory.arena_activity.requested;
+        if (direct) {
+            grant.payload(size);
+            ++s.direct_hits;
+            if (site.graph) s.arena_graphs[site.graph][index].payload(size);
+        }
         auto& part = s.dynamic[index];
         ++part.validations;
         part.refills += s.fills - fills;
@@ -168,6 +179,15 @@ struct Machine {
 #endif
         return windows.select(addr).access<Write>(memory, addr, size);
     }
+    // The owner publishes rights only for the opt-in, GPU-aware runtime.
+    // Never use an immediate grant to construct a persistent window.
+    template<bool Write>
+    PS5_MEMORY_BOUNDARY uint8_t* arena(uint64_t addr, unsigned size) const {
+#ifdef PS5_ARM_WINDOW_REPLAY
+        if (replay) return nullptr;
+#endif
+        return memory.arena_access<Write>(addr, size);
+    }
     struct Grant {
         uint64_t start{}, size{};
         uint8_t* host{};
@@ -181,6 +201,10 @@ struct Machine {
 #ifdef PS5_ARM_MEMORY_STATS
         if (data_offsets)
             return dynamic_ram<Write>(addr, size);
+#else
+        if (data_offsets) {
+            if (auto* p = arena<Write>(addr, size)) return p;
+        }
 #endif
         return window<Write>(addr, size);
     }
@@ -270,6 +294,18 @@ struct Machine {
 #endif
         const auto addr = access.address;
         if (addr >= end || size > end - addr) return nullptr;
+        if (data_offsets) {
+            auto* direct = arena<false>(addr, size);
+#ifdef PS5_ARM_MEMORY_STATS
+            auto& s = *memory.native_stats;
+            s.arena_fixed.validations += memory.arena_activity.requested;
+            if (direct) {
+                s.arena_fixed.payload(size);
+                ++s.direct_hits;
+            }
+#endif
+            if (direct) return direct;
+        }
         if ((size != 4 && size != 8) || size > 4096 - addr % 4096) {
 #ifdef PS5_ARM_WINDOW_REPLAY
             if (replay) {
@@ -685,7 +721,17 @@ void Dispatcher::report_memory(uint64_t frame) {
         constexpr const char* kinds[]{"indexed", "replacing", "fixed", "stack",
                                       "object", "changing", "first", "other"};
         static_assert(std::size(kinds) == static_cast<size_t>(Machine::Kind::count));
+        auto arena = [&](const char* name, const auto& part) {
+            std::fprintf(stderr, "ARM_ARENA_ACCESS %llu %s %llu %llu %llu\n", frame, name,
+                         part.validations, part.accesses, part.bytes);
+        };
+        arena("literal", s.arena_fixed);
         for (size_t j = 0; j < std::size(kinds); ++j) {
+            arena(kinds[j], s.arena_dynamic[j]);
+            for (const auto& [graph, counts] : s.arena_graphs)
+                if (counts[j].accesses)
+                    std::fprintf(stderr, "ARM_ARENA_GRAPH %llu %u %s %llu %llu\n", frame, graph,
+                                 kinds[j], counts[j].accesses, counts[j].bytes);
             const auto& k = s.dynamic[j];
             std::fprintf(stderr, "ARM_DYNAMIC %llu %s %llu %llu %llu %llu %llu\n", frame,
                          kinds[j], k.accesses, k.validations, k.refills, k.denials, k.bytes);

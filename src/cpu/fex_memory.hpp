@@ -34,9 +34,10 @@ public:
         // Partition of arbitrary. Keys come exclusively from generated code.
         enum class Kind { indexed, replacing, fixed, stack, object, changing, first, other, count };
         using Breakdown = std::array<Access, static_cast<size_t>(Kind::count)>;
-        Breakdown dynamic{};
+        Breakdown dynamic{}, arena_dynamic{};
+        Access arena_fixed{};
         std::unordered_map<uint64_t, uint64_t> previous;
-        std::unordered_map<unsigned, Breakdown> graphs;
+        std::unordered_map<unsigned, Breakdown> graphs, arena_graphs;
         struct StackChecks {
             uint64_t single{}, grouped{}, probes{};
         } sp, bp;

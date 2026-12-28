@@ -53,6 +53,42 @@ class InventoryTest(unittest.TestCase):
             with self.assertRaises(Invalid):
                 summarize([*lines[:-1], bad], 1, 1)
 
+    def test_arena_subsets(self):
+        rows = fixture(2).replace('ARM_MEMORY 2 100 4', 'ARM_MEMORY 2 100 6')
+        for kind in ('indexed', 'replacing', 'fixed', 'stack', 'object', 'changing', 'first', 'other', 'literal'):
+            count = int(kind in ('object', 'literal'))
+            rows += f'ARM_ARENA_ACCESS 2 {kind} {count} {count} {8*count}\n'
+        rows += 'ARM_ARENA_GRAPH 2 3 object 1 8\n'
+        data = fixture(1) + rows
+        stats = summarize(data.splitlines(), 2, 2)
+        self.assertEqual(stats['total']['accesses'], 8)
+        self.assertEqual(stats['memory']['direct_hits'], 6)
+        self.assertEqual(stats['arena']['literal']['bytes'], 8)
+        self.assertEqual(stats['arena_graphs'][3]['object']['accesses'], 1)
+        for old, new in [('ARENA_ACCESS 2 indexed', 'MISSING 2 indexed'),
+                         ('ARENA_GRAPH 2 3', 'ARENA_GRAPH 2 4'),
+                         ('ARM_MEMORY 2 100 6', 'ARM_MEMORY 2 100 7'),
+                         ('ARENA_ACCESS 2 literal 1', 'ARENA_ACCESS 2 literal 0')]:
+            with self.subTest(old=old), self.assertRaises(Invalid):
+                summarize(data.replace(old, new).splitlines(), 2, 2)
+
+    def test_fixed_and_arena(self):
+        rows = fixture(1).replace('fixed 1 1 0 0 8', 'fixed 4 3 0 1 32').replace(
+            'ARM_MEMORY 1 100 4', 'ARM_MEMORY 1 100 9')
+        rows += 'ARM_FIXED 1 2 1 3 24\n'
+        for kind in ('indexed', 'replacing', 'fixed', 'stack', 'object', 'changing', 'first', 'other', 'literal'):
+            count = int(kind in ('object', 'literal'))
+            rows += f'ARM_ARENA_ACCESS 1 {kind} {count} {count} {8*count}\n'
+        rows += 'ARM_ARENA_GRAPH 1 3 object 1 8\n'
+        stats = summarize(rows.splitlines(), 1, 1)
+        self.assertEqual(stats['total']['accesses'], 11)
+        self.assertEqual(stats['fixed_pages']['accesses'], 3)
+        self.assertEqual(stats['arena']['literal']['accesses'], 1)
+        self.assertEqual(stats['memory']['direct_hits'], 9)
+        # Only one fixed read remains after subtracting three page hits.
+        with self.assertRaises(Invalid):
+            summarize(rows.replace('literal 1 1 8', 'literal 2 2 16').splitlines(), 1, 1)
+
     def test_inconsistent(self):
         for old, new in [
             ('ARM_NATIVE 2 1 1 200', 'ARM_NATIVE 2 1 1 201'),

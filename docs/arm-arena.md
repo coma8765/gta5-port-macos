@@ -226,3 +226,80 @@ invalidation versus 5.74 µs previously. Join through retirement averaged
 (36.36 versus 112.72 ms). Both drained completely. Background work
 differed across these diagnostic runs. Use these waits to verify
 accounting only. Evaluate promotion together with the actual lowering.
+
+## Immediate native accesses (#1096)
+
+Use the existing `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1` opt-in. The runtime
+only reserves the arena for native primary execution with checked GPU
+pages. Its rights table authorizes ordinary data on the eligible host.
+Leave the switch unset for the checked window and fixed-read control.
+
+After calculating the guest effective address with the existing
+instruction semantics, the generated owner tries an immediate arena
+grant on an arbitrary scalar or vector operand or an uncached fixed
+read. It checks the resulting unsigned address against the 2 GiB
+domain before indexing the table. The complete nonzero width must fit
+the remaining bytes of one 16 KiB granule. A tag of 4 or 6 permits
+reads. Only 6 permits writes. The native pointer is formed after all
+checks. Guest alignment restrictions still apply. A self-replacing
+load produces an untrusted guest value for the next operation.
+
+Any refusal tries the original checked access at the same guest
+instruction, including valid unaligned crossings and ordinary mappings
+outside the domain. This takes no signals and installs no mappings.
+An actual fault retains the committed prefix and recovery state.
+Immediate grants cannot populate reusable stack, affine or fixed-page
+proofs. Those and the original precise span retries retain their existing
+paths. The arena pointer is never saved across an operation or callback.
+
+### Coverage
+
+With memory statistics enabled, retain the [inventory](arm-inventory.md)
+denominator and use `tools/arm_inventory.py` on the diagnostic log.
+`ARM_ARENA_ACCESS frame kind attempts hits bytes` partitions immediate
+queries by the eight dynamic kinds plus `literal`, the specialized
+uncached fixed-read path. `ARM_ARENA_GRAPH frame ordinal kind hits bytes`
+counts the dynamic subset in generated graphs. Both are subsets of the
+existing payload totals. Rows are zero when the arena was not requested.
+
+Subtract hits from attempts for arena refusals, including operations that
+later succeed through the checked path. A refusal is not a guest fault.
+A successful arena operand adds one to `ARM_MEMORY.direct_hits`. Divide
+that field by the sum of the four `ARM_ACCESS` payload counts for direct
+coverage. Do not add the arena hits again. Each outer validation includes
+the arena check and any nested fallback once. The counts do not establish
+a time bound on active guest threads.
+
+### Synthetic checks and register choice
+
+In a fixture build (`PS5_ARM_NATIVE_FIXTURE=ON`), build and run
+`cpu.native_dynamic`, `cpu.native_memory_stats` and `cpu.fex_arena`.
+The synthetic owner graph chases 64 permuted links across two allocations,
+copies indexed bytes and reads a fixed address. All 256 operands used
+immediate grants on the 16 KiB host, with zero window probes. The
+window control matched registers, flags, output, exact PC and charges.
+Cases include short budgets, domain escape, holes, a valid granule
+crossing, a last-byte overrun, aliases, page protection and remapping.
+A pending GPU ticket on the last load preserved the preceding byte
+store. Debug and Release diagnostic tests passed twice, as did local
+uninstrumented Release and UBSan versions of the synthetic case.
+
+Apple Clang 21 compiled the same generated owner graph at `-O3` without
+diagnostics or profile feedback. The control used the preceding checked
+implementation. In a separate assembly-only copy the arena base was
+constrained to X28 at each use with a local register variable and an
+empty inline-assembly read/write constraint. This tests register pressure
+without keeping the base live across a callback. Counts cover the whole
+entry function including recovery code.
+
+| Variant | Instruction bytes | SP-relative instructions | Call sites |
+| --- | ---: | ---: | ---: |
+| Checked control | 1,488 | 8 | 4 |
+| Compiler-managed base | 1,748 | 7 | 4 |
+| X28 at use | 1,752 | 8 | 4 |
+
+All four calls are fallback refills. The admitted sequence forms
+base-plus-offset pointers and uses native LDR, LDRB and STRB instructions
+without a mapping helper. The compiler-managed base avoids a register
+constraint and had one fewer SP-relative instruction. These counts
+include stack traffic beyond spills and cannot predict gameplay speedup.

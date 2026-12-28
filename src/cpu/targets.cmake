@@ -411,6 +411,18 @@ if(PS5_FEXCORE)
         target_link_libraries(native_memory_test PRIVATE ps5_cpu)
         add_test(NAME cpu.native_memory COMMAND native_memory_test)
         if(PS5_ARM_NATIVE_FIXTURE)
+            set(dynamic_header "${CMAKE_CURRENT_BINARY_DIR}/native_dynamic.hpp")
+            add_custom_command(OUTPUT "${dynamic_header}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_dynamic.py" "${dynamic_header}"
+                DEPENDS tests/cpu/native_dynamic.py tools/arm_native.py tools/native_graph.py tools/native_graph_emit.py
+                        tools/graph_offsets.py tools/graph_grants.py tools/graph_state.py tools/graph_scalar.py
+                        tools/graph_flags.py tools/graph_flag_flow.py tools/native_integer.py tools/native_region.py
+                        tools/native_frame.py tools/fex_regions_aot.py VERBATIM)
+            add_executable(native_dynamic_test tests/cpu/native_dynamic.cpp src/cpu/fex_memory.cpp "${dynamic_header}")
+            target_compile_definitions(native_dynamic_test PRIVATE PS5_ARM_MEMORY_STATS PS5_ARM_NATIVE_HEADER="${dynamic_header}")
+            target_include_directories(native_dynamic_test PRIVATE include src/cpu "${CPU_INCLUDE}")
+            ps5_sign_cpu(native_dynamic_test)
+            add_test(NAME cpu.native_dynamic COMMAND native_dynamic_test)
             add_executable(native_service_xmm_test tests/cpu/native_service_xmm.cpp)
             target_compile_definitions(native_service_xmm_test PRIVATE PS5_ARM_NATIVE_HEADER="${PS5_ARM_NATIVE_HEADER}")
             target_include_directories(native_service_xmm_test PRIVATE src "${CPU_INCLUDE}")
