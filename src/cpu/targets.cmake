@@ -971,8 +971,16 @@ if(PS5_FEXCORE)
             target_link_libraries(cold_guest_test PRIVATE ps5_cpu)
             ps5_sign_cpu(cold_guest_test)
             add_test(NAME cpu.cold_guest COMMAND cold_guest_test)
-            set_tests_properties(cpu.cold_guest PROPERTIES TIMEOUT 15 ENVIRONMENT
-                "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1")
+            set_tests_properties(cpu.cold_guest PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77 ENVIRONMENT
+                "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_EXPERIMENT_ARM_COLD=0")
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" checked_vectors
+                REGEX "^#define FEXCORE_CHECKED_VEX_V1 ")
+            if(checked_vectors)
+                add_test(NAME cpu.cold_first_touch COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_guest.py" "$<TARGET_FILE:cold_guest_test>"
+                    "$<TARGET_FILE:fex_frontend_chain_test>")
+                set_tests_properties(cpu.cold_first_touch PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+            endif()
         endif()
     endif()
 endif()
