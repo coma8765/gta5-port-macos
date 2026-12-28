@@ -309,8 +309,9 @@ DirectPlan plan_direct(const DirectInput& input) {
     if ((start | input.code.bytes.size()) % 4) throw Error{"unaligned_code", 0};
     Budget budget;
     DirectPlan result;
+    thread_local Scratch scratch; // Retain capacity only on this worker.
     Planner<RegisteredWords>{{input.code}, std::span(input.users).first(input.count),
-                             budget, result.reads, true, true}.walk(start/4);
+                             budget, result.reads, true, true}.walk(start/4, &scratch);
     result.work = Budget{}.work - budget.work;
     return result;
 }

@@ -37,16 +37,17 @@ struct DrawPlanner::State {
     std::atomic<std::size_t> head{};
     std::counting_semaphore<capacity + 1> pending{0};
     std::atomic<bool> stop{};
+    const bool diagnostic;
     std::thread worker;
 
-    explicit State(DirectPlan (*plan)(const DirectInput&)) : worker([this, plan] {
+    State(DirectPlan (*plan)(const DirectInput&), bool trace) : diagnostic(trace), worker([this, plan] {
         for (std::size_t i = 0;; ++i) {
             pending.acquire();
             if (stop.load()) return;
             auto job = std::move(slots[i % capacity]);
             head.store(i+1, std::memory_order_release);
             if (job->canceled.load()) continue;
-            job->started = DrawTimeline::now();
+            if (diagnostic) job->started = DrawTimeline::now();
             try {
                 job->result = plan(job->input);
             } catch (...) {
@@ -77,19 +78,20 @@ struct DrawPlanner::State {
         if (!prefix.snapshot(engine, shaders, job->input, job->header, job->high)) return false;
         job->offset = prefix.words.size() - 3;
         jobs.push_back(job);
-        job->queued = DrawTimeline::now();
+        if (diagnostic) job->queued = DrawTimeline::now();
         slots[tail++ % capacity] = std::move(job);
         pending.release();
         return true;
     }
 };
 
-DrawPlanner::DrawPlanner(DirectPlan (*plan)(const DirectInput&)) : state(std::make_unique<State>(plan)) {}
-DrawPlanner::~DrawPlanner() = default;
+DrawPlanner::DrawPlanner(DirectPlan (*plan)(const DirectInput&), bool diagnostic)
+    : state(std::make_unique<State>(plan, diagnostic)) {}
+DrawPlanner::~DrawPlanner() { reset(); }
 
 void DrawPlanner::commit(cpu::Engine& engine, const services::Shader& shaders, const DynamicAgcState& agc) {
-    const auto start = DrawTimeline::now();
     auto& s = *state;
+    const auto start = s.diagnostic ? DrawTimeline::now() : 0;
     if (!s.active) {
         s.stats = {};
         s.active = true;
@@ -100,7 +102,7 @@ void DrawPlanner::commit(cpu::Engine& engine, const services::Shader& shaders, c
         s.invalid = true;
         ++s.stats.dropped;
     }
-    s.stats.snapshot_ns += DrawTimeline::now() - start;
+    if (s.diagnostic) s.stats.snapshot_ns += DrawTimeline::now() - start;
 }
 
 bool DrawPlanner::ready() const {
@@ -114,7 +116,7 @@ void DrawPlanner::submit(uint64_t cutoff) {
     if (s.cutoff) { s.invalid = true; return; }
     s.cutoff = cutoff;
     s.stats.rejected = s.jobs.size();
-    if (!s.jobs.empty() && s.jobs.front()->queued < cutoff)
+    if (s.diagnostic && !s.jobs.empty() && s.jobs.front()->queued < cutoff)
         s.stats.eligible_ns = cutoff - s.jobs.front()->queued;
     for (auto& j : s.jobs) {
         const auto end = j->finished.load(std::memory_order_acquire);
@@ -123,16 +125,22 @@ void DrawPlanner::submit(uint64_t cutoff) {
             ++s.stats.late;
             continue;
         }
-        s.stats.worker_ns += end - j->started;
-        s.stats.queue_ns += j->started - j->queued;
+        if (s.diagnostic) {
+            s.stats.worker_ns += end - j->started;
+            s.stats.queue_ns += j->started - j->queued;
+        }
         j->eligible = j->result.has_value();
     }
 }
 
 void DrawPlanner::reset() {
     auto& s = *state;
-    for (auto& j : s.jobs) j->canceled.store(true);
-    if (!s.cutoff) s.stats.canceled += s.jobs.size();
+    if (!s.cutoff && !s.jobs.empty()) {
+        for (auto& j : s.jobs) j->canceled.store(true);
+        s.stats.canceled = s.jobs.size();
+        if (s.diagnostic) std::fprintf(stderr, "DRAW_CANCEL canceled=%zu dropped=%zu\n",
+                                       s.stats.canceled, s.stats.dropped);
+    }
     s.jobs.clear();
     s.prefix = {};
     s.next = s.cutoff = 0;

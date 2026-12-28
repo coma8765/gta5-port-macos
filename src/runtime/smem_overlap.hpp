@@ -15,7 +15,7 @@ class DrawPlanner final : public DirectCandidates {
 
 public:
     static constexpr std::size_t capacity = 8;
-    explicit DrawPlanner(DirectPlan (*plan)(const DirectInput&) = plan_direct);
+    explicit DrawPlanner(DirectPlan (*plan)(const DirectInput&) = plan_direct, bool diagnostic = true);
     ~DrawPlanner();
     void commit(cpu::Engine&, const services::Shader&, const DynamicAgcState&);
     void submit(uint64_t cutoff = DrawTimeline::now());

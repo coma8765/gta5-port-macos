@@ -607,6 +607,46 @@ for a design that needs that draw. It says nothing about input stability,
 the readiness of earlier fills, or permission to render or publish.
 Recording adds work during capture. Leave it disabled for scored runs.
 
+### Planning direct scalar reads while recording
+
+With the source collector and a live native ARM session, set
+`PS5_EXPERIMENT_ARM_RUNTIME=1` to plan the first scalar pass on one
+persistent worker. Leave the preset unset for the synchronous control.
+`PS5_DISABLE_ARM_DRAW_PLANNING=1` can disable planning within the preset.
+An explicit opt-out of primary defaults also disables the experiment.
+
+The owner copies the new packet prefix after each validated automatic
+draw. It tracks the pixel shader registers, checks the registration and
+copies the program. Any fenced read skips speculation. The worker has
+eight queue slots and sees only owned data. A full queue drops the job.
+At the submit trap the owner stops accepting results, then drains required
+writes and reduces the current commands. It checks packet order, generation,
+registration, code and SGPRs before charging the original planner budgets.
+A miss uses the ordinary walk. Both materializations and the dependent
+walk still run on the owner. No descriptor payload is predicted. A reset
+abandons queued work and an in-flight walk can only finish into its own job.
+
+For an unscored detailed run enable the draw timeline and host timing
+with `PS5_ARM_OUTER_CLOCK=ON`. Match sequences to accepted frames.
+
+* `complete_prefixes` counts draws covered by a parsed command prefix.
+  `mutations` counts invalidated candidates. `eligible_ns` starts at the
+  first enqueue and ends before the GPU drain.
+* `snapshot_ns` includes failed attempts. `worker_ns` and `queue_ns`
+  cover results ready by submission. A consumed plan counts toward
+  `overlapping` only when its walk intersects an uninterrupted timed
+  guest engine call. `overlap_ns` sums those intersections. These are
+  wall intervals and give no credit against the host budget.
+* `consumed` requires successful capture validation. `rejected` includes
+  late results, and `dropped` includes full queues. A recording abandoned
+  before submission reports `DRAW_CANCEL` separately.
+
+Under an exclusive benchmark lease run `smem_ranges_test --benchmark`
+for generated hit, rebound and full-queue costs. The fixture waits for
+readiness outside the owner measurements and alternates the collection
+order. Use fresh matched lag-one application processes in both orders for
+the end-to-end comparison. Include the last return and its full drain.
+
 ### Host time with overlapping Metal execution
 
 For a headless Metal diagnostic, add `PS5_EXPERIMENT_ARM_HOST_TIMING=1`

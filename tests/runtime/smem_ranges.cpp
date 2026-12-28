@@ -143,7 +143,7 @@ void draw_ranges() {
           "complete rooted proof changed covered bytes");
 }
 
-void speculative_ranges() {
+void speculative_ranges(bool measure) {
     using namespace std::chrono_literals;
     Fixture f(true);
     auto& engine = *f.engine;
@@ -191,15 +191,33 @@ void speculative_ranges() {
         check(planner.ready(), "direct plan unavailable");
         planner.submit();
     };
+    // The fixture waits for a ready result outside the timed owner calls.
+    // Gameplay never waits for planning. Alternate capture order for each pair.
+    const unsigned trials = measure ? 1000 : 1;
     for (bool change : {false, true}) {
-        prepare();
-        const auto current = input + (change ? 32 : 0);
-        f.put(table + 7*4, uint32_t(current)); // Same PM4 words, different indirect SGPR.
-        const auto sync = collect(nullptr), candidate = collect(&planner);
-        check(sync.capture == candidate.capture && candidate.range_count == 1 &&
-              candidate.capture.resources.back().address == current &&
-              planner.stats().consumed == !change && planner.stats().rejected == change &&
-              planner.stats().mutations == change, "stale direct range");
+        uint64_t snapshot{}, worker{}, ordinary{}, planned{};
+        for (unsigned i = 0; i < trials; ++i) {
+            f.put(table + 7*4, uint32_t(input));
+            prepare();
+            const auto current = input + (change ? 32 : 0);
+            f.put(table + 7*4, uint32_t(current)); // Same PM4, different indirect SGPR.
+            auto timed = [&](smem::DrawPlanner* source) {
+                const auto start = DrawTimeline::now();
+                auto result = collect(source);
+                (source ? planned : ordinary) += DrawTimeline::now() - start;
+                return result;
+            };
+            const auto first = timed(i % 2 ? &planner : nullptr);
+            const auto second = timed(i % 2 ? nullptr : &planner);
+            check(first.capture == second.capture && first.range_count == 1 && second.range_count == 1 &&
+                  first.capture.resources.back().address == current &&
+                  planner.stats().consumed == !change && planner.stats().rejected == change &&
+                  planner.stats().mutations == change, "stale direct range");
+            snapshot += planner.stats().snapshot_ns;
+            worker += planner.stats().worker_ns;
+        }
+        if (measure) std::printf("%s n=%u snapshot_ns=%llu worker_ns=%llu sync_ns=%llu collect_ns=%llu\n",
+            change ? "miss" : "hit", trials, snapshot/trials, worker/trials, ordinary/trials, planned/trials);
     }
     prepare();
     f.put(table + 7*4, uint32_t(target));
@@ -219,13 +237,17 @@ void speculative_ranges() {
     });
     blocked.commit(engine, shaders, f.state);
     check(entered.try_acquire_for(2s), "worker never started");
-    for (size_t i = 0; i <= smem::DrawPlanner::capacity; ++i) {
+    const size_t drops = measure ? 64 : 1;
+    uint64_t start{};
+    for (size_t i = 0; i < smem::DrawPlanner::capacity + drops; ++i) {
+        if (i == smem::DrawPlanner::capacity) start = blocked.stats().snapshot_ns;
         draw();
         blocked.commit(engine, shaders, f.state);
     }
     blocked.reset();
     release.release();
-    check(blocked.stats().full == 1 && blocked.stats().dropped == 1 &&
+    if (measure) std::printf("saturated n=%zu snapshot_ns=%llu\n", drops, (blocked.stats().snapshot_ns-start)/drops);
+    check(blocked.stats().full == drops && blocked.stats().dropped == drops &&
           blocked.stats().canceled == 1 + smem::DrawPlanner::capacity && !blocked.ready(),
           "queue saturation or cancellation");
 }
@@ -322,10 +344,10 @@ void exercise() {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     exercise();
     draw_ranges();
-    speculative_ranges();
+    speculative_ranges(argc == 2 && std::string_view(argv[1]) == "--benchmark");
 } catch (const ps5::gpu::Error& e) {
     std::fprintf(stderr, "%s at %zu\n", e.reason, e.offset);
     return 1;

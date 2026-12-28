@@ -651,12 +651,14 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         unsigned prior_fast_service_returns{};
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
         std::optional<smem::DrawPlanner> planner;
+        const auto* defaults = std::getenv("PS5_FEX_PRIMARY_DEFAULTS");
         if (live_progression && limits.record_draw_inputs && limits.optimize_live_capture &&
             DrawTimeline::requested(std::getenv("PS5_EXPERIMENT_ARM_RUNTIME")) &&
             !DrawTimeline::requested(std::getenv("PS5_DISABLE_ARM_DRAW_PLANNING")) &&
+            (!defaults || std::string_view(defaults) != "0") &&
             cpu::arm_native_active(engine)) {
             try {
-                session.draw_planner = &planner.emplace();
+                session.draw_planner = &planner.emplace(smem::plan_direct, session.draw_timeline.has_value());
             } catch (const std::system_error&) {
                 // Host thread unavailable. Keep ordinary synchronous capture.
             } catch (const std::bad_alloc&) {}
