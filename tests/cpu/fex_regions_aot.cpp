@@ -128,16 +128,25 @@ int main() {
     // A generated callee returns to an instruction outside the compiled image.
     // Its result and popped stack must reach the checked continuation intact.
     constexpr uint64_t continuation = code+64;
-    auto handoff = [continuation](Engine& cpu) {
-        cpu.write(continuation, std::array<uint8_t,4>{0x83,0xc0,7,0xcc}); // add eax,7; int3
-        cpu.write(sp, std::bit_cast<Word>(continuation));
-        const auto id = cpu.create({.rip=code+31,.rsp=sp,.rax=5,.rdx=11});
+    for (auto cpu : {ref.get(),trial.get()})
+        cpu->write(continuation, std::array<uint8_t,4>{0x83,0xc0,7,0xcc}); // add eax,7; int3
+    auto handoff = [](Engine& cpu, uint64_t target) {
+        cpu.write(sp, std::bit_cast<Word>(target));
+        const auto id = cpu.create({.rip=code+31,.rsp=sp,.rax=5,.rdx=11,.rcx=1});
         return cpu.run(id, 16, std::chrono::steady_clock::now()+3s);
     };
-    const auto reference = handoff(*ref), mixed = handoff(*trial);
+    const auto reference = handoff(*ref, continuation), mixed = handoff(*trial, continuation);
     if (observation(reference) != observation(mixed) || mixed.reason != Reason::service ||
         mixed.state.rax != 23 || mixed.state.rsp != sp+8)
         throw std::runtime_error("native return to checked continuation");
+    trial->profile_frame(frame++);
+    // The inner RET normally goes to +28. Point it at the outer continuation
+    // instead. The generated lookup must consume the live word exactly once.
+    const auto expected = handoff(*ref, code+5), redirected = handoff(*trial, code+5);
+    if (observation(expected) != observation(redirected) || redirected.reason != Reason::service ||
+        redirected.state.rip != code+19 || redirected.state.rax != 16 ||
+        redirected.state.rsp != sp+8 || redirected.state.rcx != 0)
+        throw std::runtime_error("native return to alternate generated continuation");
     trial->profile_frame(frame++);
 #endif
     ref->cancel();

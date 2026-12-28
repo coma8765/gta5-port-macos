@@ -133,7 +133,13 @@ def grants(path, blocks):
     return probes, slots
 
 
-def emit(path, blocks, bind, lower, fuse):
+def tail(target, dispatch_stats):
+    """Only guest edges count. Wrapper, guard and resume calls are plumbing."""
+    event = 'if (m.links) ++m.links->tails; ' if dispatch_stats else ''
+    return f'{event}[[clang::musttail]] return {target}(m);'
+
+
+def emit(path, blocks, bind, lower, fuse, *, dispatch_stats=False):
     """Generate a straight-line fast path and a state map per side exit.
 
     The entry wrapper proves a sufficient budget for the entire path.
@@ -163,6 +169,8 @@ def emit(path, blocks, bind, lower, fuse):
             if (index, j) in slots:
                 operands[j] = slots[index, j]
         addr = literal(pc)
+        if index and dispatch_stats:
+            put('if (m.links) ++m.links->local;')
         put(f'if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return {save(addr, index)}')
         put(f'm.record_entry({addr});')
         put('{')
@@ -202,7 +210,7 @@ def emit(path, blocks, bind, lower, fuse):
                     if not nxt:
                         put('    '+save(literal(target), index+1))
                         if target in blocks:
-                            put(f'    [[clang::musttail]] return b{target}(m);')
+                            put('    ' + tail(f'b{target}', dispatch_stats))
                         else:
                             put('    return;')
             put('  }')

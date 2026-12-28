@@ -35,6 +35,33 @@ def without(rows, *prefixes):
     return [line for line in rows if not line.startswith(prefixes)]
 
 
+def diagnostic(last_entries=298):
+    # One empty checked call at startup. Frame two includes a reference
+    # fallback and a service-only dispatch. On frame three only the second
+    # retry progresses, hiding two empty calls from a retirement bound alone.
+    rows = log(((100, 1), (200, 0), (last_entries, 3)))
+    for i, row in enumerate(rows):
+        fields = row.split()
+        if fields[0] == 'ARM_NATIVE':
+            fields[8] = '4' if fields[1] == '3' else '0'
+            if fields[1] == '3':
+                fields[4] = fields[5] = str(int(fields[4]) + 20_000)
+        elif fields[0] == 'FEX_FRAME':
+            fields[20] = str(int(fields[1] != '1'))
+            if fields[1] == '3':
+                fields[2] = fields[3] = str(int(fields[2]) + 20_001)
+        rows[i] = ' '.join(fields)
+    rows.extend([
+        'ARM_DISPATCH 1 0 0 0 0 1 100 1 0 1 0',
+        'ARM_DISPATCH_TRACE 1 D' + 'A'*100 + 'Z',
+        'ARM_DISPATCH 2 0 0 0 0 3 200 0 0 0 1',
+        'ARM_DISPATCH_TRACE 2 D' + 'A'*200 + 'DUD',
+        f'ARM_DISPATCH 3 10000 5000 3000 10 1 {last_entries} 3 2 2 0',
+        'ARM_DISPATCH_TRACE 3 D' + 'A'*last_entries + 'ZER',
+    ])
+    return rows
+
+
 class CriteriaTests(unittest.TestCase):
     def test_all_and_inclusive_window(self):
         for width in (29, 33, 37):
@@ -76,6 +103,53 @@ class CriteriaTests(unittest.TestCase):
         result = criteria.assess(log(steps), 1, 3)
         self.assertEqual(result['status'], 'pass')
         self.assertEqual(result['window']['worst_frame'], 2)
+
+    def test_dispatch_trace_counts_all_attempts_without_edges(self):
+        report = criteria.assess(diagnostic(), 2, 3, require_dispatch=True)
+        self.assertEqual(report['status'], 'pass')
+        self.assertEqual(report['dispatch'], dict(frames=3, local=10000, tails=5000,
+                         lookup_hits=3000, lookup_misses=10, outer=5, entries=598,
+                         checked=4, retries=2, empty=3, reference=1))
+        self.assertEqual(report['all_frames']['fex_zero_retirement_min'], 1)
+        self.assertEqual(report['window']['fex_zero_retirement_min'], 0)
+        self.assertEqual(report['window']['fex_retired'], 4)
+        self.assertEqual(report['window']['generated_charges'], 20498)
+        self.assertEqual(report['window']['worst_dispatches'], 301)
+        self.assertEqual(report['window']['worst_calls'], 3)
+        boundary = criteria.assess(diagnostic(297), 2, 3)
+        self.assertEqual(boundary['status'], 'fail')
+        self.assertEqual(boundary['all_frames']['worst_pct'], 1)
+        self.assertEqual(boundary['all_frames']['worst_frame'], 3)
+
+    def test_incomplete_or_inconsistent_dispatch(self):
+        rows = diagnostic()
+        self.assertEqual(criteria.assess(log(), 2, 3, require_dispatch=True)['status'], 'unverified')
+        for tag in ('ARM_DISPATCH ', 'ARM_DISPATCH_TRACE '):
+            for bad in (without(rows, tag), without(rows, tag+'1 '), rows+[tag+'3 0']):
+                self.assertEqual(criteria.assess(bad, 2, 3)['status'], 'unverified')
+        for bad in (rows[:-1] + [rows[-1].replace('ZER', replacement)]
+                    for replacement in ('', 'EZR', 'ZEF', 'ZRR', 'ZEX', 'ZER extra')):
+            self.assertEqual(criteria.assess(bad, 2, 3)['status'], 'unverified')
+        # Move a reference or an ARM entry across frames without changing
+        # the totals. Also reject impossible zero-retirement evidence.
+        no_reference = next(r for r in log() if r.startswith('FEX_FRAME 2 '))
+        for bad in (replace(rows, 'FEX_FRAME 2 ', no_reference),
+                    replace(rows, 'ARM_NATIVE 1 ', 'ARM_NATIVE 1 99 99 100 100 1 0 0 0'),
+                    replace(rows, 'ARM_NATIVE 3 ', 'ARM_NATIVE 3 598 598 20598 20598 1 0 0 0'),
+                    replace(rows, 'ARM_DISPATCH 2 ', 'ARM_DISPATCH 2 0 0 0 0 2 200 0 0 0 1')):
+            self.assertEqual(criteria.assess(bad, 2, 3)['status'], 'unverified')
+
+    def test_service_only_is_not_a_fallback(self):
+        for calls, events, expected in ((0, 'D', 'unverified'), (1, 'DF', 'fail')):
+            rows = log(((0, calls),), (40_000_000,))
+            rows += [f'ARM_DISPATCH 1 0 0 0 0 1 0 {calls} 0 0 0',
+                     f'ARM_DISPATCH_TRACE 1 {events}']
+            result = criteria.assess(rows, 1, 1, require_dispatch=True)
+            self.assertEqual(result['status'], expected)
+            if calls:
+                self.assertEqual(result['all_frames']['worst_pct'], 100)
+            else:
+                self.assertEqual(result['reason'], 'zero dispatch denominator')
 
     def test_compile_overlap_and_strict_startup(self):
         result = criteria.assess(log(), 1, 3)['compilation']
@@ -137,15 +211,18 @@ class CriteriaTests(unittest.TestCase):
     def test_cli_json_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'private-name.log'
-            for code, rows in ((0, log()), (1, log(compile_ns=(60_000_000, 0, 0))), (2, [])):
+            for code, rows, flags in ((0, log(), []), (1, log(compile_ns=(60_000_000, 0, 0)), []),
+                                      (2, [], []), (0, diagnostic(), ['--require-dispatch']),
+                                      (2, log(), ['--require-dispatch'])):
                 path.write_text('\n'.join(rows))
                 output = StringIO()
                 with redirect_stdout(output):
-                    actual = criteria.main([str(path), '--first', '2', '--last', '3'])
+                    actual = criteria.main([str(path), '--first', '2', '--last', '3', *flags])
                 self.assertEqual(actual, code)
                 self.assertEqual(json.loads(output.getvalue())['status'], ('pass', 'fail', 'unverified')[code])
                 self.assertNotIn('private-name', output.getvalue())
                 self.assertNotIn('feedface', output.getvalue())
+                self.assertNotIn('AAAA', output.getvalue())
 
 
 if __name__ == '__main__':

@@ -2,6 +2,8 @@
 
     python3 tools/arm_runtime_criteria.py stderr.log --first 5 --last 30
 
+Use --require-dispatch for a dispatch diagnostic build. Every frame must
+have both counters and an event trace when either record is present.
 The inclusive window is reported separately. Every frame from 1 through the
 expected final frame must pass, including startup. Output is aggregate JSON.
 Exit 0 means the recorded criteria passed, 1 indicates a missed target and
@@ -30,14 +32,29 @@ def uint(token):
     return int(token)
 
 
+DISPATCH = ('local', 'tails', 'lookup_hits', 'lookup_misses', 'outer', 'entries',
+            'checked', 'retries', 'empty', 'reference')
 # The base FEX schema may include four link counters and four checked IR counters.
 WIDTHS = {'ARM_NATIVE': (9,), 'FEX_FRAME': (29, 33, 37), 'FEX_COMPILE': (5,),
+          'ARM_DISPATCH': (1 + len(DISPATCH),), 'ARM_DISPATCH_TRACE': (2,),
           'ARM_DEADLINE': (3,), 'ARM_DUE': (3,)}
 FIELDS = {'ARM_WARM': {'regions', 'compile_ns', 'bytes', 'wall_ns'},
           'FEX_DEADLINE_500X': {'interval', 'polls', 'skipped'}}
 
 
-def parse(lines, last):
+def trace_counts(seq, events):
+    # Reduce private events immediately. A retry is one checked call, and
+    # can also be empty. Stops and services can enter D without a fallback.
+    if events == '-':
+        events = ''
+    d, a, f, z, r, e, u = (events.count(key) for key in 'DAFZREU')
+    require((not events or events.startswith('D')) and d+a+f+z+r+e+u == len(events) and
+            not any(pair in events for pair in ('DR', 'DE', 'AR', 'AE', 'UR', 'UE')),
+            'invalid ARM_DISPATCH_TRACE events')
+    return uint(seq), d, a, f+z+r+e, r+e, z+e, u
+
+
+def parse(lines, last, require_dispatch=False):
     rows = {key: [] for key in WIDTHS}
     markers = {}
     for line in lines:
@@ -47,9 +64,9 @@ def parse(lines, last):
         tag, fields = parts[0], parts[1:]
         if tag in WIDTHS:
             series = rows[tag]
-            require(len(fields) in WIDTHS[tag] and (not series or len(fields) == len(series[0])),
-                    'invalid or changing ' + tag + ' width')
-            row = tuple(map(uint, fields))
+            require(len(fields) in WIDTHS[tag], 'invalid ' + tag + ' width')
+            row = trace_counts(*fields) if tag == 'ARM_DISPATCH_TRACE' else tuple(map(uint, fields))
+            require(not series or len(row) == len(series[0]), 'changing ' + tag + ' width')
             # Partial deadline telemetry can report observed reads, never a pass.
             previous = series[-1][0] if series else 0
             require(previous < row[0] <= last, 'unexpected ' + tag + ' sequence')
@@ -65,6 +82,9 @@ def parse(lines, last):
             markers[tag] = values
     for tag in ('ARM_NATIVE', 'FEX_FRAME', 'FEX_COMPILE'):
         require(len(rows[tag]) == last, 'incomplete ' + tag)
+    if require_dispatch or rows['ARM_DISPATCH'] or rows['ARM_DISPATCH_TRACE']:
+        for tag in ('ARM_DISPATCH', 'ARM_DISPATCH_TRACE'):
+            require(len(rows[tag]) == last, 'incomplete ' + tag)
     require('ARM_WARM' in markers, 'missing ARM_WARM')
     return rows, markers
 
@@ -80,25 +100,53 @@ def dispatches(rows):
                 charges + residual <= native <= total and (calls or not residual),
                 'inconsistent ARM or FEX counters')
         require(entries + calls > 0, 'zero dispatch denominator')
-        yield arm[0], entries, calls
+        yield arm[0], entries, calls, charges, residual, total
         previous = current
 
 
 def share(frames):
     entries = calls = failures = 0
+    generated = retired = charged = no_progress = 0
     peak, numerator, denominator = None, 0, 1
-    for seq, arm, fex in frames:
+    for seq, arm, fex, arm_work, fex_work, total in frames:
         count = arm + fex
         entries += arm
         calls += fex
+        generated += arm_work
+        retired += fex_work
+        charged += total
+        # A productive ExecuteThread call must retire at least one instruction.
+        # Surplus work on one frame cannot account for attempts on another.
+        no_progress += max(0, fex - fex_work)
         failures += 100 * fex >= count
         # Use integer comparisons even for ratios indistinguishable in binary64.
         if peak is None or fex * denominator > numerator * count:
             peak, numerator, denominator = seq, fex, count
     return dict(frames=len(frames), arm_entries=entries, fex_calls=calls,
+                generated_charges=generated, fex_retired=retired, total_charges=charged,
+                fex_zero_retirement_min=no_progress,
                 fex_pct=100*calls/(entries+calls), worst_pct=100*numerator/denominator,
                 worst_frame=peak, worst_calls=numerator, worst_dispatches=denominator,
                 frames_at_or_above_1pct=failures, passed=failures == 0)
+
+
+def reconcile(rows, frames):
+    # Dispatch diagnostics reset on every report. ARM_NATIVE and FEX_FRAME
+    # accumulate. Internal branches/lookup probes never enter the ratio.
+    totals = dict.fromkeys(DISPATCH, 0)
+    reference = 0
+    for frame, fex, stats, trace in zip(frames, rows['FEX_FRAME'], rows['ARM_DISPATCH'],
+                                       rows['ARM_DISPATCH_TRACE'], strict=True):
+        seq, entries, calls, _, retired, _ = frame
+        require(stats[5:] == trace[1:], f'dispatch trace mismatch at frame {seq}')
+        _, arm, checked, _, empty, fallback = trace[1:]
+        require((arm, checked, fallback) == (entries, calls, fex[19] - reference) and
+                checked - empty <= retired and bool(checked - empty) == bool(retired),
+                f'dispatch counter mismatch at frame {seq}')
+        reference = fex[19]
+        for key, value in zip(DISPATCH, stats[1:], strict=True):
+            totals[key] += value
+    return dict(frames=len(frames), **totals)
 
 
 def compile_cost(rows, warm):
@@ -139,11 +187,11 @@ def deadlines(rows, shutdown, last):
     return dict(status=status, arm_deadline=arm, arm_due=due, fex_shutdown=shutdown)
 
 
-def assess(lines, first, last):
+def assess(lines, first, last, *, require_dispatch=False):
     try:
         require(type(first) is int and type(last) is int and 1 <= first <= last < 2**64,
                 'invalid frame bounds')
-        rows, markers = parse(lines, last)
+        rows, markers = parse(lines, last, require_dispatch)
         frames = list(dispatches(rows))
         all_frames = share(frames)
         compile_report = compile_cost(rows['FEX_COMPILE'], markers['ARM_WARM'])
@@ -151,8 +199,11 @@ def assess(lines, first, last):
         status = 'pass' if evidence['status'] == 'pass' else 'unverified'
         if not all_frames['passed'] or not compile_report['passed'] or evidence['status'] == 'fail':
             status = 'fail'
-        return dict(status=status, first=first, last=last, all_frames=all_frames,
-                    window=share(frames[first-1:]), compilation=compile_report, deadlines=evidence)
+        report = dict(status=status, first=first, last=last, all_frames=all_frames,
+                      window=share(frames[first-1:]), compilation=compile_report, deadlines=evidence)
+        if rows['ARM_DISPATCH']:
+            report['dispatch'] = reconcile(rows, frames)
+        return report
     except Invalid as exc:
         return dict(status='unverified', reason=str(exc))
 
@@ -163,10 +214,12 @@ def main(argv=None):
     parser.add_argument('stderr_log', type=Path)
     parser.add_argument('--first', type=int, required=True)
     parser.add_argument('--last', type=int, required=True)
+    parser.add_argument('--require-dispatch', action='store_true',
+                        help='require per-frame dispatch counters and matching event traces')
     args = parser.parse_args(argv)
     try:
         with args.stderr_log.open(encoding='utf-8', errors='replace') as lines:
-            report = assess(lines, args.first, args.last)
+            report = assess(lines, args.first, args.last, require_dispatch=args.require_dispatch)
     except OSError:
         report = dict(status='unverified', reason='cannot read stderr log')
     print(json.dumps(report, sort_keys=True, allow_nan=False))

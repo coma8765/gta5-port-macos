@@ -299,6 +299,9 @@ struct Program {
     std::span<const uint64_t> hints{};
 };
 #include PS5_ARM_NATIVE_HEADER
+#if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
+#error "Regenerate the private ARM header with tools/arm_native.py --dispatch-stats"
+#endif
 #ifndef PS5_ARM_NATIVE_REGISTRY
 static constexpr Program programs[] = {{spans, entries,
 #ifdef PS5_ARM_WARM_SITES
@@ -399,6 +402,22 @@ void Dispatcher::report_memory(uint64_t frame) {
 #endif
 void Dispatcher::report_fallbacks(uint64_t frame) {
     std::vector<std::pair<uint64_t, Residual>> top(residuals.begin(), residuals.end());
+#ifdef PS5_ARM_DISPATCH_STATS
+    // Sum every site (including overflow) before either top-N selection.
+    uint64_t checked = 0, empty = 0;
+    for (const auto& [pc, cost] : top) {
+        checked += cost.calls;
+        empty += cost.empty;
+    }
+    std::fprintf(stderr, "ARM_DISPATCH %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                 frame, links.local, links.tails, links.lookup_hits, links.lookup_misses,
+                 dispatch.outer, dispatch.entries, checked, dispatch.retries, empty, dispatch.reference);
+    std::fprintf(stderr, "ARM_DISPATCH_TRACE %llu %s\n", frame,
+                 dispatch.events.empty() ? "-" : dispatch.events.c_str());
+    links.local = links.tails = links.lookup_hits = links.lookup_misses = 0;
+    dispatch.outer = dispatch.entries = dispatch.retries = dispatch.reference = 0;
+    dispatch.events.clear();
+#endif
     const auto n = std::min<size_t>(12, top.size());
     std::partial_sort(top.begin(), top.begin()+n, top.end(), [](auto a, auto b) {
         if (a.second.retired != b.second.retired) return a.second.retired > b.second.retired;
@@ -486,6 +505,9 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel, bool scoped_ss) {
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (trace_links) exit = b ? "generation" : "unknown";
+#endif
     if (!b || !validate_generation(memory)) return 0;
 #ifdef PS5_ARM_NATIVE_REGISTRY
     if (b != lookup(pc)) return 0; // Caller may hold a block from a previous generation.
@@ -520,7 +542,21 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
         // Dynamic returns are resolved inside native dispatch. Direct edges
         // are compulsory tail calls, including backward branches.
         b = lookup(m.pc);
+#ifdef PS5_ARM_DISPATCH_STATS
+        if (m.links) ++(b ? links.lookup_hits : links.lookup_misses);
+#endif
     } while (b);
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (m.links) {
+        dispatch.entries += limit != m.left;
+        if (m.refused) exit = "refused";
+        else if (m.pc == stop) exit = "stop";
+        else if (m.pc == service) exit = "service";
+        else if (!m.left) exit = "budget";
+        else if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) exit = "cancel";
+        else exit = b ? "guard" : "unknown";
+    }
+#endif
 #ifdef PS5_ARM_TRACE_FRAME
     if (m.trace && m.blocks) m.trace->record(0);
 #endif

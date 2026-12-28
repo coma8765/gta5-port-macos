@@ -1261,6 +1261,11 @@ struct FexExecutor::Impl {
             return leave(Boundary::fallback);
         };
         unsigned retries = 0;
+#ifdef PS5_ARM_DISPATCH_STATS
+        // A successful data or vector refill retries the same instruction
+        // only if no guest work intervenes before the next ExecuteThread.
+        uint64_t refill_budget = 0;
+#endif
         uint64_t first_page = 0;
         for (;;) {
             const auto* code = r.pc ? memory.text(r.pc) : nullptr;
@@ -1406,6 +1411,9 @@ struct FexExecutor::Impl {
                 }
                 if (detailed_timing) arm->ticks += mach_absolute_time() - start_ticks;
                 if (n) {
+#ifdef PS5_ARM_DISPATCH_STATS
+                    if (detailed_timing) arm->dispatch.record('A');
+#endif
                     resume_native = true;
                     continue;
                 }
@@ -1524,6 +1532,9 @@ struct FexExecutor::Impl {
             // No tag survives a refill, protection change or GPU fence.
             if (run.DirectPage) run.StackPage.Tag = run.DataPage.Tag = 0;
 #endif
+#ifdef PS5_ARM_DISPATCH_STATS
+            if (arm && detailed_timing) arm->dispatch.retries += refill_budget == r.remaining;
+#endif
             ctx->ExecuteThread(thread);
             const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
             fex_ticks += ticks;
@@ -1535,6 +1546,12 @@ struct FexExecutor::Impl {
             if (run.Entered) chained += run.Entered - 1;
             if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
             const auto retired = limit - run.Remaining;
+#ifdef PS5_ARM_DISPATCH_STATS
+            if (arm && detailed_timing) {
+                const bool retry = refill_budget == r.remaining;
+                arm->dispatch.record(retry ? (retired ? 'R' : 'E') : (retired ? 'F' : 'Z'));
+            }
+#endif
 #ifdef FEXCORE_N0_TRACE
             if (hooks.n0) hooks.n0->record(run.Entered, retired, ticks_to_ns(ticks));
 #endif
@@ -1609,6 +1626,9 @@ struct FexExecutor::Impl {
                 }
                 if (!mapped) return decline(store ? Decline::memory_write : Decline::memory_read);
                 ++refills;
+#ifdef PS5_ARM_DISPATCH_STATS
+                refill_budget = r.remaining;
+#endif
                 continue;
             }
             if (trap != 3) throw std::runtime_error("fex_guest_exit");
@@ -1676,6 +1696,9 @@ struct FexExecutor::Impl {
                 if (vector_hint) *vector_hint |= static_cast<uint16_t>(missing);
                 run.VectorLive |= missing;
                 run.VectorRequest = 0;
+#ifdef PS5_ARM_DISPATCH_STATS
+                refill_budget = r.remaining;
+#endif
                 continue;
             }
 #endif
@@ -2607,6 +2630,9 @@ void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
 }
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (impl->arm && impl->detailed_timing) impl->arm->dispatch.record('U');
+#endif
     const auto bucket = why == Decline::profit ? impl->retained_bucket : size_t(why);
     impl->current = &impl->costs[size_t(policy)][bucket];
     if (impl->profile_vex) {
@@ -2638,6 +2664,9 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
     }
     impl->fallback_ns += ns;
     ++impl->fallback_calls;
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (impl->arm && impl->detailed_timing) ++impl->arm->dispatch.reference;
+#endif
 }
 
 FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
@@ -2651,6 +2680,12 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& han
     handoff = {};
 #endif
     auto& x = *impl;
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (x.arm && x.detailed_timing) {
+        ++x.arm->dispatch.outer;
+        x.arm->dispatch.record('D');
+    }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     x.native_service = false;
     x.service_charges = 0;

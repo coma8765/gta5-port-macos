@@ -153,6 +153,10 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/fex_build.cmake")
 option(PS5_ARM_MEMORY_STATS "Count native data checks and region searches per frame" OFF)
+option(PS5_ARM_DISPATCH_STATS "Trace native edges and checked calls per frame" OFF)
+if(PS5_ARM_DISPATCH_STATS AND NOT PS5_FEXCORE)
+    message(FATAL_ERROR "PS5_ARM_DISPATCH_STATS needs checked FEX")
+endif()
 option(PS5_ARM_HOST_SPAN_STATS "Count checked service spans and shared host writes" OFF)
 if(PS5_ARM_HOST_SPAN_STATS AND NOT PS5_FEXCORE)
     message(FATAL_ERROR "Host span counters require checked FEX and a native program")
@@ -227,15 +231,22 @@ if(PS5_FEXCORE)
             message(FATAL_ERROR "ARM fixture needs testing and no private header")
         endif()
         set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/native_fixture.hpp")
+        if(PS5_ARM_DISPATCH_STATS)
+            set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/native_fixture_dispatch.hpp")
+            set(dispatch_args --dispatch-stats)
+        endif()
         set(native_image "${CMAKE_CURRENT_BINARY_DIR}/native_fixture.bin")
         add_custom_command(OUTPUT "${PS5_ARM_NATIVE_HEADER}"
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regions_aot.py" --fixture "${native_image}"
             COMMAND "${CMAKE_COMMAND}" -E rm -f "${PS5_ARM_NATIVE_HEADER}.tmp"
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py" --raw "${native_image}"
-                    --base 0x1700000 --output "${PS5_ARM_NATIVE_HEADER}.tmp"
+                    --base 0x1700000 ${dispatch_args} --output "${PS5_ARM_NATIVE_HEADER}.tmp"
             COMMAND "${CMAKE_COMMAND}" -E rename "${PS5_ARM_NATIVE_HEADER}.tmp" "${PS5_ARM_NATIVE_HEADER}"
             DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_fp.py tools/native_integer.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
         add_custom_target(arm_fixture DEPENDS "${PS5_ARM_NATIVE_HEADER}")
+    endif()
+    if(PS5_ARM_DISPATCH_STATS AND NOT PS5_ARM_NATIVE_HEADER)
+        message(FATAL_ERROR "PS5_ARM_DISPATCH_STATS requires a generated native program")
     endif()
     if(PS5_ARM_HOST_SPAN_STATS AND NOT PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "Host span counters require a native program or fixture")
@@ -278,6 +289,9 @@ if(PS5_FEXCORE)
                 endif()
                 if(PS5_ARM_MEMORY_STATS)
                     target_compile_definitions(${adapter} PUBLIC PS5_ARM_MEMORY_STATS)
+                endif()
+                if(PS5_ARM_DISPATCH_STATS)
+                    target_compile_definitions(${adapter} PUBLIC PS5_ARM_DISPATCH_STATS)
                 endif()
                 if(PS5_ARM_HOST_SPAN_STATS)
                     target_compile_definitions(${adapter} PRIVATE PS5_ARM_HOST_SPAN_STATS)
@@ -538,7 +552,7 @@ if(PS5_FEXCORE)
             target_compile_definitions(arm_native_test PRIVATE PS5_TEST_NATIVE_LAUNCH)
             ps5_sign_cpu(arm_native_test)
             add_test(NAME cpu.arm_native COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/cpu/arm_native.py" "$<TARGET_FILE:arm_native_test>")
+                "${PROJECT_SOURCE_DIR}/tests/cpu/arm_native.py" "$<TARGET_FILE:arm_native_test>" ${dispatch_args})
         endif()
         add_test(NAME cpu.fex_build COMMAND "${CMAKE_COMMAND}" "-DFEX_ROOT=${FEX_ROOT}"
             "-DPS5_FEX_BUILD_BLOCK_PROFILE=${PS5_FEX_BUILD_BLOCK_PROFILE}"

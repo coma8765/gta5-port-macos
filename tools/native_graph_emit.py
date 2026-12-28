@@ -2,7 +2,7 @@
 from collections import Counter
 
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
-from native_region import local
+from native_region import local, tail
 
 
 def fixed_read(i):
@@ -36,7 +36,7 @@ def fixed_pages(graphs, blocks, hits):
     return sorted(score, key=lambda page: (-score[page], page))[:8]
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
+def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
          edge_accounting=False, flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
@@ -199,6 +199,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             assert pending
         else:
             stmt = finish(stmt)
+        if dispatch_stats and u is not None:
+            stmt = '{ if (m.links) ++m.links->local; ' + stmt + ' }'
         return plan_flags.edge(u, v, stmt) if plan_flags else stmt
 
     for k in graph.roots:
@@ -224,8 +226,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         def jump(target):
             if target in edges:
                 return ingress(k, edges[target])
-            tail = f'[[clang::musttail]] return b{target}(m);' if target in blocks else 'return;'
-            stmt = finish(f'{save(literal(target), len(seq))} {tail}')
+            link = tail(f'b{target}', dispatch_stats) if target in blocks else 'return;'
+            stmt = finish(f'{save(literal(target), len(seq))} {link}')
             return plan_flags.edge(k, None, stmt) if plan_flags else stmt
 
         resume = finish(f'{save(pc)} {ordinary(node.pc)}')

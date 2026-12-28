@@ -6,6 +6,7 @@ guest services. All writes remain visible, including spills, PUSH and CALL.
 """
 from fex_regions_aot import (REG, Unsupported, require, literal, X86_OP_MEM,
                              X86_OP_REG, X86_OP_IMM)
+from native_region import tail
 
 
 class Frame:
@@ -207,7 +208,7 @@ class Frame:
                 self.emit('  '+line.replace('return;', fail))
             self.emit('}')
 
-    def block(self, seq, index, shortcuts, outer=None):
+    def block(self, seq, index, shortcuts, outer, dispatch_stats):
         start, last = seq[0][0].address, seq[-1][0]
         size = last.address+last.size-start
         self.emit(f'if (!m.enter({literal(start)}, {size}, {len(seq)})) {{ {self.flags}return; }}')
@@ -244,7 +245,7 @@ class Frame:
             options = (outer,) if outer else shortcuts.get(last.address, ())
             if len(options) <= 4:
                 for pc in sorted(options):
-                    self.emit(f'  if (target == {literal(pc)}) {{ [[clang::musttail]] return b{pc}(m); }}')
+                    self.emit(f'  if (target == {literal(pc)}) {{ {tail(f"b{pc}", dispatch_stats)} }}')
             self.emit('  return;')
         self.emit('}')
 
@@ -260,7 +261,7 @@ class Frame:
         return out+['    }', '  }']
 
 
-def trace(seq, blocks, shortcuts):
+def trace(seq, blocks, shortcuts, *, dispatch_stats=False):
     """Probe the entire fast path before touching architectural state.
     A miss runs the original guarded code, including its precise resumes.
     """
@@ -289,7 +290,9 @@ def trace(seq, blocks, shortcuts):
     frame = Frame()
     try:
         for index, part in enumerate(parts, -1 if outer else 0):
-            frame.block(part, index, shortcuts, outer)
+            if dispatch_stats and part is not seq:
+                frame.emit('if (m.links) ++m.links->local;')
+            frame.block(part, index, shortcuts, outer, dispatch_stats)
         if outer:
             # Require a single, statically-derived stack grant for the
             # larger specialization to repay the additional code size.
