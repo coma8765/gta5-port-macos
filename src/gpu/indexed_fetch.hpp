@@ -11,7 +11,7 @@ namespace ps5::gpu {
 struct IndexedFetchLayout {
     Word buffers{}, attributes{};
     std::vector<Word> semantics;
-    std::bitset<32> direct_buffers, direct_images;
+    std::bitset<32> direct_buffers, direct_images, direct_samplers;
 };
 
 // AnyPS5 7251c7a8 SceShaders.hpp and DecodeVertexStageInfo. Only direct
@@ -54,7 +54,8 @@ inline std::optional<IndexedFetchLayout> indexed_fetch_layout(
                 if (occupied[j]) return {};
                 occupied.set(j);
             }
-            if (kind != 2) (buffer ? layout.direct_buffers : layout.direct_images).set(slot);
+            if (kind == 2) layout.direct_samplers.set(slot);
+            else (buffer ? layout.direct_buffers : layout.direct_images).set(slot);
         }
     }
     if (vertex) {

@@ -1,4 +1,4 @@
-#include "scoped_dcc_sample.hpp"
+#include "scoped_indexed_sample.hpp"
 
 #include <iostream>
 
@@ -19,6 +19,87 @@ void reject(std::string_view reason, auto attempt, int line = __builtin_LINE()) 
 constexpr uint64_t color = 0x2000000, keys = color + (4u << 20);
 constexpr std::array<uint32_t,8> image{
     color >> 8,0xc3200000,0xffc0ff,0x91b00fac,0,0x700000,0x6b0000,keys >> 16};
+
+void binding_tests(cpu::Engine& engine, services::ScopedMap& mappings, gpu::SubmissionCapture capture) {
+    using W = uint32_t;
+    constexpr uint64_t header = 0x140000, code = 0x150000, target = 0x3000000;
+    auto& h = capture.resources.emplace_back(header,std::vector<uint8_t>(224)).bytes;
+    auto put = [&](size_t pos, auto v) { std::memcpy(h.data()+pos,&v,sizeof(v)); };
+    put(0,0x34333231u);
+    put(4,0x18u);
+    put(8,header+112);
+    put(16,code);
+    put(32,header+96);
+    put(64,W(h.size()));
+    put(68,16u);
+    h[90]=1;
+    h[92]=2;
+    put(96,std::array<W,4>{8,code>>8,9,0});
+    put(112,header+168);
+    put(120,header+192);
+    put(136,header+194);
+    put(156,std::array<uint16_t,5>{11,1,0,1,0});
+    std::fill_n(h.begin()+168,22,0xff);
+    put(194,uint16_t{8});
+    capture.resources.push_back({code,std::vector<uint8_t>(16)});
+    ScopedIndexedPlan plan{.draws={0}};
+    IndexedPassBindings pass{.index={.count=3},.cx={
+        {0x8e,15},{0x8f,15},{0x1c5,4},{0x318,target>>8},{0x390,0},{0x31b,0},
+        {0x31c,0x10008024},{0x31d,0},{0x31e,0x180028},{0x31f,0},{0x398,0},
+        {0x321,0},{0x3a0,0},{0x325,(target+0x400000)>>8},{0x3a8,0},
+        {0x3b0,(1023u<<14)|1023},{0x3b8,0x4dc6c000}},
+        .sh={{8,code>>8},{9,0},{11,24}},.uc={{0x24a,0}}};
+    constexpr std::array<W,4> sampler{0x92,0xfff000,0x06500000,0};
+    for (W i=0;i<8;++i) pass.sh[12+i]=image[i];
+    for (W i=0;i<4;++i) pass.sh[20+i]=sampler[i];
+    gpu::CompiledDraw draw{.queue=1,.sequence=1,.vertex_count=3,
+        .fragment={.stage=gpu::CompiledStage::fragment,.guest_entry=code,.bindings={
+            {.binding=68,.kind=gpu::CompiledBindingKind::sampled_image,
+             .role=gpu::CompiledBindingRole::guest_images,.count=1,.read_only=true,
+             .guest_descriptor={image.begin(),image.end()},.image_samplers={1},.image_shape=1},
+            {.binding=122,.kind=gpu::CompiledBindingKind::sampler,
+             .role=gpu::CompiledBindingRole::guest_samplers,.count=1,.read_only=true,
+             .guest_descriptor={sampler.begin(),sampler.end()}}}}};
+    ScopedDccSamples samples;
+    uint64_t descriptor = capture.commands.address+512;
+    ScopedWriteSet journal(engine,mappings,capture,descriptor);
+    auto bind = [&] { return bind_indexed_dcc_sample(capture,descriptor,plan,0,pass,draw,samples,journal); };
+    auto denied = [&](auto change, const char* reason = "invalid_indexed_sample_binding") {
+        const auto saved = draw;
+        const auto bindings = pass;
+        change();
+        reject(reason,bind);
+        draw = saved;
+        pass = bindings;
+    };
+    auto& b = draw.fragment.bindings;
+    denied([&]{ draw.sequence++; });
+    denied([&]{ draw.first_vertex++; });
+    denied([&]{ b.push_back({.binding=65,.kind=gpu::CompiledBindingKind::storage_buffer,
+                            .role=gpu::CompiledBindingRole::guest_buffers,.count=1,
+                            .buffer_written={true},.buffer_atomic={false}}); });
+    denied([&]{ draw.fragment.guest_entry++; });
+    denied([&]{ pass.sh[11] -= 2; });
+    denied([&]{ b[0].guest_descriptor[0]++; });
+    denied([&]{ b[1].guest_descriptor[0]++; });
+    denied([&]{ b[1].guest_descriptor[2] = pass.sh[22] = 0x05000000; });
+    denied([&]{ b[0].image_samplers[0] = 0; });
+    denied([&]{ b[0].kind = gpu::CompiledBindingKind::storage_image; });
+    denied([&]{ b.push_back(b.front()); });
+    denied([&]{ b.pop_back(); });
+    denied([&]{ pass.cx[0x318] = color>>8; },"indexed_sample_alias");
+    denied([&]{ pass.cx[0x325] = keys>>8; },"indexed_sample_alias");
+    plan.handle = 1;
+    reject("invalid_indexed_sample_binding",bind);
+    plan.handle = 0;
+    capture.resources.push_back({keys+4,{0,0,0,0}});
+    reject("indexed_sample_alias",bind);
+    capture.resources.pop_back();
+    journal.stage(keys,std::vector<uint8_t>(16384,0x80));
+    const auto result = bind();
+    check(result.layout.width == 1024 && result.tiles.size() == 4194304 &&
+          result.tiles[0] == 0xff && result.tiles.back() == 0x3f);
+}
 
 void layout_tests() {
     const auto l = scoped_dcc_sample_layout(image);
@@ -85,6 +166,7 @@ int main() try {
     const std::vector<uint8_t> raw(4194304,0x42), expanded(16384,0xff), cleared(16384);
     engine->write(color,raw);
     engine->write(keys,expanded);
+    binding_tests(*engine,mappings,capture);
     ScopedDccSamples samples;
     ScopedWriteSet a(*engine,mappings,capture,base+512);
     const auto first = samples.load(image,a);
