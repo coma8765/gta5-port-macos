@@ -25,6 +25,7 @@
 #include "gpu/metal/ordered_frame.hpp"
 #include "gpu/metal/ordered_passes.hpp"
 #include "gpu/metal/observed_batch.hpp"
+#include "indexed_bindings.hpp"
 
 #include <iostream>
 
@@ -278,14 +279,16 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     }
     return input;
 }
-struct StageResources {
+template<size_t Count> struct StageStorage {
     std::array<uint8_t,128> push{};
-    std::array<Word,3> sizes{};
-    std::array<std::span<const uint8_t>, 2> buffers;
+    std::array<Word,Count+1> sizes{};
+    std::array<std::span<const uint8_t>,Count> buffers;
     size_t buffer_count{};
     std::span<const Word> shader_data;
     Word storage_base = 1;
 };
+
+using StageResources = StageStorage<2>;
 
 StageResources stage_resources(const CompiledModule& module, const CompiledBinding& storage,
                                std::span<const Snapshot> snapshots, const FillBatch& fills,
@@ -392,7 +395,7 @@ private:
 };
 
 void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
-                const StageResources& resources, bool vertex, std::size_t offset, DrawUploads* uploads) {
+                const auto& resources, bool vertex, std::size_t offset, DrawUploads* uploads) {
     const auto upload = [&](std::span<const uint8_t> payload) {
         return uploads ? uploads->copy(device, payload, 0) : DrawUploads::standalone(device, payload, 0);
     };
@@ -2747,6 +2750,157 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
         }
         if (result.size() != entries.count) fail("extra_ordered_draw_artifact");
         return result;
+    }
+}
+}
+
+namespace ps5::gpu {
+namespace {
+struct IndexedSlots {
+    StageStorage<8> storage{};
+    Word texture{}, sampler{};
+    bool push{};
+};
+
+IndexedSlots indexed_slots(const CompiledModule& module, NSDictionary* abi, id<MTLFunction> function,
+                           const std::vector<std::vector<uint8_t>>& buffers) {
+    IndexedSlots slots;
+    const bool vertex = module.stage == CompiledStage::vertex;
+    const auto resources = array(abi[@"resources"],3);
+    if (![function.name isEqual:abi[@"entry_point"]] || resources.count != module.bindings.size())
+        fail("invalid_indexed_metal_abi");
+    if (id native = abi[@"native_barycentric"])
+        if (boolean(native) && (vertex || !function.device.supportsShaderBarycentricCoordinates))
+            fail("unsupported_indexed_barycentric");
+    slots.push = abi[@"push_constant"] != NSNull.null;
+    if (slots.push) {
+        auto push = object(abi[@"push_constant"]);
+        if (word(push[@"metal_index"]) || word(push[@"declared_bytes"]) != 128 ||
+            word(push[@"dwords"]) != 32 || word(push[@"active_member_ranges"]) != 1)
+            fail("invalid_indexed_metal_push");
+        std::ranges::copy(module.push_constants,slots.storage.push.begin());
+    } else if (!buffers.empty() || (module.bindings.empty() && !module.push_constants.empty()))
+        fail("missing_indexed_metal_push");
+    if (buffers.empty() ? abi[@"buffer_size_table_index"] != NSNull.null :
+        word(abi[@"buffer_size_table_index"]) != 25) fail("invalid_indexed_size_table");
+    std::set<Word> consumed;
+    for (id item in resources) {
+        auto row = object(item);
+        const auto slot = word(row[@"binding"]), index = word(row[@"metal_index"]);
+        const auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
+        if (word(row[@"set"]) || it == module.bindings.end() || !consumed.insert(slot).second ||
+            word(row[@"count"]) != it->count || boolean(row[@"needs_byte_size"]) !=
+                (it->kind == CompiledBindingKind::storage_buffer)) fail("invalid_indexed_metal_resource");
+        if (it->kind == CompiledBindingKind::storage_buffer) {
+            if (![@"storage_buffer" isEqual:row[@"type"]] || index != 1 || it->count != buffers.size())
+                fail("invalid_indexed_metal_storage");
+            slots.storage.buffer_count = buffers.size();
+            for (size_t i = 0; i < buffers.size(); ++i) {
+                slots.storage.buffers[i] = buffers[i];
+                slots.storage.sizes[index+i] = Word(buffers[i].size());
+            }
+        } else if (it->kind == CompiledBindingKind::sampled_image) {
+            if (![@"sampled_image" isEqual:row[@"type"]] || index >= 128 ||
+                ![@"2d" isEqual:row[@"shape"]] || ![@"float" isEqual:row[@"sample_scalar"]])
+                fail("invalid_indexed_metal_image");
+            slots.texture = index;
+        } else {
+            if (![@"sampler" isEqual:row[@"type"]] || index >= 16) fail("invalid_indexed_metal_sampler");
+            slots.sampler = index;
+        }
+    }
+    return slots;
+}
+
+MTLVertexFormat indexed_vertex_format(Word format) {
+    switch (format) {
+    case 20: return MTLVertexFormatUInt;
+    case 27: return MTLVertexFormatUShort2;
+    case 29: return MTLVertexFormatHalf2;
+    case 56: return MTLVertexFormatUChar4Normalized;
+    case 57: return MTLVertexFormatChar4Normalized;
+    case 60: return MTLVertexFormatUChar4;
+    case 64: return MTLVertexFormatFloat2;
+    case 74: return MTLVertexFormatFloat3;
+    case 77: return MTLVertexFormatFloat4;
+    default: fail("unsupported_indexed_metal_format");
+    }
+}
+}
+
+std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue> queue, const IndexedAttachment& target,
+        std::span<const uint8_t> initial, IndexedBatchItem item, NSDictionary* vertex_abi,
+        const IndexedBindingInputs& in) {
+    @autoreleasepool {
+        const auto device = queue.device;
+        if (!device.hasUnifiedMemory || item.vertex.device != device || item.fragment.device != device)
+            fail("invalid_indexed_device_or_stage");
+        const auto data = indexed_resources::Resolver(in).resolve();
+        const auto vs = indexed_slots(in.draw.vertex,vertex_abi,item.vertex,data.vertex);
+        const auto ps = indexed_slots(in.draw.fragment,item.fragment_abi,item.fragment,data.fragment);
+        auto layout = [MTLVertexDescriptor vertexDescriptor];
+        auto inputs = array(vertex_abi[@"inputs"],16);
+        if (inputs.count != data.streams.size()) fail("invalid_indexed_metal_inputs");
+        std::vector<DrawUpload> streams;
+        // Storage occupies slots 1..8. Keep slot 25 for OpArrayLength.
+        constexpr size_t first = 9;
+        for (const auto& stream : data.streams) {
+            bool found = false;
+            for (id entry in inputs) {
+                auto port = object(entry);
+                if (word(port[@"location"]) != stream.location) continue;
+                const bool integer = stream.format == 20 || stream.format == 27 || stream.format == 60;
+                NSString* type = integer ? @"uint" : @"float";
+                if (found || ![type isEqual:port[@"scalar"]] || word(port[@"width"]) != 32 ||
+                    word(port[@"components"]) != 4) fail("invalid_indexed_metal_input");
+                found = true;
+            }
+            if (!found) fail("missing_indexed_metal_input");
+            const auto slot = first+streams.size();
+            auto attr = layout.attributes[stream.location];
+            attr.format = indexed_vertex_format(stream.format);
+            attr.bufferIndex = slot;
+            layout.layouts[slot].stride = stream.stride;
+            layout.layouts[slot].stepFunction = stream.instance ? MTLVertexStepFunctionPerInstance :
+                                                                  MTLVertexStepFunctionPerVertex;
+            layout.layouts[slot].stepRate = 1;
+            streams.push_back(DrawUploads::standalone(device,stream.bytes,stream.prefix));
+            if (!streams.back().buffer) fail("indexed_vertex_allocation");
+        }
+        id<MTLTexture> image = nil;
+        id<MTLSamplerState> sampler = nil;
+        if (data.sample) {
+            const auto& [info,tiles] = *data.sample;
+            const auto surface = rgba_tiles(info.color.address,info.width,info.height);
+            std::vector<uint8_t> pixels(size_t(surface.row_bytes())*surface.height);
+            realtime_detail::unpack_attachment(surface,tiles,pixels);
+            image = metal::color_texture(device,MTLPixelFormatRGB10A2Unorm,info.width,info.height,
+                                         MTLTextureUsageShaderRead);
+            auto desc = [MTLSamplerDescriptor new];
+            desc.normalizedCoordinates = YES;
+            desc.sAddressMode = desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterLinear;
+            desc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+            sampler = [device newSamplerStateWithDescriptor:desc];
+            if (!sampler || !metal::upload_color8(image,0,pixels,surface.row_bytes()))
+                fail("indexed_sample_upload");
+        }
+        item.layout = layout;
+        item.indices = data.indices;
+        item.index_width = in.packet.width;
+        item.instances = in.packet.instances;
+        item.base_vertex = in.base;
+        item.bind = [&](id<MTLRenderCommandEncoder> encoder) {
+            if (vs.push) bind_stage(device,encoder,vs.storage,true,in.draw.packet_word_offset,nullptr);
+            if (ps.push) bind_stage(device,encoder,ps.storage,false,in.draw.packet_word_offset,nullptr);
+            for (size_t i = 0; i < streams.size(); ++i)
+                [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
+            if (image) {
+                [encoder setFragmentTexture:image atIndex:ps.texture];
+                [encoder setFragmentSamplerState:sampler atIndex:ps.sampler];
+            }
+        };
+        return replay_indexed_batch(queue,target,initial,{&item,1});
     }
 }
 }
