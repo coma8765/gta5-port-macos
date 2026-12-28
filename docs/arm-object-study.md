@@ -66,3 +66,14 @@ Under the exclusive host benchmark lease run
 per trial. After four warmup pairs, 24 pairs alternate order. Each timing
 includes dispatch and loop overhead and checks the resulting guest state
 against the independent unfused path outside the timed interval.
+
+| Base pattern | Control ns/access | Grant ns/access | Median paired saving ns/access | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Repeated | 3.034 | 1.327 | 1.492 | 23/24 |
+| Alternating | 1.768 | 0.695 | 1.018 | 23/24 |
+
+The host lease excluded other cooperating benchmark processes. Background
+compilation continued, with a one-minute load average of 24.22. Treat these
+figures as synthetic observations under contention. The paired median
+uses differences within each pair, so it can differ from the difference
+between the two marginal medians. Neither pattern estimates gameplay savings.
