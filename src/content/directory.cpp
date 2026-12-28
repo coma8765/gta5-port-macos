@@ -127,14 +127,13 @@ class Directory final : public Tree {
     }
 
 public:
-    struct Run final : detail::DirectoryRun {
+    struct Pinned {
         const Directory& directory;
         std::string path;
         Handle file;
         struct stat initial{};
-        size_t calls{}, bytes{};
 
-        Run(const Directory& owner, std::string_view name, uint64_t expected)
+        Pinned(const Directory& owner, std::string_view name, uint64_t expected)
             : directory(owner), path(name), file(dup(owner.base(path))) {
             auto item = directory.resolve(file, path);
             if (!item) throw std::runtime_error("missing_path");
@@ -143,15 +142,7 @@ public:
             if (item->size != expected || uint64_t(initial.st_size) != expected)
                 throw std::runtime_error("source_changed");
         }
-        Bytes read(uint64_t offset, size_t count) override {
-            detail::bounds(initial.st_size, offset, count);
-            if (calls >= max_reads || count > max_bytes - bytes)
-                throw std::runtime_error("directory_run_limit");
-            ++calls;
-            bytes += count;
-            return read_file(file.fd, offset, count);
-        }
-        void verify() const override {
+        void verify() const {
             // Recheck all path components including case collisions and split
             // routing. A renamed file can still be read through its old fd.
             Handle named(dup(directory.base(path)));
@@ -163,6 +154,23 @@ public:
             if (!same_file(initial, current) || !same_file(initial, resolved))
                 throw std::runtime_error("source_changed");
         }
+    };
+
+    struct Run final : detail::DirectoryRun {
+        Pinned pin;
+        size_t calls{}, bytes{};
+
+        Run(const Directory& owner, std::string_view name, uint64_t expected)
+            : pin(owner, name, expected) {}
+        Bytes read(uint64_t offset, size_t count) override {
+            detail::bounds(pin.initial.st_size, offset, count);
+            if (calls >= max_reads || count > max_bytes - bytes)
+                throw std::runtime_error("directory_run_limit");
+            ++calls;
+            bytes += count;
+            return read_file(pin.file.fd, offset, count);
+        }
+        void verify() const override { pin.verify(); }
     };
 
     explicit Directory(int fd) : root(dup(fd)) {}
@@ -206,7 +214,7 @@ public:
 };
 
 Bytes snapshot(int fd, uint64_t size) {
-    if (size > (256 << 20)) throw std::runtime_error("file_too_large");
+    if (size > snapshot_limit) throw std::runtime_error("file_too_large");
     return read_file(fd, 0, size);
 }
 }
@@ -216,6 +224,30 @@ std::unique_ptr<detail::DirectoryRun> detail::open_directory_run(
     const auto* directory = dynamic_cast<const Directory*>(&tree);
     if (!directory) return {};
     return std::make_unique<Directory::Run>(*directory, path, expected_size);
+}
+
+Bytes read_snapshot(const Tree& tree, std::string_view path, uint64_t size,
+                    const std::function<void(size_t)>& progress) {
+    if (size > snapshot_limit) throw std::runtime_error("file_too_large");
+    std::optional<Directory::Pinned> pin;
+    if (auto directory = dynamic_cast<const Directory*>(&tree))
+        pin.emplace(*directory, path, size);
+
+    auto read = [&](uint64_t offset) {
+        const auto count = std::min<uint64_t>(64u << 20, size - offset);
+        auto part = pin ? read_file(pin->file.fd, offset, count) : tree.read(path, offset, count);
+        if (part.size() != count) throw std::runtime_error("short_module_read");
+        if (progress) progress(offset + count);
+        return part;
+    };
+    auto result = read(0);
+    result.reserve(size);
+    while (result.size() < size) {
+        auto part = read(result.size());
+        result.insert(result.end(), part.begin(), part.end());
+    }
+    if (pin) pin->verify();
+    return result;
 }
 
 struct ImageFile::State {
