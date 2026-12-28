@@ -3,6 +3,7 @@
 #include "capture_request.hpp"
 #include "../../experiments/live/scoped_indexed_draw.hpp"
 #include "SceShaders.hpp"
+#include "gpu/indexed_fetch.hpp"
 
 namespace {
 namespace indexed_request {
@@ -31,6 +32,7 @@ struct Stage {
     ps5::gpu::ShaderAllocation allocation;
     std::vector<Word> code, users;
     ShaderFloatMode mode;
+    ps5::gpu::IndexedFetchLayout layout;
 
     Stage(const SubmissionCapture& capture, Registers regs, bool vertex)
         : allocation(detail::program(capture, regs.pass.sh, vertex, regs.pass.draw)),
@@ -41,7 +43,23 @@ struct Stage {
         // The header's adjacent LO/HI pair and all relocated sections have
         // already been checked by program(). Verify RSRC1/2 independently.
         const auto& h = allocation.header;
-        const auto table = ps5::gpu::program_detail::read_field(h, 32, 8) - h.address;
+        using ps5::gpu::program_detail::read_field;
+        const Word reg = vertex ? 0xc8 : 8;
+        const auto declared = ps5::gpu::indexed_fetch_layout(
+            h, reg, detail::get(regs.pass.sh,reg), detail::get(regs.pass.sh,reg+1));
+        if (!declared) throw std::runtime_error("unsupported_indexed_stage_layout");
+        layout = *declared;
+        for (Word i = 0; i < 32; ++i)
+            if ((layout.direct_buffers[i] && i+4 > count) || (layout.direct_images[i] && i+8 > count))
+                throw std::runtime_error("short_indexed_descriptor_bank");
+        // Capture only follows memory-bearing descriptors. Samplers also
+        // occupy four user words and must fit before the compiler sees them.
+        const auto data = read_field(h,8,8) - h.address;
+        const auto samplers = read_field(h,data+24,8) - h.address;
+        for (size_t i = 0; i < read_field(h,data+50,2); ++i)
+            if ((read_field(h,samplers+2*i,2) & 0x7fff)+4 > count)
+                throw std::runtime_error("short_indexed_sampler_bank");
+        const auto table = read_field(h,32,8) - h.address;
         std::optional<Word> flags, user;
         for (size_t i = 0; i < h.bytes[92]; ++i) {
             const auto slot = ps5::gpu::program_detail::read_field(h, table+8*i, 4);
@@ -71,17 +89,12 @@ inline ShaderVertexStageInfo vertex_inputs(const Stage& vs, const IndexedPassBin
     using ps5::gpu::resource_range;
     const auto& h = vs.allocation.header;
     auto field = [&](size_t at, size_t bytes) { return ps5::gpu::program_detail::read_field(h, at, bytes); };
-    const auto count = field(80,4);
-    const auto user = field(8,8);
-    if (!user || !count || count > ShaderVertexStageInfo::MaxResources ||
-        field(user-h.address+44,2) != 11)
-        throw std::runtime_error("invalid_indexed_vertex_layout");
-    const auto direct = field(user-h.address,8) - h.address;
+    const auto count = vs.layout.semantics.size();
     ShaderVertexStageInfo info{};
     info.paClVsOutCntl = require_context(Registers{pass}, 0x207);
     info.fetchEmbedded = true;
-    info.fetchBufferReg = field(direct+16,2);
-    info.fetchAttribReg = field(direct+20,2);
+    info.fetchBufferReg = vs.layout.buffers;
+    info.fetchAttribReg = vs.layout.attributes;
     auto pointer = [&](Word slot) {
         if (slot+1 >= vs.users.size()) throw std::runtime_error("short_indexed_vertex_bank");
         const Address address = vs.users[slot] | (Address(vs.users[slot+1]) << 32);
@@ -106,8 +119,9 @@ inline ShaderVertexStageInfo vertex_inputs(const Stage& vs, const IndexedPassBin
         static_assert(sizeof(ShaderSemantic) == 4);
         ShaderSemantic semantic;
         std::memcpy(&semantic, h.bytes.data()+inputs+4*i, 4);
-        if (semantic.static_vb_index || semantic.static_attribute)
-            throw std::runtime_error("unsupported_static_vertex_attribute");
+        if (!semantic.size_in_elements || semantic.size_in_elements > 4 ||
+            semantic.hardware_mapping + semantic.size_in_elements > 256)
+            throw std::runtime_error("invalid_indexed_semantic");
         const auto attr = detail::load<Word>(resource_range(attributes+4*semantic.semantic,4,memory),0);
         auto& fields = info.resources[i].fields;
         std::memcpy(fields.data(), resource_range(table+16*(attr&31),16,memory).data(),16);

@@ -39,18 +39,17 @@ struct Fixture {
         h[29] = vertex ? 0x80012000 : 0x20034000;
         h[30] = resource+1;
         h[31] = vertex ? 8 : 4;
+        h[2] = header+128;
+        h[32] = header+184;
+        h[43] = 11;
+        std::fill(h.begin()+46,h.begin()+52,UINT32_MAX);
         if (vertex) {
-            h[2] = header+128;
-            h[20] = 1;
-            h[32] = header+184;
-            h[43] = 11;
-            std::fill(h.begin()+46,h.begin()+52,UINT32_MAX);
-            h[50] = 0xffff0000;
             // Direct slots 8 and 10 point to user words 0 and 2.
+            h[50] = 0xffff0000;
             h[51] = 2;
             h[12] = header+208;
-            h[16] = h.size()*4;
-            h[52] = 0x00020902;
+            h[20] = 1;
+            h[52] = 0x00020902; // semantic 2, VGPR 9, two elements
         }
         add(header,h);
         Words program(offset/4,0xdeadbeef);
@@ -86,14 +85,19 @@ struct Fixture {
     }
 };
 
-void reject(auto change) {
+void reject(std::string_view reason, auto change) {
     Fixture f;
     auto pass = f.pass();
     change(f.capture.resources,pass);
     try {
         indexed_request::with_requests(f.capture,pass,[](const auto&,const auto&) { check(false); });
-    } catch (const Error&) { return; }
-      catch (const std::runtime_error&) { return; }
+    } catch (const Error& e) {
+        check(e.reason == reason);
+        return;
+    } catch (const std::runtime_error& e) {
+        check(e.what() == reason);
+        return;
+    }
     check(false);
 }
 
@@ -151,18 +155,27 @@ int main() try {
     pass.cx[0x31c] = 0x10008024;
     indexed_request::with_requests(f.capture,pass,verify);
     check(visits == 2);
-    reject([](auto&,auto& p){ p.cx[0x2d5] |= 0x20; });
-    reject([](auto&,auto& p){ p.sh.erase(13); });
-    reject([](auto&,auto& p){ p.sh[0x8b] |= 1u<<27; });
-    reject([](auto&,auto& p){ p.sh[0x8a] ^= 1; });
-    reject([](auto&,auto& p){ p.sh[9] = 0; });
-    reject([](auto&,auto& p){ p.sh[0xc8]++; });
-    reject([](auto& r,auto&){ r[0].bytes[90] = 1; });
-    reject([](auto& r,auto&){ r[0].bytes[32] = 104; });
-    reject([](auto& r,auto&){ r[0].bytes[208] = 3; });
-    reject([](auto& r,auto&){ r[5].bytes.resize(32); });
-    reject([](auto&,auto& p){ p.cx[0x8e] |= 0xf0; });
-    reject([](auto&,auto& p){ p.cx[0x31c] = 0; });
+    reject("unsupported_vertex_routing", [](auto&,auto& p){ p.cx[0x2d5] |= 0x20; });
+    reject("missing_stage_user_word", [](auto&,auto& p){ p.sh.erase(13); });
+    reject("stage_user_count_overflow", [](auto&,auto& p){ p.sh[0x8b] |= 1u<<27; });
+    reject("mismatched_indexed_stage_resources", [](auto&,auto& p){ p.sh[0x8a] ^= 1; });
+    reject("unsupported_scoped_indexed_draw", [](auto&,auto& p){ p.sh[9] = 0; });
+    reject("missing_indexed_vertex_header", [](auto&,auto& p){ p.sh[0xc8]++; });
+    reject("missing_indexed_vertex_header", [](auto& r,auto&){ r[0].bytes[90] = 1; });
+    reject("unsupported_scoped_indexed_draw", [](auto& r,auto&){ r[0].bytes[32] = 104; });
+    reject("unsupported_indexed_stage_layout", [](auto& r,auto&){ r[0].bytes[204] = 0; }); // overlapping table pointers
+    reject("invalid_indexed_semantic", [](auto& r,auto&){ r[0].bytes[210] = 0; }); // empty semantic
+    reject("missing_range", [](auto& r,auto&){ r[0].bytes[208] = 3; });
+    reject("missing_range", [](auto& r,auto&){ r[5].bytes.resize(32); });
+    reject("missing_pixel_context_register_0x32b", [](auto&,auto& p){ p.cx[0x8e] |= 0xf0; });
+    reject("unsupported_color_export_mapping", [](auto&,auto& p){ p.cx[0x31c] = 0; });
+    reject("short_indexed_sampler_bank", [](auto& resources, auto&) {
+        auto& h = resources[2].bytes;
+        const Word table = 0x4000+208;
+        std::memcpy(h.data()+128+24,&table,4);
+        h[128+50] = 1;
+        h[209] = 0x80;
+    });
     ordinary_draw();
     return 0;
 } catch (const Error& e) {
