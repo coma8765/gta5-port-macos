@@ -50,8 +50,11 @@ python3 -B tools/session_matrix.py --build "$BUILD" --shader-library "$LIB" --ou
 
 The matrix allows 1,800 seconds per session by default. Use
 `--session-seconds 5400` for longer menu probes. The matrix accepts 1 to
-5,400 seconds and gives each subprocess an additional 120 seconds for
-startup and reporting. Direct launches retain the 360-second default.
+5,400 seconds and passes that value unchanged to `--scoped-seconds`.
+The outer process timeout adds 300 seconds for startup, reporting and
+teardown. A report can arrive before the process exits. An outer timeout,
+a nonzero exit or a failed report still fails the session.
+Direct launches retain the 360-second default.
 Only an explicit `--menu-probe-flips` raises the `--scoped-seconds` ceiling
 from 1,800 to 5,400 seconds. Dispatch limits and cancellation still apply.
 
