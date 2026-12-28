@@ -46,6 +46,7 @@ static void indexed_inventory_test(cpu::Engine& engine, const services::ScopedMa
         engine.write(commands,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
         return capture(root);
     };
+    inventory_journal_test(engine,mappings,vm,base,lists,scratch(1),observe);
     for (auto slot : {1u,9u}) {
         auto root = scratch(slot);
         root.commands.words[5+slot] = 1;
@@ -142,4 +143,7 @@ static void indexed_inventory_test(cpu::Engine& engine, const services::ScopedMa
     check(big.diagnostic().resources.size() == 1 && big.memory().size() == 2);
     check(gpu::resource_range(base,5u<<20,big.memory()).size() == (5u<<20));
     fails("invalid_indexed_table",[&] { big.table(base,1); });
+    submit_descriptor(engine,big);
+    ScopedWriteSet journal(engine,mappings,big,big.descriptor(),&vm,{});
+    journal_reject("scoped_write_input_alias",[&] { journal.stage(base+(5u<<20)-1,pair); });
 }

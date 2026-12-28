@@ -84,6 +84,25 @@ void split_compute_test(gpu::SubmissionCapture input, uint64_t descriptor, uint6
         engine->read(label,value);
         check(live==original && value==expected_label);
     };
+    // A private inventory shares the ordinary commit loop. Interrupt a
+    // dense output after a label store, then verify both rollback images.
+    for (bool remap : {false,true}) {
+        const uint64_t packet = slot+128, dcb = (label & ~(page-1))+256, list = dcb+128;
+        gpu::SubmissionCapture root{gpu::Origin::live,1,1,0x7000,
+            {dcb,{0xc0036400,uint32_t(list),uint32_t(list>>32),0x80000000,1}}};
+        engine->write(dcb,{reinterpret_cast<const uint8_t*>(root.commands.words.data()),20});
+        engine->write(packet,std::bit_cast<std::array<uint8_t,16>>(std::array<uint64_t,2>{dcb,5}));
+        InterruptedCommit host(*engine,0,2);
+        services::ScopedShader shaders;
+        const auto inventory = IndexedLiveInventory::capture(host,mappings,shaders,root,packet,vm,false);
+        ScopedWriteSet journal(host,mappings,inventory,packet,&vm,{});
+        journal.stage(label,std::array<uint8_t,8>{9});
+        journal.stage_dense_image(base,std::span(result).first(tile));
+        if (remap) protect(0x32); // same permissions and bytes, new generation
+        reject(remap ? "stale_scoped_mapping" : "scoped_write_failed",[&] { journal.commit(); });
+        check(host.calls() == (remap ? 0u : 4u));
+        verify_guest();
+    }
     for (std::string_view mode : {"ordinary","alias","late","revoked","remapped","version",
                                   "stale","rollback","commit"}) {
         auto owner = vm;
