@@ -16,6 +16,7 @@
 #include "scoped_growth.hpp"
 #include "scoped_bsearch.hpp"
 #include "scoped_qsort.hpp"
+#include "scoped_np_callbacks.hpp"
 #include "scoped_json_init.hpp"
 #include "scoped_event_op.hpp"
 #include "scoped_acb.hpp"
@@ -322,6 +323,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(json_stub > ScopedQsort::stop(sort_stub) + 1 && ScopedJsonInit::stop(json_stub) + 2 < callbacks + page);
     ScopedJsonInit::install(engine, json_stub);
     allowed.push_back({ScopedJsonInit::stop(json_stub), ScopedJsonInit::stop(json_stub) + 1});
+    ScopedNpCallbacks notifications;
+    constexpr auto np_stub = callbacks + 0x200;
+    static_assert(np_stub > ScopedJsonInit::stop(json_stub) + 1 && ScopedNotification::stop(np_stub) + 1 < callbacks + page);
+    ScopedNotification::install(engine, np_stub);
+    allowed.push_back({ScopedNotification::stop(np_stub), ScopedNotification::stop(np_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -508,6 +514,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("checkpoint_active_ngs2");
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
         if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
+        if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -603,6 +610,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             }
             return result;
         };
+        auto deliver_np = [&](bool resume, uint64_t caller) {
+            return notifications.advance(manager, engine, thread, regs, caller, context.worker.bottom,
+                                         context.worker.top, np_stub, resume, [&](uint64_t target) {
+                return ScopedThreadExit::executable(image, target);
+            });
+        };
+        if (pc == ScopedNotification::stop(np_stub)) {
+            progress.nid = services::scoped_np_manager_nids.front();
+            ServiceTimer timer(progress.nid, "libSceNpManager.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
+            if (deliver_np(true, 0)) continue;
+            engine.set_rax(thread, 0);
+            session.waits.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            complete_service();
+            continue;
+        }
         if (pc == growth_stop) {
             const auto pending = growing.find(thread);
             check(pending != growing.end(), "unsolicited_agc_growth_return");
@@ -650,6 +673,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
+            check(!notifications.active(thread), "unfinished_np_callback");
             check(!json_init.active(thread), "unfinished_json_allocator");
             check(!sorts.active(thread), "unfinished_qsort");
             check(!searches.active(thread), "unfinished_bsearch");
@@ -662,7 +686,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
-            check(!json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
+            check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
             auto value = context.exits.resume(engine, thread, regs);
             if (value) {
@@ -719,7 +743,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
-        check(json_init.accepts(thread, regs, progress.caller) ||
+        check(notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
               sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
               growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
@@ -1092,9 +1116,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = registry.invoke(pc, engine.memory(), regs);
             else if (b.required.module == "libSceGameUpdate.prx")
                 value = updates.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libSceNpManager.prx")
+            else if (b.required.module == "libSceNpManager.prx") {
+                if (nid == services::scoped_np_manager_nids.front() && deliver_np(false, progress.caller)) continue;
                 value = manager.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
+            } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
                 const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 :
                                     regs.rdi == services::share_module_id ? offline.share_loaded() :
                                     regs.rdi == services::ScopedPlayGo::module_id ? playgo.load_count() != 0 :
@@ -1625,7 +1650,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services42-shared-heap/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services43-np-callbacks/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             for (auto value : application.user_defined_params) hash.scalar(value);

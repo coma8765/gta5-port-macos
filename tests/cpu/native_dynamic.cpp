@@ -34,6 +34,7 @@ struct EngineCase {
         auto* text = memory.map(code, 4096, 5);
         for (auto s : spans) std::memcpy(text + (s.pc-code), s.bytes.data(), s.bytes.size());
         dispatch.data_offsets = true;
+        dispatch.direct_memory = direct;
         memory.map(data, 2*span, 6);
         memory.map(data+2*span, 2*span, 6);
         bytes = memory.map(output, span, 6);

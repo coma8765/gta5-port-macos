@@ -991,13 +991,15 @@ transition costs in gameplay measurements. Short dispatches may regress.
 
 For #1097, regenerate with `--arm-runtime`. The graph table keeps its
 original slots. Fill spare slots, up to eight pages total, by training
-edge frequency outside graphs. With `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1`
-the admitted owner also uses these slots for ordinary RIP-relative
+edge frequency outside graphs. By default the admitted owner also
+uses these slots for ordinary RIP-relative
 `MOV`, `VMOVSS` and `VMOVSD` reads of four or eight bytes. An unsuccessful
 admission retries the original checked operand. The slot grants read
 access only. A writable allocation can be borrowed because every load
 rereads its backing and the owner cannot change mappings or publish
 GPU writes during a dispatch. No host addresses are generated offline.
+Set `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=0` before launch to disable both
+the direct memory arena and these extra ordinary reads.
 
 Use a separate `PS5_ARM_MEMORY_STATS=ON` build with
 `PS5_ARM_FIXED_PAGES=OFF` to count the new ordinary accesses. Graph

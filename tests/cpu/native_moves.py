@@ -28,7 +28,7 @@ IMAGE = b"".join((SEED + bytes.fromhex(code) + DUMP).ljust(32, b"\xcc")
                  for code, _, _ in CASES)
 
 
-def check(lazy, arena=False):
+def check(lazy, direct=None):
     trials = []
     for index, (code, kind, width) in enumerate(CASES):
         # P is read-only, U unmapped, G GPU fenced, M misaligned VMOVAPS.
@@ -44,8 +44,8 @@ def check(lazy, arena=False):
     env.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1",
                PS5_FEX_PREFIX_POLLS="1", PS5_FEX_MULTIBLOCK="1", PS5_FEX_VECTOR_HINTS=str(lazy),
                PS5_FEX_LAZY_STATE=str(lazy), PS5_FEX_DIRTY_GPRS=str(lazy))
-    if arena:
-        env.update(PS5_EXPERIMENT_ARM_DIRECT_MEMORY="1")
+    if direct is not None:
+        env.update(PS5_EXPERIMENT_ARM_DIRECT_MEMORY=direct)
     data = IMAGE + ''.join(trials).encode()
     p = subprocess.run([sys.argv[1]], env=env, input=data, stderr=subprocess.PIPE)
     if p.returncode:
@@ -60,7 +60,7 @@ def check(lazy, arena=False):
         charged += trial.split()[3] in ("N", "D")
         if row[0] != seq or row[2:4] != [charged, charged] or row[5] < 1 or row[6]:
             raise RuntimeError(f"native execution mismatch {trial.strip()} {row} expected {charged}")
-    print(f"arena={arena} lazy={lazy} comparisons={len(trials)} native={charged} guard_exits={len(trials)-charged}")
+    print(f"direct={direct} lazy={lazy} comparisons={len(trials)} native={charged} guard_exits={len(trials)-charged}")
 
 
 if __name__ == "__main__":
@@ -72,4 +72,5 @@ if __name__ == "__main__":
     else:
         check(0)
         check(1)
-        check(1, arena=True)
+        check(1, direct="0")
+        check(1, direct="1")

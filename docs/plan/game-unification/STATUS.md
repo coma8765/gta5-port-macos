@@ -49,7 +49,7 @@ The registry also dispatches [heap operations](../../../src/services/allocation.
 
 Both launchers resolve [sleep and event queue waits](../../../src/runtime/kernel_wait.hpp) as ordered imports. Guest deadlines follow the same clock as the process counter. Host cancellation and execution limits remain independent. A serialized handoff can resume its current timed import but cannot run another guest to satisfy an indefinite wait. Both launchers use the same slot-bound C++ mutex tokens and identify the owner by guest FS.
 
-Heap checkpoints now store alignment with each live block. Start a fresh session for the `services42-shared-heap` epoch. Earlier scoped checkpoints are incompatible. Throwing allocation still stops on exhaustion because guest exception unwinding is unavailable.
+Heap checkpoints store alignment with each live block. Throwing allocation still stops on exhaustion because guest exception unwinding is unavailable.
 
 The registry keeps [NGS2 calls](../../../src/runtime/audio_provider.hpp) ordered. Both launchers validate guest render destinations and advance voices once per successful 256-frame grain, including renders with multiple outputs. The scoped launcher releases explicit workspace state on final module unload. Staged creation retains its allocation checks. The optional [Core Audio sink](../../../src/services/audio_sink.hpp) consumes stereo PCM on a separate playback cursor. Silent sessions need no host device.
 
@@ -65,7 +65,9 @@ The [AnyPS5 guest module builder](https://github.com/boykopovar/AnyPS5/blob/7251
 
 The scoped launcher tracks load counts for 17 optional public modules. It gates voice-chat setup and teardown, Trophy2 lifecycle, error-dialog initialization, session signaling initialization and inactive streaming queries on the corresponding module. Final unload clears those service states. It opens no audio devices, delivers no unlock events, displays no error UI and opens no network connections.
 
-The scoped GameUpdate service tracks up to eight simultaneous requests. Offline checks report no available title or add-on updates. The NP Manager provider models signed-out queries and has no slots for state callback registration.
+The scoped GameUpdate service tracks up to eight simultaneous requests. Offline checks report no available title or add-on updates. The NP Manager provider models signed-out queries.
+
+The session NP Manager accepts eight state callbacks and one reachability callback. Each registration queues one initial event. On `sceNpCheckCallback`, the polling guest thread delivers signed-out events in slot order, then checks for an unavailable reachability event. State registrations made during delivery wait for another poll. Unregistering before the poll cancels pending delivery. The provider stays offline.
 
 The scoped Json2 provider supports nine allocator, parameter and initializer lifecycle imports after module load. Its guest-only allocator table stops on pure virtual calls. Parsing, default values and allocator callbacks remain unsupported.
 

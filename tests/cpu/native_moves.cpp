@@ -1,6 +1,5 @@
 #include "cpu/arm_native.hpp"
 #include "cpu/gpu_lease.hpp"
-#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -42,7 +41,7 @@ int main() try {
         cpu->map(data, 16384, 6);
         cpu->protect_data(data, 16384, 6);
     }
-    const bool arena = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY") != nullptr;
+    const bool arena = direct.direct_memory;
     if (arena) {
         native->protect_data(inputs, 16384, 6);
         const auto a = pin_gpu(*native, inputs, 1, false).value();

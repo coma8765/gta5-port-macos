@@ -102,9 +102,8 @@ pass. These diagnostics establish VA availability only.
 
 ## Shared backing prototype (#1094)
 
-With the generated native runtime enabled, set
-`PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1` before engine creation. Only the
-exact value `1` opts in. The control leaves it unset. This stage changes
+The prototype used `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1` before engine
+creation. The control originally left it unset. This stage changes
 placement only. Generated memory operations still go through existing
 rights, bounds and GPU checks.
 
@@ -230,10 +229,10 @@ accounting only. Evaluate promotion together with the actual lowering.
 
 ## Immediate native accesses (#1096)
 
-Use the existing `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1` opt-in. The runtime
+Direct memory is enabled by default. The runtime
 only reserves the arena for native primary execution with checked GPU
 pages. Its rights table authorizes ordinary data on the eligible host.
-Leave the switch unset for the checked window and fixed-read control.
+Set `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=0` for the checked window and fixed-read control.
 
 For aligned data mappings of at least one host page, the arena can
 claim a rounded final page. Only complete 16 KiB pages can receive
@@ -435,8 +434,8 @@ Release diagnostic compilation was 6.32 ms initially and at most
 Use the combined ARM runtime, service resume, scratch storage and lag one
 from the [inventory](arm-inventory.md). Keep the control optimized.
 Train Clang on the earlier 1813–1820 window with the candidate switch
-unset except for the equal-weight trial and verify all 1,820 training returns. Use one signed Release binary
-with graph fixed pages for both modes. A leaves the switch unset. B sets
+set to `0` except for the equal-weight trial and verify all 1,820 training returns. Use one signed Release binary
+with graph fixed pages for both modes. A sets the switch to `0`. B sets
 `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1`. Compare fresh A/B/B/A processes in
 an exclusive host session. Include all returns 1822–1940 and both final
 waits. The CPU upper bound includes unclassified execution costs.
