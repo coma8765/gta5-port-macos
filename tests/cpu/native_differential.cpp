@@ -144,6 +144,11 @@ int main() try {
     check(uc_mem_map(u,code,32768+6*4096,5));
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u,data,4096};
+    // Unicorn may translate past a single-step stop. Populate adjacent
+    // instructions before allowing any translated blocks to be cached.
+    auto address = [](unsigned i) { return i < 3 ? code+32768+i*8192+4095 : code+i*32; };
+    for (unsigned i = 0; i < std::size(ops); ++i)
+        check(uc_mem_write(u,address(i),ops[i].bytes,ops[i].length));
     unsigned accepted = 0, declined = 0;
     // Cross product, including opposite NaN signs, unequal quiet/signaling
     // payloads, 0/0, Inf/Inf, gradual underflow and overflow. Every valid
@@ -157,9 +162,8 @@ int main() try {
             // The first three register-only forms each straddle a pair of
             // RX pages. Compare all lanes, controls, flags, PC and GPRs
             // against the checked correction path at the actual split.
-            const auto pc = i < 3 ? code+32768+i*8192+4095 : code+i*32;
+            const auto pc = address(i);
             const auto& op = ops[i];
-            check(uc_mem_write(u,pc,op.bytes,op.length));
             if (std::strncmp(op.name,"vdivss ",7) == 0) {
                 Model m;
                 auto scoped_rng = rng;
@@ -171,6 +175,35 @@ int main() try {
                 op.run(m);
                 if (!m.ok || !verify(m,before,mem,pc,op.length))
                     throw std::runtime_error(op.name);
+            }
+            if (std::strncmp(op.name,"vminss ",7) == 0 || std::strncmp(op.name,"vmaxss ",7) == 0) {
+                auto scoped_rng = rng;
+                for (unsigned k = 0; k < 64; ++k) {
+                    Model m;
+                    seed(m,u,scoped_rng,k,false);
+                    m.scoped_ss = true;
+                    if (!k && op.bytes[0] == 0xc4) {
+                        // Clamp 1.0f when the destination still holds double 1.0
+                        // (its low word is zero). The old destination is not an input.
+                        m.lo[8][0] = 0x3ff0000000000000ULL;
+                        m.lo[0][0] = m.lo[9][0] = 0x3f800000;
+                        for (auto reg : {0,8,9}) check(uc_reg_write(u,UC_X86_REG_XMM0+reg,m.lo[reg]));
+                    }
+                    if (k == 60) m.mxcsr &= ~0x80u;
+                    if (k & 2) m.mxcsr |= 0x40;   // DAZ
+                    if (k & 4) m.mxcsr |= 0x8000; // FTZ
+                    check(uc_reg_write(u,UC_X86_REG_MXCSR,&m.mxcsr));
+                    const State before = m;
+                    if (fp::select_ss<0x5d>(m,0,0) || fp::select_ss<0x5f>(m,0,0) || !(before == m))
+                        throw std::runtime_error("missing scoped min/max source");
+                    op.run(m);
+                    if (k == 60 || (k == 62 && std::strstr(op.name,"[rdi"))) {
+                        if (m.ok || !(before == m)) throw std::runtime_error("unsafe min/max accepted");
+                        continue;
+                    }
+                    if (!m.ok || !verify(m,before,mem,pc,op.length))
+                        throw std::runtime_error(op.name);
+                }
             }
             const auto start = accepted;
             const bool bit_ops = (op.bytes[0] == 0xc4 && (op.bytes[1] & 31) == 2 &&
