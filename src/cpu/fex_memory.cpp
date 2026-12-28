@@ -4,8 +4,65 @@
 #include <exception>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef PS5_ARM_MEMORY_STATS
+#include <chrono>
+#include <cstdio>
+#include <mach/mach.h>
+#include <new>
+#endif
 
 namespace ps5::cpu {
+#ifdef PS5_ARM_MEMORY_STATS
+FexMemory::ArenaProbe FexMemory::probe_arena() const {
+    ArenaProbe result;
+    if (regions.empty()) return result;
+    result.extent = regions.rbegin()->first;
+    result.mapped = live_bytes;
+    auto resident = []() -> int64_t {
+        mach_task_basic_info_data_t info{};
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                      reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return -1;
+        return info.resident_size;
+    };
+    // Only test simultaneous VA availability. Never replace, alias or
+    // copy the storage already borrowed by the CPU, services and GPU.
+    using Reservation = std::pair<void*, size_t>;
+    std::unique_ptr<Reservation[]> held(new (std::nothrow) Reservation[regions.size()]);
+    if (!held) return result;
+    const uint64_t mask = getpagesize() - 1;
+    auto reserve = [&](uint64_t size) {
+        if (size > PTRDIFF_MAX - mask) return false;
+        size = (size + mask) & ~mask;
+        auto* p = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) return false;
+        held[result.reservations++] = {p, size};
+        result.reserved += size;
+        return true;
+    };
+    result.rss_before = resident();
+    const auto start = std::chrono::steady_clock::now();
+    result.zero_based = reserve(result.extent);
+    if (!result.zero_based) {
+        for (const auto& [end, region] : regions)
+            if (!reserve(end - region.start)) break;
+    }
+    result.reserve_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    result.success = result.zero_based || result.reservations == regions.size();
+    result.rss_reserved = resident();
+    for (size_t i = 0; i < result.reservations; ++i) munmap(held[i].first, held[i].second);
+    return result;
+}
+
+void FexMemory::ArenaProbe::report() const {
+    std::fprintf(stderr, "ARM_ARENA extent=%llu mapped=%llu host_page=%d zero_based=%d success=%d "
+                 "reservations=%llu reserved=%llu reserve_ns=%llu rss_before=%lld rss_reserved=%lld\n",
+                 extent, mapped, getpagesize(), zero_based, success, reservations, reserved, reserve_ns,
+                 rss_before, rss_reserved);
+}
+#endif
+
 uint64_t FexMemory::next_epoch() {
     // A window may move between engines or outlive an engine replaced
     // at the same address. Keep generations unique across owners.
@@ -85,6 +142,9 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
     auto it = regions.find(address + size);
     if (it == regions.end() || it->second.start != address)
         throw std::logic_error("invalid_mapping_rollback");
+#ifdef PS5_ARM_MEMORY_STATS
+    Invalidation timer{invalidation_ns};
+#endif
     tlb.fill({});
     cache.fill(nullptr);
     data_epoch = code_epoch = next_epoch();
@@ -118,6 +178,9 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
     detach();
 
     // No allocations or fallible state changes after successful detachment.
+#ifdef PS5_ARM_MEMORY_STATS
+    Invalidation timer{invalidation_ns};
+#endif
     tlb.fill({});
     cache.fill(nullptr);
     data_epoch = code_epoch = next_epoch();
@@ -139,6 +202,9 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
 }
 
 void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
+#ifdef PS5_ARM_MEMORY_STATS
+    Invalidation timer{invalidation_ns};
+#endif
     if (!size || (address | size) % page || size > UINT64_MAX - address || (elf != 4 && elf != 6 && elf != gpu_only))
         throw std::invalid_argument("invalid_data_protection");
     const auto end = address + size;
@@ -179,6 +245,9 @@ bool FexMemory::gpu_page(uint64_t address) const {
 }
 
 void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
+#ifdef PS5_ARM_MEMORY_STATS
+    Invalidation timer{invalidation_ns};
+#endif
     // defer_gpu_writes has validated RW data and coalesced these intervals.
     // A single cached tag grants access to the entire guest page. Evict
     // even partial overlaps, including an outstanding virtual ticket.

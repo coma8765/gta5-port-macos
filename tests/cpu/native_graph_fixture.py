@@ -1,6 +1,8 @@
 """Build matching ordinary/graph dispatchers from synthetic x86 blocks only."""
+from contextlib import nullcontext
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
@@ -172,6 +174,34 @@ PROGRAMS.append([(0, '85c9 741c 29d0 eb38'), (32, '31c0 eb1c'),
                  (64, '488b2e eb1b'), (96, '8945f8 01d0 eb19')])
 
 
+# A copy of the guest pointer between reads breaks ordinary fusion but
+# leaves RSI stable. Consume the payload and follow the next guest link.
+PAIR = '488b4610 4889f2 488b7608 4801c3 eb10'
+PROGRAMS.append([(0, PAIR), (32, PAIR), (64, PAIR), (96, 'ffc9 759c')])
+
+# The second store can fault after the first one commits. On success a
+# store through RDI can alias the second load in the following pair.
+PROGRAMS.append([(0, '48894608 4889f2 48895e10 eb13'),
+                 (32, '488b4608 4c8907 4889f2 488b5e10 eb10'),
+                 (64, '488b4610 eb1a'), (96, '488b7e08 eb1a')])
+
+# Clobber SIL or reload RSI before the join. Read around DIV, which
+# implicitly changes the base in RAX even though its operand is R9D.
+PROGRAMS.append([(0, '8b06 85c9 741a 4088d6 488b1e eb32'), (32, '488b37 eb1b'),
+                 (64, '894604 4889f0 488b1e eb15'),
+                 (96, '488b38 31d2 41f7f1 488b7008 eb12')])
+
+# Ordinary fusion already groups these stores. Its early refusal must
+# not hide the first committed store on the experimental retry path.
+PROGRAMS.append([(0, '48894608 48895e10 eb16'), (32, '488b4608 eb1a'),
+                 (64, '488b5e10 eb1a'), (96, '4889f2 eb1b')])
+
+# The suffix must use the new SIL. A failed probe cannot repeat INC
+# and its observable store or miss the first load before a fence.
+PROGRAMS.append([(0, '48ffc0 488907 4088d6 488b4608 4889f2 488b5e10 eb0a'),
+                 (32, '4889c1 eb1b'), (64, '4889d8 eb1b'), (96, '4889da eb1b')])
+
+
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
     # can rewrite its live return word through RSI. The next slot stays
@@ -233,19 +263,39 @@ def generate(folder):
     source = source.replace(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
-    for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
+    # Keep the original ordinary dispatcher for disabled-mode comparisons.
+    # The independent checked oracle authorizes each data operand in order.
+    fuse = arm.fuse
+
+    def stack_only(*args, **kwargs):
+        return [g for g in fuse(*args, **kwargs) if g['base'] in (4, 5)]
+
+    for name in ('ordinary', 'checked', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
                  'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset',
-                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset'):
-        plans = () if name == 'ordinary' else graphs
+                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset', 'accounted_frame_flow_data_offset',
+                 'accounted_frame_flow_single_offset'):
+        plans = () if name in ('ordinary', 'checked') else graphs
         lazy = 'lazy' in name
         flow = 'flow' in name
         granted = name.endswith('granted')
         accounted = name.startswith('accounted')
         diagnostic = name in ('ordinary', 'selected', 'accounted')
+        data = 'data' in name or 'single' in name
         header = f'native_graph_{name}.hpp'
-        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
-                                    offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name))
+        with patch.object(arm, 'fuse', stack_only) if name == 'checked' else nullcontext():
+            output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
+                                        offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
+                                        edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name,
+                                        data_offsets=data))
+        ranges = 'Machine::DataRanges<2> data_ranges{};'
+        if (ranges in output) != data:
+            raise ValueError('incorrect graph data span mode')
+        if 'single' in name:
+            output = output.replace(ranges, 'Machine::DataRanges<1> data_ranges{};')
+        if data:
+            body = output.split(f'void graph{BASE + 30*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if body.count('m.affine_ram<') != 3:
+                raise ValueError('expected one proof per dependent load pair')
         if ('frame_proof = proof +' in output) != ('frame' in name):
             raise ValueError('incorrect frame derivation mode')
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:

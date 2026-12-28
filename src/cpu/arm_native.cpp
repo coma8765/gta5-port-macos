@@ -8,10 +8,13 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 
 namespace ps5::cpu::arm_native {
 struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
@@ -28,6 +31,7 @@ struct Machine {
     uint32_t flags;
     uint8_t& cancel;
     bool scoped_ss;
+    bool data_offsets{};
     uint16_t modified{};
     uint64_t blocks{};
 
@@ -93,12 +97,119 @@ struct Machine {
         refused = true;
     }
 
+    // Measure only the outer query. A stack miss or a fixed read may
+    // reach the window and fill paths, which must not start another timer.
+#ifdef PS5_ARM_MEMORY_STATS
+    auto checked(FexMemory::NativeStats::Access& kind, unsigned payload, auto query) const {
+        auto& s = *memory.native_stats;
+        const auto fills = s.fills;
+        const auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        auto* p = query();
+        s.validation_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        ++kind.validations;
+        kind.refills += s.fills - fills;
+        kind.denials += !p;
+        if (p && payload) kind.payload(payload);
+        return p;
+    }
+#endif
     template<bool Write>
-    uint8_t* ram(uint64_t addr, unsigned size) const {
+    uint8_t* window(uint64_t addr, unsigned size) const {
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) return replay->access<Write>(windows, memory, addr, size);
 #endif
         return windows.select(addr).access<Write>(memory, addr, size);
+    }
+    struct Grant {
+        uint64_t start{}, size{};
+        uint8_t* host{};
+        uint8_t* get(uint64_t addr, unsigned width) const {
+            const auto offset = addr - start;
+            return width && width <= size && offset <= size - width ? host + offset : nullptr;
+        }
+    };
+    // A graph invocation has one owner. Rebinding after a register write
+    // requires a new full-width check against the live guest address.
+    // Only RW grants can serve either direction without checking rights.
+    template<unsigned N>
+    struct DataRanges {
+        Grant slots[N]{};
+        unsigned next{};
+    };
+    template<bool Write, unsigned N>
+    uint8_t* window(uint64_t addr, unsigned size, DataRanges<N>& ranges) const {
+        for (auto& slot : ranges.slots) {
+            if (auto* p = slot.get(addr, size)) {
+                assert(memory.check_direct(addr, size, Write) == p);
+#ifdef PS5_ARM_MEMORY_STATS
+                ++memory.native_stats->range_hits;
+#endif
+                return p;
+            }
+        }
+#ifdef PS5_ARM_MEMORY_STATS
+        ++memory.native_stats->range_misses;
+#endif
+        auto* p = window<Write>(addr, size);
+        if (p) windows.select(addr).borrow_writable(memory, [&](uint64_t start, uint64_t bytes, uint8_t* host) {
+            ranges.slots[ranges.next] = {start, bytes, host};
+            ranges.next = (ranges.next + 1) % N;
+        });
+        return p;
+    }
+    template<unsigned N>
+    struct DataAddress {
+        DataRanges<N>& ranges;
+        uint64_t addr;
+        explicit operator uint64_t() const { return addr; }
+    };
+    template<unsigned N>
+    static DataAddress<N> data_address(DataRanges<N>& ranges, uint64_t addr) { return {ranges, addr}; }
+    template<bool Write, unsigned N>
+    uint8_t* ram(DataAddress<N> access, unsigned size) const {
+        if (!data_offsets) return window<Write>(access.addr, size);
+        auto query = [&] { return window<Write>(access.addr, size, access.ranges); };
+#ifdef PS5_ARM_MEMORY_STATS
+        return checked(memory.native_stats->affine, size, query);
+#else
+        return query();
+#endif
+    }
+    template<bool Write>
+    uint8_t* ram(uint64_t addr, unsigned size) const {
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets)
+            return checked(memory.native_stats->arbitrary, size, [&] { return window<Write>(addr, size); });
+#endif
+        return window<Write>(addr, size);
+    }
+    template<bool Write, bool Stack = false, class... Cache>
+    uint8_t* affine_ram(uint64_t base, int64_t disp, unsigned size, Cache&... ranges) const {
+        const uint64_t addr = base + uint64_t(disp);
+        auto query = [&]() -> uint8_t* {
+            // Preserve guest modulo arithmetic in the checked sequence.
+            // A speculative span must not rely on wrapping the anchor.
+            if (data_offsets && (disp < 0 ? addr > base : addr < base)) return nullptr;
+            auto* p = window<Write>(addr, size, ranges...);
+            assert(!p || memory.check_direct(addr, size, Write) == p);
+            return p;
+        };
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets) {
+            auto& s = *memory.native_stats;
+            return checked(Stack ? s.stack : s.affine, 0, query);
+        }
+#endif
+        return query();
+    }
+    template<bool Stack>
+    void frame_payload([[maybe_unused]] unsigned size) const {
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets) {
+            auto& s = *memory.native_stats;
+            (Stack ? s.stack : s.affine).payload(size);
+        }
+#endif
     }
     // The graph knows the address, never the contents or permissions.
     // A single-page access can use the checked translation tag directly.
@@ -127,6 +238,13 @@ struct Machine {
     template<bool Write>
     const uint8_t* ram(FixedRead access, unsigned size) const {
         static_assert(!Write);
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets)
+            return checked(memory.native_stats->fixed, size, [&] { return fixed_ram(access, size); });
+#endif
+        return fixed_ram(access, size);
+    }
+    const uint8_t* fixed_ram(FixedRead access, unsigned size) const {
         constexpr uint64_t end = uint64_t{1} << 47;
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) ++replay->stats.fixed;
@@ -140,7 +258,7 @@ struct Machine {
                 return windows.select(addr).access<false>(memory, addr, size);
             }
 #endif
-            return ram<false>(addr, size);
+            return window<false>(addr, size);
         }
         auto* p = memory.ordinary_read(addr, size);
 #ifdef PS5_ARM_MEMORY_STATS
@@ -154,10 +272,7 @@ struct Machine {
     // Use separate slots because RBP need not point into the stack.
     // Neither survives a service or protection change. Treat both as
     // untrusted, including when used as general-purpose data pointers.
-    struct {
-        uint64_t start{}, size{};
-        uint8_t* host{};
-    } stack[2]{};
+    Grant stack[2]{};
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
 #ifdef PS5_ARM_WINDOW_REPLAY
@@ -179,18 +294,24 @@ struct Machine {
     }
     template<bool Write, bool BP>
     uint8_t* stack_ram(uint64_t addr, unsigned size) {
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets)
+            return checked(memory.native_stats->stack, 0, [&] { return stack_lookup<Write, BP>(addr, size); });
+#endif
+        return stack_lookup<Write, BP>(addr, size);
+    }
+    template<bool Write, bool BP>
+    uint8_t* stack_lookup(uint64_t addr, unsigned size) {
         // Unsigned bounds cover wraparound and partial end accesses.
         // The empty initial grant cannot authorize any byte.
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) ++replay->stats.stack;
 #endif
-        const auto& slot = stack[BP];
-        const auto offset = addr - slot.start;
-        if (size && size <= slot.size && offset <= slot.size - size) {
+        if (auto* p = stack[BP].get(addr, size)) {
 #ifdef PS5_ARM_MEMORY_STATS
             ++memory.native_stats->stack_hits;
 #endif
-            return slot.host + offset;
+            return p;
         }
 #ifdef PS5_ARM_MEMORY_STATS
         ++memory.native_stats->stack_misses;
@@ -200,6 +321,7 @@ struct Machine {
     // A proof covers a single block and one host allocation. It cannot
     // outlive a service or permission change. Keep the guest address for
     // architectural alignment tests, including on the direct path.
+    template<bool Affine, bool Retry = false>
     struct Direct {
         uint64_t address;
         uint8_t* host;
@@ -207,25 +329,46 @@ struct Machine {
         bool writable;
         explicit operator uint64_t() const { return address; }
     };
-    template<bool Resume>
+    template<bool Resume, bool Affine = false>
     static auto operand(uint64_t addr, uint8_t* base, unsigned offset, unsigned width, bool writable) {
         if constexpr (Resume) return addr;
-        else return Direct{addr, base + offset, width, writable};
+        else return Direct<Affine>{addr, base + offset, width, writable};
     }
-    template<bool Write>
-#if defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_WINDOW_REPLAY)
-    uint8_t* ram(Direct access, unsigned size) const {
-#else
-    static uint8_t* ram(Direct access, unsigned size) {
+    // Only the ordinary retry can lack a grant. Do not perform even
+    // pointer arithmetic on a failed proof. Keep graph operands non-null.
+    template<bool Resume>
+    static auto affine_operand(uint64_t addr, uint8_t* base, unsigned offset, unsigned width, bool writable) {
+        if constexpr (Resume) return addr;
+        else return Direct<true, true>{addr, base ? base + offset : nullptr, width, writable};
+    }
+    template<bool Write, bool Affine, bool Retry>
+    uint8_t* ram(Direct<Affine, Retry> access, unsigned size) const {
+        const bool compatible = size == access.width && (!Write || access.writable);
+        if constexpr (Retry) {
+            if (compatible && !access.host) {
+#ifdef PS5_ARM_MEMORY_STATS
+                if (data_offsets)
+                    return checked(memory.native_stats->affine, size,
+                                   [&] { return window<Write>(access.address, size); });
 #endif
+                return window<Write>(access.address, size);
+            }
+        }
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) ++replay->stats.direct;
 #endif
         // The emitter supplies constants here. Even a mismatched lowering
         // cannot widen the grant or turn a read into a write.
-        auto* p = size == access.width && (!Write || access.writable) ? access.host : nullptr;
+        auto* p = compatible ? access.host : nullptr;
+#ifndef NDEBUG
+        if (p) assert(memory.check_direct(access.address, size, Write) == p);
+#endif
 #ifdef PS5_ARM_MEMORY_STATS
         ++(p ? memory.native_stats->direct_hits : memory.native_stats->direct_misses);
+        if (data_offsets && p) {
+            auto& s = *memory.native_stats;
+            (Affine ? s.affine : s.stack).payload(size);
+        }
 #endif
         return p;
     }
@@ -342,6 +485,12 @@ const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 Dispatcher::Dispatcher() {
+#ifdef PS5_ARM_DATA_OFFSETS
+    const auto* preset = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
+    const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
+    data_offsets = preset && std::string_view(preset) == "1" &&
+                   (!option || std::string_view(option) == "1");
+#endif
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -392,6 +541,17 @@ void Dispatcher::fallback(uint64_t pc, uint64_t retired) {
 #ifdef PS5_ARM_MEMORY_STATS
 void Dispatcher::report_memory(uint64_t frame) {
     auto& s = memory_stats;
+    if (data_offsets) {
+        auto report = [&](const char* name, const auto& k) {
+            std::fprintf(stderr, "ARM_ACCESS %llu %s %llu %llu %llu %llu %llu\n", frame,
+                         name, k.accesses, k.validations, k.refills, k.denials, k.bytes);
+        };
+        report("stack", s.stack);
+        report("fixed", s.fixed);
+        report("affine", s.affine);
+        report("arbitrary", s.arbitrary);
+        std::fprintf(stderr, "ARM_REBIND %llu %llu %llu\n", frame, s.range_hits, s.range_misses);
+    }
     std::fprintf(stderr, "ARM_MEMORY %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
                  frame, s.charges, s.direct_hits, s.direct_misses, s.stack_hits, s.stack_misses,
                  s.window_hits, s.window_misses, s.window_failures, s.stack_window_hits,
@@ -519,9 +679,16 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
         ~Restore() { owner.native_stats = previous; }
     } restore{memory, memory.native_stats};
     memory.native_stats = &memory_stats;
+    if (data_offsets && !arena_probed) {
+        memory.probe_arena().report();
+        arena_probed = true;
+    }
 #endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
+#ifdef PS5_ARM_DATA_OFFSETS
+    m.data_offsets = data_offsets;
+#endif
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued

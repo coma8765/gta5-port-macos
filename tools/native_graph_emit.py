@@ -1,5 +1,6 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
 from collections import Counter
+from functools import partial
 
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local, tail
@@ -37,7 +38,11 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False):
+         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False):
+    if data_offsets:
+        if offsets is None:
+            raise ValueError('data offsets require graph offsets')
+        bind = partial(bind, data=True)
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     nodes = graph.nodes
@@ -96,6 +101,8 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
     yield '  }'
     # Every ingress initializes the same local bank. A join can see
     # different dirty registers on each predecessor, including back edges.
+    if data_offsets:
+        yield '  [[maybe_unused]] Machine::DataRanges<2> data_ranges{};'
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
     plan_flags = flow = None
@@ -206,7 +213,17 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
     for k in graph.roots:
         yield f'  if (m.pc == {literal(nodes[k].pc)}) {ingress(None, k)}'
     yield '  return;'
-    for k, node in enumerate(nodes):
+
+    def variants():
+        # Clone just the suffix from the first use. Prefix side effects,
+        # cancellation, accounting and scalar state belong to both paths.
+        for k, node in enumerate(nodes):
+            checks, direct = graph_offsets.data_spans(blocks[node.pc], fuse) if data_offsets else ([], {})
+            if checks:
+                yield k, node, checks, direct, False
+            yield k, node, (), direct, bool(checks)
+
+    for k, node, checks, direct, retry in variants():
         pc = literal(node.pc)
         seq = blocks[node.pc]
         edges = {nodes[z].pc: z for z in node.successors}
@@ -244,9 +261,9 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
         if overwrite >= 0:
             resume = plan_flags.exit(k, resume)
             cancel = plan_flags.exit(k, cancel)
-        if k in frame_misses:
+        if not retry and k in frame_misses:
             yield f'F{k}: {{ {event("misses")} {resume} }}'
-        if k in refresh:
+        if not retry and k in refresh:
             low, width = ranges[k]
             yield f'P{k}:'
             # Nonzero minimum depth proves a previous block on every ingress.
@@ -255,11 +272,16 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
             yield f'  anchor = regs[4] + {literal(low)};'
             yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
             yield f'  if (!proof) {{ {event("misses")} {resume} }}'
-        yield f'L{k}: {{'
-        balance = 'credit' if distances else 'left'
-        yield f'  if ({balance} < {steps + len(seq)}) {{ {resume} }}'
-        yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
-        yield f'  m.record_entry({pc});' + ('' if distances else ' ++count;')
+        first = min(direct, default=-1)
+        if retry:
+            yield f'R{k}:'
+            pending = prefix_pending
+        else:
+            yield f'L{k}: {{'
+            balance = 'credit' if distances else 'left'
+            yield f'  if ({balance} < {steps + len(seq)}) {{ {resume} }}'
+            yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
+            yield f'  m.record_entry({pc});' + ('' if distances else ' ++count;')
         removed = set()
         if stack or offsets is not None:
             guards, operands = graph_grants.bind_node(k, seq, slots, bind, fuse)
@@ -270,13 +292,34 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
                         operands[j] = f'm.fixed_read<{literal(fixed)}>()'
         else:
             guards, operands = bind(seq, 'false')
+        if checks:
+            for j, expr in direct.items():
+                guards.pop(j, None)
+                operands[j] = expr
+        if data_offsets:
+            # Re-bind a dynamic singleton from its live guest address. It
+            # has no stable-base proof, even after an earlier cache hit.
+            for g in fuse(seq, data_singles=True):
+                reg = g['base']
+                if reg in (4, 5) or len(g['uses']) != 1:
+                    continue
+                j, disp, _, _ = g['uses'][0]
+                if j not in operands and seq[j][0].mnemonic in ('mov', 'movzx', 'movsx', 'movsxd'):
+                    operands[j] = f'm.data_address(data_ranges, regs[{reg}] + {literal(disp)})'
         for j, (i, body, out, cc) in enumerate(seq):
+            if retry and j < first:
+                continue
+            if checks and j == first:
+                prefix_pending = pending
+                yield '  if (m.data_offsets) {'
+                for host, expr in checks:
+                    yield f'  auto* const {host} = {expr}; if (!{host}) goto R{k};'
             # Byte validation alone cannot detect a stale helper body.
             # Flow and accounting can span the entire graph. The simpler
             # policy only needs the selected producer and overwrite range.
             flag_range = flow or j <= overwrite or (recipe and j >= len(seq)-2)
-            if (distances or flag_range or frame_offsets) and body != lower(i)[0]:
-                policy = 'accounting' if distances else 'flag' if flag_range else 'frame'
+            if (distances or flag_range or frame_offsets or data_offsets) and body != lower(i)[0]:
+                policy = 'accounting' if distances else 'flag' if flag_range else 'frame' if frame_offsets else 'data'
                 raise ValueError(f'noncanonical graph {policy} helper')
             refusal = f'return {save(literal(i.address), j, fault=True)}'
             if flow:
@@ -288,7 +331,12 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
                 yield '  '+event('groups')
             if j in guards:
                 key, expr = guards[j]
-                yield f'  auto* const {key} = {expr}; if (!{key}) {fault}'
+                # When enabled, failed fused probes retry each operand in
+                # program order. Never drop a store before a later failure.
+                refuse = ' && !m.data_offsets' if expr.startswith('m.affine_ram<') else ''
+                if retry and j in direct:
+                    expr = 'm.data_offsets ? nullptr : ' + expr
+                yield f'  auto* const {key} = {expr}; if (!{key}{refuse}) {fault}'
             yield '  {'
             access = None
             if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):

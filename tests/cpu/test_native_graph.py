@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import graph_scalar
 import graph_flag_flow
+import graph_offsets
 import native_graph
 import native_graph_emit
 
@@ -30,6 +31,78 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_data_offsets(self):
+        # A copy reads RSI without changing it. The final load can
+        # overwrite RSI after using its old value to address the operand.
+        blocks, spans = inventory([(0, '488b4608 4889f2 488b7610 eb00 ebf1')])
+        graph, = choose(blocks, spans, [0, 13, 0, None]*3)
+
+        def render(**options):
+            return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))
+
+        with self.assertRaisesRegex(ValueError, 'data offsets require graph offsets'):
+            render(data_offsets=True)
+        baseline = render(offsets={})
+        self.assertEqual(baseline, render(offsets={}, data_offsets=False))
+        self.assertNotIn('m.affine_ram', baseline)
+        self.assertNotIn('PS5_ARM_DATA_OFFSETS', baseline)
+        text = render(offsets={}, data_offsets=True, edge_accounting=True, flag_flow=True)
+        self.assertIn('#define PS5_ARM_DATA_OFFSETS 1', text)
+        self.assertIn(f'return graph{BASE}(m);', text)
+        fast, retry = text.split('L0: {')[1].split('L1: {')[0].split('R0:')
+        self.assertIn('if (m.data_offsets)', fast)
+        self.assertEqual(fast.count('m.affine_ram<'), 1)
+        self.assertIn('m.affine_ram<0>(regs[6], 8LL, 16, data_ranges)', fast)
+        self.assertIn('if (!data6) goto R0;', fast)
+        self.assertEqual(fast.count('m.read(m.operand<false, true>'), 2)
+        self.assertIn('data6, 0, 8, 0)', fast)
+        self.assertIn('data6, 8, 8, 0)', fast)
+        self.assertEqual(retry.count('m.read(m.data_address('), 2)
+        self.assertNotIn('m.operand<', retry)
+        blocks[BASE][1][1].append('m.r[6] = 0;')
+        with self.assertRaisesRegex(ValueError, 'noncanonical graph data helper'):
+            render(offsets={}, data_offsets=True)
+
+    def test_data_base_lifetime(self):
+        def plan(raw):
+            blocks, _ = inventory([(0, raw)])
+            seq = blocks[BASE]
+            self.assertEqual(len(seq), 3)
+            return graph_offsets.data_spans(seq, arm.fuse)
+
+        # The span includes the entire final operand and needs write access.
+        probes, slots = plan('488946f9 4889f2 8b5e0c')
+        self.assertEqual(probes, [('data6', 'm.affine_ram<1>(regs[6], -7LL, 23, data_ranges)')])
+        self.assertIn('data6, 19, 4, 1)', slots[2])
+        for raw in ('488b4608 4088d6 488b7610',      # partial SIL write
+                    '488b4608 c5fa2cf1 488b7610',    # helper writes ESI
+                    '488b38 41f7f1 488b7008',        # DIV implicitly writes RAX
+                    '488b4608 4889f2 488b441610',    # dynamic index
+                    '488b4608 4889f2 488b8690040000'):  # over 1 KiB
+            with self.subTest(raw=raw):
+                self.assertEqual(plan(raw), ([], {}))
+
+    def test_data_suffix_retry(self):
+        # XMM8 is pending when a partial write establishes the new base.
+        # Both stores must publish it on failure, including the retry.
+        blocks, spans = inventory([(0, 'c57b1007 4088d6 48894608 48895e10 eb0f'),
+                                   (32, 'c5791307 c3')])
+        graph, = choose(blocks, spans, [0, 32, None]*3)
+        graph = replace(graph, roots=(0,))
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], offsets={},
+                                  data_offsets=True, flag_flow=True))
+        body = text.split('L0: {')[1].split('L1: {')[0]
+        self.assertEqual(body.count('m.record_entry('), 1)
+        self.assertEqual(body.count('loaded |= 1u << 8;'), 1)
+        self.assertEqual(body.count('regs[6] ='), 1)
+        self.assertLess(body.index('regs[6] ='), body.index('m.affine_ram<1>'))
+        fast, retry = body.split('R0:')
+        self.assertIn('m.data_offsets ? nullptr : m.affine_ram<1>', retry)
+        for variant in (fast, retry):
+            sites = [line for line in variant.splitlines() if 'm.write(' in line]
+            self.assertEqual(len(sites), 2)
+            self.assertTrue(all('m.publish_scalar(8, scalar);' in line for line in sites))
+
     def test_empty_fixed_page_plan(self):
         blocks, spans = inventory([(0, 'c3')])
         header = '\n'.join(arm.emit(blocks, spans, set(blocks)))

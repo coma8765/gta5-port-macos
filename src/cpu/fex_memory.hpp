@@ -4,6 +4,9 @@
 #include <array>
 #include <map>
 #include <vector>
+#ifdef PS5_ARM_MEMORY_STATS
+#include <time.h>
+#endif
 
 namespace ps5::cpu {
 #ifdef PS5_ARM_WINDOW_REPLAY
@@ -17,6 +20,14 @@ class FexMemory final {
 #ifdef PS5_ARM_MEMORY_STATS
 public:
     struct NativeStats {
+        struct Access {
+            uint64_t accesses{}, validations{}, refills{}, denials{}, bytes{};
+            void payload(unsigned width) {
+                ++accesses;
+                bytes += width;
+            }
+        } stack, fixed, affine, arbitrary;
+        uint64_t validation_ns{}, range_hits{}, range_misses{};
         uint64_t charges{}, direct_hits{}, direct_misses{}, stack_hits{}, stack_misses{};
         uint64_t window_hits{}, window_misses{}, window_failures{}, stack_window_hits{};
         uint64_t ordinary4{}, ordinary8{}, ordinary_fills{}, ordinary_failures{};
@@ -24,6 +35,21 @@ public:
     };
     // Bound only by the exclusive owner during native block execution.
     NativeStats* native_stats{};
+    uint64_t invalidation_ns{};
+    struct Invalidation {
+        uint64_t& elapsed;
+        uint64_t start{clock_gettime_nsec_np(CLOCK_UPTIME_RAW)};
+        ~Invalidation() { elapsed += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start; }
+    };
+    // Diagnostic snapshot of the paused owner's current mappings. No
+    // reservation or borrowed pointer escapes the probe.
+    struct ArenaProbe {
+        uint64_t extent{}, mapped{}, reserved{}, reservations{}, reserve_ns{};
+        int64_t rss_before{-1}, rss_reserved{-1};
+        bool zero_based{}, success{};
+        void report() const;
+    };
+    [[nodiscard]] ArenaProbe probe_arena() const;
 private:
 #endif
     static constexpr uint64_t page = 4096;
@@ -164,11 +190,31 @@ public:
     void protect(uint64_t address, uint64_t size, unsigned elf);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
     void release_gpu_pages() {
-        if (!gpu_ranges.empty()) data_epoch = next_epoch();
+        if (gpu_ranges.empty()) return;
+#ifdef PS5_ARM_MEMORY_STATS
+        Invalidation timer{invalidation_ns};
+#endif
+        data_epoch = next_epoch();
         gpu_ranges.clear();
     }
     bool has_gpu_fences() const { return !gpu_ranges.empty(); }
     bool gpu_page(uint64_t address) const;
+    // Independent of cached grants and TLB state. Only used by asserts.
+    const uint8_t* check_direct(uint64_t address, unsigned size, bool write) const {
+        constexpr uint64_t end = 1ull << 47;
+        if (!size || address >= end || size > end - address) return nullptr;
+        const auto it = regions.upper_bound(address);
+        if (it == regions.end() || address < it->second.start || size > it->first - address)
+            return nullptr;
+        const auto& r = it->second;
+        const auto offset = address - r.start;
+        for (auto i = offset / page; i <= (offset + size - 1) / page; ++i) {
+            const auto bits = r.permissions[i];
+            if ((bits != 6 && (write || bits != 4)) || gpu_page(r.start + i * page))
+                return nullptr;
+        }
+        return r.bytes + offset;
+    }
     [[nodiscard]] uint8_t* lookup(uint64_t address, uint64_t size, unsigned elf) const {
         // Executable writes must take the invalidating backend path.
         if ((elf & 3) == 3) return nullptr;

@@ -1,6 +1,9 @@
 #include "native_graph_state.hpp"
+#include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdio>
+#include <string_view>
 
 using namespace graph_test;
 namespace {
@@ -189,9 +192,14 @@ void dispatch_paths() {
     verify(initial,{.budget=4},prefix,{"budget",2});
 }
 
+Stats data_graph(State& state, Run cfg) {
+    cfg.data_offsets = true;
+    return accounted_frame_flow_data_offset(state,cfg);
+}
+
 void compare(Runner run, const State& initial, Run cfg) {
     auto a = initial, b = initial;
-    ordinary(a,cfg);
+    (run == data_graph ? checked : ordinary)(a,cfg);
     run(b,cfg);
     if (!(a == b)) {
         std::fprintf(stderr,"case %u, fixture %llu, budget %llu, stop %llu, service %llu, "
@@ -847,6 +855,151 @@ void mixed_frame_flags() {
     }
 }
 
+// Each pair reads the payload at +16 then follows the link at +8.
+// The alternating chain puts its other pair in a separate allocation.
+State chain(unsigned loops, bool alternate) {
+    auto s = seed(30);
+    s.r[1] = loops;
+    put(s,s.r[6]+8,alternate ? data+8192-8 : s.r[6]);
+    put(s,s.r[6]+16,11);
+    return s;
+}
+
+void data_paths() {
+    for (bool alternate : {false,true}) {
+        auto s = chain(5,alternate);
+        Run cfg{.extra_permissions=6,.extra_value=s.r[6]};
+        compare(accounted_frame_flow_data_offset,s,cfg); // Runtime opt-out.
+        compare(data_graph,s,cfg);
+        auto result = s;
+        const auto stats = data_graph(result,cfg);
+        require(result.pc == s.pc+100 && result.retired == 85 && stats.blocks == 20 &&
+                result.r[3] == s.r[3]+11*(alternate ? 8 : 15) &&
+                result.r[6] == word(s,s.r[6]+8) && result.page == s.page, "dependent graph reads");
+        auto single = s;
+        auto enabled = cfg;
+        enabled.data_offsets = true;
+        const auto one = accounted_frame_flow_single_offset(single,enabled);
+        require(single == result && one.blocks == stats.blocks, "single range changed guest work");
+#ifdef PS5_ARM_MEMORY_STATS
+        for (const auto& counts : {one,stats})
+            require(counts.accesses == 30 && counts.validations == 15 && !counts.denials &&
+                    counts.refills <= 2 && counts.bytes == 240 && counts.range_hits+counts.range_misses == 15,
+                    "revalidated proven graph loads");
+        require(stats.range_hits == (alternate ? 13u : 14u) && one.range_hits == (alternate ? 0u : 14u),
+                "incorrect graph data range reuse");
+#endif
+        // Revoke and replace the same guest range with new rights and data.
+        for (unsigned rights : {4u,0u,5u,2u,6u,4u}) {
+            cfg.extra_permissions = rights;
+            cfg.extra_value += 16;
+            compare(data_graph,s,cfg);
+            compare(data_graph,s,{.fence=data+8193,.extra_permissions=rights,.extra_value=cfg.extra_value});
+        }
+    }
+    for (auto base : std::array<uint64_t,10>{data-8,data+4073,data+4080,data+4085,data+8168,
+                                             data+8176,code,UINT64_MAX-17,UINT64_MAX,1ull<<47}) {
+        for (unsigned k : {30u,31u}) {
+            auto s = seed(k);
+            s.r[6] = base;
+            for (unsigned n = 0; n <= 17; ++n) compare(data_graph,s,{.budget=n});
+            for (unsigned n = 1; n <= 4; ++n) compare(data_graph,s,{.cancel_at=n});
+            for (Run cfg : {Run{}, Run{.protect=true}, Run{.fence=data+4100},
+                            Run{.stop=s.pc+32}, Run{.service=s.pc+64}})
+                compare(data_graph,s,cfg);
+        }
+    }
+    for (Run cfg : {Run{.protect=true}, Run{.fence=data+4100}}) {
+        for (unsigned k : {31u,33u}) {
+            auto s = seed(k);
+            s.r[6] = data+4080;
+            auto expected = s;
+            checked(expected,cfg);
+            require(expected.retired == (k == 31 ? 2u : 1u) && expected.pc == s.pc+(k == 31 ? 7 : 4) &&
+                    word(expected,data+4088) == s.r[0], "invalid checked store prefix");
+            compare(accounted_frame_flow_data_offset,s,cfg);
+            data_graph(s,cfg);
+            require(s == expected, "denied second store lost committed prefix");
+        }
+    }
+    // A single host pointer must never span two guest allocations.
+    auto split = seed(33);
+    split.r[6] = data+8176;
+    compare(data_graph,split,{.extra_permissions=6});
+    data_graph(split,{.extra_permissions=6});
+    require(word(split,data+8184) == split.r[0] && split.extra_word == split.r[3],
+            "checked stores across adjacent allocations");
+    auto alias = seed(31);
+    alias.r[7] = alias.r[6]+16;
+    compare(data_graph,alias,{});
+    data_graph(alias,{});
+    require(alias.r[3] == alias.r[8] && alias.retired == 13, "read ahead of an aliased store");
+    auto suffix = seed(34);
+    suffix.r[7] = data+64;
+    suffix.r[6] = data+3840;
+    suffix.r[2] = 240; // SIL redirects the second load to the next page.
+    compare(data_graph,suffix,{});
+    compare(data_graph,suffix,{.cancel_at=1});
+    compare(data_graph,suffix,{.fence=data+4100});
+    data_graph(suffix,{.fence=data+4100});
+    require(suffix.retired == 5 && suffix.pc == code+34*256+16 && word(suffix,data+64) == 4 &&
+            suffix.r[0] == word(suffix,data+4088) && suffix.r[2] == data+4080,
+            "suffix retry replayed prefix or ignored partial write");
+    for (auto target : std::array<uint64_t,5>{data+800,data+4092,data+8184,code,UINT64_MAX}) {
+        for (unsigned divisor : {0u,1u,2u}) for (bool partial : {false,true}) {
+            auto s = seed(32);
+            s.r[1] = partial;
+            s.r[2] = target & 255;
+            s.r[9] = divisor;
+            if (partial) s.r[6] = target & ~255ull;
+            put(s,s.r[7],target);
+            for (unsigned n = 0; n <= 16; ++n) compare(data_graph,s,{.budget=n});
+            compare(data_graph,s,{.protect=true});
+            compare(data_graph,s,{.fence=data+4100});
+        }
+    }
+}
+
+void benchmark_data() {
+    constexpr unsigned loops = 200003;
+    constexpr Runner runners[]{accounted_frame_flow_offset,accounted_frame_flow_single_offset,
+                               accounted_frame_flow_data_offset};
+    constexpr unsigned orders[][3]{{0,1,2},{2,1,0},{1,2,0},{0,2,1},{2,0,1},{1,0,2}};
+    for (bool alternate : {false,true}) {
+        const auto initial = chain(loops,alternate);
+        Run cfg{.budget=UINT64_MAX,.extra_permissions=6,.extra_value=initial.r[6],.trace_links=false};
+        auto expected = initial;
+        checked(expected,cfg);
+        require(expected.retired == 17*loops && expected.blocks == 4*loops, "incomplete reference chain");
+        std::array<double,18> times[3]{};
+        for (int round = -6; round < 18; ++round) {
+            for (unsigned mode : orders[(round+6)%6]) {
+                auto state = initial;
+                cfg.data_offsets = mode != 0;
+                using Clock = std::chrono::steady_clock;
+                const auto start = Clock::now();
+                runners[mode](state,cfg);
+                const auto elapsed = std::chrono::duration<double,std::nano>(Clock::now()-start);
+                require(state == expected, "data timing state mismatch");
+                if (round >= 0) times[mode][round] = elapsed.count() / (6*loops);
+            }
+        }
+        auto median = [](auto a) {
+            std::sort(a.begin(),a.end());
+            return (a[8]+a[9])/2;
+        };
+        std::printf("%s ns/load, graph %.3f, single %.3f, two %.3f\n",alternate ? "alternating" : "repeated",
+                    median(times[0]),median(times[1]),median(times[2]));
+        for (unsigned mode : {1u,2u}) {
+            auto differences = times[0];
+            for (size_t i = 0; i < differences.size(); ++i) differences[i] -= times[mode][i];
+            const auto wins = std::count_if(differences.begin(),differences.end(),[](double x) { return x > 0; });
+            std::printf("  %s vs graph, paired savings %.3f, wins %zu/18\n",
+                        mode == 1 ? "single" : "two", median(differences), size_t(wins));
+        }
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -891,7 +1044,18 @@ void offset_paths() {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark-data") {
+#if defined(PS5_ARM_MEMORY_STATS) || !defined(NDEBUG)
+        throw std::runtime_error("benchmark requires Release without memory diagnostics");
+#else
+        benchmark_data();
+        return 0;
+#endif
+    }
+    data_paths();
+    exercise(data_graph);
+    exercise(accounted_frame_flow_data_offset);
     exercise(selected);
     exercise(granted);
     exercise(offset);

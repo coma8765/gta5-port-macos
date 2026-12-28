@@ -10,7 +10,8 @@ from native_region import tail
 
 
 class Frame:
-    def __init__(self):
+    def __init__(self, data_offsets=False):
+        self.data_offsets = data_offsets
         # A known address is (entry GPR, signed displacement). Any other
         # register may still carry data, but cannot authorize an access.
         self.origin = {j: (j, 0) for j in range(16)}
@@ -35,8 +36,14 @@ class Frame:
         self.grants[base] = lo, hi
         return f'frame{base} + ({d}LL - low{base})'
 
+    def payload(self, base, width):
+        # Register-forwarded loads do not touch the borrowed backing.
+        if self.data_offsets:
+            self.emit(f'm.frame_payload<{int(base == 4)}>({width});')
+
     def store(self, address, width, value, origin=None):
         ptr = self.access(address, width)
+        self.payload(address[0], width)
         name = f'spill{len(self.lines)}'
         self.emit(f'uint{8*width}_t {name};')
         self.emit(f'std::memcpy(&{name}, {value}, {width});')
@@ -69,6 +76,7 @@ class Frame:
                 self.emit(f'std::memcpy({result}, reinterpret_cast<const uint8_t*>(&{name}) + {d-x}, {width});')
                 self.forwarded += 1
                 return None
+        self.payload(base, width)
         self.emit(f'std::memcpy({result}, {ptr}, {width});')
         return None
 
@@ -229,6 +237,7 @@ class Frame:
         sp = self.origin[4]
         require(sp is not None and sp[0] == 4)
         ptr = self.access(sp, 8)
+        self.payload(4, 8)
         self.origin[4] = 4, sp[1]+8
         self.emit('{')
         self.emit(f'  uint64_t target; std::memcpy(&target, {ptr}, 8);')
@@ -255,13 +264,17 @@ class Frame:
                '    [[maybe_unused]] const uint64_t entrySP = regs[4];']
         for j, (lo, hi) in self.grants.items():
             out.append(f'    constexpr int64_t low{j} = {lo}LL;')
-            out.append(f'    auto* frame{j} = m.ram<true>(regs[{j}] + {literal(lo)}, {hi-lo});')
+            if self.data_offsets:
+                probe = f'm.affine_ram<true, {int(j == 4)}>(regs[{j}], low{j}, {hi-lo})'
+            else:
+                probe = f'm.ram<true>(regs[{j}] + {literal(lo)}, {hi-lo})'
+            out.append(f'    auto* frame{j} = {probe};')
         out.append('    if ('+' && '.join(f'frame{j}' for j in self.grants)+') {')
         out.extend('      '+line for line in self.lines)
         return out+['    }', '  }']
 
 
-def trace(seq, blocks, shortcuts, *, dispatch_stats=False):
+def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False):
     """Probe the entire fast path before touching architectural state.
     A miss runs the original guarded code, including its precise resumes.
     """
@@ -287,7 +300,7 @@ def trace(seq, blocks, shortcuts, *, dispatch_stats=False):
     count = sum(map(len, parts))
     if count > (48 if outer else 32):
         return []
-    frame = Frame()
+    frame = Frame(data_offsets)
     try:
         for index, part in enumerate(parts, -1 if outer else 0):
             if dispatch_stats and part is not seq:

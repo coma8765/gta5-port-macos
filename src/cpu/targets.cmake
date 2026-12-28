@@ -351,6 +351,10 @@ if(PS5_FEXCORE)
         target_compile_definitions(native_memory_stats_test PRIVATE PS5_ARM_MEMORY_STATS PS5_ARM_NATIVE_HEADER="native_trace.hpp")
         target_include_directories(native_memory_stats_test PRIVATE include src/cpu tests/cpu "${CPU_INCLUDE}")
         add_test(NAME cpu.native_memory_stats COMMAND native_memory_stats_test)
+        add_executable(fex_arena_test tests/cpu/fex_arena.cpp src/cpu/fex_memory.cpp)
+        target_compile_definitions(fex_arena_test PRIVATE PS5_ARM_MEMORY_STATS)
+        target_include_directories(fex_arena_test PRIVATE include)
+        add_test(NAME cpu.fex_arena COMMAND fex_arena_test)
         add_executable(native_memory_test tests/cpu/native_memory.cpp)
         target_link_libraries(native_memory_test PRIVATE ps5_cpu)
         add_test(NAME cpu.native_memory COMMAND native_memory_test)
@@ -448,6 +452,7 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_moves COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/native_moves.py" "$<TARGET_FILE:native_moves_test>")
             set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_checked.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.cpp"
@@ -459,9 +464,12 @@ if(PS5_FEXCORE)
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_flow.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.cpp"
-                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.cpp")
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_single_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_data_offset.cpp")
             add_custom_command(OUTPUT ${graph_sources}
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_checked.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.hpp"
@@ -474,6 +482,8 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_single_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_data_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
                         "${CMAKE_CURRENT_BINARY_DIR}"
@@ -483,6 +493,9 @@ if(PS5_FEXCORE)
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})
+            if(PS5_ARM_MEMORY_STATS)
+                target_compile_definitions(native_graph_test PRIVATE PS5_ARM_MEMORY_STATS)
+            endif()
             if(PS5_ARM_FIXED_PAGES)
                 target_compile_definitions(native_graph_test PRIVATE PS5_ARM_FIXED_PAGES)
                 add_executable(native_fixed_pages_test tests/cpu/native_fixed_pages.cpp src/cpu/fex_memory.cpp)

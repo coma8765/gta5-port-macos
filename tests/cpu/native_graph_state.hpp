@@ -15,6 +15,7 @@ struct State {
     uint8_t cancel{};
     uint64_t pc{}, retired{}, blocks{};
     std::array<uint8_t,8192> page{};
+    uint64_t extra_word{};
     bool operator==(const State&) const = default;
 };
 struct Path {
@@ -30,13 +31,20 @@ struct Run {
     unsigned extra_permissions{};
     uint64_t extra_value{};
     Path* path{};
+    bool data_offsets{};
+    bool trace_links{true};
 };
 struct Stats {
     uint64_t regions, blocks, steps;
     uint64_t probes, misses, reuses, groups, refreshes;
+#ifdef PS5_ARM_MEMORY_STATS
+    uint64_t accesses{}, validations{}, refills{}, denials{}, bytes{};
+    uint64_t range_hits{}, range_misses{};
+#endif
     bool operator==(const Stats&) const = default;
 };
 Stats ordinary(State&, Run);
+Stats checked(State&, Run);
 Stats selected(State&, Run);
 Stats granted(State&, Run);
 Stats offset(State&, Run);
@@ -49,6 +57,8 @@ Stats flow(State&, Run);
 Stats accounted_flow_offset(State&, Run);
 Stats accounted_frame_lazy_offset(State&, Run);
 Stats accounted_frame_flow_offset(State&, Run);
+Stats accounted_frame_flow_data_offset(State&, Run);
+Stats accounted_frame_flow_single_offset(State&, Run);
 
 #ifdef RUN_GRAPH
 Stats RUN_GRAPH(State& s, Run cfg) {
@@ -60,8 +70,9 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     static const bool initialized = (std::memcpy(text,image,sizeof(image)),true);
     (void)initialized;
     std::memcpy(host,s.page.data(),s.page.size());
+    uint8_t* extra = nullptr;
     if (cfg.extra_permissions) {
-        auto* extra = memory.map(data+s.page.size(),4096,cfg.extra_permissions);
+        extra = memory.map(data+s.page.size(),4096,cfg.extra_permissions);
         std::memcpy(extra,&cfg.extra_value,8);
     }
     const auto start = s.pc-code;
@@ -73,8 +84,12 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     }
     cancel_after = cfg.cancel_at;
     const auto before = dispatch.blocks;
-    dispatch.trace_links = true;
+    dispatch.trace_links = cfg.trace_links;
     dispatch.links = {};
+    dispatch.data_offsets = cfg.data_offsets;
+#ifdef PS5_ARM_MEMORY_STATS
+    dispatch.memory_stats = {};
+#endif
     auto block = dispatch.lookup(s.pc);
     if (!block) throw std::runtime_error("missing synthetic start");
     s.retired = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,s.modified,s.flags,
@@ -87,13 +102,27 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     std::memcpy(s.page.data(),host,s.page.size());
     if (cfg.fence) memory.release_gpu_pages();
     // This synthetic backing was never published to a second engine.
-    if (cfg.extra_permissions) memory.discard_unpublished(data+s.page.size(),4096);
+    if (extra) {
+        std::memcpy(&s.extra_word,extra,8);
+        memory.discard_unpublished(data+s.page.size(),4096);
+    }
     if (cfg.protect) memory.protect(data+4096,4096,6);
     if (cfg.mutate) { text[start] ^= 1; memory.bump_text_epoch(); }
     if (std::memcmp(text,image,sizeof(image))) throw std::runtime_error("text modified");
-    return {dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges,
+    Stats result{dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges,
             dispatch.links.offset_probes,dispatch.links.offset_misses,dispatch.links.offset_reuses,
             dispatch.links.offset_groups,dispatch.links.offset_refreshes};
+#ifdef PS5_ARM_MEMORY_STATS
+    const auto& affine = dispatch.memory_stats.affine;
+    result.accesses = affine.accesses;
+    result.validations = affine.validations;
+    result.refills = affine.refills;
+    result.denials = affine.denials;
+    result.bytes = affine.bytes;
+    result.range_hits = dispatch.memory_stats.range_hits;
+    result.range_misses = dispatch.memory_stats.range_misses;
+#endif
+    return result;
 }
 #endif
 }
