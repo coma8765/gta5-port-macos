@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_empty_fetch.hpp"
+#include "scoped_graphics_sync.hpp"
 #include <functional>
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_feedback_layout.hpp"
@@ -21,6 +22,7 @@
 #include "services/scoped_map.hpp"
 #include "services/scoped_shader.hpp"
 
+#include <compare>
 #include <cstring>
 #include <map>
 #include <set>
@@ -50,6 +52,16 @@ struct ScopedResourceState {
     std::vector<ScopedResourceRegisters> paths{1};
 };
 
+// One backing snapshot can serve multiple operands with different access
+// requirements. Preserve exact extents and roles even on a cache hit.
+struct IndexedOperand {
+    enum class Source { mapping, shader_header, shader_code, register_table, vertex_input, split_matrix };
+    uint64_t address;
+    size_t bytes;
+    Source source;
+    auto operator<=>(const IndexedOperand&) const = default;
+};
+
 namespace resource_detail {
 using gpu::Word;
 using gpu::Address;
@@ -61,13 +73,22 @@ inline Address pointer(Words w) {
 
 using ShaderOwner = std::function<bool(Address,size_t,bool)>;
 
-struct IndexedTables {
+struct IndexedProvenance {
     Address descriptor;
-    std::set<std::pair<Address, size_t>> ranges;
+    uint64_t generation;
+    std::set<IndexedOperand> operands;
+
+    void record(IndexedOperand operand) {
+        // Bound metadata independently of retained bytes. A large backing
+        // can otherwise supply arbitrarily many different subranges.
+        if (operands.size() == gpu::max_submission_words && !operands.contains(operand))
+            throw gpu::Error{"indexed_operand_limit",0,operand.address,operand.bytes,"resource"};
+        operands.insert(operand);
+    }
 };
 
 class Snapshotter {
-    IndexedTables* live{};
+    IndexedProvenance* live{};
     cpu::Engine& engine;
     const services::ScopedMap& mappings;
     gpu::SubmissionCapture& submission;
@@ -107,11 +128,18 @@ class Snapshotter {
     // Requests can be repeated, nested or partially overlapping. Never
     // merge adjacent allocations. Never authorize a read from an address
     // alone, including references embedded in descriptor or index tables.
-    enum class Source { mapping, registered_shader, register_table, vertex_input };
+    using Source = IndexedOperand::Source;
     std::span<const uint8_t> fetch(Address base, size_t n, Source source = Source::mapping) {
+        const auto bytes = snapshot(base,n,source);
+        if (live && !bytes.empty()) live->record({base,n,source});
+        return bytes;
+    }
+
+    std::span<const uint8_t> snapshot(Address base, size_t n, Source source) {
         constexpr Address end = 1ull << 48;
         // Keep an ordinary operand's miss even if a later table covers it.
-        const bool split = source == Source::register_table || source == Source::vertex_input;
+        const bool split = source == Source::register_table || source == Source::vertex_input ||
+                           source == Source::split_matrix;
         if (!n || (!split && absent.contains({base, n}))) return {};
         if (!base || base >= end || n > end - base) {
             missing(base, n);
@@ -174,7 +202,7 @@ class Snapshotter {
             }
         }
         const auto authorized = [&] {
-            if (source == Source::registered_shader) return length == n;
+            if (source == Source::shader_header || source == Source::shader_code) return length == n;
             // Only exact immutable lists and vertex payloads can span mappings.
             if (split && length == n) return true;
             return engine.gpu_readable(lo, length) && mappings.owns_virtual(lo, length);
@@ -204,7 +232,7 @@ class Snapshotter {
             missing(address,64);
             return {};
         }
-        auto bytes = fetch(address,64,Source::vertex_input);
+        auto bytes = fetch(address,64,Source::split_matrix);
         if (first && bytes.empty()) result.first_failure = "indexed_vertex_snapshot_failed";
         return bytes;
     }
@@ -251,13 +279,13 @@ class Snapshotter {
             found = true;
             // Shader metadata may have been registered from the guest heap
             // or the image. Never follow pointers from a changed header.
-            auto header = fetch(r.header, image.size(), Source::registered_shader);
+            auto header = fetch(r.header, image.size(), Source::shader_header);
             if (!std::ranges::equal(header, image)) {
                 missing(r.header, image.size());
                 return;
             }
             if (!engine.gpu_readable(r.code, n)) missing(r.code, n);
-            else if (fetch(r.code, n, Source::registered_shader).size() == n && (slot == 0xc8 || slot == 8)) {
+            else if (fetch(r.code, n, Source::shader_code).size() == n && (slot == 0xc8 || slot == 8)) {
                 // The snapshot above proves both registered extents. Reject
                 // ambiguous registrations and mismatched HI flags.
                 const auto verified = shaders.verified_program(engine.memory(),key,
@@ -283,14 +311,18 @@ class Snapshotter {
         // Indexed/indirect draws have no contiguous vertex count. Keep
         // the full validated stream in that case, including unused records.
         auto first = at<1>(state.uc, 0x24a);
+        gpu::BufferRange selected{};
         try {
             auto view = gpu::plan_vertex_range(vertices, count ? count : vertices[2],
                                                count && first ? first->front() : 0,
                                                gpu::FramePolicy::generic, descriptor);
-            fetch(view.selected_address, view.selected_bytes);
+            selected = {view.selected_address,view.selected_bytes};
         } catch (const gpu::Error&) {
             // The exact descriptor remains available for diagnostics.
+            return;
         }
+        // Alias and provenance failures are not unsupported vertex layouts.
+        fetch(selected.address,selected.bytes);
     }
 
     // Only the independent pass binder can supply a packed DCC sample.
@@ -925,7 +957,31 @@ class Snapshotter {
         active_buffers.erase(base);
     }
 
+    // Only the root can supply command scratch. A validated immediate clear
+    // and release supersede the original NOP dword before its tagged wait.
+    // Keep scanning both UC tags and do not authorize any later use by address.
+    size_t scratch_words(Words words) const {
+        if (!live || !active_buffers.empty() || words.front() != 0xc0081000) return 0;
+        const auto count = scoped_graphics_sync_words(words);
+        if (words.size() < count) return 0;
+        const auto& root = submission.commands;
+        const auto offset = size_t(words.data() - root.words.data());
+        try {
+            const auto steps = decode_scoped_graphics_sync(words.first(count),root.address + offset*4);
+            uint64_t released = 0;
+            for (const auto& step : steps) {
+                if (step.kind == SyncStep::release) released = step.value;
+                if (step.kind == SyncStep::wait && released && (released & step.mask) == step.value)
+                    return count;
+            }
+        } catch (const std::runtime_error&) {
+            // Unproven operands still go through the ordinary alias checks.
+        }
+        return 0;
+    }
+
     void scan(Words words, Paths& paths) {
+        size_t after_scratch = words.size();
         while (!words.empty()) {
             if (words.front() == 0x80000000 || words.front() == 0xffff1000) {
                 words = words.subspan(1);
@@ -935,6 +991,12 @@ class Snapshotter {
             if ((words.front() >> 30) != 3 || length > words.size()) break;
             const auto p = words.first(length);
             const auto op = (p[0] >> 8) & 255;
+            if (words.size() <= after_scratch && op == 0x10)
+                after_scratch = words.size() - scratch_words(words);
+            if (words.size() > after_scratch && (op == 0x50 || op == 0x3c)) {
+                words = words.subspan(length);
+                continue;
+            }
             if (op == 0x3f) {
                 indirect(p, paths);
             } else {
@@ -948,7 +1010,6 @@ class Snapshotter {
                     if (bytes > table_budget) throw gpu::Error{"capture_table_limit", 0, base, bytes};
                     table_budget -= bytes;
                     table = fetch(base, bytes, Source::register_table);
-                    if (live && !table.empty()) live->ranges.emplace(base, bytes);
                 }
                 for (auto& state : paths) packet(p, state, table);
             }
@@ -959,8 +1020,8 @@ class Snapshotter {
 public:
     Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
                 const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration,
-                IndexedTables* tables = nullptr, ShaderOwner owner = {})
-        : live(tables), engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration),
+                IndexedProvenance* provenance = nullptr, ShaderOwner owner = {})
+        : live(provenance), engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration),
           shader_owner(std::move(owner)) {}
 
     CapturedResources copy_dependencies() {
@@ -1013,22 +1074,24 @@ public:
 // the complete inventory establishes executable state or write authority.
 class IndexedLiveInventory {
     gpu::SubmissionCapture frame;
-    resource_detail::IndexedTables tables;
+    resource_detail::IndexedProvenance proof;
     std::vector<gpu::Resource> overflow;
     std::vector<gpu::Snapshot> views;
 
     IndexedLiveInventory(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
             uint64_t descriptor, const services::ScopedVm& vm, bool independent,
-            size_t draw, size_t dispatch, resource_detail::ShaderOwner owner) : frame(root), tables{descriptor,{}} {
+            size_t draw, size_t dispatch, resource_detail::ShaderOwner owner)
+        : frame(root), proof{descriptor,mappings.generation(),{}} {
         ScopedResourceState fresh;
-        resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&tables,std::move(owner));
+        resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&proof,std::move(owner));
         auto extra = independent ? scan.indexed_dependencies(0,0,&vm)
                                  : scan.display_dependencies(vm,draw,dispatch);
         if (!extra.missing.empty()) {
             const auto& range = extra.missing.front();
             throw gpu::Error{extra.first_failure,draw,range.address,range.bytes,"resource"};
         }
+        if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
         overflow = std::move(extra.overflow);
         gpu::validate_submission(frame);
         // Snapshotter already charged every read and checked ownership
@@ -1059,8 +1122,51 @@ public:
     const gpu::SubmissionCapture& diagnostic() const & { return frame; }
     std::span<const gpu::Snapshot> memory() const & { return views; }
 
+    uint64_t descriptor() const { return proof.descriptor; }
+    uint64_t mapping_generation() const { return proof.generation; }
+    const std::set<IndexedOperand>& operands() const & { return proof.operands; }
+    const std::set<IndexedOperand>& operands() const && = delete;
+
+    // Recheck permissions against the original operand, never a merged
+    // backing. The journal must also compare bytes and verify registrations.
+    void validate_owners(cpu::Engine& engine, const services::ScopedMap& mappings,
+            const services::ScopedVm& vm, const resource_detail::ShaderOwner& owned) const {
+        using Source = IndexedOperand::Source;
+        if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
+        for (const auto& [address,bytes,source] : proof.operands) {
+            bool ok = false;
+            switch (source) {
+            case Source::mapping:
+                ok = mappings.gpu_readable(engine,address,bytes);
+                break;
+            case Source::register_table: case Source::vertex_input: {
+                // ScopedMap forbids overlapping mappings. Count only the
+                // readable portions, even when the operand spans owners.
+                size_t covered = 0;
+                for (const auto& m : mappings.query_mappings()) {
+                    const auto lo = std::max(address,m.address);
+                    const auto hi = std::min(address+bytes,m.address+m.size);
+                    if (lo < hi && (m.protection & 0x10)) covered += hi-lo;
+                }
+                ok = covered == bytes && engine.gpu_readable(address,bytes);
+                break;
+            }
+            case Source::split_matrix:
+                ok = bytes == 64 && !vertex_matrix_error(engine,mappings,&vm,address);
+                break;
+            case Source::shader_header: case Source::shader_code:
+                ok = owned && owned(address,bytes,source == Source::shader_code) &&
+                     (source != Source::shader_code || engine.gpu_readable(address,bytes));
+                break;
+            }
+            if (!ok) throw gpu::Error{"invalid_indexed_input_owner",0,address,bytes,"resource"};
+        }
+        if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
+    }
+
     std::span<const uint8_t> table(uint64_t address, size_t pairs) const & {
-        if (!pairs || pairs > 0x3fff || !tables.ranges.contains({address,8*pairs}))
+        if (!pairs || pairs > 0x3fff || !proof.operands.contains(
+                {address,8*pairs,IndexedOperand::Source::register_table}))
             throw gpu::Error{"invalid_indexed_table",0,address,0,"resource"};
         return gpu::resource_range(address,8*pairs,views);
     }
@@ -1072,7 +1178,7 @@ public:
     // Recheck the same submission while paused, before consuming its inputs.
     // This does not replace shader verification or journal commit checks.
     void validate(cpu::Engine& engine) const {
-        validate_agc_submission(engine,frame,tables.descriptor);
+        validate_agc_submission(engine,frame,proof.descriptor);
         std::array<uint8_t,4096> scratch;
         for (const auto& [address,data] : views) {
             for (size_t at = 0; at < data.size();) {

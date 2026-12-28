@@ -69,6 +69,21 @@ void empty_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, auto m
         check(inventory.diagnostic().resources==resources);
         check(inventory.table(sh,4).size()==sizeof(live));
         inventory.validate(engine);
+        using Source = IndexedOperand::Source;
+        check(inventory.operands().contains({header,h.size(),Source::shader_header}));
+        check(inventory.operands().contains({code,16,Source::shader_code}));
+        inventory.validate_owners(engine,mappings,vm,owned);
+        for (bool deny_code : {true,false}) {
+            try {
+                inventory.validate_owners(engine,mappings,vm,[&](auto,auto,bool is_code) {
+                    return is_code != deny_code;
+                });
+                check(false);
+            } catch (const gpu::Error& e) {
+                check(std::string_view(e.reason) == "invalid_indexed_input_owner");
+                check(e.address == (deny_code ? code : header));
+            }
+        }
     }
     auto resource = *std::ranges::find(resources,header,&gpu::Resource::address);
     auto valid = [&] { return resource_detail::empty_primitive_fetch(resource,code>>8,0).has_value(); };
