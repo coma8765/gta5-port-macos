@@ -3,7 +3,7 @@
 #include "arm_native.hpp"
 #include "native_service_text.hpp"
 #include <atomic>
-#include <chrono>
+#include <ctime>
 #include <cstring>
 
 namespace ps5::cpu::cold {
@@ -36,7 +36,7 @@ public:
             return grant.host + offset;
         }
 #ifdef PS5_ARM_MEMORY_STATS
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         ++stats.proofs;
 #endif
         auto& window = windows.select(address);
@@ -46,8 +46,7 @@ public:
             grant = {base, bytes, host};
         });
 #ifdef PS5_ARM_MEMORY_STATS
-        stats.mapping_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - start).count();
+        stats.mapping_ns += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start;
         if (!p) ++stats.slow;
 #endif
         return p;

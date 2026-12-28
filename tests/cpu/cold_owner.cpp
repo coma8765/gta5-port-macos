@@ -50,7 +50,8 @@ auto memory_run(Engine& cpu) {
     cpu.write(src, std::bit_cast<Word>(uint64_t{0x8070605040302010}));
     auto id = cpu.create({.rip=code,.rdi=src,.rsi=dst,.rcx=1});
     if (native_service_text(cpu)) check(prepare_arm_session(cpu, forever), "cold preparation");
-    auto e = cpu.run(id, 64, forever);
+    // Force a due check in the continuous owner as well as the entry gate.
+    auto e = cpu.run(id, 1025, forever);
     check(e.reason == Reason::service && e.state.rax == 0x8070605040304710 &&
           e.state.rdx == 0xffffffff && !e.state.rcx, "DEC or unaligned state");
     Word bytes{};
@@ -89,9 +90,9 @@ void ram(unsigned n) {
     constexpr std::array run{chase<false>, chase<true>};
     for (unsigned k=0; k<2; ++k) {
         cold::AccessStats stats;
-        const auto start = Clock::now();
+        const auto start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         const auto result = run[k](m, base+8*ring[0], n, stats);
-        const auto elapsed = std::chrono::duration<double, std::nano>(Clock::now()-start).count();
+        const double elapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
         check(result == base+8*ring[n%ring.size()], "chase mismatch");
 #ifdef PS5_ARM_MEMORY_STATS
         if (k) check(stats.proofs == 1 && stats.reuse == n-1 && !stats.slow, "repeated proof");
@@ -111,6 +112,13 @@ int main(int argc, char** argv) try {
         bench(true, false);
         return 0;
     }
+    setenv("PS5_EXPERIMENT_ARM_COLD", "0", 1);
+    {
+        auto control = fexcore();
+        check(!arm_native_active(*control) && !native_service_text(*control) &&
+              !prepare_arm_session(*control, forever), "cold leakage");
+    }
+    setenv("PS5_EXPERIMENT_ARM_COLD", "1", 1);
     revocation();
     ram(1024);
     unsetenv("PS5_EXPERIMENT_ARM_SERVICE_RESUME");

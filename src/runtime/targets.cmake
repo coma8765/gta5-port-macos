@@ -159,7 +159,8 @@ if(BUILD_TESTING)
             target_compile_definitions(cold_waits_test PRIVATE PS5_TEST_COLD_THREADS)
             target_link_libraries(cold_waits_test PRIVATE ps5_runtime)
             ps5_sign_cpu(cold_waits_test)
-            add_test(NAME runtime.cold_waits COMMAND cold_waits_test "${cold_image}")
+            add_test(NAME runtime.cold_waits COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/runtime/cold_waits.py" "$<TARGET_FILE:cold_waits_test>" "${cold_image}")
             set_tests_properties(runtime.cold_waits PROPERTIES TIMEOUT 30 ENVIRONMENT
                 "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_TIMING=1;PS5_FEX_AOT_CACHE=;PS5_EXPERIMENT_ARM_COLD=1")
         elseif(TARGET arm_fixture)
