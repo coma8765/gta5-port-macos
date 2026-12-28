@@ -72,6 +72,6 @@ public:
     uint64_t execute(Block, FexMemory&, uint64_t* regs, void* xmm, void* high,
                      uint32_t& mxcsr, uint16_t& modified,
                      uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                     uint64_t service, uint8_t& cancel);
+                     uint64_t service, uint8_t& cancel, bool scoped_ss = false);
 };
 }

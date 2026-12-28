@@ -1,0 +1,22 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -104,4 +104,5 @@
+ #define FEXCORE_CHECKED_SCOPED_SS_V1 1
++#define FEXCORE_CHECKED_SCOPED_DIVSS_V1 1
+   bool ScopedSS{};
+   uint64_t VectorGuardElisions{}, VectorDirtyElisions{}; // translation sites only
+   bool RAMLive{}; // immutable translation policy, requires RAMInline
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -853,5 +853,5 @@
+     const auto* CheckedSSRun = CTX->SyscallHandler->GetCheckedRun();
+     const bool ScopedSS = CheckedSSRun && CheckedSSRun->ScopedSS;
+-    const bool VexFloat = PackedMath || LegacySD || (ScopedSS && LegacyScalar && Divide && !Memory) ||
++    const bool VexFloat = PackedMath || LegacySD || (ScopedSS && LegacyScalar && Map == 1 && Opcode == 0x5e) ||
+                           (LegacyScalar && Map == 1 && (Opcode == 0x5c || Opcode == 0x58 || Opcode == 0x59));
+     const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
+@@ -1252,3 +1252,3 @@
+-    const bool InlineDiv = Run->InlineDivSS && Map == 1 && LegacyScalar && Memory && Opcode == 0x5e;
++    const bool InlineDiv = !ScopedSS && Run->InlineDivSS && Map == 1 && LegacyScalar && Memory && Opcode == 0x5e;
+     if (Compare || MinMax) {
+       const bool FP64 = PP & 1;

@@ -125,10 +125,10 @@ def lower(i, operand=None):
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), word(args[2])
         opcode = {'vaddss': 0x58, 'vsubss': 0x5c, 'vmulss': 0x59,
                   'vdivss': 0x5e, 'vfmadd213ss': 0xa9, 'vfnmadd213ss': 0xad}[op]
-        # The project corrects only distinct-destination C5 register divides.
+        # Preserve the legacy mode while retaining the scoped VEX merge source.
         legacy = op == 'vdivss' and (vex3 or args[2].type == X86_OP_MEM or dst == lhs)
         if legacy:
-            statement = f'if (!fp::legacy_div(m, {dst}, {rhs})) return;'
+            statement = f'if (!fp::legacy_div(m, {dst}, {rhs}, {lhs})) return;'
         else:
             statement = f'if (!fp::binary<{opcode}>(m, {dst}, {lhs}, {rhs})) return;'
     elif op == 'vsqrtss':

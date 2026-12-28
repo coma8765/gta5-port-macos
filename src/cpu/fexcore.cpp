@@ -619,6 +619,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
 }
 
 struct FexExecutor::Impl {
+    bool scoped_ss{};
     FexMemory& memory;
     SignalDelegator signals;
     Hooks hooks;
@@ -1390,7 +1391,7 @@ struct FexExecutor::Impl {
                     uint32_t status = fp_enabled ? fp.mxcsr : 0;
                     n = arm->execute(b, memory, cpu.gregs, cpu.xmm.sse.data, cpu.avx_high,
                                      status, modified, current,
-                                     r.pc, available, r.stop, r.service, r.cancelled);
+                                     r.pc, available, r.stop, r.service, r.cancelled, scoped_ss);
                     if (n) {
                         if (compact) compact_flags = current;
                         else ctx->SetFlagsFromCompactedEFLAGS(thread, current);
@@ -1646,6 +1647,11 @@ struct FexExecutor::Impl {
                 // reference delegates legacy SSE operations without writing
                 // MXCSR, so those require only the common control mode.
                 constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
+#ifndef FEXCORE_CHECKED_SCOPED_DIVSS_V1
+                // Older dispatchers share this approval across a linked block,
+                // including destructive SSE divides. Never grant it for scoped AVX.
+                if (scoped_ss && (missing & legacy)) return decline(Decline::fp_mode);
+#endif
                 if (missing & (sticky | legacy)) {
                     uint32_t mxcsr{};
                     uint64_t fpcr{};
@@ -2516,6 +2522,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
     return true;
 }
 void FexExecutor::enable_scoped_ss() {
+    impl->scoped_ss = true;
 #ifdef FEXCORE_CHECKED_SCOPED_SS_V1
     impl->hooks.run.ScopedSS = true;
 #endif
@@ -2978,6 +2985,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& han
                 if (!b.fp.execute(s.xmm.sse.data, mxcsr, &loaded)) return decline(Decline::fp_input);
                 ++x.loads;
             } else if (b.fp.legacy_arithmetic) {
+                if (x.scoped_ss && b.fp.opcode == 0x5e) return decline(Decline::fp_input);
                 const uint32_t word = b.nmem
                     ? FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false)
                     : s.xmm.sse.data[b.fp.rhs][0];

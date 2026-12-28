@@ -224,7 +224,10 @@ inline void legacy_write(auto& m, unsigned d, auto bits) {
     std::memcpy(m.xmm + 16*d, &bits, sizeof(bits));
     m.modified |= 1u << d;
 }
-inline bool legacy_div(auto& m, unsigned d, uint32_t rhs) {
+inline bool legacy_div(auto& m, unsigned d, uint32_t rhs, unsigned lhs = 16) {
+    // Older generated bodies omitted VEX.vvvv. Refuse before any write
+    // when the scoped operation requires that missing input.
+    if (m.scoped_ss) return lhs < 16 && binary<0x5e>(m, d, lhs, rhs);
     if (!enabled(m)) return false;
     // Delegate only lane zero, using the same integer exceptional-case
     // selection and ordinary hardware divide as the pinned SSE fallback.

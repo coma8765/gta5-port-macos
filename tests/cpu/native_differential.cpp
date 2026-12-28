@@ -47,7 +47,7 @@ struct Model : State {
     struct {
         bool text(uint64_t pc) const { return pc-code < 32768; }
     } memory;
-    bool ok{};
+    bool ok{}, scoped_ss{};
     template<bool Write> uint8_t* ram(uint64_t a, unsigned n) {
         return n <= bytes.size() && a-data <= bytes.size()-n ? bytes.data() + (a-data) : nullptr;
     }
@@ -137,7 +137,7 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
 bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsigned length) {
     auto* u = mem.u;
     check(uc_reg_write(u,UC_X86_REG_RIP,&pc));
-    auto step = correct_vex(u,mem,pc,length);
+    auto step = correct_vex(u,mem,pc,length,false,m.scoped_ss);
     if (step.fault || (!step.next && step.detail)) return false;
     auto next = step.next;
     if (!next) {
@@ -185,6 +185,18 @@ int main() try {
             const auto pc = code+i*32;
             const auto& op = ops[i];
             check(uc_mem_write(u,pc,op.bytes,op.length));
+            if (std::strncmp(op.name,"vdivss ",7) == 0) {
+                Model m;
+                auto scoped_rng = rng;
+                seed(m,u,scoped_rng,4,false);
+                m.scoped_ss = true;
+                const State before = m;
+                if (fp::legacy_div(m,0,0x40000000) || !(before == m))
+                    throw std::runtime_error("missing scoped divide source");
+                op.run(m);
+                if (!m.ok || !verify(m,before,mem,pc,op.length))
+                    throw std::runtime_error(op.name);
+            }
             const auto start = accepted;
             const bool bit_ops = (op.bytes[0] == 0xc4 && (op.bytes[1] & 31) == 2 &&
                                   (op.bytes[3] == 0xf7 || op.bytes[3] == 0xf2)) ||

@@ -56,6 +56,9 @@ struct FexFPHelper {
         if (c4 && ((bytes[1] & 31) != 1 || (bytes[2] & 128))) return 0;
         const auto ctrl = bytes[i - 2], opcode = bytes[i - 1];
         const unsigned pp = ctrl & 3;
+        // A refused scoped divide needs the checked VEX merge and MXCSR rules.
+        if constexpr (requires { run.ScopedSS; })
+            if (run.ScopedSS && pp == 2 && opcode == 0x5e) return 0;
         // Never reinterpret a failed corrected scalar decode as destructive SSE.
         if (pp == 2 && (opcode == 0x5c || (memory && (opcode == 0x58 || opcode == 0x59)))) return 0;
         const bool packed = pp < 2;
