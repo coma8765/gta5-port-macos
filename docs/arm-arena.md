@@ -163,3 +163,66 @@ available digests. Across returns 1822–1940 the inventory matched all
 2,156,787,680 accesses with unchanged direct hits and validation counts.
 Keep placement opt-in for permission experiments. This unscored run
 does not measure paired CPU or adjusted host deltas.
+
+## Permission and publication contract (#1095)
+
+The primary generated runtime requires checked GPU pages for arena
+admission. Turning those pages off leaves all storage on the checked
+path. A 16 KiB host uses 131,072 one-byte tags for the low 2 GiB
+reservation. Other host page sizes decline direct access. Only an entire
+host page within one arena-backed region can receive a tag, and all four
+guest pages must agree on R or RW. Protection changes recompute every
+touched tag. Detach and rollback clear rights before the allocation
+can be reused. Holes, subpage remaps, mixed rights, GPU-only data,
+executable ranges and ordinary fallback allocations all refuse.
+
+Use `memory.arena_access<Write>(address, width)` for one immediate
+operation on the exclusive CPU owner. It checks the complete operand
+inside one page before forming the pointer. Debug builds independently
+resolve the pointer through the region map. Never save it across a
+callback, service, side exit or ownership transfer. The emitter must
+check instruction-specific alignment and address arithmetic, preserve
+the guest address, and retry any refusal through the existing checked
+operation at the same PC. No earlier store may be repeated. This stage
+does not change emitted loads and stores.
+
+Read watches and submission fences have separate denial bits. Even a
+partial overlap or a pending virtual ticket revokes direct access to the
+whole affected page. Refusal lets the existing byte-range checks handle
+nonconflicts, read/read overlap and ticket polls without a global join.
+The owner replaces ranges only while guest execution is paused. Worker
+handoffs transfer exclusive access through the existing ready/done
+semaphores. A consumer dropping its last GPU lease on a different thread
+changes allocation occupancy only.
+
+During retirement, the CPU owner removes the pending fence to let the
+trusted publication callback write results. The guest remains paused.
+If a worker requested retirement, `Worker::on_owner` parks it until the
+callback returns. The callback may materialize or publish GPU data and
+commit metadata. It must never dispatch guest code. Guest execution
+resumes only after successful publication, with the current rights
+and any remaining watch bits. Failure poisons the engine.
+
+`cpu.fex_arena` exercises width and domain boundaries, mixed rights,
+cross-page watches, ticket overlap, release ordering, worker handoff,
+retired leases racing remaps and repeated permission changes. It passed
+with debug pointer assertions and UBSan. A separate local fixture using
+seed 1095 compared 640,000 reads and writes against independent guest
+page checks through 10,000 protection, watch and fence transitions.
+All 263,844 admissions and 376,156 refusals agreed.
+
+In a statistics build `ARM_RIGHTS sequence cumulative_ns` measures marking
+and clearing the watch and fence bits. Difference successive returns.
+This interval is already inside `ARM_CHECK_NS` invalidation. Do not add
+them. Track mapping churn independently with `ARM_ARENA_ACTIVITY`.
+
+The signed lag-one permissions replay matched #1094 on 1,940 identities,
+15 files, 137 digests, dispatch and ticket order, and all non-timing
+inventory fields. Returns 1822–1940 included 119 fence installs and
+releases and no map, unmap, protection or watch changes. Rights marking
+averaged 2.24 µs per return (13.67 µs peak), within 8.51 µs mean total
+invalidation versus 5.74 µs previously. Join through retirement averaged
+21.70 ms versus 64.56 ms, including both final waits in the last return
+(36.36 versus 112.72 ms). Both drained completely. Background work
+differed across these diagnostic runs. Use these waits to verify
+accounting only. Evaluate promotion together with the actual lowering.
