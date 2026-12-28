@@ -15,7 +15,7 @@
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
-void check_mixed_retained(const MixedIndexedRun&);
+void check_mixed_retained(const MixedIndexedRun&,const std::function<void(IndexedCompilerTools)>&);
 
 namespace {
 using Word = uint32_t;
@@ -604,6 +604,24 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
     if (retained) f.emit({0xc0017a00,0x20000243,0x401});
     w.insert(w.end(),suffix.begin()+f.first,suffix.end());
     f.emit({0xc0064900,0x528,0x42000000,label+16,0,42,0,0});
+    ScopedVideo retained_video;
+    if (retained) {
+        auto map = [&](Word at,Word n,Word physical) {
+            engine.write(output,std::bit_cast<std::array<uint8_t,8>>(uint64_t(at)));
+            check(!mappings.map(engine,{.rdi=output,.rsi=n,.rdx=0x32,.rcx=0x10,.r8=physical},all,all));
+        };
+        map(target,gpu::rgba_tiles(target,width,height).size,0x200000);
+        map(mask,65536,0x600000);
+        const Word stack=output+64, attr=output+96, entries=output+192;
+        const auto port=retained_video.dispatch(engine,mappings,services::video_out_open_nid,{.rdi=255});
+        check(port==1);
+        check(!retained_video.dispatch(engine,mappings,services::video_attribute_nid,
+            {.rsp=stack,.rdi=attr,.rsi=0x8000000000000000ULL,.rcx=width,.r8=height}));
+        engine.write(entries,std::bit_cast<std::array<uint8_t,8>>(uint64_t(target)));
+        check(!retained_video.dispatch(engine,mappings,services::video_buffers_nid,
+            {.rsp=stack,.rdi=port,.rcx=entries,.r8=1,.r9=attr}));
+        w[wait+1]=w[w.size()-13]=port;
+    }
     auto observe = [&] {
         engine.write(commands,{reinterpret_cast<const uint8_t*>(w.data()),w.size()*4});
         return IndexedLiveInventory::capture(engine,mappings,registry,root,output+16,vm,false);
@@ -630,14 +648,43 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
             MixedDenseHandoff handoff(journal,work,bindings.plan);
             check(bindings.plan.dispatches.size()==1);
             handoff.stage(engine,mappings,inventory.diagnostic(),bindings.plan.dispatches.front());
+            // Repeat through the production queue, using the generated
+            // compiler fixture as the only external dependency.
+            auto execute = [&](IndexedCompilerTools tools) {
+                ScopedQueueRegisters registers;
+                QueueCompletion completion(gpu::video_slot_count);
+                IndexedDispatchAudit audit;
+                auto load = [&](Word at) {
+                    std::array<uint8_t,8> bytes{};
+                    engine.read(at,bytes);
+                    return std::bit_cast<uint64_t>(bytes);
+                };
+                auto unchanged = [&] {
+                    check(!load(0x50000) && !load(mask) && !load(label) && !load(label+16) &&
+                          retained_video.fresh_graphics() && !registers.vertex_present[0] &&
+                          !audit.shared_flips && !audit.specialized_attempts);
+                };
+                auto submit = [&](const IndexedCompilerTools& config) {
+                    IndexedLiveQueue queue(config,false,{},live_mixed_renderer(config));
+                    return execute_scoped_indexed(engine,mappings,registry,retained_video,registers,root,
+                        output+16,[&] { unchanged(); return 23ull; },owned,[&] { unchanged(); return 29ull; },
+                        nullptr,vm,completion,&audit,queue);
+                };
+                auto stale=tools;
+                stale.spirv_val="/inventory";
+                try { submit(stale); check(false); }
+                catch (const std::runtime_error& e) { check(std::string_view(e.what())=="indexed_window_receipt_mismatch"); }
+                unchanged();
+                const auto result=submit(tools);
+                check(result.handle==1 && result.index==slot && audit.shared_flips==1 &&
+                      !audit.specialized_attempts && retained_video.retired_surface_sequence(slot)==1 &&
+                      retained_video.last_flip_ticks()==29 && completion.reserve(slot).slot_ticket==2);
+                check(load(0x50000)==0xff00ff00ff00ff00ull && load(mask)==UINT64_MAX &&
+                      load(label)==23 && load(label+16)==42 && registers.vertex_present[0] &&
+                      registers.vertex[0]==matrix && registers.pixel[0]==texture>>8);
+            };
             check_mixed_retained({inventory,bindings,raster.inherited(inventory.diagnostic()),
-                std::span(bindings.plan.draws).first(count),work,journal,{},handoff,project});
-            std::array<uint8_t,4> px{};
-            engine.read(0x50000,px);
-            check(px==std::array<uint8_t,4>{});
-            journal.commit();
-            engine.read(0x50000,px);
-            check(px==std::array<uint8_t,4>{0,255,0,255});
+                std::span(bindings.plan.draws).first(count),work,journal,{},handoff,project},execute);
             return;
         }
         for (size_t ordinal : {255,256,257,481}) {

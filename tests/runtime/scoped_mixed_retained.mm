@@ -16,7 +16,8 @@ void reject(std::string_view reason, auto action) {
 }
 #include "scoped_indexed_import_test.hpp"
 
-void check_mixed_retained(const MixedIndexedRun& run) {
+void check_mixed_retained(const MixedIndexedRun& run,
+        const std::function<void(IndexedCompilerTools)>& execute) {
     @autoreleasepool {
         const auto& passes = run.bindings.prefix.at(0).passes;
         const auto target = resolve_indexed_attachment(passes.at(0),true);
@@ -139,5 +140,6 @@ void check_mixed_retained(const MixedIndexedRun& run) {
         for (size_t i=0;i<staged.size();i+=4)
             check(!staged[i] && staged[i+1]==255 && !staged[i+2] && staged[i+3]==255);
         reject("invalid_mixed_dense_producer",[&] { live_mixed_renderer(tools)(run); });
+        execute(tools);
     }
 }
