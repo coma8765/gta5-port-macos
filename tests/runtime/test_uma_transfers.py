@@ -59,7 +59,56 @@ def resident_trace():
             yield f'uma_materialize\t{seq}\t65536\t65536\t{seq*1000}'
 
 
+def input_trace():
+    for line in trace():
+        if line.startswith('RT_FRAME '):
+            line = line.replace('{', '{"sampled_backings_us":2,', 1)
+        if line.startswith('uma_metal\t'):
+            seq = int(line.split('\t')[2])
+            mode = 'upload' if seq == 3 else 'direct'
+            yield f'UMA_LEASE\t{seq}\tsampled_linear\t4\t8192\t256\t512'
+            yield f'uma_input\t{seq}\t8448\t512\t{mode}'
+        yield line
+
+
 class Transfers(unittest.TestCase):
+    def test_leased_inputs(self):
+        report = uma.measure(input_trace(), 2, 3, allocations=True)
+        counts = report['input_leases']
+        self.assertEqual(counts, dict(leases=2, capture_bytes_avoided=1024, direct_bindings=1,
+                                      direct_bytes=512, fallback_uploads=1, host_upload_bytes=512,
+                                      allocation_versions=1))
+        allocation, = report['input_allocations']
+        self.assertEqual(allocation['allocation_base'], 8192)
+        self.assertEqual(allocation['offset'], 256)
+        self.assertEqual(allocation['generation'], 4)
+        self.assertEqual(allocation['host_upload_bytes'], 512)
+        self.assertEqual(report['metrics']['sampled_backings']['mean_ms'], .002)
+        self.assertEqual(report['tracked_host_payload_bytes'], 2 * 64 + 3 * 256 + 512)
+        self.assertEqual(uma.measure(input_trace(), 3, 3)['input_leases']['direct_bytes'], 0)
+        self.assertNotIn('input_leases', uma.measure(trace(), 1, 3))
+
+    def test_lease_identity(self):
+        data = list(input_trace())
+        lease = 'UMA_LEASE\t3\tsampled_linear\t4\t8192\t256\t512'
+        binding = 'uma_input\t3\t8448\t512\tupload'
+        changed = [s.replace(lease, lease.replace('\t4\t', '\t5\t')) for s in data]
+        self.assertEqual(uma.measure(changed, 1, 3)['input_leases']['allocation_versions'], 2)
+        for bad in (data + [lease], data + [binding],
+                    data + ['UMA_CAPTURE\t3\tsampled_linear\t7\t8192\t512\t256\t0']):
+            with self.assertRaises(ValueError):
+                uma.measure(bad, 1, 3)
+        for old, new in [(binding, ''), (lease, ''), (binding, binding.replace('upload', 'cache')),
+                         (binding, binding.replace('512', '256')), (binding, binding.replace('8448', '8192')),
+                         (lease, lease.replace('8192', str(2**64 - 512))),
+                         (lease, lease.replace('sampled_linear', 'commands'))]:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                uma.measure([s.replace(old, new) for s in data], 1, 3)
+        aliases = [s.replace(lease, lease.replace('8192', '3840')).replace(
+            binding, binding.replace('8448', '4096')) for s in data]
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            uma.measure(aliases, 1, 3)
+
     def test_resident_chain(self):
         report = uma.measure(resident_trace(), 1, 3, allocations=True)
         targets = report['metal']['target/resident']

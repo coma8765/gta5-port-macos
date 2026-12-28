@@ -95,6 +95,14 @@ void gpu_leases() {
     auto lease = pin_gpu(*cpu, at, 2, true).value();
     check(lease.data() == lease.base + page - 1 && lease.size == 2 &&
           !pin_gpu(*cpu, base + gpu - 1, 2, false), "lease bounds");
+    auto input = pin_gpu(*cpu, at, 2, false).value();
+    bool consumed = false;
+    check(cpu->defer_gpu_writes(std::array{GpuWriteRange{at, 2}}, [&] {
+        check(input.data()[1] == 0, "input mutated before completion");
+        consumed = true;
+    }), "conservative input fence");
+    cpu->write(at + 1, std::array<uint8_t, 1>{9});
+    check(consumed && input.data()[1] == 9, "partial input mutation not ordered");
     auto alias = lease;
     ++alias.offset;
     check(!current_gpu(*cpu, alias, true), "lease offset mismatch");

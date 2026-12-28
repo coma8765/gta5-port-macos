@@ -1,3 +1,4 @@
+#include <cinttypes>
 #include "runtime/bounded.hpp"
 #include "runtime/uma_capture.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
@@ -361,9 +362,10 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
                         engine, direct_memory, capture, *frame, authority);
                 recording->sampled_backings = capture_linear_sampled_backings(
                     engine, direct_memory, capture, *frame, linear_upload,
-                    {authority.bottom, authority.top - authority.bottom});
+                    {authority.bottom, authority.top - authority.bottom}, recording->lease_linear_inputs);
             } else if (linear_upload) {
-                auto initial = capture_linear_upload(engine, direct_memory, capture, *frame, *linear_upload);
+                auto initial = capture_linear_upload(engine, direct_memory, capture, *frame, *linear_upload, {},
+                                                     recording->lease_linear_inputs);
                 if (initial) recording->sampled_backings.push_back(std::move(*initial));
             }
         } catch (const gpu::Error& error) {
@@ -374,8 +376,13 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             return status;
         }
         if (uma::tracing()) {
-            for (const auto& b : recording->sampled_backings)
-                uma::read(direct_memory, capture, "sampled_linear", b.resource.address, b.resource.bytes);
+            for (const auto& b : recording->sampled_backings) {
+                if (const auto& l = b.lease)
+                    std::fprintf(stderr, "UMA_LEASE\t%u\tsampled_linear\t%" PRIu64 "\t%" PRIu64
+                                 "\t%" PRIu64 "\t%" PRIu64 "\n", capture.sequence, l->generation,
+                                 l->address - l->offset, l->offset, l->size);
+                else uma::read(direct_memory, capture, "sampled_linear", b.resource.address, b.resource.bytes);
+            }
             for (const auto& b : recording->initial_attachments)
                 if (!b.resident) uma::read(direct_memory, capture, "attachment_tiled", b.surface.address, b.bytes);
         }
@@ -384,7 +391,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             !recording->sampled_backings.empty()) {
             std::vector<gpu::CapturedLinearImage> images;
             for (const auto& backing : recording->sampled_backings)
-                images.push_back({backing.descriptor, {backing.resource.address, backing.resource.bytes.size()}});
+                images.push_back({backing.descriptor, {backing.resource.address, backing.payload().size()}});
             auto first = capture_agc_first_draw_inputs(engine, direct_memory, capture, authority.top,
                 dynamic_agc_state, authority, full_frame_capture,
                 after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown,
@@ -560,7 +567,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 return snapshot_submission(engine.memory(), startup.origin, site->trap_pc, sequence, ranges);
             }();
             std::optional<DrawInputRecording> inputs;
-            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live) inputs.emplace();
+            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
+                inputs.emplace().lease_linear_inputs = limits.lease_linear_inputs;
             const auto dynamic_status = session.capture_register_resources(
                 staged, inputs ? &*inputs : nullptr, timing, limits.optimize_live_capture);
             if ((agc || dynamic_status.attempted) && !dynamic_status.verified) {

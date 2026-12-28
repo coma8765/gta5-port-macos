@@ -80,6 +80,7 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
 struct OrderedReplayBacking {
     std::array<Word, 8> descriptor;
     std::span<const uint8_t> bytes;
+    const cpu::GpuLease* lease{};
 };
 
 struct OrderedReplayAttachment {
