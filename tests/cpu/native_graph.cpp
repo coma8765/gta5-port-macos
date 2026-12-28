@@ -112,6 +112,50 @@ void compare(Runner run, const State& initial, Run cfg) {
     ++checks;
 }
 
+// Attempt the store against a read-only second page, then restore access
+// so the checked frontend can continue from the same instruction.
+Observation denied_store(native_reference::Memory& mem, uint64_t pc, unsigned length, bool vectors) {
+    using namespace native_reference;
+    Observation out;
+    auto* u = mem.u;
+    check(uc_reg_write(u,UC_X86_REG_RIP,&pc));
+    check(uc_mem_protect(u,data+4096,4096,UC_PROT_READ));
+    if (vectors) {
+        // The checked VEX path writes via the memory adapter. Its privileged
+        // uc_mem_write would otherwise bypass Unicorn's page permissions.
+        struct Protected : Memory {
+            Observation& out;
+            CopyResult write(uint64_t addr, std::span<const uint8_t> bytes) {
+                if (probe_write(addr,bytes.size()) != CopyResult::ok) return CopyResult::unmapped;
+                if (addr+bytes.size() <= data+4096) return Memory::write(addr,bytes);
+                out.address = addr;
+                out.width = bytes.size();
+                return CopyResult::protected_access;
+            }
+        } denied{mem,out};
+        const auto step = correct_vex(u,denied,pc,length);
+        require(!step.next && step.fault == out.address && step.detail &&
+                !std::strcmp(step.detail,"write_protected"),"checked vector store did not fault");
+    } else {
+        auto hook = +[](uc_engine*, uc_mem_type, uint64_t addr, int width, int64_t, void* context) {
+            auto& observed = *static_cast<Observation*>(context);
+            observed.address = addr;
+            observed.width = width;
+            return false;
+        };
+        uc_hook handle{};
+        check(uc_hook_add(u,&handle,UC_HOOK_MEM_WRITE_PROT,reinterpret_cast<void*>(hook),&out,1,0));
+        require(uc_emu_start(u,pc,0,0,1) == UC_ERR_WRITE_PROT,"checked integer store did not fault");
+        check(uc_hook_del(u,handle));
+    }
+    check(uc_mem_protect(u,data+4096,4096,UC_PROT_READ | UC_PROT_WRITE));
+    uint64_t fault_pc{};
+    check(uc_reg_read(u,UC_X86_REG_RIP,&fault_pc));
+    require(fault_pc == pc && out.width == (vectors ? 4 : 8),"invalid checked write fault");
+    out.refusal = Refusal::protected_write;
+    return out;
+}
+
 // Advance the checked frontend independently, then compare every cut
 // against both ordinary blocks and the profile-selected handoff.
 void transfer_cuts(bool vectors, bool taken) {
@@ -119,7 +163,10 @@ void transfer_cuts(bool vectors, bool taken) {
     auto start = seed(pair_slot + vectors);
     start.r[0] = 0xfedcba9876543210ull;
     start.flags = 0x602 | unsigned(vectors ? taken : !taken);
-    if (!vectors) start.r[7] = taken ? UINT64_MAX : 0x123456787fffffffull;
+    if (!vectors) {
+        start.r[7] = taken ? UINT64_MAX : 0x123456787fffffffull;
+        start.r[6] = data+4480;
+    }
     auto ref = start;
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
@@ -135,42 +182,7 @@ void transfer_cuts(bool vectors, bool taken) {
         check(uc_reg_write(u,UC_X86_REG_YMM0+x,lanes));
         check(uc_reg_write(u,regs[x],&ref.r[x]));
     }
-    auto verify = [&](Run cfg, const State& expected) {
-        for (Runner run : {ordinary,transfer}) {
-            auto result = start;
-            const auto stats = run(result,cfg);
-            if (!(result == expected)) {
-                std::fprintf(stderr,"transfer %d vectors %d taken %d cut %llu PC %llx/%llx\n",
-                             run == transfer,vectors,taken,expected.retired,result.pc,expected.pc);
-                throw std::runtime_error("transfer cut differs from checked execution");
-            }
-            if (run == transfer && expected.retired >= 5)
-                require(stats.blocks >= 2 && stats.steps >= 5,"inactive state transfer");
-            ++checks;
-        }
-    };
-    const auto steps = vectors ? 11u : 7u;
-    for (;;) {
-        verify({.budget=ref.retired},ref);
-        if (ref.retired == 3) {
-            auto cancelled = ref;
-            cancelled.cancel = 1;
-            verify({.cancel_at=1},cancelled);
-        }
-        if (ref.retired == 5) {
-            // Both arms of either fixture store first on the next block.
-            // A refusal charges the block and leaves the whole prefix intact.
-            auto fault = ref;
-            ++fault.blocks;
-            verify(vectors ? Run{.protect=true} : Run{.fence=start.r[6]},fault);
-        }
-        if (ref.retired == steps) break;
-        const auto offset = ref.pc - code - pair_slot*256;
-        require(offset < std::size(transfer_sites) && transfer_sites[offset],"unexpected reference PC");
-        const auto site = transfer_sites[offset];
-        ref.blocks += site >> 7;
-        require(mem.execute(ref.pc,site & 127,ref.pc),"checked transfer instruction refused");
-        ++ref.retired;
+    auto snapshot = [&] {
         check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.flags));
         check(uc_reg_read(u,UC_X86_REG_MXCSR,&ref.mxcsr));
         check(uc_mem_read(u,data,ref.page.data(),mem.size));
@@ -183,6 +195,47 @@ void transfer_cuts(bool vectors, bool taken) {
             std::memcpy(ref.lo[x],lanes,16);
             std::memcpy(ref.hi[x],lanes+2,16);
         }
+    };
+    const auto before_store = vectors ? 6u : 5u;
+    auto verify = [&](Run cfg, const State& expected, Observation exit = {}) {
+        exit.left = cfg.budget - expected.retired;
+        for (Runner run : {ordinary,transfer}) {
+            Observation observed;
+            cfg.observe = &observed;
+            auto result = start;
+            const auto stats = run(result,cfg);
+            if (!(result == expected) || observed != exit) {
+                std::fprintf(stderr,"transfer %d vectors %d taken %d cut %llu PC %llx/%llx\n",
+                             run == transfer,vectors,taken,expected.retired,result.pc,expected.pc);
+                throw std::runtime_error("transfer cut differs from checked execution");
+            }
+            if (run == transfer && expected.retired >= before_store)
+                require(stats.blocks >= 2 && stats.steps >= before_store,"inactive state transfer");
+            ++checks;
+        }
+    };
+    const auto steps = vectors ? 12u : 7u;
+    for (;;) {
+        verify({.budget=ref.retired},ref);
+        if (ref.retired == (vectors ? 4 : 3)) {
+            auto cancelled = ref;
+            cancelled.cancel = 1;
+            verify({.cancel_at=1},cancelled);
+        }
+        if (ref.retired == steps) break;
+        const auto offset = ref.pc - code - pair_slot*256;
+        require(offset < std::size(transfer_sites) && transfer_sites[offset],"unexpected reference PC");
+        const auto site = transfer_sites[offset];
+        ref.blocks += site >> 7;
+        if (ref.retired == before_store) {
+            const auto denied = denied_store(mem,ref.pc,site & 127,vectors);
+            snapshot();
+            verify({.protect=true},ref,denied);
+            if (!vectors) compare(transfer,start,{.fence=start.r[6]});
+        }
+        require(mem.execute(ref.pc,site & 127,ref.pc),"checked transfer instruction refused");
+        ++ref.retired;
+        snapshot();
     }
     check(uc_close(u));
     verify({},ref);

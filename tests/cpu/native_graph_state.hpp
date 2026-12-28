@@ -15,6 +15,13 @@ struct State {
     std::array<uint8_t,8192> page{};
     bool operator==(const State&) const = default;
 };
+enum class Refusal { none, protected_write, other };
+struct Observation {
+    uint64_t left{}, address{};
+    unsigned width{};
+    Refusal refusal{};
+    bool operator==(const Observation&) const = default;
+};
 struct Run {
     uint64_t budget{256}, stop{}, service{};
     unsigned cancel_at{};
@@ -22,6 +29,7 @@ struct Run {
     uint64_t fence{};
     unsigned extra_permissions{};
     uint64_t extra_value{};
+    Observation* observe{};
 };
 struct Stats {
     uint64_t regions, blocks, steps;
@@ -65,6 +73,10 @@ Stats RUN_GRAPH(State& s, Run cfg) {
         memory.fence_gpu_pages({&range,1});
     }
     cancel_after = cfg.cancel_at;
+    using M = arm_native::Machine;
+    M::denied_address = M::denied_width = 0;
+    M::exit_left = cfg.budget;
+    M::exit_refused = false;
     const auto before = dispatch.blocks;
     dispatch.trace_links = true;
     dispatch.links = {};
@@ -73,6 +85,11 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     s.retired = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,s.modified,s.flags,
                                  s.pc,cfg.budget,cfg.stop,cfg.service,s.cancel);
     s.blocks = dispatch.blocks - before;
+    if (cfg.observe) {
+        const bool denied = M::denied_width && memory.read_only_data(M::denied_address,M::denied_width);
+        *cfg.observe = {M::exit_left,M::denied_address,M::denied_width,
+                        !M::exit_refused ? Refusal::none : denied ? Refusal::protected_write : Refusal::other};
+    }
     std::memcpy(s.page.data(),host,s.page.size());
     if (cfg.fence) memory.release_gpu_pages();
     // This synthetic backing was never published to a second engine.

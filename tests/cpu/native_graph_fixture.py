@@ -178,9 +178,9 @@ PAIR = len(PROGRAMS)
 PROGRAMS.append([(0, '89f8 83c001 eb19'),
                  (32, '4889c2 721b 488916 eb36'), (64, '48895608 eb1a')])
 
-# AX and BL arrive dirty on different paths. The VEX move clears YMMH
-# while the checked SQRTSS path preserves all upper lanes.
-PROGRAMS.append([(0, '88d0 c57a1006 7218 6689d0 eb33'), (32, '88d3 eb1c'),
+# XMM8 stays pending across the disjoint XMM4 <- XMM0 copy. AX and BL
+# arrive dirty on different paths. SQRTSS preserves the upper lanes of XMM1.
+PROGRAMS.append([(0, '88d0 c57a1006 c5f810e0 7214 6689d0 eb2f'), (32, '88d3 eb1c'),
                  (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
 
 
@@ -233,12 +233,29 @@ def generate(folder):
     # Deterministic cancellation after the Nth admitted block, before the
     # following guard. Only the synthetic copies receive this test hook.
     source = (root / 'src/cpu/arm_native.cpp').read_text()
+    def instrument(hook, replacement):
+        nonlocal source
+        if source.count(hook) != 1:
+            raise ValueError(f'missing synthetic hook: {hook}')
+        source = source.replace(hook, replacement)
+
     hook = 'void record_entry([[maybe_unused]] uint64_t start) {'
-    if source.count(hook) != 1:
-        raise ValueError('missing block-entry hook')
-    source = source.replace(hook, hook + '''
+    instrument(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
+    # Capture the actual failed operand before recovery, independently
+    # of the PC and balance returned by Dispatcher::execute.
+    instrument('struct Machine {', '''struct Machine {
+    inline static uint64_t denied_address, exit_left;
+    inline static unsigned denied_width;
+    inline static bool exit_refused;''')
+    instrument('return windows.select(addr).access<Write>(memory, addr, size);', '''
+        auto* p = windows.select(addr).access<Write>(memory, addr, size);
+        if (Write && !p) { denied_address = addr; denied_width = size; }
+        return p;''')
+    instrument('blocks += m.blocks;', '''blocks += m.blocks;
+    Machine::exit_left = m.left;
+    Machine::exit_refused = m.refused;''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
                  'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset',
                  'accounted_frame_lazy_offset', 'accounted_frame_flow_offset', 'transfer'):
@@ -261,6 +278,9 @@ def generate(folder):
             if ('uint32_t(flag_a + flag_b) < flag_a' not in body or 'regs[0] = m.r[0];' in body or
                     'std::memcpy(regs,' in body or 'regs[2] = ' not in body):
                 raise ValueError('missing direct carry or integer transfer')
+            body = output.split(f'void graph{start+256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if 'm.copy_vec(4, 0);' not in body or ', 4, scalar)' not in body.split('m.copy_vec(4, 0);')[1]:
+                raise ValueError('missing scalar forwarding through vector copy')
         if ('frame_proof = proof +' in output) != ('frame' in name):
             raise ValueError('incorrect frame derivation mode')
         if output.count('uint64_t credit = m.left, visits = 0;') != (len(graphs) + transfer) * accounted:
