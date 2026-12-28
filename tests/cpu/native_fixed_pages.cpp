@@ -80,11 +80,15 @@ void run(Dispatcher& d, FexMemory& mem, unsigned done) {
 
 static void ordinary_reads() {
     unsetenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
-    unsetenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+    constexpr auto option = "PS5_EXPERIMENT_ARM_DIRECT_MEMORY";
+    setenv(option, "0", 1);
     Dispatcher control;
-    setenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY", "1", 1);
+    setenv(option, "invalid", 1);
+    Dispatcher invalid;
+    setenv(option, "1", 1);
+    Dispatcher enabled_owner;
+    unsetenv(option);
     Dispatcher candidate;
-    unsetenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
     FexMemory mem;
     setup(mem);
     auto run = [&](Dispatcher& owner, bool owned, bool enabled, unsigned done, uint64_t expected) {
@@ -99,6 +103,8 @@ static void ordinary_reads() {
     };
     mem.map(data, 2*page, 6)[8] = 23;
     run(control, true, false, 3, 23);
+    run(invalid, true, false, 3, 0x42);
+    run(enabled_owner, true, true, 3, 0x42);
     run(candidate, false, false, 3, 0x42);
     run(candidate, true, true, 3, 0x42);
     mem.protect(data, page, 4);

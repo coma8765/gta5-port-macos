@@ -2533,6 +2533,10 @@ void FexExecutor::frame(uint64_t sequence) {
     );
 }
 #ifdef PS5_ARM_NATIVE_HEADER
+bool FexExecutor::arm_direct_memory() const {
+    return impl->arm && impl->arm->direct_memory;
+}
+
 bool FexExecutor::prepare_arm_session(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     using Clock = std::chrono::steady_clock;
     if (!impl->primary_execution || limit == Clock::time_point::max()) return false;

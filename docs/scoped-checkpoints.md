@@ -67,6 +67,11 @@ receipt and incur its full control run even when the snapshot is compatible.
 
 ## State and compatibility
 
+Start a fresh session for the `services43-np-callbacks` epoch. Earlier scoped
+checkpoints are incompatible. Checkpoints preserve NP registrations and
+pending notifications. Saving during guest NP callback delivery stops with
+`checkpoint_pending_np_callback`. Choose a trigger outside the callback.
+
 The archive is local and versioned. Its first 32 bytes are a SHA-256 identity
 over the executable and loaded dependencies, their names and sizes, the
 schema, runtime ABI, service epoch, CPU backend, guest and host architecture,
