@@ -54,6 +54,7 @@ public:
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
+    bool prepare_arm_session(uint8_t&, std::chrono::steady_clock::time_point);
     bool read_pending_xmm(int reg, void* value);
     bool write_pending_xmm(int reg, const void* value);
 #endif
@@ -76,7 +77,7 @@ public:
     bool primary_execution() const;
     bool detailed_timing() const;
     bool enable_coverage(uint64_t sequence);
-    bool prepare(uint8_t&, std::chrono::steady_clock::time_point);
+    bool prepare(uint8_t&, std::chrono::steady_clock::time_point, uint64_t* startup_reads = nullptr);
     void begin();
     void end(uint64_t charged, bool budget);
 };

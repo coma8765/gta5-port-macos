@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include "native_session.hpp"
 #include "prt_detach.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "arm_capture_refresh.hpp"
@@ -2431,6 +2432,12 @@ public:
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
 
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    bool prepare_arm_session(Clock::time_point limit) {
+        return use_hosts && !began_execution() && executor->prepare_arm_session(cancelled, limit);
+    }
+#endif
+
 protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
     void enable_host_spans() {
@@ -3068,6 +3075,16 @@ bool arm_native_active(const Engine& engine) {
     if (const auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->arm_active();
 #else
     (void)engine;
+#endif
+    return false;
+}
+
+bool prepare_arm_session(Engine& engine, Clock::time_point limit) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->prepare_arm_session(limit);
+#else
+    (void)engine;
+    (void)limit;
 #endif
     return false;
 }

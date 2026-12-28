@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory() as directory:
     if not 32 + 8192 * 8 <= len(saved) <= 32 + 16384 * 8:
         raise RuntimeError("unbounded or incomplete profile")
     run("warm")
+    run("warm", PS5_EXPERIMENT_ARM_RUNTIME="1")
     run("rewrite")
     run("stale")
     run("reject", PS5_FEX_LINK_REGIONS="1")
