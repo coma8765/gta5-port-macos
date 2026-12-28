@@ -202,6 +202,8 @@ int main(int argc, char** argv) try {
         check(range.base == 1 && range.minimum == 1 && range.maximum == 3);
         ++visits;
         check(vs.shader.stage == ShaderStage::Vertex && ps.shader.stage == ShaderStage::Fragment);
+        check(vs.context.waveSize == (visits == 1 ? 64 : 32));
+        check(vs.target.subgroupSize == vs.context.waveSize && ps.target.subgroupSize == 32);
         check(vs.shader.codeAddress == 0x3100 && vs.shader.code.size() == 2 && vs.shader.code[0] == 0xbf800000);
         check(vs.graphics->linkedPrograms.data() == ps.graphics->linkedPrograms.data());
         check(vs.graphics->linkedPrograms.size() == 2 && vs.graphics->firstUserSgpr == 8);
@@ -217,6 +219,7 @@ int main(int argc, char** argv) try {
         check(ps.context.pixel->targetExportMapping[0] == 0xe4 && ps.target.fragmentBarycentricBuiltins);
     };
     indexed_request::with_requests(f.capture,pass,verify);
+    pass.cx[0x2d5] |= 0x400000;
     pass.cx[0x31c] = 0x10008024;
     indexed_request::with_requests(f.capture,pass,verify);
     check(visits == 2);

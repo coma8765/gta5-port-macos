@@ -106,7 +106,8 @@ def build_pair(args, snapshot, pair, identity):
             require(module["draw"] == vertex_draw, "indexed_pair_mismatch")
         metal, abi = spv.with_suffix(".metal"), spv.with_suffix(".abi.json")
         run(args.spirv_val, "--target-env", "vulkan1.1", spv)
-        run(args.translate_stage, spv, stage, metal, abi, "--inline-precise", "--scalar-regions")
+        mode = "indexed-vertex" if stage == "vertex" else stage
+        run(args.translate_stage, spv, mode, metal, abi, "--inline-precise", "--scalar-regions")
         require(sha(spv.read_bytes()) == module["spirv_sha256"], "indexed_spirv_changed")
         msl = artifact(metal).decode()
         reflection = stage_abi(json.loads(artifact(abi)), msl)

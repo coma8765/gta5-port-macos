@@ -405,6 +405,20 @@ register reducer must agree on every draw offset. Dispatches preserve their
 place in the plan and do not consume draw ordinals. This offline path supports
 independent non-mesh passes and does not execute queue effects.
 
+Rebuild both `first_draw` and `translate_stage` for indexed export. The vertex
+request uses the recorded guest wave width so a wave64 ballot keeps both words.
+For wave64 the pinned compiler also changes its synthetic launch registers.
+Before constant folding, the exporter checks that the incoming `s2` is dead
+and the incoming `s3` only supplies counts for full-width execution masks.
+It accepts a mask only when used to read the invocation's own bit or to
+intersect the matching word of a ballot. Any other live use fails export.
+After validation, `indexed_pack.py` selects `indexed-vertex` mode. It replaces
+a read of the invocation's own ballot bit with the original predicate in memory.
+A wave-wide skip can become a local branch only when the skipped region has
+no side effects and every inactive result equals its bypass value. Other lane
+reads, barriers and cross-lane operations fail translation. The original SPIR-V stays
+intact. The resulting `vertex_main` uses the regular raster ABI.
+
 To validate and export every pair into a fresh private directory, run
 
 ```sh

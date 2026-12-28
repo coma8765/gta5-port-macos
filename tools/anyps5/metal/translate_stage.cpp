@@ -1,4 +1,5 @@
 #include "scalar_product.hpp"
+#include "vertex_ballot.hpp"
 #include "precise_arithmetic.hpp"
 #include "spirv_msl.hpp"
 
@@ -93,15 +94,23 @@ std::string identifier(std::string name, const char* fallback) {
 }
 
 void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path, bool inline_precise, bool scalar_regions) {
-    const bool vertex = stage == "vertex";
+    const bool indexed = stage == "indexed-vertex";
+    const bool vertex = indexed || stage == "vertex";
     if (!vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
     const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
     const auto entry = vertex ? "vertex_main" : "fragment_main";
-    CompilerMSL compiler(read_words(source));
+    auto words = read_words(source);
+    if (indexed) bridge::lower_vertex_ballots(words);
+    CompilerMSL compiler(std::move(words));
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1 || entries[0].execution_model != model || entries[0].name != "main")
         throw std::runtime_error("unexpected_spirv_entry_point");
 
+    if (indexed) {
+        compiler.update_active_builtins();
+        if (compiler.has_active_builtin(spv::BuiltInSubgroupLocalInvocationId, spv::StorageClassInput))
+            throw std::runtime_error("unsupported_vertex_lane");
+    }
     const auto resources = compiler.get_shader_resources(compiler.get_active_interface_variables());
     if (!resources.sampled_images.empty() || !resources.storage_images.empty() ||
         !resources.subpass_inputs.empty() || !resources.atomic_counters.empty() ||
@@ -225,7 +234,7 @@ int main(int argc, char** argv) try {
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";
     const bool regions = inline_precise && argc == 7 && std::string_view(argv[6]) == "--scalar-regions";
     if (argc != 5 && !(argc == 6 && inline_precise) && !regions)
-        throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]]");
+        throw std::runtime_error("expected INPUT.spv vertex|indexed-vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]]");
     translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions);
     return 0;
 } catch (const std::exception& e) {
