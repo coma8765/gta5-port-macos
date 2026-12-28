@@ -66,6 +66,7 @@ public:
 };
 }
 
+#include "scoped_indexed_import_test.hpp"
 #include "scoped_ordered_indexed_test.hpp"
 
 int main() try {
@@ -609,6 +610,16 @@ int main() try {
             r.bytes.resize(data.size()*4);
             std::memcpy(r.bytes.data(), data.data(), r.bytes.size());
         };
+        // Two synthetic relocated programs and six 16-bit indices.
+        for (uint32_t stage : {1u,2u}) {
+            const auto address = base + 0x6000 + stage*0x200;
+            const auto code = address + 0x100;
+            add(address,{0x34333231,0x18,0,0,code,0,0,0,address+96,0,0,0,0,0,0,0,
+                112,16,0,0,0,0,stage<<16,2,stage==2 ? 0xc8u : 8u,code>>8,stage==2 ? 0xc9u : 9u,0});
+            add(code,{stage,0,0,0});
+        }
+        add(0x800000,{0x10000,0x20002,1});
+        add(base+0x5400,{0xc8,(base+0x6500)>>8,0xc9,0,8,(base+0x6300)>>8,9,0});
         constexpr uint32_t initial_cx = cx + 0x200;
         add(initial_cx, {0x8e,15,0x8f,15,0x1c5,4,0x318,(image+tile)>>8,0x390,0,
             0x31b,0,0x31c,0x10008024,0x31d,0,0x31e,0x180028,0x31f,0,0x398,0,
@@ -625,6 +636,7 @@ int main() try {
         };
         stream = {0xc0017a00,0x10000242,4, 0xc0017900,0x24a,0, 0xc0002f00,1,
                   0xc0012600,0x800000,0, 0xc0001300,6, 0xc0017a00,0x20000243,0x400,
+                  0xc0036300,base+0x5400,0,0x80000000,4,
                   0xc0017600,0xc,17, 0xc0039f00,initial_cx,0,0x80000000,17};
         const auto first = stream.size();
         stream.insert(stream.end(), {0xc0033500,3,0,3,0, 0xc0039f00,cx,0,0x80000000,5});

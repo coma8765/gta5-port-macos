@@ -4,6 +4,7 @@
 
 #include "compiled_artifact.hpp"
 #include "indexed_batch.hpp"
+#include "indexed_pair_metal.hpp"
 #include "host_timing.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
@@ -174,10 +175,11 @@ struct StageInput {
 
 StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv,
                  const char* json, NSString* reflection_hash = nil,
-                 std::optional<Word> guarded_storage_element = std::nullopt) {
+                 std::optional<Word> guarded_storage_element = std::nullopt,
+                 NSDictionary* indexed = nil, const IndexedPairRequest* request = nullptr) {
     const auto metadata = read(json);
     if (reflection_hash && ![digest(metadata) isEqual:reflection_hash])
-        fail("compiled_storage_proof_reflection_mismatch");
+        fail(indexed ? "indexed_pair_artifact_mismatch" : "compiled_storage_proof_reflection_mismatch");
     const auto code = read(spv);
     NSData* data = [NSData dataWithBytes:metadata.data() length:metadata.size()];
     const auto fields = object([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
@@ -192,8 +194,24 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     input.queue = word(draw[@"queue"]);
     input.sequence = word(draw[@"sequence"]);
     input.offset = word(draw[@"packet_word_offset"]);
-    input.first_vertex = word(draw[@"first_vertex"]);
-    input.vertex_count = word(draw[@"vertex_count"]);
+    if (indexed) {
+        if (expected == CompiledStage::fragment) {
+            const auto exports = object(fields[@"color_exports"]);
+            if (!request || word(exports[@"target_mask"]) != request->target_mask ||
+                word(exports[@"shader_mask"]) != request->shader_mask ||
+                word(exports[@"export_formats"]) != request->export_formats)
+                fail("indexed_pair_color_mismatch");
+        }
+        if (indexed.count != draw.count) fail("indexed_pair_draw_mismatch");
+        for (NSString* key in indexed)
+            if (integer(draw[key],UINT64_MAX) != [indexed[key] unsignedLongLongValue])
+                fail("indexed_pair_draw_mismatch");
+        input.first_vertex = word(draw[@"base_vertex"]);
+        input.vertex_count = word(draw[@"index_count"]);
+    } else {
+        input.first_vertex = word(draw[@"first_vertex"]);
+        input.vertex_count = word(draw[@"vertex_count"]);
+    }
     auto& module = input.module;
     module.stage = expected;
     module.guest_entry = integer(fields[@"guest_entry"], (Address{1} << 48) - 1);
@@ -2995,3 +3013,5 @@ std::vector<uint8_t> replay_indexed_batch(id<MTLCommandQueue> queue, const Index
     }
 }
 }
+
+#include "indexed_pair_import.inc"
