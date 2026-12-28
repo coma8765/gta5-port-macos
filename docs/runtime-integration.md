@@ -63,6 +63,20 @@ the [trusted local exporter](live-window.md). All six sessions use the same
 exporter. Each gets a fresh `shader-requests` path inside its private output
 directory, created by the renderer on first use. Keep these files local.
 
+To enable the [independent indexed compiler](../tools/anyps5/README.md#live-independent-indexed-draws),
+append all three flags to the matrix command with trusted absolute executable paths.
+
+```sh
+  --indexed-first-draw "$PS5_INDEXED_FIRST_DRAW" \
+  --indexed-spirv-val "$PS5_INDEXED_SPIRV_VAL" \
+  --indexed-translate-stage "$PS5_INDEXED_TRANSLATE_STAGE"
+```
+
+The shell expands the values above. The matrix strips inherited `PS5_*` and
+`DYLD_*` settings, so exporting variables alone leaves the compiler disabled.
+It checks and resolves the three paths before launch and uses the same paths
+for all six sessions. The build supplies Python and `indexed_pack.py`.
+
 Each flip argument is a comma-separated triple of increasing retired surface
 IDs. Supply independently reviewed P6 files named `menu.ppm`, `navigation.ppm`
 and `confirmation.ppm` in each private reference directory. Select a visible

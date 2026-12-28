@@ -1,6 +1,8 @@
 """Exercise the restart driver with generated reports and pixels."""
 import argparse
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,6 +10,11 @@ import unittest
 from unittest.mock import patch
 
 from session_matrix import check_menu_input, evidence, launch, main, references, session_seconds
+
+
+INDEXED_TOOLS = {"--indexed-first-draw": "PS5_INDEXED_FIRST_DRAW",
+                 "--indexed-spirv-val": "PS5_INDEXED_SPIRV_VAL",
+                 "--indexed-translate-stage": "PS5_INDEXED_TRANSLATE_STAGE"}
 
 
 def menu_events(down=10, down_release=10, cross=20, cross_release=29):
@@ -155,10 +162,40 @@ class MatrixTests(unittest.TestCase):
     def test_restart_with_exporter(self):
         self.check_restart(True)
 
+    def test_restart_with_indexed_tools(self):
+        for extended in (False, True):
+            with self.subTest(exporter=extended):
+                self.check_restart(extended, with_compiler=True)
+
     def test_long_probe(self):
         self.check_restart(False, 5400)
 
-    def check_restart(self, extended, seconds=1800):
+    def check_invalid_indexed_tools(self, args, build, tools):
+        def reject(values):
+            options = [item for name, value in values.items() for item in (name, str(value))]
+            with self.subTest(options=options), patch("session_matrix.subprocess.run") as run, \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as exc:
+                    main(args + options)
+                self.assertEqual(exc.exception.code, 2)
+                self.assertNotIn(build.name, err.getvalue())
+                run.assert_not_called()
+                self.assertFalse((build / "results").exists())
+
+        invalid = build / "not executable"
+        invalid.touch()
+        dangling = build / "dangling"
+        dangling.symlink_to(build / "missing")
+        for flag, path in tools.items():
+            reject({flag: path})
+            reject({k: v for k, v in tools.items() if k != flag})
+            for bad in ("", os.path.relpath(path), build / "missing", dangling, build, invalid):
+                reject({**tools, flag: bad})
+
+    @patch.dict(os.environ, {**dict.fromkeys(INDEXED_TOOLS.values(), "ambient"),
+                             "PS5_SCOPED_READBACK_DIR": "ambient", "PS5_OTHER": "ambient",
+                             "DYLD_INSERT_LIBRARIES": "ambient", "KEEP_ME": "kept"})
+    def check_restart(self, extended, seconds=1800, with_compiler=False):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
             cache = build / ".cpu-qualification"
@@ -181,6 +218,19 @@ class MatrixTests(unittest.TestCase):
                     self.assertFalse((build / "results").exists())
                 exporter.mkdir()
                 args.extend(["--shader-exporter", str(exporter)])
+            indexed_env = {}
+            if with_compiler:
+                tools = {}
+                for flag, key in INDEXED_TOOLS.items():
+                    executable = build / ("trusted " + key)
+                    executable.touch()
+                    executable.chmod(0o700)
+                    indexed_env[key] = str(executable.resolve())
+                    tools[flag] = build / key
+                    tools[flag].symlink_to(executable)
+                self.check_invalid_indexed_tools(args, build, tools)
+                for flag, path in tools.items():
+                    args.extend([flag, str(path)])
             requests = set()
             runs = []
 
@@ -189,6 +239,13 @@ class MatrixTests(unittest.TestCase):
                           feedback_dispatches=7, shared_feedback_draws=7)
 
             def run(command, *, env, stderr, **kwargs):
+                self.assertEqual(env["KEEP_ME"], "kept")
+                self.assertEqual({k: v for k, v in env.items() if k.startswith(("PS5_", "DYLD_"))},
+                                 dict(indexed_env, PS5_SCOPED_READBACK_DIR=str(Path(stderr.name).parent.resolve())))
+                if with_compiler and not runs:
+                    # Subsequent launches must reuse the resolved paths.
+                    for link in tools.values():
+                        link.unlink()
                 live, source, mode, option, targets = command[:5]
                 self.assertEqual((live, mode, option, targets),
                                  (build / "ps5_live", "--execute-session", "--menu-probe-flips", "10,20,30"))
@@ -222,7 +279,8 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(runs, ["animal", "pathless", "animal"] * 2)
             self.assertEqual(len(requests), 6 if extended else 0)
             expected = references(root)
-            options = dict(seconds=seconds, shader_exporter=exporter.resolve() if extended else None)
+            options = dict(seconds=seconds, shader_exporter=exporter.resolve() if extended else None,
+                           indexed_tools=tuple(indexed_env.values()) if with_compiler else None)
             # Completed shared feedback alone cannot satisfy the indexed test slot.
             with patch("session_matrix.subprocess.run", run), \
                     patch.dict(result, indexed_flips=0, shared_indexed_flips=0), \

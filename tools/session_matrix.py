@@ -27,6 +27,18 @@ def session_seconds(text):
     return int(text)
 
 
+def indexed_executable(text):
+    if not os.path.isabs(text) or not os.path.isfile(text):
+        raise argparse.ArgumentTypeError("expected an absolute path to a regular file")
+    try:
+        path = Path(text).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise argparse.ArgumentTypeError("cannot resolve indexed tool") from None
+    if not os.access(path, os.X_OK):
+        raise argparse.ArgumentTypeError("expected an executable file")
+    return str(path)
+
+
 def image(path):
     data = path.read_bytes()
     header = re.match(rb"P6\n([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\n255\n", data)
@@ -82,10 +94,14 @@ def check_menu_input(report, targets):
 
 
 def launch(live, library, source, targets, expected, directory, warm, *, required_flips,
-           shader_exporter=None, seconds=1800):
+           shader_exporter=None, seconds=1800, indexed_tools=None):
     directory.mkdir(mode=0o700)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
     env["PS5_SCOPED_READBACK_DIR"] = str(directory.resolve())
+    if indexed_tools is not None:
+        first_draw, spirv_val, translate_stage = indexed_tools
+        env.update(PS5_INDEXED_FIRST_DRAW=first_draw, PS5_INDEXED_SPIRV_VAL=spirv_val,
+                   PS5_INDEXED_TRANSLATE_STAGE=translate_stage)
     command = [live, source, "--execute-session", "--menu-probe-flips", ",".join(map(str, targets)),
                "--shader-library", library, "--validate-runtime", "--extended-mappings", "--scoped-seconds", str(seconds)]
     if shader_exporter is not None:
@@ -133,9 +149,18 @@ def main(argv=None):
     parser.add_argument("--session-seconds", type=session_seconds, default=1800,
                         help="wall-clock budget per menu probe in seconds (1..5400, default 1800)")
     parser.add_argument("--shader-exporter", type=Path, help="trusted local exporter for extended shader libraries")
+    compiler = parser.add_argument_group("indexed compiler",
+                                         "Supply all three trusted absolute executable paths or omit all three.")
+    for tool in ("first-draw", "spirv-val", "translate-stage"):
+        compiler.add_argument("--indexed-" + tool, type=indexed_executable, metavar="PATH")
     for key in ("animal-flips", "pathless-flips"):
         parser.add_argument("--" + key, required=True, type=flips)
     args = parser.parse_args(argv)
+    indexed_tools = args.indexed_first_draw, args.indexed_spirv_val, args.indexed_translate_stage
+    if not any(indexed_tools):
+        indexed_tools = None
+    elif not all(indexed_tools):
+        parser.error("supply --indexed-first-draw, --indexed-spirv-val and --indexed-translate-stage together")
     if args.shader_exporter is not None:
         check(args.shader_exporter.is_dir(), "expected a shader exporter directory")
         args.shader_exporter = args.shader_exporter.resolve(strict=True)
@@ -149,7 +174,8 @@ def main(argv=None):
     for number, guest in enumerate((first, second, first) * 2, 1):
         warm = number > 3
         counts = launch(args.build / "ps5_live", args.shader_library, *guest, args.output / str(number),
-                        warm, shader_exporter=args.shader_exporter, seconds=args.session_seconds,
+                        warm, seconds=args.session_seconds, shader_exporter=args.shader_exporter,
+                        indexed_tools=indexed_tools,
                         required_flips="shared_indexed_flips" if guest is second else "automatic_flips")
         # Only CPU qualification persists. Preserve each fresh result and reuse the third.
         if number < 3:
