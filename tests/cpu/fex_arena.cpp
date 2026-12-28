@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace ps5::cpu;
@@ -13,6 +14,89 @@ constexpr uint64_t page = 4096, span = 4 * page, high = 1ull << 40;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void rights() {
+    constexpr auto limit = 1ull << 31;
+    FexMemory m;
+    check(m.reserve_arena(), "rights reservation");
+    auto* data = m.map(0, 3 * span, 6);
+    auto* last = m.map(limit - span, span, 4);
+    if (getpagesize() != int(span)) {
+        check(!m.arena_access<false>(0, 1), "unsupported host granule");
+        return;
+    }
+    check(m.arena_access<true>(page - 1, 8) == data + page - 1 &&
+          m.arena_access<false>(limit - 8, 8) == last + span - 8 &&
+          !m.arena_access<true>(limit - 8, 8) &&
+          !m.arena_access<false>(limit - 7, 8) &&
+          !m.arena_access<true>(span - 1, 2) && !m.arena_access<false>(0, 0) &&
+          !m.arena_access<false>(0, UINT_MAX) && !m.arena_access<false>(limit, 1) &&
+          !m.arena_access<false>(UINT64_MAX, 2), "arena width or domain");
+    m.protect(page, page, 4);
+    check(!m.arena_access<false>(0, 1) && !m.arena_access<true>(page, 1) &&
+          m.lookup(0, 1, 6) == data && m.arena_access<true>(span, 1) == data + span,
+          "mixed rights spread to neighboring page");
+    m.protect(page, page, FexMemory::gpu_only);
+    check(!m.arena_access<false>(page, 1), "GPU-only admission");
+    m.protect(page, page, 6);
+    check(m.arena_access<true>(0, 1) == data, "uniform rights not restored");
+
+    const std::array watch{GpuWriteRange{span - 1, 2}};
+    m.watch_gpu_reads(watch);
+    const std::array ticket{GpuWriteRange{span + 8, 8, 7}};
+    m.fence_gpu_pages(ticket);
+    check(!m.arena_access<false>(0, 8) && !m.arena_access<true>(span, 8),
+          "crossing watch admitted");
+    m.watch_gpu_reads({});
+    // The owner hands dispatch to a worker only after publishing fences.
+    // The pending result can change while unrelated dispatch proceeds.
+    std::thread worker([&] {
+        check(!m.arena_access<false>(span + 8, 8) && !m.arena_access<true>(span, 1) &&
+              m.arena_access<true>(0, 1) == data, "stale worker grant");
+        *m.arena_access<true>(2 * span, 1) = 29;
+    });
+    data[span + 8] = 41;
+    worker.join();
+    m.release_gpu_pages();
+    check(*m.arena_access<false>(span + 8, 1) == 41 && data[2 * span] == 29,
+          "missing retired result");
+
+    m.watch_gpu_reads(watch);
+    m.fence_gpu_pages(ticket);
+    m.release_gpu_pages();
+    m.protect(span, span, 4);
+    check(!m.arena_access<false>(span, 1), "watch lost during release or protect");
+    m.watch_gpu_reads({});
+    check(m.arena_access<false>(span, 1) == data + span && !m.arena_access<true>(span, 1),
+          "release widened rights");
+    m.unmap_data(page, page, [] {});
+    check(!m.arena_access<false>(0, 1) && !m.arena_access<false>(page, 1), "hole admitted");
+    m.map(page, page, 6);
+    m.protect(0, span, 6);
+    check(!m.arena_access<false>(0, 1) && m.arena_access<false>(span, 1) == data + span,
+          "split backing treated as one object");
+    m.discard_unpublished(limit - span, span);
+    check(!m.arena_access<false>(limit - 1, 1), "stale rollback grant");
+}
+
+void lease_handoff() {
+    FexMemory m;
+    check(m.reserve_arena(), "lease reservation");
+    for (unsigned i = 0; i < 32; ++i) {
+        auto* original = m.map(0, span, 6);
+        *original = 13;
+        auto lease = m.shared_span(0, span, true).value();
+        m.unmap_data(0, span, [] {});
+        // Only the lease destructor races the owner. Either ordering may
+        // select a different backing, but only the new bytes can be seen.
+        std::thread retire([pin = std::move(lease.owner)]() mutable { pin.reset(); });
+        auto* current = m.map(0, span, 6);
+        retire.join();
+        auto* granted = m.arena_access<true>(0, 1);
+        check(!*current && (!granted || granted == current), "remap followed stale lease");
+        m.unmap_data(0, span, [] {});
+    }
 }
 
 void activation_failure() {
@@ -25,7 +109,7 @@ void activation_failure() {
     check(mach_vm_protect(mach_task_self(), reinterpret_cast<mach_vm_address_t>(slot),
                           span, true, VM_PROT_NONE) == KERN_SUCCESS, "cannot limit slot");
     auto* fallback = memory.map(0, span, 6);
-    check(fallback != slot && memory.arena_activity.failures == 1 &&
+    check(fallback != slot && !memory.arena_access<true>(0, 1) && memory.arena_activity.failures == 1 &&
           memory.lookup(0, span, 6) == fallback, "failed activation exposed reservation");
     bool refused = false;
     try {
@@ -73,6 +157,7 @@ void shared_backing() {
         memory.unmap_data(0, span, [] {});
         auto* replacement = memory.map(0, span, 6);
         check(replacement != pinned && !*replacement && *lease.data() == 83 &&
+              !memory.arena_access<false>(0, 1) &&
               !memory.current_span(lease, true) && stats.failures == 1 &&
               window.access<true>(memory, 0, 1) == replacement, "lease reused before retirement");
         lease = {};
@@ -134,6 +219,8 @@ void exercise(FexMemory& memory, uint64_t base, uint8_t* backing) {
 }
 
 int main() {
+    rights();
+    lease_handoff();
     activation_failure();
     shared_backing();
     FexMemory memory;

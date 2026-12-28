@@ -1803,9 +1803,6 @@ struct FexExecutor::Impl {
             const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
             prepare_native = runtime && std::string_view(runtime) == "1";
             if (prepare_native || arm->has_warm_sites()) checked_plan.pending = true;
-            const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
-            if (prepare_native && direct && std::string_view(direct) == "1")
-                memory.reserve_arena();
 #endif
 #else
             throw std::invalid_argument("arm_native_header_unavailable");
