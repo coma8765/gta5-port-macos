@@ -392,6 +392,41 @@ Alternate roots start with concrete flags even when a backedge can bring a
 deferred value to the same block. The synthetic graph tests cover both
 the original and extended policies with and without edge accounting.
 
+### State transfer across verified edges
+
+Add `--graph-state-transfer` to `--graph-trace PATH --graph-offsets` for
+an experimental private header. This includes flag flow. The default
+generator and public entry signatures stay unchanged. For a matched
+comparison, use identical profile, trace, startup, fixed page and accounting
+settings. Omit only the transfer switch from the control. In a runtime
+build with the shared preset, use `PS5_EXPERIMENT_ARM_RUNTIME=1` in both
+arms. The compiler switch adds no environment variables.
+
+The generator propagates uses backward through verified successors.
+Each entry also needs every register that a predecessor may have changed,
+even if the next instruction overwrites it. A missing predecessor value
+comes from the backing bank on that edge. The recovery mask includes only
+possible earlier writes and the completed prefix of this block. Budget
+cuts, failed checks and cancellation publish the exact preceding state.
+The generated code never drops a guest memory operation or predicts a
+return without reading the return slot.
+
+A conditional branch can read a deferred calculation when all incoming
+paths supply the same operation and width. For example, an unsigned carry
+branch after a 32-bit addition compares the wrapped result with the first
+masked operand. External entrances and conflicting flag recipes require
+concrete flags at the branch. A pending scalar VEX load can cross a
+disjoint XMM register copy. A helper that may observe those lanes first
+receives the complete value, including the cleared upper half.
+
+The same analysis can specialize up to 16 disjoint ordinary edges outside
+the selected graphs. Each pair has one additional entry, at most 12 guest
+instructions, six GPRs and one checked access. Both ordinary entries remain
+available for fallback. Inspect optimized code for bank traffic, helper
+calls and spills. Exclude an unprofitable pair from a training plan before
+drawing timing conclusions. Use `cpu.native_graph`, `cpu.native_moves` and
+`cpu.native_integer` for the synthetic cut and recovery checks.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing

@@ -172,6 +172,18 @@ PROGRAMS.append([(0, '85c9 741c 29d0 eb38'), (32, '31c0 eb1c'),
                  (64, '488b2e eb1b'), (96, '8945f8 01d0 eb19')])
 
 
+# Leave this producer/consumer outside the selected graphs. Only its
+# profiled edge can pass zero-extended EAX and ADD's carry directly to B.
+PAIR = len(PROGRAMS)
+PROGRAMS.append([(0, '89f8 83c001 eb19'),
+                 (32, '4889c2 721b 488916 eb36'), (64, '48895608 eb1a')])
+
+# AX and BL arrive dirty on different paths. The VEX move clears YMMH
+# while the checked SQRTSS path preserves all upper lanes.
+PROGRAMS.append([(0, '88d0 c57a1006 7218 6689d0 eb33'), (32, '88d3 eb1c'),
+                 (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
+
+
 def program():
     image = bytearray([0xcc] * 8192)
     rows = []
@@ -187,6 +199,8 @@ def program():
         raise ValueError('unlowered graph test instruction')
     graphs = []
     for j in range(len(PROGRAMS)):
+        if j == PAIR:
+            continue
         start = BASE + 256*j
         pcs = [pc for pc in blocks if start <= pc < start+256]
         nodes = []
@@ -227,19 +241,29 @@ def generate(folder):
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
                  'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset',
-                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset'):
+                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset', 'transfer'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
-        flow = 'flow' in name
+        transfer = name == 'transfer'
+        flow = 'flow' in name or transfer
         granted = name.endswith('granted')
-        accounted = name.startswith('accounted')
+        accounted = name.startswith('accounted') or transfer
         header = f'native_graph_{name}.hpp'
+        offsets = {} if name.endswith('offset') else None
+        if transfer:
+            start = BASE + PAIR*256
+            offsets = {(start, start+32): 10000}
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
-                                    offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
+                                    offsets=offsets, lazy_flags=lazy, state_transfer=transfer,
                                     edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name))
+        if transfer:
+            body = output.split(f'void graph{start}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if ('uint32_t(flag_a + flag_b) < flag_a' not in body or 'regs[0] = m.r[0];' in body or
+                    'std::memcpy(regs,' in body or 'regs[2] = ' not in body):
+                raise ValueError('missing direct carry or integer transfer')
         if ('frame_proof = proof +' in output) != ('frame' in name):
             raise ValueError('incorrect frame derivation mode')
-        if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
+        if output.count('uint64_t credit = m.left, visits = 0;') != (len(graphs) + transfer) * accounted:
             raise ValueError('incorrect accounting mode in graph fixture')
         if accounted and ('--left;' in output or 'credit -=' not in output or 'visits +=' not in output):
             raise ValueError('missing edge adjustments')
@@ -265,7 +289,7 @@ def generate(folder):
         if granted != ('entry4 =' in output):
             raise ValueError('incorrect stack grant policy in graph fixture')
         marker = 'm.publish_scalar(8, scalar)'
-        if name.endswith('offset'):
+        if offsets is not None:
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')
@@ -285,7 +309,17 @@ def generate(folder):
             f'#define PS5_ARM_NATIVE_HEADER "{header}"\nstatic unsigned cancel_after;\n'
             + source + '\n#include "native_graph_state.hpp"\n')
     payload = ','.join(map(str, image))
-    (folder / 'native_graph_image.hpp').write_text('constexpr uint8_t image[] = {'+payload+'};\n')
+    # Single-step the same bytes with the checked decoder. The table
+    # identifies instruction widths and block starts, never successors.
+    sizes = [0]*512
+    for pc, seq in blocks.items():
+        if pc >= BASE + PAIR*256:
+            for i, *_ in seq:
+                sizes[i.address-BASE-PAIR*256] = i.size | (128 if i.address == pc else 0)
+    (folder / 'native_graph_image.hpp').write_text(
+        'constexpr uint8_t image[] = {'+payload+'};\n'
+        f'constexpr unsigned pair_slot = {PAIR};\n'
+        'constexpr uint8_t transfer_sites[] = {' + ','.join(map(str, sizes)) + '};\n')
 
 
 if __name__ == '__main__':

@@ -37,7 +37,7 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False):
+         state_transfer=False, edge_accounting=False, flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     nodes = graph.nodes
@@ -84,7 +84,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                         if v in frame.ranges and (u, v) not in frame.carry and (u, v) not in derived:
                             frame_misses.add(v)
             import graph_scalar
-            scalar = graph_scalar.plan(graph, blocks, offsets)
+            scalar = graph_scalar.plan(graph, blocks, offsets, transfer=state_transfer)
     for key, expr in probes:
         yield f'  const auto entry{key[-1]} = m.r[{key[-1]}];'
         yield f'  auto* const {key} = admit ? {expr} : nullptr;'
@@ -94,14 +94,18 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
         yield f'    if (m.pc == {literal(pc)}) {{ {ordinary(pc)} }}'
     yield '    return;'
     yield '  }'
-    # Every ingress initializes the same local bank. A join can see
-    # different dirty registers on each predecessor, including back edges.
-    yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
+    bank = None
+    if state_transfer:
+        import graph_state
+        bank = graph_state.Bank(graph, blocks, ranges, frame)
+        yield '  [[maybe_unused]] uint64_t regs[16];'
+    else:
+        yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
     plan_flags = flow = None
-    if flag_flow:
+    if state_transfer or flag_flow:
         import graph_flag_flow
-        plan_flags = flow = graph_flag_flow.Flow(graph, blocks)
+        plan_flags = flow = graph_flag_flow.Flow(graph, blocks, transfer=state_transfer)
         if flow.writers:
             yield from flow.declarations()
     elif lazy_flags:
@@ -124,8 +128,14 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
     else:
         yield '  uint64_t left = m.left, count = 0;'
         args = ''
+    if bank:
+        args += ', [[maybe_unused]] uint16_t dirty'
     yield f'  auto save = [&](uint64_t pc{args}, bool fault=false) __attribute__((always_inline)) {{'
-    yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
+    if bank:
+        yield from bank.publish()
+        yield '    m.flags = flags;'
+    else:
+        yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
     yield '    m.modified |= loaded;'
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
@@ -196,9 +206,12 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                     adjust += f'visits += {increment}; '
                 stmt = '{ ' + adjust + stmt + ' }'
         if scalar and v in scalar.incoming:
-            assert pending
+            if not pending:
+                raise ValueError('missing graph scalar on incoming edge')
         else:
             stmt = finish(stmt)
+        if bank:
+            stmt = bank.edge(u, v, stmt)
         return plan_flags.edge(u, v, stmt) if plan_flags else stmt
 
     for k in graph.roots:
@@ -217,6 +230,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             args = target
             if distances:
                 args += f', credit - {steps + (done or 0)}, visits + {depth + (done is not None)}'
+            if bank:
+                args += f', {bank.mask(k, done or 0)}'
             if fault:
                 args += ', true'
             return f'save({args});'
@@ -291,12 +306,14 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
             access = None
             if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):
                 access = graph_scalar.move(i, body)
-                if access is None and pending:
+                if access is None and pending and graph_scalar.barrier(i, body, state_transfer) & (1 << scalar.reg):
                     yield '    ' + publish()
                     pending = False
                     fault = refusal
+            operand = operands.get(j)
             if access and access.reg == scalar.reg and (access.load or pending):
-                addr = operands.get(j, access.address)
+                addr = operand or access.address
+                operand = None  # Forwarding replaces the entire recognized move.
                 if access.load:
                     # Failed reads leave the old scalar and dirty bits intact.
                     body = [f'if (!m.read({addr}, {access.width}, scalar)) return;',
@@ -304,8 +321,11 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, lazy_fl
                     pending = True
                 else:
                     body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
-            elif j in operands:
-                body, _, _ = lower(i, operands[j])
+            elif operand is not None:
+                body, _, _ = lower(i, operand)
+            if bank:
+                guard = guards[j][1] if j in guards else ''
+                graph_state.check_binding(i, seq[j][1], body, guard, operand)
             if flow:
                 flow.check(k, j, i, body, cc)
                 defer = (k, j) in flow.writers

@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import graph_scalar
+import graph_state
 import graph_flag_flow
 import native_graph
 import native_graph_emit
@@ -156,6 +157,105 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(graph.nodes[0].kind, 'branch')
         self.assertEqual(graph.nodes[-1].kind, 'indirect')
         self.assertEqual(graph.nodes[-1].successors, ())
+
+    def test_ordinary_pair(self):
+        # MOV and ADD feed both the zero-extended RAX and the carry branch.
+        blocks, spans = inventory([(0, '89f8 83c001 eb19'), (32, '4889c2 721b')])
+        edge = BASE, BASE+32
+        self.assertEqual(native_graph.pairs(blocks, {edge: 1}, [], {}), [])
+        pair, = native_graph.pairs(blocks, {edge: 2}, [], {})
+        self.assertEqual(pair, native_graph.Graph((0,), (
+            native_graph.Block(BASE, 3, 7, 'direct', (1,)),
+            native_graph.Block(BASE+32, 2, 5, 'branch', ()))))
+        native_graph.validate(pair, blocks, spans, [pc for pc, _ in spans], {})
+        self.assertEqual(native_graph.pairs(blocks, {edge: 9}, [pair], {}), [])
+
+    def test_transfer_live_and_recovery_masks(self):
+        # B overwrites EAX. A's result remains observable at B's guard.
+        # BL needs its old high bytes, ECX does not.
+        blocks, spans = inventory([(0, '89f8 eb00 89f0 88d3 89c1')])
+        graph, = choose(blocks, spans, [0, 4, None]*3)
+        bank = graph_state.Bank(replace(graph, roots=(0,)), blocks, {}, None)
+        self.assertEqual(bank.live[1], (1 << 6) | (1 << 2) | (1 << 3))
+        self.assertEqual(bank.live[0], bank.live[1] | (1 << 7))
+        self.assertEqual(bank.mask(0, 0), 0)
+        self.assertEqual(bank.mask(1, 0), 1)
+        self.assertEqual(bank.mask(1, 2), 9)
+        self.assertEqual(bank.mask(1, 3), 11)
+        self.assertEqual(bank.edge(0, 1, 'go'), 'go')
+        self.assertIn('regs[0] = m.r[0];', bank.edge(None, 1, 'go'))
+
+    def test_transfer_binding(self):
+        blocks, spans = inventory([(0, '8b0424 eb00 89c1')])
+        graph, = choose(blocks, spans, [0, 5, None]*3)
+
+        def stale(i, operand=None):
+            body, out, cc = arm.lower(i, operand)
+            if operand:
+                body.append('opaque(m);')
+            return body, out, cc
+
+        def guard(seq, resume):
+            guards, operands = arm.bind(seq, resume)
+            if guards:
+                guards[0] = 'window0', 'm.ram<false>(regs[15], 4)'
+            return guards, operands
+
+        for bind, lower in ((arm.bind, stale), (guard, arm.lower)):
+            with self.assertRaisesRegex(ValueError, 'changed graph register'):
+                list(native_graph_emit.emit(graph, blocks, bind, lower, arm.fuse, state_transfer=True))
+        with self.assertRaisesRegex(ValueError, 'requires graph offsets'):
+            list(arm.emit(blocks, spans, set(), graphs=[graph], state_transfer=True))
+
+    def test_transfer_vector_lanes(self):
+        blocks, spans = inventory([(0, 'c57a1006 eb00 c5f828c1 c57a1107 c5f251cb')])
+        graph, = choose(blocks, spans, [0, 6, None]*3)
+        graph = replace(graph, roots=(0,))
+        # A disjoint XMM copy can run while XMM8 is pending.
+        self.assertIsNone(graph_scalar.plan(graph, blocks, {}).reg)
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}, transfer=True).reg, 8)
+        copy, store, legacy = blocks[BASE+6]
+        lanes = graph_scalar.lanes
+        self.assertEqual(graph_state.effects(*copy), (lanes(1, 4), lanes(0)))
+        self.assertEqual(graph_state.effects(*store)[0], lanes(8, 1) | (1 << 7))
+        self.assertEqual(graph_state.effects(*legacy)[1], lanes(1, 1))
+        self.assertEqual(graph_state.effects(*blocks[BASE][0])[1], lanes(8))
+
+    def test_pair_call_checks(self):
+        blocks, _ = inventory([(0, '89f8 e805000000 89c3'), (12, '89c2')])
+        # The continuation and a missing block are never CALL edges.
+        weights = {(BASE, BASE+7): 99, (BASE, BASE+40): 98, (BASE, BASE+12): 2}
+        pair, = native_graph.pairs(blocks, weights, [], {})
+        self.assertEqual([node.pc for node in pair.nodes], [BASE, BASE+12])
+        self.assertEqual(pair.nodes[0].kind, 'call')
+        predicted = {BASE+20: set(range(BASE+7, BASE+12))}
+        self.assertEqual(native_graph.pairs(blocks, weights, [], predicted), [])
+
+    def test_pair_declines(self):
+        for raw in (
+                '89f8 eb00 89d0',                 # RAX overwritten before use
+                '89f8 eb00 89c2 c3',              # RET
+                '89f8 eb00 89c2 ffe0',            # indirect
+                '89f8 eb00 f7f1',                 # division helper
+                '8b07 eb00 8906',                 # multiple checked accesses
+                '89f8 89f3 89d1 4589c8 eb00 89c1',  # eight registers
+                '89f8 eb00 ' + '90 '*10 + '89c2'):  # too many steps
+            with self.subTest(raw=raw):
+                blocks, _ = inventory([(0, raw)])
+                a, b = blocks
+                self.assertEqual(native_graph.pairs(blocks, {(a, b): 20}, [], {}), [])
+
+    def test_pair_bound_and_order(self):
+        # Each triad has two profitable edges sharing the middle block.
+        blocks, _ = inventory([(k*32, '89f8 eb00 89c2 eb00 89d1') for k in range(20)])
+        weights = {}
+        for k in range(20):
+            pc = BASE+k*32
+            weights[pc, pc+4] = 2*k+2
+            weights[pc+4, pc+8] = 2*k+3
+        selected = native_graph.pairs(blocks, weights, [], {})
+        self.assertEqual([g.nodes[0].pc for g in selected], [BASE+k*32+4 for k in range(19, 3, -1)])
+        self.assertEqual(selected, native_graph.pairs(blocks, dict(reversed(weights.items())), [], {}))
 
     def test_lazy_branches(self):
         # Only fallthrough stays in the graph. The taken edge leaves

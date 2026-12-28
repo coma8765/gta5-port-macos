@@ -15,6 +15,11 @@ MAX_NODES = 64
 MAX_GRAPHS = 768 // MAX_NODES
 MAX_ROOTS = 8
 MAX_RETURNS = 4
+MAX_PAIRS = 16
+
+# Bound duplicate code to simple integer operations and one checked access.
+PAIR_OPS = frozenset('mov movabs movsx movsxd movzx lea nop inc dec add sub cmp test '
+                     'and or xor jmp call'.split()).union(COND)
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,45 @@ def select(blocks, spans, words, continuations, *, weights=None):
                       for u in labels)
         graphs.append(Graph(tuple(sorted(labels[u] for u in roots)), nodes))
     return graphs
+
+
+def pairs(blocks, weights, graphs, continuations):
+    """Specialize hot ordinary edges, retaining a single public entry per pair."""
+    from graph_state import block_effects
+
+    used = {node.pc for graph in graphs for node in graph.nodes}
+    predicted = {pc for targets in continuations.values() if len(targets) > MAX_RETURNS
+                 for pc in targets}
+    result = []
+    for (u, v), count in sorted(weights.items(), key=lambda item: (-item[1], item[0])):
+        if count < 2 or len(result) == MAX_PAIRS:
+            break
+        if u == v or u in used or v in used or u not in blocks or v not in blocks:
+            continue
+        a, b = blocks[u], blocks[v]
+        if len(a) + len(b) > 12:
+            continue
+        kind, permitted = _edges(a, continuations)
+        end, _ = _edges(b, continuations)
+        # CALL may only enter its actual callee. A callee ending in RET
+        # or CALL belongs to the existing native_frame specialization.
+        if kind not in ('direct', 'call') or v not in permitted or end not in ('direct', 'branch'):
+            continue
+        if kind == 'call' and a[-1][2][1] in predicted:
+            continue
+        if any(i.mnemonic not in PAIR_OPS for i, *_ in a + b):
+            continue
+        if sum('return;' in line for _, body, *_ in a + b for line in body) > 1:
+            continue
+        reads, writes = block_effects(a)
+        needs, changes = block_effects(b)
+        if not writes & needs or ((reads | writes | needs | changes) & 0xffff).bit_count() > 6:
+            continue
+        result.append(Graph((0,), (
+            Block(u, len(a), sum(i.size for i, *_ in a), kind, (1,)),
+            Block(v, len(b), sum(i.size for i, *_ in b), end, ()))))
+        used.update((u, v))
+    return result
 
 
 def validate(graph, blocks, spans, starts, continuations):

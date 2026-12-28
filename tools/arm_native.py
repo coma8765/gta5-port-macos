@@ -224,7 +224,7 @@ def verified_ret(slot, options, refusal, remaining):
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False):
+         state_transfer=False, flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     # Plan the exact public entries once. A single observed interior PC
@@ -282,6 +282,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
                 raise ValueError('unvalidated region entry')
         yield from native_region.emit(path, blocks, bind, lower, fuse)
     graphs = tuple(graphs)
+    if state_transfer:
+        import native_graph
+        if offsets is None or regions:
+            raise ValueError('state transfer requires graph offsets without regions')
+        graphs += tuple(native_graph.pairs(blocks, offsets, graphs, shortcuts))
     graph_roots = set()
     for graph in graphs:
         import native_graph
@@ -293,6 +298,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
+                                          state_transfer=state_transfer,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
                                           flag_flow=flag_flow, frame_offsets=frame_offsets)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
@@ -418,6 +424,8 @@ def main():
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
     cli.add_argument('--graph-frame-offsets', action='store_true',
                      help='experimentally carry checked RBP ranges (requires --graph-offsets)')
+    cli.add_argument('--graph-state-transfer', action='store_true',
+                     help='carry live registers and flags across verified edges and hot pairs (requires --graph-offsets)')
     cli.add_argument('--graph-lazy-flags', action='store_true',
                      help='defer integer flags across graph edges to a full overwrite')
     cli.add_argument('--graph-flag-flow', action='store_true',
@@ -442,6 +450,8 @@ def main():
         cli.error('--include-startup requires --profile and --warm-sites')
     if args.startup_text and not args.include_startup:
         cli.error('--startup-text requires --include-startup')
+    if args.graph_state_transfer and not args.graph_offsets:
+        cli.error('--graph-state-transfer requires --graph-offsets')
     if args.graph_lazy_flags and not args.graph_trace:
         cli.error('--graph-lazy-flags requires --graph-trace')
     if args.graph_flag_flow and not args.graph_trace:
@@ -536,6 +546,7 @@ def main():
     with args.output.open('x') as f:
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
+                         state_transfer=args.graph_state_transfer,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):
             print(line, file=f)

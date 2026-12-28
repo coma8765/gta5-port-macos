@@ -1,4 +1,6 @@
 #include "native_graph_state.hpp"
+#include "native_graph_image.hpp"
+#include "native_reference.hpp"
 #include <bit>
 #include <cstdio>
 
@@ -110,12 +112,91 @@ void compare(Runner run, const State& initial, Run cfg) {
     ++checks;
 }
 
+// Advance the checked frontend independently, then compare every cut
+// against both ordinary blocks and the profile-selected handoff.
+void transfer_cuts(bool vectors, bool taken) {
+    using namespace native_reference;
+    auto start = seed(pair_slot + vectors);
+    start.r[0] = 0xfedcba9876543210ull;
+    start.flags = 0x602 | unsigned(vectors ? taken : !taken);
+    if (!vectors) start.r[7] = taken ? UINT64_MAX : 0x123456787fffffffull;
+    auto ref = start;
+    uc_engine* u{};
+    check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
+    check(uc_mem_map(u,code,sizeof(image),UC_PROT_READ | UC_PROT_EXEC));
+    check(uc_mem_write(u,code,image,sizeof(image)));
+    Memory mem{u,data,ref.page.size()};
+    check(uc_mem_map(u,data,mem.size,UC_PROT_READ | UC_PROT_WRITE));
+    check(uc_mem_write(u,data,ref.page.data(),mem.size));
+    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&ref.flags));
+    check(uc_reg_write(u,UC_X86_REG_MXCSR,&ref.mxcsr));
+    for (unsigned x = 0; x < 16; ++x) {
+        uint64_t lanes[]{ref.lo[x][0],ref.lo[x][1],ref.hi[x][0],ref.hi[x][1]};
+        check(uc_reg_write(u,UC_X86_REG_YMM0+x,lanes));
+        check(uc_reg_write(u,regs[x],&ref.r[x]));
+    }
+    auto verify = [&](Run cfg, const State& expected) {
+        for (Runner run : {ordinary,transfer}) {
+            auto result = start;
+            const auto stats = run(result,cfg);
+            if (!(result == expected)) {
+                std::fprintf(stderr,"transfer %d vectors %d taken %d cut %llu PC %llx/%llx\n",
+                             run == transfer,vectors,taken,expected.retired,result.pc,expected.pc);
+                throw std::runtime_error("transfer cut differs from checked execution");
+            }
+            if (run == transfer && expected.retired >= 5)
+                require(stats.blocks >= 2 && stats.steps >= 5,"inactive state transfer");
+            ++checks;
+        }
+    };
+    const auto steps = vectors ? 11u : 7u;
+    for (;;) {
+        verify({.budget=ref.retired},ref);
+        if (ref.retired == 3) {
+            auto cancelled = ref;
+            cancelled.cancel = 1;
+            verify({.cancel_at=1},cancelled);
+        }
+        if (ref.retired == 5) {
+            // Both arms of either fixture store first on the next block.
+            // A refusal charges the block and leaves the whole prefix intact.
+            auto fault = ref;
+            ++fault.blocks;
+            verify(vectors ? Run{.protect=true} : Run{.fence=start.r[6]},fault);
+        }
+        if (ref.retired == steps) break;
+        const auto offset = ref.pc - code - pair_slot*256;
+        require(offset < std::size(transfer_sites) && transfer_sites[offset],"unexpected reference PC");
+        const auto site = transfer_sites[offset];
+        ref.blocks += site >> 7;
+        require(mem.execute(ref.pc,site & 127,ref.pc),"checked transfer instruction refused");
+        ++ref.retired;
+        check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.flags));
+        check(uc_reg_read(u,UC_X86_REG_MXCSR,&ref.mxcsr));
+        check(uc_mem_read(u,data,ref.page.data(),mem.size));
+        for (unsigned x = 0; x < 16; ++x) {
+            uint64_t lanes[4];
+            check(uc_reg_read(u,UC_X86_REG_YMM0+x,lanes));
+            check(uc_reg_read(u,regs[x],&ref.r[x]));
+            if (std::memcmp(ref.lo[x],lanes,16) || std::memcmp(ref.hi[x],lanes+2,16))
+                ref.modified |= 1u << x;
+            std::memcpy(ref.lo[x],lanes,16);
+            std::memcpy(ref.hi[x],lanes+2,16);
+        }
+    }
+    check(uc_close(u));
+    verify({},ref);
+    verify({.mutate=true},start);
+    compare(transfer,start,{.stop=start.pc+32});
+    compare(transfer,start,{.service=start.pc+64});
+}
+
 // Compare link stats as well as state. A correct register result alone
 // can hide a missed admission, double charge or stale stack refresh count.
 void accounting_paths() {
     auto check = [](const State& s, Run cfg) {
         struct Pair { Runner control, run; };
-        constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
+        constexpr Pair pairs[]{{accounted_lazy_offset, transfer}, {selected, accounted}, {granted, accounted_granted},
                                {lazy_offset, accounted_lazy_offset}, {selected, flow},
                                {accounted_lazy_offset, accounted_flow_offset},
                                {accounted_frame_lazy_offset, accounted_frame_flow_offset}};
@@ -509,7 +590,7 @@ bool flag_branch(State& s, unsigned op) {
 }
 
 void flag_flow_paths() {
-    for (Runner run : {flow, accounted_flow_offset, accounted_frame_flow_offset}) {
+    for (Runner run : {flow, accounted_flow_offset, accounted_frame_flow_offset, transfer}) {
         for (unsigned variant : {0, 1, 2, 6, 13, 16, 17, 18, 19, 20, 28, 36, 39}) {
             auto s = seed(24,variant);
             for (unsigned n = 0; n <= 75; ++n)
@@ -799,6 +880,10 @@ void offset_paths() {
 }
 
 int main() try {
+    for (unsigned repeat = 0; repeat < 2; ++repeat)
+        for (bool vectors : {false,true})
+            for (bool taken : {false,true}) transfer_cuts(vectors,taken);
+    exercise(transfer);
     exercise(selected);
     exercise(granted);
     exercise(offset);

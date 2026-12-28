@@ -29,6 +29,7 @@ struct Stats {
     bool operator==(const Stats&) const = default;
 };
 Stats ordinary(State&, Run);
+Stats transfer(State&, Run);
 Stats selected(State&, Run);
 Stats granted(State&, Run);
 Stats offset(State&, Run);
