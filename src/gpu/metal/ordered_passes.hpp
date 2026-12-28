@@ -105,18 +105,23 @@ class OrderedColorLayers {
     id<MTLCommandQueue> queue;
     id<MTLTexture> target;
     ColorStreams streams;
-    std::vector<uint8_t> base;
+    MTLLoadAction initial;
     enum { empty, ready, closed } state = empty;
 
 public:
-    OrderedColorLayers(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned width, unsigned height)
-        : queue(q), target(color_texture(q.device, format, width, height, MTLTextureUsageRenderTarget)) {
+    OrderedColorLayers(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned width, unsigned height,
+                       InitialColor8 image)
+        : queue(q), target(color_texture(q.device, format, width, height, MTLTextureUsageRenderTarget)),
+          initial(image ? MTLLoadActionLoad : MTLLoadActionClear) {
         if (!target) throw std::runtime_error("batch_texture");
+        if (image && (image->size() != size_t(width) * height * 4 ||
+                      !upload_color8(target, 0, *image, size_t(width) * 4)))
+            throw std::runtime_error("invalid_initial_color");
     }
     OrderedColorLayers(const OrderedColorLayers&) = delete;
 
     template<class Draw>
-    void append(std::span<const Draw> draws, auto&& encode, auto&& check_base) {
+    void append(std::span<const Draw> draws, auto&& encode) {
         if (state == closed || draws.empty()) throw std::runtime_error("invalid_color_layers");
         const bool first = state == empty;
         state = closed;
@@ -134,12 +139,9 @@ public:
             }
         };
         if (first) {
-            submit(draws.first(1), MTLLoadActionClear);
-            base = read_color8(target);
-            check_base(base);
+            submit(draws.first(1), initial);
             draws = draws.subspan(1);
         }
-        if (!draws.empty()) std::vector<uint8_t>().swap(base);
         while (!draws.empty()) {
             const auto count = std::min<size_t>(32, draws.size());
             submit(draws.first(count), MTLLoadActionLoad);
@@ -151,31 +153,29 @@ public:
     std::vector<uint8_t> finish() {
         if (state != ready) throw std::runtime_error("missing_color_layer");
         state = closed;
-        if (!base.empty()) return std::move(base);
         return read_color8(target);
     }
 };
 
 // Keep the Metal objects and the cursor behind a C++ interface. Providers
-// supply only validated bindings, an encoder and a base coverage check.
-template<class Draw, class Encode, class Check>
+// supply only validated bindings, an encoder and the initial attachment state.
+template<class Draw, class Encode>
 std::unique_ptr<OrderedRuns> prepare_color_runs(id<MTLCommandQueue> queue, MTLPixelFormat format,
-        unsigned width, unsigned height, std::span<const Draw> draws, Encode encode, Check check) {
+        unsigned width, unsigned height, std::span<const Draw> draws, Encode encode, InitialColor8 image) {
     struct Runs final : OrderedRuns {
         OrderedColorLayers layers;
         std::span<const Draw> remaining;
         Encode encode;
-        Check check;
 
         Runs(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned w, unsigned h,
-             std::span<const Draw> draws, Encode encode, Check check)
-            : layers(q, format, w, h), remaining(draws), encode(encode), check(check) {}
+             std::span<const Draw> draws, Encode encode, InitialColor8 image)
+            : layers(q, format, w, h, image), remaining(draws), encode(encode) {}
 
         void append(size_t count) override {
             if (!count || count > remaining.size()) throw std::runtime_error("invalid_color_run");
             @autoreleasepool {
                 @try {
-                    layers.append(remaining.first(count), encode, check);
+                    layers.append(remaining.first(count), encode);
                     remaining = remaining.subspan(count);
                 } @catch (NSException*) {
                     throw std::runtime_error("ordered_metal_exception");
@@ -194,6 +194,6 @@ std::unique_ptr<OrderedRuns> prepare_color_runs(id<MTLCommandQueue> queue, MTLPi
             }
         }
     };
-    return std::make_unique<Runs>(queue, format, width, height, draws, encode, check);
+    return std::make_unique<Runs>(queue, format, width, height, draws, encode, image);
 }
 }

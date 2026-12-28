@@ -308,6 +308,28 @@ public:
         begin();
         append(address, data, false);
     }
+    // The single-sample display is written back fully expanded. Resolve
+    // its initial CMASK from the most recent exact store (e.g. a compute
+    // clear) or the same rollback snapshot commit will revalidate.
+    enum class ColorLoad { preserve, clear_zero };
+    ColorLoad stage_color_mask(uint64_t address, size_t n) {
+        begin();
+        if (!n || n > (2u << 20) || n % 4096 || address % 4096)
+            throw std::runtime_error("invalid_scoped_color_mask");
+        append(address, std::vector<uint8_t>(n, 0xff), false);
+        closed = true;
+        const auto prior = std::span(writes).first(writes.size() - 1);
+        const auto it = std::ranges::find(prior.rbegin(), prior.rend(), address, &Write::address);
+        const auto mask = it == prior.rend() ? snapshot(writes.back()) : output(*it);
+        // append has already rejected partial overlaps. Reserve the range
+        // against later stores until the display and its mask retire together.
+        immutable.push_back({address, n});
+        if (!std::ranges::all_of(mask, [&](uint8_t b) { return b == mask.front(); }) ||
+            (mask.front() != 0 && mask.front() != 0xff))
+            throw std::runtime_error("unsupported_scoped_color_mask");
+        closed = false;
+        return mask.front() ? ColorLoad::preserve : ColorLoad::clear_zero;
+    }
     // Preserve the untouched bytes of each structured record. Reuse the
     // large-store budget and exclusive overlap rules for whole tile ranges.
     void stage_strided_fill(uint64_t address, size_t records, size_t stride,

@@ -4,13 +4,14 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
 
 namespace ps5::gpu {
 static auto render_scoped_indexed(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw> draws) {
-    auto runs = prepare_indexed_runs(width, height, draws);
+    auto runs = prepare_indexed_runs(width, height, draws, std::nullopt);
     runs->append(draws.size());
     return runs->finish();
 }
@@ -64,28 +65,52 @@ int main() try {
     const std::array draws{
         ScopedIndexedDraw{indices, vertices, identity, controls, red},
         ScopedIndexedDraw{indices, vertices, right, controls, blue}};
-    auto reject_translucent = [&](ScopedIndexedDraw first) {
-        const std::array candidate{first, draws[1]};
-        try {
-            (void)render_scoped_indexed(width, height, candidate);
-        } catch (const std::runtime_error& e) {
-            if (std::string_view(e.what()) == "nonopaque_indexed_first_draw") return;
-            throw;
-        }
-        throw std::runtime_error("accepted_translucent_first_draw");
-    };
-    // 1 - 2^-11 is representable in binary16 but rounds to 255 in BGRA8.
     const auto near_opaque = bytes(std::array<float, 4>{1, 1, 0x1p-11f, 1});
-    reject_translucent({indices, vertices, identity, near_opaque, red});
-    auto faded = red;
-    faded[3] = 254;
-    reject_translucent({indices, vertices, identity, controls, faded});
     auto tinted = vertices;
     tinted[3 * sizeof(Vertex) + 35] = 254;
-    reject_translucent({indices, tinted, identity, controls, red});
+
+    // A half-alpha red draw touches only the right half. With source-over
+    // blending the prior blue and its alpha both contribute to the result.
+    const std::array<uint8_t,4> faded{255,0,0,128};
+    const std::array partial{ScopedIndexedDraw{indices,vertices,right,controls,faded}};
+    std::vector<uint8_t> previous(width * height * 4);
+    for (size_t i = 0; i < previous.size(); i += 4) {
+        previous[i] = 255;
+        previous[i+3] = 64;
+    }
+    for (bool load : {false,true}) {
+        metal::InitialColor8 initial;
+        if (load) initial = previous;
+        auto batch = prepare_indexed_runs(width,height,partial,initial);
+        batch->append(1);
+        const auto result = batch->finish();
+        for (size_t i = 0; i < width*height; ++i) {
+            const bool drawn = i % width >= width/2;
+            const int blue = load ? (drawn ? 127 : 255) : 0;
+            const int alpha = drawn ? (load ? 160 : 128) : (load ? 64 : 0);
+            const int tolerance = drawn ? 1 : 0;
+            if (std::abs(result[i*4] - blue) > tolerance || result[i*4+1] ||
+                std::abs(result[i*4+2] - (drawn ? 128 : 0)) > tolerance ||
+                std::abs(result[i*4+3] - alpha) > tolerance)
+                throw std::runtime_error("indexed_partial_blend");
+        }
+    }
+    auto reject_initial = [&](auto initial, auto candidate, std::string_view expected) {
+        try { (void)prepare_indexed_runs(width,height,candidate,initial); }
+        catch (const std::runtime_error& e) {
+            if (e.what() == expected) return;
+            throw;
+        }
+        throw std::runtime_error("accepted_invalid_initial_state");
+    };
+    reject_initial(std::span(previous).subspan(1), partial, "invalid_initial_color");
+    auto invalid = partial;
+    const auto nan_control = bytes(std::array<float,4>{1,1,NAN,1});
+    invalid[0].controls = nan_control;
+    reject_initial(std::nullopt, invalid, "invalid_indexed_alpha");
 
     const auto pixels = render(width, height, draws);
-    auto runs = prepare_indexed_runs(width, height, draws);
+    auto runs = prepare_indexed_runs(width, height, draws, std::nullopt);
     runs->append(1);
     runs->append(1);
     if (runs->finish() != pixels) throw std::runtime_error("indexed_split_mismatch");
@@ -261,13 +286,15 @@ int main() try {
     if (!indexed_rgb_varies(render(width, height, mixed)))
         throw std::runtime_error("indexed_mixed_profiles");
 
-    try {
-        (void)render_scoped_indexed(width, height, std::span(draws).last(1));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) == "incomplete_indexed_coverage") return 0;
-        throw;
+    // The coverage shader uses a separate destination-alpha equation.
+    // With transparent black underneath its stored alpha is the coverage.
+    const auto mask_first = render_scoped_indexed(width,height,std::span(masked).last(1));
+    for (size_t i = 0; i < width*height; ++i) {
+        const int alpha = i / width < height / 2 ? 55 : 119;
+        if (std::abs(mask_first[i*4+3] - alpha) > 2)
+            throw std::runtime_error("indexed_first_mask_alpha");
     }
-    throw std::runtime_error("accepted_incomplete_first_draw");
+    return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return std::string_view(e.what()) == "indexed_uma_unavailable" ? 77 : 1;

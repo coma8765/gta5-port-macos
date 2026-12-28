@@ -126,10 +126,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         } else {
             throw std::runtime_error("incomplete_indexed_work");
         }
-    }, [&] {
-        return gpu::prepare_indexed_runs(width, height, inputs);
-    }, [&] {
-        journal.stage(mask, std::vector<uint8_t>(mask_size, 0xff));
+    }, [&](auto original) {
+        return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
     });
     if (launch != dispatches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");
