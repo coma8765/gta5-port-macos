@@ -82,6 +82,56 @@ int main() try {
     auto make = [=](std::vector<uint32_t> words) {
         return gpu::SubmissionCapture{gpu::Origin::live, 1, 1, 0x7000, {base+8192, std::move(words)}, {}, {}, {}};
     };
+    // A read-only register list may straddle adjacent GPU mappings.
+    {
+        constexpr uint32_t boundary = base + (8 << 20), list = boundary - 24;
+        constexpr std::array<uint32_t,16> pairs{1,11,2,22,3,33,4,44,5,55,6,66,7,77,8,88};
+        auto tables = [&](bool mapped) {
+            for (auto packet : {0xc0039f00u,0xc0036300u,0xc0036400u}) {
+                auto input = make({packet,list,0,0x80000000,8});
+                ScopedResourceState queue;
+                const auto result = resource_detail::Snapshotter(*engine,mappings,input,shaders,queue,nullptr)
+                                        .indexed_dependencies();
+                check(result.overflow.empty());
+                if (!mapped) {
+                    check(result.missing.size() == 1 && result.missing.front().address == list &&
+                          result.missing.front().bytes == sizeof(pairs) && input.resources.empty());
+                    continue;
+                }
+                check(result.missing.empty() && input.resources.size() == 1);
+                const auto& r = input.resources.front();
+                check(r.address == list && r.bytes.size() == sizeof(pairs) &&
+                      !std::memcmp(r.bytes.data(),pairs.data(),sizeof(pairs)));
+                const auto& state = queue.paths.front();
+                const auto& bank = packet == 0xc0039f00 ? state.cx : packet == 0xc0036300 ? state.sh : state.uc;
+                check(bank.at(1) == 11 && bank.at(8) == 88);
+            }
+        };
+        tables(false);
+        write(slot,uint64_t(boundary));
+        check(!mappings.map(*engine, {.rdi=slot, .rsi=65536, .rdx=0x32, .rcx=0x10,
+                                     .r8=16u<<20}, all, all));
+        check(!mappings.owns_virtual(list,sizeof(pairs)) && mappings.covers_virtual(list,sizeof(pairs)));
+        for (size_t i = 0; i < pairs.size(); ++i) write(list + 4*i,pairs[i]);
+        tables(true);
+        // A cached table cannot authorize an ordinary read, in either order.
+        for (bool before : {false,true}) {
+            auto mixed = make({0xc0039f00,boundary-8,0,0x80000000,2});
+            auto& words = mixed.commands.words;
+            words.insert(before ? words.begin() : words.end(),{0xc0063700,0x500,boundary-8,0,1,2,3,4});
+            words.insert(words.end(),{0xc0079300,0x10,boundary-4,0,0,0,0,0,0});
+            const auto observed = capture_resources(*engine,mappings,mixed,shaders);
+            check(observed.missing.size() == 2 && observed.missing[0].address == boundary-8 &&
+                  observed.missing[0].bytes == 16 && observed.missing[1].address == boundary-4 &&
+                  observed.missing[1].bytes == 8);
+            check(mixed.resources.size() == 1 && mixed.resources.front().bytes.size() == 16);
+        }
+        // Full mapping coverage cannot replace a successful CPU snapshot.
+        engine->protect_gpu_only(boundary,16384);
+        check(engine->gpu_readable(list,sizeof(pairs)));
+        tables(false);
+        engine->protect_data(boundary,16384,6);
+    }
     // Capture the immutable suffix of a same-base consumer. A different
     // resource still requires the entire chain, even for identical sizes.
     for (uint32_t columns : {1u,2u}) for (bool alias : {false,true}) {
