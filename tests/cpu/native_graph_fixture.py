@@ -219,6 +219,11 @@ PROGRAMS.append([(0, '88d0 c57a1006 c5f810e0 7214 6689d0 eb2f'), (32, '88d3 eb1c
                  (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
 
 
+PREFIX_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, '55 4889e5 eb1a'), (32, '48897df0 eb1a'),
+                 (64, '488b45f0 eb1a'), (96, '5d eb1d')])
+
+
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
     # can rewrite its live return word through RSI. The next slot stays
@@ -280,6 +285,8 @@ def generate(folder, memory_stats=False):
             raise ValueError(f'missing synthetic hook: {hook}')
         source = source.replace(hook, replacement)
 
+    instrument('m.direct_memory = direct_memory && use_offsets && owned && selected->data == Program::Data::owner;',
+               'm.direct_memory = use_offsets;')
     hook = 'void record_entry([[maybe_unused]] uint64_t start) {'
     instrument(hook, hook + '''
         if (cancel_after && !--cancel_after)
@@ -396,6 +403,7 @@ def generate(folder, memory_stats=False):
                 sizes[i.address-BASE-TRANSFER_SLOT*256] = i.size | (128 if i.address == pc else 0)
     (folder / 'native_graph_image.hpp').write_text(
         'constexpr uint8_t image[] = {'+payload+'};\n'
+        f'constexpr unsigned prefix_slot = {PREFIX_SLOT};\n'
         f'constexpr unsigned frame_slot = {FRAME_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
         f'constexpr unsigned transfer_slot = {TRANSFER_SLOT};\n'
