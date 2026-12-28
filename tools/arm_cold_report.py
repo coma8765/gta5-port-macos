@@ -4,7 +4,8 @@ from collections import Counter
 import json
 from pathlib import Path
 
-from arm_host_time import measure, require, stats, unique
+from arm_host_time import require, stats, unique
+from arm_outer_clock import measure
 from arm_startup import build_inventory, decode, inventory
 from fex_compare import identity
 
@@ -82,6 +83,9 @@ def summary(lines):
                   native_largest_later_ms=max(blocked[1:])/1e6,
                   checked_first_return_ms=delta[0]/1e6,
                   checked_largest_later_ms=max(delta[1:], default=0)/1e6)
+    links = [unique([(k, int(v)) for k, v in (x.split('=') for x in row)]) for row in rows('ARM_COLD_LINKS')]
+    if links:
+        require([r['frame'] for r in links] == sequence, 'incomplete link counts')
     for name, start, end in [('startup', 1, 1), ('session', 1, len(times)), ('gameplay', 1822, 1940)]:
         if end > len(times):
             continue
@@ -96,12 +100,20 @@ def summary(lines):
                 'invalid guest charges')
         result[name] = dict(guest=total, cold_native=native, checked_calls=attempts,
                             fex_retired=fex, fex_pct=100*fex/total, outside_cold_pct=100*(total-native)/total)
+        if links:
+            invocations = difference([r['invocations'] for r in links])
+            require(invocations >= 0 and invocations+attempts > 0, 'invalid invocation count')
+            result[name].update(invocations=invocations, checked_call_pct=100*attempts/(invocations+attempts))
     return result
 
 
 def compare(run, reference, build):
     require(build_inventory(build, 'cold') == decode((run/'build.json').read_text()), 'stale build')
     options = decode((run/'options.json').read_text())
+    require(options.get('PS5_EXPERIMENT_ARM_COLD') == '1' and options.get('PS5_ARM_COLD_CASE') == 'cold',
+            'wrong rollout or case')
+    require(Path(options['PS5_ARM_CACHE_ROOT']).resolve() != Path(options['PS5_ARM_INPUT_ROOT']).resolve(),
+            'aliased roots')
     for key in ('PS5_ARM_INPUT_ROOT', 'PS5_ARM_CACHE_ROOT'):
         require(not inventory(Path(options[key])), 'unexpected input')
     lines = (run/'stderr.log').read_text().splitlines()
@@ -115,9 +127,9 @@ def compare(run, reference, build):
     result.update(parity=candidate == control, first_frame_difference=mismatch,
                   matching_guest=candidate[1] == control[1], matching_files=candidate[3] == control[3])
     timing = measure(lines, 1822, 1940, rows=True)
-    for key, limit in [('cpu_ns', 10_000_000), ('host_ns', 16_000_000)]:
+    for key, limit in [('cpu_upper_ns', 10_000_000), ('host_ns', 16_000_000)]:
         ns = [row[key] for row in timing['rows']]
-        result[key] = dict(stats(ns), passing=sum(x <= limit for x in ns))
+        result[key.removesuffix("_ns")] = dict(stats(ns), passing=sum(x <= limit for x in ns))
     return result
 
 
