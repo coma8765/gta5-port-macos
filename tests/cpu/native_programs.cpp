@@ -16,12 +16,13 @@ struct Session {
     FexMemory memory;
     arm_native::Dispatcher dispatcher;
     uint8_t* code;
-    uint8_t* extra = memory.map(other, 4096, 5);
-    uint8_t* tail = memory.map(other + 4096, 4096, 5); // A separate allocation.
-    uint8_t* last = memory.map(other + 8192, 4096, 5);
+    uint8_t *extra, *tail, *last;
 
-    explicit Session(unsigned permissions = 5)
-        : code(memory.map(shared - 4095, 8192, permissions) + 4095) {}
+    explicit Session(unsigned permissions = 5, bool split = false)
+        : code(memory.map(shared - 4095, 8192, permissions) + 4095),
+          extra(memory.map(other, split ? 4096 : 12288, 5)),
+          tail(split ? memory.map(other + 4096, 8192, 5) : extra + 4096),
+          last(tail + 4096) {}
 
     void load(uint8_t value, bool third = false) {
         code[0] = 0xb8;
@@ -226,6 +227,9 @@ int main() {
     Session writable(7);
     writable.load(11);
     writable.fallback(); // Matching bytes in writable memory cannot qualify.
+    Session split(5, true);
+    split.load(44, true);
+    split.fallback(); // Registry owners also require a single image allocation.
     Session first;
     first.load(44);
     first.fallback();

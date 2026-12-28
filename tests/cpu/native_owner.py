@@ -1,8 +1,10 @@
 """Generate paired loops, then independently check real execution counters."""
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 BASE = 0x1900000
@@ -10,8 +12,9 @@ ROUNDS = 31
 
 
 def generate(header, include):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-    from arm_native import emit, inventory
+    tools = Path(__file__).resolve().parents[2] / 'tools'
+    sys.path.insert(0, str(tools))
+    from arm_native import decoder
 
     rows, image = [], bytearray()
 
@@ -36,18 +39,34 @@ def generate(header, include):
     program(64, 'c5fe6f07 01d0 83f055 83e901 c5fe7f06 cc', 6, 9)
     program(96, '01d0 9f 83e901 cc', 2, 3)
     program(128, '01d0 418b00 83e901 cc', 2, 5)
-    blocks, spans, observed = inventory(rows, len(rows))
-    header.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
+    # A former launcher published a service tail outside the image.
+    # Its absence in this session must not veto the generated loops.
+    span(32768, bytes.fromhex('4489d8c3'))
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        for index, row in enumerate(rows):
+            row.update(id=index, insns=len(list(decoder.disasm_lite(bytes.fromhex(row['hex']), row['pc']))))
+        (root/'blocks.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+        (root/'sites').write_text(''.join('{id}\t{pc}\t{insns}\t{hex}\n'.format(**r) for r in rows))
+        (root/'rx').write_bytes(image.ljust(4097, b'\0'))
+        (root/'trace').write_bytes(BASE.to_bytes(8, 'little'))
+        subprocess.run([sys.executable, '-B', tools/'arm_native.py',
+                        '--profile', root, '--warm-sites', root/'sites', '--include-startup',
+                        '--startup-text', str(BASE), root/'rx', '--graph-trace', root/'trace',
+                        '--arm-runtime', '--output', root/'combined.hpp'], check=True)
+        header.write_bytes((root/'combined.hpp').read_bytes())
     include.write_text(f'constexpr uint64_t code = {BASE}, rounds = {ROUNDS};\n'
                        'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
 
 
-def run(exe, enabled, benchmark=False):
+def run(exe, enabled, benchmark=False, split=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1', PS5_EXPERIMENT_ARM_NATIVE='1',
                PS5_FEX_TIMING=str(int(not benchmark)), PS5_EXPERIMENT_ARM_RUNTIME=str(enabled))
     cmd = [exe, '--benchmark'] if benchmark else [exe]
+    if split:
+        cmd.append('--split')
     proc = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
@@ -62,6 +81,12 @@ def run(exe, enabled, benchmark=False):
     def require(ok, why):
         if not ok:
             raise RuntimeError(f'{why}\n{proc.stderr}')
+
+    if split:
+        arm, = rows('ARM_NATIVE')
+        require(arm[2:5] == [0, 0, 0] and arm[5] == arm[6] > 0 and arm[7] == 4*ROUNDS,
+                'split image did not fall back to checked FEX')
+        return
 
     def deltas(tag):
         frames = rows(tag)
@@ -109,3 +134,4 @@ if __name__ == '__main__':
     else:
         run(sys.argv[1], 0)
         run(sys.argv[1], 1)
+        run(sys.argv[1], 1, split=True)

@@ -18,11 +18,12 @@ Use `--arm-runtime` to require both inputs explicitly.
 
 ```sh
 umask 077
-python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 \
+python3 -B tools/arm_native.py --arm-runtime --profile "$REDUCED" --blocks 16000 \
   --warm-sites "$N0_RUN/n0-sites.tsv" --include-startup --warm-fallback-only \
   --startup-text "$RX_BASE" "$RX_TEXT" --graph-trace "$TRAIN_TRACE" \
   --output "$PRIVATE/combined.hpp"
 cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_FEXCORE=ON \
+  -DPS5_CPU=ON -DPS5_FEX_CHECKED_IR=ON \
   -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
   -DPS5_ARM_NATIVE_HEADER="$PRIVATE/combined.hpp"
 cmake --build "$BUILD" --target ps5_live
@@ -41,6 +42,34 @@ launch with `arm_runtime_unavailable`. Fixture and diagnostic builds can
 exercise isolated programs with the same positive launch settings.
 The combined generator accepts images without qualifying page bridges.
 Only verified bridges enter the supplemental table.
+
+### Shared-session generation and acceptance
+
+Set `RX_BASE` to the loaded segment address (including load bias) and
+`RX_TEXT` to the exact file-backed executable bytes, without a dump
+header, page padding or synthesized service code. Keep the profile, N0
+inventory and trace from the same build. Regenerate every combined header
+in a registry. Older combined headers lack the required `PS5_ARM_IMAGE_RANGE`.
+
+The combined generator validates the full inventory before restricting the
+ranked cut, supplemental entries and warm hints to this segment. Partial
+overlaps and changed bytes fail generation. Disjoint records cannot supply
+native entries or graph edges. In particular, a launcher that installs a
+register move before a service return can train a different continuation
+from a session that installs only a return. Service tails depend on live
+bindings. Leave them to the checked path. Never concatenate trap pages to
+the image or edit the emitted span table.
+
+On each text epoch the full range must fit one immutable executable
+mapping. The dispatcher compares every required instruction byte and
+checks supplemental bridges before owner execution. For final acceptance
+use fresh cold and warm sessions with the same pinned binary and normal
+qualification. Check the final live `ARM_NATIVE` row in each log with
+`tools/session_matrix.py`. Both native charges and blocks must be positive.
+Also verify the requested flips, input and reference images. A completed
+frame sequence alone can come entirely from checked FEX.
+
+### Dispatch
 
 After image admission, the native owner selects the combined graph at
 each public root. Internal edges retain that selection. Generated code

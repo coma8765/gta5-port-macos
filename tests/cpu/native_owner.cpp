@@ -29,8 +29,9 @@ Registers seed(uint64_t pc, uint64_t count) {
             .r11=0xabcdef, .rsi=output, .rdx=1, .rcx=count, .r8=hole, .r9=55, .rbp=data+1024};
 }
 
-void setup(Engine& cpu) {
-    cpu.map(code,4096,5);
+void setup(Engine& cpu, bool split=false) {
+    cpu.map(code,split ? 4096 : 8192,5);
+    if (split) cpu.map(code+4096,4096,5);
     cpu.write(code,image);
     cpu.map(data,16384,6);
     Lanes input;
@@ -122,9 +123,20 @@ void benchmark(Engine& cpu, bool enabled) {
 int main(int argc, char** argv) try {
     auto cpu = fexcore();
     enable_native_instruction_guard(*cpu);
-    setup(*cpu);
+    const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
+    setup(*cpu,split);
     const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
     const bool enabled = runtime && std::string_view(runtime) == "1";
+    if (split) {
+        // All instruction bytes still match, but the file-backed range
+        // crosses into an unrelated allocation.
+        check(enabled && !prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
+              !arm_session_active(*cpu), "split image admitted");
+        const auto result = cpu->run(0,512001,unlimited);
+        cpu->profile_frame(1);
+        check(result.reason == Reason::service && !result.state.rcx, "checked fallback");
+        return 0;
+    }
     check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) == enabled &&
           arm_session_active(*cpu) == enabled, "admission");
     if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark(*cpu,enabled);
