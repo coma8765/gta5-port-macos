@@ -1,5 +1,7 @@
 """Offline generated archives only. No guest, runner, or performance samples."""
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,9 +18,11 @@ def fixture(folder, rev, binary):
     folder.mkdir()
     settings = dict(CMAKE_BUILD_TYPE="Release", PS5_CPU="ON", PS5_FEXCORE="ON",
                     PS5_FEX_CHECKED_IR="ON", PS5_ARM_NATIVE_HEADERS="one;two")
-    ctx = dict(boot="a"*64, cpu="cpu", compiler="compiler", os="os", settings=settings,
+    indexed = {key: dict(path="/tools/" + key, sha256="e"*64) for key in report.startup.INDEXED}
+    ctx = dict(indexed=indexed, boot="a"*64, cpu="cpu", compiler="compiler", os="os", settings=settings,
                inputs=["1"*64, "2"*64], headers=["3"*64, "4"*64], fex="5"*64, unicorn="6"*64,
                args=report.startup.OPTIONS)
+    ctx["generated"] = dict(recipe="a"*64, generator="b"*64, emitter="d"*64, registry="c"*64, programs=["1"*64, "2"*64])
     series = dict(revision=rev, binary=binary, context=ctx, warmup=[], summary={})
     for slot in "ab":
         series[slot] = []
@@ -35,7 +39,7 @@ def fixture(folder, rev, binary):
     sample = dict(submitted=900, rendered=12, host_present_ns=[0, 40_000_000, 100_000_000],
                   error=None, gpu_ms=7)
     menu = dict(compatible=True, samples=[sample, sample.copy()], workload="7"*64,
-                cache="warm", options=["--fixture"])
+                cache="warm", indexed=indexed, options=["--execute-session", "--validate-runtime", "--extended-mappings"])
     return dict(revision=rev, binary=binary, context=ctx, a=menu, b=None)
 
 
@@ -49,6 +53,79 @@ class ReportTest(unittest.TestCase):
 
     def audit(self):
         return report.audit(self.base, self.trial)
+
+    def test_explicit_tool_pins_and_sanitized_environment(self):
+        runner = report.startup
+        paths = []
+        for key in runner.INDEXED:
+            path = self.base / key
+            path.write_text(key)
+            path.chmod(0o700)
+            paths.append(runner.indexed_executable(str(path)))
+        with self.assertRaises(ValueError):
+            runner.indexed_config(paths[:2] + [None])
+        argv = ["build", report.BASE, "a", "b", "output",
+                "--indexed-first-draw", paths[0], "--indexed-spirv-val", paths[1],
+                "--indexed-translate-stage", paths[2]]
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            runner.arguments(argv[:-2])
+        _, parsed = runner.arguments(argv)
+        self.assertEqual(parsed, paths)
+        pins = runner.indexed_config(parsed)
+        with patch.dict(os.environ, {"PS5_INDEXED_FIRST_DRAW": "wrong", "DYLD_TEST": "bad"}, clear=True):
+            self.assertEqual(runner.launch_env({}), {})
+            self.assertEqual(runner.launch_env(pins), dict(zip(runner.INDEXED, paths)))
+        Path(paths[-1]).write_text("changed")
+        with self.assertRaises(ValueError):
+            runner.launch_env(pins)
+
+    def test_regeneration_keeps_workload_and_recipe_fixed(self):
+        runner = report.startup
+        for folder, current in ((self.base, False), (self.trial, True)):
+            (folder / "tools").mkdir()
+            (folder / "tools/arm_native.py").write_text("fixture")
+            (folder / "tools/native_fp.py").write_text("fp::select_ss<" + ("{lhs}" if current else "old"))
+            recipe = folder / "recipe"
+            recipe.write_text("same generation inputs and options")
+            header = folder / "program.hpp"
+            body = ("static constexpr uint8_t bytes_0[] = {1};\n"
+                    "static constexpr Span spans[] = {\n  {1, bytes_0},\n};\n"
+                    "static constexpr Entry entries[] = {\n  {1, b1},\n};\n"
+                    "if (!fp::select_ss<93, 0>(m, 1, uint32_t(v))) return;\n")
+            header.write_text(body)
+            if current:
+                with self.assertRaisesRegex(ValueError, "stale scalar"):
+                    runner.native_program(header, True)
+                header.write_text(body.replace("v)))", "v), 3))"))
+            (folder / "native_registry.hpp").write_text(f'#include "{header}"\n')
+            (folder / "ps5_live").touch()
+            path = folder / "results.json"
+            series = report.load(path)
+            ctx = series["context"]
+            ctx["settings"]["PS5_ARM_NATIVE_HEADERS"] = str(header)
+            ctx["headers"] = [runner.bench.digest(header)]
+            ctx["generated"] = runner.generated(folder, folder, [str(header)], recipe)
+            save(path, series)
+            (folder / "native_registry.hpp").write_text('#include "wrong"\n')
+            with self.assertRaisesRegex(ValueError, "registry"):
+                runner.generated(folder, folder, [str(header)], recipe)
+        self.assertEqual(len(self.audit()), 2)
+        for field, value in (("recipe", "7"*64), ("programs", ["9"*64])):
+            changed = report.load(path)
+            changed["context"]["generated"][field] = value
+            save(path, changed)
+            with self.assertRaises(ValueError):
+                self.audit()
+            save(path, series)
+
+    def test_identical_wrong_menu_mode_or_tools(self):
+        for key, value in (("options", ["--execute-scoped"]), ("indexed", {})):
+            for folder, original in ((self.base, self.left), (self.trial, self.right)):
+                data = json.loads(json.dumps(original))
+                data["a"][key] = value
+                save(folder / "menu.json", data)
+            with self.assertRaises(ValueError):
+                self.audit()
 
     def test_first_packet_and_missing_menu_never_supply_fps(self):
         for item in self.audit():
@@ -81,6 +158,7 @@ class ReportTest(unittest.TestCase):
                             (("context","cpu"), "other"), (("context","inputs"), ["2"*64,"1"*64]),
                             (("context","settings","CMAKE_BUILD_TYPE"), "Debug"),
                             (("context","settings","PS5_FEX_CHECKED_IR"), "OFF"),
+                            (("context","indexed",report.startup.INDEXED[0],"sha256"), "9"*64),
                             (("context","args"), []), (("a",1,"entries"), 21),
                             (("b",0,"presented_frames"), 1), (("a",0,"exit_code"), False)]:
             data = json.loads(original)

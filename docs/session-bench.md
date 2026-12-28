@@ -24,15 +24,45 @@ and relies on the operator to identify its source revision.
 
 Run this same script for both builds. Use new private directories outside
 version control. Supply the same two inputs in the same order. For #942,
-A is Animal Well and B is The Pathless.
+A is Animal Well and B is The Pathless. For the final comparison regenerate
+both program sets with each checkout's own generator before rebuilding.
+Keep a single private nonempty recipe file listing ordered generation input
+digests, tool versions and exact generator arguments with output paths
+normalized. The operator must verify both generations used that recipe.
+Use identical explicit CMake settings, including
+`-DPS5_ARM_MEMORY_SAMPLE:BOOL=OFF -DPS5_ARM_DISPATCH_STATS:BOOL=OFF`
+on both revisions so these newer controls also appear in the older cache.
+
+Use the same three absolute paths as the [menu matrix](runtime-integration.md).
+Verify the rebuilt [indexed compiler](../tools/anyps5/README.md) supports
+global windows before collecting evidence. The example uses a shell array.
 
 ```sh
-python3 -B tools/session_bench.py "$BASE_BUILD" \
+common=(--native-recipe "$PRIVATE/native-recipe.txt"
+        --indexed-first-draw "$PS5_INDEXED_FIRST_DRAW"
+        --indexed-spirv-val "$PS5_INDEXED_SPIRV_VAL"
+        --indexed-translate-stage "$PS5_INDEXED_TRANSLATE_STAGE")
+python3 -B tools/session_bench.py "${common[@]}" "$BASE_BUILD" \
   44fa9ca8c2d27cf79fcab759d5c33bac4a44f2069515a97ecf1f8b1dc89ad1b0 \
   "$A" "$B" "$PRIVATE/base"
-python3 -B tools/session_bench.py "$TRIAL_BUILD" "$TRIAL_COMMIT" \
+python3 -B tools/session_bench.py "${common[@]}" "$TRIAL_BUILD" "$TRIAL_COMMIT" \
   "$A" "$B" "$PRIVATE/trial" --baseline "$PRIVATE/base/results.json"
 ```
+
+The runner strips inherited `PS5_*` and `DYLD_*` variables, then forwards only
+the three specified compiler paths. It compares resolved paths and SHA-256
+digests and rechecks them before each run. Supplying the environment cannot
+establish that the pinned baseline implements indexed compilation. Startup
+stops before compiler use. Omit all three only for startup-only controls.
+
+Without a recipe, comparison requires byte-identical headers and paths.
+With a recipe, each archive retains its exact header hashes, paths, registry
+and scalar generator hashes. Cross-revision comparison matches recipe,
+ordered immutable guest spans and entries instead of generated block bodies.
+Registry includes must agree with the configured headers. Timestamp checks
+and the scalar source operand check catch stale builds but cannot prove
+binary provenance. Keep clean build records. All other settings still match
+exactly. Do not change cache options or loosen matching to obtain a delta.
 
 The driver holds the shared benchmark system's exclusive lock. Use
 `--wait N` to wait up to N seconds for the lock. The driver checks
@@ -92,7 +122,14 @@ the following fields.
 
 - `workload` is a SHA-256 digest of the same reviewed workload definition,
   including menu state, input sequence, resolution and measurement window.
-- `options` lists ordered menu arguments. `cache` records `warm` or `cold`.
+- `options` lists ordered menu arguments starting with `--execute-session`,
+  with automatic CPU selection, `--validate-runtime` and `--extended-mappings`.
+  Record `cache` as `warm` or `cold`. Both settings must match exactly.
+- `indexed` records the three actual menu environment names, each with its
+  resolved `path` and `sha256`. Verify these against the menu launch and
+  tools independently. Measured menu slots require this identity to match
+  the startup context and require regenerated program evidence. Leave
+  unsupported baseline slots unmeasured, even if the candidate works.
 - Include at least two samples. Each contains integer counts `submitted`
   and `rendered`, `error` set to null, `gpu_ms` as a positive Metal interval
   or null throughout, and `host_present_ns` as strictly increasing integer

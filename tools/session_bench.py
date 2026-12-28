@@ -12,8 +12,10 @@ from threading import Event
 import time
 
 if __package__:
+    from .session_matrix import indexed_executable
     from . import ssh_bench as bench
 else:
+    from session_matrix import indexed_executable
     import ssh_bench as bench
 
 
@@ -31,6 +33,8 @@ def score(report, log, returncode, *, warmup=False):
                 "indexed_flips", "chain_flips", "frames"):
         if type(report.get(key)) is not int or report[key] != 0:
             raise ValueError("unexpected " + key)
+    if not warmup and log.count('"qualification_cache"') != 1:
+        raise ValueError("missing or ambiguous qualification cache evidence")
     if not warmup and not re.search(r'^\s*"qualification_cache":\s*"hit"\s*,?$', log, re.M):
         raise ValueError("qualification cache miss")
     if re.findall(r"^CPU_BACKEND (.+)$", log, re.M)[-1:] != ["fexcore"]:
@@ -64,11 +68,95 @@ def fingerprint(source):
     return hashlib.sha256(json.dumps(files).encode()).hexdigest()
 
 
-def measure(binary, source, folder, lease, *, warmup):
+INDEXED = ("PS5_INDEXED_FIRST_DRAW", "PS5_INDEXED_SPIRV_VAL", "PS5_INDEXED_TRANSLATE_STAGE")
+
+
+def indexed_config(paths):
+    if not any(paths):
+        return {}
+    if len(paths) != len(INDEXED) or not all(paths):
+        raise ValueError("supply all three indexed compiler paths together")
+    return {key: dict(path=path, sha256=bench.digest(Path(path))) for key, path in zip(INDEXED, paths)}
+
+
+def launch_env(indexed):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
+    if indexed:
+        if indexed_config([indexed[key]["path"] for key in INDEXED]) != indexed:
+            raise ValueError("indexed tools changed")
+        env.update({key: indexed[key]["path"] for key in INDEXED})
+    return env
+
+
+def native_program(header, scoped_sources):
+    # Code generation may change. Match the immutable guest bytes, their
+    # addresses, and the ordered entry table independently of block bodies.
+    identity = hashlib.sha256()
+    table = None
+    populated = set()
+    with header.open("rb") as lines:
+        for line in lines:
+            if scoped_sources and b"fp::select_ss<" in line and not re.search(
+                    rb"fp::select_ss<[^>]+>\(m, \d+, .+\), \d+\)", line):
+                raise ValueError("regenerate stale scalar source operands")
+            if line.startswith((b"static constexpr Span ", b"static constexpr Entry ")):
+                table = line.split()[3]
+            if table and line.strip().startswith(b"{"):
+                populated.add(table)
+            if line.startswith(b"static constexpr uint8_t "):
+                populated.add(b"bytes")
+                identity.update(line)
+            elif table:
+                identity.update(line)
+            if line.strip() == b"};":
+                table = None
+    if table or not {b"bytes", b"spans[]", b"entries[]"} <= populated:
+        raise ValueError("missing generated program tables")
+    return identity.hexdigest()
+
+
+def generated(build, source, headers, recipe):
+    registry = build / "native_registry.hpp"
+    if re.findall(r'^#include "([^"]+)"', registry.read_text(), re.M) != headers:
+        raise ValueError("native registry differs from configured headers")
+    emitter = source / "tools/arm_native.py"
+    generator = source / "tools/native_fp.py"
+    calls = [line for line in generator.read_text().splitlines() if "fp::select_ss<" in line]
+    if len(calls) != 1:
+        raise ValueError("unknown scalar generator")
+    scoped_sources = "{lhs}" in calls[0]
+    paths = list(map(Path, headers))
+    modified = max(p.stat().st_mtime_ns for p in (emitter, generator))
+    built = (build / "ps5_live").stat().st_mtime_ns
+    if (not recipe.stat().st_size or registry.stat().st_mtime_ns > built or
+            any(not modified <= p.stat().st_mtime_ns <= built for p in paths)):
+        raise ValueError("regenerate programs and rebuild ps5_live")
+    return dict(recipe=bench.digest(recipe), generator=bench.digest(generator), emitter=bench.digest(emitter),
+                registry=bench.digest(registry), programs=[native_program(p, scoped_sources) for p in paths])
+
+
+def comparable(ctx):
+    if "generated" not in ctx:
+        return ctx
+    native = ctx["generated"]
+    if (native.keys() != {"recipe", "generator", "emitter", "registry", "programs"} or
+            not isinstance(native["programs"], list) or not native["programs"] or
+            len(native["programs"]) != len(ctx["headers"]) or
+            len(ctx["headers"]) != len(ctx["settings"]["PS5_ARM_NATIVE_HEADERS"].split(";")) or
+            not all(re.fullmatch("[a-f0-9]{64}", x) for x in
+                    [native["recipe"], native["generator"], native["emitter"], native["registry"],
+                     *native["programs"], *ctx["headers"]])):
+        raise ValueError("invalid generated program identity")
+    settings = dict(ctx["settings"])
+    del settings["PS5_ARM_NATIVE_HEADERS"]
+    return dict(ctx, settings=settings, headers=native["programs"], generated=native["recipe"])
+
+
+def measure(binary, source, folder, lease, *, warmup, indexed=None):
     bench.preflight()
     folder.mkdir(mode=0o700)
     (folder / "thermal").write_text(bench.output("pmset", "-g", "therm"))
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
+    env = launch_env(indexed)
     samples = []
     done = Event()
 
@@ -113,17 +201,24 @@ def measure(binary, source, folder, lease, *, warmup):
     return row
 
 
-def context(build, sources):
+def context(build, sources, paths=(), recipe=None):
     settings = {}
+    source = None
     for line in (build / "CMakeCache.txt").read_text().splitlines():
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            source = Path(line.split("=", 1)[1])
         match = re.match(r"^(PS5_\w+|CMAKE_(?:BUILD_TYPE|OSX_SYSROOT|CXX_\w+)|UNICORN_ROOT|FEX_ROOT):\w+=(.*)", line)
         if match:
             settings[match[1]] = match[2]
-    if settings.get("CMAKE_BUILD_TYPE") != "Release":
-        raise ValueError("Release required")
+    if settings.get("CMAKE_BUILD_TYPE") != "Release" or not all(
+            settings.get(k) == "ON" for k in ("PS5_CPU", "PS5_FEXCORE", "PS5_FEX_CHECKED_IR")):
+        raise ValueError("Release with checked FEX required")
+    if recipe and not source:
+        raise ValueError("missing build source")
     headers = settings["PS5_ARM_NATIVE_HEADERS"].split(";")
     boot = bench.output("sysctl", "-n", "kern.bootsessionuuid")
-    return dict(boot=hashlib.sha256(boot.encode()).hexdigest(),
+    extra = {"generated": generated(build, source, headers, recipe)} if recipe else {}
+    return dict(**extra, indexed=indexed_config(paths), boot=hashlib.sha256(boot.encode()).hexdigest(),
                 cpu=bench.output("sysctl", "-n", "machdep.cpu.brand_string"),
                 os=bench.output("sw_vers", "-buildVersion"), args=OPTIONS,
                 compiler=bench.output(settings["CMAKE_CXX_COMPILER"], "--version"),
@@ -161,7 +256,7 @@ def validate_series(series):
 def compare(base, trial):
     validate_series(base)
     validate_series(trial)
-    if base["context"] != trial["context"] or base["revision"] == trial["revision"]:
+    if comparable(base["context"]) != comparable(trial["context"]) or base["revision"] == trial["revision"]:
         raise ValueError("different conditions or identical revisions")
     changes = []
     for key in ("a", "b"):
@@ -176,7 +271,7 @@ def compare(base, trial):
     return changes
 
 
-def main():
+def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("revision", help="full commit used to build ps5_live")
@@ -186,21 +281,32 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--wait", type=int, default=0, help="seconds to wait for an exclusive host lock")
     parser.add_argument("--baseline", type=Path, help="earlier results.json")
-    args = parser.parse_args()
+    for key in INDEXED:
+        parser.add_argument("--" + key[4:].lower().replace("_", "-"), type=indexed_executable, dest=key)
+    parser.add_argument("--native-recipe", type=Path, help="private shared native generation recipe")
+    args = parser.parse_args(argv)
+    paths = [getattr(args, key) for key in INDEXED]
+    if any(paths) and not all(paths):
+        parser.error("supply all three indexed compiler paths together")
     if args.runs < 2 or not full_revision(args.revision):
         parser.error("provide a full revision and at least two runs")
+    return args, paths
+
+
+def main():
+    args, paths = arguments()
     build = args.build.resolve()
     binary = build / "ps5_live"
     sources = [args.a.resolve(strict=True), args.b.resolve(strict=True)]
     with bench.host_lock(wait=args.wait) as lease:
         args.output.mkdir(mode=0o700)
-        conditions = context(build, sources)
+        conditions = context(build, sources, paths, args.native_recipe)
         if conditions["inputs"][0] == conditions["inputs"][1]:
             raise ValueError("two different inputs required")
         if args.baseline:
             base = json.loads(args.baseline.read_bytes())
             validate_series(base)
-            if (conditions != base["context"] or
+            if (comparable(conditions) != comparable(base["context"]) or
                     base["revision"] == args.revision or len(base["a"]) != args.runs):
                 raise ValueError("baseline conditions differ")
         result = dict(context=conditions, revision=args.revision, binary=bench.digest(binary),
@@ -210,7 +316,7 @@ def main():
                 key = "ab"[index]
                 folder = args.output / f"{key}-{n}"
                 try:
-                    row = measure(binary, source, folder, lease, warmup=n == 0)
+                    row = measure(binary, source, folder, lease, warmup=n == 0, indexed=conditions["indexed"])
                 except TimeoutError:
                     row = dict(error="timeout")
                 result[key if n else "warmup"].append(row)
@@ -218,7 +324,7 @@ def main():
                 print(key, n, row, flush=True)
                 if "error" in row:
                     raise SystemExit("invalid sample, see private progress.json")
-        if conditions != context(build, sources) or result["binary"] != bench.digest(binary):
+        if conditions != context(build, sources, paths, args.native_recipe) or result["binary"] != bench.digest(binary):
             raise ValueError("inputs or build changed")
         result["summary"] = {key: summary(result[key]) for key in "ab"}
         if args.baseline:
