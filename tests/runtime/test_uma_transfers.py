@@ -41,7 +41,69 @@ def outputs(watch=True):
         yield line
 
 
+def resident_trace():
+    for line in outputs(False):
+        if line.startswith('uma_metal\t'):
+            seq = int(line.split('\t')[2])
+            if seq > 1:
+                yield f'uma_reuse\t{seq}\t{seq-1}\t65536\t65536'
+            yield f'uma_metal\t1\t{seq}\t65536\ttarget\tresident\t65536\t0\t0\t0\t128\t128\t512\t0'
+        if line.startswith('uma_publish'):
+            seq = int(line.split('\t')[2])
+            yield f'uma_output\t{seq}\t65536\t6\t65536\t65536'
+            line = line.replace('\t256\t8\t', '\t65792\t8\t')
+        yield line
+        # First version is replaced in full. Second is read on the CPU
+        # before the renderer consumes its already retained snapshot.
+        if line.startswith('uma_publish') and seq > 1:
+            yield f'uma_materialize\t{seq}\t65536\t65536\t{seq*1000}'
+
+
 class Transfers(unittest.TestCase):
+    def test_resident_chain(self):
+        report = uma.measure(resident_trace(), 1, 3, allocations=True)
+        targets = report['metal']['target/resident']
+        self.assertEqual(targets['guest_bytes'], 3 * 65536)
+        self.assertEqual(targets['host_publication_bytes'], 0)
+        self.assertEqual(targets['host_materialization_bytes'], 2 * 65536)
+        self.assertEqual(targets['gpu_blit_bytes'], 2 * 65536)
+        self.assertEqual(targets['materialization_ns'], 5000)
+        self.assertEqual(targets['conversions_avoided'], 1)
+        self.assertEqual(targets['conversion_bytes_avoided'], 65536)
+        self.assertEqual(report['tracked_host_payload_bytes'], 3 * (256 + 64) + 2 * 65536)
+        self.assertEqual(report['residency']['gpu_reuse_bytes'], 2 * 65536)
+        self.assertEqual(report['residency']['run_peak_pending_bytes'], 65536)
+        self.assertEqual(report['residency']['materialization_stall']['mean_ms'], .0025)
+        drain = uma.measure(resident_trace(), 3, 3)
+        self.assertEqual(drain['metal']['target/resident']['conversions_avoided'], 0)
+        self.assertEqual(drain['timeline'][0]['events'][1]['host_publication_bytes'], 256)
+
+    def test_immediate_materialization(self):
+        data = list(resident_trace())
+        data[-1], data[-2] = data[-2], data[-1]
+        report = uma.measure(data, 1, 3)
+        self.assertEqual(report['metal']['target/resident']['materializations'], 2)
+
+    def test_invalid_resident_chain(self):
+        data = list(resident_trace())
+        for bad in (data[:-1], data + [data[-1]], data + [f'uma_watch\t{i}' for i in range(1, 4)]):
+            with self.assertRaises(ValueError):
+                uma.measure(bad, 1, 3)
+        for old, new in [('uma_reuse\t3\t2', 'uma_reuse\t3\t1'),
+                         ('uma_materialize\t2', 'uma_materialize\t1'),
+                         ('uma_output\t2\t65536\t6', 'uma_output\t2\t65536\t7'),
+                         ('128\t128\t512', '64\t256\t256'),
+                         ('resident\t65536\t0', 'resident\t65536\t1'),
+                         ('uma_reuse\t2\t1\t65536\t65536', 'uma_reuse\t2\t1\t65536\t65535')]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                uma.measure([s.replace(old, new) for s in data], 1, 3)
+
+    def test_partial_replacement_requires_materialization(self):
+        data = [s.replace('2\t65536\ttarget', '2\t65540\ttarget').replace(
+            'uma_output\t2\t65536', 'uma_output\t2\t65540') for s in resident_trace()]
+        with self.assertRaisesRegex(ValueError, 'partial replacement'):
+            uma.measure(data, 1, 3)
+
     def test_double_drain(self):
         report = uma.measure(trace(), 3, 3)
         self.assertEqual(report['metal']['flip/gpu_tile']['guest_bytes'], 512)

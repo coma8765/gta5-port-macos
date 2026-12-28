@@ -11,6 +11,7 @@
 #include "realtime_light_mask.hpp"
 #include "realtime_pipeline_archive.hpp"
 #include "realtime_tiled_readback.hpp"
+#include "resident_texture.hpp"
 #include "realtime_upload.hpp"
 #include "realtime_zero.hpp"
 #include "gpu/completion_label.hpp"
@@ -1781,9 +1782,11 @@ struct OrderedReadback {
     id<MTLBuffer> buffer;
 
     OrderedReadback() = default;
-    OrderedReadback(ReplayCache& cache, const OrderedFrameReplay& plan, id<MTLCommandBuffer> commands) {
+    OrderedReadback(ReplayCache& cache, const OrderedFrameReplay& plan,
+                    id<MTLCommandBuffer> commands, Address resident) {
         size_t bytes = 0;
         for (const auto& [address, surface] : plan.textures) {
+            if (address == resident) continue;
             const auto writer = plan.final_writers.find(address);
             if (writer == plan.final_writers.end() || writer->second.writer != SurfaceWriter::draw) continue;
             if (surface.row_bytes() % 256)
@@ -1902,10 +1905,10 @@ void trace_metal_transfers(const OrderedReplayCompletion& result, const OrderedF
         const char* tile_path = result.direct_flip ? "direct_tile" : "gpu_tile";
         const bool lease = leased_clears && resource.writer.writer == SurfaceWriter::clear;
         const auto surface = draw ? plan.textures.at(resource.address) : TiledSurface{};
-        const size_t extent = resource.bytes.size();
-        const size_t blit = size_t(surface.row_bytes()) * surface.height;
-        size_t host = lease ? 0 : extent;
-        if (draw) {
+        const size_t extent = resource.resident ? surface.size : resource.bytes.size();
+        const size_t blit = resource.resident ? 0 : size_t(surface.row_bytes()) * surface.height;
+        size_t host = lease || resource.resident ? 0 : extent;
+        if (draw && !resource.resident) {
             // tile_rows pre-copies each partial 64 KiB tile in full before
             // overwriting its active pixels. Complete tiles need no pre-copy.
             const auto tile_height = surface.pixel_bytes() == 8 ? 64u : 128u;
@@ -1914,7 +1917,8 @@ void trace_metal_transfers(const OrderedReplayCompletion& result, const OrderedF
         }
         std::fprintf(stderr, "uma_metal\t%u\t%u\t%" PRIu64 "\t%s\t%s\t%zu\t%zu\t%zu\t%zu\t%u\t%u\t%u\t%d\n",
                      result.queue, result.sequence, resource.address, draw ? (flip ? "flip" : "target") : "fill",
-                     draw ? (gpu_tile ? tile_path : "cpu_tile") : (lease ? "fill_lease" : "fill_copy"),
+                     resource.resident ? "resident" : draw ? (gpu_tile ? tile_path : "cpu_tile") :
+                     (lease ? "fill_lease" : "fill_copy"),
                      extent, host, blit, gpu_tile ? extent : size_t{0}, surface.width, surface.height,
                      surface.row_bytes(), draw ? int(surface.format) : -1);
     }
@@ -1931,7 +1935,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                          std::span<const OrderedReplayAttachment> initial_attachments = {},
                          ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false, bool display = false,
                          const FragmentObserver* observer = nullptr, HostTiming* timing = nullptr,
-                         const cpu::GpuLease* direct_flip = nullptr) {
+                         const cpu::GpuLease* direct_flip = nullptr, const cpu::GpuLease* resident_output = nullptr) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -2075,14 +2079,20 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         // One buffer per retained worker, reused only after synchronous retirement.
         // The initial attachment planner has already bounded the aggregate to 8 MiB.
         const bool reuse = retained && completion && cache.optimized;
-        if (reuse && !cache.initial_upload)
-            cache.initial_upload = [device newBufferWithLength:8u * 1024 * 1024 options:MTLResourceStorageModeShared];
         size_t next_offset = 0;
         for (const auto& backing : initial_attachments) {
             const auto& surface = backing.surface;
             const auto pitch = surface.row_bytes();
             const size_t size = size_t(pitch) * surface.height;
             if (pitch % 256) throw reject("unsupported_initial_attachment_pitch");
+            if (backing.resident) {
+                const auto* held = dynamic_cast<const MetalResidentTexture*>(backing.resident.get());
+                if (!held) throw reject("invalid_resident_texture");
+                held->load(blit, textures.at(surface.address));
+                continue;
+            }
+            if (reuse && !cache.initial_upload)
+                cache.initial_upload = [device newBufferWithLength:8u * 1024 * 1024 options:MTLResourceStorageModeShared];
             auto staging = reuse ? cache.initial_upload :
                 [device newBufferWithLength:size options:MTLResourceStorageModeShared];
             if (!staging || next_offset > staging.length || size > staging.length - next_offset)
@@ -2188,7 +2198,20 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                     completion ? &cache.uploads : nullptr, ready.coverage);
         return 0;
     });
-    const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
+    Address resident = 0;
+    if (completion && cache.optimized && plan.complete && resident_output &&
+        resident_output->address != plan.flip_target.address) {
+        const auto& lease = *resident_output;
+        const auto writer = plan.final_writers.find(lease.address);
+        const auto shape = plan.textures.find(lease.address);
+        if (lease.owner && lease.base && lease.generation && lease.guest_length <= lease.host_length &&
+            lease.offset <= lease.guest_length && lease.size <= lease.guest_length - lease.offset &&
+            writer != plan.final_writers.end() && writer->second.writer == SurfaceWriter::draw &&
+            shape != plan.textures.end() && shape->second.size == lease.size &&
+            MetalResidentTexture::eligible(textures.at(lease.address), shape->second))
+            resident = lease.address;
+    }
+    const auto readback = completion ? OrderedReadback(cache, plan, commands, resident) : OrderedReadback{};
     // The packed image remains available as native RGBA. The independently
     // leased tiled buffer replaces the host swizzle only for full-width tiles.
     const auto& flip_target = plan.flip_target;
@@ -2306,12 +2329,23 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         tiled_writes.reserve(payloads.size());
         static const bool trace = ReplayCache::enabled("PS5_UMA_TRACE");
         uint64_t fill_copy_ns = 0;
+        const auto retain_output = [&](Address address) {
+            if (address != resident) return false;
+            // Handoff is after successful GPU completion. This exact texture
+            // cannot be used as a writable destination by a later submission.
+            auto held = std::make_shared<MetalResidentTexture>(cache.queue, textures.at(address),
+                plan.textures.at(address), capture.queue_id, capture.sequence);
+            textures.erase(address);
+            completion->resources.push_back({address, {}, plan.final_writers.at(address), std::move(held)});
+            return true;
+        };
         for (size_t i = 0; i < encoder.destinations().size(); ++i) {
             const auto& destination = encoder.destinations()[i];
             const auto extent = plan.fills.extent(i);
             const auto* bytes = static_cast<const uint8_t*>(destination.buffer.contents);
             if (!bytes || destination.address != extent.address || destination.buffer.length != extent.size)
                 throw reject("ordered_completion_extent_mismatch");
+            if (retain_output(extent.address)) continue;
             const auto writer = plan.final_writers.at(extent.address);
             if (cache.optimized && writer.writer == SurfaceWriter::clear) {
                 completion->resources.push_back({extent.address, {bytes, extent.size}, writer});
@@ -2340,6 +2374,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         }
         for (const auto* backing : drawn_without_fill) {
             const auto& surface = backing->surface;
+            if (retain_output(surface.address)) continue;
+            // A resident input has only complete tiles. Empty padding is
+            // sufficient even if the current output falls back to staging.
             auto& payload = payloads.at(completion->resources.size());
             payload.resize(surface.size);
             tiled_writes.push_back({surface, readback.pixels(surface), payload, backing->bytes});
@@ -2355,6 +2392,10 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         // the publisher only after every resource has been validated.
         completion->direct_flip = std::move(transaction);
         if (trace) {
+            for (const auto& backing : initial_attachments)
+                if (backing.resident)
+                    std::fprintf(stderr, "uma_reuse\t%u\t%u\t%" PRIu64 "\t%zu\n", capture.sequence,
+                                 backing.resident->sequence, backing.surface.address, backing.surface.size);
             trace_metal_transfers(*completion, plan, tiled_flip != nil, cache.optimized,
                                   tile_begin, tile_end, fill_copy_ns);
             if (completion->direct_flip)
@@ -2679,8 +2720,15 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
             fail("invalid_initial_attachments");
         for (const auto& backing : input.initial_attachments) {
             const auto& surface = backing.surface;
-            if (backing.bytes.size() != surface.size || surface.size > initial_budget)
+            if (surface.size > initial_budget ||
+                surface != color_tiles(surface.address, surface.width, surface.height, surface.format))
                 fail("invalid_initial_attachment_extent");
+            if (const auto& held = backing.resident) {
+                if (!backing.bytes.empty() || held->surface != surface || held->queue != capture.queue_id ||
+                    !held->sequence || held->sequence >= capture.sequence ||
+                    size_t(surface.row_bytes()) * surface.height != surface.size)
+                    fail("invalid_resident_attachment");
+            } else if (backing.bytes.size() != surface.size) fail("invalid_initial_attachment_extent");
             initial_budget -= surface.size;
             initial.push_back(surface);
         }
@@ -2754,7 +2802,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.plan_us = elapsed_us(start);
         const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
                                             after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu, input.display,
-                                            input.observe_fragment, input.host_timing, input.direct_flip);
+                                            input.observe_fragment, input.host_timing, input.direct_flip, input.resident_output);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;
     }

@@ -377,7 +377,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             for (const auto& b : recording->sampled_backings)
                 uma::read(direct_memory, capture, "sampled_linear", b.resource.address, b.resource.bytes);
             for (const auto& b : recording->initial_attachments)
-                uma::read(direct_memory, capture, "attachment_tiled", b.surface.address, b.bytes);
+                if (!b.resident) uma::read(direct_memory, capture, "attachment_tiled", b.surface.address, b.bytes);
         }
         if (status.first_draw_scalar_reason &&
             std::string_view(status.first_draw_scalar_reason) == "unsupported_tiled_image" &&
@@ -682,7 +682,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             session.on_dcb = [&, share_inputs](const Event& event, gpu::Word sequence) {
                 // Capture, display ownership and queue reuse cannot pass the
                 // preceding submission, even with disjoint guest accesses.
-                engine.finish_gpu_writes();
+                cpu::finish_submission(engine);
                 if (!limits.headless_audio) session.pump_audio(limits.audio_sink);
                 if (limits.profile_live_cpu) {
                     engine.profile_frame(sequence);

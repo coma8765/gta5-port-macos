@@ -209,3 +209,28 @@ publication bytes and a separate GPU backup. Backup time includes submission
 and waiting. The backup and serialization may cost more than the saved copy.
 The local swizzle test checks subrange guards, padding and byte identity.
 Keep this disabled by default pending application measurements.
+
+### Resident attachments
+
+`PS5_UMA_RESIDENT=1` permits one authoritative non-flip render target up
+to 8 MiB on optimized replay. Only complete tiles in a standalone private
+2D texture qualify. The owner serializes rendering and detaches the successful
+texture from the writable pool. Matching initial attachments use a GPU blit
+to a fresh destination. This preserves the old version on cancellation or
+failed work. Live consumers retain their own references until completion.
+Different layouts, partial tiles, unpinnable spans and read-watch runs use
+staging.
+
+The ordinary deferred-writer fence includes the full guest range. A CPU
+read, partial store, conflicting mapping transition, incompatible capture,
+eviction or final drain materializes the bytes before continuing. A newer
+whole-surface writer on the identical allocation and generation can replace
+the version under the same fence without converting the old image. Labels
+follow fence installation. A failed readback prevents execution from resuming.
+
+The analyzer reports reuse blit traffic, conversions avoided, peak outstanding
+guest bytes and materialization latency. Physical memory can also include an
+in-flight consumer, its source and a temporary readback buffer. Materialization
+time is diagnostic and can overlap an existing owner interval. Synthetic
+chains cover RGBA8, RG16F and RGBA16F. The default remains staged pending
+application measurements of GPU reuse and first-read stalls.

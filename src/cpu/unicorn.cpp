@@ -598,6 +598,7 @@ private:
     std::unique_ptr<native_blocks::Cache> blocks;
     std::vector<GpuWriteRange> fenced;
     std::unique_ptr<UmaReads> uma_reads;
+    std::shared_ptr<const GpuVersion> retained;
     // Only guest helpers that emulate an instruction use CheckedMemory
     // for its operands. Ordinary Unicorn loads already have a memory hook.
     struct Emulation {
@@ -1449,6 +1450,48 @@ public:
         if (uma_reads) uma_reads->access(lease.address, lease.size, true);
     }
 #endif
+
+    std::shared_ptr<const GpuVersion> version() const {
+        if (gpu_failure) std::rethrow_exception(gpu_failure);
+        return retained;
+    }
+
+    void retain_output(std::shared_ptr<const GpuVersion> next) {
+        if (gpu_failure) std::rethrow_exception(gpu_failure);
+        if (!next || !next->sequence || !next->materialize || retirement_depth ||
+            (retained && next->sequence <= retained->sequence))
+            throw std::invalid_argument("invalid_gpu_version");
+        const auto& lease = next->lease;
+        if (retained) {
+            const auto& old = retained->lease;
+            // A full replacement inherits exactly the same fence. Its
+            // callback selects the latest version at the time of access.
+            if (old.address == lease.address && old.size == lease.size &&
+                old.owner == lease.owner && old.generation == lease.generation &&
+                current_gpu(*this, lease, true)) {
+                retained = std::move(next);
+                return;
+            }
+        }
+        finish_gpu_writes();
+        if (!current_gpu(*this, lease, true)) throw std::invalid_argument("invalid_gpu_lease");
+        auto publish = [this] {
+            auto completed = std::move(retained);
+            if (!current_gpu(*this, completed->lease, true))
+                throw std::invalid_argument("stale_gpu_version");
+            completed->materialize();
+            commit_gpu(*this, completed->lease);
+        };
+        const bool pending = defer_gpu_writes(std::array{GpuWriteRange{lease.address, lease.size}}, publish);
+        retained = std::move(next);
+        if (!pending) {
+            try { publish(); }
+            catch (...) {
+                gpu_failure = std::current_exception();
+                throw;
+            }
+        }
+    }
 
     void watch_outputs(uint32_t sequence, std::span<const GpuWriteRange> ranges, std::FILE* log) {
         if (ranges.empty()) return;
@@ -3206,6 +3249,21 @@ void commit_gpu(Engine& engine, const GpuLease& lease) {
     if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) return backend->commit_output(lease);
 #endif
     throw std::invalid_argument("invalid_gpu_lease");
+}
+
+std::shared_ptr<const GpuVersion> gpu_version(Engine& engine) {
+    if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) return backend->version();
+    return {};
+}
+
+void retain_gpu(Engine& engine, std::shared_ptr<const GpuVersion> next) {
+    auto* backend = dynamic_cast<CheckedEngine*>(&engine);
+    if (!backend) throw std::invalid_argument("unsupported_gpu_version");
+    backend->retain_output(std::move(next));
+}
+
+void finish_submission(Engine& engine) {
+    if (!gpu_version(engine)) engine.finish_gpu_writes();
 }
 
 void watch_uma_outputs(Engine& engine, uint32_t sequence, std::span<const GpuWriteRange> ranges,

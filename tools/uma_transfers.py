@@ -41,6 +41,10 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
     commands, frames, plans, times, pubs = set(), [], {}, {}, {}
     resources = defaultdict(dict)
     backups = {}
+    # The renderer can still consume a retained snapshot after CPU materialization.
+    # Only a subsequent overlapping publication supersedes that version.
+    resident, materialized, reuse = {}, {}, defaultdict(dict)
+    peak_resident = 0
     queues = set()
     outputs, mappings = {}, {}
     watched = set()
@@ -52,6 +56,25 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
         require(0 < size and base + offset + size <= 1 << 64 and gen < 1 << 64 and
                 (bool(gen) == bool(base)) and mappings.setdefault(gen, base) == base,
                 'invalid mapping identity')
+
+    def publish_versions(seq):
+        nonlocal peak_resident
+        for address, (kind, size, *_) in resources[seq].items():
+            for base, (producer, length) in list(resident.items()):
+                if base + length <= address or address + size <= base:
+                    continue
+                require(producer < seq, 'overlapping resident outputs')
+                if (producer, base) not in materialized:
+                    require(address == base and size == length,
+                            'partial replacement before materialization')
+                    if outputs:
+                        require(outputs.get((producer, base), ())[:2] == outputs.get((seq, address), ())[:2],
+                                'resident replacement changed allocation')
+                del resident[base]
+            if kind == 'target/resident':
+                resident[address] = seq, size
+        peak_resident = max(peak_resident, sum(n for a, (p, n) in resident.items()
+                                               if (p, a) not in materialized))
 
     def observe():
         for line in lines:
@@ -96,6 +119,21 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                 live[:] = remaining
                 live.append((address, end, (seq, address)))
                 outputs[seq, address] = gen, base, size
+            elif tag == 'uma_materialize':
+                seq, address, size, ns = unsigned(*fields)
+                key = seq, address
+                # If a fence cannot be installed the owner immediately
+                # materializes the new version inside publication.
+                immediate = (seq == len(pubs) + 1 and
+                             resources.get(seq, {}).get(address, ())[:2] == ('target/resident', size))
+                require(key not in materialized and (immediate or resident.get(address) == (seq, size)),
+                        'invalid resident materialization')
+                materialized[key] = ns
+            elif tag == 'uma_reuse':
+                seq, producer, address, size = unsigned(*fields)
+                require(seq == len(pubs) + 1 <= last and producer < seq and address not in reuse[seq]
+                        and resident.get(address) == (producer, size), 'invalid resident reuse')
+                reuse[seq][address] = size
             elif tag == 'uma_watch':
                 seq, = unsigned(*fields)
                 require(1 <= seq <= last and seq not in watched, 'duplicate or invalid watch')
@@ -130,13 +168,19 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                     if kind == 'fill':
                         require(path in ('fill_copy', 'fill_lease') and fmt == '-1' and not (w or h or stride)
                                 and host == (extent if path == 'fill_copy' else 0), 'bad fill')
+                    elif path == 'resident':
+                        require(kind == 'target' and seq == len(pubs) + 1 and
+                                fmt in ('0', '1', '2') and 0 < address <= (1 << 64) - extent and
+                                w % 128 == h % (64 if fmt == '2' else 128) == 0 and
+                                stride == w * (8 if fmt == '2' else 4) and extent == h * stride
+                                and not (blit or host), 'invalid resident layout')
                     else:
                         require(kind in ('flip', 'target') and fmt in ('0', '1', '2') and w and h and
                                 stride == w * (8 if fmt == '2' else 4) and
                                 (path == 'cpu_tile' or (kind == 'flip' and gpu_tile)), 'bad draw')
                         full = (w // 128) * (h // (64 if fmt == '2' else 128)) * 65536
                         require(host == (blit + extent - full if path == 'cpu_tile' else 0), 'bad tile copy')
-                    require(address not in resources[seq] and extent and blit == h * stride and
+                    require(address not in resources[seq] and extent and (path == 'resident' or blit == h * stride) and
                             tile == (extent if gpu_tile else 0), 'bad Metal transfer')
                     resources[seq][address] = (kind + '/' + path, extent, host, blit, tile)
                 elif tag == 'uma_direct_time':
@@ -148,6 +192,7 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                 elif tag == 'uma_publish':
                     require(seq == len(pubs) + 1, 'out of order publication')
                     pubs[seq] = unsigned(*row)
+                    publish_versions(seq)
                 else:
                     raise ValueError('invalid transfer marker: ' + tag)
 
@@ -155,6 +200,8 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
     clock = outer.measure(observe(), 1, last, rows=True, upper_only=True)
     require(len(commands) == len(times) == len(pubs) == last, 'incomplete transfer log')
     require(not watched or len(watched) == last, 'incomplete watch')
+    require(not (watched and (peak_resident or materialized)), 'resident and guest watch are incompatible')
+    require(all((p, a) in materialized for a, (p, _) in resident.items()), 'missing final materialization')
     if outputs or watched:
         require(len(outputs) == sum(map(len, resources.values())) and all(
             address in resources[seq] and resources[seq][address][1] == size
@@ -177,21 +224,33 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
         backup_ns, backup_bytes = backups.get(seq, (0, 0))
         require(direct == ([backup_bytes] if seq in backups else []) and
                 backup_ns <= start - f['submit_ns'], 'inconsistent direct backup')
+        held = sum(r[1] for r in resources[seq].values() if r[0] == 'target/resident')
         due[ret].append(dict(sequence=seq, resource_bytes=size, label_bytes=labels,
-                             host_publication_bytes=size-backup_bytes, gpu_backup_bytes=backup_bytes,
+                             host_publication_bytes=size-backup_bytes-held, gpu_backup_bytes=backup_bytes,
                              backup_ns=backup_ns,
                              checks_ns=checked-start, movement_ns=copied-checked, labels_ns=released-copied,
                              observe_ns=observed-retired, join_ns=join, observed_ns=observed,
                              worker_tile_ns=end-begin, worker_fill_ns=fill))
+        if seq in reuse:
+            due[ret][-1].update(gpu_reuses=len(reuse[seq]), gpu_reuse_bytes=sum(reuse[seq].values()))
         if ret >= first:
             for address, (kind, extent, host, blit, tile) in resources[seq].items():
                 shared = kind == 'flip/direct_tile'
                 counts = dict(outputs=1, guest_bytes=extent, host_staging_bytes=host,
-                              host_publication_bytes=0 if shared else extent,
+                              host_publication_bytes=0 if shared or kind == 'target/resident' else extent,
                               gpu_backup_bytes=backup_bytes if shared else 0,
                               backup_ns=backup_ns if shared else 0,
                               gpu_blit_bytes=blit, gpu_tile_bytes=tile)
                 key = seq, address
+                if kind == 'target/resident':
+                    # Charge the later conversion to its producer. Its stall may
+                    # already be inside an owner interval, so never add to wall.
+                    moved = extent if key in materialized else 0
+                    counts.update(materializations=int(key in materialized),
+                                  conversions_avoided=int(key not in materialized),
+                                  conversion_bytes_avoided=extent-moved,
+                                  host_materialization_bytes=moved, gpu_blit_bytes=moved,
+                                  materialization_ns=materialized.get(key, 0))
                 if watched:
                     counts.update(guest_read_events=traffic[key]['guest_read_events'],
                                   guest_read_bytes=traffic[key]['guest_read_bytes'],
@@ -223,10 +282,20 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                              cpu_upper_ns=c['cpu_upper_ns'], host_ns=c['host_ns'],
                              return_wall_ns=c['return_wall_ns']))
 
-    payload = sum(v['host_bytes'] for v in capture.values()) + sum(
+    held_counts = metal.get('target/resident', Counter())
+    if held_counts or any(pubs[s][0] >= first for s in reuse):
+        stalls = [ns for (seq, _), ns in materialized.items() if pubs[seq][0] >= first]
+        detail = dict(residency=dict(
+            run_peak_pending_bytes=peak_resident, materialization_stall=stats(stalls) if stalls else None,
+            gpu_reuses=sum(e.get('gpu_reuses', 0) for r in rows for e in r['events']),
+            gpu_reuse_bytes=sum(e.get('gpu_reuse_bytes', 0) for r in rows for e in r['events'])))
+    else:
+        detail = {}
+    payload = held_counts['host_materialization_bytes'] + sum(v['host_bytes'] for v in capture.values()) + sum(
         v['host_publication_bytes'] + v['host_staging_bytes'] for v in metal.values())
-    detail = dict(capture_allocations=allocation_rows(capture_groups),
-                  output_allocations=allocation_rows(output_groups)) if allocations else {}
+    if allocations:
+        detail.update(capture_allocations=allocation_rows(capture_groups),
+                      output_allocations=allocation_rows(output_groups))
     return dict(first=first, last=last, diagnostic_only=True, capture=capture, metal=metal,
                 guest_watch=bool(watched), output_identities=bool(outputs), **detail,
                 tracked_host_payload_bytes=payload,
