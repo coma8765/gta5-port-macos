@@ -53,8 +53,14 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         pristine();
     }
     pack.write(input,bindings,{});
-    const indexed_detail::Bank inherited{{0,0},{0x202,0xcc0010},{0x30e,UINT32_MAX},{0x30f,UINT32_MAX},
-        {0x2f9,0x2d},{0x8c,0xaa99aaaa},{0x206,0x43f},{0x8d,0},{0x83,0xffff}};
+    auto raster = IndexedRasterQueue::initial();
+    const auto& inherited = raster.inherited(input);
+    try {
+        (void)indexed_pass_raster(bindings.front(),packed,{});
+        throw std::runtime_error("accepted_missing_raster_state");
+    } catch (const gpu::Error& e) {
+        check(std::string_view(e.reason) == "missing_indexed_raster_register");
+    }
     for (auto reg : {0x200,0x205,0x207,0x2f8,0x30e,0x80,0x94,0x110}) {
         auto bad = bindings.front();
         bad.cx[reg] = reg==0x30e ? 0 : UINT32_MAX;
@@ -72,9 +78,12 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
     // The first draw paints the DCC attachment green. The second samples
     // that staged image through the binder, retaining the red compute
     // clear on the right half. The final release stays private until commit.
-    for (std::string_view mode : {"missing","stale","rollback","commit"}) {
+    for (std::string_view mode : {"missing","future","stale","rollback","commit"}) {
+        auto pending = raster.pending(input);
+        // Passing the successor to the same submission must fail even
+        // when its final controls happen to be supported.
         auto provider = generated_metal_provider(pack.root,pack.pins,
-            mode=="missing" ? indexed_detail::Bank{} : inherited);
+            mode=="missing" ? IndexedRasterQueue{} : mode=="future" ? pending : raster);
         if (!provider.draw()) throw std::runtime_error("indexed_metal_unavailable");
         ScopedIndexedWork work;
         work.launches.push_back({state,{}});
@@ -94,6 +103,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
                 check(!result[i] && result[i+1]==(green?255:0) && result[i+2]==(green?0:255) && result[i+3]==255);
             }
             journal.commit();
+            raster = std::move(pending);
             check(mode=="commit" && read(image,tile)==result && read(label,8).front()==31);
             for (auto r : {packed.color,packed.keys,linear.color,gpu::BufferRange{label,8}})
                 engine.write(r.address,std::vector<uint8_t>(r.bytes));
@@ -101,12 +111,16 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         } catch (const gpu::Error& e) {
             if (mode=="stale" && std::string_view(e.reason)=="changed_indexed_binding" && work.next==1)
                 engine.write(index,saved);
-            else if (mode!="missing" || std::string_view(e.reason)!="missing_indexed_raster_register" || work.next)
+            else if ((mode!="missing" && mode!="future") ||
+                     std::string_view(e.reason)!="unverified_indexed_raster_queue" || work.next)
                 throw;
         } catch (const std::runtime_error& e) {
             if (mode!="rollback" || std::string_view(e.what())!="scoped_write_failed" || interrupted.calls()!=6)
                 throw;
         }
+        auto next = input;
+        if (mode=="commit") ++next.sequence;
+        check(raster.inherited(next).at(0x95) == (mode=="commit" ? 0x800040u : 0x40004000u));
         pristine();
     }
     enum class Fault { missing, binding, alias, shape, short_plane, no_acquire, kernel, rollback, none };
