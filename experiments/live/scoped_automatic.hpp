@@ -49,8 +49,6 @@ inline ScopedGraphicsResult execute_scoped_automatic(cpu::Engine& engine, const 
     const auto& flip = frame.flip;
     video.validate_surface(engine, mappings, flip.handle, flip.buffer);
     const auto& registration = *video.registration(flip.handle);
-    const auto attrs = std::bit_cast<std::array<uint32_t,20>>(registration.attribute);
-    if (attrs[1] || attrs[8]) throw std::runtime_error("unsupported_automatic_display");
     const auto attachment = match_registered_attachment(frame, registration);
     auto ticket = completions.reserve(flip.buffer, frame.rendering_wait
         ? std::optional<uint32_t>{frame.rendering_wait->index} : std::nullopt);

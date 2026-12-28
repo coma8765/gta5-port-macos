@@ -128,6 +128,30 @@ int main() try {
         std::vector<gpu::Snapshot> memory;
         for (const auto& r : paused.resources) memory.push_back({r.address, r.bytes});
         const auto& packet = std::get<gpu::CommandEvent>(inputs.frame.events.back());
+        // A nonzero guest slot and terminal wait must name the registered
+        // attachment regardless of the channel order used for scanout.
+        auto display_frame = inputs.frame;
+        display_frame.flip.buffer = 5;
+        display_frame.rendering_wait = gpu::RenderingWaitRequest{0, 1, 4};
+        const auto target = gpu::tiled_target(packet);
+        services::VideoBuffers::Registration registration{1, {target.address + target.size, target.address}, {}, 4};
+        for (auto format : {0u, 0x22000000u}) {
+            std::array<uint32_t, 20> attrs{0, 0, 0, target.width, target.height, 0, 0, 0, format, 0x80000000};
+            registration.attribute = std::bit_cast<decltype(registration.attribute)>(attrs);
+            const auto match = runtime::match_registered_attachment(display_frame, registration);
+            check(match.draw_offset == packet.offset && match.surface == target);
+            QueueCompletion queue(gpu::video_slot_count);
+            auto ticket = queue.reserve(display_frame.flip.buffer, display_frame.rendering_wait->index);
+            check(ticket.slot_ticket == 1 && ticket.wait_ticket == 0);
+            attrs[1] = 1;
+            registration.attribute = std::bit_cast<decltype(registration.attribute)>(attrs);
+            try {
+                (void)runtime::match_registered_attachment(display_frame, registration);
+                check(false);
+            } catch (const gpu::Error& error) {
+                check(std::string_view(error.reason) == "submission_registration_linear_display");
+            }
+        }
         const auto last = gpu::PrimitiveViews(packet, memory, gpu::FramePolicy::generic).checked_vertices();
         check(last.address == 0x2000000 + 24 * 32 && last.records == 12);
         for (const auto& event : inputs.frame.events) {
