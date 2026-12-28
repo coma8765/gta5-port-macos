@@ -11,7 +11,7 @@ namespace {
 #include "service_fixture.inc"
 
 constexpr uint64_t code = 0x1800000, ret = code + 5, plt = code + 0x80;
-constexpr uint64_t done = code + 0x100, stub = code + 0x200;
+constexpr uint64_t done = code + 0x100, stub = code + 8192;
 constexpr uint64_t data = code + 16384, slot = data + 4096, sp = data + 8192, fs = data + 2048;
 constexpr std::array traps{Trap{stub, stub + 1}, Trap{done, done + 1}};
 
@@ -36,7 +36,9 @@ enum class Case { ready, sine, disjoint, repeat, last_tick, short_budget, traced
 void exercise(Case scenario) {
     auto engine = cpu::fexcore();
     cpu::enable_native_instruction_guard(*engine);
-    engine->map(code - 4096, 3 * 4096, 5);
+    const bool execute_only = scenario == Case::disjoint;
+    engine->map(code - 4096, 3 * 4096, execute_only ? 1 : 5);
+    engine->map(stub, 4096, 5);
     engine->map(data, 16384, 6);
     engine->protect_data(data, 16384, 6);
     engine->write(code, service_image);
@@ -63,6 +65,9 @@ void exercise(Case scenario) {
     if (scenario == Case::disjoint) {
         const cpu::GpuWriteRange fence{data + 3 * 4096, 8};
         check(engine->defer_gpu_writes({&fence, 1}, [&] { ++joined; }), "disjoint fence");
+        std::array<uint8_t, 5> bytes;
+        check(engine->memory().read(code, bytes) != cpu::CopyResult::ok &&
+              direct.compiled(ret, slot, plt), "instruction proof granted guest data access");
     }
     if (scenario == Case::ready) {
         const auto& request = calls.request;

@@ -2801,9 +2801,11 @@ public:
     uint64_t span_writes() const { return host_span_writes(); }
 #endif
     bool read_scalar_text(uint64_t pc, std::span<uint8_t> out) override {
+        // Match Engine::read's immutable instruction inspection, including
+        // execute-only text. No guest data grant or cross-page borrow.
         if (!use_hosts || (out.size() != 5 && out.size() != 6) ||
-            !service_read_ready(pc, out.size()) || !pages.immutable(pc, out.size())) return false;
-        const auto* code = pages.lookup(pc, out.size(), 4);
+            out.size() > 4096 - pc % 4096 || !service_read_ready(pc, out.size())) return false;
+        const auto* code = pages.text(pc);
         if (!code) return false;
         std::memcpy(out.data(), code, out.size());
         return true;

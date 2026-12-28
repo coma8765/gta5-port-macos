@@ -291,7 +291,9 @@ The launch retains its preparation deadline until the loaded text matches.
 Only the ordinary single-runnable main-thread drain can lend the CPU a
 prepared `sinf` or `cosf` binding. The live generated PLT exit must match
 the immutable direct CALL, jump, slot, stub, TLS and stack word. The CPU
-drops borrowed ranges and checks cancellation and the remaining budgets.
+may inspect a single-page instruction on execute-only text without granting
+guest data reads. It drops borrowed ranges and checks cancellation and the
+remaining budgets.
 Tracing, finite deadlines, nonfinite inputs and overlapping GPU writes
 take the ordinary path. Disjoint pending writes require active page fences.
 The existing scalar helper replaces just the low float in XMM0.

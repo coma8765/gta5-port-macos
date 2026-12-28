@@ -128,6 +128,14 @@ void privileged_reads(bool enabled) {
         engine->write(address,first);
         read(address, first, false);
     }
+    if (auto* text = cpu::native_service_text(*engine)) {
+        std::array<uint8_t, 5> call{};
+        check(text->read_scalar_text(code, call) && std::memcmp(call.data(), next.data(), call.size()) == 0,
+              "execute-only CALL inspection");
+        const auto saved = call;
+        for (auto address : {code+4096-4, wx-4, wx, wx+4096, data})
+            check(!text->read_scalar_text(address, call) && call == saved, "unsafe CALL inspection");
+    }
     const cpu::GpuWriteRange invalid{code,8}, fence{data,8};
     check(!engine->defer_gpu_writes({&invalid,1},[] {}),"executable GPU write");
     unsigned joined = 0;
