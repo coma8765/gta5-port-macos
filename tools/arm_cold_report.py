@@ -58,11 +58,12 @@ def summary(lines):
     selected, first, drain, dropped = map(int, session)
     spans = [(int(a), int(b), k) for k, a, b in rows('ARM_COLD_SPAN')]
     image, = [a for a, b, k in spans if k == 'image']
-    require(not dropped and selected <= image <= first <= drain, 'incomplete startup trace')
+    require(0 <= dropped and selected <= image <= first <= drain, 'incomplete startup trace')
+    result.update(trace_complete=not dropped, dropped=dropped)
     result.update(image_to_guest_ms=(first-image)/1e6, guest_to_drain_ms=(drain-first)/1e6)
     if not times:
         elapsed, = split_spans([(a, b) for a, b, _ in spans], [selected, drain])
-        return dict(result, complete=False, partial_native_compilation_ms=elapsed/1e6)
+        return dict(result, complete=False, partial_native_compilation_ms=None if dropped else elapsed/1e6)
     require(first <= times[0], 'invalid first retirement')
     blocked = list(split_spans([(a, b) for a, b, _ in spans], [selected, *times, drain]))
     early = {k for a, b, k in spans if image <= a < b <= first}
@@ -78,9 +79,9 @@ def summary(lines):
     require(min(delta) >= 0, 'decreasing checked compile time')
     result.update(complete=True, selection_to_guest_ms=(first-selected)/1e6,
                   selection_to_flip_ms=(times[0]-selected)/1e6,
-                  compiled_before_guest={'codegen', 'publish'} <= early,
-                  native_to_first_flip_ms=blocked[0]/1e6,
-                  native_largest_later_ms=max(blocked[1:])/1e6,
+                  compiled_before_guest=None if dropped else {'codegen', 'publish'} <= early,
+                  native_to_first_flip_ms=None if dropped else blocked[0]/1e6,
+                  native_largest_later_ms=None if dropped else max(blocked[1:])/1e6,
                   checked_first_return_ms=delta[0]/1e6,
                   checked_largest_later_ms=max(delta[1:], default=0)/1e6)
     links = [unique([(k, int(v)) for k, v in (x.split('=') for x in row)]) for row in rows('ARM_COLD_LINKS')]
@@ -100,6 +101,9 @@ def summary(lines):
                 'invalid guest charges')
         result[name] = dict(guest=total, cold_native=native, checked_calls=attempts,
                             fex_retired=fex, fex_pct=100*fex/total, outside_cold_pct=100*(total-native)/total)
+        if all(k in cold[0] for k in ('setup_ns', 'compile_ns', 'publish_ns')):
+            result[name]['native_setup_emit_publish_ms'] = difference(
+                [r['setup_ns']+r['compile_ns']+r['publish_ns'] for r in cold])/1e6
         if links:
             invocations = difference([r['invocations'] for r in links])
             require(invocations >= 0 and invocations+attempts > 0, 'invalid invocation count')
@@ -139,4 +143,4 @@ if __name__ == '__main__':
         parser.add_argument(name, type=Path)
     report = compare(**vars(parser.parse_args()))
     print(json.dumps(report, indent=2))
-    raise SystemExit(0 if report['parity'] else 1)
+    raise SystemExit(0 if report['parity'] and report['trace_complete'] else 1)

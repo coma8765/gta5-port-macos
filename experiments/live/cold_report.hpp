@@ -27,7 +27,7 @@ public:
     }
     void interval(const char* stage, uint64_t begin, uint64_t end) override {
         std::lock_guard guard(lock);
-        if (spans.size() < 524288) spans.push_back({stage, begin, end});
+        if (spans.size() < 1048576) spans.push_back({stage, begin, end});
         else ++dropped;
     }
     void miss(uint64_t pc, const char* reason, uint64_t ns) override {

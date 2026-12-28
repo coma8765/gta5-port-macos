@@ -33,8 +33,10 @@ class ColdReport(unittest.TestCase):
         self.assertFalse(summary(rows[:-1])['complete'])
         with self.assertRaises(ValueError):
             summary(rows+rows[-1:])
-        with self.assertRaises(ValueError):
-            summary(['ARM_COLD_SESSION 1 8 21 1']+rows[1:])
+        dropped = summary(['ARM_COLD_SESSION 1 8 21 1']+rows[1:])
+        self.assertFalse(dropped['trace_complete'])
+        self.assertIsNone(dropped['native_to_first_flip_ms'])
+        self.assertEqual(dropped['startup']['checked_calls'], 3)
 
 
 if __name__ == '__main__':
