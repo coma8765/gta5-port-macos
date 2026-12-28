@@ -1,6 +1,8 @@
 #include "../../src/cpu/arm_native.hpp"
+#include "../../src/cpu/guest_integer.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 using ps5::cpu::arm_native::WindowCache;
 using ps5::cpu::FexMemory;
@@ -18,6 +21,32 @@ constexpr uint64_t page = 4096, base = 0x1000020000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void contention() {
+    FexMemory memory;
+    auto* p = memory.map(base, page, 6);
+    std::memset(p, 0, 8);
+    std::atomic<unsigned> ready{};
+    auto increment = [&] {
+        uint64_t observed = 0;
+        ++ready;
+        while (ready != 2) std::this_thread::yield();
+        for (unsigned i = 0; i < 1024;) {
+            const auto old = observed;
+            check(ps5::cpu::integer::locked_cmpxchg(base, p, observed, old+1), "atomic grant");
+            if (observed == old) {
+                ++observed;
+                ++i;
+            }
+        }
+    };
+    std::thread worker(increment);
+    increment();
+    worker.join();
+    uint64_t total;
+    std::memcpy(&total, p, 8);
+    check(total == 2048, "lost atomic update");
 }
 
 void boundaries() {
@@ -234,6 +263,7 @@ void measure_index(const char* label, unsigned stride) {
 }
 
 int main(int argc, char** argv) {
+    contention();
     boundaries();
     revocation();
     differential();

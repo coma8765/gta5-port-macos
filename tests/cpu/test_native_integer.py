@@ -32,6 +32,15 @@ def flag_graph(code, path, roots=(0,)):
 
 
 class NativeInteger(unittest.TestCase):
+    def test_locked_cmpxchg_fusion(self):
+        # A mismatch replaces RAX. The next access cannot reuse the old grant.
+        blocks, _, _ = arm_native.inventory([dict(pc=0x100000, hex='f0480fb108 488b10', retired=1)], 1)
+        self.assertEqual(len(blocks[0x100000]), 2)
+        self.assertFalse(arm_native.fuse(blocks[0x100000]))
+        for code in ('480fb10f', 'f00fb10f', '64f0480fb10f', '67f0480fb10f'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                arm_native.lower(decode(code))
+
     def test_inherited_carry(self):
         # ADD, then a faultable store followed by two readers. Neither
         # branch overwrites the flags, even on a side exit.
@@ -76,7 +85,7 @@ class NativeInteger(unittest.TestCase):
     def test_refuse_unsupported(self):
         # Locked memory RMW, segment base, high byte, segmented indirect, 128-bit vector,
         # RIP-relative two-operand IMUL (different reference RIP base).
-        for code in ('f066010f', 'ff07', '48d327', '640fb707', '0f94c4', '64ff10',
+        for code in ('f066010f', 'fe07', '48d327', '640fb707', '0f94c4', '64ff10',
                      '0f28c1', '480faf0500000000', '670fb707', 'f0ff07'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
@@ -91,10 +100,25 @@ class NativeInteger(unittest.TestCase):
     def test_refuse_unsupported_inc_dec_btr_and_packed_add(self):
         # Locked or narrow memory updates, bit strings, immediate or narrow
         # BTR, and packed adds with a memory source or 128-bit destination.
-        for code in ('f048ff07', 'f048ff0f', 'ff0f', '480fb317', '480fbaf001',
+        for code in ('f048ff07', 'f048ff0f', 'fe0f', '480fb317', '480fbaf001',
                      '0fb3d0', 'c5f5fc07', 'c5f5fe07', 'c5f1fcc0', 'c5f1fec0'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
+
+    def test_refuse_unsupported_packed_variants(self):
+        # Keep other operand widths, memory directions and register forms checked.
+        for code in ('c4e3fd00071b', 'c4e27d20c1', 'c5f56b07', 'c5f164c2',
+                     'c4e27d59c1', 'c4e37d390701', 'c5f162c2', 'c5fd6f07',
+                     'c5f97f07', 'c5f96fc2'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                arm_native.lower(decode(code))
+
+    def test_refuse_unsupported_integer_variants(self):
+        for code in ('f066ff0f', '480fab17', '480fbae801', '0fabd0', 'f3480fbc07',
+                     '480fbcc1', 'c4e2e8f507', 'c4e268f5c1', '481907', '19c0',
+                     '66f7f1', '0fc8'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                native_integer.lower(decode(code))
 
     def test_indirect_targets(self):
         for code in ('ffd0', 'ff10', 'ff20', 'ff25f0ffffff'):
@@ -113,7 +137,8 @@ class NativeInteger(unittest.TestCase):
             bodies = []
             for code in ('486bc1ff', '0faf07', '668907', '668b07', '480fbf07',
                          '0fb707', '6683f8ff', 'ffc0', '48ffc8', '0f9507',
-                         '0f4407', '48c1e002', 'd3e0', '99', 'f7f9', '48f7f9'):
+                         '0f4407', '48c1e002', 'd3e0', '99', 'f7f9', '48f7f9',
+                         '48f7f1', '48f737', '4819c0', '81d8ffffffff', 'c4e2e8f5d1'):
                 insn = decode(code)
                 lines, targets, cc = native_integer.lower(insn)
                 self.assertEqual(targets, [insn.address + insn.size])
@@ -222,6 +247,32 @@ int main() {
     m.flags = 0x805;
     op_0f4407(m);
     assert(m.left == 15 && r[0] == 0x80000000 && m.flags == 0x805);
+
+    // Unsigned division refuses zero, overflow, and faults before retirement.
+    m.flags = 0x845;
+    r[1] = r[2] = 0;
+    refuse(op_48f7f1);
+    r[1] = r[2] = 1;
+    refuse(op_48f7f1);
+    refuse(op_48f737);
+    r[0] = 1;
+    r[1] = 2;
+    op_48f7f1(m);
+    assert(r[0] == (1ULL << 63) && r[2] == 1 && m.flags == 0x845);
+    op_4819c0(m);
+    assert(r[0] == UINT64_MAX && m.flags == 0x95);
+    op_81d8ffffffff(m);
+    assert(r[0] == UINT32_MAX && m.flags == 0x95);
+    r[1] = UINT64_MAX;
+    r[2] = 63;
+    op_c4e2e8f5d1(m);
+    assert(r[2] == INT64_MAX && m.flags == 0);
+    r[2] = 64;
+    op_c4e2e8f5d1(m);
+    assert(r[2] == UINT64_MAX && m.flags == 0x81);
+    r[2] = 256;
+    op_c4e2e8f5d1(m);
+    assert(r[2] == 0 && m.flags == 0x40);
 }
 '''
 
