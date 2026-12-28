@@ -87,7 +87,8 @@ struct VertexRange { Word base, minimum, maximum; };
 // Resolve non-static semantics against the effective index interval. A
 // resource can be shared by multiple attributes with different offsets.
 inline ShaderVertexStageInfo vertex_inputs(const Stage& vs, const IndexedPassBindings& pass,
-                                          std::span<const ps5::gpu::Snapshot> memory, VertexRange& range) {
+                                          std::span<const ps5::gpu::Snapshot> memory, VertexRange& range,
+                                          bool retained=false) {
     using ps5::gpu::resource_range;
     const auto& h = vs.allocation.header;
     auto field = [&](size_t at, size_t bytes) { return ps5::gpu::program_detail::read_field(h, at, bytes); };
@@ -142,10 +143,11 @@ inline ShaderVertexStageInfo vertex_inputs(const Stage& vs, const IndexedPassBin
                            format <= 71 ? 8 : format <= 74 ? 12 : 16;
         const Word instance = (attr>>26)&1;
         const Word first = instance ? 0 : minimum, last = instance ? p.instances-1 : maximum;
-        if (!address || stride >= 16384 || last >= fields[2] || offset+bytes > stride)
+        const bool prefix = retained && ps5::gpu::indexed_instance_prefix(attr,fields[3]);
+        if (!address || stride >= 16384 || !fields[2] || (last >= fields[2] && !prefix) || offset+bytes > stride)
             throw std::runtime_error("invalid_indexed_vertex_extent");
         ps5::gpu::check_resource_range(address, Address(fields[2])*stride);
-        resource_range(address+offset+Address(first)*stride, Address(last-first)*stride+bytes, memory);
+        resource_range(address+offset+Address(first)*stride, Address(std::min(last,fields[2]-1)-first)*stride+bytes, memory);
         fields[0] = Word(address+offset);
         fields[1] = (fields[1]&0xffff0000) | Word((address+offset)>>32);
         info.resourcesDst[i] = {int(semantic.hardware_mapping), int(semantic.size_in_elements),
@@ -158,7 +160,8 @@ inline ShaderVertexStageInfo vertex_inputs(const Stage& vs, const IndexedPassBin
 // Build both linked requests synchronously. The capture must be the immutable
 // one used by the common pass reducer. Compilation and verification of every
 // reflected binding remain the consumer's responsibility.
-inline void with_requests(const SubmissionCapture& capture, const IndexedPassBindings& pass, auto&& consume) {
+inline void with_requests(const SubmissionCapture& capture, const IndexedPassBindings& pass, auto&& consume,
+                          bool retained=false) {
     const Registers regs{pass};
     const auto& p = pass.index;
     const auto stages = require_context(regs, 0x2d5);
@@ -182,7 +185,7 @@ inline void with_requests(const SubmissionCapture& capture, const IndexedPassBin
         memory.push_back({resource.address,std::as_bytes(std::span(resource.bytes))});
     }
     VertexRange range{};
-    const auto vertex = vertex_inputs(vs,pass,snapshots,range);
+    const auto vertex = vertex_inputs(vs,pass,snapshots,range,retained);
     const std::array linked{
         LinkedProgram{ProgramRole::Main,vs.binary(ShaderStage::Vertex),0x8c,8,vs.users},
         LinkedProgram{ProgramRole::Fragment,ps.binary(ShaderStage::Fragment),0xc,0,ps.users}};

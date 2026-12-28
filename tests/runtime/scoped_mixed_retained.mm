@@ -19,7 +19,7 @@ void reject(std::string_view reason, auto action) {
 void check_mixed_retained(const MixedIndexedRun& run) {
     @autoreleasepool {
         const auto& passes = run.bindings.prefix.at(0).passes;
-        const auto target = resolve_indexed_attachment(passes.at(0));
+        const auto target = resolve_indexed_attachment(passes.at(0),true);
         check(passes.size()==2 && target.width==128 && target.height==128);
         // Exercise the global ordinal split without creating hundreds of
         // shader artifacts or treating window-local pins as global receipts.
@@ -45,9 +45,9 @@ void check_mixed_retained(const MixedIndexedRun& run) {
         reject("invalid_retained_batch",inspect);
         batch.first_ordinal = 256;
         auto& last = batch.passes.back();
-        last.cx[0x318]++;
+        last.cx[0x318]+=256;
         reject("indexed_attachment_change",inspect);
-        last.cx[0x318]--;
+        last.cx[0x318]-=256;
         last.cx[0x205] = 0;
         reject("unsupported_indexed_raster",inspect);
         last.cx[0x205] = 0x240;
@@ -87,7 +87,7 @@ void check_mixed_retained(const MixedIndexedRun& run) {
                     if (mode=="index") ++w.pass.index.instances;
                     if (mode=="register") ++w.pass.sh.at(12);
                     if (mode=="segment") w.capture.commands.address += 4;
-                    if (mode=="pending") w.pending_fragment.direct_images.set(0);
+                    if (mode=="pending") w.fragment_layout.direct_images.set(0);
                     if (mode=="stale") w.capture.resources.back().bytes.back() ^= 1;
                 }
                 return w;
@@ -128,5 +128,16 @@ void check_mixed_retained(const MixedIndexedRun& run) {
             }
             check(std::ranges::all_of(initial,[](auto byte) { return byte==0x5a; }));
         }
+        check(!live_mixed_renderer({}));
+        IndexedCompilerTools tools{INDEXED_TEST_PYTHON,INDEXED_TEST_EXPORTER,generated.root,
+                                   "/validator","/translate"};
+        std::vector<uint8_t> staged(target.color.bytes);
+        run.journal.read_ordered_image(target.color.address,staged);
+        check(staged[2]==255 && staged[1]==0);
+        check(live_mixed_renderer(tools)(run)==2);
+        run.journal.read_ordered_image(target.color.address,staged);
+        for (size_t i=0;i<staged.size();i+=4)
+            check(!staged[i] && staged[i+1]==255 && !staged[i+2] && staged[i+3]==255);
+        reject("invalid_mixed_dense_producer",[&] { live_mixed_renderer(tools)(run); });
     }
 }

@@ -101,6 +101,8 @@ struct MixedIndexedRun {
 };
 using MixedIndexedRenderer = std::function<size_t(const MixedIndexedRun&)>;
 
+MixedIndexedRenderer live_mixed_renderer(const std::optional<IndexedCompilerTools>&);
+
 // Owned by the graphics queue. A checkpoint without CX cannot establish
 // reset, even if the next command starts with an empty restore.
 class IndexedLiveQueue {

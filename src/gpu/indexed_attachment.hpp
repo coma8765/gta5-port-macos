@@ -2,7 +2,7 @@
 #include "gpu/dcc_sample.hpp"
 
 namespace ps5::gpu {
-enum class IndexedAttachmentFormat { rgb10a2_dcc, bgra8_linear };
+enum class IndexedAttachmentFormat { rgb10a2_dcc, bgra8_linear, bgra8_tiled };
 
 struct IndexedAttachment {
     IndexedAttachmentFormat format;
@@ -13,7 +13,7 @@ struct IndexedAttachment {
 // AnyPS5 7251c7a8 State.cpp DecodeColorBuffer and ColorTargetLayout.cpp.
 // Read relative context offsets. A high address extension of zero must be
 // explicitly present, just like the low address and the surface geometry.
-inline IndexedAttachment indexed_attachment_from_cx(auto&& get) {
+inline IndexedAttachment indexed_attachment_from_cx(auto&& get, bool retained=false) {
     auto address = [&](Word lo, Word hi) {
         const auto high = get(hi);
         if (high > 255) throw Error{"invalid_indexed_attachment_address",0};
@@ -30,6 +30,13 @@ inline IndexedAttachment indexed_attachment_from_cx(auto&& get) {
         (!fmask || fmask == color)) {
         const auto layout = rgb10a2_dcc_layout(color,keys,width,height);
         return {IndexedAttachmentFormat::rgb10a2_dcc,layout.color,layout.keys,width,height,width*4};
+    }
+    // Same BGRA8 swap and export as the linear plane, SW_64KB_R_X
+    // instead of SW_LINEAR. Reject fast clear, DCC and auxiliary planes.
+    if (retained && info==0x8828 && control==0x48 && mode==0x4dc6c000 &&
+        !keys && (!fmask || fmask==color)) {
+        const auto tiles=rgba_tiles(color,width,height);
+        return {IndexedAttachmentFormat::bgra8_tiled,{color,tiles.size},{},width,height,width*4};
     }
     if (info == 0x8828 && control == 0x48 && mode == 0x4dc00000 && !keys && !fmask) {
         // SW_LINEAR dense rows must already satisfy the 256-byte pitch.

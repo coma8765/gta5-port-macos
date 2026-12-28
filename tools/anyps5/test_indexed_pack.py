@@ -75,6 +75,30 @@ class IndexedPack(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         return pair
 
+    def test_window_export(self):
+        if not translator or not validator:
+            self.skipTest("requires indexed export tools")
+        context = self.root / "context"
+        subprocess.run([fixture, "--write-window", self.frame, context], check=True)
+        capture_hash = exporter.sha(self.frame.read_bytes())
+        state_hash = exporter.sha(context.read_bytes())
+        out = self.root / "window"
+        r, w = os.pipe()
+        with os.fdopen(r, "rb") as reader:
+            try:
+                subprocess.run([sys.executable, "-B", exporter.__file__, self.frame, out,
+                                "--first-draw", compiler, "--translate-stage", translator,
+                                "--spirv-val", validator, "--receipt-fd", str(w),
+                                "--sha256", capture_hash, "--window", context,
+                                "--window-sha256", state_hash], check=True, pass_fds=(w,))
+            finally:
+                os.close(w)
+            pin = exporter.sha((out/"pair256"/"manifest.json").read_bytes())
+            self.assertEqual(reader.read(), struct.pack("<4s32s32sII32s", b"IPW1", bytes.fromhex(capture_hash),
+                             bytes.fromhex(state_hash), 256, 35+256*5, bytes.fromhex(pin)))
+        self.assertEqual(list(out.iterdir()), [out/"pair256"])
+        self.compile_pair(256, "independent", error="unsupported_scoped_indexed_submission")
+
     def test_identity(self):
         self.assertEqual([d["packet_word_offset"] for d in self.draws], [35, 95])
         cold = self.compile_pair(0, "cold")

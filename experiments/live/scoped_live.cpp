@@ -252,7 +252,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Counter counter;
     services::Heap heap;
     std::stop_source file_stop;
-    IndexedLiveQueue indexed_queue(indexed_live_tools(),bool(options.load),file_stop.get_token());
+    const auto indexed_tools = indexed_live_tools();
+    IndexedLiveQueue indexed_queue(indexed_tools,bool(options.load),file_stop.get_token(),
+                                   live_mixed_renderer(indexed_tools));
     services::GuestFiles files(tree, file_stop.get_token());
     ServiceRegistry registry{random, counter, system, intent, heap, startup.targets, &files};
     // Scaled RDTSC and kernel counter imports share one session origin.

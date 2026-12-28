@@ -2,21 +2,57 @@
 
 #include "scoped_indexed_draw.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_bgra.hpp"
 
 namespace ps5::runtime::live_profile {
-// This is one compiler input, not a replayable submission. The future
-// compiler receipt must bind the global ordinal, pass and inventory as
-// well as the projected PS5S. Its digest alone cannot authorize a draw.
+// One projection, authenticated together with the pass and inventory.
 struct IndexedCompilerWindow {
     size_t ordinal;
     IndexedPassBindings pass;
     gpu::SubmissionCapture capture;
-    // The direct V#, T# and sampler slots remain unverified. Their payloads
-    // are not compiler inputs here, even if a range aliases a stream.
-    gpu::IndexedFetchLayout pending_vertex, pending_fragment;
+    gpu::IndexedFetchLayout vertex_layout, fragment_layout;
 };
 
 namespace indexed_detail {
+// Only direct descriptors declared by this registered shader can add
+// compiler ranges. Keep resource roles identical to the snapshotter.
+// Resolver independently compares the imported bindings and push words.
+inline void project_direct(const IndexedPassBindings& pass, bool vertex,
+                           const gpu::IndexedFetchLayout& layout, auto&& select) {
+    using Source=IndexedOperand::Source;
+    auto require = [&](bool ok) {
+        if (!ok) throw gpu::Error{"unverified_retained_descriptor",pass.draw};
+    };
+    const W start=vertex ? 0x8c : 0xc;
+    const W resource=get(pass.sh,start-1);
+    const W users=((resource>>1)&31) | ((resource>>22)&32);
+    require(!(resource>>28) && users<=32);
+    require(layout.direct_images.count()==layout.direct_samplers.count() &&
+            layout.direct_images.count()<=1 && (!vertex || !layout.direct_images.any()));
+    for (W i=0;i<32;++i) {
+        const bool image=layout.direct_images[i], buffer=layout.direct_buffers[i];
+        if (!image && !buffer && !layout.direct_samplers[i]) continue;
+        const W n=image ? 8 : 4;
+        require(i%4==0 && i+n<=users);
+        std::array<W,8> d{};
+        for (W j=0;j<n;++j) d[j]=get(pass.sh,start+i+j);
+        if (buffer) {
+            const A address=A(d[0]) | (A(d[1]&65535)<<32);
+            const W stride=d[1]>>16;
+            require(address && !(address%4) && d[2] &&
+                    ((stride==16 && d[3]==0x5204) ||
+                     (stride==4 && (d[3]==0x1d22c || d[3]==0x39fac))));
+            select(address,size_t(stride)*d[2],vertex ? Source::vertex_input : Source::mapping);
+        } else if (image) {
+            const auto view=gpu::indexed_bgra_layout(d);
+            require(view.has_value());
+            select(view->color.address,view->color.bytes,Source::mapping);
+        } else {
+            require(d[0]==0x612 && d[1]==0xfff000 && d[2]==0x06f00000 && !d[3]);
+        }
+    }
+}
+
 // Retain the requested operand, never its enclosing merged backing. An
 // exact duplicate may share a descriptor. validate_ranges rejects partial
 // aliases and accounts for the full PS5S framing before payload allocation.
@@ -101,6 +137,9 @@ public:
             ranges.select(stage.code.address,stage.code.bytes.size(),Source::shader_code);
             auto layout = gpu::indexed_fetch_layout(stage.header,slot,lo,hi);
             if (!layout) throw gpu::Error{"unsupported_indexed_compiler_layout",pass.draw};
+            project_direct(pass,slot==0xc8,*layout,[&](A a,size_t n,Source source) {
+                ranges.select(a,n,source);
+            });
             return *layout;
         };
         const auto vertex = stage_inputs(0xc8), fragment = stage_inputs(8);

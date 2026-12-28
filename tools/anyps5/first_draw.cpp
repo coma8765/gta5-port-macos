@@ -694,7 +694,7 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
         write_metadata((directory / "vertex.json").c_str(), *vertex, draw, capture, hash, vs.shader);
         write_module((directory / "fragment.spv").c_str(), *fragment);
         write_metadata((directory / "fragment.json").c_str(), *fragment, draw, capture, hash, ps.shader);
-    });
+    },context!=nullptr);
     return 0;
 }
 

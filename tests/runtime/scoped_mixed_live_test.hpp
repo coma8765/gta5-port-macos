@@ -1,5 +1,33 @@
 #pragma once
 
+inline Words generated_tiled_store(cpu::Engine& engine,services::ScopedShader& registry,
+        Word output,Word header,Word code,Word args,Word config,Word image,auto&& owned,auto&& write) {
+    const std::array<Word,15> store{
+        0xd7460004,12|(131<<9)|(256<<18),0xf4280404,125u<<25,
+        0xd7460005,13|(131<<9)|(257<<18),0x7e0c020e,0xbf8cc07f,
+        0x7e000210,0x7e020211,0x7e040212,0x7e060213,0xf0200f28,4,0xbf810000};
+    std::array<Word,28> meta{};
+    meta[0] = 0x34333231;
+    meta[1] = 0x18;
+    meta[8] = 64;
+    meta[16] = sizeof(meta);
+    meta[17] = sizeof(store);
+    meta[23] = 2;
+    meta[24] = 0x20c;
+    meta[26] = 0x20d;
+    write(header,meta);
+    write(code,store);
+    write(args,std::array<Word,4>{0x3f800000,0,0,0x3f800000});
+    write(config,std::array<Word,14>{0x20c,code>>8,0x20d,0,0x212,9,0x213,0xb98,0x207,8,0x208,8,0x209,1});
+    check(!registry.create(engine.memory(),output+8,header,code,owned));
+
+    const Words launch{0xc0036300,config,0,0x80000000,7,
+         0xc00c7600,0x240,image>>8,0xc3800000,(127u<<14)|31,0xd1b00f2e,
+         0,0,0,0,args,16<<16,1,0x4dfac,0xc0031500,16,16,1,0x41,
+         0xc0004600,0x407,0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0};
+    return launch;
+}
+
 // Generated fixture only. The callback checks the ordered compute output
 // and stages a marker. The registered display suffix uses real Metal.
 void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const services::ScopedVm& vm,
@@ -27,24 +55,7 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     map(target,gpu::rgba_tiles(target,width,height).size);
     map(mask,tile);
     auto owned = [&](uint64_t at, size_t n, bool) { return mappings.owns_virtual(at,n); };
-    const std::array<Word,15> store{
-        0xd7460004,12|(131<<9)|(256<<18),0xf4280404,125u<<25,
-        0xd7460005,13|(131<<9)|(257<<18),0x7e0c020e,0xbf8cc07f,
-        0x7e000210,0x7e020211,0x7e040212,0x7e060213,0xf0200f28,4,0xbf810000};
-    std::array<Word,28> meta{};
-    meta[0] = 0x34333231;
-    meta[1] = 0x18;
-    meta[8] = 64;
-    meta[16] = sizeof(meta);
-    meta[17] = sizeof(store);
-    meta[23] = 2;
-    meta[24] = 0x20c;
-    meta[26] = 0x20d;
-    write(header,meta);
-    write(code,store);
-    write(args,std::array<Word,4>{0x3f800000,0,0,0x3f800000});
-    write(config,std::array<Word,14>{0x20c,code>>8,0x20d,0,0x212,9,0x213,0xb98,0x207,8,0x208,8,0x209,1});
-    check(!registry.create(engine.memory(),output+8,header,code,owned));
+    const auto launch = generated_tiled_store(engine,registry,output,header,code,args,config,image,owned,write);
 
     ScopedVideo video;
     const Word stack = output+64, attr = output+96, entries = output+192;
@@ -60,10 +71,6 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     auto& words = root.commands.words;
     words[wait+1] = port;
     words[words.size()-13] = port;
-    const Words launch{0xc0036300,config,0,0x80000000,7,
-         0xc00c7600,0x240,image>>8,0xc3800000,(127u<<14)|31,0xd1b00f2e,
-         0,0,0,0,args,16<<16,1,0x4dfac,0xc0031500,16,16,1,0x41,
-         0xc0004600,0x407,0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0};
     for (auto j : {14,20,28,31}) words[nop+j] += 4*launch.size();
     words.insert(words.begin(),launch.begin(),launch.end());
     engine.write(root.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),4*words.size()});

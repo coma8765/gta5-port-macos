@@ -442,7 +442,7 @@ Configure this directory with `INDEXED_TRANSLATE_STAGE` and `INDEXED_SPIRV_VAL`
 set to the corresponding executable paths to include end-to-end Metal pack
 validation in `ctest -R indexed.compile`. The test generates its own inputs.
 
-### Live independent indexed draws
+### Live indexed draws
 
 Configure the trusted host tools before starting the scoped live runner.
 Use absolute executable paths in `PS5_INDEXED_FIRST_DRAW`,
@@ -452,10 +452,34 @@ unset to keep the compiler disabled. A partial configuration cannot compile
 a draw. The compiler receives private capture data, so use local tools from
 the verified build only.
 
-Only independent indexed draws start a compiler job. The graphics queue
+Independent draws share one compiler job per segment. The graphics queue
 checks the exact preceding serial and the parent stream before starting the
 job. The importer checks each manifest against the digest returned on the
 private pipe. The temporary pack is removed after synchronous staging.
 A missing context after checkpoint restore, unresolved child or unsupported
 queue history blocks this route until a successful graphics suspend. A
 compiler, import or Metal error aborts publication without a renderer retry.
+
+A mixed submission with a pre-wait indexed prefix requires a rebuilt
+`first_draw` supporting `--indexed-window` and an indexed-capable
+`translate_stage`. A verified tiled BGRA8 store and global acquire must
+precede the contiguous retained draws. Only uncompressed SW_64KB_R_X
+attachments without auxiliary planes are accepted. Each projected draw
+uses a private job and keeps its global ordinal across 256-draw batches.
+The ICW1 context carries that ordinal, the packet offset, the inventory
+digest and the ordered CX, SH and UC register banks. The IPW1 pipe reply
+pins both the projected PS5S and ICW1 digests, ordinal, offset and manifest.
+Independent packs continue to require IPN1.
+
+Only declared direct read-only buffers and verified Standard64KB BGRA
+samples with the checked sampler may accompany supported vertex fetches.
+The renderer shares identical Metal functions within one submission.
+The compiler still exports each selected pair separately. Rendering stages
+a single replacement in the ordered journal. The display suffix and final
+commit remain responsible for presentation and publication.
+
+For a generated cross-build check with those variables set, run
+`indexed_stage_request_test --write-window FRAME CONTEXT` in a private
+scratch directory and pass both paths to
+`scoped_indexed_draw_test --compiled-window FRAME CONTEXT`. This exercises
+global ordinal 256 through the real compiler pipe and importer.
