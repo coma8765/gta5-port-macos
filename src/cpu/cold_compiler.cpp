@@ -1,6 +1,7 @@
 #include "cold_compiler.hpp"
 #include "cold_trace.hpp"
 #include "cold_access.hpp"
+#include "cold_vector.hpp"
 #include "fex_memory.hpp"
 #include "fex_operand.hpp"
 #include "guest_integer.hpp"
@@ -28,10 +29,12 @@ uint64_t now() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Generated leaves only see the session GPRs, one freshly checked RAM grant
+// Generated leaves only see the session banks, one freshly checked RAM grant
 // (or a LEA value), and a private result. No host branches to guest values.
 struct Result { uint64_t value, rhs; };
-using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*);
+// Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
+// as scratch. Integer leaves may freely clobber these caller-saved registers.
+using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
 enum class Flags { none, add, sub, logic, dec };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, service };
 enum class Tier { baseline, queued, optimized, declined };
@@ -40,6 +43,7 @@ struct Block {
     uint64_t generation{};
     uint64_t end{}, target{};
     FexOperand operand{};
+    VectorLeaf vector;
     unsigned count{}, bits{}, condition{16};
     Flags flags{};
     Edge edge{};
@@ -118,6 +122,11 @@ struct Builder {
 
     unsigned instruction(Block& b, std::span<const uint8_t> s) {
         if (s.empty()) { why="fetch"; return 0; }
+        if (s[0]==0xc4 || s[0]==0xc5) {
+            why="vex";
+            if (b.count) return 0;
+            return b.vector.build(s,b.operand,[&](uint32_t op){ word(op); });
+        }
         if (s[0]==0xcc) {
             if (!b.count) b.edge=Edge::service;
             return 0;
@@ -171,7 +180,6 @@ struct Builder {
             if (op!=0xeb && op!=0xe9) b.condition=cc&15;
             return i;
         }
-        if (op==0xc4 || op==0xc5) why="vex";
         if (op==0x0f) why="extended";
         if (op==0xe8 || op==0xc3 || op==0xff) why="control";
         if (i>=s.size()) return 0;
@@ -600,7 +608,7 @@ void Compiler::first_guest() {
 void Compiler::checked_attempt() { ++impl->links.checked; first_guest(); }
 
 bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64_t service,
-                   uint8_t& cancel, arm_native::ScalarRun* scalar) {
+                   uint8_t& cancel, arm_native::ScalarRun* scalar, VectorInputs* vectors) {
     auto& s=*impl;
     ++s.links.owner_runs;
     if (!s.slab) return true;
@@ -642,6 +650,13 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         if ((b->edge==Edge::indirect || b->edge==Edge::call_reg) &&
             (bank.gpr[b->target]>=limit || !bank.gpr[b->target]))
             return true;
+        if (b->vector) {
+            if (!bank.lo || !bank.hi) return true;
+            if (vectors) {
+                vectors->request = b->vector.reads & ~(vectors->live | bank.dirty);
+                if (vectors->request) return false;
+            }
+        }
         uint64_t operand{};
         const bool push=b->edge==Edge::call || b->edge==Edge::call_reg;
         if (push || b->edge==Edge::ret) {
@@ -651,13 +666,13 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (!operand) { ++s.denied; return true; }
         }
         const auto& m=b->operand;
-        if (m.length) {
+        if (m.length && (!b->vector || b->vector.memory)) {
             const auto addr=m.address(bank.gpr,pc);
             if (m.lea) operand=addr;
             else {
                 auto* p = access.resolve(addr, m.width, m.store);
                 if (!p) { ++s.denied; return true; }
-                if (addr & (m.width-1)) {
+                if (!b->vector && (addr & (m.width-1))) {
                     first_guest();
                     access.unaligned(p, bank.gpr[m.reg], m.width, m.store);
                     bank.pc = b->end;
@@ -673,7 +688,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         Result result{};
         first_guest();
         const auto extra=s.linking && b->backedge ? bank.left/b->count-1 : 0;
-        const auto left=b->entry(bank.gpr,operand,&result,extra,&cancel);
+        const auto left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
+        bank.dirty |= b->vector.writes;
         ++s.links.invocations;
         if (b->edge==Edge::ret) {
             if (!result.value || result.value>=limit) return true;
