@@ -531,3 +531,9 @@ workspace and tracked build inputs match. Only this README and the docs
 directory are excluded from the input fingerprint. Changes to code, build
 recipes or workflows trigger a rebuild with the compiler and dependency
 caches. Test and Benchmark run again on every workflow run.
+
+Test defaults to four parallel macOS jobs. Set `test_jobs` to 1–8 when
+starting a manual run. Three groups cover the slow serial live sessions,
+each of which requires CPU qualification on a fresh runner. The other
+tests use four local CTest workers per runner. Smaller matrices combine
+groups and larger ones distribute the remaining tests across more runners.

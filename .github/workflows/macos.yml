@@ -5,6 +5,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      test_jobs:
+        description: Number of parallel macOS test jobs (1–8)
+        type: number
+        default: 4
 
 permissions:
   contents: read
@@ -25,6 +30,8 @@ jobs:
     name: Build
     runs-on: macos-26
     timeout-minutes: 60
+    outputs:
+      shards: ${{ steps.inputs.outputs.shards }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
@@ -33,9 +40,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Fingerprint build inputs and runner
+      - name: Fingerprint build inputs and plan test jobs
         id: inputs
+        env:
+          TEST_JOBS: ${{ github.event_name == 'workflow_dispatch' && inputs.test_jobs || 4 }}
         run: |
+          [[ "$TEST_JOBS" =~ ^[1-8]$ ]] || exit 1
+          echo "shards=$(jq -cn --argjson n "$TEST_JOBS" '[range(1; $n+1)]')" >> "$GITHUB_OUTPUT"
           # CTest embeds absolute paths. Reuse complete packages only on an
           # identical runner image, toolchain, workspace and input tree.
           key=$({
@@ -138,8 +149,12 @@ jobs:
           path: ps5-gui-macos-arm64.zip
 
   test:
-    name: Test
+    name: Test ${{ matrix.shard }}
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -154,6 +169,7 @@ jobs:
           zstd -dc checks.tar.zst | tar -xf -
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
       - name: Test benchmark analysis with synthetic inputs
+        if: matrix.shard == 1
         run: |
           python3 -B tools/test_cpu_bench.py
           PYTHONPATH=. python3 -B tools/test_session_bench.py
@@ -171,7 +187,8 @@ jobs:
             grep -Fx "$test" execution.txt
           done
           sort -u .github/macos-standard.txt execution.txt > selected.txt
-          ctest --test-dir build --parallel 4 --tests-from-file "$PWD/selected.txt" \
+          python3 -B .github/test_shard.py ${{ strategy.job-index }} ${{ strategy.job-total }}
+          ctest --test-dir build --parallel 4 --tests-from-file "$PWD/shard.txt" \
             --no-tests=error --output-on-failure
 
   benchmark:
