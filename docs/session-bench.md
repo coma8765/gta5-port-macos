@@ -19,20 +19,70 @@ as unavailable and describe candidate compatibility separately.
 graphs v1. The single-graph generator from #1066 uses owner graphs v2.
 Neither historical pin supports a matched comparison against v2. Record
 startup and menu deltas as unavailable across these modes. Keep production
-execution enabled. The examples below apply only to compatible pairs.
+execution enabled. For #942 collect absolute candidate results only.
+
+## Animal Well evidence for #942
+
+The sole live owner for #887 supplies the final integrated Release evidence.
+Use Animal Well alone as `$AW`. No second guest or baseline launch is
+required. Reserve an idle window. The collector takes the exclusive benchmark lock
+itself, so wrapping it in the shared peer lease would block it. Use a new
+private output directory outside Git. The following commands are for the
+live owner after integration. Set `$TRIAL_COMMIT` to the full clean revision.
+Regenerate the native programs and rebuild first. Keep the generation recipe
+described below and use the exact indexed tools from the final session.
+
+```sh
+python3 -B tools/session_bench.py --wait 5400 \
+  --single --native-recipe "$PRIVATE/native-recipe.txt" \
+  --indexed-first-draw "$PS5_INDEXED_FIRST_DRAW" \
+  --indexed-spirv-val "$PS5_INDEXED_SPIRV_VAL" \
+  --indexed-translate-stage "$PS5_INDEXED_TRANSLATE_STAGE" \
+  "$TRIAL_BUILD" "$TRIAL_COMMIT" "$AW" "$PRIVATE/aw"
+```
+
+The collector excludes one warmup (`a-0`) and measures three startup
+samples by default (`a-1` through `a-3`). Keep the complete archive.
+Report errors and interruptions from `progress.json` separately. Failed
+series cannot produce a valid report. Add the optional `menu.json` described
+below from the owner's separate common-session evidence. Use only slot
+`a` and omit `b`. If timing is unavailable, record the observed compatibility
+with empty samples. With repeated counts or GPU intervals but no host
+presentation clock, set `host_present_ns` to null throughout. This leaves
+presentation count and FPS unknown. Keep menu, navigation, confirmation
+and restart evidence for sign-off.
+
+Run this step offline. The output contains private environment details.
+
+```sh
+python3 -B tools/session_report.py --single "$PRIVATE/aw" > "$PRIVATE/aw-report.json"
+```
+
+Report the absolute startup samples, median and range, menu compatibility,
+submitted and rendered counts, available Metal intervals and actual host
+presentation rates separately. Share only reviewed aggregates and sanitized
+environment details. Null deltas and their reasons describe comparison
+availability independently of the candidate measurements. If an existing
+matching single-input archive for `44fa9ca8` is available, insert its directory
+before `"$PRIVATE/aw"` in the offline command. The checker requires the same
+conditions as paired controls and rejects malformed evidence. A mismatched
+menu window leaves startup results intact. Never use historical 24.08 FPS
+as a substitute baseline.
+
+## Build conditions and existing paired controls
 
 Use the same quiet Apple silicon Mac on AC power without rebooting. Keep
-both inputs and all logs private. Build each revision in its own directory
+all inputs and logs private. Build each revision in its own directory
 with matching Release options, selected Unicorn and FEX archives and the
 same list of compiled programs in `PS5_ARM_NATIVE_HEADERS`. Keep each build's
 source and qualification controls intact. Record the full clean source
 revision at build time. The driver records the executable digest separately
 and relies on the operator to identify its source revision.
 
-Run this same script for both builds. Use new private directories outside
-version control. Supply the same two inputs in the same order. For #942,
-A is Animal Well and B is The Pathless. For the final comparison regenerate
-both program sets with each checkout's own generator before rebuilding.
+For existing paired controls outside #942, run this same script for both
+builds. Use new private directories outside version control. Supply two
+distinct inputs in the same order. Regenerate both program sets with each
+checkout's own generator before rebuilding.
 Keep a single private nonempty recipe file listing ordered generation input
 digests, tool versions and exact generator arguments with output paths
 normalized. The operator must verify both generations used that recipe.
@@ -101,7 +151,7 @@ session test separate. Require those checks before parity sign-off. Historical
 gameplay numbers from the [SSH frame benchmark](ssh-bench.md) use a different
 launch mode and window.
 
-## Offline comparison for #942
+## Offline comparison for paired controls
 
 Run the following from the checkout containing the checker. It reads existing
 private archives only. It does not start a session or collect measurements.
@@ -135,7 +185,7 @@ Use `revision`, `binary` and `context` from the associated startup archive
 as its identity after verifying that the build, inputs and environment
 match. Actual menu arguments belong in each slot's `options`.
 
-Each of `a` and `b` is null for unknown compatibility, or an object with a
+Each included slot is null for unknown compatibility, or an object with a
 boolean `compatible` and an array `samples`. Use an empty array for a
 compatibility observation without timings. For measured slots also include
 the following fields.

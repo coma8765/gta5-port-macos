@@ -14,17 +14,17 @@ def save(path, value):
     path.write_text(json.dumps(value))
 
 
-def fixture(folder, rev, binary):
+def fixture(folder, rev, binary, slots="ab", mode="legacy"):
     folder.mkdir()
     settings = dict(CMAKE_BUILD_TYPE="Release", PS5_CPU="ON", PS5_FEXCORE="ON",
                     PS5_FEX_CHECKED_IR="ON", PS5_ARM_NATIVE_HEADERS="one;two")
     indexed = {key: dict(path="/tools/" + key, sha256="e"*64) for key in report.startup.INDEXED}
     ctx = dict(indexed=indexed, boot="a"*64, cpu="cpu", compiler="compiler", os="os", settings=settings,
-               inputs=["1"*64, "2"*64], headers=["3"*64, "4"*64], fex="5"*64, unicorn="6"*64,
+               inputs=["1"*64, "2"*64][:len(slots)], headers=["3"*64, "4"*64], fex="5"*64, unicorn="6"*64,
                args=report.startup.OPTIONS)
-    ctx["generated"] = dict(mode="legacy", graph="8"*64, recipe="a"*64, generator="b"*64, emitter="d"*64, registry="c"*64, programs=["1"*64, "2"*64])
+    ctx["generated"] = dict(mode=mode, graph="8"*64, recipe="a"*64, generator="b"*64, emitter="d"*64, registry="c"*64, programs=["1"*64, "2"*64])
     series = dict(revision=rev, binary=binary, context=ctx, warmup=[], summary={})
-    for slot in "ab":
+    for slot in slots:
         series[slot] = []
         for n in range(3):
             run = folder / f"{slot}-{n}"
@@ -40,7 +40,7 @@ def fixture(folder, rev, binary):
                   error=None, gpu_ms=7)
     menu = dict(compatible=True, samples=[sample, sample.copy()], workload="7"*64,
                 cache="warm", indexed=indexed, options=["--execute-session", "--validate-runtime", "--extended-mappings"])
-    return dict(revision=rev, binary=binary, context=ctx, a=menu, b=None)
+    return dict(revision=rev, binary=binary, context=ctx, a=menu, **({"b": None} if slots == "ab" else {}))
 
 
 class ReportTest(unittest.TestCase):
@@ -279,3 +279,105 @@ class ReportTest(unittest.TestCase):
             save(self.trial / "menu.json", data)
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.audit()
+
+class SingleReportTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base, self.trial = [Path(folder.name) / key for key in ("base", "trial")]
+        self.left = fixture(self.base, report.BASE, "b"*64, "a")
+        self.right = fixture(self.trial, "c"*64, "d"*64, "a")
+
+    def test_collection_and_offline_cli(self):
+        runner = report.startup
+        output = self.trial.parent / "output"
+        args = [str(self.trial), self.right["revision"], str(self.base), str(output)]
+        (self.trial / "ps5_live").write_text("fixture")
+        rows = report.load(self.trial / "results.json")
+
+        def generated(binary, source, folder, lease, *, warmup, indexed):
+            self.assertEqual(source, self.base.resolve())
+            self.assertEqual(warmup, folder.name == "a-0")
+            self.assertEqual(indexed, self.right["context"]["indexed"])
+            folder.mkdir()
+            save(folder / "stdout", REPORT)
+            (folder / "stderr").write_text(LOG)
+            return rows["warmup"][0] if warmup else rows["a"][int(folder.name[-1])-1]
+
+        with patch("sys.argv", ["session_bench", "--single", "--runs", "2", *args]), \
+                patch.object(runner.bench, "host_lock"), patch.object(runner, "context", return_value=rows["context"]), \
+                patch.object(runner, "measure", side_effect=generated) as collect, patch("builtins.print"):
+            runner.main()
+        self.assertEqual(collect.call_count, 3)
+        with patch("builtins.print") as emit:
+            report.main(["--single", str(output)])
+        result = json.loads(emit.call_args.args[0])
+        self.assertEqual(result["candidate"], dict(median_ms=11.5, min_ms=11, max_ms=12))
+        self.assertEqual(len(result["samples"]), 2)
+        self.assertIsNone(result["candidate_menu"])
+        self.assertEqual(result["startup_unavailable"], "no baseline archive")
+        for bad in (args, ["--single", *args, "extra"]):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                runner.arguments(bad)
+        with self.assertRaises(ValueError):
+            report.audit(self.base, output)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            report.main([str(output)])
+
+    def test_absolute_cross_mode(self):
+        self.right["context"]["generated"]["mode"] = "owner-v2"
+        path = self.trial / "results.json"
+        save(path, dict(report.load(path), context=self.right["context"]))
+        save(self.trial / "menu.json", self.right)
+        for baseline in (None, self.base):
+            result = report.single_report(self.trial, baseline)
+            self.assertIn("different native", result["startup_unavailable"])
+            self.assertIsNone(result["delta_ms"])
+            self.assertIsNone(result["delta_presentation_fps"])
+            self.assertEqual(result["candidate_menu"]["presentation_fps"]["median"], 20)
+            self.assertEqual(result["candidate_menu"]["counts"][0]["rendered"], 12)
+        (self.trial / "a-2" / "stderr").write_text(LOG.replace("hit", "miss"))
+        with self.assertRaisesRegex(ValueError, "cache miss"):
+            report.single_report(self.trial)
+
+    def test_matched_and_unmatched(self):
+        save(self.trial / "menu.json", self.right)
+        self.assertIsNone(report.single_report(self.trial, self.base)["delta_presentation_fps"])
+        save(self.base / "menu.json", self.left)
+        matched = report.single_report(self.trial, self.base)
+        self.assertEqual((matched["delta_ms"], matched["delta_presentation_fps"]), (0, 0))
+        self.left["a"]["cache"] = "cold"
+        save(self.base / "menu.json", self.left)
+        result = report.single_report(self.trial, self.base)
+        self.assertEqual(result["delta_ms"], 0)
+        self.assertEqual(result["menu_unavailable"], "different menu conditions")
+        self.assertIsNone(result["delta_presentation_fps"])
+
+    def test_single_rejects_invalid_evidence_and_keeps_absolute_on_host_change(self):
+        path = self.base / "results.json"
+        data = report.load(path)
+        data["context"]["cpu"] = "other"
+        save(path, data)
+        result = report.single_report(self.trial, self.base)
+        self.assertIsNone(result["delta_ms"])
+        self.assertEqual(result["candidate"]["median_ms"], 11.5)
+        data["b"] = []
+        save(path, data)
+        with self.assertRaisesRegex(ValueError, "completed series"):
+            report.single_report(self.trial, self.base)
+        save(self.trial / "menu.json", dict(self.right, b=None))
+        with self.assertRaisesRegex(ValueError, "single menu"):
+            report.single_report(self.trial)
+
+    def test_gpu_without_presentation(self):
+        for row in self.right["a"]["samples"]:
+            row["host_present_ns"] = None
+        save(self.trial / "menu.json", self.right)
+        absolute = report.single_report(self.trial)["candidate_menu"]
+        self.assertIsNone(absolute["presentation_fps"])
+        self.assertIsNone(absolute["counts"][0]["presented"])
+        self.assertEqual(absolute["gpu_ms"]["median"], 7)
+        self.right["a"]["samples"][0]["host_present_ns"] = [1, 2]
+        save(self.trial / "menu.json", self.right)
+        with self.assertRaisesRegex(ValueError, "partial presentation"):
+            report.single_report(self.trial)
