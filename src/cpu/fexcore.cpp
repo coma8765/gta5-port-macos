@@ -30,6 +30,7 @@
 #define PS5_HAS_COLD_COMPILER
 #include "cold_compiler.hpp"
 #include "cold_trace.hpp"
+#include "cold_recipe_session.hpp"
 #include "native_service_text.hpp"
 #endif
 #ifdef FEXCORE_N0_TRACE
@@ -735,6 +736,7 @@ struct FexExecutor::Impl {
     struct Gap { uint64_t calls{}, retired{}, ticks{}; };
     std::unordered_map<uint64_t, Gap> cold_gaps;
     uint64_t cold_retired{};
+    cold::cache::Session recipes;
 #endif
 #ifdef PS5_FEX_STATIC_HEADER
     std::unique_ptr<ps5::cpu::aot::Bridge> regions;
@@ -1435,6 +1437,7 @@ struct FexExecutor::Impl {
                 }
                 const auto closed = scalar ? scalar->closed : 0;
                 const auto calls = scalar ? scalar->calls.completed : 0;
+                if (!recipes.inspected()) recipes.prepare(*cold_owner, memory, bank.pc);
                 const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled, scalar);
                 const auto consumed = available + (scalar ? scalar->closed - closed : 0) - bank.left;
                 if (consumed) {
@@ -2160,6 +2163,7 @@ struct FexExecutor::Impl {
         for (const auto& [pc, gap] : cold_gaps)
             std::fprintf(stderr, "ARM_CHECKED_SITE %llu %llu %llu %llu\n",
                          pc, gap.calls, gap.retired, ticks_to_ns(gap.ticks));
+        recipes.finish(cold_owner, memory);
 #endif
 #ifdef PS5_ARM_SERVICE_RESUME
         if (resume_services)
