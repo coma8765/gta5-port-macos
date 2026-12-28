@@ -1,6 +1,9 @@
 name: macOS checks
 on:
   pull_request:
+  # Populate the default-branch caches that new pull requests can restore.
+  push:
+    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -19,24 +22,51 @@ jobs:
         shell: bash
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 250M
+      FIXTURE_TOOLS: ${{ github.workspace }}/fixture-tools
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Test benchmark analysis with synthetic inputs
+      - uses: actions/cache@v6
+        id: tools
+        with:
+          path: ${{ env.FIXTURE_TOOLS }}
+          key: macos-arm64-ndk-23.1.7779620-v1
+      - name: Install fixture tools
+        if: steps.tools.outputs.cache-hit != 'true'
         run: |
-          python3 -B tools/test_cpu_bench.py
-          PYTHONPATH=. python3 -B tools/test_session_bench.py
-          python3 -B tests/cpu/test_fex_bench.py
+          managers=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
+          "${managers[0]}" --sdk_root="$ANDROID_HOME" "ndk;23.1.7779620"
+          llvm="$ANDROID_HOME/ndk/23.1.7779620/toolchains/llvm/prebuilt/darwin-x86_64"
+          mkdir -p "$FIXTURE_TOOLS"/{bin,lib64}
+          cp -L "$llvm"/bin/{ld.lld,llvm-readobj,llvm-objcopy} "$FIXTURE_TOOLS/bin/"
+          cp -L "$llvm"/lib64/{libc++.1,libc++abi.1,libxml2.2.9.10}.dylib "$FIXTURE_TOOLS/lib64/"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: macos-26-xcode-26.5-${{ github.sha }}
+          restore-keys: macos-26-xcode-26.5-
       - name: Configure Release without guest execution
         run: |
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz -o ccache.tgz
+          echo 'de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  ccache.tgz' | shasum -a 256 -c -
+          tar -xzf ccache.tgz --strip-components=1 ccache-4.14.4-darwin/ccache
+          cd "$GITHUB_WORKSPACE"
           xcodebuild -version
-          cmake --version
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF \
-            -DFIXTURE_LLVM="$ANDROID_HOME/ndk/23.1.7779620/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
+            -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
+      - name: Build
+        run: |
+          cmake --build build --parallel 4
+          "$RUNNER_TEMP/ccache" --show-stats
       - name: Sample synthetic archive timings
         run: |
-          cmake --build build --target archive_stream_bench --parallel 3
           {
             echo '### Archive streaming (diagnostic only, OS cache uncontrolled)'
             echo '~~~'
@@ -46,13 +76,11 @@ jobs:
             done
             echo '~~~'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Install fixture tools
+      - name: Test benchmark analysis with synthetic inputs
         run: |
-          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
-          managers=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
-          "${managers[0]}" --sdk_root="$ANDROID_HOME" "ndk;23.1.7779620"
-      - name: Build
-        run: cmake --build build --parallel 3
+          python3 -B tools/test_cpu_bench.py
+          PYTHONPATH=. python3 -B tools/test_session_bench.py
+          python3 -B tests/cpu/test_fex_bench.py
       - name: Run standard checks
         run: |
           # CTest silently ignores unknown names in --tests-from-file.
@@ -61,5 +89,5 @@ jobs:
             echo 'Missing expected tests'
             exit 1
           fi
-          ctest --test-dir build --tests-from-file "$PWD/.github/macos-standard.txt" \
+          ctest --test-dir build --parallel 4 --tests-from-file "$PWD/.github/macos-standard.txt" \
             --no-tests=error --output-on-failure
