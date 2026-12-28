@@ -10,6 +10,38 @@ import sys
 from fex_regions_aot import LIMIT, REG, literal, X86_OP_MEM, X86_OP_REG, X86_OP_IMM
 
 
+def inventory_marker(i, graph=0, resume_only=False):
+    if i.mnemonic in ('lea', 'nop'):
+        return
+    src = next((a for a in i.operands if a.type == X86_OP_MEM), None)
+    stack = i.mnemonic in ('call', 'push', 'pop', 'ret')
+    if src is None:
+        if not stack:
+            return
+        kind = 'stack'
+    else:
+        mem = src.mem
+        base = i.reg_name(mem.base)
+        dst = i.operands[0]
+        if mem.index:
+            kind = 'indexed'
+        elif not mem.base or base == 'rip':
+            kind = 'fixed'
+        elif base in ('rsp', 'rbp'):
+            kind = 'stack'
+        elif (i.mnemonic in ('mov', 'movzx', 'movsx', 'movsxd') and
+              dst.type == X86_OP_REG and REG.get(i.reg_name(dst.reg)) == REG[base]):
+            kind = 'replacing'
+        else:
+            kind = 'first'
+    # CALL/PUSH [memory] performs an independent second access to the stack.
+    second = ', true' if stack and src is not None else ''
+    condition = 'if constexpr (Resume) ' if resume_only else ''
+    yield '#ifdef PS5_ARM_MEMORY_STATS'
+    yield f'    {condition}m.inventory(Machine::Kind::{kind}, {literal(i.address)}, {graph}{second});'
+    yield '#endif'
+
+
 def trace_words(path):
     size = path.stat().st_size
     if not size or size % 8 or size > (128 << 20):

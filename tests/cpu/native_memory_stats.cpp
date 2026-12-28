@@ -27,6 +27,15 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
         check(span == base + 8);
         for (unsigned off : {0u, 8u})
             check(m.ram<false>(m.operand<false, true>(data+8+off, span, off, 8, false), 8) == span+off);
+        for (auto off : {0, 0, 4, 8192}) {
+            m.inventory(Machine::Kind::first, 1, 3);
+            check(bool(m.ram<false>(data + off, 4)) == (off != 8192));
+        }
+        m.inventory(Machine::Kind::replacing, 2, 3);
+        check(m.ram<false>(data, 8) == base);
+        m.inventory(Machine::Kind::indexed, 3, 3, true);
+        check(m.ram<false>(data, 4) == base);
+        check(m.ram<true>(data, 8) == base);
         // The wrapped address would map successfully in the checked path.
         check(!m.affine_ram<false>(UINT64_MAX, 4097, 4));
         check(m.ram<false>(m.affine_operand<false>(data, nullptr, 0, 4, false), 4) == base);
@@ -78,11 +87,19 @@ int main() {
     check(!s.bp.single && s.bp.grouped == 1 && !s.bp.probes);
     check(s.fixed.accesses == 3 && s.fixed.bytes == 16 && s.fixed.validations == 4 && s.fixed.denials == 1);
     check(s.affine.accesses == 3 && s.affine.bytes == 20 && s.affine.validations == 3 && s.affine.denials == 1);
-    check(s.arbitrary.accesses == 1 && s.arbitrary.bytes == 4 && s.arbitrary.validations == 1);
+    check(s.arbitrary.accesses == 7 && s.arbitrary.bytes == 36 && s.arbitrary.validations == 8);
+    for (auto kind : {Machine::Kind::first, Machine::Kind::object, Machine::Kind::changing,
+                      Machine::Kind::replacing, Machine::Kind::indexed, Machine::Kind::stack}) {
+        const auto index = static_cast<size_t>(kind);
+        check(s.dynamic[index].accesses == 1 && s.graphs.at(3)[index].accesses == 1);
+        check(s.dynamic[index].denials == (kind == Machine::Kind::changing));
+    }
+    check(s.dynamic[static_cast<size_t>(Machine::Kind::other)].accesses == 1);
     check(s.proven.accesses == 2 && s.proven.bytes == 16 &&
           s.proven.validations == 1 && !s.proven.denials);
     check(s.fills == s.stack.refills + s.fixed.refills + s.affine.refills + s.arbitrary.refills);
     dispatcher.report_memory(3);
+    check(s.graphs.empty() && s.previous.empty());
     check(!s.stack.accesses && !s.fixed.bytes && !s.affine.validations && !s.arbitrary.refills);
     check(!s.proven.accesses && !s.proven.bytes && !s.proven.validations && !s.proven.denials);
     check(!s.sp.single && !s.sp.probes && !s.bp.grouped);

@@ -110,6 +110,17 @@ struct Machine {
     // Measure only the outer query. A stack miss or a fixed read may
     // reach the window and fill paths, which must not start another timer.
 #ifdef PS5_ARM_MEMORY_STATS
+    using Kind = FexMemory::NativeStats::Kind;
+    struct Site {
+        Kind kind{Kind::other};
+        uint64_t pc{};
+        unsigned graph{};
+        bool stack_next{};
+    };
+    mutable Site site{};
+    void inventory(Kind kind, uint64_t address, unsigned graph, bool stack_next = false) {
+        site = {kind, address, graph, stack_next};
+    }
     auto checked(FexMemory::NativeStats::Access& kind, unsigned payload, auto query) const {
         auto& s = *memory.native_stats;
         const auto fills = s.fills;
@@ -120,6 +131,32 @@ struct Machine {
         kind.refills += s.fills - fills;
         kind.denials += !p;
         if (p && payload) kind.payload(payload);
+        return p;
+    }
+    // Refine the same outer query after its timer has stopped. A repeated
+    // address is an opportunity only, never authority to reuse a pointer.
+    template<bool Write>
+    [[gnu::noinline]] uint8_t* dynamic_ram(uint64_t addr, unsigned size) const {
+        auto& s = *memory.native_stats;
+        const auto fills = s.fills;
+        auto* p = checked(s.arbitrary, size, [&] { return window<Write>(addr, size); });
+        auto kind = site.kind;
+        if (kind == Kind::first) {
+            auto it = s.previous.find(site.pc);
+            if (it != s.previous.end())
+                kind = it->second == addr ? Kind::object : Kind::changing;
+            if (p) s.previous[site.pc] = addr;
+        }
+        const auto index = static_cast<size_t>(kind);
+        auto& part = s.dynamic[index];
+        ++part.validations;
+        part.refills += s.fills - fills;
+        part.denials += !p;
+        if (p) {
+            part.payload(size);
+            if (site.graph) s.graphs[site.graph][index].payload(size);
+        }
+        site = site.stack_next ? Site{Kind::stack, site.pc, site.graph} : Site{};
         return p;
     }
 #endif
@@ -142,7 +179,7 @@ struct Machine {
     uint8_t* ram(uint64_t addr, unsigned size) const {
 #ifdef PS5_ARM_MEMORY_STATS
         if (data_offsets)
-            return checked(memory.native_stats->arbitrary, size, [&] { return window<Write>(addr, size); });
+            return dynamic_ram<Write>(addr, size);
 #endif
         return window<Write>(addr, size);
     }
@@ -611,6 +648,18 @@ void Dispatcher::report_memory(uint64_t frame) {
         report("fixed", s.fixed);
         report("affine", s.affine);
         report("arbitrary", s.arbitrary);
+        constexpr const char* kinds[]{"indexed", "replacing", "fixed", "stack",
+                                      "object", "changing", "first", "other"};
+        static_assert(std::size(kinds) == static_cast<size_t>(Machine::Kind::count));
+        for (size_t j = 0; j < std::size(kinds); ++j) {
+            const auto& k = s.dynamic[j];
+            std::fprintf(stderr, "ARM_DYNAMIC %llu %s %llu %llu %llu %llu %llu\n", frame,
+                         kinds[j], k.accesses, k.validations, k.refills, k.denials, k.bytes);
+            for (const auto& [graph, counts] : s.graphs)
+                if (counts[j].accesses)
+                    std::fprintf(stderr, "ARM_GRAPH_ACCESS %llu %u %s %llu %llu\n", frame, graph,
+                                 kinds[j], counts[j].accesses, counts[j].bytes);
+        }
         std::fprintf(stderr, "ARM_STACK_CHECKS %llu %llu %llu %llu %llu %llu %llu\n", frame,
                      s.sp.single, s.sp.grouped, s.sp.probes, s.bp.single, s.bp.grouped, s.bp.probes);
         std::fprintf(stderr, "ARM_PROVEN %llu %llu %llu %llu %llu\n", frame,

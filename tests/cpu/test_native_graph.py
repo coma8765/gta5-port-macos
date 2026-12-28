@@ -32,6 +32,18 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_inventory_markers(self):
+        blocks, spans = inventory([(0, '488b4608 488b348e 488b36 488b0d00000000 ff36 488d06')])
+        def render(data):
+            return '\n'.join(arm.emit(blocks, spans, set(), offsets={}, data_offsets=data))
+        self.assertNotIn('m.inventory(', render(False))
+        text = render(True)
+        markers = [line for line in text.splitlines() if 'm.inventory(' in line]
+        self.assertEqual([line.split('Kind::')[1].split(',')[0] for line in markers],
+                         ['first', 'indexed', 'replacing', 'fixed', 'first'])
+        self.assertTrue(markers[-1].endswith(', true);'))
+        self.assertEqual(text.count('#ifdef PS5_ARM_MEMORY_STATS'), len(markers))
+
     def test_data_offsets(self):
         # A copy reads RSI without changing it. The final load can
         # overwrite RSI after using its old value to address the operand.

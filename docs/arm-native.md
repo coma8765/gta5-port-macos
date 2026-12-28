@@ -775,6 +775,9 @@ ARM_PROVEN sequence attempts denials successful_payloads bytes
 ARM_CHECK_NS sequence validation_ns invalidation_ns
 ```
 
+See the [access inventory](arm-inventory.md) for the dynamic breakdown,
+graph subsets and a per-frame reconciliation command.
+
 Kinds reflect the generated access path. Stack includes RSP and frame
 grants, fixed covers specialized constant reads, affine covers grouped
 data and its checked retries, and arbitrary covers the remaining

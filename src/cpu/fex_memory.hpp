@@ -7,6 +7,7 @@
 #include <vector>
 #ifdef PS5_ARM_MEMORY_STATS
 #include <time.h>
+#include <unordered_map>
 #endif
 
 namespace ps5::cpu {
@@ -29,6 +30,12 @@ public:
                 bytes += width;
             }
         } stack, fixed, affine, arbitrary, proven; // proven is a subset of affine.
+        // Partition of arbitrary. Keys come exclusively from generated code.
+        enum class Kind { indexed, replacing, fixed, stack, object, changing, first, other, count };
+        using Breakdown = std::array<Access, static_cast<size_t>(Kind::count)>;
+        Breakdown dynamic{};
+        std::unordered_map<uint64_t, uint64_t> previous;
+        std::unordered_map<unsigned, Breakdown> graphs;
         struct StackChecks {
             uint64_t single{}, grouped{}, probes{};
         } sp, bp;
