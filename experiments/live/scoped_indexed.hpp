@@ -17,7 +17,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
-        QueueCompletion& completions) {
+        QueueCompletion& completions, IndexedDispatchAudit* audit) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -113,6 +113,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     const auto linear = stage_ordered_color(plan, journal, surface, clock_ticks, [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {
             feedback = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass, journal, owned);
+            // This CPU pass can finish even if a later draw fails before retirement.
+            if (audit) ++audit->cpu_feedback_draws;
         } else if (offset == plan.offscreen_dispatch && plan.offscreen_dispatch) {
             stage_scoped_feedback_copy(journal, feedback);
             if (!pass.sampled.empty()) {
@@ -128,7 +130,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         }
     }, [&](auto original) {
         return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
-    });
+    }, audit);
     if (launch != dispatches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");
     const auto ticks = plan.handle ? counter() : 0;
@@ -136,6 +138,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         journal.commit();
         registers = pending;
     });
+    if (plan.handle && audit) ++audit->shared_flips;
     if (plan.handle && varied) *varied = gpu::indexed_rgb_varies(linear);
     return {plan.sync, plan.handle, plan.index, plan.argument};
 }

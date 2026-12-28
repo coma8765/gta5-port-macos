@@ -1,6 +1,7 @@
 #pragma once
 #include "cpu_launch.hpp"
 #include "realtime.hpp"
+#include "menu_probe.hpp"
 #include "services/guest_clock.hpp"
 #include <atomic>
 #include <charconv>
@@ -17,6 +18,7 @@ struct Checkpoints {
     bool initialized{}, failure{}, varied{}, until_submission{};
     uint64_t observe{}, expected_prefix{};
     bool extended_mappings{}, validate_runtime{}, large_mappings{};
+    MenuProbe menu;
     CpuRequest request{CpuRequest::automatic};
 
     static constexpr uint64_t max_seconds = 1800;
@@ -58,7 +60,9 @@ struct Checkpoints {
             else if (flag == "--shader-requests" && !shader_requests && !arg.starts_with("--")) shader_requests = argv[i];
             else if (flag == "--shader-exporter" && !shader_exporter && !arg.starts_with("--")) shader_exporter = argv[i];
             else if (flag == "--shader-store" && !shader_store && !arg.starts_with("--")) shader_store = argv[i];
-            else if (flag == "--checkpoint-save" && !save) save = argv[i];
+            else if (flag == "--menu-probe-flips") {
+                if (!menu.parse(arg)) return false;
+            } else if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
@@ -85,7 +89,8 @@ struct Checkpoints {
         }
         if ((shader_requests && !shader_library) || (shader_exporter && !shader_requests) ||
             (shader_store && !shader_exporter)) return false;
-        if (until_submission && (enabled() || capture || gpu_directory)) return false;
+        if (menu.enabled() && until_submission) return false;
+        if ((menu.enabled() || until_submission) && (enabled() || capture || gpu_directory)) return false;
         // Neither archive size profile covers the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Checkpoints assume Unicorn with deadlines relative to the unscaled host clock.

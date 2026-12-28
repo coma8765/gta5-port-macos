@@ -26,10 +26,23 @@ inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface s
     return gpu::prepare_indexed_runs(surface.width, surface.height, inputs, initial);
 }
 
+// Probe state belongs to this execution only. Provider calls and checked CPU
+// continuations do not select a graphics renderer.
+struct IndexedDispatchAudit {
+    uint64_t shared_flips{}, specialized_attempts{}, cpu_feedback_draws{};
+
+    void require_shared(const gpu::metal::OrderedRuns& runs) {
+        if (runs.route == gpu::metal::OrderedRuns::Route::shared) return;
+        ++specialized_attempts;
+        throw std::runtime_error("menu_probe_specialized_indexed");
+    }
+};
+
 // All passes share one journal. Take the original display image once, before
 // rendering, so padding and the stale-write check use the same snapshot.
 inline std::vector<uint8_t> stage_ordered_color(const ScopedIndexedPlan& plan, ScopedWriteSet& journal,
-        gpu::TiledSurface surface, auto&& clock_ticks, auto&& execute, auto&& prepare) {
+        gpu::TiledSurface surface, auto&& clock_ticks, auto&& execute, auto&& prepare,
+        IndexedDispatchAudit* audit = nullptr) {
     if (bool(plan.handle) != !plan.draws.empty())
         throw std::runtime_error("incomplete_indexed_draws");
     std::unique_ptr<gpu::metal::OrderedRuns> layers;
@@ -40,6 +53,7 @@ inline std::vector<uint8_t> stage_ordered_color(const ScopedIndexedPlan& plan, S
             original = journal.capture_chain_surface(surface.address, surface.size);
             layers = prepare(original);
             if (!layers) throw std::runtime_error("missing_ordered_renderer");
+            if (audit) audit->require_shared(*layers);
         }
         layers->append(run.size());
         if (run.back() != plan.draws.back()) return;

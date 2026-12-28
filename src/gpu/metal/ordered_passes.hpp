@@ -169,7 +169,8 @@ std::unique_ptr<OrderedRuns> prepare_color_runs(id<MTLCommandQueue> queue, MTLPi
 
         Runs(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned w, unsigned h,
              std::span<const Draw> draws, Encode encode, InitialColor8 image)
-            : layers(q, format, w, h, image), remaining(draws), encode(encode) {}
+            : OrderedRuns(OrderedRuns::Route::shared), layers(q, format, w, h, image),
+              remaining(draws), encode(encode) {}
 
         void append(size_t count) override {
             if (!count || count > remaining.size()) throw std::runtime_error("invalid_color_run");

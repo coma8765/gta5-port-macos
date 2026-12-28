@@ -29,3 +29,57 @@ python3 -B tools/compatibility_pair.py --baseline "$BASE" --candidate "$BUILD" \
 ```
 
 Both builds must contain ps5_inventory_probe and ps5_live. The comparison checks the two startup inventories, one million calls in The Pathless and a 10,000-call replay from the same baseline snapshot. Animal Well runs with checked FEX and Metal for 1,940 frames. The comparison uses the stable frame fields defined in tools/fex_bench.py and SHA-256 hashes of the saved RGBA samples. It excludes elapsed times and checks that the last 120 frames have nonblack pixels. These bounded checks do not cover full gameplay.
+
+## Check menu restarts on the common session path
+
+Use an isolated Apple silicon Release build with checked FEX, a prepared
+shader library shared by both runs and two trusted generated programs. The dispatcher checks immutable text before using either
+program. Leave the CPU selector automatic. Run the generated controls first
+in a separate test build, since live controls populate the qualification cache.
+
+```sh
+cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=ON \
+  -DUNICORN_ROOT="$UNICORN_ROOT" -DFEX_ROOT="$FEX_ROOT" -DPS5_FEXCORE=ON \
+  -DPS5_FEX_CHECKED_IR=ON -DPS5_ARM_NATIVE_HEADER= \
+  "-DPS5_ARM_NATIVE_HEADERS=$FIRST_HEADER;$SECOND_HEADER"
+cmake --build "$BUILD" --parallel 2 --target ps5_live scoped_validation_fixture
+python3 -B tools/session_matrix.py --build "$BUILD" --shader-library "$LIB" --output "$NEW_PRIVATE_DIRECTORY" \
+  --animal "$AW" --animal-reference "$AW_REVIEWED" --animal-flips "$AW_FLIPS" \
+  --pathless "$TP" --pathless-reference "$TP_REVIEWED" --pathless-flips "$TP_FLIPS"
+```
+
+Each flip argument is a comma-separated triple of increasing retired surface
+IDs. Supply independently reviewed P6 files named `menu.ppm`, `navigation.ppm`
+and `confirmation.ppm` in each private reference directory. Select a visible
+menu, the changed selection after Down and the resulting screen after Cross.
+Keep the files, logs and captures local. A mismatch needs review. Never
+regenerate references from the run under test.
+
+Each launch uses a new process with `--execute-session --menu-probe-flips A,B,C`.
+The probe starts neutral. After each of the first two captures the next two
+successful guest pad reads deliver the press and release. Missing reads, skipped
+surfaces and specialized renderer attempts stop the probe. Indexed commands
+are eligible after shader and binding validation. The probe checks the selected
+renderer before its first append and counts shared flips after retirement.
+The driver requires every indexed flip to be accounted for. Each Animal Well
+launch must retire an ordered automatic flip. Each launch of The Pathless
+must retire a shared indexed Metal flip. The driver reports chain submissions
+and flips independently. Neither can satisfy these route checks. The separate
+`cpu_feedback_draws` count records completed CPU offscreen passes, even
+if later work fails. These passes cannot satisfy the flip check.
+The driver compares the three images exactly and requires generated ARM64 blocks and charges
+from the live engine. It reports checked FEX retirement separately. Normal
+window input and explicit checkpoint replay do not use this probe.
+
+The driver runs Animal Well → The Pathless → Animal Well twice. It preserves
+the first two fresh CPU qualification directories under the build and requires
+three cache hits after the third fresh launch. This covers CPU qualification
+and process restart only. Shader cache reuse, same-host relaunch and visible
+presentation need separate evidence. Current shared rendering coverage is
+incomplete, so this is a failing gate until both guests reach the reviewed
+screens without specialization.
+
+`runtime.session_matrix` checks the driver with synthetic reports and pixels.
+`runtime.session_graphics` launches a separate generated ELF with an extra
+data segment. It registers compute and pixel programs and verifies their
+relocated addresses through a release packet. It does not execute a draw.
