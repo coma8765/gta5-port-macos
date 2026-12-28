@@ -117,6 +117,29 @@ class MatrixTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, reason):
                     probe(name, frames)
 
+            # Valid input receipts and three distinct, nonuniform frames can
+            # still show no interaction. Keep the reviewed samples fixed.
+            for name, second, third, failed_flip in (
+                ("background_motion", frame(*labels, (47, 45), (1, 1)),
+                 frame(*labels, (47, 45), (2, 1)), 20),
+                ("marker_drift", frame(*labels, (46, 45)), confirmation, 20),
+                ("both_rows_marked", frame(*labels, (47, 45), (47, 47)), confirmation, 20),
+                ("marker_disappeared", frame(*labels), confirmation, 20),
+                ("background_after_cross", navigation, frame(*labels, (47, 47), (2, 1)), 30),
+                ("highlight_returned", navigation, frame(*labels, (47, 45), (2, 1)), 30),
+                # Same lit pixel count and same number of changed pixels
+                # from navigation as the expected submenu.
+                ("loading_after_cross", navigation, frame((91, 49), (92, 50), (91, 51)), 30),
+                ("wrong_submenu", navigation, frame((42, 21), (43, 21), (44, 21)), 30),
+                ("submenu_over_menu", navigation,
+                 frame(*labels, (47, 47), (42, 20), (43, 20), (44, 20)), 30),
+            ):
+                frames = (menu, second, third)
+                with self.subTest(name=name):
+                    self.assertEqual(len(set(frames)), 3)
+                    with self.assertRaisesRegex(RuntimeError, f"unexpected image at flip {failed_flip}"):
+                        probe(name, frames)
+
     def test_first_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
