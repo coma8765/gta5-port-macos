@@ -25,6 +25,52 @@ static void indexed_inventory_test(cpu::Engine& engine, const services::ScopedMa
     auto capture = [&](const auto& root) {
         return IndexedLiveInventory::capture(engine,mappings,shaders,root,descriptor,vm,false);
     };
+    // The exception belongs to two operands in one decoded sequence, never
+    // to the command address itself. Include a nonzero root packet offset.
+    auto scratch = [&](uint32_t slot) {
+        auto root = make(1,lists);
+        auto& w = root.commands.words;
+        const uint32_t label = commands + (uint32_t(w.size())+slot)*4;
+        w.insert(w.end(),{
+            0xc0081000,0,0,0,0,0,0,0,0,0,
+            0xc0055000,0x40000000,0,0,label,0,4,
+            0xc0064900,0x514,0x20000000,label,0,1,0,0,
+            0xc0027904,0x342,0xc8010000,label,
+            0xc0053c00,0x13,label,0,1,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000,
+            0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103e0});
+        return root;
+    };
+    auto observe = [&](const auto& root) {
+        const auto& words = root.commands.words;
+        engine.write(commands,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        return capture(root);
+    };
+    for (auto slot : {1u,9u}) {
+        auto root = scratch(slot);
+        root.commands.words[5+slot] = 1;
+        const auto inputs = observe(root);
+        check(inputs.memory().size() == 1 && inputs.diagnostic().commands == root.commands);
+        inputs.validate(engine);
+    }
+    for (auto slot : {0u,10u})
+        fails("missing_indexed_dependency",[&] { observe(scratch(slot)); });
+    for (auto pos : {2u,16u,20u,28u,33u,46u}) {
+        auto bad = scratch(1);
+        bad.commands.words[5+pos] ^= 1;
+        fails("missing_indexed_dependency",[&] { observe(bad); });
+    }
+    auto bad = scratch(1);
+    bad.commands.words.pop_back();
+    fails("missing_indexed_dependency",[&] { observe(bad); });
+    for (bool table : {false,true}) {
+        auto alias = scratch(1);
+        auto& w = alias.commands.words;
+        const auto label = commands + 6*4;
+        if (table) w.insert(w.end(),{0xc0036400,label,0,0x80000000,1});
+        else w.insert(w.end(),{0xc0053c00,0x13,label,0,1,UINT32_MAX,0x19});
+        fails("missing_indexed_dependency",[&] { observe(alias); });
+    }
     constexpr uint32_t count = gpu::max_submission_resources + 1;
     const auto last = lists + (count-1)*8;
     const std::array<uint8_t,8> pair{1,0,0,0,42};

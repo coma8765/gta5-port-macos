@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_empty_fetch.hpp"
+#include "scoped_graphics_sync.hpp"
 #include <functional>
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_feedback_layout.hpp"
@@ -925,7 +926,31 @@ class Snapshotter {
         active_buffers.erase(base);
     }
 
+    // Only the root can supply command scratch. A validated immediate clear
+    // and release supersede the original NOP dword before its tagged wait.
+    // Keep scanning both UC tags and do not authorize any later use by address.
+    size_t scratch_words(Words words) const {
+        if (!live || !active_buffers.empty() || words.front() != 0xc0081000) return 0;
+        const auto count = scoped_graphics_sync_words(words);
+        if (words.size() < count) return 0;
+        const auto& root = submission.commands;
+        const auto offset = size_t(words.data() - root.words.data());
+        try {
+            const auto steps = decode_scoped_graphics_sync(words.first(count),root.address + offset*4);
+            uint64_t released = 0;
+            for (const auto& step : steps) {
+                if (step.kind == SyncStep::release) released = step.value;
+                if (step.kind == SyncStep::wait && released && (released & step.mask) == step.value)
+                    return count;
+            }
+        } catch (const std::runtime_error&) {
+            // Unproven operands still go through the ordinary alias checks.
+        }
+        return 0;
+    }
+
     void scan(Words words, Paths& paths) {
+        size_t after_scratch = words.size();
         while (!words.empty()) {
             if (words.front() == 0x80000000 || words.front() == 0xffff1000) {
                 words = words.subspan(1);
@@ -935,6 +960,12 @@ class Snapshotter {
             if ((words.front() >> 30) != 3 || length > words.size()) break;
             const auto p = words.first(length);
             const auto op = (p[0] >> 8) & 255;
+            if (words.size() <= after_scratch && op == 0x10)
+                after_scratch = words.size() - scratch_words(words);
+            if (words.size() > after_scratch && (op == 0x50 || op == 0x3c)) {
+                words = words.subspan(length);
+                continue;
+            }
             if (op == 0x3f) {
                 indirect(p, paths);
             } else {
