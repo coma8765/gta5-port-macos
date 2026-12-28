@@ -56,7 +56,7 @@ void report(const char* name, bool linked, Samples samples) {
 
 void branches(unsigned sites, bool benchmark) {
     Fixture f(sites);
-    cold::Compiler plain(false), linked;
+    cold::Compiler plain(false), linked(true,false);
     check(plain.active() && linked.active(),"no JIT backing");
     f.run(plain,rounds);
     f.run(linked,rounds);
@@ -87,7 +87,7 @@ void branches(unsigned sites, bool benchmark) {
 
 void handoff(bool benchmark) {
     Fixture f(1), remapped(1);
-    cold::Compiler plain(false), linked;
+    cold::Compiler plain(false), linked(true,false);
     arm_native::Worker a,b;
     Samples times[2];
     for (unsigned i=0; i<times[0].size(); ++i) {

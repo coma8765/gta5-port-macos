@@ -157,3 +157,50 @@ Both service paths completed 100,000 native returns with result bits
 should separate the repeated CALL and PLT decode cost from the live
 operand checks. Keep the dynamic authorization and post-effect checks
 on every call.
+
+## Register loop promotion (#1129)
+
+Under the same cold opt-in a linked self-loop becomes eligible after
+64 taken backedges. An epoch, PC and extent hint can skip sampling.
+Both paths use a freshly decoded immutable loop. Up to seven guest
+registers stay in volatile ARM registers between iterations. Every
+exit spills the dirty values and the final arithmetic operands. The
+original stop, charge and cancellation rules apply. Calls, memory
+operations and services stay with the existing owner, including its
+checked memory windows and scalar continuation. No grant escapes.
+
+One lazy background QoS thread per session receives only copied guest
+instructions (at most 240 bytes) and identifiers. It sleeps when idle.
+Eight slots bound work in flight, including completed results. Duplicates
+coalesce and pressure defers new submissions. The owner can still run
+the baseline. On entry it takes at most one ready result, checks the
+generation and extent, copies generated words to fresh MAP_JIT space,
+synchronizes the instruction cache and publishes the replacement. Links
+point at the stable record. The session reserves at most 256 KiB of its
+existing slab for promotions. Reuse waits for a paused epoch change.
+Shutdown stops and joins the worker before releasing the slab.
+
+Run `cpu.cold_optimizer` and `cold_optimizer_test --benchmark`. The fixture
+compares all GPRs, flags, PC and remaining charge, including budget cuts.
+It also exercises an invalidated pending job across owner handoff, queue
+saturation, two simultaneous sessions, cancellation and shutdown with
+pending jobs. These shared-host Apple M3 Pro diagnostics used 31 alternating
+pairs of 8,192 iterations. Times are thread CPU microseconds per warm
+batch, reported as median / p95 / max.
+
+| Loop | Linked baseline | Promoted |
+|---|---:|---:|
+| ADD, SUB, JNZ | 17.125 / 20.083 / 20.333 | 4.792 / 6.166 / 6.209 |
+| 64-bit ADD, 32-bit XOR, SUB, JNZ | 19.334 / 24.083 / 24.084 | 7.000 / 8.833 / 8.875 |
+| MOV to R8, DEC, JNZ | 19.500 / 20.417 / 24.541 | 5.917 / 6.250 / 6.291 |
+
+Across those three `ARM_COLD_HOT` rows, peak owner submission and
+publication wall times were 20.834 and 0.333 microseconds. Each added
+80–108 bytes and cost 1.208–1.750 microseconds of worker CPU. Queue
+delay reached 27.625 microseconds. `ARM_COLD` recorded zero checked
+attempts in these cases. A single short visit might never recover
+submission cost. Worker priority and queue pressure are the current
+throttles. Application frame stalls and savings remain unqualified.
+The existing `native_graph_emit.py` produces C++ requiring a toolchain
+and linked symbols. Keep it offline until a multi-block emitter can
+prove transfer, memory and service state with comparable bounded costs.
