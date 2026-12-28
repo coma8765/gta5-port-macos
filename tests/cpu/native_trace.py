@@ -11,14 +11,12 @@ import tempfile
 def test(binary, frame):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'private.bin'
-        env = dict(os.environ, PS5_EXPERIMENT_ARM_NATIVE='1', PS5_FEX_TIMING='1',
-                   PS5_ARM_PRIVATE_TRACE=str(path))
+        env = dict(os.environ, PS5_FEX_TIMING='1', PS5_ARM_PRIVATE_TRACE=str(path))
 
         def run(*args, **overrides):
             return subprocess.run([binary, *args], env={**env, **overrides}, check=True,
                                   capture_output=True).stderr
 
-        run(PS5_EXPERIMENT_ARM_NATIVE='0')
         run(PS5_FEX_TIMING='0')
         run(PS5_ARM_PRIVATE_TRACE='')
         assert not list(path.parent.iterdir())

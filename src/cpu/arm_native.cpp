@@ -585,10 +585,8 @@ const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 Dispatcher::Dispatcher() {
-    const auto* preset = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
-    data_offsets = preset && std::string_view(preset) == "1" &&
-                   (!option || std::string_view(option) == "1");
+    data_offsets = only_owner_programs() || !option || std::string_view(option) == "1";
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -732,10 +730,6 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
 bool Dispatcher::only_owner_programs() {
     // The launcher chooses defaults before it knows which image will match.
     return std::ranges::all_of(programs, [](const auto& p) { return p.data == Program::Data::owner; });
-}
-
-bool Dispatcher::has_warm_sites() {
-    return std::ranges::any_of(programs, [](const auto& p) { return !p.hints.empty(); });
 }
 
 std::span<const uint64_t> Dispatcher::warm_sites() const {

@@ -6,7 +6,6 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <ctime>
 #include <stdexcept>
 #include <string_view>
@@ -108,7 +107,7 @@ void verify(Engine& cpu) {
     cpu.profile_frame(++frame);
 }
 
-void benchmark(Engine& cpu, bool enabled) {
+void benchmark(Engine& cpu) {
     constexpr uint64_t count = 8192;
     uint32_t expected = 0xffffffff;
     for (unsigned i=0; i<count; ++i) expected = (expected+1)^0x55;
@@ -124,8 +123,8 @@ void benchmark(Engine& cpu, bool enabled) {
             if (n >= 2) samples[n-2] = elapsed;
         }
         std::sort(samples.begin(),samples.end());
-        std::printf("runtime=%d loop=%s charges=%llu checksum=%u median_cpu_ns=%llu p95_cpu_ns=%llu\n",
-                    int(enabled),offset ? "mixed" : "native",count*4+1,expected,samples[15],samples[29]);
+        std::printf("loop=%s charges=%llu checksum=%u median_cpu_ns=%llu p95_cpu_ns=%llu\n",
+                    offset ? "mixed" : "native",count*4+1,expected,samples[15],samples[29]);
     }
 }
 }
@@ -135,21 +134,20 @@ int main(int argc, char** argv) try {
     enable_native_instruction_guard(*cpu);
     const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
     setup(*cpu,split);
-    const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
-    const bool enabled = runtime && std::string_view(runtime) == "1";
+    check(arm_native_active(*cpu), "missing generated dispatcher");
     if (split) {
         // All instruction bytes still match, but the file-backed range
         // crosses into an unrelated allocation.
-        check(enabled && !prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
+        check(!prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
               !arm_session_active(*cpu), "split image admitted");
         const auto result = cpu->run(0,512001,unlimited);
         cpu->profile_frame(1);
         check(result.reason == Reason::service && !result.state.rcx, "checked fallback");
         return 0;
     }
-    check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) == enabled &&
-          arm_session_active(*cpu) == enabled, "admission");
-    if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark(*cpu,enabled);
+    check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
+          arm_session_active(*cpu), "admission");
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark(*cpu);
     else verify(*cpu);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_owner %s\n",e.what());

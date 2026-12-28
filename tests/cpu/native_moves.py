@@ -41,11 +41,11 @@ def check(lazy, arena=False):
         for mode in modes:
             trials.append(f"{index} {kind} {width} {mode} {len(bytes.fromhex(code))}\n")
     env = {k:v for k,v in os.environ.items() if not k.startswith("PS5_")}
-    env.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1", PS5_EXPERIMENT_ARM_NATIVE="1",
+    env.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1",
                PS5_FEX_PREFIX_POLLS="1", PS5_FEX_MULTIBLOCK="1", PS5_FEX_VECTOR_HINTS=str(lazy),
                PS5_FEX_LAZY_STATE=str(lazy), PS5_FEX_DIRTY_GPRS=str(lazy))
     if arena:
-        env.update(PS5_EXPERIMENT_ARM_RUNTIME="1", PS5_EXPERIMENT_ARM_DIRECT_MEMORY="1")
+        env.update(PS5_EXPERIMENT_ARM_DIRECT_MEMORY="1")
     data = IMAGE + ''.join(trials).encode()
     p = subprocess.run([sys.argv[1]], env=env, input=data, stderr=subprocess.PIPE)
     if p.returncode:

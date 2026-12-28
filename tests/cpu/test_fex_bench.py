@@ -38,10 +38,11 @@ class ArmTests(unittest.TestCase):
             'ARM_NATIVE_THREADS workers=1 handoffs=10 gpu_owner_runs=0']
 
     def test_arm(self):
-        r = bench.arm_report(self.rows, 1, 2, '1', True)
+        r = bench.arm_report(self.rows, 1, 2, counters_only=True)
         self.assertEqual((r['charges'], r['fex_retired'], r['guest']), (3, 3, 15))
         self.assertEqual(r['fex_call_fraction'], 3/5)
-        self.assertIsNone(bench.arm_report([], 1, 2, None))
+        self.assertEqual(bench.arm_report(self.rows, 1, 2, required=False, counters_only=True), r)
+        self.assertIsNone(bench.arm_report([], 1, 2, required=False))
 
     def test_arm_pc_profile_is_unscored(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -57,9 +58,9 @@ class ArmTests(unittest.TestCase):
         for line in ('ARM_NATIVE 2 9 3 8 5 1 0 5 0', 'ARM_NATIVE 2 9 3 7 5 1 0 5 1',
                      'ARM_NATIVE 1 9 3 7 5 1 0 5 0', 'ARM_NATIVE 2 9 1 4 5 1 0 8 0'):
             with self.assertRaises(Exception):
-                bench.arm_report([*self.rows[:3], line, self.rows[4]], 1, 2, '1', True)
+                bench.arm_report([*self.rows[:3], line, self.rows[4]], 1, 2, counters_only=True)
         with self.assertRaises(Exception):
-            bench.arm_report(self.rows[:-1], 1, 2, '1')
+            bench.arm_report(self.rows[:-1], 1, 2)
 
 
 class StaticTests(unittest.TestCase):

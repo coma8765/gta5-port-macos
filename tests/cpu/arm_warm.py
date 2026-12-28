@@ -9,8 +9,7 @@ import tempfile
 def run(mode, **options):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PS5_")}
     env.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1", PS5_FEX_PREFIX_POLLS="1",
-               PS5_EXPERIMENT_ARM_NATIVE="1", PS5_FEX_MULTIBLOCK="0",
-               PS5_FEX_CHECKED_PLAN=str(plan))
+               PS5_FEX_MULTIBLOCK="0", PS5_FEX_CHECKED_PLAN=str(plan))
     env.update(options)
     result = subprocess.run([sys.argv[1], mode], env=env, capture_output=True, text=True)
     if result.returncode == 77:
@@ -57,7 +56,6 @@ with tempfile.TemporaryDirectory() as directory:
     if not 32 + 8192 * 8 <= len(saved) <= 32 + 16384 * 8:
         raise RuntimeError("unbounded or incomplete profile")
     run("warm")
-    run("warm", PS5_EXPERIMENT_ARM_RUNTIME="1")
     run("rewrite")
     run("stale")
     run("reject", PS5_FEX_LINK_REGIONS="1")
