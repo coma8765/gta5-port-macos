@@ -66,6 +66,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     frame, derived = None, {}
     frame_misses = set()
     object_probes, object_carry, object_slots = {}, set(), {}
+    loop = None
     scalar = None
     if stack or offsets is not None:
         import graph_grants
@@ -80,6 +81,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
             if object_study and data_offsets:
                 object_probes, object_carry, object_slots = graph_offsets.object_spans(
                     graph, blocks, fuse, offsets, plan)
+            elif arm_runtime and data_offsets:
+                loop = graph_offsets.indexed_loop(graph, blocks, plan)
             if frame_offsets:
                 frame = graph_offsets.plan(graph, blocks, fuse, offsets, frame=True)
                 if slots.keys() & frame.slots.keys():
@@ -165,6 +168,11 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
 
     if object_slots:
         yield '  uint8_t* object;'
+    if loop:
+        yield '  bool loop_enabled = m.direct_memory;'
+        yield '  unsigned loop_left = 0, loop_low = 0;'
+        for j in loop.accesses:
+            yield f'  uint8_t* span{j} = nullptr;'
     inherited = {v for _, v in object_carry}
     specialized = False
 
@@ -246,6 +254,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
             yield k, node, (), direct, bool(checks), False
             if k in object_slots:
                 yield k, node, (), object_slots[k], False, True
+            if loop and k == loop.node:
+                yield k, node, (), loop.operands(), False, True
 
     for k, node, checks, direct, retry, specialized in variants():
         pc = literal(node.pc)
@@ -313,6 +323,11 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
                 yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
             else:
                 yield '{'
+            if loop and k == loop.node:
+                if specialized:
+                    yield f'D{k}:'
+                else:
+                    yield from loop.admission()
             if k in object_probes:
                 if specialized:
                     yield f'D{k}:'

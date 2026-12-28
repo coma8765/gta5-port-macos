@@ -478,6 +478,20 @@ if(PS5_FEXCORE)
             target_compile_definitions(native_programs_test PRIVATE PS5_ARM_NATIVE_HEADER="${registry}")
             target_include_directories(native_programs_test PRIVATE include src "${CPU_INCLUDE}")
             add_test(NAME cpu.native_programs COMMAND native_programs_test)
+            set(loop_header "${CMAKE_CURRENT_BINARY_DIR}/native_loops.hpp")
+            add_custom_command(OUTPUT "${loop_header}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_loops.py" "${loop_header}"
+                DEPENDS tests/cpu/native_loops.py tools/arm_native.py tools/native_graph.py tools/native_graph_emit.py
+                        tools/graph_offsets.py tools/graph_grants.py tools/graph_scalar.py tools/graph_state.py
+                        tools/graph_flags.py tools/graph_flag_flow.py tools/native_region.py tools/native_frame.py
+                        tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
+            add_executable(native_loops_test tests/cpu/native_loops.cpp src/cpu/fex_memory.cpp "${loop_header}")
+            target_compile_definitions(native_loops_test PRIVATE PS5_ARM_NATIVE_HEADER="${loop_header}")
+            if(PS5_ARM_MEMORY_STATS)
+                target_compile_definitions(native_loops_test PRIVATE PS5_ARM_MEMORY_STATS)
+            endif()
+            target_include_directories(native_loops_test PRIVATE include src/cpu "${CPU_INCLUDE}")
+            add_test(NAME cpu.native_loops COMMAND native_loops_test)
             set(span_header "${CMAKE_CURRENT_BINARY_DIR}/native_spans.hpp")
             add_custom_command(OUTPUT "${span_header}" "${CMAKE_CURRENT_BINARY_DIR}/native_spans.inc"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_spans.py" "${span_header}"

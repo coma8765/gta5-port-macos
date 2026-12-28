@@ -39,6 +39,7 @@ struct Machine {
     uint8_t& cancel;
     bool scoped_ss;
     bool data_offsets{};
+    bool direct_memory{};
     uint16_t modified{};
     uint64_t blocks{};
 
@@ -376,6 +377,35 @@ struct Machine {
         if constexpr (Resume) return addr;
         else return Direct<Affine>{addr, base + offset, width, writable};
     }
+    template<class T>
+    static T loop_value(const uint8_t* slot) {
+        T value;
+        std::memcpy(&value, slot, sizeof(value));
+        return value;
+    }
+    // Chunk lengths are bounded by the generator. A writable interval
+    // cannot change the spilled induction variable or any pointer slot.
+    template<bool Write>
+    uint8_t* loop_ram(uint64_t base, uint64_t offset, uint64_t bytes,
+                      uint64_t stack_start, unsigned stack_bytes) const {
+        constexpr uint64_t end = 1ULL << 47;
+        if (base >= end || offset >= end-base || !bytes || bytes > end-base-offset || bytes > UINT32_MAX)
+            return nullptr;
+        const auto first = base + offset;
+        if (Write && first < stack_start + stack_bytes && stack_start < first + bytes) return nullptr;
+        auto* p = proven_ram<Write>(base, int64_t(offset), unsigned(bytes));
+#ifdef PS5_ARM_MEMORY_STATS
+        ++memory.native_stats->loop.validations;
+        memory.native_stats->loop.denials += !p;
+#endif
+        return p;
+    }
+    auto loop_operand(uint64_t addr, uint8_t* base, unsigned offset, unsigned width, bool writable) const {
+#ifdef PS5_ARM_MEMORY_STATS
+        memory.native_stats->loop.payload(width);
+#endif
+        return operand<false, true>(addr, base, offset, width, writable);
+    }
     // Only the ordinary retry can lack a grant. Do not perform even
     // pointer arithmetic on a failed proof. Keep graph operands non-null.
     template<bool Resume>
@@ -589,6 +619,8 @@ Dispatcher::Dispatcher() {
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     data_offsets = preset && std::string_view(preset) == "1" &&
                    (!option || std::string_view(option) == "1");
+    const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+    direct_memory = data_offsets && direct && std::string_view(direct) == "1";
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -648,6 +680,9 @@ void Dispatcher::report_memory(uint64_t frame) {
         report("fixed", s.fixed);
         report("affine", s.affine);
         report("arbitrary", s.arbitrary);
+        if (direct_memory)
+            std::fprintf(stderr, "ARM_LOOP %llu %llu %llu %llu %llu\n", frame, s.loop.validations,
+                         s.loop.denials, s.loop.accesses, s.loop.bytes);
         constexpr const char* kinds[]{"indexed", "replacing", "fixed", "stack",
                                       "object", "changing", "first", "other"};
         static_assert(std::size(kinds) == static_cast<size_t>(Machine::Kind::count));
@@ -898,6 +933,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     m.scalar = scalar;
     m.owned = owned;
     m.data_offsets = use_offsets;
+    m.direct_memory = direct_memory && use_offsets && owned && selected->data == Program::Data::owner;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued

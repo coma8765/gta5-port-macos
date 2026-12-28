@@ -36,6 +36,7 @@ public:
         Breakdown dynamic{};
         std::unordered_map<uint64_t, uint64_t> previous;
         std::unordered_map<unsigned, Breakdown> graphs;
+        Access loop; // Subset of proven, admitted indexed spans.
         struct StackChecks {
             uint64_t single{}, grouped{}, probes{};
         } sp, bp;
