@@ -55,7 +55,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         const gpu::SubmissionCapture& capture, uint64_t descriptor, const ScopedIndexedPlan& plan,
         ScopedWriteSet& journal,
         auto&& clock_ticks, ScopedIndexedWork& work, std::span<const IndexedPassBindings> passes,
-        const VerifiedIndexedDraw& render) {
+        const VerifiedIndexedDraw& render) try {
     if (passes.empty() || work.next || work.launches.size() != plan.dispatches.size())
         throw std::runtime_error("incomplete_indexed_passes");
     if (!render) reject_unbound_indexed_pass(capture,passes.front());
@@ -103,34 +103,26 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         const auto target = resolve_indexed_attachment(pass);
         const auto [address,size] = target.color;
         if (size > (4u<<20)) throw gpu::Error{"indexed_pass_plane_limit",pass.draw};
-        std::vector<uint8_t> initial(size);
-        const bool linear = target.format == IndexedAttachmentFormat::bgra8_linear;
+        auto draw = [&](std::span<const uint8_t> initial) {
+            const IndexedPassRequest request{capture,pass,ordinal,target,initial,{journal,target},
+                [&](const gpu::CompiledDraw& compiled) {
+                    return bind_indexed_dcc_sample(capture,descriptor,plan,ordinal,pass,compiled,samples,journal);
+                }};
+            auto pixels = render(request);
+            if (pixels.size() != size) throw gpu::Error{"invalid_indexed_pass_result",pass.draw};
+            return pixels;
+        };
+        if (target.format == IndexedAttachmentFormat::rgb10a2_dcc) {
+            journal.stage_dcc_attachment({target.color,target.keys,target.width,target.height},draw);
+            return;
+        }
         const auto clear = std::ranges::find(clears,address,&Clear::address);
-        std::vector<uint8_t> keys;
-        if (linear) {
-            if (clear == clears.end() || clear->width != target.width || clear->height != target.height)
-                throw gpu::Error{"missing_indexed_pass_clear",pass.draw};
-            journal.read_ordered_image(address,initial);
-        } else {
-            keys.resize(target.keys.bytes);
-            journal.read_wave_range(address,initial,true);
-            journal.read_wave_range(target.keys.address,keys,true);
-            gpu::materialize_dcc_sample({target.color,target.keys,target.width,target.height},initial,keys);
-        }
-        const IndexedPassRequest request{capture,pass,ordinal,target,initial,{journal,target},
-            [&](const gpu::CompiledDraw& draw) {
-                return bind_indexed_dcc_sample(capture,descriptor,plan,ordinal,pass,draw,samples,journal);
-            }};
-        const auto pixels = render(request);
-        if (pixels.size() != size) throw gpu::Error{"invalid_indexed_pass_result",pass.draw};
-        if (linear) {
-            journal.replace_dense_image(clear->producer,address,initial,pixels);
-            clears.erase(clear);
-        } else {
-            journal.stage_dense_image(address,pixels);
-            std::ranges::fill(keys,0xff); // Fully expanded color.
-            journal.stage_wave_image(target.keys.address,keys);
-        }
+        if (clear == clears.end() || clear->width != target.width || clear->height != target.height)
+            throw gpu::Error{"missing_indexed_pass_clear",pass.draw};
+        std::vector<uint8_t> initial(size);
+        journal.read_ordered_image(address,initial);
+        journal.replace_dense_image(clear->producer,address,initial,draw(initial));
+        clears.erase(clear);
     });
-}
+} catch (...) { journal.discard(); throw; }
 }
