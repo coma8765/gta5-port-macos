@@ -30,12 +30,11 @@ static bool match_light_pass() {
     constexpr Word multiply = 0x61010008;
     const Snapshot memory[]{program(0x1000, shader), program(0x3000, shader)};
     for (Address address : {0x1000, 0x3000})
-        if (!is_light_pass(15, multiply, 6, address, memory)) return false;
-    if (is_light_pass(14, multiply, 6, 0x1000, memory) ||
-        is_light_pass(15, 0x61610504, 6, 0x1000, memory) ||
-        is_light_pass(15, multiply, 12, 0x1000, memory) ||
-        is_light_pass(15, multiply, 6, 0x1004, memory) ||
-        is_light_pass(15, multiply, 6, UINT64_MAX, memory)) return false;
+        if (!is_light_pass(15, multiply, address, memory)) return false;
+    if (is_light_pass(14, multiply, 0x1000, memory) ||
+        is_light_pass(15, 0x61610504, 0x1000, memory) ||
+        is_light_pass(15, multiply, 0x1004, memory) ||
+        is_light_pass(15, multiply, UINT64_MAX, memory)) return false;
     for (size_t n = 0; n < shader.size(); ++n)
         if (zero_red_exports_black(std::span(shader).first(n))) return false;
     const auto accepts = [&](size_t at, Word value) {
@@ -51,6 +50,65 @@ static bool match_light_pass() {
         !accepts(26, 0x7f800000) && !accepts(38, 0x101);
 }
 
+using Vertex = std::array<float, 8>;
+constexpr Vertex tl{}, tr{8, 0, 32, 0}, br{8, 4, 32, 16}, bl{0, 4, 0, 16}, center{4, 2, 16, 8};
+constexpr std::array quad{tl, tr, br, br, bl, tl};
+constexpr std::array fan{tl, tr, center, br, tr, center, br, bl, center, tl, bl, center};
+constexpr std::array tile{tl, tr, center};
+
+static bool covers(std::span<const Vertex> mesh, LightCoverage required = LightCoverage::full,
+                   RasterState raster = {0, 0, 8, 4, 0, 0, 8, 4}) {
+    raster.vertex_count = Word(mesh.size());
+    return light_coverage(required, raster, 8, 4, {8, 4}, {32, 16},
+                          {0, sizeof(Vertex), raster.vertex_count,
+                           {reinterpret_cast<const uint8_t*>(mesh.data()), mesh.size_bytes()}});
+}
+
+static bool check_geometry() {
+    if (!covers(quad) || !covers(fan) || covers(tile) || !covers(tile, LightCoverage::tiles)) return false;
+    // Same total area, but one half covered twice and the other omitted.
+    if (covers(std::array{tl, tr, br, br, tr, tl})) return false;
+    auto shifted = quad;
+    ++shifted[1][2];
+    if (covers(shifted)) return false;
+    shifted[1][2] = NAN;
+    if (covers(shifted) || covers(shifted, LightCoverage::tiles)) return false;
+    RasterState clipped{0, 0, 8, 4, 0, 0, 7, 4};
+    if (covers(quad, LightCoverage::full, clipped)) return false;
+    clipped.scissor_width = 8;
+    clipped.topology = PrimitiveTopology::line_list;
+    return !covers(quad, LightCoverage::full, clipped) && !covers(tile, LightCoverage::tiles, clipped);
+}
+
+static bool check_draw_geometry() {
+    const auto fp = [](float f) { return std::bit_cast<Word>(f); };
+    const Word context[]{0x10f, fp(4), 0x110, fp(4), 0x111, fp(-2), 0x112, fp(2),
+                         0x113, fp(1), 0x114, 0, 0x94, 0, 0x95, 0x40008, 0x1e0, 0};
+    const Word config[]{0x242, 4, 0x24a, 1};
+    const Word commands[]{
+        0xc0039f00, 0x1000, 0, 0x80000000, 9,
+        0xc0036400, 0x2000, 0, 0x80000000, 2,
+        0xc00c7600, 0x8c, 0x3000, 0x100000, 1, 0x4dfac, 0x4000, 0x100000, 1, 0x4dfac,
+        0x5000, 0, 0x6000, 0, 0xc0012d00, Word(fan.size()), 2};
+    const Word viewport[]{fp(8), fp(4), 0, 0}, dimensions[]{32, 16, 0, 0};
+    constexpr Word capacity = 1 + fan.size();
+    const Word table[]{0x7000, 0x200000, capacity, 0x4dfac, 0x7010, 0x200000, capacity, 0x38fac};
+    Word selectors[]{0, 1};
+    // Only the active range is resident. The first record is never fetched.
+    const Snapshot memory[]{program(0x1000, context), program(0x2000, config), program(0x3000, viewport),
+                            program(0x4000, dimensions), program(0x5000, table), program(0x6000, selectors),
+                            {0x7020, {reinterpret_cast<const uint8_t*>(fan.data()), sizeof(fan)}},
+                            program(0x8000, batch_shaders::vertex)};
+    const auto events = CommandReducer{}.reduce_ordered({commands, memory}, 0x9000, DrawSupport::mixed);
+    const auto& draw = std::get<CommandEvent>(events.front());
+    const auto valid = [&](Address entry, WindowOffset window = WindowOffset::verified_reset_zero) {
+        return verify_light_geometry(LightCoverage::full, draw, rgba_tiles(0x20000, 8, 4), window, entry, memory);
+    };
+    if (!valid(0x8000) || valid(0x8004) || valid(0x8000, WindowOffset::unknown)) return false;
+    selectors[1] = 0;
+    return !valid(0x8000);
+}
+
 struct MaskFixture {
     const Snapshot memory[4]{
         program(0x1000, batch_shaders::mask),
@@ -63,16 +121,21 @@ struct MaskFixture {
     const SurfaceState clear{target.address, 1, SurfaceWriter::clear, 20};
     const SurfaceState reset{scratch.address, 1, SurfaceWriter::clear, 65};
     const LightMaskPass tiles{target, clear, {target.address, 2, SurfaceWriter::draw, 40},
-                              15, 15, 0x61610504, 48, 0x1000, {}};
+                              15, 15, 0x61610504, 0x1000, {}};
     const LightMaskPass assembly{target, tiles.after, {target.address, 3, SurfaceWriter::draw, 60},
-                                 14, 15, 0x21010101, 6, 0x2000, {}};
+                                 14, 15, 0x21010101, 0x2000, {}};
     const LightMaskPass missing{target, clear, {target.address, 2, SurfaceWriter::draw, 60},
-                                14, 15, 0x21010101, 6, 0x2000, {}};
+                                14, 15, 0x21010101, 0x2000, {}};
 
-    LightAction action(std::initializer_list<LightMaskPass> passes, SurfaceState sampled) const {
+    LightAction action(std::initializer_list<LightMaskPass> passes, SurfaceState sampled,
+                       size_t partial = SIZE_MAX) const {
         size_t coverage = passes.size();
         const auto result = light_action(std::span(passes.begin(), passes.size()), sampled, memory,
-            [&](SurfaceState s) { return s == clear || s == reset; }, &coverage);
+            [&](SurfaceState s) { return s == clear || s == reset; },
+            [&](size_t index, LightCoverage required) {
+                if (index == partial || (passes.begin() + index)->entry == tiles.entry) return covers(tile, required);
+                return covers(fan, required);
+            }, &coverage);
         // The prepass belongs to the assembly, even when a filter follows it.
         if (result == LightAction::cover_tiles && coverage != 1) return LightAction::normal;
         return result;
@@ -87,7 +150,8 @@ struct MaskFixture {
             action({missing}, assembly.after) != normal ||
             action({}, clear) != normal) return false;
         if (light_action(std::array{missing}, missing.after, memory,
-                         [](SurfaceState) { return false; }) != normal) return false;
+                         [](SurfaceState) { return false; },
+                         [](size_t, LightCoverage) { return true; }) != normal) return false;
         // A different VGPR allocation still exports the same constant red.
         auto remapped = std::to_array(batch_shaders::alpha_composite);
         remapped[9] = 0x00c40704;
@@ -95,7 +159,8 @@ struct MaskFixture {
         const Snapshot variant[]{program(missing.entry, remapped)};
         const auto classify = [&] {
             return light_action(std::array{missing}, missing.after, variant,
-                                [&](SurfaceState s) { return s == clear; });
+                                [&](SurfaceState s) { return s == clear; },
+                                [](size_t, LightCoverage mode) { return covers(quad, mode); });
         };
         if (classify() != preserve_rgb) return false;
         remapped[17] = 0x5e020880; // Red is now zero.
@@ -117,19 +182,20 @@ struct MaskFixture {
             changed = a;
             changed.blend = tiles.blend;
             if (!ordinary(changed)) return false;
-            changed = a;
-            changed.vertices = 12;
-            if (!ordinary(changed)) return false;
+            if (a.before != clear && action({tiles, a}, a.after, 1) != normal) return false;
 
             const LightMaskPass h{scratch, reset, {scratch.address, 2, SurfaceWriter::draw, 70},
-                                  15, 15, 0x21010101, 6, 0x3000, a.after};
+                                  15, 15, 0x21010101, 0x3000, a.after};
             const LightMaskPass v{target, a.after, {target.address, a.after.version + 1, SurfaceWriter::draw, 80},
-                                  15, 15, 0x21010101, 6, 0x4000, h.after};
+                                  15, 15, 0x21010101, 0x4000, h.after};
             const auto filtered = [&](LightMaskPass horizontal, LightMaskPass vertical) {
                 return a.before == clear ? action({a, horizontal, vertical}, vertical.after) :
                                            action({tiles, a, horizontal, vertical}, vertical.after);
             };
             if (filtered(h, v) != (a.before == clear ? preserve_rgb : cover_tiles)) return false;
+            if (a.before == clear)
+                for (size_t partial : {0, 1, 2})
+                    if (action({a, h, v}, v.after, partial) != normal) return false;
             changed = h;
             changed.entry = v.entry;
             if (filtered(changed, v) != normal) return false;
@@ -161,6 +227,8 @@ struct MaskFixture {
 
 int main() {
     @autoreleasepool {
+        if (!check_draw_geometry()) return 18;
+        if (!check_geometry()) return 14;
         if (!match_light_pass()) return 1;
         const MaskFixture fixture;
         if (!fixture.check()) return 13;
