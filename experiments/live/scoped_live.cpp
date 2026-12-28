@@ -125,8 +125,8 @@ struct Progress {
             validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
         if (menu.enabled()) {
-            std::cout << R"("menu_deliveries":)" << menu.deliveries
-                      << R"(,"automatic_dispatches":)" << menu.automatic_dispatches
+            menu.print_input(std::cout);
+            std::cout << R"(,"automatic_dispatches":)" << menu.automatic_dispatches
                       << R"(,"automatic_flips":)" << menu.automatic_flips
                       << R"(,"chain_dispatches":)" << menu.chain_dispatches
                       << R"(,"feedback_dispatches":)" << indexed_audit.feedback_dispatches

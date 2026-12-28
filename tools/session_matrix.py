@@ -65,6 +65,22 @@ def evidence(log, warm, sequence):
     return dict(native_charges=charges, native_blocks=blocks, fex_retired=retired)
 
 
+def check_menu_input(report, targets):
+    deliveries = report.get("menu_deliveries")
+    check(type(deliveries) is int and deliveries == 4, "incomplete menu input")
+    events = report.get("menu_events")
+    check(isinstance(events, list) and len(events) == deliveries, "missing or invalid menu events")
+    expected = (("down", "press"), ("down", "release"), ("cross", "press"), ("cross", "release"))
+    for entry, (button, event) in zip(events, expected):
+        check(isinstance(entry, dict) and entry.keys() == {"button", "event", "surface"}
+              and entry["button"] == button and entry["event"] == event
+              and type(entry["surface"]) is int, "invalid menu event")
+    # Both reads can follow the same retirement. These IDs only locate the reads.
+    down_press, down_release, cross_press, cross_release = (entry["surface"] for entry in events)
+    check(targets[0] <= down_press <= down_release < targets[1] <= cross_press <= cross_release < targets[2],
+          "menu events outside expected surface order")
+
+
 def launch(live, library, source, targets, expected, directory, warm, *, required_flips,
            shader_exporter=None, seconds=1800):
     directory.mkdir(mode=0o700)
@@ -103,7 +119,7 @@ def launch(live, library, source, targets, expected, directory, warm, *, require
     check(report["automatic_flips"] == report["automatic_dispatches"], "incomplete automatic dispatch")
     check(report["chain_flips"] <= report["chain_dispatches"], "unaccounted chain flips")
     check(report[required_flips] > 0, f"no presentation via {required_flips}")
-    check(report.get("menu_deliveries") == 4, "incomplete menu input")
+    check_menu_input(report, targets)
     counts = evidence(log.read_text(), warm, targets[-1])
     for number, digest in zip(targets, expected):
         check(image(directory / f"flip-{number}.ppm") == digest, f"unexpected image at flip {number}")

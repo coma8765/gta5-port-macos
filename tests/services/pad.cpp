@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
 
 using namespace ps5;
 
@@ -112,21 +113,41 @@ void host_input() {
         sample(nid, buttons, left_y, false);
         probe.delivered();
     };
+    auto evidence = [&] {
+        std::ostringstream report;
+        probe.print_input(report);
+        return report.str();
+    };
     poll(read, 0, 128);
     check(probe.select(2));
+    const auto empty = evidence();
+    check(empty == R"("menu_deliveries":0,"menu_events":[])");
     check(pad.dispatch(state, memory, {.rdi = 2, .rsi = 8}) == 0x80920003);
+    check(evidence() == empty);
     memory.writable = false;
     check(pad.dispatch(state, memory, {.rdi = 1, .rsi = 8}) == 0x80920001);
     memory.writable = true;
+    check(evidence() == empty);
+    check(!probe.select(3));
     poll(state, 0x40, 255);
+    check(evidence() == R"("menu_deliveries":1,"menu_events":[{"event":"press","button":"down","surface":3}])");
     poll(read, 0, 128);
+    const auto down = evidence();
+    check(!probe.select(4));
     poll(state, 0, 128);
+    check(evidence() == down);
     check(probe.deliveries == 2 && probe.select(5));
     rejects("pad_output_unwritable", [&] { pad.dispatch(read, memory, {.rdi = 1, .rsi = 0, .rdx = 1}); });
+    check(evidence() == down);
     poll(read, 0x4000, 128);
     check(!probe.select(7));
     poll(state, 0, 128);
     check(probe.select(8) && probe.complete() && probe.deliveries == 4);
+    check(evidence() == R"("menu_deliveries":4,"menu_events":[)"
+                        R"({"event":"press","button":"down","surface":3},)"
+                        R"({"event":"release","button":"down","surface":3},)"
+                        R"({"event":"press","button":"cross","surface":5},)"
+                        R"({"event":"release","button":"cross","surface":7}])");
 }
 
 void output_bounds(Memory& memory, size_t length, auto query) {
