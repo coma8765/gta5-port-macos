@@ -20,16 +20,14 @@ struct ScopedChainTriangle {
 namespace scoped_detail {
 inline constexpr std::array<uint32_t,1> default_flat_inputs{0x400};
 
-// RDNA single primitive, one lane at a time. The caller binds the single
-// byte-addressed buffer as s[8:9]. Every access verifies the
-// reconstructed descriptor before indexing the supplied bounded snapshot.
+// RDNA single primitive, one lane at a time. Resolve the byte-addressed
+// buffer from the shader descriptor only when a load executes.
 class TriangleLane {
     using Quad = std::array<uint32_t,4>;
     std::array<uint32_t,128> s{}, v{};
     std::array<bool,128> scalar{}, vector{};
-    std::span<const uint8_t> code, data;
+    std::span<const uint8_t> code;
     size_t pc{};
-    uint64_t address{};
     bool allocated{};
     bool pixel{}, scc{}, compared{}, primitive{}, position{}, color{};
     std::array<Quad,32> parameters{};
@@ -73,9 +71,13 @@ class TriangleLane {
         s[i]=value;
         scalar[i]=true;
     }
-    void descriptor() {
-        require(!pixel && src(0)==uint32_t(address) && src(1)==(0x10000 | (address>>32)) &&
-                src(2)==data.size() && src(3)==0x30005004);
+    std::span<const uint8_t> descriptor(auto& fetch) {
+        require(!pixel && (src(1)>>16)==1 && src(3)==0x30005004);
+        const uint64_t address = src(0) | (uint64_t(src(1)&0xffff)<<32);
+        const auto size = src(2);
+        require(size && size<=0xfffff0 && !(size&15) &&
+                !(address&15) && address<=(1ull<<48)-size);
+        return fetch(address,size);
     }
     void arithmetic(uint32_t word) {
         const unsigned op=word>>23, dst=(word>>16)&127, x=word&255, y=(word>>8)&255;
@@ -141,13 +143,11 @@ class TriangleLane {
 public:
     Quad clip{};
     uint32_t rgba{};
-    TriangleLane(std::span<const uint8_t> program, std::span<const uint8_t> buffer, uint32_t vertex_id, uint64_t base)
-        : code(program), data(buffer),address(base) {
-        require(!buffer.empty() && buffer.size()<=0xfffff0 && !(buffer.size()&15));
+    TriangleLane(std::span<const uint8_t> program, std::span<const uint32_t> user, uint32_t vertex_id)
+        : code(program) {
+        require(user.size()<=31);
         set(3,0x103); // one primitive, three vertices
-        require(!(base&15) && base<=(1ull<<48)-buffer.size());
-        set(8,uint32_t(base>>4));
-        set(9,uint32_t(base>>36) | (uint32_t(buffer.size()>>4)<<12));
+        for (unsigned i=0;i<user.size();++i) set(8+i,user[i]);
         put(0,1u<<10 | 2u<<20);
         put(5,vertex_id);
     }
@@ -156,14 +156,13 @@ public:
         : code(program), pixel(true), parameters(provoking.parameters), exported(provoking.exported),
           interpolants(inputs) {
         require(inputs.size()<=parameters.size());
-        // User data precedes the primitive mask. A direct helper call
-        // without a bank keeps the legacy two undefined user slots.
+        // User data precedes the primitive mask, including an empty bank.
         require(user.size()<=31);
         for (unsigned i=0;i<user.size();++i) set(i,user[i]);
-        set(user.empty() ? 2 : user.size(),0);
+        set(user.size(),0);
     }
 
-    void run() {
+    void run(auto& fetch) {
         for (unsigned steps=0;steps<256;++steps) {
             const auto word=next(), op=word>>16;
             const auto dest=(word>>17)&255;
@@ -190,7 +189,7 @@ public:
             } else if (op==0xf800) {
                 export_values(word&0xffff,next());
             } else if ((word&0xffffe03f)==0xf4200000) {
-                descriptor();
+                const auto data=descriptor(fetch);
                 const auto address=next();
                 require((address&0xffe00000)==0xfa000000);
                 set((word>>6)&127,read(data,address&0x1fffff));
@@ -208,7 +207,7 @@ public:
                 require(sum<=UINT32_MAX);
                 put(dest,uint32_t(sum));
             } else if (word==0xe03c1000 || word==0xe0381000) {
-                descriptor();
+                const auto data=descriptor(fetch);
                 const auto args=next();
                 require((args>>16)==0x8000);
                 const size_t offset=vg(args&255);
@@ -236,22 +235,32 @@ public:
 };
 }
 
-inline ScopedChainTriangle run_scoped_chain_shader(std::span<const uint8_t> vs,
-        std::span<const uint8_t> ps, std::span<const uint8_t> data, uint64_t address=0,
-        uint32_t first=0, std::span<const uint32_t> interpolants=scoped_detail::default_flat_inputs,
-        std::span<const uint32_t> pixel_user={}, std::span<const uint32_t> ids={}) {
+inline ScopedChainTriangle execute_chain_triangle(std::span<const uint8_t> vs,
+        std::span<const uint8_t> ps, std::span<const uint32_t> vertex_user, auto& fetch,
+        uint32_t first, std::span<const uint32_t> interpolants,
+        std::span<const uint32_t> pixel_user, std::span<const uint32_t> ids) {
     if (ids.empty() ? first>UINT32_MAX-2 : ids.size()!=3) throw std::runtime_error("unsupported_scoped_chain_shader");
     ScopedChainTriangle result;
     for (unsigned i=0;i<3;++i) {
-        scoped_detail::TriangleLane vertex(vs,data,ids.empty() ? first+i : ids[i],address);
-        vertex.run();
+        scoped_detail::TriangleLane vertex(vs,vertex_user,ids.empty() ? first+i : ids[i]);
+        vertex.run(fetch);
         result.position[i]=std::bit_cast<std::array<float,4>>(vertex.clip);
         if (!i) {
             scoped_detail::TriangleLane pixel(ps,vertex,interpolants,pixel_user);
-            pixel.run();
+            pixel.run(fetch);
             result.rgba=pixel.rgba;
         }
     }
     return result;
+}
+
+inline ScopedChainTriangle run_scoped_chain_shader(std::span<const uint8_t> vs,
+        std::span<const uint8_t> ps, std::span<const uint8_t> data, uint64_t address=0) {
+    const std::array user{uint32_t(address>>4),uint32_t(address>>36) | (uint32_t(data.size()>>4)<<12)};
+    auto fetch = [&](uint64_t at,uint32_t size) {
+        if (at!=address || size!=data.size()) throw std::runtime_error("unsupported_scoped_chain_shader");
+        return data;
+    };
+    return execute_chain_triangle(vs,ps,user,fetch,0,scoped_detail::default_flat_inputs,std::array{0u,0u},{});
 }
 }
