@@ -1,7 +1,8 @@
 #pragma once
 
 #import <Metal/Metal.h>
-#include "gpu/buffer_view.hpp"
+#include "realtime_light_geometry.hpp"
+#include "gpu/shader/primitive.hpp"
 #include "gpu/surface_history.hpp"
 #include "gpu/raster.hpp"
 #include "gpu/shader/alpha_composite.hpp"
@@ -12,9 +13,9 @@
 #include <cstring>
 
 namespace ps5::gpu {
-inline bool is_light_pass(Word mask, Word blend, Word vertices, Address entry,
+inline bool is_light_pass(Word mask, Word blend, Address entry,
                           std::span<const Snapshot> snapshots) try {
-    if (mask != 15 || vertices != 6 || entry % sizeof(Word)) return false;
+    if (mask != 15 || entry % sizeof(Word)) return false;
     const auto equations = decode_blend_equations(blend, 0);
     if (!equations.enabled ||
         equations.color != BlendEquation{BlendFactor::destination_color, BlendFactor::zero} ||
@@ -37,7 +38,7 @@ inline bool is_light_pass(Word mask, Word blend, Word vertices, Address entry,
 struct LightMaskPass {
     TiledSurface target;
     SurfaceState before, after;
-    Word target_mask, shader_mask, blend, vertices;
+    Word target_mask, shader_mask, blend;
     Address entry;
     std::optional<SurfaceState> source;
 };
@@ -52,18 +53,30 @@ std::array<Word, N> light_program_words(Address entry, std::span<const Snapshot>
     return words;
 }
 
+inline bool verify_light_geometry(LightCoverage required, const CommandEvent& draw, TiledSurface target,
+                                  WindowOffset window, Address entry, std::span<const Snapshot> snapshots) try {
+    decode_primitive(light_program_words<primitive_words>(entry, snapshots));
+    const auto raster = resolve_raster(draw, target.width, target.height, window, FramePolicy::generic);
+    const PrimitiveViews views(draw, snapshots, FramePolicy::generic);
+    return light_coverage(required, raster, target.width, target.height, views.viewport(),
+                          views.dimensions(), views.checked_vertices());
+} catch (const Error&) {
+    return false;
+}
+
 // Follow the exact sampled version, including an optional channel-preserving
 // separable filter. No decision depends on the final value of a texel.
-template<class TransparentClear>
+template<class TransparentClear, class Geometry>
 LightAction light_action(std::span<const LightMaskPass> draws, SurfaceState sampled,
                          std::span<const Snapshot> snapshots, TransparentClear transparent_clear,
-                         size_t* coverage_index = nullptr) try {
+                         Geometry geometry, size_t* coverage_index = nullptr) try {
     const auto producer = [&](SurfaceState state) -> const LightMaskPass* {
         if (state.writer != SurfaceWriter::draw) return nullptr;
         auto it = std::ranges::lower_bound(draws, state.offset, {}, [](const auto& d) { return d.after.offset; });
         if (it == draws.end() || it->after != state || it->target.address != state.address ||
             it->target.format != TiledPixelFormat::rgba8_unorm ||
-            it->shader_mask != 15 || it->vertices != 6 || decode_blend_equations(it->blend, 0).enabled)
+            it->shader_mask != 15 || decode_blend_equations(it->blend, 0).enabled ||
+            !geometry(it - draws.begin(), LightCoverage::full))
             return nullptr;
         return &*it;
     };
@@ -99,7 +112,7 @@ LightAction light_action(std::span<const LightMaskPass> draws, SurfaceState samp
     const auto& tiles = *(assembly - 1);
     if (tiles.target != assembly->target || tiles.after != assembly->before ||
         tiles.after.writer != SurfaceWriter::draw || tiles.target_mask != 15 || tiles.shader_mask != 15 ||
-        !tiles.vertices || tiles.vertices % 6 || !clear(tiles.before)) return LightAction::normal;
+        !clear(tiles.before) || !geometry(&tiles - draws.data(), LightCoverage::tiles)) return LightAction::normal;
     const auto blend = decode_blend_equations(tiles.blend, 0);
     if (!blend.enabled || blend.alpha.operation != BlendOperation::maximum ||
         blend.color != BlendEquation{BlendFactor::source_alpha, BlendFactor::one_minus_source_alpha})

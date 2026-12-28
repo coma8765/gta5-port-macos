@@ -1830,7 +1830,7 @@ static_assert(gpu_busy_seconds(1, 6, 2, 3) == 5);
 // while the consumer establishes the zero-input behavior.
 std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
                                        std::span<const OrderedArtifact> artifacts,
-                                       std::span<const Snapshot> snapshots) {
+                                       std::span<const Snapshot> snapshots, bool after_suspend) {
     std::vector<LightAction> actions(plan.draws.size(), LightAction::normal);
     const auto transparent = [&](SurfaceState state) {
         for (size_t j = 0; j < plan.fills.dispatches(); ++j) {
@@ -1840,8 +1840,12 @@ std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
         }
         return false;
     };
-    const auto triangles = [](const CommandEvent& packet) {
-        return packet.require(0xc242) == static_cast<Word>(PrimitiveTopology::triangle_list);
+    const auto window = plan.reset_state == 0 || after_suspend ? WindowOffset::verified_reset_zero
+                                                                : WindowOffset::unknown;
+    const auto geometry = [&](size_t index, LightCoverage required) {
+        const auto& item = plan.draws[index];
+        return verify_light_geometry(required, item.packet, item.target, window,
+                                     artifacts[index].modules().vertex.guest_entry, snapshots);
     };
     std::vector<LightMaskPass> passes;
     for (size_t i = 0; i < plan.draws.size(); ++i) {
@@ -1849,11 +1853,12 @@ std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
         const auto& sample = item.sampled[0];
         const auto& draw = item.packet;
         const auto& compiled = artifacts[i].modules();
-        if (!sample || !item.versions.sampled[0] || !triangles(draw) || sample->format != TiledPixelFormat::rgba8_unorm ||
+        if (!sample || !item.versions.sampled[0] || sample->format != TiledPixelFormat::rgba8_unorm ||
             item.target.format != sample->format ||
             item.target.width != sample->width || item.target.height != sample->height ||
             !is_light_pass(draw.require(0xa08e) & draw.require(0xa08f), draw.require(0xa1e0),
-                           compiled.vertex_count, compiled.fragment.guest_entry, snapshots)) continue;
+                           compiled.fragment.guest_entry, snapshots) ||
+            !geometry(i, LightCoverage::full)) continue;
         const auto& image = binding(compiled.fragment, CompiledBindingKind::sampled_image,
                                     CompiledBindingRole::guest_images, 68, draw.offset);
         if (image.count != 1) continue;
@@ -1863,11 +1868,11 @@ std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
             const auto& packet = producer.packet;
             passes.push_back({producer.target, producer.versions.before, producer.versions.after,
                 packet.require(0xa08e), packet.require(0xa08f), packet.require(0xa1e0),
-                triangles(packet) ? packet.count : 0, artifacts[index].modules().fragment.guest_entry,
+                artifacts[index].modules().fragment.guest_entry,
                 producer.versions.sampled[0]});
         }
         size_t assembly{};
-        const auto action = light_action(passes, *item.versions.sampled[0], snapshots, transparent, &assembly);
+        const auto action = light_action(passes, *item.versions.sampled[0], snapshots, transparent, geometry, &assembly);
         if (action == LightAction::cover_tiles) actions[assembly] = action;
         else actions[i] = action;
     }
@@ -1912,7 +1917,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     std::vector<PreparedDraw> prepared;
     prepared.reserve(plan.draws.size());
     const auto prepare_draws = [&] {
-        const auto lighting = plan_lighting(plan, artifacts, snapshots);
+        const auto lighting = plan_lighting(plan, artifacts, snapshots, after_suspend);
         for (size_t i = 0; i < plan.draws.size(); ++i) {
             const auto& draw = plan.draws[i].packet;
             const auto& compiled = artifacts[i].modules();
