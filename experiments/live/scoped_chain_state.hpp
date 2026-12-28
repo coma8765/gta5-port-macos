@@ -14,20 +14,15 @@ struct ChainDraw {
     std::span<const uint32_t> ids;
 };
 
-// Resolve the register banks after all table and direct writes.
-inline ChainDraw resolve_chain_draw(auto&& c, auto&& s, uint32_t topology,
-        uint32_t first, uint32_t count, uint32_t width, uint32_t height, auto&& require) {
+// The vertex base for indexed draws is applied by the index encoder.
+inline gpu::RasterState resolve_scoped_viewport(auto&& c, uint32_t first, uint32_t count,
+        uint32_t width, uint32_t height, std::array<uint32_t,4>& scissor, auto&& require) {
     using W = uint32_t;
-    ChainDraw draw{};
-    draw.rectangle = topology == 7;
-    require(topology == 4 || draw.rectangle);
-    // Both triangle lists and the three supplied corners of a rectangle
-    // consume complete triples. Check the range before any shader fetch.
-    require(gpu::generic_draw_range(count,first) && count % 3 == 0);
     auto fp = [&](W reg) -> double { return std::bit_cast<float>(c(reg)); };
     const double sx = fp(0x10f), sy = fp(0x111);
     require(fp(0x113) == 1 && fp(0x114) == 0);
-    auto& [left,top,right,bottom] = draw.scissor;
+    scissor = {};
+    auto& [left,top,right,bottom] = scissor;
     right = width;
     bottom = height;
     auto intersect = [&](W reg) {
@@ -48,14 +43,28 @@ inline ChainDraw resolve_chain_draw(auto&& c, auto&& s, uint32_t topology,
     intersect(0x90);
     if (c(0x292) & 2) intersect(0x94);
     require(left < right && top < bottom);
-    draw.raster = {fp(0x110)-sx, fp(0x112)+sy, 2*sx, -2*sy,
+    gpu::RasterState raster {fp(0x110)-sx, fp(0x112)+sy, 2*sx, -2*sy,
                    left, top, right-left, bottom-top, gpu::BlendMode::disabled, count, first};
     try {
-        draw.raster.blend_equations = gpu::decode_blend_equations(c(0x1e0),0);
-        gpu::validate_raster(draw.raster,width,height,0,gpu::FramePolicy::generic);
+        raster.blend_equations = gpu::decode_blend_equations(c(0x1e0),0);
+        gpu::validate_raster(raster,width,height,0,gpu::FramePolicy::generic);
     } catch (const gpu::Error&) {
         require(false);
     }
+    return raster;
+}
+
+// Resolve the register banks after all table and direct writes.
+inline ChainDraw resolve_chain_draw(auto&& c, auto&& s, uint32_t topology,
+        uint32_t first, uint32_t count, uint32_t width, uint32_t height, auto&& require) {
+    using W = uint32_t;
+    ChainDraw draw{};
+    draw.rectangle = topology == 7;
+    require(topology == 4 || draw.rectangle);
+    // Both triangle lists and the three supplied corners of a rectangle
+    // consume complete triples. Check the range before any shader fetch.
+    require(gpu::generic_draw_range(count,first) && count % 3 == 0);
+    draw.raster = resolve_scoped_viewport(c,first,count,width,height,draw.scissor,require);
     auto user = [&](W reg, W flags, auto& values) {
         const auto resource = s(reg);
         require((resource & ~0x3eu) == flags);

@@ -2,7 +2,7 @@
 
 namespace {
 // The test provider consumes the first draw's expanded DCC color and the
-// intervening compute clear. No guest shader or Metal provider is installed.
+// intervening compute clear. All shader inputs are generated here.
 void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappings,
         const gpu::SubmissionCapture& input, uint32_t descriptor, const ScopedIndexedPlan& plan,
         const std::vector<IndexedPassBindings>& bindings, const ScopedDispatchState& state) {
@@ -25,7 +25,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
     };
 
     GeneratedPairs pack;
-    for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","source"}) {
+    for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","source","write","atomic"}) {
         pack.write(input,bindings,fault);
         ScopedIndexedWork work;
         work.launches.push_back({state,{}});
@@ -43,6 +43,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
             check(rendered == (fault=="swap" || fault=="directories" ? 0 : 1) && work.next == rendered);
             check(reason == (fault=="swap" ? "indexed_pair_manifest_mismatch" :
                 fault=="color" ? "indexed_pair_color_mismatch" :
+                (fault=="write" || fault=="atomic") ? "indexed_pair_storage_access" :
                 fault=="source" ? "indexed_pair_artifact_mismatch" :
                 fault=="stage" ? "invalid_compiled_stage_entry" :
                 fault=="program" ? "indexed_pair_program_mismatch" :
@@ -52,6 +53,62 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         pristine();
     }
     pack.write(input,bindings,{});
+    const indexed_detail::Bank inherited{{0,0},{0x202,0xcc0010},{0x30e,UINT32_MAX},{0x30f,UINT32_MAX},
+        {0x2f9,0x2d},{0x8c,0xaa99aaaa},{0x206,0x43f},{0x8d,0},{0x83,0xffff}};
+    for (auto reg : {0x200,0x205,0x207,0x2f8,0x30e,0x80,0x94,0x110}) {
+        auto bad = bindings.front();
+        bad.cx[reg] = reg==0x30e ? 0 : UINT32_MAX;
+        try {
+            (void)indexed_pass_raster(bad,packed,inherited);
+            throw std::runtime_error("accepted_bad_raster_state");
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "unsupported_indexed_raster");
+        }
+    }
+    auto cull = bindings.back();
+    cull.cx[0x205] = 0x246;
+    const auto clipped = indexed_pass_raster(cull,linear,inherited);
+    check(clipped.clockwise && clipped.cull_back && clipped.raster.scissor_width == 64);
+    // The first draw paints the DCC attachment green. The second samples
+    // that staged image through the binder, retaining the red compute
+    // clear on the right half. The final release stays private until commit.
+    for (std::string_view mode : {"missing","stale","rollback","commit"}) {
+        auto provider = generated_metal_provider(pack.root,pack.pins,
+            mode=="missing" ? indexed_detail::Bank{} : inherited);
+        if (!provider.draw()) throw std::runtime_error("indexed_metal_unavailable");
+        ScopedIndexedWork work;
+        work.launches.push_back({state,{}});
+        InterruptedCommit interrupted(engine);
+        auto& host = mode=="rollback" ? static_cast<cpu::Engine&>(interrupted) : engine;
+        ScopedWriteSet journal(host,mappings,input,descriptor);
+        const auto index = bindings.back().index.address;
+        const auto saved = read(index,2);
+        if (mode=="stale") engine.write(index,std::array<uint8_t,2>{0,0});
+        try {
+            stage_ordered_indexed(host,mappings,input,descriptor,plan,journal,[]{return 0ull;},work,bindings,provider.draw());
+            pristine();
+            std::vector<uint8_t> result(tile);
+            journal.read_ordered_image(image,result);
+            for (size_t i=0; i<tile; i+=4) {
+                const bool green = i%linear.row_bytes < linear.row_bytes/2;
+                check(!result[i] && result[i+1]==(green?255:0) && result[i+2]==(green?0:255) && result[i+3]==255);
+            }
+            journal.commit();
+            check(mode=="commit" && read(image,tile)==result && read(label,8).front()==31);
+            for (auto r : {packed.color,packed.keys,linear.color,gpu::BufferRange{label,8}})
+                engine.write(r.address,std::vector<uint8_t>(r.bytes));
+            engine.write(input.commands.address,commands);
+        } catch (const gpu::Error& e) {
+            if (mode=="stale" && std::string_view(e.reason)=="changed_indexed_binding" && work.next==1)
+                engine.write(index,saved);
+            else if (mode!="missing" || std::string_view(e.reason)!="missing_indexed_raster_register" || work.next)
+                throw;
+        } catch (const std::runtime_error& e) {
+            if (mode!="rollback" || std::string_view(e.what())!="scoped_write_failed" || interrupted.calls()!=6)
+                throw;
+        }
+        pristine();
+    }
     enum class Fault { missing, binding, alias, shape, short_plane, no_acquire, kernel, rollback, none };
     for (auto fault : {Fault::missing,Fault::binding,Fault::alias,Fault::shape,Fault::short_plane,
                        Fault::no_acquire,Fault::kernel,Fault::rollback,Fault::none}) {
@@ -102,7 +159,6 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
                       pair.draw.vertex.stage == gpu::CompiledStage::vertex &&
                       pair.draw.fragment.stage == gpu::CompiledStage::fragment &&
                       !pair.vertex.source.empty() && !pair.fragment.abi.empty());
-                check(check_indexed_functions(pair));
                 return draw(request);
             });
         try {

@@ -1,14 +1,16 @@
 #pragma once
 #include "scoped_indexed_import.hpp"
+#include "scoped_indexed_raster.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <fstream>
 #include <sstream>
 
-bool check_indexed_functions(const ps5::gpu::IndexedPair&);
+IndexedMetalProvider generated_metal_provider(std::filesystem::path,
+    std::vector<gpu::IndexedManifestHash>,indexed_detail::Bank);
 
 namespace {
-// Generated SPIR-V envelopes exercise structural import. Only the generated
-// Metal functions are compiled, and no shader is dispatched here.
+// Generated SPIR-V envelopes exercise structural import. Metal executes
+// only the two small generated programs below.
 struct GeneratedPairs {
     std::filesystem::path root;
     std::vector<gpu::IndexedManifestHash> pins;
@@ -71,17 +73,53 @@ struct GeneratedPairs {
                      << R"(,"index_address":)" << pass.index.address << R"(,"first_index":)" << pass.index.first
                      << R"(,"index_count":3,"index_width":2,"instance_count":1,"base_vertex":0,"minimum_vertex":0,"maximum_vertex":)"
                      << (bad=="bounds" ? 3 : 2)
-                     << R"(},"bindings":[{"kind":1,"role":0,"set":0,"binding":0,"count":1,"read_only":true,)"
-                     << R"("guest_descriptor":[4096,0,4,0],"buffer_written":[false],"buffer_atomic":[false],)"
-                     << R"("buffer_extent":[4],"buffer_read_bound":[4]}],"specialization":[],"push_constants":[]})";
-                file(name+".json",json.str());
-                file(name+".metal",std::string("#include <metal_stdlib>\nusing namespace metal;\n")+
-                    (vertex ? "vertex float4 vertex_main(device const float4* p [[buffer(0)]]) {return p[0];}" :
-                              "fragment float4 fragment_main(device const float4* p [[buffer(0)]]) {return p[0];}"));
-                file(name+".abi.json",R"({"entry_point":")"+name+
-                    R"(_main","buffer_size_table_index":null,"push_constant":null,"resources":[)"
-                    R"({"type":"storage_buffer","metal_index":0,"count":1,"needs_byte_size":false,"set":0,"binding":)"
-                    +(bad=="binding" ? "1" : "0")+"}]}");
+                     << R"(},"specialization":[],"bindings":[)";
+                const bool sampled = !vertex && i;
+                std::ostringstream abi;
+                abi << R"({"entry_point":")" << name << R"(_main","buffer_size_table_index":null,"push_constant":null,"resources":[)";
+                std::string msl = "#include <metal_stdlib>\nusing namespace metal;\n";
+                if (bad=="write" || bad=="atomic") {
+                    json << R"({"kind":1,"role":0,"set":0,"binding":65,"count":1,"read_only":false,)"
+                         << R"("guest_descriptor":[4096,0,4,0],"buffer_written":[)" << (bad=="write" ? "true" : "false")
+                         << R"(],"buffer_atomic":[)" << (bad=="atomic" ? "true" : "false")
+                         << R"(],"buffer_extent":[4],"buffer_read_bound":[4]}],"push_constants":[)";
+                    abi << R"({"type":"storage_buffer","metal_index":1,"count":1,"needs_byte_size":false,"set":0,"binding":65})";
+                } else if (sampled) {
+                    auto words = [&](unsigned first, unsigned n) {
+                        for (unsigned j=0; j<n; ++j) json << (j ? "," : "") << pass.sh.at(first+j);
+                    };
+                    json << R"({"kind":4,"role":1,"set":0,"binding":68,"count":1,"read_only":false,)"
+                         << R"("image_shape":1,"image_samplers":[1],"guest_descriptor":[)";
+                    words(16,8);
+                    json << R"(],"buffer_extent":[],"buffer_read_bound":[]},)"
+                         << R"({"kind":6,"role":2,"set":0,"binding":122,"count":1,"read_only":true,"guest_descriptor":[)";
+                    words(24,4);
+                    json << R"(],"buffer_extent":[],"buffer_read_bound":[]}],"memory_offset_dword":12,"shader_data_dwords":12,)"
+                         << R"("shader_data_user_words":[4,5,6,7,8,9,10,11,12,13,14,15],"push_constants":[)";
+                    for (unsigned j=0; j<48; ++j)
+                        json << (j ? "," : "") << ((pass.sh.at(16+j/4)>>(8*(j%4)))&255);
+                    abi << R"({"type":"sampled_image","shape":"2d","sample_scalar":"float","metal_index":0,)"
+                        << R"("count":1,"needs_byte_size":false,"set":0,"binding":)" << (bad=="binding" ? 69 : 68)
+                        << R"(},{"type":"sampler","metal_index":0,"count":1,"needs_byte_size":false,"set":0,"binding":122})";
+                    msl += "fragment float4 fragment_main(texture2d<float> t [[texture(0)]],sampler s [[sampler(0)]])"
+                           "{return t.sample(s,float2(0.5f));}";
+                } else {
+                    json << R"(],"push_constants":[)";
+                    msl += vertex ? "struct In {float4 p [[attribute(0)]];}; vertex float4 vertex_main(In v [[stage_in]])"
+                                    "{return float4(v.p.xy,0,1);}" :
+                                    "fragment float4 fragment_main(){return float4(0,1,0,1);}";
+                }
+                json << "]";
+                abi << "]";
+                if (vertex) {
+                    json << R"(,"vertex_attributes":[{"location":0,"components":4,"fetch_index":0,)"
+                         << R"("format_components":2,"guest_descriptor":[)" << pass.sh.at(0x8c)+0x200
+                         << "," << (8<<16) << ",3," << 0x4022c << "]}]";
+                    abi << R"(,"inputs":[{"location":0,"scalar":"float","components":4,"width":32}])";
+                } else abi << R"(,"outputs":[{"location":0,"scalar":"float","components":4,"width":32}])";
+                file(name+".json",json.str()+"}");
+                file(name+".metal",msl);
+                file(name+".abi.json",abi.str()+"}");
             }
             manifest += "}";
             check(bool(std::ofstream(dir/"manifest.json") << manifest));

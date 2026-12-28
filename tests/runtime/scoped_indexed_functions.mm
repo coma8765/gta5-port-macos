@@ -1,12 +1,13 @@
-#include "indexed_pair_metal.hpp"
+#include "scoped_indexed_metal.hpp"
 
-bool check_indexed_functions(const ps5::gpu::IndexedPair& pair) {
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+IndexedMetalProvider generated_metal_provider(std::filesystem::path root,
+        std::vector<gpu::IndexedManifestHash> pins, indexed_detail::Bank inherited) {
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
-        if (!device || !device.hasUnifiedMemory) return true; // Journal tests also run without Metal.
-        const auto f = ps5::gpu::indexed_pair_functions(device,pair);
-        return [f.vertex.name isEqual:@"vertex_main"] && [f.fragment.name isEqual:@"fragment_main"] &&
-               [f.vertex.name isEqual:f.vertex_abi[@"entry_point"]] &&
-               [f.fragment.name isEqual:f.fragment_abi[@"entry_point"]];
+        return IndexedMetalFactory::make([device newCommandQueue],std::move(root),std::move(pins),
+                                      std::move(inherited));
     }
 }

@@ -16,7 +16,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
-        QueueCompletion& completions, IndexedDispatchAudit* audit) {
+        QueueCompletion& completions, IndexedDispatchAudit* audit,
+        const IndexedMetalProvider& provider = {}) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -113,8 +114,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     };
     std::vector<uint8_t> linear;
     if (independent) {
-        // No independent shader provider is authenticated yet.
-        stage_ordered_indexed(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes, {});
+        // No implicit compiler, cache lookup or fallback when unbound.
+        stage_ordered_indexed(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes, provider.draw());
     } else {
         linear = stage_ordered_color(plan, journal, surface, clock_ticks, execute, [&](auto original) {
             return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
