@@ -50,6 +50,8 @@ void test_chain_geometry() {
     packet[2]=0x8e;
     reject([&]{indirect(buffer);});
     check(!reads);
+    check(chain_argument_base(std::array<W,4>{0xc0021100,1,0x1004,0},
+        [](bool ok){check(ok);})==0x1004);
     reject([&]{resolve(0,4);});
     reject([&]{resolve(UINT32_MAX-2,3);});
     cx[0x95]=0x40004;
@@ -91,7 +93,7 @@ void test_chain_geometry() {
     check(image.pixels==expected);
     // Turn the two faces into one indexed list. Reverse winding without
     // changing the provoking vertices. The selected interval starts one
-    // element into the buffer and the signed base vertex subtracts one.
+    // element into the buffer. The disabled SGPR ignores vertexOffset.
     auto valid=[](bool ok){if (!ok) throw std::runtime_error("invalid_arguments");};
     const std::array<W,5> indexed{0xc0032500,4,0x280,0x280,0};
     std::array<W,5> args{6,1,1,UINT32_MAX,0};
@@ -104,7 +106,7 @@ void test_chain_geometry() {
         } else {
             const auto width=std::array{2u,4u,1u}.at(index.type-0x400);
             check(at==index.base+width && n==width*6);
-            const std::array<W,6> elements{2,4,3,5,7,6};
+            const std::array<W,6> elements{1,3,2,4,6,5};
             for (unsigned i=0;i<6;++i)
                 std::memcpy(data.data()+i*width,&elements[i],width);
         }
@@ -128,10 +130,21 @@ void test_chain_geometry() {
     reject(select);
     index.capacity=7;
     args[3]=uint32_t(-3);
-    reject(select);
-    args[3]=0;
     args[4]=1;
-    reject(select);
+    check(select().ids==std::vector<W>{1,3,2,4,6,5});
+    ScopedChainState restart;
+    restart.uc[0x242]=4;
+    restart.uc[0x24b]=1;
+    restart.indices=index;
+    restart.argument_base=buffer;
+    ScopedQueueRegisters registers;
+    ChainDrawPackets restart_packets{indexed};
+    reject([&]{reduce_chain_draw(restart,registers,restart_packets,indexed_read,valid);});
+    args[1]=0;
+    check(!select().count);
+    args[1]=1;
+    args[0]=0;
+    check(!select().count);
 
     // Disabled draw-ID and SGPR destinations permit ordered concatenation
     // of complete triples even when the argument stride includes padding.
@@ -142,9 +155,16 @@ void test_chain_geometry() {
         return chain_indirect_range(multi,buffer,[&](uint64_t at,size_t n){
             check(at==buffer && n==sizeof(records));
             return bytes(records);
-        },valid);
+        },valid,{},7);
     };
-    check(automatic().ids==std::vector<W>{4,5,6,1,2,3});
+    // Even with different recorded startVertex values, both primitives
+    // begin at GE_INDX_OFFSET when their SGPR destinations are disabled.
+    check(automatic().ids==std::vector<W>{7,8,9,7,8,9});
+    multi[5]=multi[6]=multi[7]=0;
+    check(automatic().ids==std::vector<W>{7,8,9,7,8,9});
+    multi[9]=4; // no count-address flag
+    reject(automatic);
+    multi[9]=0;
     multi[11]=12;
     reject(automatic);
     multi[11]=20;
@@ -189,6 +209,15 @@ void test_chain_geometry() {
         std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&green,4);
     }
     check(pixels==expected);
+    check(chain_filled(0,false) && chain_filled(0x248,false) && !chain_filled(1,false));
+    check(!chain_filled(0x8,false) && !chain_filled(1<<19,false));
+    cx[0x205]=3; // implicit fill, rectangle culling disabled by topology
+    cx[0x1e0]=0;
+    pixels=original;
+    rectangle();
+    check(pixels==expected);
+    cx[0x205]=0x1000248;
+    cx[0x1e0]=0x20010001;
     corners[2].position[0]=0;
     reject(rectangle);
 
@@ -292,6 +321,15 @@ void test_chain_rectangles() {
         std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&color,4);
     }
     check(samples==1 && writes==2 && pixels==expected);
+    cx[0x1b3]=cx[0x1b4]=0x20;
+    std::ranges::fill(pixels,0xa5);
+    execute();
+    check(samples==2 && writes==4 && pixels==expected);
+    cx[0x1b4]=2;
+    try { execute(); throw std::logic_error("mismatched_pixel_inputs_accepted"); }
+    catch (const std::runtime_error& e) {
+        check(e.what()==std::string_view("unsupported_scoped_chain_effect") && writes==4 && samples==2);
+    }
 }
 
 void test_chain_forwarding() {
@@ -394,18 +432,17 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     check(captured.commands.words.front()==terminal[0]);
     engine.protect_data(base,guest_page,6);
 
-    // CHAIN names the child commands. SET_BASE names a separate array of
-    // arguments. A child override persists, but an indirect start vertex
-    // must not leak into the next direct draw.
+    // Inherit SET_BASE and GE_INDX_OFFSET, then override both in the child.
+    // With no SGPR destination, the argument startVertex is not a vertex ID.
     {
         using Record=std::array<uint32_t,4>;
         constexpr auto args=base+0x2000;
         constexpr auto second=args+32;
         const std::array<uint32_t,44> stream{
             0xc0064900,0x528,0x20010000,lo(labels),hi(labels),9,0,0,
-            0xc0002f00,1,0xc0017900,0x24a,7,
+            0xc0002f00,1,
             0xc0032400,4,0x280,0x280,2,
-            0xc0012d00,3,2,
+            0xc0017900,0x24a,9,0xc0012d00,3,2,
             0xc0021100,1,lo(second),hi(second),
             0xc0032400,0,0x280,0x280,2,
             0xc004105c,5,1,1,0,0,
@@ -415,8 +452,9 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
             store(second,last);
             store(child,stream);
             const auto target=jump(child,stream.size());
-            auto capture=submit(std::array<uint32_t,8>{
-                0xc0021100,1,lo(args),hi(args),target[0],target[1],target[2],target[3]});
+            auto capture=submit(std::array<uint32_t,11>{
+                0xc0017900,0x24a,7,0xc0021100,1,lo(args),hi(args),
+                target[0],target[1],target[2],target[3]});
             const auto parents=resolve(capture);
             const auto before=snapshot();
             ScopedWriteSet writes(engine,mappings,capture,descriptor);
@@ -435,7 +473,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
                 stage_scoped_chain(capture,parents,writes,[]{return tick;},
                     [&](auto packets,auto&,auto,auto) {
                         const auto range=reduce_chain_draw(state,regs,packets,input,valid);
-                        const std::array<uint32_t,3> first{11,7,19};
+                        const std::array<uint32_t,3> first{7,9,9};
                         check(range.first==first.at(draws) && range.count==(draws ? 3 : 6));
                         ++draws;
                     });
@@ -444,11 +482,11 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
                 check(!success && e.what()==std::string_view("invalid_arguments") &&
                       draws==2 && reads==2 && writes.size()==1);
             }
-            check(state.uc.at(0x24a)==7 && state.instances==1 && snapshot()==before);
+            check(state.uc.at(0x24a)==9 && state.instances==1 && snapshot()==before);
         };
         run({3,1,19,0},false,true);
         run({3,1,19,0},true,false);
-        run({3,1,UINT32_MAX-1,0},false,false);
+        run({3,1,UINT32_MAX-1,123},false,true);
         run({3,2,19,0},false,false);
         run({4,1,19,0},false,false);
     }
@@ -496,13 +534,13 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
                     [&](auto packets,auto&,auto,auto) {
                         const auto range=reduce_chain_draw(state,registers,packets,input,valid);
                         if (!draws) {
-                            std::vector<W> expected{1,3,2,6,8,7};
-                            expected.resize(3*active);
-                            check(range.ids==expected && range.count==3*active);
+                            std::vector<W> expected{2,4,3,5,7,6};
+                            expected.resize(3*std::min(active,2u));
+                            check(range.ids==expected && range.count==expected.size());
                         } else check(range.first==11 && range.count==3 && range.ids.empty());
                         ++draws;
                     });
-                check(error.empty() && draws==2 && reads==(active ? 2+active : 1));
+                check(error.empty() && draws==2 && reads==(active ? 2+std::min(active,2u) : 1));
             } catch (const std::runtime_error& e) {
                 check(!error.empty() && error==e.what() && !draws && writes.size()==1);
             }
@@ -513,7 +551,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         run(2,3,indices);
         run(1,4,indices); // unused trailing record is out of range
         run(0,3,indices);
-        run(3,3,indices,"invalid_arguments");
+        run(3,3,indices); // count is capped by the packet maximum
         run(2,4,indices,"invalid_arguments");
         run(2,3,labels,"scoped_draw_read_after_write");
     }

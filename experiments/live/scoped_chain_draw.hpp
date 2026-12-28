@@ -132,7 +132,9 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
 // consume an earlier pass. Hold the final image of each tile allocation
 // privately until every draw and synchronization packet is checked.
 struct ScopedChainState {
-    std::map<uint32_t,uint32_t> cx{initial_scissors.begin(),initial_scissors.end()}, sh, uc;
+    std::map<uint32_t,uint32_t> cx{initial_scissors.begin(),initial_scissors.end()}, sh;
+    // AnyPS5 7251c7a8 QueueState.hpp reset values.
+    std::map<uint32_t,uint32_t> uc{{0x24a,0},{0x24b,0}};
     uint32_t instances{};
     uint64_t argument_base{};
     gpu::DrawState indices;
@@ -244,6 +246,7 @@ inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegi
     cx.try_emplace(0x292,2); // viewport scissor enabled by default
     auto& sh = state.sh;
     auto& uc = state.uc;
+    if (packets.inherited_offset) uc[0x24a] = *packets.inherited_offset;
     auto& indices = state.indices;
     const auto& inherited = packets.inherited_indices;
     if (inherited.base) indices.base = inherited.base;
@@ -274,7 +277,7 @@ inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegi
         } else if ((h & 0xc000ffff) == 0xc0007600 && n >= 3) {
             require(p[1] < 0xac && registers.update(p[1], p.subspan(2)));
             for (size_t i = 2; i < n; ++i) sh[p[1] + i - 2] = p[i];
-        } else if (h == 0xc0017900 && (p[1] == 0x24a || p[1] == 0x242)) uc[p[1]] = p[2];
+        } else if (h == 0xc0017900 && (p[1] == 0x24a || p[1] == 0x242 || p[1] == 0x24b)) uc[p[1]] = p[2];
         else if (h == 0xc0021100) state.argument_base = chain_argument_base(p,require);
         else if (h == 0xc0002f00) instances = p[1];
         else require(false);
@@ -284,8 +287,8 @@ inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegi
     if (!words.empty() && chain_draw_length(words.front()) > 3) {
         const bool indexed = words.front()==0xc0032500 ||
             (words.front()==0xc0017904 && words.size()>=4 && words[3]==0xc0083800);
-        if (indexed) require(uc.contains(0x242) && uc.at(0x242)==4);
-        return chain_indirect_range(words,state.argument_base,input,require,indices);
+        if (indexed) require(uc.contains(0x242) && uc.at(0x242)==4 && !uc.at(0x24b));
+        return chain_indirect_range(words,state.argument_base,input,require,indices,uc.at(0x24a));
     } else {
         require(words.size() == 3 && words[0] == 0xc0012d00 && words[2] == 2 && instances == 1);
         require(uc.contains(0x24a));
@@ -333,7 +336,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     const auto range = reduce_chain_draw(state,registers,packets,draw_input,require);
     if (!range.count) {
-        require(words.size()==16); // zero indirect count, no target or shader access
+        require(words.size()==5 || words.size()==16); // inactive indirect draw
         return;
     }
     auto input = [&](uint64_t at, size_t bytes) {
@@ -393,8 +396,10 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         stage_chain_effect(cx, draw, vs, ps, read, surface,
             [&](bool clear) { return image.writable(clear); }, &journal);
     } else {
-        require(!draw.raster.blend_equations->enabled && c(0x205) == 0x1000248 &&
-                c(0x204) == 0xc080000);
+        // validate_scoped_triangle proves all vertices are in the depth
+        // interval, so enabling depth clamp cannot change coverage.
+        require(!draw.raster.blend_equations->enabled && scoped_detail::chain_filled(c(0x205),false) &&
+                (c(0x204) == 0xc080000 || c(0x204) == 0x80000));
         stage_chain_triangles(draw,vs,ps,read,[&](const auto& triangle) { image.triangle(triangle); });
     }
     state.last_target = address;

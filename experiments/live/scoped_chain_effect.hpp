@@ -15,9 +15,14 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
         return cx.at(key);
     };
     const auto& r = draw.raster;
+    // One center barycentric pair occupies v[0:1]. The rasterizer
+    // requires W=1 at every corner, so perspective and linear center
+    // produce the same plane. Additional pairs would change VGPR layout.
+    const auto barycentrics = c(0x1b3);
     require(gpu::generic_draw_range(r.vertex_count,r.first_vertex) && r.vertex_count % 3 == 0 &&
             draw.vertex_count <= draw.vertex.size() && draw.pixel_count == 2 &&
-            c(0x1b3) == 2 && c(0x1b4) == 2 && c(0x1c2) == 1);
+            (barycentrics == 2 || barycentrics == 0x20) &&
+            c(0x1b4) == barycentrics && c(0x1c2) == 1);
     const auto pointer = draw.pixel[0] | (uint64_t(draw.pixel[1]) << 32);
     const auto pixel = scoped_detail::decode_effect_pixel(ps,pointer,input);
     // The effect decoder consumes four channels from input zero and
@@ -42,7 +47,7 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
     uint32_t cursor = 0;
     for (auto& vertices : rectangles) {
         const auto first = draw.ids.empty() ? r.first_vertex+cursor : draw.ids[cursor];
-        // Multi-draw rectangle lists may start at unrelated records, but
+        // Multi-draw rectangle lists may repeat the same range, but
         // each triple still uses consecutive IDs in the shared decoder.
         if (!draw.ids.empty()) require(first<=UINT32_MAX-2 &&
             draw.ids[cursor+1]==first+1 && draw.ids[cursor+2]==first+2);

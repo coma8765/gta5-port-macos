@@ -99,6 +99,7 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
     for (const auto& range : chain.consumed) journal.protect_image(range.address, range.bytes);
     uint64_t inherited_base{};
     gpu::DrawState inherited_indices;
+    std::optional<uint32_t> inherited_offset;
     for (const auto& parent : chain.parents) {
         parent_segment = &parent;
         words = parent.words;
@@ -106,6 +107,12 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         journal.protect_parent(parent);
         words = words.first(words.size() - 4);
         while (!words.empty()) {
+            if (words.front()==0xc0017900) {
+                require(words.size()>=3 && words[1]==0x24a);
+                inherited_offset=words[2];
+                words=words.subspan(3);
+                continue;
+            }
             if (chain_index_setup(words.front())) {
                 const size_t n=2+((words.front()>>16)&0x3fff);
                 require(n<=words.size());
@@ -177,7 +184,7 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         draws.push_back({effects.size(), start.first(start.size() - words.size())});
         barriers();
     }
-    require(!draws.empty() || (chain.continuation && !inherited_base &&
+    require(!draws.empty() || (chain.continuation && !inherited_base && !inherited_offset &&
             !inherited_indices.base && !inherited_indices.capacity && !inherited_indices.type));
     if (chain.rewind) {
         while (words.size() >= 2 && words[0] == 0xc0001000 && !words[1]) words = words.subspan(2);
@@ -211,7 +218,8 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         while (next < item.before) stage(effects[next++]);
         words = item.packets;
         try {
-            draw(ChainDrawPackets{item.packets,inherited_base,inherited_indices}, journal, result.handle, result.index);
+            draw(ChainDrawPackets{item.packets,inherited_base,inherited_indices,inherited_offset}, journal, result.handle, result.index);
+            inherited_offset.reset();
             inherited_indices = {};
             inherited_base = 0; // later terminal SET_BASE writes take precedence
         } catch (const ScopedDrawFailure& error) {
