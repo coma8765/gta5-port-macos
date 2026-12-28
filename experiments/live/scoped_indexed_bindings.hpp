@@ -1,0 +1,46 @@
+#pragma once
+#include "scoped_indexed_draw.hpp"
+#include "gpu/indexed_resources.hpp"
+
+namespace ps5::runtime::live_profile {
+// Borrows the authenticated draw and pass request until synchronous replay.
+// Only the separately guarded sampled plane can be outside the capture.
+inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, const gpu::CompiledDraw& draw) {
+    const auto& capture = request.capture;
+    const auto& pass = request.bindings;
+    auto get = [&](gpu::Word reg) { return indexed_detail::get(pass.sh,reg); };
+    auto require = [&](bool ok) {
+        if (!ok) throw gpu::Error{"invalid_indexed_binding_state",pass.draw};
+    };
+    require(draw.queue == capture.queue_id && draw.sequence == capture.sequence &&
+            draw.packet_word_offset == pass.draw && indexed_detail::get(pass.uc,0x242) == 4 &&
+            (!pass.uc.contains(0x24b) || !pass.uc.at(0x24b)));
+    auto stage = [&](bool vertex) {
+        const auto allocation = indexed_detail::program(capture,pass.sh,vertex,pass.draw);
+        const auto reg = vertex ? 0xc8 : 8;
+        auto layout = gpu::indexed_fetch_layout(allocation.header,reg,get(reg),get(reg+1));
+        const auto start = vertex ? 0x8c : 0xc;
+        const auto control = get(start-1);
+        const auto count = ((control>>1)&31) | (((control>>27)&1)<<5);
+        require(layout && count <= 32 && !(control>>28) &&
+                allocation.entry == (vertex ? draw.vertex : draw.fragment).guest_entry);
+        gpu::IndexedStageInputs result{std::move(*layout),{}};
+        for (gpu::Word i = 0; i < count; ++i) result.users.push_back(get(start+i));
+        return result;
+    };
+    std::vector<gpu::Snapshot> snapshots;
+    for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
+    return {draw,pass.index,indexed_detail::get(pass.uc,0x24a),stage(true),stage(false),
+        [&request,snapshots=std::move(snapshots)](gpu::Address address, std::span<uint8_t> data) {
+            const auto expected = gpu::resource_range(address,data.size(),snapshots);
+            request.memory.read_ordered_image(address,data);
+            if (!std::ranges::equal(expected,data))
+                throw gpu::Error{"changed_indexed_binding",request.bindings.draw,address,data.size(),"resource"};
+        },
+        [&request,&draw] {
+            if (!request.bind_dcc_sample) throw gpu::Error{"missing_indexed_sample",request.bindings.draw};
+            const auto result = request.bind_dcc_sample(draw);
+            return gpu::IndexedSampleView{result.layout,result.tiles};
+        }};
+}
+}
