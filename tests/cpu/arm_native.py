@@ -5,6 +5,9 @@ import subprocess
 import sys
 from fex_regions_aot import IMAGE
 
+if not __debug__:
+    raise RuntimeError('native dispatch checks require Python assertions')
+
 
 def check(mode, timed):
     env = {k:v for k,v in os.environ.items() if not k.startswith('PS5_')}
@@ -85,6 +88,12 @@ def check_dispatch(lines, records, detailed):
         # Six blocks per trip, one outer entry and a final miss at INT3.
         assert stats[0][1:] == stats[2][1:] == [0, 320*6-1, 0, 1, 1, 1, 0, 0, 0, 0]
         assert stats[1][6] == 0 and stats[1][7] > 0  # mismatched generation
+        # Faulting accesses produce empty calls. Successful data refills
+        # on this frame must retry, even when the first attempt retired work.
+        assert stats[4][9] > 0 and stats[4][10] > 0
+        refills = [int(line.split()[5]) for line in lines if line.startswith(b'FEX_COMPILE ')]
+        if refills:
+            assert stats[4][8] >= refills[4] - refills[3]
         assert stats[5][4] == 1 and stats[5][7] > 0  # uncompiled destination
         assert stats[6][3:7] == [1, 1, 1, 1]  # redirected RET, then INT3
 
