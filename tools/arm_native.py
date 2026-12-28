@@ -235,7 +235,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
 def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
          stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=()):
+         flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(), arm_runtime=False):
     if state_transfer and (offsets is None or regions):
         raise ValueError('state transfer requires graph offsets without regions')
     if data_offsets and offsets is None:
@@ -312,7 +312,15 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
+        # One binary retains the original graph for non-owner dispatches.
+        # Both bodies use the same immutable entry and fixed-page tables.
+        if arm_runtime:
+            yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse,
+                                              dispatch_stats=dispatch_stats, offsets=offsets,
+                                              lazy_flags=lazy_flags, edge_accounting=edge_accounting,
+                                              flag_flow=flag_flow, control=True)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
+                                          arm_runtime=arm_runtime,
                                           dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
@@ -447,6 +455,9 @@ def main():
     source.add_argument('--raw', type=Path)
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, default=1000)
+    cli.add_argument('--arm-runtime', action='store_true',
+                     help='build ordinary and native-owner graphs with frame/data proofs, state transfer, '
+                          'compiled services and verified page bridges')
     cli.add_argument('--compiled-services', action='store_true',
                      help='emit guarded service calls at indirect PLT exits (requires the ARM runtime preset)')
     cli.add_argument('--dispatch-stats', action='store_true',
@@ -488,6 +499,13 @@ def main():
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.arm_runtime:
+        if not args.graph_trace or not args.startup_text:
+            cli.error('--arm-runtime requires --graph-trace and --startup-text')
+        if args.graph_stack_ranges:
+            cli.error('--arm-runtime uses graph offsets, not --graph-stack-ranges')
+        args.graph_offsets = args.compiled_services = args.page_bridges = True
+        args.graph_frame_offsets = args.graph_data_offsets = args.graph_state_transfer = True
     if args.warm_fallback_only and not args.warm_sites:
         cli.error('--warm-fallback-only requires --warm-sites')
     if args.include_startup and not (args.profile and args.warm_sites):
@@ -610,7 +628,7 @@ def main():
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
                          data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
-                         bridges=bridges):
+                         bridges=bridges, arm_runtime=args.arm_runtime):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

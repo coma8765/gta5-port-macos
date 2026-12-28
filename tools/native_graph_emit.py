@@ -37,7 +37,7 @@ def fixed_pages(graphs, blocks, hits):
     return sorted(score, key=lambda page: (-score[page], page))[:8]
 
 
-def emit(graph, blocks, bind, lower, fuse, *, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
+def emit(graph, blocks, bind, lower, fuse, *, control=False, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
          edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False):
     if data_offsets:
         if offsets is None:
@@ -48,6 +48,8 @@ def emit(graph, blocks, bind, lower, fuse, *, compiled_services=False, dispatch_
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
+    if control:
+        name = 'control_' + name
     for pc in roots:
         yield f'static PS5_ARM_BLOCK void ordinary{pc}(Machine&);'
 
@@ -417,5 +419,10 @@ def emit(graph, blocks, bind, lower, fuse, *, compiled_services=False, dispatch_
             yield '  }'
         yield '}'
     yield '}'
+    if control:
+        return
+    # Branch only at public roots. Internal edges stay in the selected graph.
+    fallback = (f'if (!m.owned) {{ [[clang::musttail]] return control_{name}(m); }} '
+                if arm_runtime else '')
     for pc in roots:
-        yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ [[clang::musttail]] return {name}(m); }}'
+        yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ {fallback}[[clang::musttail]] return {name}(m); }}'

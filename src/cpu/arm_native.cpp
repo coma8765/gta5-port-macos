@@ -44,6 +44,7 @@ struct Machine {
 
     bool refused{};
     ScalarRun* scalar{};
+    bool owned{};
     uint64_t replenished{};
     Dispatcher::Links* links{};
 #ifdef PS5_ARM_WINDOW_REPLAY
@@ -813,6 +814,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
     m.scalar = scalar;
+    m.owned = owned;
 #ifdef PS5_ARM_DATA_OFFSETS
     m.data_offsets = data_offsets;
 #endif
