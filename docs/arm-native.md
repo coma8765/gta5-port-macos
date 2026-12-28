@@ -423,8 +423,12 @@ The same analysis can specialize up to 16 disjoint ordinary edges outside
 the selected graphs. Each pair has one additional entry, at most 12 guest
 instructions, six GPRs and one checked access. Both ordinary entries remain
 available for fallback. Inspect optimized code for bank traffic, helper
-calls and spills. Exclude an unprofitable pair from a training plan before
-drawing timing conclusions. Use `cpu.native_graph`, `cpu.native_moves` and
+calls and spills. The extra graphs follow the main graphs in descending
+edge frequency, breaking ties by source and destination PC. To drop a
+pair, regenerate with the same inputs and `--graph-skip-pair 1` for the
+first extra graph, `--graph-skip-pair 2` for the second, and so on. The
+option is repeatable. Ranks stay fixed and skipped pairs leave no copies.
+Use `cpu.native_graph`, `cpu.native_moves` and
 `cpu.native_integer` for the synthetic cut and recovery checks.
 
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`

@@ -170,6 +170,22 @@ class GraphTest(unittest.TestCase):
         native_graph.validate(pair, blocks, spans, [pc for pc, _ in spans], {})
         self.assertEqual(native_graph.pairs(blocks, {edge: 9}, [pair], {}), [])
 
+    def test_skip_unprofitable_pair(self):
+        blocks, spans = inventory([(0, '89f8 eb00 89c2 eb00 89d1'), (32, '89f8 eb00 89c2')])
+        weights = {(BASE, BASE+4): 9, (BASE+4, BASE+8): 8, (BASE+32, BASE+36): 7}
+
+        def render(skip):
+            return '\n'.join(arm.emit(blocks, spans, set(), offsets=weights, state_transfer=True,
+                                      skip_pairs=skip))
+
+        text = render([1])
+        self.assertNotIn(f'void graph{BASE}(', text)
+        self.assertNotIn(f'void graph{BASE+4}(', text)
+        self.assertIn(f'void graph{BASE+32}(', text)
+        self.assertEqual(render([1, 2]), '\n'.join(arm.emit(blocks, spans, set(), offsets=weights)))
+        with self.assertRaisesRegex(ValueError, 'unknown state transfer pair'):
+            render([3])
+
     def test_transfer_live_and_recovery_masks(self):
         # B overwrites EAX. A's result remains observable at B's guard.
         # BL needs its old high bytes, ECX does not.

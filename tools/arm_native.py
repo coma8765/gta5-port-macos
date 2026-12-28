@@ -224,7 +224,7 @@ def verified_ret(slot, options, refusal, remaining):
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         state_transfer=False, flag_flow=False, frame_offsets=False):
+         state_transfer=False, skip_pairs=(), flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     # Plan the exact public entries once. A single observed interior PC
@@ -286,7 +286,14 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
         import native_graph
         if offsets is None or regions:
             raise ValueError('state transfer requires graph offsets without regions')
-        graphs += tuple(native_graph.pairs(blocks, offsets, graphs, shortcuts))
+        pairs = native_graph.pairs(blocks, offsets, graphs, shortcuts)
+        # Filter the frozen ranking. Dropping an unprofitable version must
+        # not bring a previously untested pair into the emitted program.
+        if any(not 1 <= rank <= len(pairs) for rank in skip_pairs):
+            raise ValueError('unknown state transfer pair rank')
+        graphs += tuple(pair for rank, pair in enumerate(pairs, 1) if rank not in skip_pairs)
+    elif skip_pairs:
+        raise ValueError('pair exclusions require state transfer')
     graph_roots = set()
     for graph in graphs:
         import native_graph
@@ -426,6 +433,8 @@ def main():
                      help='experimentally carry checked RBP ranges (requires --graph-offsets)')
     cli.add_argument('--graph-state-transfer', action='store_true',
                      help='carry live registers and flags across verified edges and hot pairs (requires --graph-offsets)')
+    cli.add_argument('--graph-skip-pair', type=int, action='append', default=[], metavar='RANK',
+                     help='omit one state transfer pair by one-based profile rank (repeatable)')
     cli.add_argument('--graph-lazy-flags', action='store_true',
                      help='defer integer flags across graph edges to a full overwrite')
     cli.add_argument('--graph-flag-flow', action='store_true',
@@ -450,6 +459,8 @@ def main():
         cli.error('--include-startup requires --profile and --warm-sites')
     if args.startup_text and not args.include_startup:
         cli.error('--startup-text requires --include-startup')
+    if args.graph_skip_pair and not args.graph_state_transfer:
+        cli.error('--graph-skip-pair requires --graph-state-transfer')
     if args.graph_state_transfer and not args.graph_offsets:
         cli.error('--graph-state-transfer requires --graph-offsets')
     if args.graph_lazy_flags and not args.graph_trace:
@@ -546,7 +557,7 @@ def main():
     with args.output.open('x') as f:
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
-                         state_transfer=args.graph_state_transfer,
+                         state_transfer=args.graph_state_transfer, skip_pairs=args.graph_skip_pair,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):
             print(line, file=f)
