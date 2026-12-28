@@ -159,10 +159,11 @@ inline AutomaticInputs plan_automatic_inputs(gpu::SubmissionCapture& capture, ui
 
 inline AutomaticInputs capture_automatic_inputs(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, gpu::SubmissionCapture& capture, auto&& owned,
-        uint64_t descriptor = 0) {
+        uint64_t descriptor = 0) try {
     using namespace gpu;
     const auto generation = mappings.generation();
-    capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned);
+    capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned,
+                         nullptr, nullptr, ScopedTableLayout::packed);
     auto input = plan_automatic_inputs(capture, descriptor, [&](Address address, std::span<uint8_t> data) {
         if (!mappings.gpu_readable(engine, address, data.size()))
             throw Error{"unowned_automatic_input", 0, address, data.size(), "resource"};
@@ -172,5 +173,10 @@ inline AutomaticInputs capture_automatic_inputs(cpu::Engine& engine, const servi
     if (generation != mappings.generation()) throw std::runtime_error("changed_automatic_mapping");
     validate_agc_submission(engine, capture, descriptor);
     return input;
+} catch (gpu::Error& error) {
+    // State capture publishes its resource vector only on success.
+    if (!error.stage && std::string_view(error.reason) == "invalid_submission_resource_count")
+        error.stage = capture.resources.empty() ? "automatic_state" : "automatic_draw_inputs";
+    throw;
 }
 }

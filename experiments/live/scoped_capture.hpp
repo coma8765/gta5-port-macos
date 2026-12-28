@@ -66,16 +66,23 @@ struct ScopedComputeProbe {
     }
 };
 
+// Ordered replay resolves table subranges. Indexed and chain consumers
+// still require the exact packet intervals.
+enum class ScopedTableLayout { exact, packed };
+
 // Capture the paused input state, never the result of a predicate or a dispatch.
 // A consumer must account for all earlier writes before using these snapshots.
 inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap& mappings,
                                  const services::ScopedShader& shaders, uint64_t descriptor,
                                  gpu::SubmissionCapture& capture, auto&& owned,
                                  std::vector<ScopedDispatchState>* dispatches = nullptr,
-                                 ScopedComputeProbe* probe = nullptr) {
+                                 ScopedComputeProbe* probe = nullptr,
+                                 ScopedTableLayout layout = ScopedTableLayout::exact) {
     using Words = std::span<const uint32_t>;
     using Shader = services::Shader;
     enum class Kind { table, sh_table, child, predicate, header, code, constant };
+    const bool pack = layout == ScopedTableLayout::packed;
+    size_t remaining_payload = gpu::max_submission_bytes;
     const auto generation = mappings.generation();
     const Words root = capture.commands.words;
     if (!capture.resources.empty() || !capture.vertex.words.empty() || !capture.fragment.words.empty() ||
@@ -96,7 +103,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
             throw std::runtime_error("unverified_scoped_shader");
         // A register packet may bind a shader through its own relocated
         // SH section, in either observation order. Coalesce only identical,
-        // fully covered SH pairs. All other aliases go to validate_ranges.
+        // fully covered SH pairs. No other partial aliases are allowed.
         for (size_t i = staged.size(); i-- > 0;) {
             const auto& prior = staged[i];
             if (prior.address == at && prior.bytes.size() == n) {
@@ -113,6 +120,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 scoped_shader_table(incoming, prior.address, prior.bytes.size())) {
                 if (std::memcmp(incoming.bytes.data() + (prior.address - at), prior.bytes.data(), prior.bytes.size()))
                     throw std::runtime_error("invalid_scoped_shader_table");
+                if (pack) remaining_payload += prior.bytes.size();
                 staged.erase(staged.begin() + i);
                 ranges.erase(ranges.begin() + i);
                 kinds.erase(kinds.begin() + i);
@@ -123,10 +131,23 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                     !std::ranges::equal(part, incoming.bytes))
                     throw std::runtime_error("invalid_scoped_shader_table");
                 return part;
+            } else if (pack && (at < prior.address ? prior.address - at < n
+                                                   : at - prior.address < prior.bytes.size())) {
+                throw gpu::Error{"overlapping_submission_buffers", 0, at, n, "resource"};
             }
         }
         ranges.push_back({at, n});
-        gpu::validate_ranges({capture.commands.address, root.size_bytes()}, {}, {}, ranges);
+        // Bound temporary work separately from the serialized slot count.
+        // Validate the command exclusion and individual extent before reading.
+        if (pack) {
+            constexpr size_t max_staged_ranges = 4096;
+            if (ranges.size() > max_staged_ranges) throw std::runtime_error("scoped_capture_work_limit");
+            if (n > remaining_payload) throw gpu::Error{"submission_too_large", 0, at, n};
+            remaining_payload -= n;
+        }
+        const auto pending = std::span(ranges);
+        gpu::validate_ranges({capture.commands.address, root.size_bytes()}, {}, {},
+                             pack ? pending.last(1) : pending);
         if (kind != Kind::header) {
             incoming.bytes.resize(n);
             if (engine.memory().read(at, incoming.bytes) != cpu::CopyResult::ok)
@@ -317,6 +338,27 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         }
     };
     scan(scan, root, false);
+    if (pack) {
+        // Keep the original table identities until every binding (including
+        // a later relocated header) has been proved. Concatenate the bytes
+        // already read, never reread a wider or gapped guest allocation.
+        std::map<uint64_t, size_t> tables;
+        std::vector<gpu::Resource> packed;
+        for (size_t i = 0; i < staged.size(); ++i) {
+            if (kinds[i] == Kind::table || kinds[i] == Kind::sh_table)
+                tables.emplace(staged[i].address, i);
+            else packed.push_back(std::move(staged[i]));
+        }
+        std::optional<Kind> previous;
+        for (const auto& [address, i] : tables) {
+            if (previous == kinds[i] && address - packed.back().address == packed.back().bytes.size()) {
+                auto& bytes = packed.back().bytes;
+                bytes.insert(bytes.end(), staged[i].bytes.begin(), staged[i].bytes.end());
+            } else packed.push_back(std::move(staged[i]));
+            previous = kinds[i];
+        }
+        staged.swap(packed);
+    }
     // Probes inspect a diagnostic prefix. For a submission, verify the
     // command snapshot again after the last resource read and before either
     // output is committed. Each staged extent passed validate_ranges above.
