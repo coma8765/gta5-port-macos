@@ -239,11 +239,11 @@ public:
 inline ScopedChainTriangle run_scoped_chain_shader(std::span<const uint8_t> vs,
         std::span<const uint8_t> ps, std::span<const uint8_t> data, uint64_t address=0,
         uint32_t first=0, std::span<const uint32_t> interpolants=scoped_detail::default_flat_inputs,
-        std::span<const uint32_t> pixel_user={}) {
-    if (first>UINT32_MAX-2) throw std::runtime_error("unsupported_scoped_chain_shader");
+        std::span<const uint32_t> pixel_user={}, std::span<const uint32_t> ids={}) {
+    if (ids.empty() ? first>UINT32_MAX-2 : ids.size()!=3) throw std::runtime_error("unsupported_scoped_chain_shader");
     ScopedChainTriangle result;
     for (unsigned i=0;i<3;++i) {
-        scoped_detail::TriangleLane vertex(vs,data,first+i,address);
+        scoped_detail::TriangleLane vertex(vs,data,ids.empty() ? first+i : ids[i],address);
         vertex.run();
         result.position[i]=std::bit_cast<std::array<float,4>>(vertex.clip);
         if (!i) {

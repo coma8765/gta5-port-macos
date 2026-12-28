@@ -38,14 +38,20 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
         rectangles = list;
     }
     const auto user = std::span(draw.vertex).first(draw.vertex_count);
-    auto first = r.first_vertex;
+    require(draw.ids.empty() || draw.ids.size()==r.vertex_count);
+    uint32_t cursor = 0;
     for (auto& vertices : rectangles) {
+        const auto first = draw.ids.empty() ? r.first_vertex+cursor : draw.ids[cursor];
+        // Multi-draw rectangle lists may start at unrelated records, but
+        // each triple still uses consecutive IDs in the shared decoder.
+        if (!draw.ids.empty()) require(first<=UINT32_MAX-2 &&
+            draw.ids[cursor+1]==first+1 && draw.ids[cursor+2]==first+2);
         for (unsigned lane = 0; lane < vertices.size(); ++lane) {
             auto& v = vertices[lane];
             v = scoped_detail::run_effect_vertex(vs,user,lane,input,first);
             if (pixel.textured && !draw.interpolants[1]) v.uv = {v.color[0],v.color[1]};
         }
-        first += 3;
+        cursor += 3;
     }
 
     // A single decoded pixel stage references at most one immutable image.

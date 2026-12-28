@@ -89,6 +89,71 @@ void test_chain_geometry() {
         std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&color,4);
     }
     check(image.pixels==expected);
+    // Turn the two faces into one indexed list. Reverse winding without
+    // changing the provoking vertices. The selected interval starts one
+    // element into the buffer and the signed base vertex subtracts one.
+    auto valid=[](bool ok){if (!ok) throw std::runtime_error("invalid_arguments");};
+    const std::array<W,5> indexed{0xc0032500,4,0x280,0x280,0};
+    std::array<W,5> args{6,1,1,UINT32_MAX,0};
+    gpu::DrawState index{.base=0x20000,.capacity=7,.type=0x400};
+    auto indexed_read=[&](uint64_t at,size_t n) {
+        std::vector<uint8_t> data(n);
+        if (at==buffer+4) {
+            check(n==sizeof(args));
+            std::memcpy(data.data(),args.data(),n);
+        } else {
+            const auto width=std::array{2u,4u,1u}.at(index.type-0x400);
+            check(at==index.base+width && n==width*6);
+            const std::array<W,6> elements{2,4,3,5,7,6};
+            for (unsigned i=0;i<6;++i)
+                std::memcpy(data.data()+i*width,&elements[i],width);
+        }
+        return data;
+    };
+    auto select=[&]{return chain_indirect_range(indexed,buffer,indexed_read,valid,index);};
+    for (unsigned type:{0x400u,0x401u,0x402u}) {
+        index.type=type;
+        const auto range=select();
+        check(range.ids==std::vector<W>{1,3,2,4,6,5});
+        draw=resolve(range.first,range.count);
+        draw.ids=range.ids;
+        image.pixels=original;
+        execute();
+        check(image.pixels==expected);
+    }
+    index.type=0x440;
+    reject(select);
+    index.type=0x400;
+    index.capacity=6;
+    reject(select);
+    index.capacity=7;
+    args[3]=uint32_t(-3);
+    reject(select);
+    args[3]=0;
+    args[4]=1;
+    reject(select);
+
+    // Disabled draw-ID and SGPR destinations permit ordered concatenation
+    // of complete triples even when the argument stride includes padding.
+    std::array<W,16> multi{0xc0017904,0x342,0xc6000008,
+        0xc0082c00,0,0x280,0x280,0x280,2,0,0,20,2,0xc0017904,0x342,0xc6000000};
+    const std::array<W,9> records{3,1,4,0,0xdeadbeef,3,1,1,0};
+    auto automatic=[&] {
+        return chain_indirect_range(multi,buffer,[&](uint64_t at,size_t n){
+            check(at==buffer && n==sizeof(records));
+            return bytes(records);
+        },valid);
+    };
+    check(automatic().ids==std::vector<W>{4,5,6,1,2,3});
+    multi[11]=12;
+    reject(automatic);
+    multi[11]=20;
+    multi[15]^=1;
+    reject(automatic);
+    multi[15]^=1;
+    multi[7]|=1u<<31;
+    reject(automatic);
+
     draw=resolve(5,3);
     reject(execute); // last vertex beyond the bound view
     draw=resolve(1,3);
@@ -386,6 +451,71 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         run({3,1,UINT32_MAX-1,0},false,false);
         run({3,2,19,0},false,false);
         run({4,1,19,0},false,false);
+    }
+
+    // Parent index setup and a memory-counted child draw. The second
+    // record uses a different window. Never commit a release on rejection.
+    {
+        using W=uint32_t;
+        constexpr auto args=base+0x2000, indices=args+128, count=args+256;
+        const std::array<W,49> stream{
+            0xc0064900,0x528,0x20010000,lo(labels),hi(labels),9,0,0,
+            0xc0017900,0x242,4,0xc0002f00,1,0xc0017900,0x24a,11,
+            0xc0017904,0x342,0xc6000005,
+            0xc0083800,0,0x280,0x280,0x40000280,2,lo(count),hi(count),24,0,
+            0xc0017904,0x342,0xc6000000,
+            0xc0012d00,3,2,
+            0xc004105c,5,1,1,0,0,
+            0xc0064900,0x528,0x20010000,lo(labels+8),hi(labels+8),8,0,0};
+        auto run=[&](W active,W last,uint64_t source,std::string_view error={}) {
+            store(count,active);
+            store(indices,std::array<uint16_t,6>{2,4,3,5,7,6});
+            store(args,std::array<W,11>{3,1,0,UINT32_MAX,0,0,3,1,last,1,0});
+            store(child,stream);
+            auto target=jump(child,stream.size());
+            auto capture=submit(std::array<W,16>{
+                0xc0021100,1,lo(args),hi(args),0xc0012600,lo(source),hi(source),
+                0xc0001300,6,0xc0017a00,0x20000243,0x400,
+                target[0],target[1],target[2],target[3]});
+            const auto parents=resolve(capture);
+            const auto before=snapshot();
+            ScopedWriteSet writes(engine,mappings,capture,descriptor);
+            ScopedChainState state;
+            ScopedQueueRegisters registers;
+            unsigned draws=0,reads=0;
+            auto input=[&](uint64_t at,size_t n) {
+                ++reads;
+                writes.protect_draw_input(at,n);
+                std::vector<uint8_t> data(n);
+                engine.read(at,data);
+                return data;
+            };
+            auto valid=[](bool ok){if (!ok) throw std::runtime_error("invalid_arguments");};
+            try {
+                stage_scoped_chain(capture,parents,writes,[]{return tick;},
+                    [&](auto packets,auto&,auto,auto) {
+                        const auto range=reduce_chain_draw(state,registers,packets,input,valid);
+                        if (!draws) {
+                            std::vector<W> expected{1,3,2,6,8,7};
+                            expected.resize(3*active);
+                            check(range.ids==expected && range.count==3*active);
+                        } else check(range.first==11 && range.count==3 && range.ids.empty());
+                        ++draws;
+                    });
+                check(error.empty() && draws==2 && reads==(active ? 2+active : 1));
+            } catch (const std::runtime_error& e) {
+                check(!error.empty() && error==e.what() && !draws && writes.size()==1);
+            }
+            check(state.indices.base==source && state.indices.capacity==6 &&
+                  state.uc.at(0x243)==0x400 && state.uc.at(0x24a)==11 &&
+                  state.instances==1 && snapshot()==before);
+        };
+        run(2,3,indices);
+        run(1,4,indices); // unused trailing record is out of range
+        run(0,3,indices);
+        run(3,3,indices,"invalid_arguments");
+        run(2,4,indices,"invalid_arguments");
+        run(2,3,labels,"scoped_draw_read_after_write");
     }
 
     // Two release/wait pairs bracket a synthetic draw. The callback consumes
