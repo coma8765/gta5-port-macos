@@ -9,6 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zlib
 
 import indexed_pack as exporter
@@ -75,12 +76,66 @@ class IndexedPack(unittest.TestCase):
             self.frame.write_bytes(changed)
             self.compile_pair(0, "invalid", reason)
 
+    def test_receipt_pipe(self):
+        if not translator:
+            self.skipTest("set INDEXED_TRANSLATE_STAGE and INDEXED_SPIRV_VAL to test Metal export")
+        output = self.root / "pack"
+        command = [sys.executable, "-B", exporter.__file__, self.frame, output, "--sha256", self.digest,
+                   "--first-draw", compiler, "--translate-stage", translator, "--receipt-fd"]
+
+        def export(writer, spirv_val):
+            return subprocess.run([*command, str(writer), "--spirv-val", spirv_val],
+                                  pass_fds=(writer,), capture_output=True)
+
+        def through_pipe(spirv_val):
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb") as pipe:
+                with os.fdopen(writer, "wb"):
+                    status = export(writer, spirv_val)
+                return status, pipe.read()
+
+        with tempfile.TemporaryFile() as file:
+            rejected = export(file.fileno(), validator)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"invalid_indexed_receipt_pipe", rejected.stderr)
+            self.assertEqual(file.tell(), 0)
+        failed, receipt = through_pipe(self.root / "missing-validator")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(receipt, b"")
+        self.assertFalse(output.exists())
+        result, receipt = through_pipe(validator)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = struct.pack("<4s32sI", b"IPN1", bytes.fromhex(self.digest), 2)
+        self.assertEqual({p.name for p in output.iterdir()}, {"pair0", "pair1"})
+        for i, offset in enumerate((35, 95)):
+            pair = output / f"pair{i}"
+            self.assertEqual({p.name for p in pair.iterdir()}, exporter.ARTIFACTS | {"manifest.json"})
+            pin = bytes.fromhex(exporter.sha((pair / "manifest.json").read_bytes()))
+            expected += struct.pack("<II32s", i, offset, pin)
+        self.assertEqual(receipt, expected)
+        self.assertNotIn(receipt, result.stdout + result.stderr)
+
     def test_pack(self):
         if not translator:
             self.skipTest("set INDEXED_TRANSLATE_STAGE and INDEXED_SPIRV_VAL to test Metal export")
         args = SimpleNamespace(first_draw=compiler, translate_stage=translator, spirv_val=validator,
                                sha256=self.digest, capture=self.frame, output=self.root / "pack")
-        exporter.pack(args)
+        # A manifest swapped as soon as the pack is published cannot supply its own pin.
+        rename = Path.rename
+        original = None
+
+        def replace_manifest(source, target):
+            nonlocal original
+            rename(source, target)
+            manifest = target / "pair0/manifest.json"
+            original = manifest.read_bytes()
+            manifest.write_bytes(original + b" ")
+
+        with patch.object(Path, "rename", replace_manifest):
+            receipt = exporter.pack(args)
+        ordinal, offset, pin = struct.unpack_from("<II32s", receipt, 40)
+        self.assertEqual((ordinal, offset, pin.hex()), (0, 35, exporter.sha(original)))
+        self.assertNotEqual(pin.hex(), exporter.sha((args.output / "pair0/manifest.json").read_bytes()))
         for i, draw in enumerate(self.draws):
             pair = args.output / f"pair{i}"
             manifest = json.loads((pair / "manifest.json").read_bytes())
