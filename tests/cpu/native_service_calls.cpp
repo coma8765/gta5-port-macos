@@ -1,4 +1,7 @@
 #include "runtime/direct_service_calls.hpp"
+#ifdef PS5_ARM_SERVICE_RESUME
+#include "native_service_compiled.hpp"
+#endif
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -124,6 +127,14 @@ void privileged_reads(bool enabled) {
     for (auto address : {code+4096-4, wx-4, wx, wx+4096}) {
         engine->write(address,first);
         read(address, first, false);
+    }
+    if (auto* text = cpu::native_service_text(*engine)) {
+        std::array<uint8_t, 5> call{};
+        check(text->read_scalar_text(code, call) && std::memcmp(call.data(), next.data(), call.size()) == 0,
+              "execute-only CALL inspection");
+        const auto saved = call;
+        for (auto address : {code+4096-4, wx-4, wx, wx+4096, data})
+            check(!text->read_scalar_text(address, call) && call == saved, "unsafe CALL inspection");
     }
     const cpu::GpuWriteRange invalid{code,8}, fence{data,8};
     check(!engine->defer_gpu_writes({&invalid,1},[] {}),"executable GPU write");
@@ -333,6 +344,12 @@ int main() try {
     test(true);
     guards(false);
     guards(true);
+#ifdef PS5_ARM_SERVICE_RESUME
+    using cpu::compiled_service::Case;
+    for (auto test : {Case::bad_slot, Case::bad_stub, Case::bad_text, Case::miss,
+                      Case::slot_fence, Case::stack_fence, Case::unrelated_fence})
+        cpu::compiled_service::compare(test);
+#endif
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_service_calls %s\n",e.what());
     return 1;

@@ -14,6 +14,7 @@ TRANSPARENT = frozenset("""
 class Recipe:
     op: str
     bits: int
+    carry: bool = False
 
     def condition(self, cc):
         # Use signed casts only for signed comparisons.
@@ -26,9 +27,15 @@ class Recipe:
                 return None
             test = f'{a} {symbol} {b}'
         elif self.op == 'add':
-            if cc not in (4, 5):
+            # deferred_add masks both operands. Carry compares the wrapped
+            # result with an unsigned input, just like integer::add.
+            result = f'uint{self.bits}_t({a} + {b})'
+            if self.carry and cc in (2, 3):
+                test = f'{result} < {a}'
+            elif cc in (4, 5):
+                test = f'{result} == 0'
+            else:
                 return None
-            test = f'uint{self.bits}_t({a} + {b}) == 0'
         elif cc in (4, 5):
             test = f'{a} == 0'
         elif cc in (8, 9, 12, 13, 14, 15):
@@ -41,10 +48,12 @@ class Recipe:
     def recover(self):
         if self.op == 'logic':
             return f'integer::logic(flags, flag_a, {self.bits});'
-        return f'integer::add(flags, flag_a, flag_b, {self.bits}, {int(self.op == "sub")});'
+        # A call taking &flags forces a stack slot even on the hot carry edge.
+        inline = '[[clang::always_inline]] ' if self.carry else ''
+        return f'{inline}integer::add(flags, flag_a, flag_b, {self.bits}, {int(self.op == "sub")});'
 
 
-def producer(i, body):
+def producer(i, body, *, carry=False):
     if i.mnemonic in ('add', 'sub', 'cmp'):
         op = 'add' if i.mnemonic == 'add' else 'sub'
         helper = 'm.add('
@@ -57,7 +66,7 @@ def producer(i, body):
     text = '\n'.join(body)
     if text.count(helper) != 1 or 'return;' in text.split(helper)[1]:
         raise ValueError('unexpected graph flag producer')
-    return Recipe(op, 8*i.operands[0].size)
+    return Recipe(op, 8*i.operands[0].size, carry and op == 'add')
 
 
 def transparent(i, body):

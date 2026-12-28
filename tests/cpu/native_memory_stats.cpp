@@ -1,4 +1,5 @@
 // Exercise the same private Machine helpers used by generated blocks.
+#define PS5_ARM_DATA_OFFSETS 1
 #include "arm_native.cpp"
 
 using namespace ps5::cpu;
@@ -12,8 +13,8 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
     auto data = m.r[0];
     auto* base = m.stack_ram<true, false>(data, 8);
     if (!base) return;
-    check(m.stack_ram<false, false>(data, 4) == base);
-    check(m.stack_ram<false, true>(data, 4) == base);
+    check(m.stack_ram<false, false>(data, 4, 1) == base);
+    check(m.stack_ram<false, true>(data, 4, 2) == base);
     check(m.ram<false>(data, 4) == base);
     auto read = m.operand<false>(data, base, 0, 4, false);
     check(m.ram<false>(read, 4) == base && !m.ram<true>(read, 4));
@@ -21,12 +22,30 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
     check(m.ram<false>(m.fixed_read(data + 4096), 8) == base + 4096);
     check(!m.ram<false>(m.fixed_read(data + 8192), 4));
     check(m.ram<false>(m.fixed_read(data + 4094), 4) == base + 4094);
+    if (m.data_offsets) {
+        auto* span = m.proven_ram<false>(data, 8, 16);
+        check(span == base + 8);
+        for (unsigned off : {0u, 8u})
+            check(m.ram<false>(m.operand<false, true>(data+8+off, span, off, 8, false), 8) == span+off);
+        // The wrapped address would map successfully in the checked path.
+        check(!m.affine_ram<false>(UINT64_MAX, 4097, 4));
+        check(m.ram<false>(m.affine_operand<false>(data, nullptr, 0, 4, false), 4) == base);
+    }
     m.commit(m.pc + 1, m.left - 1);
 }
 
 int main() {
+    unsetenv("PS5_EXPERIMENT_ARM_RUNTIME");
+    setenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS", "1", 1);
+    check(!Dispatcher{}.data_offsets);
+    setenv("PS5_EXPERIMENT_ARM_RUNTIME", "1", 1);
+    setenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS", "0", 1);
+    check(!Dispatcher{}.data_offsets);
+    unsetenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     FexMemory memory;
     Dispatcher dispatcher;
+    check(dispatcher.data_offsets);
+    dispatcher.data_offsets = false;
     for (auto span : spans)
         std::memcpy(memory.map(span.pc, 4096, 5), span.bytes.data(), span.bytes.size());
     uint64_t regs[16]{4096};
@@ -51,4 +70,20 @@ int main() {
     check(!s.stack_window_hits && !s.window_hits && s.window_misses == 1 && s.window_failures == 1);
     check(!s.ordinary4 && !s.ordinary_fills && s.fills == 1 && !s.region_searches);
     dispatcher.report_memory(2);
+    dispatcher.data_offsets = true;
+    memory.protect(regs[0], 4096, 6);
+    check(run() == 1);
+    check(s.stack.accesses == 1 && s.stack.bytes == 4 && s.stack.validations == 3 && s.stack.refills == 1);
+    check(s.sp.single == 1 && !s.sp.grouped && s.sp.probes == 1);
+    check(!s.bp.single && s.bp.grouped == 1 && !s.bp.probes);
+    check(s.fixed.accesses == 3 && s.fixed.bytes == 16 && s.fixed.validations == 4 && s.fixed.denials == 1);
+    check(s.affine.accesses == 3 && s.affine.bytes == 20 && s.affine.validations == 3 && s.affine.denials == 1);
+    check(s.arbitrary.accesses == 1 && s.arbitrary.bytes == 4 && s.arbitrary.validations == 1);
+    check(s.proven.accesses == 2 && s.proven.bytes == 16 &&
+          s.proven.validations == 1 && !s.proven.denials);
+    check(s.fills == s.stack.refills + s.fixed.refills + s.affine.refills + s.arbitrary.refills);
+    dispatcher.report_memory(3);
+    check(!s.stack.accesses && !s.fixed.bytes && !s.affine.validations && !s.arbitrary.refills);
+    check(!s.proven.accesses && !s.proven.bytes && !s.proven.validations && !s.proven.denials);
+    check(!s.sp.single && !s.sp.probes && !s.bp.grouped);
 }

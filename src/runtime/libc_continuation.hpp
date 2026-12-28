@@ -14,14 +14,16 @@ inline bool continuation_stack_contains(const LibcContinuation& range, uint64_t 
     return start >= range.stack_begin && start < range.stack_end && bytes <= range.stack_end - start;
 }
 
-inline bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
-    // Share the frame and reserved caller checks between live scalar imports.
-    const auto& r = exit.state;
-    return exit.reason == cpu::Reason::service && exit.trap_pc && r.rip == exit.trap_pc + 1 &&
-           r.rsp >= ranges.stack_begin && r.rsp < ranges.stack_end && (r.rsp & 15) == 8 &&
+inline bool dynamic_scalar_frame(const LibcContinuation& ranges, uint64_t rsp, uint64_t ret) {
+    return rsp >= ranges.stack_begin && rsp < ranges.stack_end && (rsp & 15) == 8 &&
            ret >= ranges.image_begin && ret < ranges.image_end &&
            (!ranges.buffer_copy || ret != ranges.buffer_copy->return_pc) &&
            (!ranges.allocator || ret != ranges.allocator->return_pc);
+}
+
+inline bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
+    return exit.reason == cpu::Reason::service && exit.trap_pc && exit.state.rip == exit.trap_pc + 1 &&
+           dynamic_scalar_frame(ranges, exit.state.rsp, ret);
 }
 
 // The interval from submit return to suspension and the ordered frame

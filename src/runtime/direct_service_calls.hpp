@@ -20,6 +20,17 @@ class DirectServiceCalls {
     Entry& entry(uint64_t ret) const {
         return (*table)[(ret * 0x9e3779b97f4a7c15ULL) >> 56];
     }
+    bool direct(uint64_t ret, uint64_t slot, uint64_t expected_plt, auto read) const {
+        std::array<uint8_t, 5> call;
+        std::array<uint8_t, 6> jump;
+        if (ret >= end || ret < call.size() ||
+            !agc_text_range(ret - call.size(), call.size(), begin, end) ||
+            !read(ret - call.size(), call) || call[0] != 0xe8) return false;
+        const auto plt = agc_relative_target(ret - call.size(), call);
+        return plt && (!expected_plt || *plt == expected_plt) &&
+               agc_text_range(*plt, jump.size(), begin, end) && read(*plt, jump) &&
+               jump[0] == 0xff && jump[1] == 0x25 && agc_relative_target(*plt, jump) == slot;
+    }
 public:
     DirectServiceCalls(cpu::Engine& engine, uint64_t first, uint64_t last)
         : owner(engine), text(cpu::native_service_text(engine)), begin(first), end(last),
@@ -31,21 +42,23 @@ public:
         return e.epoch && e.ret == ret && e.slot == slot && e.epoch == text->service_text_epoch();
     }
 
+    // In-flight reads may neither publish pending GPU work nor populate the
+    // paused-owner cache. The CPU brackets admission with its generation check.
+    bool compiled(uint64_t ret, uint64_t slot, uint64_t plt) const {
+        return text && plt && direct(ret, slot, plt, [&](uint64_t pc, auto& bytes) {
+            return text->read_scalar_text(pc, bytes);
+        });
+    }
+
     // Called only after the ordinary service path succeeds. Prove both
     // mappings and both instruction encodings using checked guest reads.
     void remember(uint64_t ret, uint64_t slot) {
         if (!text) return;
         const auto epoch = text->service_text_epoch();
-        std::array<uint8_t, 5> call;
-        std::array<uint8_t, 6> jump;
-        if (!epoch || ret >= end || ret < call.size() ||
-            !agc_text_range(ret - call.size(), call.size(), begin, end) ||
-            !text->read_service_text(ret - call.size(), call) || call[0] != 0xe8) return;
-        const auto plt = agc_relative_target(ret - call.size(), call);
-        if (!plt || !agc_text_range(*plt, jump.size(), begin, end) ||
-            !text->read_service_text(*plt, jump) || jump[0] != 0xff || jump[1] != 0x25 ||
-            agc_relative_target(*plt, jump) != slot || epoch != text->service_text_epoch()) return;
-        entry(ret) = {epoch, ret, slot};
+        if (epoch && direct(ret, slot, 0, [&](uint64_t pc, auto& bytes) {
+                return text->read_service_text(pc, bytes);
+            }) && epoch == text->service_text_epoch())
+            entry(ret) = {epoch, ret, slot};
     }
 #else
 public:

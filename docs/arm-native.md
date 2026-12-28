@@ -2,6 +2,88 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
+## Combined runtime experiment
+
+The **one launch switch** is `PS5_EXPERIMENT_ARM_RUNTIME=1`. Leave it
+unset or set it to `0` to run the original adapter in the same binary.
+Use a fresh process for each setting. The following offline generation
+step prepares both graph bodies, the compiled import hooks and validated
+page bridges. An older private header does not contain the new code.
+
+```sh
+umask 077
+python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 \
+  --warm-sites "$N0_RUN/n0-sites.tsv" --include-startup --warm-fallback-only \
+  --startup-text "$RX_BASE" "$RX_TEXT" --graph-trace "$TRAIN_TRACE" \
+  --graph-lazy-flags --graph-edge-accounting --arm-runtime \
+  --output "$PRIVATE/combined.hpp"
+cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_FEXCORE=ON \
+  -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
+  -DPS5_ARM_SERVICE_RESUME=ON -DPS5_ARM_FIXED_PAGES=ON \
+  -DPS5_ARM_NATIVE_HEADER="$PRIVATE/combined.hpp"
+cmake --build "$BUILD" --target ps5_live
+PS5_EXPERIMENT_ARM_RUNTIME=1 "$BUILD/ps5_live" "$@"
+```
+
+Pass your normal live arguments in `"$@"`. Use the same authorized image
+and training trace for both modes. The example uses the measured offline
+block limit and existing lazy flags and edge accounting in both arms.
+The combined generator accepts images without qualifying page bridges.
+Only verified bridges enter the supplemental table.
+
+After image admission, the native owner selects the combined graph at
+each public root. Internal edges retain that selection. Generated code
+can carry frame and ordinary data proofs, forward registers and flags on
+verified edges, and resume eligible scalar imports. Checked dispatches
+use the control graph, including finite runs and rejected admissions.
+Explicit component opt-outs still apply. No additional hot pairs,
+trained branch layouts or speculative draw workers are enabled.
+
+Run `cpu.native_startup` for generator checks and `cpu.native_programs`
+for a same-image owner and control comparison across a failing store.
+Verify both runtime settings against a checked application replay before
+timing. Compare the control and experiment in both orders, including
+the final drain. Enabling this experiment makes no frame-time guarantee.
+
+## Native execution ownership
+
+Use `PS5_EXPERIMENT_ARM_RUNTIME=1` on a compatible, cancellable live launch.
+The preset fills missing component settings and respects explicit opt-outs.
+Leave it unset for the original checked adapter. The image must match under
+the finite preparation limit, including any separately generated text across
+page boundaries. Finite execution limits, unavailable worker fences and
+unmatched images retain checked dispatch. Services and guest timers keep
+their normal scheduling and external cancellation.
+
+The native loop owns the resident guest's integer registers, split vector
+lanes, compact flags, PC, TLS, FP controls and remaining charges. The guest
+stack stays in checked guest memory. A service publishes the controls and
+stack pointer. A validated RET can forward controls to the same context.
+A switch spills dirty state before restoring the other guest. Host code
+writes invalidate prepared text even before the first guest is created.
+
+On a missing entry or a refused operation, the checked frontend gets one
+instruction. A refill retries that instruction with the same remaining work.
+After retirement, the native loop checks the resulting PC again. A genuine
+refusal leaves the reference engine at the exact original instruction.
+A blocked child releases engine ownership while parked on its existing host.
+The scheduler rechecks the actual wakeup and service result before dispatch.
+Only retirement releases that host for slot reuse.
+
+Detailed runs emit cumulative `ARM_OWNER` rows with frame number, native loop
+entries, checked adapter entries and fallback requests. Dispatch diagnostics
+record `O` for native ownership and `D` for checked adapter selection. Neither
+counts as a productive ARM entry. A request may require multiple FEX calls.
+Use `tools/arm_runtime_criteria.py --require-dispatch` on the detailed trace.
+Compare physical entries and calls to a separate matched control for the
+legacy counts. Keep both traces private.
+
+Run `cpu.native_owner` with the generated fixture for exact routing checks.
+For the paired microbenchmark, run
+`python3 -B tests/cpu/native_owner.py BUILD/native_owner_test --benchmark`
+under the exclusive host lock on an idle machine. It alternates the control
+and preset in both orders with the same work and no dispatch tracing.
+
 ## Build and run
 
 Use only authorized input and a trusted compiler. The generated header is C++ source. It contains private instruction bytes, as do the resulting objects and executable. Keep the profile, header, build directory, plans and logs outside the repository. Never use a header supplied by an untrusted source.
@@ -24,7 +106,7 @@ cmake --build "$BUILD" --target ps5_live
 
    To experiment with less startup compilation, add `--warm-fallback-only` alongside `--warm-sites`. After selecting the usual tail, the generator drops exact PCs in the final native dispatch table, including interior resume entries. It keeps all other hints in order without backfilling. An empty result omits the embedded list. A separately supplied checked plan still applies. This option defaults off and changes only the header's hints. A native entry can still decline execution and require on-demand FEX compilation. Compare first-frame preparation and compilation, later frame peaks, dispatch counts and guest results with the original header.
 
-   If the filtered list is empty and there is no `PS5_FEX_CHECKED_PLAN`, the usual no-hints path emits neither `ARM_OFFLINE` nor `ARM_WARM`. The runtime criteria checker requires `ARM_WARM` and reports the evidence as unverified. A missing record cannot establish zero preparation time.
+   If the filtered list is empty and there is no `PS5_FEX_CHECKED_PLAN`, the ordinary no-hints path emits neither `ARM_OFFLINE` nor `ARM_WARM`. The runtime preset still measures image admission and emits `ARM_WARM` with checked metrics enabled. The runtime criteria checker requires `ARM_WARM` and reports the evidence as unverified. A missing record cannot establish zero preparation time.
 
 The compiler ranks profile shapes by retired instructions. It also accepts `--raw PATH --base ADDRESS` for one executable range. It rejects contradictory bytes and overlapping supported instructions. The profile helps select code and cannot grant permission to execute it. After each code generation change the dispatcher compares all compiled spans with immutable guest text. A mismatch disables the entire program until revalidation. Unsupported operations, missing blocks, declined guards and short budgets without an interior entry resume checked execution.
 
@@ -57,6 +139,35 @@ Only a direct call continuation that consumes its entire extent in fewer than 16
 The extra instruction counts toward both the 16-instruction sequence limit and the shared limit of 1,024 new instructions. Each added instruction receives a cold entry with zero profile weight. Conflicting evidence or an empty result fails generation.
 
 The runtime checks immutable text as usual. Fallback handles the end of the new sequence and any declined instruction. Check charge counts and the live replay separately. A candidate entry in the header does not guarantee a successful execution.
+
+### Compile an instruction that crosses two executable pages
+
+Add `--page-bridges` to the `--startup-text` invocation for the native runtime
+experiment. An N0 publication can count a final instruction while omitting
+its bytes when it crosses a 4 KiB page boundary. The compiler requires
+a fully decoded prefix exactly one instruction short, an existing compiled
+fallthrough, and a complete, count-matched publication at the next compiled
+block. It decodes one supported straight-line instruction from the separate
+image. Any overlapping publication, even an empty record, excludes the gap.
+Generation requires at least one qualifying gap.
+
+If the gameplay selection omitted the entire prefix, the compiler can add
+it to the same entry after an existing compiled fallthrough. The preceding
+publication must be complete and count-matched. The prefix must be isolated
+from other publications and decode fully to supported straight-line code.
+Only after such a prefix can the crossing instruction also be a direct CALL.
+Both callee and return must have complete, independently compiled entries.
+The ordinary stack guard applies and RET reads the live return address.
+Including the page crossing must reproduce the declared count. Each entry
+is limited to 64 instructions and the table to 1,024 instructions in total.
+
+The compiler emits a separate table and keeps the original entries, direct
+edges, warm hints and validation spans intact. With
+`PS5_EXPERIMENT_ARM_RUNTIME=1`, admission also checks the full bytes across
+both immutable pages. Only the admitted dispatcher uses this table on a
+lookup miss. Each instruction uses its ordinary guards and costs one charge
+on retirement. Continuing across the gap within a productive ARM entry
+does not add another entry. Refused operations retain checked recovery.
 
 ### Train the CPU compiler on a private replay
 
@@ -277,6 +388,45 @@ before reuse and fails on any mismatch. Require a positive `resumed`
 count equal to `verified` in this mode. Compare complete signed replays
 including scheduler transitions, outputs and final state in both orders.
 
+### Compiled scalar imports
+
+Generate with `tools/arm_native.py --compiled-services` in addition to the
+usual program options. Build with `-DPS5_ARM_SERVICE_RESUME=ON`. The
+generated hooks are inert unless `PS5_EXPERIMENT_ARM_RUNTIME=1` selects
+the runtime preset on a compatible primary launch. The preset supplies
+clockless execution, page spans, worker fences, shared inputs, SMEM scratch,
+lazy state and service resume where unset. Existing options take precedence.
+In particular, service resume set to `0` or `verify` disables compiled calls.
+The launch retains its preparation deadline until the loaded text matches.
+
+Only the ordinary single-runnable main-thread drain can lend the CPU a
+prepared `sinf` or `cosf` binding. The live generated PLT exit must match
+the immutable direct CALL, jump, slot, stub, TLS and stack word. The CPU
+may inspect a single-page instruction on execute-only text without granting
+guest data reads. It drops borrowed ranges and checks cancellation and the
+remaining budgets.
+Tracing, finite deadlines, nonfinite inputs and overlapping GPU writes
+take the ordinary path. Disjoint pending writes require active page fences.
+The existing scalar helper replaces just the low float in XMM0.
+
+Before the helper, a decline leaves the import trap unconsumed. After it,
+a failed live return check leaves the guest RET pending. After a committed
+RET, dispatch continues at the actual target even when it lacks a generated
+block. A successful call charges the trap and preserves the separate logical
+return and caller quanta. Internal transfers add no ARM entries. Detailed
+logs emit `ARM_COMPILED_SCALAR` with completed and pending counts per frame.
+The outer clock charges the helper body once as service time.
+
+For the synthetic comparison use `-DPS5_ARM_NATIVE_FIXTURE=ON` with service
+resume enabled and the default page and tracing options. Run
+`cpu.native_service_xmm`, `cpu.native_service_calls`,
+`cpu.native_service_resume` and `runtime.native_scalar_calls`. On an idle
+host under the exclusive benchmark lock, run the signed Release
+`native_service_resume_test --bench checked` and `--bench compiled` in both
+orders, then repeat with `miss` appended to each. Each process measures
+100,000 complete synthetic calls, including the ordinary path on a miss.
+Use separate detailed and upper-only lag-one replays for application results.
+
 ### Worker-local register checks
 
 Build with `-DPS5_ARM_WORKER_SHADOW=ON` and a native program or fixture.
@@ -440,6 +590,39 @@ Alternate roots start with concrete flags even when a backedge can bring a
 deferred value to the same block. The synthetic graph tests cover both
 the original and extended policies with and without edge accounting.
 
+### State transfer across verified edges
+
+Add `--graph-state-transfer` to `--graph-trace PATH --graph-offsets` for
+an experimental private header. This includes flag flow. The default
+generator and public entry signatures stay unchanged. For a matched
+comparison, use identical profile, trace, startup, fixed page and accounting
+settings. Omit only the transfer switch from the control. In a runtime
+build with the shared preset, use `PS5_EXPERIMENT_ARM_RUNTIME=1` in both
+arms. The compiler switch adds no environment variables.
+
+The generator propagates uses backward through verified successors.
+Each entry also needs every register that a predecessor may have changed,
+even if the next instruction overwrites it. A missing predecessor value
+comes from the backing bank on that edge. The recovery mask includes only
+possible earlier writes and the completed prefix of this block. Budget
+cuts, failed checks and cancellation publish the exact preceding state.
+The generated code never drops a guest memory operation or predicts a
+return without reading the return slot.
+
+A conditional branch can read a deferred calculation when all incoming
+paths supply the same operation and width. For example, an unsigned carry
+branch after a 32-bit addition compares the wrapped result with the first
+masked operand. External entrances and conflicting flag recipes require
+concrete flags at the branch. A pending scalar VEX load can cross a
+disjoint XMM register copy. A helper that may observe those lanes first
+receives the complete value, including the cleared upper half.
+
+State transfer uses only the existing selected graphs. It adds no entry
+points or additional hot pairs. Combine it with `--graph-frame-offsets`
+and `--graph-data-offsets` to test recovery through failed grants.
+Use `cpu.native_graph`, `cpu.native_moves` and
+`cpu.native_integer` for the synthetic cut and recovery checks.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing
@@ -481,9 +664,41 @@ A saved frame pointer can be overwritten through an alias. POP and memory loads 
 
 With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
 
+### Proving ordinary data ranges
+
+Add `--graph-data-offsets` to `--graph-trace` and `--graph-offsets` during
+generation. Use `PS5_EXPERIMENT_ARM_RUNTIME=1` with that program to activate
+the experiment. `PS5_EXPERIMENT_ARM_DATA_OFFSETS=0` overrides the preset.
+An ordinary header keeps the existing path. Neither option enables native
+execution on a caller that has disabled it.
+
+At the first eligible operand, the graph checks one interval per selected
+base. Each interval covers the selected constant offsets from one stable
+register definition and must fit within 1 KiB and one allocation.
+Two eight-byte loads at +8 and +16 need [8, 24). A store anywhere in the
+group requires a writable interval. The guest register stays unchanged
+by the translation. A signed displacement that wraps, a hole, a fenced
+page or a failed permission check takes the checked path. The prefix runs
+once. Each subsequent access executes in guest order, so an earlier
+store can commit before a later fault. Debug builds independently resolve
+the pointer through the mapping table.
+
+Proofs end at a base write, including partial and implicit writes, or at
+the end of a basic block. Unproven accesses keep their existing checks.
+The generated application does not probe an extra cache of writable
+ranges on scalar accesses. Services, mapping changes, GPU fence
+publication and ownership transfers require leaving the graph.
+
+Run `cpu.native_graph` and `cpu.native_graph_plan` in a generated fixture
+build. The independent data reference disables non-stack fusion. Under
+the exclusive host benchmark lease, run `native_graph_test --benchmark-data`
+in Release without memory diagnostics. This compares the original graph
+and the spans-only path on repeated and alternating allocations. The median time per load
+includes loop and dispatch work.
+
 ### Native data validation counts
 
-For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.
+For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Collect the `ARM_MEMORY` rows and the applicable diagnostics below from stderr. The option defaults to OFF. Leave it off for timing comparisons.
 
 Each row covers one frame since the previous report, including startup in the first row. Columns after the marker are
 
@@ -495,6 +710,87 @@ sequence charges direct_hits direct_misses stack_hits stack_misses window_hits w
 * Fixed single-page reads check exactly four or eight bytes. Their translation hits equal `ordinary4 + ordinary8 - ordinary_fills`. Cross-page reads use windows. Failed reads count toward attempts.
 * `fills` counts actual data fill calls, including failures. `region_searches` counts the subset reaching the ordered mapping table after a region cache miss. Both exclude text, service and fallback work outside native data checks.
 * Compare `1000 * sum(region_searches) / sum(charges)` over frames with positive total native guest charges. Check charges against differences of cumulative `ARM_NATIVE` charges. Include zero-progress attempts. These nested counts measure validation frequency. They cannot establish a percentage of elapsed time or count every guest load and store.
+
+With the data experiment active, the memory diagnostic also emits
+
+```
+ARM_ACCESS sequence kind accesses validations refills denials bytes
+ARM_STACK_CHECKS sequence sp_single sp_grouped sp_probes bp_single bp_grouped bp_probes
+ARM_PROVEN sequence attempts denials successful_payloads bytes
+ARM_CHECK_NS sequence validation_ns invalidation_ns
+```
+
+Kinds reflect the generated access path. Stack includes RSP and frame
+grants, fixed covers specialized constant reads, affine covers grouped
+data and its checked retries, and arbitrary covers the remaining
+ordinary window accesses. Payload counts and bytes include successful
+accesses only. Validation counts include unsuccessful probes and checked
+retries. Refills count nested calls to the mapping lookup on a miss.
+A denied probe can be followed by successful individual accesses.
+
+Regenerate the header before using `ARM_STACK_CHECKS`. The SP and BP
+columns classify checks by the live RSP or RBP base, before any window
+refill. Each original single operand or fused group contributes one
+check. A graph range admission contributes a probe even when it fails.
+An ordinary retry then counts its own checks. These six columns sum to
+`stack_hits + stack_misses`. The stack row in `ARM_ACCESS` also includes
+separate direct-call frame validations.
+
+To measure frame hoisting, keep the same input and graph plan and add
+only `--graph-frame-offsets` to the candidate. Use the data experiment
+on both sides. For a second count, leave `PS5_FEX_TIMING` unset in the
+memory diagnostic. It also enables `PS5_ARM_OFFSET_STATS`. Difference
+the cumulative `ARM_OFFSETS` fields (probes, refreshes, misses, reuses,
+groups) between returns. Refreshes are a subset of probes. On identical
+paths without misses, the additional groups covered minus additional
+probes should equal the drop in stack validations. Verify work, outputs
+and terminal state before comparing them. Never time a counter build.
+
+`ARM_PROVEN` is a subset of the affine row for the same return. It counts
+attempted span checks, rejected checks and the successful accesses and
+bytes through admitted spans. Individual retries after rejection do not
+contribute to the last two fields. For coverage, divide the sum of
+successful span accesses by the sum of accesses across the four
+`ARM_ACCESS` kinds. Count each return once. To determine which checks a
+span can eliminate, compare its operands with the original fused groups
+and individually checked accesses. Replacing one existing fused check
+with one span check saves no validation, even with many payloads.
+
+The two intervals in `ARM_CHECK_NS` use the host uptime clock. An outer
+native data query includes its nested rights, bounds, refill and fence
+checks once. Invalidation covers protection, GPU fence changes, rollback
+and removal after detachment. The intervals include timer overhead and
+possible preemption. They omit validation in other execution engines.
+Use a separate [owner CPU sample](../experiments/live/arm_pc_sample.md)
+on matching guest work. Neither diagnostic alone establishes an upper
+bound on all active guest threads. Keep both out of scored runs.
+
+`ARM_ARENA` reports a one-time snapshot at the first validated dispatch.
+The probe reserves an inaccessible extent beginning at guest offset zero
+or tries simultaneous bounded segments. It reports the mapped and
+reserved bytes, host page size, reservation time and resident bytes before
+and during reservation. It immediately releases its reservations. CPU,
+services and GPU continue to share the existing backing. A successful
+reservation establishes address space availability at that instant only.
+
+### Sampling scalar transfers separately from checks
+
+For an unscored [owner CPU sample](../experiments/live/arm_pc_sample.md),
+configure a separate build with the generated `PS5_ARM_NATIVE_HEADER`,
+`-DPS5_ARM_PC_SAMPLE=ON` and `-DPS5_ARM_MEMORY_SAMPLE=ON`. The latter
+defaults to OFF and requires `PS5_ARM_FIXED_PAGES`, `PS5_ARM_MEMORY_STATS`
+and `PS5_ARM_WINDOW_REPLAY` to be OFF. Use independent sampling seeds
+and match guest work against the counter run.
+
+This build prevents inlining of selected checks and wraps scalar loads
+and stores in `payload_load` and `payload_store`. Inspect the matching
+binary to identify the actual 1-, 2-, 4- and 8-byte transfer instructions
+inside those wrappers. Count their PCs as payload work. Separate calls,
+width selection, spills and returns from both transfers and validation
+instructions. Leave ambiguous native code in `mixed` and PCs of uncertain
+scope unclassified. Vector accesses and inlined work can remain unresolved.
+The extra calls and changed code layout affect execution. Samples cannot
+establish the cost of removing checks from a normal build.
 
 ### Fixed RIP-relative reads
 

@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 #ifdef PS5_TEST_NATIVE_LAUNCH
+#include "cpu/native_session.hpp"
 #include "fex_defaults.hpp"
 #include <cstdlib>
 #endif
@@ -27,7 +28,7 @@ auto observation(const Exit& e) {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     std::array<uint8_t,43> image{};
     if (std::fread(image.data(),1,image.size(),stdin) != image.size())
         throw std::runtime_error("missing test image");
@@ -49,6 +50,37 @@ int main() {
         cpu->protect_data(gpu,16384,6);
         for (auto base : {src,dst,stack}) cpu->map(base,4096,6);
     }
+
+#ifdef PS5_TEST_NATIVE_LAUNCH
+    if (argc == 2) {
+        using Clock = std::chrono::steady_clock;
+        const auto finite = Clock::now() + 3s, forever = Clock::time_point::max();
+        const std::string_view test = argv[1];
+        if (test == "mismatch") trial->write(code+41, std::array<uint8_t,1>{0x27});
+        const Registers initial{.rip=code,.rsp=sp,.rdi=dst,.rsi=src,.rcx=1};
+        if (test == "cancelled") trial->cancel();
+        if (prepare_arm_session(*ref, finite) || prepare_arm_session(*trial, {}) ||
+            prepare_arm_session(*trial, forever) || prepare_arm_session(*trial, finite) != (test == "match") ||
+            trial->began_execution())
+            throw std::runtime_error("session preparation admission");
+        if (test != "match") return 0;
+        // The live loader may patch text before the first guest exists.
+        trial->write(code, std::array<uint8_t,1>{0xcc});
+        const auto id = trial->create(initial);
+        const auto patch = trial->run(id,64,forever);
+        if (patch.reason != Reason::service || patch.trap_pc != code)
+            throw std::runtime_error("stale pre-creation text");
+        trial->write(code,image);
+        trial->reset_thread(id,initial);
+        if (trial->run(id,64,{}).detail != "deadline" ||
+            trial->run(id,64,forever).reason != Reason::service || prepare_arm_session(*trial,finite))
+            throw std::runtime_error("session deadline scope");
+        trial->cancel();
+        if (trial->run(id,64,forever).detail != "cancelled")
+            throw std::runtime_error("clockless session cancellation");
+        return 0;
+    }
+#endif
 
     unsigned cases=0, cut=0;
     auto check = [&](unsigned budget, unsigned count=4, uint64_t from=src, uint64_t to=dst,

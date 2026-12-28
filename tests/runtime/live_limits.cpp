@@ -353,6 +353,61 @@ static void post_join_timing() {
         throw std::logic_error("post-join timing report");
 }
 
+void arm_runtime_defaults() {
+    using namespace live_profile;
+    using Env = std::map<std::string, std::string>;
+    const CpuCapabilities native{true, true, true, true, true};
+    const Env requested{{"PS5_EXPERIMENT_ARM_RUNTIME", "1"}};
+    auto run = [](CpuPlan plan, CpuCapabilities caps, Env env) {
+        auto get = [&](const char* key) -> const char* {
+            auto it = env.find(key);
+            return it == env.end() ? nullptr : it->second.c_str();
+        };
+        if (!configure_arm_runtime(plan, caps, get, [&](const char* k, const char* v) {
+                return env.emplace(k, v).second;
+            }) || !configure_primary_fex(plan, get, [&](const char* k) {
+                return env.emplace(k, "1").second;
+            })) throw std::logic_error("ARM preset overwrote a setting");
+        return env;
+    };
+    const CpuPlan jit{Backend::fex};
+    const auto active = run(jit, native, requested);
+    if (active != run(select_cpu(CpuRequest::automatic, native, {}), native, requested) ||
+        active.at("PS5_EXPERIMENT_ARM_HOST_SPANS") != "pages" ||
+        active.at("PS5_EXPERIMENT_ARM_CLOCKLESS") != "all")
+        throw std::logic_error("ARM runtime plan drift");
+    for (auto key : {"PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS", "PS5_EXPERIMENT_ARM_NATIVE",
+                     "PS5_EXPERIMENT_ARM_WORKER_FENCES", "PS5_EXPERIMENT_ARM_SERVICE_RESUME",
+                     "PS5_FEX_LAZY_STATE", "PS5_EXPERIMENT_ARM_SHARE_INPUTS",
+                     "PS5_EXPERIMENT_ARM_SMEM_SCRATCH"})
+        if (active.at(key) != "1") throw std::logic_error("incomplete ARM runtime preset");
+    for (auto value : {"0", "true", ""}) {
+        Env off{{"PS5_EXPERIMENT_ARM_RUNTIME", value}};
+        if (run(jit, native, off) != off) throw std::logic_error("implicit ARM runtime");
+    }
+    auto absent = native, conflict = native;
+    absent.generated_arm = false;
+    conflict.primary_compatible = false;
+    if (run(jit, absent, requested) != requested || run(jit, conflict, requested) != requested ||
+        run({}, native, requested) != requested || run({Backend::fex_aot}, native, requested) != requested)
+        throw std::logic_error("unsupported ARM runtime");
+    auto pinned = requested;
+    pinned["PS5_EXPERIMENT_ARM_NATIVE"] = "0";
+    if (run(jit, absent, pinned) != pinned) throw std::logic_error("ARM opt-out ignored");
+    pinned["PS5_EXPERIMENT_ARM_NATIVE"] = "1";
+    pinned["PS5_EXPERIMENT_ARM_CLOCKLESS"] = "0";
+    pinned["PS5_EXPERIMENT_ARM_SERVICE_RESUME"] = "verify";
+    auto expected = active;
+    expected["PS5_EXPERIMENT_ARM_CLOCKLESS"] = "0";
+    expected["PS5_EXPERIMENT_ARM_SERVICE_RESUME"] = "verify";
+    if (run(jit, absent, pinned) != expected) throw std::logic_error("ARM override ignored");
+    auto plan = jit;
+    if (configure_arm_runtime(plan, native, [](std::string_view key) -> const char* {
+            return key == "PS5_EXPERIMENT_ARM_RUNTIME" ? "1" : nullptr;
+        }, [](const char*, const char*) { return false; }))
+        throw std::logic_error("ignored ARM setter failure");
+}
+
 void primary_fex_defaults() {
     using Env = std::map<std::string, std::string>;
     const Env primary{{"PS5_FEX_PRIMARY", "1"}, {"PS5_FEX_CONTINUOUS", "1"}};
@@ -803,6 +858,7 @@ int main(int argc, char** argv) {
     gpu_selection();
     backend_requirements();
     cpu_gpu_selection();
+    arm_runtime_defaults();
     primary_fex_defaults();
     scoped_failure_report();
     clockless_launch_limits();

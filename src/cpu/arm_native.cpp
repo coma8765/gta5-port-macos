@@ -1,4 +1,5 @@
 #include "arm_native.hpp"
+#include "native_service_text.hpp"
 #ifdef PS5_ARM_WINDOW_REPLAY
 #include "arm_window_replay.hpp"
 #endif
@@ -6,17 +7,26 @@
 #include "guest_integer.hpp"
 #include "arm_fp.hpp"
 #include <algorithm>
+#include <mach/mach_time.h>
 #include <atomic>
 #include <bit>
+#include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 
 namespace ps5::cpu::arm_native {
 struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
 using integer::mask;
 using integer::sext;
+#ifdef PS5_ARM_MEMORY_SAMPLE
+#define PS5_MEMORY_BOUNDARY [[gnu::noinline]]
+#else
+#define PS5_MEMORY_BOUNDARY
+#endif
 struct Machine {
     FexMemory& memory;
     WindowCache& windows;
@@ -28,10 +38,14 @@ struct Machine {
     uint32_t flags;
     uint8_t& cancel;
     bool scoped_ss;
+    bool data_offsets{};
     uint16_t modified{};
     uint64_t blocks{};
 
     bool refused{};
+    ScalarRun* scalar{};
+    bool owned{};
+    uint64_t replenished{};
     Dispatcher::Links* links{};
 #ifdef PS5_ARM_WINDOW_REPLAY
     WindowReplay* replay{};
@@ -93,12 +107,82 @@ struct Machine {
         refused = true;
     }
 
+    // Measure only the outer query. A stack miss or a fixed read may
+    // reach the window and fill paths, which must not start another timer.
+#ifdef PS5_ARM_MEMORY_STATS
+    auto checked(FexMemory::NativeStats::Access& kind, unsigned payload, auto query) const {
+        auto& s = *memory.native_stats;
+        const auto fills = s.fills;
+        const auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        auto* p = query();
+        s.validation_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        ++kind.validations;
+        kind.refills += s.fills - fills;
+        kind.denials += !p;
+        if (p && payload) kind.payload(payload);
+        return p;
+    }
+#endif
     template<bool Write>
-    uint8_t* ram(uint64_t addr, unsigned size) const {
+    PS5_MEMORY_BOUNDARY uint8_t* window(uint64_t addr, unsigned size) const {
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) return replay->access<Write>(windows, memory, addr, size);
 #endif
         return windows.select(addr).access<Write>(memory, addr, size);
+    }
+    struct Grant {
+        uint64_t start{}, size{};
+        uint8_t* host{};
+        uint8_t* get(uint64_t addr, unsigned width) const {
+            const auto offset = addr - start;
+            return width && width <= size && offset <= size - width ? host + offset : nullptr;
+        }
+    };
+    template<bool Write>
+    uint8_t* ram(uint64_t addr, unsigned size) const {
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets)
+            return checked(memory.native_stats->arbitrary, size, [&] { return window<Write>(addr, size); });
+#endif
+        return window<Write>(addr, size);
+    }
+    template<bool Write, bool Stack = false>
+    uint8_t* affine_ram(uint64_t base, int64_t disp, unsigned size) const {
+        const uint64_t addr = base + uint64_t(disp);
+        auto query = [&]() -> uint8_t* {
+            // Preserve guest modulo arithmetic in the checked sequence.
+            // A speculative span must not rely on wrapping the anchor.
+            if (data_offsets && (disp < 0 ? addr > base : addr < base)) return nullptr;
+            auto* p = window<Write>(addr, size);
+            assert(!p || memory.check_direct(addr, size, Write) == p);
+            return p;
+        };
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets) {
+            auto& s = *memory.native_stats;
+            return checked(Stack ? s.stack : s.affine, 0, query);
+        }
+#endif
+        return query();
+    }
+    template<bool Write>
+    PS5_MEMORY_BOUNDARY uint8_t* proven_ram(uint64_t base, int64_t disp, unsigned size) const {
+        auto* p = affine_ram<Write>(base, disp, size);
+#ifdef PS5_ARM_MEMORY_STATS
+        auto& proof = memory.native_stats->proven;
+        ++proof.validations;
+        proof.denials += !p;
+#endif
+        return p;
+    }
+    template<bool Stack>
+    void frame_payload([[maybe_unused]] unsigned size) const {
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets) {
+            auto& s = *memory.native_stats;
+            (Stack ? s.stack : s.affine).payload(size);
+        }
+#endif
     }
     // The graph knows the address, never the contents or permissions.
     // A single-page access can use the checked translation tag directly.
@@ -127,6 +211,13 @@ struct Machine {
     template<bool Write>
     const uint8_t* ram(FixedRead access, unsigned size) const {
         static_assert(!Write);
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets)
+            return checked(memory.native_stats->fixed, size, [&] { return fixed_ram(access, size); });
+#endif
+        return fixed_ram(access, size);
+    }
+    PS5_MEMORY_BOUNDARY const uint8_t* fixed_ram(FixedRead access, unsigned size) const {
         constexpr uint64_t end = uint64_t{1} << 47;
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) ++replay->stats.fixed;
@@ -140,7 +231,7 @@ struct Machine {
                 return windows.select(addr).access<false>(memory, addr, size);
             }
 #endif
-            return ram<false>(addr, size);
+            return window<false>(addr, size);
         }
         auto* p = memory.ordinary_read(addr, size);
 #ifdef PS5_ARM_MEMORY_STATS
@@ -154,10 +245,34 @@ struct Machine {
     // Use separate slots because RBP need not point into the stack.
     // Neither survives a service or protection change. Treat both as
     // untrusted, including when used as general-purpose data pointers.
-    struct {
-        uint64_t start{}, size{};
-        uint8_t* host{};
-    } stack[2]{};
+    Grant stack[2]{};
+    // The emitted PLT exit has already published the jump and all registers.
+    // Nothing below can consume a trap on a refused admission.
+    [[gnu::noinline]] void try_service(uint64_t plt, uint64_t slot) {
+        if (!scalar || !left || pc == stop || service ||
+            scalar->calls.completed >= scalar->calls.max_calls) return;
+        stack[0] = stack[1] = {};
+#ifdef PS5_ARM_FIXED_PAGES
+        page_grants.fill(nullptr);
+#endif
+        depth = 0;
+        const auto rsp = r[4];
+        if (!scalar->invoke(*scalar, plt, slot, pc, rsp, xmm)) return;
+        modified |= 1;
+        // The helper has run. Publish the exact pending C3 if the live
+        // return check failed. Never fall back to the INT3 in that case.
+        if (scalar->calls.pending_ret) {
+            refuse(pc + 1, left);
+            return;
+        }
+        r[4] += 8;
+        pc = scalar->target;
+        ++scalar->calls.completed;
+        replenished += scalar->quantum - left;
+        scalar->closed += scalar->quantum - left + 1;
+        left = scalar->quantum;
+    }
+
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
 #ifdef PS5_ARM_WINDOW_REPLAY
@@ -178,19 +293,30 @@ struct Machine {
         return p;
     }
     template<bool Write, bool BP>
-    uint8_t* stack_ram(uint64_t addr, unsigned size) {
+    PS5_MEMORY_BOUNDARY uint8_t* stack_ram(uint64_t addr, unsigned size, [[maybe_unused]] unsigned uses = 0) {
+#ifdef PS5_ARM_MEMORY_STATS
+        if (data_offsets) {
+            auto& counts = BP ? memory.native_stats->bp : memory.native_stats->sp;
+            if (!uses) ++counts.probes;
+            else if (uses == 1) ++counts.single;
+            else ++counts.grouped;
+            return checked(memory.native_stats->stack, 0, [&] { return stack_lookup<Write, BP>(addr, size); });
+        }
+#endif
+        return stack_lookup<Write, BP>(addr, size);
+    }
+    template<bool Write, bool BP>
+    uint8_t* stack_lookup(uint64_t addr, unsigned size) {
         // Unsigned bounds cover wraparound and partial end accesses.
         // The empty initial grant cannot authorize any byte.
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) ++replay->stats.stack;
 #endif
-        const auto& slot = stack[BP];
-        const auto offset = addr - slot.start;
-        if (size && size <= slot.size && offset <= slot.size - size) {
+        if (auto* p = stack[BP].get(addr, size)) {
 #ifdef PS5_ARM_MEMORY_STATS
             ++memory.native_stats->stack_hits;
 #endif
-            return slot.host + offset;
+            return p;
         }
 #ifdef PS5_ARM_MEMORY_STATS
         ++memory.native_stats->stack_misses;
@@ -200,6 +326,7 @@ struct Machine {
     // A proof covers a single block and one host allocation. It cannot
     // outlive a service or permission change. Keep the guest address for
     // architectural alignment tests, including on the direct path.
+    template<bool Affine, bool Retry = false>
     struct Direct {
         uint64_t address;
         uint8_t* host;
@@ -207,39 +334,93 @@ struct Machine {
         bool writable;
         explicit operator uint64_t() const { return address; }
     };
-    template<bool Resume>
+    template<bool Resume, bool Affine = false>
     static auto operand(uint64_t addr, uint8_t* base, unsigned offset, unsigned width, bool writable) {
         if constexpr (Resume) return addr;
-        else return Direct{addr, base + offset, width, writable};
+        else return Direct<Affine>{addr, base + offset, width, writable};
     }
-    template<bool Write>
-#if defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_WINDOW_REPLAY)
-    uint8_t* ram(Direct access, unsigned size) const {
-#else
-    static uint8_t* ram(Direct access, unsigned size) {
+    // Only the ordinary retry can lack a grant. Do not perform even
+    // pointer arithmetic on a failed proof. Keep graph operands non-null.
+    template<bool Resume>
+    static auto affine_operand(uint64_t addr, uint8_t* base, unsigned offset, unsigned width, bool writable) {
+        if constexpr (Resume) return addr;
+        else return Direct<true, true>{addr, base ? base + offset : nullptr, width, writable};
+    }
+    template<bool Write, bool Affine, bool Retry>
+    uint8_t* ram(Direct<Affine, Retry> access, unsigned size) const {
+        const bool compatible = size == access.width && (!Write || access.writable);
+        if constexpr (Retry) {
+            if (compatible && !access.host) {
+#ifdef PS5_ARM_MEMORY_STATS
+                if (data_offsets)
+                    return checked(memory.native_stats->affine, size,
+                                   [&] { return window<Write>(access.address, size); });
 #endif
+                return window<Write>(access.address, size);
+            }
+        }
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) ++replay->stats.direct;
 #endif
         // The emitter supplies constants here. Even a mismatched lowering
         // cannot widen the grant or turn a read into a write.
-        auto* p = size == access.width && (!Write || access.writable) ? access.host : nullptr;
+        auto* p = compatible ? access.host : nullptr;
+#ifndef NDEBUG
+        if (data_offsets && p) assert(memory.check_direct(access.address, size, Write) == p);
+#endif
 #ifdef PS5_ARM_MEMORY_STATS
         ++(p ? memory.native_stats->direct_hits : memory.native_stats->direct_misses);
+        if (data_offsets && p) {
+            auto& s = *memory.native_stats;
+            (Affine ? s.affine : s.stack).payload(size);
+            if constexpr (Affine && !Retry) s.proven.payload(size);
+        }
 #endif
         return p;
     }
+#ifdef PS5_ARM_MEMORY_SAMPLE
+    // Keep scalar payload instructions in identifiable symbols for PC
+    // attribution. A variable-width memcpy can escape to a shared helper.
+    PS5_MEMORY_BOUNDARY static uint64_t payload_load(const uint8_t* p, unsigned size) {
+        uint64_t value{};
+        switch (size) {
+        case 1: std::memcpy(&value, p, 1); break;
+        case 2: std::memcpy(&value, p, 2); break;
+        case 4: std::memcpy(&value, p, 4); break;
+        case 8: std::memcpy(&value, p, 8); break;
+        default: std::memcpy(&value, p, size);
+        }
+        return value;
+    }
+    PS5_MEMORY_BOUNDARY static void payload_store(uint8_t* p, unsigned size, uint64_t value) {
+        switch (size) {
+        case 1: std::memcpy(p, &value, 1); break;
+        case 2: std::memcpy(p, &value, 2); break;
+        case 4: std::memcpy(p, &value, 4); break;
+        case 8: std::memcpy(p, &value, 8); break;
+        default: std::memcpy(p, &value, size);
+        }
+    }
+#endif
     bool read(auto addr, unsigned size, uint64_t& value) const {
         auto* p = ram<false>(addr, size);
         if (!p) return false;
+#ifdef PS5_ARM_MEMORY_SAMPLE
+        value = payload_load(p, size);
+#else
         value = 0;
         std::memcpy(&value, p, size);
+#endif
         return true;
     }
     bool write(auto addr, unsigned size, uint64_t value) const {
         auto* p = ram<true>(addr, size);
         if (!p) return false;
+#ifdef PS5_ARM_MEMORY_SAMPLE
+        payload_store(p, size, value);
+#else
         std::memcpy(p, &value, size);
+#endif
         return true;
     }
     // read() zero-extended the scalar. The graph owns the sticky dirty bit.
@@ -293,10 +474,14 @@ struct Machine {
     }
     bool cond(unsigned cc) const { return integer::cond(flags, cc); }
 };
+#undef PS5_MEMORY_BOUNDARY
 struct Program {
     std::span<const Span> text;
     std::span<const Entry> code;
     std::span<const uint64_t> hints{};
+    std::span<const Span> bridge_text{};
+    std::span<const Entry> bridges{};
+    enum class Data { off, standalone, owner } data{};
 };
 #include PS5_ARM_NATIVE_HEADER
 #if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
@@ -305,7 +490,19 @@ struct Program {
 #ifndef PS5_ARM_NATIVE_REGISTRY
 static constexpr Program programs[] = {{spans, entries,
 #ifdef PS5_ARM_WARM_SITES
-    warm_sites
+    warm_sites,
+#else
+    {},
+#endif
+#ifdef PS5_ARM_PAGE_BRIDGES
+    bridge_spans, bridge_entries,
+#else
+    {}, {},
+#endif
+#ifdef PS5_ARM_OWNER_GRAPHS
+    Program::Data::owner
+#elif defined(PS5_ARM_DATA_OFFSETS)
+    Program::Data::standalone
 #endif
 }};
 #endif
@@ -342,6 +539,10 @@ const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 Dispatcher::Dispatcher() {
+    const auto* preset = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
+    const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
+    data_offsets = preset && std::string_view(preset) == "1" &&
+                   (!option || std::string_view(option) == "1");
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -392,6 +593,20 @@ void Dispatcher::fallback(uint64_t pc, uint64_t retired) {
 #ifdef PS5_ARM_MEMORY_STATS
 void Dispatcher::report_memory(uint64_t frame) {
     auto& s = memory_stats;
+    if (data_offsets && arena_probed) {
+        auto report = [&](const char* name, const auto& k) {
+            std::fprintf(stderr, "ARM_ACCESS %llu %s %llu %llu %llu %llu %llu\n", frame,
+                         name, k.accesses, k.validations, k.refills, k.denials, k.bytes);
+        };
+        report("stack", s.stack);
+        report("fixed", s.fixed);
+        report("affine", s.affine);
+        report("arbitrary", s.arbitrary);
+        std::fprintf(stderr, "ARM_STACK_CHECKS %llu %llu %llu %llu %llu %llu %llu\n", frame,
+                     s.sp.single, s.sp.grouped, s.sp.probes, s.bp.single, s.bp.grouped, s.bp.probes);
+        std::fprintf(stderr, "ARM_PROVEN %llu %llu %llu %llu %llu\n", frame,
+                     s.proven.validations, s.proven.denials, s.proven.accesses, s.proven.bytes);
+    }
     std::fprintf(stderr, "ARM_MEMORY %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
                  frame, s.charges, s.direct_hits, s.direct_misses, s.stack_hits, s.stack_misses,
                  s.window_hits, s.window_misses, s.window_failures, s.stack_window_hits,
@@ -464,8 +679,8 @@ std::span<const uint64_t> Dispatcher::warm_sites() const {
     return selected ? selected->hints : std::span<const uint64_t>{};
 }
 
-static bool matches(const Program& program, FexMemory& memory) {
-    for (auto [pc, code] : program.text) {
+static bool matches(std::span<const Span> text, FexMemory& memory) {
+    for (auto [pc, code] : text) {
         if (code.empty()) return false;
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
@@ -480,10 +695,12 @@ static bool matches(const Program& program, FexMemory& memory) {
 
 bool Dispatcher::validate_generation(FexMemory& memory) {
     if (generation != memory.text_epoch()) {
+        owner_generation = 0;
+        windows = {};
         ++validations;
         const Program* match = nullptr;
         for (const auto& program : programs) {
-            if (!matches(program, memory)) continue;
+            if (!matches(program.text, memory)) continue;
             if (match) {
                 match = nullptr; // Never resolve overlapping identities by list order.
                 break;
@@ -501,16 +718,97 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
     return selected != nullptr;
 }
 
+bool Dispatcher::admit(FexMemory& memory) {
+    if (owner_generation == memory.text_epoch()) return true;
+    // A changed registry selection needs its own bounded startup. Only
+    // the originally admitted image may resume after a mapping change.
+    if (!validate_generation(memory) || (admitted && selected != admitted) ||
+        !matches(selected->bridge_text, memory)) return false;
+    admitted = selected;
+    owner_generation = generation;
+    return true;
+}
+
+Block Dispatcher::owned_lookup(uint64_t pc) const {
+    auto block = lookup(pc);
+    // The generator bounds each straight-line prefix to 64 instructions. The
+    // extra table is never consulted before independent image validation.
+    if (block || (pc & 4095) <= 4096 - 64 * 15 || !owner_generation) return block;
+    const auto entries = selected->bridges;
+    const auto it = std::ranges::lower_bound(entries, pc, {}, &Entry::pc);
+    return it != entries.end() && it->pc == pc ? it->run : nullptr;
+}
+
+Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t service,
+                     uint8_t& cancel, bool gpu_pending, bool scoped_ss, void* opaque, Step step,
+                     ScalarRun* scalar) {
+    for (;;) {
+        if (owner_generation != memory.text_epoch()) return Exit::invalidated;
+        const auto* code = bank.pc ? memory.text(bank.pc) : nullptr;
+        if (!code) return Exit::fetch;
+        if (bank.pc == stop || bank.pc == service) return Exit::stop;
+        if (!bank.left) return Exit::yield;
+        if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
+        if (gpu_pending && !memory.has_gpu_fences()) return Exit::fence;
+        if (*code == 0xcc) {
+            ++bank.pc;
+            --bank.left;
+            return Exit::service;
+        }
+        const auto start = trace_links ? mach_absolute_time() : 0;
+        ++probes;
+        uint64_t retired{};
+        if (auto b = owned_lookup(bank.pc)) {
+            uint16_t modified{};
+            uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
+            const auto closed = scalar ? scalar->closed : 0;
+            const auto completed = scalar ? scalar->calls.completed : 0;
+            retired = execute(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
+                              bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar);
+            if (bank.fp_enabled) bank.mxcsr = status;
+            bank.dirty |= modified;
+            if (scalar) {
+                // A compiled INT3 closes this slice. Its checked RET is
+                // charged by Session, then the caller gets a new slice.
+                bank.left += scalar->closed - closed;
+                bank.left -= scalar->calls.completed - completed;
+            }
+            bank.left -= retired;
+        }
+        if (trace_links) ticks += mach_absolute_time() - start;
+#ifdef PS5_ARM_DISPATCH_STATS
+        if (retired && trace_links) dispatch.record('A');
+#endif
+        if (scalar && scalar->calls.pending_ret) {
+            --bank.left; // The INT3 committed, but RIP still points at C3.
+            return Exit::stop;
+        }
+        if (retired) continue;
+        // A cancelled block can refuse without progress. Do not charge
+        // that instruction or treat cancellation as unsupported execution.
+        if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
+        // Even a zero-progress check can retire a fence or invalidate
+        // the conditions under which this service offer was made.
+        scalar = nullptr;
+        if (!step(opaque, bank)) return Exit::unsupported;
+    }
+}
+
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                             uint64_t service, uint8_t& cancel, bool scoped_ss) {
+                             uint64_t service, uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar) {
 #ifdef PS5_ARM_DISPATCH_STATS
     if (trace_links) exit = b ? "generation" : "unknown";
 #endif
     if (!b || !validate_generation(memory)) return 0;
+    // A finite call or a rejected owner admission also uses the shared
+    // ordinary blocks. Preserve their original refusal and retry policy.
+    if (owned && owner_generation != generation) return 0;
+    const bool use_offsets = data_offsets && (selected->data == Program::Data::standalone ||
+                                              (owned && selected->data == Program::Data::owner));
 #ifdef PS5_ARM_NATIVE_REGISTRY
-    if (b != lookup(pc)) return 0; // Caller may hold a block from a previous generation.
+    if (b != (owned ? owned_lookup(pc) : lookup(pc))) return 0; // Caller may hold a block from a previous generation.
 #endif
 #ifdef PS5_ARM_MEMORY_STATS
     struct Restore {
@@ -519,9 +817,16 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
         ~Restore() { owner.native_stats = previous; }
     } restore{memory, memory.native_stats};
     memory.native_stats = &memory_stats;
+    if (use_offsets && !arena_probed) {
+        memory.probe_arena().report();
+        arena_probed = true;
+    }
 #endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
+    m.scalar = scalar;
+    m.owned = owned;
+    m.data_offsets = use_offsets;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued
@@ -536,20 +841,22 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     if (trace_links && trace && trace->active()) m.trace = trace.get();
 #endif
     do {
-        const auto before = m.left;
+        const auto before = m.left - m.replenished;
         b(m);
-        if (before == m.left || !m.left || m.refused) break;
+        if (before == m.left - m.replenished || !m.left || m.refused) break;
         // Dynamic returns are resolved inside native dispatch. Direct edges
         // are compulsory tail calls, including backward branches.
-        b = lookup(m.pc);
+        b = owned ? owned_lookup(m.pc) : lookup(m.pc);
 #ifdef PS5_ARM_DISPATCH_STATS
         if (m.links) ++(b ? links.lookup_hits : links.lookup_misses);
 #endif
     } while (b);
+    const auto retired = limit + m.replenished - m.left;
 #ifdef PS5_ARM_DISPATCH_STATS
     if (m.links) {
-        dispatch.entries += limit != m.left;
-        if (m.refused) exit = "refused";
+        dispatch.entries += retired != 0;
+        if (scalar && scalar->calls.pending_ret) exit = "stop";
+        else if (m.refused) exit = "refused";
         else if (m.pc == stop) exit = "stop";
         else if (m.pc == service) exit = "service";
         else if (!m.left) exit = "budget";
@@ -569,10 +876,10 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     modified = m.modified;
     mxcsr = m.mxcsr;
 #ifdef PS5_ARM_MEMORY_STATS
-    memory_stats.charges += limit - m.left;
+    memory_stats.charges += retired;
 #endif
-    charges += limit - m.left;
-    entries += limit != m.left;
-    return limit - m.left;
+    charges += retired;
+    entries += retired != 0;
+    return retired;
 }
 }

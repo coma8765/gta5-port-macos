@@ -8,6 +8,7 @@
 #include <unicorn/unicorn.h>
 
 namespace ps5::cpu {
+namespace arm_native { struct ScalarRun; }
 struct Registers;
 class FexMemory;
 class FexExecutor {
@@ -31,6 +32,7 @@ public:
         bool gpu_pending, primary;
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
+        arm_native::ScalarRun* scalar{};
     };
     void enable_scoped_ss();
     bool enable_lazy_state();
@@ -52,6 +54,9 @@ public:
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
+    bool prepare_arm_session(uint8_t&, std::chrono::steady_clock::time_point);
+    struct Controls { uint64_t pc{}; uint32_t flags{}, mxcsr{}; uint64_t tls{}; };
+    Boundary run_native(uc_engine*, Run&, Controls&);
     bool read_pending_xmm(int reg, void* value);
     bool write_pending_xmm(int reg, const void* value);
 #endif
@@ -59,7 +64,6 @@ public:
 #ifdef PS5_ARM_SERVICE_RESUME
     // Private engine handoff. No mappings, values or code pointers are
     // authorized by this word. The normal dispatcher still resolves RIP.
-    struct Controls { uint64_t pc{}; uint32_t flags{}, mxcsr{}; };
     Boundary dispatch(uc_engine*, Run&, Controls&);
 #endif
     bool entry(uint64_t pc);
@@ -74,7 +78,7 @@ public:
     bool primary_execution() const;
     bool detailed_timing() const;
     bool enable_coverage(uint64_t sequence);
-    bool prepare(uint8_t&, std::chrono::steady_clock::time_point);
+    bool prepare(uint8_t&, std::chrono::steady_clock::time_point, uint64_t* startup_reads = nullptr);
     void begin();
     void end(uint64_t charged, bool budget);
 };

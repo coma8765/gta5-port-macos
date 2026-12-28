@@ -1,0 +1,135 @@
+// Use the real FexEngine on generated code with and without profile gaps.
+#include "cpu/native_session.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <stdexcept>
+#include <string_view>
+#include <tuple>
+
+using namespace ps5::cpu;
+namespace {
+#include "native_owner.inc"
+using Clock = std::chrono::steady_clock;
+constexpr auto unlimited = Clock::time_point::max();
+constexpr uint64_t data = code+16384, output = data+128, hole = data+32768;
+using Lanes = std::array<uint8_t,32>;
+
+void check(bool ok, const char* why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+Registers seed(uint64_t pc, uint64_t count) {
+    return {.rip=pc, .rsp=data+8192, .fs=data+4096, .rax=0xffffffff, .rdi=data,
+            .r11=0xabcdef, .rsi=output, .rdx=1, .rcx=count, .r8=hole, .r9=55, .rbp=data+1024};
+}
+
+void setup(Engine& cpu) {
+    cpu.map(code,4096,5);
+    cpu.write(code,image);
+    cpu.map(data,16384,6);
+    Lanes input;
+    for (unsigned j=0; j<input.size(); ++j) input[j] = uint8_t(1+3*j);
+    cpu.write(data,input);
+    check(cpu.create(seed(code,rounds)) == 0, "main guest");
+}
+
+auto observe(const Exit& e) {
+    const auto& s = e.state;
+    return std::tie(e.reason, e.detail, e.trap_pc, e.fault_address, s.rip, s.rsp, s.fs, s.rax,
+                    s.rdi, s.r11, s.rsi, s.rdx, s.rcx, s.r8, s.r9, s.rbp);
+}
+
+auto banks(Engine& cpu) {
+    const auto j = cpu.jump_state(0);
+    Lanes out;
+    cpu.read(output,out);
+    return std::tuple{j.rbx,j.r12,j.r13,j.r14,j.r15,j.fpcw,j.mxcsr,
+                      std::bit_cast<uint64_t>(cpu.double_arg(0)),out};
+}
+
+void verify(Engine& cpu) {
+    auto ref = unicorn();
+    setup(*ref);
+    unsigned frame{};
+    auto compare = [&](uint64_t offset, uint64_t count, Reason reason, uint64_t stop=0) {
+        const auto initial = seed(code+offset,count);
+        for (auto* engine : {ref.get(),&cpu}) engine->reset_thread(0,initial);
+        const auto a = ref->run(0,512001,unlimited,stop);
+        const auto b = cpu.run(0,512001,unlimited,stop);
+        cpu.profile_frame(++frame);
+        check(a.reason == reason && observe(a) == observe(b), "boundary or register mismatch");
+        check(banks(*ref) == banks(cpu), "SIMD, memory or control mismatch");
+        return b;
+    };
+    const auto full = compare(0,rounds,Reason::service);
+    const auto mixed = compare(32,rounds,Reason::service);
+    check(full.state.rax == mixed.state.rax && !mixed.state.rcx, "unequal loop work");
+    const auto before = compare(64,1,Reason::stopped,code+70);
+    check(before.state.rip == code+70 && !before.state.rax && before.state.rcx == 1 &&
+          std::bit_cast<uint64_t>(cpu.double_arg(0)) == 0x1613100d0a070401ULL, "dirty gap input");
+    const auto after = compare(64,1,Reason::service);
+    Lanes input, stored;
+    cpu.read(data,input);
+    cpu.read(output,stored);
+    check(input == stored && after.state.rax == 0x55 && !after.state.rcx, "dirty gap output");
+
+    // LAHF observes the flags at the precise ADD exit. The failing load
+    // must see the same PC in the checked and reference recovery paths.
+    const auto flags = compare(96,1,Reason::service);
+    check(flags.state.rax == 0x5700, "lost ADD flags");
+    const auto fault = compare(128,1,Reason::fault);
+    check(fault.state.rip == code+130 && fault.fault_address == hole &&
+          !fault.state.rax && fault.state.rcx == 1, "fault advanced past gap");
+
+    // The same entry now contains SUB instead of ADD.
+    for (auto* engine : {ref.get(),&cpu}) engine->write(code,std::array<uint8_t,1>{0x29});
+    compare(0,rounds,Reason::service);
+    for (auto* engine : {ref.get(),&cpu}) engine->write(code,std::array<uint8_t,1>{image[0]});
+    cpu.reset_thread(0,seed(code,1));
+    check(cpu.run(0,2,Clock::now()+std::chrono::seconds(2)).reason == Reason::budget,
+          "bounded refresh");
+    compare(0,rounds,Reason::service);
+}
+
+void benchmark(Engine& cpu, bool enabled) {
+    constexpr uint64_t count = 8192;
+    uint32_t expected = 0xffffffff;
+    for (unsigned i=0; i<count; ++i) expected = (expected+1)^0x55;
+    for (unsigned offset : {0u,32u}) {
+        std::array<uint64_t,31> samples;
+        for (unsigned n=0; n<samples.size()+2; ++n) {
+            cpu.reset_thread(0,seed(code+offset,count));
+            const auto start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            const auto e = cpu.run(0,count*4+1,unlimited);
+            const auto elapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start;
+            check(e.reason == Reason::service && e.state.rax == expected && !e.state.rcx &&
+                  e.trap_pc == code+offset+10, "benchmark work");
+            if (n >= 2) samples[n-2] = elapsed;
+        }
+        std::sort(samples.begin(),samples.end());
+        std::printf("runtime=%d loop=%s charges=%llu checksum=%u median_cpu_ns=%llu p95_cpu_ns=%llu\n",
+                    int(enabled),offset ? "mixed" : "native",count*4+1,expected,samples[15],samples[29]);
+    }
+}
+}
+
+int main(int argc, char** argv) try {
+    auto cpu = fexcore();
+    enable_native_instruction_guard(*cpu);
+    setup(*cpu);
+    const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
+    const bool enabled = runtime && std::string_view(runtime) == "1";
+    check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) == enabled &&
+          arm_session_active(*cpu) == enabled, "admission");
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark(*cpu,enabled);
+    else verify(*cpu);
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"native_owner %s\n",e.what());
+    return 1;
+}

@@ -427,7 +427,9 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             print(blocked);
             return 1;
         }
-        if (!profile::configure_primary_fex(
+        if (!profile::configure_arm_runtime(plan, caps, std::getenv,
+                [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; }) ||
+            !profile::configure_primary_fex(
                 plan, std::getenv, [](const char* name) { return ::setenv(name, "1", 0) == 0; })) {
             std::cerr << "reason=fex_defaults_failed\n";
             return 1;

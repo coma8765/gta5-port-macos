@@ -24,7 +24,7 @@ static void handoff() {
     a.invoke(identify);
     auto other = [&] { second = std::this_thread::get_id(); };
     b.invoke(other);
-    require(first != second && first != std::this_thread::get_id() &&
+    require(first == a.id() && second == b.id() && first != second && first != std::this_thread::get_id() &&
             second != std::this_thread::get_id(), "distinct hosts");
     auto fail = [] { throw 42; };
     try {
@@ -137,6 +137,11 @@ static void run(bool enabled, bool fences) {
             "worker reuse");
     unsigned callbacks = 0;
     const auto owner = std::this_thread::get_id();
+    const auto host = [&](unsigned id) { return arm_native::host_id(*cpu, id); };
+    const auto first = host(ids[1]), second = host(ids[2]);
+    require(host(ids[0]) == std::thread::id{} && (!enabled ||
+            (first != second && first != owner && second != owner &&
+             first != std::thread::id{} && second != std::thread::id{})), "wrong host assignment");
     constexpr uint64_t label = data+8, target = data+16;
     using Word = std::array<uint8_t, 8>;
     auto get = [&](uint64_t address) {
@@ -188,6 +193,7 @@ static void run(bool enabled, bool fences) {
     const auto after = arm_native::thread_stats(*cpu);
     require(after.gpu_owner_runs == 3 * unsigned(enabled && !fences) &&
             after.handoffs == before.handoffs + 3 * unsigned(enabled && fences), "GPU child route");
+    require(first == host(ids[1]) && second == host(ids[2]), "worker replaced at GPU fence");
     release_guest_host(*cpu, poll);
     release_guest_host(*cpu, load);
 #ifdef PS5_ARM_WORKER_SHADOW
@@ -213,7 +219,8 @@ static void run(bool enabled, bool fences) {
             arm_native::thread_stats(*cpu).handoffs == prior.handoffs, "exit callback changed hosts");
     release_guest_host(*cpu, ids[1]);
     release_guest_host(*cpu, ids[1]);
-    require(arm_native::thread_stats(*cpu).active_workers == unsigned(enabled), "joined host still parked");
+    require(arm_native::thread_stats(*cpu).active_workers == unsigned(enabled) &&
+            host(ids[1]) == std::thread::id{} && second == host(ids[2]), "joined host still parked");
     step(1);
     require(arm_native::thread_stats(*cpu).active_workers == 2 * unsigned(enabled), "worker re-enqueue");
     const auto tls = cpu->create({.rip=code+32, .fs=data});

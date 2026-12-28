@@ -1,6 +1,10 @@
 #include "native_graph_state.hpp"
+#include <algorithm>
+#include "native_reference.hpp"
 #include <bit>
+#include <chrono>
 #include <cstdio>
+#include <string_view>
 
 using namespace graph_test;
 namespace {
@@ -189,9 +193,20 @@ void dispatch_paths() {
     verify(initial,{.budget=4},prefix,{"budget",2});
 }
 
+Stats data_graph(State& state, Run cfg) {
+    cfg.data_offsets = true;
+    return accounted_frame_flow_data_offset(state,cfg);
+}
+
+Stats combined_graph(State& state, Run cfg) {
+    cfg.data_offsets = true;
+    return transfer_data(state,cfg);
+}
+
 void compare(Runner run, const State& initial, Run cfg) {
     auto a = initial, b = initial;
-    ordinary(a,cfg);
+    if (run == data_graph) compare(combined_graph, initial, cfg);
+    (run == data_graph || run == combined_graph ? checked : ordinary)(a,cfg);
     run(b,cfg);
     if (!(a == b)) {
         std::fprintf(stderr,"case %u, fixture %llu, budget %llu, stop %llu, service %llu, "
@@ -203,12 +218,144 @@ void compare(Runner run, const State& initial, Run cfg) {
     ++checks;
 }
 
+// Attempt the store against a read-only second page, then restore access
+// so the checked frontend can continue from the same instruction.
+Observation denied_store(native_reference::Memory& mem, uint64_t pc, unsigned length, bool vectors) {
+    using namespace native_reference;
+    Observation out;
+    auto* u = mem.u;
+    check(uc_reg_write(u,UC_X86_REG_RIP,&pc));
+    check(uc_mem_protect(u,data+4096,4096,UC_PROT_READ));
+    if (vectors) {
+        // The checked VEX path writes via the memory adapter. Its privileged
+        // uc_mem_write would otherwise bypass Unicorn's page permissions.
+        struct Protected : Memory {
+            Observation& out;
+            CopyResult write(uint64_t addr, std::span<const uint8_t> bytes) {
+                if (probe_write(addr,bytes.size()) != CopyResult::ok) return CopyResult::unmapped;
+                if (addr+bytes.size() <= data+4096) return Memory::write(addr,bytes);
+                out.address = addr;
+                out.width = bytes.size();
+                return CopyResult::protected_access;
+            }
+        } denied{mem,out};
+        const auto step = correct_vex(u,denied,pc,length);
+        require(!step.next && step.fault == out.address && step.detail &&
+                !std::strcmp(step.detail,"write_protected"),"checked vector store did not fault");
+    } else {
+        auto hook = +[](uc_engine*, uc_mem_type, uint64_t addr, int width, int64_t, void* context) {
+            auto& observed = *static_cast<Observation*>(context);
+            observed.address = addr;
+            observed.width = width;
+            return false;
+        };
+        uc_hook handle{};
+        check(uc_hook_add(u,&handle,UC_HOOK_MEM_WRITE_PROT,reinterpret_cast<void*>(hook),&out,1,0));
+        require(uc_emu_start(u,pc,0,0,1) == UC_ERR_WRITE_PROT,"checked integer store did not fault");
+        check(uc_hook_del(u,handle));
+    }
+    check(uc_mem_protect(u,data+4096,4096,UC_PROT_READ | UC_PROT_WRITE));
+    uint64_t fault_pc{};
+    check(uc_reg_read(u,UC_X86_REG_RIP,&fault_pc));
+    require(fault_pc == pc && out.width == (vectors ? 4 : 8),"invalid checked write fault");
+    out.refusal = Refusal::protected_write;
+    return out;
+}
+
+// Advance the checked frontend independently, then compare every cut
+// against both ordinary blocks and the profile-selected handoff.
+void transfer_cuts(bool vectors, bool taken) {
+    using namespace native_reference;
+    auto start = seed(transfer_slot + vectors);
+    start.r[0] = 0xfedcba9876543210ull;
+    start.flags = 0x602 | unsigned(vectors ? taken : !taken);
+    if (!vectors) {
+        start.r[7] = taken ? UINT64_MAX : 0x123456787fffffffull;
+        start.r[6] = data+4480;
+    }
+    auto ref = start;
+    uc_engine* u{};
+    check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
+    check(uc_mem_map(u,code,sizeof(image),UC_PROT_READ | UC_PROT_EXEC));
+    check(uc_mem_write(u,code,image,sizeof(image)));
+    Memory mem{u,data,ref.page.size()};
+    check(uc_mem_map(u,data,mem.size,UC_PROT_READ | UC_PROT_WRITE));
+    check(uc_mem_write(u,data,ref.page.data(),mem.size));
+    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&ref.flags));
+    check(uc_reg_write(u,UC_X86_REG_MXCSR,&ref.mxcsr));
+    for (unsigned x = 0; x < 16; ++x) {
+        uint64_t lanes[]{ref.lo[x][0],ref.lo[x][1],ref.hi[x][0],ref.hi[x][1]};
+        check(uc_reg_write(u,UC_X86_REG_YMM0+x,lanes));
+        check(uc_reg_write(u,regs[x],&ref.r[x]));
+    }
+    auto snapshot = [&] {
+        check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.flags));
+        check(uc_reg_read(u,UC_X86_REG_MXCSR,&ref.mxcsr));
+        check(uc_mem_read(u,data,ref.page.data(),mem.size));
+        for (unsigned x = 0; x < 16; ++x) {
+            uint64_t lanes[4];
+            check(uc_reg_read(u,UC_X86_REG_YMM0+x,lanes));
+            check(uc_reg_read(u,regs[x],&ref.r[x]));
+            if (std::memcmp(ref.lo[x],lanes,16) || std::memcmp(ref.hi[x],lanes+2,16))
+                ref.modified |= 1u << x;
+            std::memcpy(ref.lo[x],lanes,16);
+            std::memcpy(ref.hi[x],lanes+2,16);
+        }
+    };
+    const auto before_store = vectors ? 6u : 5u;
+    auto verify = [&](Run cfg, const State& expected, Observation exit = {}) {
+        exit.left = cfg.budget - expected.retired;
+        for (Runner run : {ordinary,transfer,combined_graph}) {
+            Observation observed;
+            cfg.observe = &observed;
+            auto result = start;
+            const auto stats = run(result,cfg);
+            if (!(result == expected) || observed != exit) {
+                std::fprintf(stderr,"transfer %d vectors %d taken %d cut %llu PC %llx/%llx\n",
+                             run != ordinary,vectors,taken,expected.retired,result.pc,expected.pc);
+                throw std::runtime_error("transfer cut differs from checked execution");
+            }
+            if (run != ordinary && expected.retired >= before_store)
+                require(stats.blocks >= 2 && stats.steps >= before_store,"inactive state transfer");
+            ++checks;
+        }
+    };
+    const auto steps = vectors ? 12u : 7u;
+    for (;;) {
+        verify({.budget=ref.retired},ref);
+        if (ref.retired == (vectors ? 4 : 3)) {
+            auto cancelled = ref;
+            cancelled.cancel = 1;
+            verify({.cancel_at=1},cancelled);
+        }
+        if (ref.retired == steps) break;
+        const auto offset = ref.pc - code - transfer_slot*256;
+        require(offset < std::size(transfer_sites) && transfer_sites[offset],"unexpected reference PC");
+        const auto site = transfer_sites[offset];
+        ref.blocks += site >> 7;
+        if (ref.retired == before_store) {
+            const auto denied = denied_store(mem,ref.pc,site & 127,vectors);
+            snapshot();
+            verify({.protect=true},ref,denied);
+            if (!vectors) compare(transfer,start,{.fence=start.r[6]});
+        }
+        require(mem.execute(ref.pc,site & 127,ref.pc),"checked transfer instruction refused");
+        ++ref.retired;
+        snapshot();
+    }
+    check(uc_close(u));
+    verify({},ref);
+    verify({.mutate=true},start);
+    compare(transfer,start,{.stop=start.pc+32});
+    compare(transfer,start,{.service=start.pc+64});
+}
+
 // Compare link stats as well as state. A correct register result alone
 // can hide a missed admission, double charge or stale stack refresh count.
 void accounting_paths() {
     auto check = [](const State& s, Run cfg) {
         struct Pair { Runner control, run; };
-        constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
+        constexpr Pair pairs[]{{accounted_lazy_offset, transfer}, {selected, accounted}, {granted, accounted_granted},
                                {lazy_offset, accounted_lazy_offset}, {selected, flow},
                                {accounted_lazy_offset, accounted_flow_offset},
                                {accounted_frame_lazy_offset, accounted_frame_flow_offset}};
@@ -602,7 +749,7 @@ bool flag_branch(State& s, unsigned op) {
 }
 
 void flag_flow_paths() {
-    for (Runner run : {flow, accounted_flow_offset, accounted_frame_flow_offset}) {
+    for (Runner run : {flow, accounted_flow_offset, accounted_frame_flow_offset, transfer}) {
         for (unsigned variant : {0, 1, 2, 6, 13, 16, 17, 18, 19, 20, 28, 36, 39}) {
             auto s = seed(24,variant);
             for (unsigned n = 0; n <= 75; ++n)
@@ -826,6 +973,61 @@ void frame_paths(Runner run) {
     }
 }
 
+void repeated_frame_reads() {
+    constexpr Runner run = data_graph;
+    auto initial = seed(frame_slot);
+    initial.r[5] = data+4608;
+    for (unsigned b = 0; b <= 10; ++b) compare(run,initial,{.budget=b});
+    for (unsigned n = 1; n <= 4; ++n) compare(run,initial,{.cancel_at=n});
+    for (Run cfg : {Run{}, Run{.protect=true}}) {
+        compare(run,initial,cfg);
+        auto result = initial;
+        Path path;
+        cfg.path = &path;
+        const auto stats = run(result,cfg);
+        // A read-only frame declines the speculative RW proof, but every
+        // individual load is legal on the original checked path.
+        require(stats.probes == 1 && stats.misses == cfg.protect && !stats.refreshes &&
+                stats.groups == (cfg.protect ? 0u : 5u) && stats.reuses == (cfg.protect ? 0u : 3u) &&
+                result.retired == 10 && result.pc == initial.pc+128 &&
+                result.r[2] == word(initial,initial.r[5]+1016), "repeated frame checks");
+#ifdef PS5_ARM_MEMORY_STATS
+        // Count the speculative probe even when the ordinary checks retry.
+        require(stats.bp_probes == 1 && !stats.bp_grouped &&
+                stats.bp_single == (cfg.protect ? 5u : 0u), "frame admission counters");
+        // The proof and the retry are internal. Count each guest edge once.
+        require(path == (cfg.protect ? Path{"unknown",0,3,0,1} : Path{"unknown",3,0,0,1}),
+                "frame admission transfers");
+#endif
+    }
+    // The same guest interval now spans distinct allocations. Replace
+    // only the far word between dispatches, including a revoked mapping.
+    initial.r[5] = data+8192-1016;
+    for (Run cfg : {Run{.extra_permissions=6,.extra_value=11}, Run{},
+                    Run{.extra_permissions=4,.extra_value=22},
+                    Run{.fence=data+8193,.extra_permissions=6,.extra_value=33},
+                    Run{.extra_permissions=6,.extra_value=44}}) {
+        compare(run,initial,cfg);
+        auto result = initial;
+        Path path;
+        cfg.path = &path;
+        const auto stats = run(result,cfg);
+        const bool readable = cfg.extra_permissions && !cfg.fence;
+        require(stats.probes == 1 && stats.misses == 1 && !stats.groups &&
+                result.r[0] == word(initial,initial.r[5]) && result.r[1] == initial.r[5] &&
+                result.r[3] == word(initial,initial.r[5]+8) &&
+                result.r[2] == (readable ? cfg.extra_value : initial.r[2]) &&
+                result.pc == initial.pc+(readable ? 128 : 32) && result.retired == (readable ? 10u : 4u),
+                "split frame lost prefix or reused stale backing");
+#ifdef PS5_ARM_MEMORY_STATS
+        require(stats.bp_probes == 1 && !stats.bp_grouped && stats.bp_single == (readable ? 5u : 3u),
+                "split frame recovery counters");
+        require(path == (readable ? Path{"unknown",0,3,0,1} : Path{"refused",0,1}),
+                "split frame recovery transfers");
+#endif
+    }
+}
+
 void mixed_frame_flags() {
     for (bool logic : {false, true}) {
         auto initial = seed(29);
@@ -844,6 +1046,148 @@ void mixed_frame_flags() {
         }
         for (unsigned b = 0; b <= 10; ++b) compare(accounted_frame_flow_offset, initial, {.budget=b});
         for (unsigned n = 1; n <= 4; ++n) compare(accounted_frame_flow_offset, initial, {.cancel_at=n});
+    }
+}
+
+// Each pair reads the payload at +16 then follows the link at +8.
+// The alternating chain puts its other pair in a separate allocation.
+State chain(unsigned loops, bool alternate) {
+    auto s = seed(30);
+    s.r[1] = loops;
+    put(s,s.r[6]+8,alternate ? data+8192-8 : s.r[6]);
+    put(s,s.r[6]+16,11);
+    return s;
+}
+
+void data_paths() {
+    for (bool alternate : {false,true}) {
+        auto s = chain(5,alternate);
+        Run cfg{.extra_permissions=6,.extra_value=s.r[6]};
+        compare(accounted_frame_flow_data_offset,s,cfg); // Runtime opt-out.
+        compare(data_graph,s,cfg);
+        auto result = s;
+        const auto stats = data_graph(result,cfg);
+        require(result.pc == s.pc+100 && result.retired == 85 && stats.blocks == 20 &&
+                result.r[3] == s.r[3]+11*(alternate ? 8 : 15) &&
+                result.r[6] == word(s,s.r[6]+8) && result.page == s.page, "dependent graph reads");
+#ifdef PS5_ARM_MEMORY_STATS
+        require(stats.accesses == 30 && stats.validations == 15 && !stats.denials &&
+                stats.refills <= 2 && stats.bytes == 240 && !stats.ordinary_validations,
+                "revalidated proven graph loads");
+        require(stats.proven_accesses == 30 && stats.proven_validations == 15 && !stats.proven_denials &&
+                stats.proven_bytes == 240, "unexpected span coverage");
+#endif
+        // Revoke and replace the same guest range with new rights and data.
+        for (unsigned rights : {4u,0u,5u,2u,6u,4u}) {
+            cfg.extra_permissions = rights;
+            cfg.extra_value += 16;
+            compare(data_graph,s,cfg);
+            compare(data_graph,s,{.fence=data+8193,.extra_permissions=rights,.extra_value=cfg.extra_value});
+        }
+    }
+    for (auto base : std::array<uint64_t,10>{data-8,data+4073,data+4080,data+4085,data+8168,
+                                             data+8176,code,UINT64_MAX-17,UINT64_MAX,1ull<<47}) {
+        for (unsigned k : {30u,31u}) {
+            auto s = seed(k);
+            s.r[6] = base;
+            for (unsigned n = 0; n <= 17; ++n) compare(data_graph,s,{.budget=n});
+            for (unsigned n = 1; n <= 4; ++n) compare(data_graph,s,{.cancel_at=n});
+            for (Run cfg : {Run{}, Run{.protect=true}, Run{.fence=data+4100},
+                            Run{.stop=s.pc+32}, Run{.service=s.pc+64}})
+                compare(data_graph,s,cfg);
+        }
+    }
+    for (Run cfg : {Run{.protect=true}, Run{.fence=data+4100}}) {
+        for (unsigned k : {31u,33u}) {
+            auto s = seed(k);
+            s.r[6] = data+4080;
+            auto expected = s;
+            checked(expected,cfg);
+            require(expected.retired == (k == 31 ? 2u : 1u) && expected.pc == s.pc+(k == 31 ? 7 : 4) &&
+                    word(expected,data+4088) == s.r[0], "invalid checked store prefix");
+            compare(accounted_frame_flow_data_offset,s,cfg);
+            data_graph(s,cfg);
+            require(s == expected, "denied second store lost committed prefix");
+        }
+    }
+    // A single host pointer must never span two guest allocations.
+    auto split = seed(33);
+    split.r[6] = data+8176;
+    compare(data_graph,split,{.extra_permissions=6});
+    data_graph(split,{.extra_permissions=6});
+    require(word(split,data+8184) == split.r[0] && split.extra_word == split.r[3],
+            "checked stores across adjacent allocations");
+    auto alias = seed(31);
+    alias.r[7] = alias.r[6]+16;
+    compare(data_graph,alias,{});
+    data_graph(alias,{});
+    require(alias.r[3] == alias.r[8] && alias.retired == 13, "read ahead of an aliased store");
+    auto suffix = seed(34);
+    suffix.r[7] = data+64;
+    suffix.r[6] = data+3840;
+    suffix.r[2] = 240; // SIL redirects the second load to the next page.
+    compare(data_graph,suffix,{});
+    compare(data_graph,suffix,{.cancel_at=1});
+    compare(data_graph,suffix,{.fence=data+4100});
+    [[maybe_unused]] const auto retry = data_graph(suffix,{.fence=data+4100});
+#ifdef PS5_ARM_MEMORY_STATS
+    // One singleton store precedes the pair. On refusal the two reads
+    // retry in order, and only the first one moves bytes.
+    require(retry.proven_validations == 1 && retry.proven_denials == 1 && !retry.proven_accesses &&
+            !retry.proven_bytes && retry.ordinary_validations == 3 && retry.ordinary_accesses == 2,
+            "incorrect checked suffix coverage");
+#endif
+    require(suffix.retired == 5 && suffix.pc == code+34*256+16 && word(suffix,data+64) == 4 &&
+            suffix.r[0] == word(suffix,data+4088) && suffix.r[2] == data+4080,
+            "suffix retry replayed prefix or ignored partial write");
+    for (auto target : std::array<uint64_t,5>{data+800,data+4092,data+8184,code,UINT64_MAX}) {
+        for (unsigned divisor : {0u,1u,2u}) for (bool partial : {false,true}) {
+            auto s = seed(32);
+            s.r[1] = partial;
+            s.r[2] = target & 255;
+            s.r[9] = divisor;
+            if (partial) s.r[6] = target & ~255ull;
+            put(s,s.r[7],target);
+            for (unsigned n = 0; n <= 16; ++n) compare(data_graph,s,{.budget=n});
+            compare(data_graph,s,{.protect=true});
+            compare(data_graph,s,{.fence=data+4100});
+        }
+    }
+}
+
+void benchmark_data() {
+    constexpr unsigned loops = 200003;
+    constexpr Runner runners[]{accounted_frame_flow_offset,accounted_frame_flow_data_offset};
+    constexpr unsigned orders[][2]{{0,1},{1,0}};
+    for (bool alternate : {false,true}) {
+        const auto initial = chain(loops,alternate);
+        Run cfg{.budget=UINT64_MAX,.extra_permissions=6,.extra_value=initial.r[6],.trace_links=false};
+        auto expected = initial;
+        checked(expected,cfg);
+        require(expected.retired == 17*loops && expected.blocks == 4*loops, "incomplete reference chain");
+        std::array<double,24> times[2]{};
+        for (int round = -4; round < 24; ++round) {
+            for (unsigned mode : orders[(round+4)%2]) {
+                auto state = initial;
+                cfg.data_offsets = mode != 0;
+                using Clock = std::chrono::steady_clock;
+                const auto start = Clock::now();
+                runners[mode](state,cfg);
+                const auto elapsed = std::chrono::duration<double,std::nano>(Clock::now()-start);
+                require(state == expected, "data timing state mismatch");
+                if (round >= 0) times[mode][round] = elapsed.count() / (6*loops);
+            }
+        }
+        auto median = [](auto a) {
+            std::sort(a.begin(),a.end());
+            return (a[11]+a[12])/2;
+        };
+        auto differences = times[0];
+        for (size_t i = 0; i < differences.size(); ++i) differences[i] -= times[1][i];
+        const auto wins = std::count_if(differences.begin(),differences.end(),[](double x) { return x > 0; });
+        std::printf("%s ns/load, graph %.3f, spans %.3f, paired savings %.3f, wins %zu/24\n",
+                    alternate ? "alternating" : "repeated", median(times[0]), median(times[1]),
+                    median(differences),size_t(wins));
     }
 }
 
@@ -891,7 +1235,22 @@ void offset_paths() {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark-data") {
+#if defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_MEMORY_SAMPLE) || !defined(NDEBUG)
+        throw std::runtime_error("benchmark requires Release without memory diagnostics");
+#else
+        benchmark_data();
+        return 0;
+#endif
+    }
+    data_paths();
+    exercise(data_graph);
+    exercise(accounted_frame_flow_data_offset);
+    for (unsigned repeat = 0; repeat < 2; ++repeat)
+        for (bool vectors : {false,true})
+            for (bool taken : {false,true}) transfer_cuts(vectors,taken);
+    exercise(transfer);
     exercise(selected);
     exercise(granted);
     exercise(offset);
@@ -907,6 +1266,8 @@ int main() try {
     exercise(accounted_frame_flow_offset);
     frame_paths(accounted_frame_lazy_offset);
     frame_paths(accounted_frame_flow_offset);
+    frame_paths(combined_graph);
+    repeated_frame_reads();
     mixed_frame_flags();
     dispatch_paths();
     accounting_paths();

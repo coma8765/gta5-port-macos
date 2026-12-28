@@ -11,7 +11,9 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import graph_scalar
+import graph_state
 import graph_flag_flow
+import graph_offsets
 import native_graph
 import native_graph_emit
 
@@ -30,6 +32,87 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_data_offsets(self):
+        # A copy reads RSI without changing it. The final load can
+        # overwrite RSI after using its old value to address the operand.
+        blocks, spans = inventory([(0, '488b4608 4889f2 488b7610 eb00 ebf1')])
+        graph, = choose(blocks, spans, [0, 13, 0, None]*3)
+        self.assertFalse(arm.fuse(blocks[BASE]))  # Two ordinary checks.
+
+        def render(**options):
+            return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))
+
+        with self.assertRaisesRegex(ValueError, 'data offsets require graph offsets'):
+            render(data_offsets=True)
+        baseline = render(offsets={})
+        self.assertEqual(baseline, render(offsets={}, data_offsets=False))
+        self.assertNotIn('m.affine_ram', baseline)
+        self.assertNotIn('PS5_ARM_DATA_OFFSETS', baseline)
+        text = render(offsets={}, data_offsets=True, edge_accounting=True, flag_flow=True)
+        self.assertIn('#define PS5_ARM_DATA_OFFSETS 1', text)
+        self.assertIn(f'return graph{BASE}(m);', text)
+        fast, retry = text.split('L0: {')[1].split('L1: {')[0].split('R0:')
+        self.assertIn('if (m.data_offsets)', fast)
+        self.assertNotIn('data_ranges', text)
+        self.assertNotIn('m.data_address(', text)
+        self.assertNotIn('DataRanges<', text)
+        self.assertEqual(fast.count('m.proven_ram<'), 1)
+        self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16)', fast)
+        self.assertIn('if (!data6) goto R0;', fast)
+        self.assertEqual(fast.count('m.read(m.operand<false, true>'), 2)
+        self.assertIn('data6, 0, 8, 0)', fast)
+        self.assertIn('data6, 8, 8, 0)', fast)
+        self.assertEqual(retry.count('m.read('), 2)
+        self.assertNotIn('m.operand<', retry)
+        combined = render(offsets={}, state_transfer=True, data_offsets=True, frame_offsets=True)
+        self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16)', combined)
+        self.assertIn('regs[6] = m.r[6];', combined)
+        self.assertNotIn('std::memcpy(regs,', combined)
+        blocks[BASE][1][1].append('m.r[6] = 0;')
+        with self.assertRaisesRegex(ValueError, 'noncanonical graph data helper'):
+            render(offsets={}, data_offsets=True)
+
+    def test_data_base_lifetime(self):
+        def plan(raw):
+            blocks, _ = inventory([(0, raw)])
+            seq = blocks[BASE]
+            self.assertEqual(len(seq), 3)
+            return graph_offsets.data_spans(seq, arm.fuse)
+
+        # The span includes the entire final operand and needs write access.
+        probes, slots = plan('488946f9 4889f2 8b5e0c')
+        self.assertEqual(probes, [('data6', 'm.proven_ram<1>(regs[6], -7LL, 23)')])
+        self.assertIn('data6, 19, 4, 1)', slots[2])
+        for raw in ('488b4608 4088d6 488b7610',      # partial SIL write
+                    '488b4608 c5fa2cf1 488b7610',    # helper writes ESI
+                    '488b38 41f7f1 488b7008',        # DIV implicitly writes RAX
+                    '488b4608 4889f2 488b441610',    # dynamic index
+                    '488b4608 4889f2 488b8690040000'):  # over 1 KiB
+            with self.subTest(raw=raw):
+                self.assertEqual(plan(raw), ([], {}))
+
+    def test_data_suffix_retry(self):
+        # XMM8 is pending when a partial write establishes the new base.
+        # Both stores must publish it on failure, including the retry.
+        blocks, spans = inventory([(0, 'c57b1007 4088d6 48894608 48895e10 eb0f'),
+                                   (32, 'c5791307 c3')])
+        graph, = choose(blocks, spans, [0, 32, None]*3)
+        graph = replace(graph, roots=(0,))
+        self.assertEqual(len(arm.fuse(blocks[BASE])), 1)  # Already fused.
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], offsets={},
+                                  data_offsets=True, flag_flow=True))
+        body = text.split('L0: {')[1].split('L1: {')[0]
+        self.assertEqual(body.count('m.record_entry('), 1)
+        self.assertEqual(body.count('loaded |= 1u << 8;'), 1)
+        self.assertEqual(body.count('regs[6] ='), 1)
+        self.assertLess(body.index('regs[6] ='), body.index('m.proven_ram<1>'))
+        fast, retry = body.split('R0:')
+        self.assertIn('m.data_offsets ? nullptr : m.affine_ram<1>', retry)
+        for variant in (fast, retry):
+            sites = [line for line in variant.splitlines() if 'm.write(' in line]
+            self.assertEqual(len(sites), 2)
+            self.assertTrue(all('m.publish_scalar(8, scalar);' in line for line in sites))
+
     def test_empty_fixed_page_plan(self):
         blocks, spans = inventory([(0, 'c3')])
         header = '\n'.join(arm.emit(blocks, spans, set(blocks)))
@@ -111,6 +194,32 @@ class GraphTest(unittest.TestCase):
             subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
             self.assertIn('uint64_t credit = m.left, visits = 0;', header.read_text())
 
+    def test_compiled_services(self):
+        # A pending XMM0 crosses two jumps and a direct CALL. The PLT
+        # loads its slot with a negative displacement and validates it.
+        blocks, spans = inventory([(0, 'c5fa1006 c5fa1107 eb00 eb00 e803000000 ffc0 c3 ff25 e6feffff')])
+        path = [0, 10, 12, 20]
+        graph, = choose(blocks, spans, (path + [None])*3)
+        call = 'm.try_service(0x100014ULL, 0xfff00ULL);'
+        args = blocks, spans, set()
+        opts = dict(graphs=[replace(graph, roots=(0,))], offsets={}, flag_flow=True, edge_accounting=True)
+        self.assertNotIn('m.try_service', '\n'.join(arm.emit(*args, **opts)))
+        text = '\n'.join(arm.emit(*args, **opts, compiled_services=True))
+        self.assertEqual(text.count(call), 2)  # Graph and ordinary fallback.
+        self.assertIn('return save(0x100014ULL, credit - 5, visits + 4, true);', text)
+        self.assertIn('m.publish_scalar(0, scalar); { save(target, credit - 6, visits + 4); ' + call, text)
+        self.assertIn('m.commit(target, budget - 1);\n    ' + call + '\n    return;', text)
+        regions = {BASE: [BASE+p for p in path]}
+        text = '\n'.join(arm.emit(*args, regions=regions, compiled_services=True))
+        self.assertIn('publish(target, 6, 4, 16, 0); ' + call + ' return;', text)
+
+    def test_compiled_services_exclusions(self):
+        # Indirect CALL, register and indexed JMP, noncanonical slot, RET.
+        for raw in ('ff1500000000', 'ffe0', 'ff24c5a0000000', 'ff2500000080', 'c3'):
+            blocks, spans = inventory([(0, raw)])
+            args = blocks, spans, set()
+            self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, compiled_services=True)))
+
     def test_calls(self):
         # CALL +8, INC / RET, INC / RET. Neither the continuation nor an
         # observed unrelated return is an authorized direct CALL edge.
@@ -156,6 +265,57 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(graph.nodes[0].kind, 'branch')
         self.assertEqual(graph.nodes[-1].kind, 'indirect')
         self.assertEqual(graph.nodes[-1].successors, ())
+
+    def test_transfer_live_and_recovery_masks(self):
+        # B overwrites EAX. A's result remains observable at B's guard.
+        # BL needs its old high bytes, ECX does not.
+        blocks, spans = inventory([(0, '89f8 eb00 89f0 88d3 89c1')])
+        graph, = choose(blocks, spans, [0, 4, None]*3)
+        bank = graph_state.Bank(replace(graph, roots=(0,)), blocks, {}, None)
+        self.assertEqual(bank.live[1], (1 << 6) | (1 << 2) | (1 << 3))
+        self.assertEqual(bank.live[0], bank.live[1] | (1 << 7))
+        self.assertEqual(bank.mask(0, 0), 0)
+        self.assertEqual(bank.mask(1, 0), 1)
+        self.assertEqual(bank.mask(1, 2), 9)
+        self.assertEqual(bank.mask(1, 3), 11)
+        self.assertEqual(bank.edge(0, 1, 'go'), 'go')
+        self.assertIn('regs[0] = m.r[0];', bank.edge(None, 1, 'go'))
+
+    def test_transfer_binding(self):
+        blocks, spans = inventory([(0, '8b0424 eb00 89c1')])
+        graph, = choose(blocks, spans, [0, 5, None]*3)
+
+        def stale(i, operand=None):
+            body, out, cc = arm.lower(i, operand)
+            if operand:
+                body.append('opaque(m);')
+            return body, out, cc
+
+        def guard(seq, resume):
+            guards, operands = arm.bind(seq, resume)
+            if guards:
+                guards[0] = 'window0', 'm.ram<false>(regs[15], 4)'
+            return guards, operands
+
+        for bind, lower in ((arm.bind, stale), (guard, arm.lower)):
+            with self.assertRaisesRegex(ValueError, 'changed graph register'):
+                list(native_graph_emit.emit(graph, blocks, bind, lower, arm.fuse, state_transfer=True))
+        with self.assertRaisesRegex(ValueError, 'requires graph offsets'):
+            list(arm.emit(blocks, spans, set(), graphs=[graph], state_transfer=True))
+
+    def test_transfer_vector_lanes(self):
+        blocks, spans = inventory([(0, 'c57a1006 eb00 c5f828c1 c57a1107 c5f251cb')])
+        graph, = choose(blocks, spans, [0, 6, None]*3)
+        graph = replace(graph, roots=(0,))
+        # A disjoint XMM copy can run while XMM8 is pending.
+        self.assertIsNone(graph_scalar.plan(graph, blocks, {}).reg)
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}, transfer=True).reg, 8)
+        copy, store, legacy = blocks[BASE+6]
+        lanes = graph_scalar.lanes
+        self.assertEqual(graph_state.effects(*copy), (lanes(1, 4), lanes(0)))
+        self.assertEqual(graph_state.effects(*store)[0], lanes(8, 1) | (1 << 7))
+        self.assertEqual(graph_state.effects(*legacy)[1], lanes(1, 1))
+        self.assertEqual(graph_state.effects(*blocks[BASE][0])[1], lanes(8))
 
     def test_lazy_branches(self):
         # Only fallthrough stays in the graph. The taken edge leaves
