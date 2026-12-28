@@ -185,12 +185,16 @@ def comparable(ctx, revision):
                 generated=(native["recipe"], native["mode"], native["graph"]))
 
 
+class Unmatched(ValueError):
+    """Valid series without a common measurement basis."""
+
+
 def check_match(left, right, before, after):
     a, b = comparable(left, before), comparable(right, after)
     if left["generated"]["mode"] != right["generated"]["mode"]:
-        raise ValueError("comparison unavailable: different native execution modes")
+        raise Unmatched("comparison unavailable: different native execution modes")
     if a != b or before == after:
-        raise ValueError("different conditions or identical revisions")
+        raise Unmatched("different conditions or identical revisions")
 
 
 def measure(binary, source, folder, lease, *, warmup, indexed=None):
@@ -273,13 +277,14 @@ def full_revision(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", value))
 
 
-def validate_series(series):
+def validate_series(series, slots="ab"):
     if not full_revision(series.get("revision")):
         raise ValueError("need full revision")
-    if ("summary" not in series or len(series["warmup"]) != 2 or
-            len(series["a"]) != len(series["b"])):
+    if (set(series.get("summary", {})) != set(slots) or len(series["warmup"]) != len(slots) or
+            set(series).intersection("ab") != set(slots) or
+            (slots == "ab" and len(series["a"]) != len(series["b"]))):
         raise ValueError("need completed series")
-    for i, key in enumerate("ab"):
+    for i, key in enumerate(slots):
         rows = series[key]
         if summary(rows) != series["summary"][key]:
             raise ValueError("inconsistent summary")
@@ -294,18 +299,18 @@ def validate_series(series):
                 raise ValueError("invalid archived sample")
 
 
-def compare(base, trial):
-    validate_series(base)
-    validate_series(trial)
+def compare(base, trial, slots="ab"):
+    validate_series(base, slots)
+    validate_series(trial, slots)
     check_match(base["context"], trial["context"], base["revision"], trial["revision"])
     changes = []
-    for key in ("a", "b"):
+    for key in slots:
         before, after = base[key], trial[key]
         if len(before) != len(after):
-            raise ValueError("different sample counts")
+            raise Unmatched("different sample counts")
         left, right = base["summary"][key], trial["summary"][key]
         if before[0]["command_words"] != after[0]["command_words"]:
-            raise ValueError("different first packet lengths")
+            raise Unmatched("different first packet lengths")
         changes.append(dict(slot=key, baseline=left, candidate=right,
                             delta_ms=right["median_ms"] - left["median_ms"]))
     return changes
@@ -316,7 +321,8 @@ def arguments(argv=None):
     parser.add_argument("build", type=Path)
     parser.add_argument("revision", help="full commit used to build ps5_live")
     parser.add_argument("a", type=Path)
-    parser.add_argument("b", type=Path)
+    parser.add_argument("b", type=Path, nargs="?")
+    parser.add_argument("--single", action="store_true", help="collect one input only")
     parser.add_argument("output", type=Path)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--wait", type=int, default=0, help="seconds to wait for an exclusive host lock")
@@ -325,6 +331,10 @@ def arguments(argv=None):
         parser.add_argument("--" + key[4:].lower().replace("_", "-"), type=indexed_executable, dest=key)
     parser.add_argument("--native-recipe", type=Path, help="private shared native generation recipe")
     args = parser.parse_args(argv)
+    if args.single != (args.b is None):
+        parser.error("use one input with --single or two inputs without it")
+    if args.single and args.baseline:
+        parser.error("compare single-input archives offline with session_report.py")
     paths = [getattr(args, key) for key in INDEXED]
     if any(paths) and not all(paths):
         parser.error("supply all three indexed compiler paths together")
@@ -337,12 +347,13 @@ def main():
     args, paths = arguments()
     build = args.build.resolve()
     binary = build / "ps5_live"
-    sources = [args.a.resolve(strict=True), args.b.resolve(strict=True)]
+    slots = "a" if args.single else "ab"
+    sources = [getattr(args, key).resolve(strict=True) for key in slots]
     with bench.host_lock(wait=args.wait) as lease:
         args.output.mkdir(mode=0o700)
         conditions = context(build, sources, paths, args.native_recipe)
         comparable(conditions, args.revision)
-        if conditions["inputs"][0] == conditions["inputs"][1]:
+        if len(set(conditions["inputs"])) != len(slots):
             raise ValueError("two different inputs required")
         if args.baseline:
             base = json.loads(args.baseline.read_bytes())
@@ -351,10 +362,10 @@ def main():
             if len(base["a"]) != args.runs:
                 raise ValueError("baseline conditions differ")
         result = dict(context=conditions, revision=args.revision, binary=bench.digest(binary),
-                      a=[], b=[], warmup=[])
+                      warmup=[], **{key: [] for key in slots})
         for n in range(args.runs + 1):
             for index, source in enumerate(sources):
-                key = "ab"[index]
+                key = slots[index]
                 folder = args.output / f"{key}-{n}"
                 try:
                     row = measure(binary, source, folder, lease, warmup=n == 0, indexed=conditions["indexed"])
@@ -367,11 +378,11 @@ def main():
                     raise SystemExit("invalid sample, see private progress.json")
         if conditions != context(build, sources, paths, args.native_recipe) or result["binary"] != bench.digest(binary):
             raise ValueError("inputs or build changed")
-        result["summary"] = {key: summary(result[key]) for key in "ab"}
+        result["summary"] = {key: summary(result[key]) for key in slots}
         if args.baseline:
             result["comparison"] = compare(base, result)
         else:
-            validate_series(result)
+            validate_series(result, slots)
         bench.save(args.output / "results.json", result)
         print(result.get("comparison", result["summary"]))
 
