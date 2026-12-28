@@ -481,6 +481,38 @@ A saved frame pointer can be overwritten through an alias. POP and memory loads 
 
 With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
 
+### Proving ordinary data ranges
+
+Add `--graph-data-offsets` to `--graph-trace` and `--graph-offsets` during
+generation. Use `PS5_EXPERIMENT_ARM_RUNTIME=1` with that program to activate
+the experiment. `PS5_EXPERIMENT_ARM_DATA_OFFSETS=0` overrides the preset.
+An ordinary header keeps the existing path. Neither option enables native
+execution on a caller that has disabled it.
+
+At the first eligible operand, the graph checks the smallest interval
+covering the selected accesses, up to 1 KiB, against one allocation.
+Two eight-byte loads at +8 and +16 need [8, 24). A store anywhere in the
+group requires a writable interval. The guest register stays unchanged
+by the translation. A signed displacement that wraps, a hole, a fenced
+page or a failed permission check takes the checked path. The prefix runs
+once. Each subsequent access executes in guest order, so an earlier
+store can commit before a later fault. Debug builds independently resolve
+the pointer through the mapping table.
+
+Proofs end at a base write, including partial and implicit writes, or at
+the end of a basic block. The graph can retain two checked writable
+ranges until it exits. A new span or eligible scalar move must check its
+live address and entire width again before reusing either range. A miss
+uses the existing epoch-checked window. Services, mapping changes, GPU
+fence publication and ownership transfers require leaving the graph.
+
+Run `cpu.native_graph` and `cpu.native_graph_plan` in a generated fixture
+build. The independent data reference disables non-stack fusion. Under
+the exclusive host benchmark lease, run `native_graph_test --benchmark-data`
+in Release without memory counters. This compares the original graph,
+one range and two ranges on repeated and alternating allocations. The
+median time per load includes loop and dispatch work.
+
 ### Native data validation counts
 
 For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.
@@ -495,6 +527,40 @@ sequence charges direct_hits direct_misses stack_hits stack_misses window_hits w
 * Fixed single-page reads check exactly four or eight bytes. Their translation hits equal `ordinary4 + ordinary8 - ordinary_fills`. Cross-page reads use windows. Failed reads count toward attempts.
 * `fills` counts actual data fill calls, including failures. `region_searches` counts the subset reaching the ordered mapping table after a region cache miss. Both exclude text, service and fallback work outside native data checks.
 * Compare `1000 * sum(region_searches) / sum(charges)` over frames with positive total native guest charges. Check charges against differences of cumulative `ARM_NATIVE` charges. Include zero-progress attempts. These nested counts measure validation frequency. They cannot establish a percentage of elapsed time or count every guest load and store.
+
+With the data experiment active, the memory diagnostic also emits
+
+```
+ARM_ACCESS sequence kind accesses validations refills denials bytes
+ARM_REBIND sequence hits misses
+ARM_CHECK_NS sequence validation_ns invalidation_ns
+```
+
+Kinds reflect the generated access path. Stack includes RSP and frame
+grants, fixed covers specialized constant reads, affine covers grouped
+data and rebindable scalar addresses, and arbitrary covers the remaining
+ordinary window accesses. Payload counts and bytes include successful
+accesses only. Validation counts include unsuccessful probes and checked
+retries. Refills count nested calls to the mapping lookup on a miss.
+A denied probe can be followed by successful individual accesses.
+`ARM_REBIND` includes only queries of the graph-local ranges.
+
+The two intervals in `ARM_CHECK_NS` use the host uptime clock. An outer
+native data query includes its nested rights, bounds, refill and fence
+checks once. Invalidation covers protection, GPU fence changes, rollback
+and removal after detachment. The intervals include timer overhead and
+possible preemption. They omit validation in other execution engines.
+Use a separate [owner CPU sample](../experiments/live/arm_pc_sample.md)
+on matching guest work. Neither diagnostic alone establishes an upper
+bound on all active guest threads. Keep both out of scored runs.
+
+`ARM_ARENA` reports a one-time snapshot at the first validated dispatch.
+The probe reserves an inaccessible extent beginning at guest offset zero
+or tries simultaneous bounded segments. It reports the mapped and
+reserved bytes, host page size, reservation time and resident bytes before
+and during reservation. It immediately releases its reservations. CPU,
+services and GPU continue to share the existing backing. A successful
+reservation establishes address space availability at that instant only.
 
 ### Fixed RIP-relative reads
 
