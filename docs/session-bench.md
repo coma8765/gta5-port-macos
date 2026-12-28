@@ -29,8 +29,17 @@ required. Reserve an idle window. The collector takes the exclusive benchmark lo
 itself, so wrapping it in the shared peer lease would block it. Use a new
 private output directory outside Git. The following commands are for the
 live owner after integration. Set `$TRIAL_COMMIT` to the full clean revision.
-Regenerate the native programs and rebuild first. Keep the generation recipe
-described below and use the exact indexed tools from the final session.
+Run the updated tools from their own checkout against the existing fresh
+candidate build. Keep the generation recipe described below and use the
+exact indexed tools from the final session.
+
+For a direct combined program, point `$TRIAL_BUILD` at the directory
+containing `CMakeCache.txt` and `ps5_live`. The collector reads the absolute
+`PS5_ARM_NATIVE_HEADER` path with empty `PS5_ARM_NATIVE_HEADERS` and no
+`native_registry.hpp`. Leave fixed pages and service resume as built. Their
+settings remain part of the comparison. The archive contains one header
+digest, one program identity and a null registry digest. A registry build
+remains valid with `--single`. Paired controls still require the registry.
 
 ```sh
 python3 -B tools/session_bench.py --wait 5400 \
@@ -112,7 +121,7 @@ digests and rechecks them before each run. Supplying the environment cannot
 establish that the pinned baseline implements indexed compilation. Startup
 stops before compiler use. Omit all three only for startup-only controls.
 
-Both modes of collection check the registry and every generated header
+Both modes of collection check every generated header and any registry
 against the checkout's owner graph version. Regenerate after changes to
 `arm_native.py`, `native_fp.py` or `native_graph_emit.py`, then rebuild.
 Both archives must record the same graph emitter digest and execution

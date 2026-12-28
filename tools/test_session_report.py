@@ -381,3 +381,81 @@ class SingleReportTest(unittest.TestCase):
         save(self.trial / "menu.json", self.right)
         with self.assertRaisesRegex(ValueError, "partial presentation"):
             report.single_report(self.trial)
+
+    def test_direct_header_collection_and_archive(self):
+        runner = report.startup
+        build = self.trial
+        tools = build / "tools"
+        tools.mkdir()
+        marker = "#define PS5_ARM_OWNER_GRAPHS 2\n"
+        (tools / "arm_native.py").write_text(marker)
+        (tools / "native_fp.py").write_text("fp::select_ss<{lhs}")
+        graph = tools / "native_graph_emit.py"
+        graph.write_text("ordinary(pc)")
+        header = build / "combined.hpp"
+        body = (marker + "#define PS5_ARM_DATA_OFFSETS 1\n"
+                "static constexpr uint8_t bytes_0[] = {1};\n"
+                "static constexpr Span spans[] = {\n  {1, bytes_0},\n};\n"
+                "static constexpr Entry entries[] = {\n  {1, b1},\n};\n")
+        header.write_text(body)
+        (build / "lib").mkdir()
+        for name in ("libFEXCore.a", "libunicorn.a"):
+            (build / "lib" / name).write_text("fixture")
+        recipe = build / "recipe"
+        recipe.write_text("fixture generation arguments")
+        (build / "CMakeCache.txt").write_text(
+            f"CMAKE_HOME_DIRECTORY:INTERNAL={build}\nCMAKE_BUILD_TYPE:STRING=Release\n"
+            f"CMAKE_CXX_COMPILER:FILEPATH=/compiler\nFEX_ROOT:PATH={build}\nUNICORN_ROOT:PATH={build}\n"
+            "PS5_CPU:BOOL=ON\nPS5_FEXCORE:BOOL=ON\nPS5_FEX_CHECKED_IR:BOOL=ON\n"
+            "PS5_ARM_FIXED_PAGES:BOOL=ON\nPS5_ARM_SERVICE_RESUME:BOOL=ON\n"
+            f"PS5_ARM_NATIVE_HEADER:FILEPATH={header}\nPS5_ARM_NATIVE_HEADERS:STRING=\n")
+        binary = build / "ps5_live"
+        binary.touch()
+
+        def collect():
+            with patch.object(runner.bench, "output", return_value="fixture"):
+                return runner.context(build, [recipe], recipe=recipe)
+
+        ctx = collect()
+        self.assertEqual(ctx["headers"], [runner.bench.digest(header)])
+        native = ctx["generated"]
+        self.assertIsNone(native["registry"])
+        self.assertEqual(native["recipe"], runner.bench.digest(recipe))
+        self.assertEqual(native["mode"], "owner-v2")
+        path = build / "results.json"
+        series = dict(report.load(path), context=ctx)
+        save(path, series)
+        self.assertEqual(report.single_report(build)["context"], ctx)
+        with self.assertRaisesRegex(ValueError, "single native"):
+            runner.comparable(ctx, series["revision"])
+        for key in ("PS5_ARM_FIXED_PAGES", "PS5_ARM_SERVICE_RESUME"):
+            other = dict(ctx, settings=dict(ctx["settings"], **{key: "OFF"}))
+            with self.assertRaises(runner.Unmatched):
+                runner.check_match(ctx, other, series["revision"], "f"*64, single=True)
+        for settings in (dict(PS5_ARM_NATIVE_HEADERS="second"), dict(PS5_ARM_NATIVE_HEADER=""),
+                         dict(PS5_ARM_NATIVE_HEADER="relative"), dict(PS5_ARM_NATIVE_HEADER="/a;/b")):
+            invalid = dict(ctx, settings=dict(ctx["settings"], **settings))
+            save(path, dict(series, context=invalid))
+            with self.assertRaises(ValueError):
+                report.single_report(build)
+        native["registry"] = "9"*64
+        save(path, series)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            report.single_report(build)
+        recipe.write_text("")
+        with self.assertRaisesRegex(ValueError, "regenerate"):
+            collect()
+        recipe.write_text("fixture")
+        header.write_text(body.replace("GRAPHS 2", "GRAPHS 1"))
+        binary.touch()
+        with self.assertRaisesRegex(ValueError, "graph mode"):
+            collect()
+        header.write_text(body)
+        binary.touch()
+        future = binary.stat().st_mtime + 10
+        os.utime(graph, (future, future))
+        with self.assertRaisesRegex(ValueError, "regenerate"):
+            collect()
+        (build / "native_registry.hpp").touch()
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            collect()

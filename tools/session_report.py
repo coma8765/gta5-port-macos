@@ -44,17 +44,15 @@ def archive(folder, slots="ab"):
             "expected Release with checked FEX")
     require(isinstance(ctx["inputs"], list) and len(ctx["inputs"]) == len(slots) and
             len(set(ctx["inputs"])) == len(slots) and isinstance(ctx["headers"], list) and
-            len(ctx["headers"]) == len(settings["PS5_ARM_NATIVE_HEADERS"].split(";")) and
             all(digest(item) for item in ctx["inputs"] + ctx["headers"]), "invalid workload identity")
-    require(all(settings["PS5_ARM_NATIVE_HEADERS"].split(";")) and
-            all(isinstance(v, str) for v in settings.values()), "invalid build settings")
+    require(all(isinstance(v, str) for v in settings.values()), "invalid build settings")
     indexed = ctx.get("indexed", {})
     require(isinstance(indexed, dict) and (not indexed or
             (set(indexed) == set(startup.INDEXED) and
              all(tool.keys() == {"path", "sha256"} and Path(tool["path"]).is_absolute() and
                  digest(tool["sha256"]) for tool in indexed.values()))), "invalid indexed tools")
     startup.validate_series(series, slots)
-    startup.comparable(ctx, series["revision"])
+    startup.comparable(ctx, series["revision"], single=slots == "a")
     for i, slot in enumerate(slots):
         for n, row in enumerate([series["warmup"][i], *series[slot]]):
             directory = folder / f"{slot}-{n}"
