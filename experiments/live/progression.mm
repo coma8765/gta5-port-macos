@@ -90,12 +90,14 @@ std::string progression_receipt(const Result& result, std::span<const uint8_t> b
         suffix << R"(,"initial_attachments":[)";
         for (size_t i = 0; i < result.draw_inputs->initial_attachments.size(); ++i) {
             const auto& backing = result.draw_inputs->initial_attachments[i];
+            std::vector<uint8_t> scratch;
+            const auto payload = backing.snapshot(scratch);
             const auto& surface = backing.surface;
             if (i) suffix << ',';
             suffix << R"({"address":)" << surface.address << R"(,"width":)" << surface.width
                    << R"(,"height":)" << surface.height << R"(,"format":)" << unsigned(surface.format)
-                   << R"(,"bytes":)" << backing.bytes.size() << R"(,"file":")" << attachment_filename(i)
-                   << R"(","sha256":")" << sha256(backing.bytes) << R"("})";
+                   << R"(,"bytes":)" << payload.size() << R"(,"file":")" << attachment_filename(i)
+                   << R"(","sha256":")" << sha256(payload) << R"("})";
         }
         suffix << ']';
     }
@@ -223,11 +225,14 @@ struct PublicationTrace {
 
 void write_effects(cpu::Engine& engine, const auto& resources, std::span<const RealtimeLabel> labels,
                    std::stop_token cancel, PublicationTrace* trace = nullptr,
-                   const cpu::GpuLease* direct = nullptr) {
+                   const cpu::GpuLease* direct = nullptr,
+                   std::shared_ptr<const cpu::GpuVersion> retained = {}) {
     // Deferred work may have waited on the renderer. Check the entire set
     // again on the engine owner before making the first guest write.
     for (const auto& resource : resources)
-        require(engine.gpu_writable(resource.address, resource.bytes.size()), "completion_resource_unwritable");
+        require(engine.gpu_writable(resource.address,
+                    retained && resource.address == retained->lease.address ? retained->lease.size : resource.bytes.size()),
+                "completion_resource_unwritable");
     for (const auto& label : labels)
         require(engine.gpu_writable(label.address, label.bytes), "completion_label_unwritable");
     require(!cancel.stop_requested(), "cancelled");
@@ -236,9 +241,12 @@ void write_effects(cpu::Engine& engine, const auto& resources, std::span<const R
         require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
     };
     for (const auto& resource : resources) {
+        if (retained && resource.address == retained->lease.address) continue;
         if (direct && resource.address == direct->address) cpu::commit_gpu(engine, *direct);
         else write(resource.address, resource.bytes);
     }
+    // Install the delayed writer before making any release observable.
+    if (retained) cpu::retain_gpu(engine, std::move(retained));
     if (trace) trace->copied = PublicationTrace::now();
     // Release labels publish the completed resource writes to the guest.
     for (const auto& label : labels) {
@@ -372,8 +380,10 @@ std::string record_live_submission(const Path& directory, const Result& result) 
     if (result.draw_inputs && receipt.starts_with(R"({"status":"matched")")) {
         for (size_t i = 0; i < result.draw_inputs->sampled_backings.size(); ++i)
             save_capture((frame / sampled_filename(i)).c_str(), result.draw_inputs->sampled_backings[i].resource.bytes);
-        for (size_t i = 0; i < result.draw_inputs->initial_attachments.size(); ++i)
-            save_capture((frame / attachment_filename(i)).c_str(), result.draw_inputs->initial_attachments[i].bytes);
+        for (size_t i = 0; i < result.draw_inputs->initial_attachments.size(); ++i) {
+            std::vector<uint8_t> scratch;
+            save_capture((frame / attachment_filename(i)).c_str(), result.draw_inputs->initial_attachments[i].snapshot(scratch));
+        }
     }
     const auto text = receipt + "\n";
     save(frame / "registration.json", text);
@@ -518,7 +528,15 @@ void validate_completion(const RealtimeCompletion& completed, const RealtimeSubm
         const auto entry = expected.resources.find(output.address);
         require(entry != expected.resources.end(), "realtime_completion_resource");
         const auto& effect = entry->second;
-        require(output.bytes.size() == effect.bytes && output.writer_offset == effect.offset &&
+        if (output.resident) {
+            const auto& version = *output.resident;
+            require(submission.resident_output && submission.resident_output->address == output.address &&
+                    output.bytes.empty() && effect.last_draw && effect.surface == version.surface &&
+                    version.sequence == capture.sequence && version.queue == capture.queue_id &&
+                    version.surface.address == output.address && version.surface.size == submission.resident_output->size,
+                    "invalid_resident_writer");
+        }
+        require(output.size() == effect.bytes && output.writer_offset == effect.offset &&
                 output.version == effect.version && output.last_draw == effect.last_draw,
                 "realtime_completion_writer");
         expected.resources.erase(entry);
@@ -699,6 +717,28 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         if (submission.direct_flip) defer = false;
     }
 
+    const auto* resident = std::getenv("PS5_UMA_RESIDENT");
+    const auto* watch = std::getenv("PS5_UMA_WATCH");
+    if (resident && std::string_view(resident) == "1" && !(watch && std::string_view(watch) == "1")) {
+        const auto prior = cpu::gpu_version(engine);
+        if (prior) defer = false;
+        for (const auto& [address, effect] : expected.resources) {
+            if (address == surface.address || !effect.last_draw || !effect.surface ||
+                effect.bytes > 8u * 1024 * 1024 ||
+                size_t(effect.surface->row_bytes()) * effect.surface->height != effect.bytes) continue;
+            if (prior && prior->texture && prior->texture->surface == *effect.surface &&
+                cpu::current_gpu(engine, prior->lease, true)) {
+                submission.resident_output = prior->lease;
+            } else {
+                if (prior) engine.finish_gpu_writes();
+                submission.resident_output = cpu::pin_gpu(engine, address, effect.bytes, true);
+            }
+            if (submission.resident_output) {
+                defer = false;
+                break;
+            }
+        }
+    }
     auto ticket = reserve_frame(s.completions, frame);
     std::vector<cpu::GpuWriteRange> ranges;
     if (defer) {
@@ -746,11 +786,28 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         require(!cancel.stop_requested(), "cancelled");
 
         const bool trace = uma::tracing();
+        std::shared_ptr<cpu::GpuVersion> retained;
+        for (const auto& resource : work.completion.resources) {
+            if (!resource.resident) continue;
+            const auto& lease = *submission.resident_output;
+            require(cpu::current_gpu(engine, lease, true), "stale_resident_output");
+            retained = std::make_shared<cpu::GpuVersion>();
+            retained->lease = lease;
+            retained->sequence = capture.sequence;
+            retained->texture = resource.resident;
+            retained->materialize = [texture = resource.resident, lease, trace] {
+                const auto start = trace ? PublicationTrace::now() : 0;
+                texture->materialize({lease.data(), lease.size});
+                if (trace)
+                    std::fprintf(stderr, "uma_materialize\t%u\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\n",
+                                 texture->sequence, lease.address, lease.size, PublicationTrace::now() - start);
+            };
+        }
         PublicationTrace times;
         const auto writes_start = Clock::now();
         s.completions.publish(ticket, [&] {
             write_effects(engine, work.completion.resources, work.completion.labels, cancel,
-                          trace ? &times : nullptr, direct);
+                          trace ? &times : nullptr, direct, std::move(retained));
             if (transaction) ::ps5::live::commit_flip(*transaction);
         });
         s.last_sequence = capture.sequence;
@@ -781,7 +838,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
             }();
             std::vector<cpu::GpuWriteRange> outputs;
             for (const auto& resource : work.completion.resources) {
-                const auto size = resource.bytes.size();
+                const auto size = resource.size();
                 bytes += size;
                 uint64_t generation = 0, base = 0;
                 for (const auto& m : submission.result.draw_inputs->output_mappings) {

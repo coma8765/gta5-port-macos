@@ -10,6 +10,7 @@
 #include "services/video_buffers.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/tiled.hpp"
+#include "gpu/resident_texture.hpp"
 #include "ps5/loader.hpp"
 
 #include <array>
@@ -88,6 +89,14 @@ struct LinearSampledBacking {
 struct TiledAttachmentBacking {
     gpu::TiledSurface surface;
     std::vector<uint8_t> bytes;
+    std::shared_ptr<const gpu::ResidentTexture> resident{};
+
+    std::span<const uint8_t> snapshot(std::vector<uint8_t>& scratch) const {
+        if (!resident) return bytes;
+        scratch.resize(surface.size);
+        resident->materialize(scratch);
+        return scratch;
+    }
 };
 
 struct DrawInputRecording {

@@ -31,6 +31,7 @@ struct RealtimeSubmission {
     // immutable deferred snapshot, never a guest memory span.
     std::shared_ptr<const Result> snapshot{};
     std::optional<cpu::GpuLease> direct_flip{};
+    std::optional<cpu::GpuLease> resident_output{};
 };
 
 struct RealtimeResource {
@@ -38,6 +39,8 @@ struct RealtimeResource {
     std::span<const uint8_t> bytes; // Guest layout, including tiled padding.
     std::size_t writer_offset, version;
     bool last_draw;
+    std::shared_ptr<const gpu::ResidentTexture> resident{};
+    size_t size() const { return resident ? resident->surface.size : bytes.size(); }
 };
 
 struct RealtimeLabel {

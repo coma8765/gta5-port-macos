@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpu/arm_capture_refresh.hpp"
+#include "cpu/gpu_lease.hpp"
 #include "gpu/metal/replay_writes.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #include "runtime/bounded.hpp"
@@ -71,6 +72,13 @@ inline std::vector<TiledAttachmentBacking> capture_tiled_attachment_loads(
     std::vector<TiledAttachmentBacking> backings;
     backings.reserve(requested.size());
     for (const auto& surface : requested) {
+        // A texture version is immutable. Mismatches force an owner read.
+        if (auto v = cpu::gpu_version(engine); v && v->texture && v->texture->surface == surface &&
+            v->texture->queue == capture.queue_id && v->sequence < capture.sequence &&
+            cpu::current_gpu(engine, v->lease, false)) {
+            backings.push_back({surface, {}, v->texture});
+            continue;
+        }
         auto& backing = backings.emplace_back(TiledAttachmentBacking{surface, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(surface.size))});
         if (engine.memory().read(surface.address, backing.bytes) != cpu::CopyResult::ok)
             throw Error{"unreadable_initial_attachment", 0, surface.address, surface.size, "resource"};

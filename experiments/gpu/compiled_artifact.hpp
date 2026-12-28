@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/compiled_draw.hpp"
+#include "gpu/resident_texture.hpp"
 #include "gpu/metal/ordered_frame.hpp"
 
 #include <functional>
@@ -84,6 +85,7 @@ struct OrderedReplayBacking {
 struct OrderedReplayAttachment {
     TiledSurface surface;
     std::span<const uint8_t> bytes;
+    std::shared_ptr<const ResidentTexture> resident{};
 };
 
 using FragmentObserver = std::function<void(Word, size_t, size_t, std::span<const uint8_t>)>;
@@ -99,6 +101,7 @@ struct OrderedReplayInput {
     bool display{};
     const FragmentObserver* observe_fragment{}; // borrowed during synchronous encoding
     HostTiming* host_timing{}; // borrowed for the same call
+    const cpu::GpuLease* resident_output{};
     const cpu::GpuLease* direct_flip{}; // exclusive, fenced output candidate
 };
 
@@ -106,6 +109,7 @@ struct OrderedReplayResource {
     Address address;
     std::span<const uint8_t> bytes;
     SurfaceState writer;
+    std::shared_ptr<const ResidentTexture> resident{};
 };
 
 struct OrderedReplayLabel {

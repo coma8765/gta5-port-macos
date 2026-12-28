@@ -332,7 +332,7 @@ public:
             backings.push_back({backing.descriptor, backing.resource.bytes});
         std::vector<gpu::OrderedReplayAttachment> initial;
         for (const auto& backing : input.result.draw_inputs->initial_attachments)
-            initial.push_back({backing.surface, backing.bytes});
+            initial.push_back({backing.surface, backing.bytes, backing.resident});
         std::optional<gpu::RealtimeShaderCache::Frame> shader_frame;
         if (!preparing) shader_frame.emplace(shaders, input.capture);
         std::vector<gpu::OrderedReplayArtifact> fresh;
@@ -342,6 +342,7 @@ public:
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
              initial, async_gpu, input.admitted, direct_display,
              observer && menu_trace->detail(input.capture.sequence) ? &observer : nullptr, spans.get(),
+             input.resident_output ? &*input.resident_output : nullptr,
              input.direct_flip ? &*input.direct_flip : nullptr},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 if (preparing) {
@@ -376,7 +377,7 @@ public:
         result.resources.reserve(frame.resources.size());
         for (const auto& resource : frame.resources)
             result.resources.push_back({resource.address, resource.bytes, resource.writer.offset,
-                                        resource.writer.version, resource.writer.writer == gpu::SurfaceWriter::draw});
+                                        resource.writer.version, resource.writer.writer == gpu::SurfaceWriter::draw, resource.resident});
         result.labels.reserve(frame.labels.size());
         for (const auto& label : frame.labels)
             result.labels.push_back({label.address, label.offset, label.bytes, label.value});

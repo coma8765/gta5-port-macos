@@ -24,6 +24,68 @@ void reject(auto op) {
     throw std::runtime_error("invalid unmap accepted");
 }
 
+void retained_versions() {
+    auto cpu = fexcore();
+    cpu->map(base, gpu, 6);
+    cpu->protect_data(base, gpu, 6);
+    cpu->map(code, page, 5);
+    cpu->write(code, std::array<uint8_t, 3>{0x8b, 0x07, 0xcc}); // mov eax,[rdi]
+    const auto at = base + page - 2;
+    const auto first = pin_gpu(*cpu, at, 4, true).value();
+    const auto second = pin_gpu(*cpu, at + 2, 4, true).value();
+    unsigned conversions = 0;
+    auto version = [&](const GpuLease& lease, uint32_t sequence) {
+        return std::make_shared<GpuVersion>(GpuVersion{lease, sequence, {}, [&, lease, sequence] {
+            ++conversions;
+            std::fill_n(lease.data(), lease.size, uint8_t(sequence));
+        }});
+    };
+    bool finished = false;
+    check(cpu->defer_gpu_writes(std::array{GpuWriteRange{at, 1}}, [&] { finished = true; }),
+          "missing ordinary submission");
+    finish_submission(*cpu);
+    check(finished, "submission barrier skipped ordinary work");
+    auto old = version(first, 1);
+    std::weak_ptr<const GpuVersion> lifetime = old;
+    retain_gpu(*cpu, old);
+    old.reset();
+    finish_submission(*cpu);
+    Word bytes{};
+    cpu->read(at + first.size, bytes);
+    check(!lifetime.expired() && !conversions, "disjoint read converted output");
+    retain_gpu(*cpu, version(first, 2));
+    reject([&] { retain_gpu(*cpu, version(first, 1)); });
+    check(lifetime.expired() && gpu_version(*cpu) && gpu_version(*cpu)->sequence == 2 && !conversions,
+          "replacement failed to inherit fence");
+    const auto id = cpu->create({.rip=code, .rdi=at});
+    const auto result = cpu->run(id, 32, std::chrono::steady_clock::now() + 3s);
+    check(result.reason == Reason::service && result.state.rax == 0x02020202 &&
+          conversions == 1 && !gpu_version(*cpu), "first guest load observed old bytes");
+
+    retain_gpu(*cpu, version(first, 3));
+    retain_gpu(*cpu, version(second, 4));
+    check(conversions == 2 && gpu_version(*cpu) && gpu_version(*cpu)->sequence == 4, "overlap eviction");
+    cpu->write(at + 3, std::array<uint8_t, 1>{9});
+    cpu->read(at - 1, bytes);
+    check(conversions == 3 && !gpu_version(*cpu) && bytes == Word{0,3,3,4,9,4,4,0},
+          "partial store lost untouched bytes");
+    retain_gpu(*cpu, version(first, 5));
+    cpu->finish_gpu_writes();
+    cpu->finish_gpu_writes();
+    check(conversions == 4 && !gpu_version(*cpu), "duplicate final conversion");
+    retain_gpu(*cpu, version(first, 6));
+    cpu->unmap_data(base, gpu);
+    check(conversions == 5 && !gpu_version(*cpu), "detach before conversion");
+    cpu->map(base, gpu, 6);
+    cpu->protect_data(base, gpu, 6);
+    reject([&] { retain_gpu(*cpu, version(first, 7)); });
+    auto bad = version(pin_gpu(*cpu, at, 4, true).value(), 8);
+    bad->materialize = [] { throw std::invalid_argument("conversion failed"); };
+    retain_gpu(*cpu, bad);
+    reject([&] { cpu->read(at, bytes); });
+    reject([&] { cpu->read(base, bytes); });
+}
+
 void gpu_leases() {
     auto cpu = fexcore();
     cpu->map(base, gpu, 6);
@@ -386,6 +448,7 @@ void guest(Engine& cpu) {
 }
 
 int main() try {
+    retained_versions();
     gpu_leases();
     watched_pages();
     shared_registration();
