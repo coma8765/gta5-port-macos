@@ -70,7 +70,7 @@ void mixed_copy_test() {
         engine->read(address,b);
         return b.front();
     };
-    auto run = [&](bool fail_draw) {
+    auto run = [&](bool fail_draw, size_t budget = 8u << 20) {
         auto capture = input;
         check(scoped_queue_work(capture,false) == ScopedQueueWork::indexed);
         const auto [draw,copy] = scoped_feedback_offsets(capture);
@@ -83,6 +83,7 @@ void mixed_copy_test() {
         auto work = capture_indexed_work(capture,plan.dispatches,[&](auto pair) {
             return shaders.verified_program(engine->memory(),pair,owned);
         });
+        work.budget = budget;
         ScopedWriteSet journal(*engine,mappings,capture,desc);
         // Observe the draw boundary without issuing GPU work. Both planes
         // must be forwarded together while guest storage is still untouched.
@@ -120,6 +121,24 @@ void mixed_copy_test() {
         }
         check(false);
     };
+    // Use the real folded dispatch offset. Neither a budget failure nor
+    // a split color plane may publish a label or leak an operand address.
+    auto allocation_error = [&](size_t budget, std::string_view reason, std::string_view plane, size_t bytes) {
+        try { run(false,budget); check(false); }
+        catch (const gpu::Error& e) {
+            check(e.reason == reason && e.stage == plane && e.offset == 19 && !e.address && e.bytes == bytes);
+            check(read(target) == 0x99 && read(out_keys) == 0 && read(label) == 0);
+        }
+    };
+    allocation_error(4*tile, "scoped_copy_batch_budget", "dcc_target_planes", 4*tile+1024);
+    args[11] = (base + 0xe0000) >> 8;
+    write(constants,args);
+    allocation_error(8u << 20, "scoped_copy_unmapped_range", "dcc_target_color", 4*tile);
+    engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(uint64_t(base+0x100000)));
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=2*tile,.rdx=0x32,.rcx=0x10,.r8=0x200000},all,all));
+    allocation_error(8u << 20, "scoped_copy_split_mapping", "dcc_target_color", 4*tile);
+    args[11] = target >> 8;
+    write(constants,args);
     reject("draw_aborted",true);
     engine->write(in_keys,std::array<uint8_t,1>{0});
     reject("unsupported_scoped_copy_dcc_keys");

@@ -37,25 +37,46 @@ inline void apply_image_copy(const ScopedImageCopy& op, std::span<const uint8_t>
                         source.data() + op.source.offset(op.sx+x, op.sy+y), op.source.pixel_bytes);
 }
 
+// Diagnose disjoint backing separately from a hole without granting
+// split access. Only report the dispatch word and size, never a guest VA.
+inline void require_copy_mapping(const services::ScopedMap& mappings, gpu::BufferRange range,
+                                 size_t offset, const char* stage) {
+    if (mappings.owns_virtual(range.address, range.bytes)) return;
+    const bool covered = mappings.covers_virtual(range.address, range.bytes);
+    throw gpu::Error{covered ? "scoped_copy_split_mapping" : "scoped_copy_unmapped_range",
+                     offset, 0, range.bytes, stage};
+}
+
+inline void check_copy_allocation(const ScopedImageCopy& op, const services::ScopedMap& mappings,
+                                  size_t offset, size_t budget) {
+    if (op.source.slice_pitch > (4u << 20))
+        throw gpu::Error{"scoped_copy_plane_limit", offset, 0, op.source.slice_pitch, "source_slice"};
+    if (op.target.slice_pitch > (4u << 20))
+        throw gpu::Error{"scoped_copy_plane_limit", offset, 0, op.target.slice_pitch, "target_slice"};
+    if (op.target.slice_pitch > budget)
+        throw gpu::Error{"scoped_copy_batch_budget", offset, 0, op.target.slice_pitch, "target_slice"};
+    require_copy_mapping(mappings, {op.target.address, op.target.footprint}, offset, "target_view");
+}
+
 // Both output planes share the existing rollback and stale-memory checks.
 // A failure during staging leaves all guest bytes unpublished.
 inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& mappings,
-                           const ScopedDccCopy& op, size_t& budget) {
+                           const ScopedDccCopy& op, size_t& budget, size_t offset) {
     const auto bytes = op.target.color.bytes + op.target.keys.bytes;
-    if (bytes > budget) throw std::runtime_error("invalid_scoped_copy_allocation");
+    if (bytes > budget)
+        throw gpu::Error{"scoped_copy_batch_budget", offset, 0, bytes, "dcc_target_planes"};
     budget -= bytes;
-    auto read = [&](gpu::BufferRange r, bool output) {
-        if (!mappings.owns_virtual(r.address,r.bytes))
-            throw std::runtime_error("invalid_scoped_copy_allocation");
+    auto read = [&](gpu::BufferRange r, bool output, const char* stage) {
+        require_copy_mapping(mappings, r, offset, stage);
         std::vector<uint8_t> data(r.bytes);
         if (output) journal.read_wave_range(r.address, data, true);
         else journal.read_ordered_image(r.address, data);
         return data;
     };
-    const auto source = read(op.source.color, false);
-    const auto keys = read(op.source.keys, false);
-    auto target = read(op.target.color, true);
-    auto metadata = read(op.target.keys, true);
+    const auto source = read(op.source.color, false, "dcc_source_color");
+    const auto keys = read(op.source.keys, false, "dcc_source_keys");
+    auto target = read(op.target.color, true, "dcc_target_color");
+    auto metadata = read(op.target.keys, true, "dcc_target_keys");
     apply_dcc_copy(op, source, keys, target, metadata);
     journal.stage_dense_image(op.target.color.address, target);
     journal.stage_wave_image(op.target.keys.address, metadata);
@@ -69,13 +90,11 @@ inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& map
     std::memcpy(c.data(), gpu::resource_range(shader.constants, sizeof(c), memory).data(), sizeof(c));
     std::memcpy(dst.data(), gpu::resource_range(shader.destination, sizeof(dst), memory).data(), sizeof(dst));
     if ((shader.source[6] | dst[6]) & (1u << 21)) {
-        stage_dcc_copy(journal, mappings, plan_dcc_copy(shader, c, dst), budget);
+        stage_dcc_copy(journal, mappings, plan_dcc_copy(shader, c, dst), budget, shader.dispatch_offset);
         return;
     }
     const auto op = plan_image_copy(shader, c, dst);
-    if (op.source.slice_pitch > (4u << 20) || op.target.slice_pitch > (4u << 20) ||
-        op.target.slice_pitch > budget || !mappings.owns_virtual(op.target.address, op.target.footprint))
-        throw std::runtime_error("invalid_scoped_copy_allocation");
+    check_copy_allocation(op, mappings, shader.dispatch_offset, budget);
     budget -= op.target.slice_pitch;
     const auto out = op.target.address + op.layer * op.target.slice_pitch;
     std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);

@@ -1,4 +1,5 @@
 #include "scoped_image_copy.hpp"
+#include "scoped_validation.hpp"
 #include "scoped_copy_program_test.hpp"
 #include "scoped_dcc_copy_test.hpp"
 
@@ -59,6 +60,25 @@ void verify_2d_copy() {
     const auto op = plan_image_copy(shader, c, target);
     check(op.layer == 0 && op.target.slice_pitch == 4 * 65536 &&
           op.target.width == 260 && op.target.height == 129);
+    ps5::services::ScopedMap unmapped;
+    auto failure = [&](ScopedImageCopy copy, size_t budget, std::string_view reason,
+                       std::string_view stage, size_t bytes) {
+        try { check_copy_allocation(copy, unmapped, 42, budget); check(false); }
+        catch (const ps5::gpu::Error& e) {
+            check(reason == e.reason && stage == e.stage && !e.address && e.offset == 42 && e.bytes == bytes);
+            std::ostringstream out;
+            ScopedValidation{}.report(out, e.reason, 1, 2, &e);
+            check(out.str().find(R"("gpu":{"offset":42,"address":0,"bytes":)" +
+                                 std::to_string(bytes) + R"(,"stage":")" + e.stage + R"("})") != std::string::npos);
+        }
+    };
+    failure(op, 0, "scoped_copy_batch_budget", "target_slice", op.target.slice_pitch);
+    failure(op, op.target.slice_pitch, "scoped_copy_unmapped_range", "target_view", op.target.footprint);
+    auto oversized = op;
+    oversized.target.slice_pitch = 65*65536;
+    failure(oversized, 0, "scoped_copy_plane_limit", "target_slice", 65*65536);
+    oversized.source.slice_pitch = 66*65536;
+    failure(oversized, 0, "scoped_copy_plane_limit", "source_slice", 66*65536);
     std::vector<uint8_t> source(op.source.slice_pitch), output(op.target.slice_pitch, 0xff);
     source[op.source.offset(943,943) + 1] = 0xab;
     apply_image_copy(op, source, output);

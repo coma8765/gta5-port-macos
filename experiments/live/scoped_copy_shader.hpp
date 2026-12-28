@@ -14,7 +14,7 @@ struct ScopedCopyShader {
     bool array{};
     std::array<uint32_t,3> grid{};
     uint64_t entry{};
-    size_t code_bytes{};
+    size_t code_bytes{}, dispatch_offset{};
 };
 
 inline uint32_t validate_image_copy_dispatch(const ScopedCopyShader& shader,
@@ -38,6 +38,7 @@ inline ScopedCopyShader bind_scoped_copy(const gpu::SubmissionCapture& capture,
     require(state.threads == copy_local_threads && state.resource2 == copy_resource2 &&
             state.present[12] && state.present[13] && pair[3] <= 255);
     ScopedCopyShader result;
+    result.dispatch_offset = state.offset;
     result.entry = (uint64_t(pair[3]) << 40) | (uint64_t(pair[1]) << 8);
     const auto code = std::ranges::find(capture.resources, result.entry, &gpu::Resource::address);
     require(result.entry && code != capture.resources.end());

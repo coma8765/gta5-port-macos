@@ -31,7 +31,8 @@ inline ScopedDccCopy plan_dcc_copy(const ScopedCopyShader& shader,
     for (size_t level = 128; level < side; level *= 2) offset += level*level*4;
     const size_t mip = size_t(side)*side*4, slice = offset + mip;
     if (slice > (4u << 20)/out.layers)
-        throw std::runtime_error("invalid_scoped_copy_allocation");
+        throw gpu::Error{"scoped_copy_plane_limit", shader.dispatch_offset, 0,
+                         slice * out.layers, "dcc_target_color"};
     const unsigned max_mip = std::bit_width(side)-1;
     auto planes = [&](const auto& d, uint32_t layers) {
         const uint64_t color = (uint64_t(d[0]) << 8) | (uint64_t(d[1] & 255) << 40);

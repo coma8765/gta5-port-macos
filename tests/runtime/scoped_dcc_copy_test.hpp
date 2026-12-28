@@ -111,7 +111,12 @@ void verify_dcc_copy(auto check, auto reject) {
         }
     }
     dst[4] = 2; // Three complete 512x512 chains exceed 4 MiB.
-    reject(plan);
+    shader.dispatch_offset = 77;
+    try { (void)plan(); check(false); }
+    catch (const ps5::gpu::Error& e) {
+        check(std::string_view(e.reason) == "scoped_copy_plane_limit" && !e.address &&
+              e.offset == 77 && e.bytes == 3*22*65536 && std::string_view(e.stage) == "dcc_target_color");
+    }
     dst[4] = 1;
     const auto keys = plan().target.keys;
     shader.destination = keys.address + keys.bytes - 4;
