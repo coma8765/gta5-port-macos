@@ -16,6 +16,7 @@ vertex float4 vs(Input in [[stage_in]], uint id [[vertex_id]], uint instance [[i
     bool valid = id >= 2 && id <= 4 && instance == 1 && in.offset.x == 1;
     return float4(in.xy.xy,valid ? 0.0f : 2.0f,1);
 }
+fragment float4 solid() { return float4(1,0,0,1); }
 fragment float4 ps(constant uint *push [[buffer(0)]], device const float4 *colors [[buffer(1)]],
                    constant uint *sizes [[buffer(25)]], texture2d<float> image [[texture(3)]],
                    sampler s [[sampler(2)]]) {
@@ -212,12 +213,64 @@ void check_resources() {
     reject("invalid_indexed_bgra",resolve);
 }
 
+void check_retained_bounds(id<MTLCommandQueue> queue, id<MTLLibrary> library, NSDictionary* vs) {
+    // Share one tiny instanced stream and a resource-free fragment. Each
+    // packet writes a distinct pixel, including both sides of the window.
+    Fixture f;
+    f.draw.fragment = {.stage=CompiledStage::fragment,.guest_entry=0x5000,.runtime_abi=14};
+    auto ps = @{@"entry_point":@"solid",@"resources":@[],@"push_constant":NSNull.null,
+        @"buffer_size_table_index":NSNull.null,
+        @"outputs":@[@{@"location":@0,@"scalar":@"float",@"width":@32,@"components":@4}]};
+    IndexedBatchItem item{[library newFunctionWithName:@"vs"],[library newFunctionWithName:@"solid"],
+                          nil,ps,15,15,4,0,{0,0,64,5,0,0,1,1}};
+    const IndexedAttachment target{IndexedAttachmentFormat::bgra8_linear,{0x30000,1280},{},64,5,256};
+    std::vector<uint8_t> seed(target.color.bytes);
+    for (size_t i=0; i<seed.size(); ++i) seed[i] = uint8_t(17*i+9);
+    const auto original = seed;
+    std::vector<CompiledDraw> modules(257,f.draw);
+    std::vector<RetainedIndexedDraw> batch;
+    for (Word i=0; i<modules.size(); ++i) {
+        f.bindings.draw = modules[i].packet_word_offset = 5+5*i;
+        item.raster.left = i%64;
+        item.raster.top = i/64;
+        batch.push_back({target,item,vs,indexed_binding_inputs(f,modules[i])});
+    }
+    for (size_t count : {256,257}) {
+        const auto actual = replay_retained_indexed_batch(queue,seed,std::span(batch).first(count));
+        auto expected = original;
+        for (size_t i=0; i<count; ++i) {
+            const Word red = 0xffff0000;
+            std::memcpy(expected.data()+4*i,&red,4);
+        }
+        if (actual != expected || seed != original)
+            throw std::runtime_error("lost retained draw or changed untouched pixel");
+    }
+    // The first 256 draws have already been encoded by the time the
+    // final binding fails. No partial result can replace the caller's bytes.
+    auto run = [&] { return replay_retained_indexed_batch(queue,seed,batch); };
+    batch.back().inputs.read = {};
+    reject("invalid_indexed_read",run);
+    if (seed != original) throw std::runtime_error("late failure modified input");
+
+    // No uploads for over-budget work. Each draw fits the expanded index
+    // limit alone, but the last one exhausts the submission budget.
+    batch.front().inputs.read = {};
+    batch.back().inputs.packet.instances = generic_vertex_budget/3;
+    reject("indexed_batch_vertex_limit",run);
+    // Repeated entries are intentional. The count guard must run before
+    // any per-draw validation, resource access or command submission.
+    const auto repeated = batch.front();
+    batch.resize(4097,repeated);
+    reject("indexed_batch_draw_limit",run);
+}
+
 void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     Fixture f;
     auto vs = @{@"entry_point":@"vs",@"inputs":@[
         @{@"location":@2,@"scalar":@"float",@"width":@32,@"components":@4},
         @{@"location":@3,@"scalar":@"float",@"width":@32,@"components":@4}],
         @"resources":@[],@"push_constant":NSNull.null,@"buffer_size_table_index":NSNull.null};
+    check_retained_bounds(queue,library,vs);
     auto resources = [](NSNumber* buffers, NSNumber* texture, NSNumber* sampler) {
         return @[
           @{@"set":@0,@"binding":@65,@"count":buffers,@"metal_index":@1,@"type":@"storage_buffer",@"needs_byte_size":@YES},

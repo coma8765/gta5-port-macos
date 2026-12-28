@@ -3053,12 +3053,21 @@ std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue> queue, const
 std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue> queue,
         std::span<const uint8_t> initial, std::span<const RetainedIndexedDraw> draws) {
     if (draws.empty()) fail("empty_indexed_batch");
+    // Match plan_scoped_indexed across all binding windows. Retiring a
+    // command group releases its resources, not the submission budget.
+    constexpr size_t max_draws = 4096;
+    if (draws.size() > max_draws) fail("indexed_batch_draw_limit");
+    size_t indices_left = generic_vertex_budget;
     const auto& target = draws.front().target;
     const auto& first = draws.front().inputs.draw;
     auto same = [](BufferRange a, BufferRange b) { return a.address == b.address && a.bytes == b.bytes; };
     for (size_t i = 0; i < draws.size(); ++i) {
         const auto& t = draws[i].target;
         const auto& d = draws[i].inputs.draw;
+        const auto& p = draws[i].inputs.packet;
+        if (!p.count || !p.instances || p.count > indices_left/p.instances)
+            fail("indexed_batch_vertex_limit");
+        indices_left -= size_t(p.count)*p.instances;
         if (!same(target.color,t.color) || !same(target.keys,t.keys) || t.format != target.format ||
             t.width != target.width || t.height != target.height || t.row_bytes != target.row_bytes)
             fail("indexed_attachment_change");

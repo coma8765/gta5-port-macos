@@ -56,6 +56,7 @@ using Role = CompiledBindingRole;
 
 class Resolver {
     const IndexedBindingInputs& in;
+    IndexedInstanceBounds bounds;
     size_t budget = 16u << 20;
     void require(bool ok, const char* reason) const {
         if (!ok) throw Error{reason,in.draw.packet_word_offset,0,0,"resource"};
@@ -114,13 +115,21 @@ class Resolver {
             const Word attr = fetch<Word>(attrs+location*4);
             const auto raw = fetch<std::array<Word,4>>(table+(attr&31)*16);
             const auto [d,address,components,bytes,stride,instance,first,last] =
-                decode_indexed_vertex_fetch(attr,raw,minimum,maximum,p.instances,in.draw.packet_word_offset);
+                decode_indexed_vertex_fetch(attr,raw,minimum,maximum,p.instances,in.draw.packet_word_offset,bounds);
             require(it->components == 4 && it->format_components && it->format_components <= components &&
                     it->fetch_index == instance && std::ranges::equal(d,it->guest_descriptor),
                     "indexed_attribute_mismatch");
             const auto prefix = Address(first)*stride;
-            out.streams.push_back({location,(d[3]>>12)&127,stride,instance,prefix,
-                read(address+prefix,Address(last-first)*stride+bytes,prefix)});
+            // AnyPS5 7251c7a8 Draw.cpp fetchValid and CopyZeroPaddedDrawInput.
+            // Charge the entire binding before any read. Only descriptor
+            // exhaustion can produce padding, never a failed guest read.
+            const Address size = Address(last-first)*stride+bytes;
+            const Address valid = std::min(size,Address(d[2]-first)*stride);
+            require(prefix <= budget && size <= budget-prefix,"invalid_indexed_read");
+            auto data = read(address+prefix,valid,prefix);
+            budget -= size-valid;
+            data.resize(size,0);
+            out.streams.push_back({location,(d[3]>>12)&127,stride,instance,prefix,std::move(data)});
         }
     }
 
@@ -239,7 +248,8 @@ class Resolver {
         }
     }
 public:
-    explicit Resolver(const IndexedBindingInputs& inputs) : in(inputs) {}
+    explicit Resolver(const IndexedBindingInputs& inputs,
+            IndexedInstanceBounds policy = IndexedInstanceBounds::strict) : in(inputs), bounds(policy) {}
     IndexedResources resolve() {
         IndexedResources out;
         streams(out);
