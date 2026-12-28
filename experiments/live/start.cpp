@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "cpu/cold_trace.hpp"
+#endif
 #include "provider_catalog.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/selected_executable.hpp"
@@ -157,6 +160,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     uint64_t remaining_bytes = module_read_budget;
     auto main_file = read_planned_module(tree, result.module, remaining_bytes);
     require(main_file.has_value(), "missing_entry");
+#ifdef PS5_ARM_OUTER_CLOCK
+    if (auto now = cpu::cold::trace_now()) cpu::cold::trace_interval("image", now, now);
+#endif
     const auto& file = *main_file;
     verify_selected_executable(file, prep.selected);
     auto reader = [&](std::string_view name) -> std::optional<content::Bytes> {

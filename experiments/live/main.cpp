@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "cold_report.hpp"
+#endif
 #include "live.hpp"
 #include "window.hpp"
 #include "window_audio.hpp"
@@ -420,6 +423,9 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using namespace std::literals;
     using ps5::runtime::LiveMode;
     namespace profile = ps5::runtime::live_profile;
+#ifdef PS5_ARM_OUTER_CLOCK
+    ps5::runtime::ColdReport cold_report;
+#endif
     std::signal(SIGINT, interrupt);
     const auto selected = ps5::runtime::take_selected_executable();
     const auto caps = profile::cpu_capabilities(std::getenv);
