@@ -12,6 +12,7 @@ namespace ps5::runtime::live_profile {
 struct MenuProbe {
     std::array<uint64_t, 3> targets{};
     uint64_t sequence{};
+    uint64_t automatic_dispatches{}, automatic_flips{}, chain_dispatches{};
     unsigned captures{}, deliveries{};
 
     bool enabled() const { return targets[0] != 0; }

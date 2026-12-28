@@ -29,7 +29,7 @@ inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface s
 // Probe state belongs to this execution only. Provider calls and checked CPU
 // continuations do not select a graphics renderer.
 struct IndexedDispatchAudit {
-    uint64_t shared_flips{}, specialized_attempts{};
+    uint64_t shared_flips{}, specialized_attempts{}, cpu_feedback_draws{};
 
     void require_shared(const gpu::metal::OrderedRuns& runs) {
         if (runs.route == gpu::metal::OrderedRuns::Route::shared) return;

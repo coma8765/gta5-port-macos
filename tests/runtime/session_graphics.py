@@ -27,6 +27,9 @@ def check_graphics(live, fixture):
         assert info["retired_submissions"] == info["retired_releases"] == 1, info
         assert info["retired_dma"] == info["frames"] == info["menu_deliveries"] == 0, info
         assert info["shared_indexed_flips"] == info["indexed_flips"] == info["specialized_attempts"] == 0
+        assert info["cpu_feedback_draws"] == 0
+        assert info["chain_dispatches"] == info["chain_flips"] == 0
+        assert info["automatic_dispatches"] == info["automatic_flips"] == 0
         assert not readbacks.exists(), "a release must not count as a menu image"
 
 

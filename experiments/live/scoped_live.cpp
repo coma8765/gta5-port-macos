@@ -126,6 +126,10 @@ struct Progress {
         std::cout << "{";
         if (menu.enabled()) {
             std::cout << R"("menu_deliveries":)" << menu.deliveries
+                      << R"(,"automatic_dispatches":)" << menu.automatic_dispatches
+                      << R"(,"automatic_flips":)" << menu.automatic_flips
+                      << R"(,"chain_dispatches":)" << menu.chain_dispatches
+                      << R"(,"cpu_feedback_draws":)" << indexed_audit.cpu_feedback_draws
                       << R"(,"shared_indexed_flips":)" << indexed_audit.shared_flips
                       << R"(,"specialized_attempts":)" << indexed_audit.specialized_attempts << ',';
         }
@@ -833,6 +837,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     });
                     break;
                 case Work::chain:
+                    if (menu.enabled()) ++menu.chain_dispatches;
                     result = execute_segment(resolve_scoped_chain(engine, mappings, capture, descriptor),
                                              capture, descriptor, {});
                     break;
@@ -843,10 +848,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     });
                     break;
                 case Work::automatic: {
+                    if (menu.enabled()) ++menu.automatic_dispatches;
                     const auto completed = execute_scoped_automatic(engine, mappings, shaders, video,
                         capture, descriptor, owned, flip_ticks, completions, suspended_serial, options.render,
                         options.varied ? &varied_flip : nullptr);
                     result = completed.sync;
+                    if (menu.enabled()) ++menu.automatic_flips;
                     surface_flip(completed, video.last_flip_ticks());
                     break;
                 }

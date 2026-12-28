@@ -59,7 +59,7 @@ def evidence(log, warm, sequence):
     return dict(native_charges=charges, native_blocks=blocks, fex_retired=retired)
 
 
-def launch(live, library, source, targets, expected, directory, warm):
+def launch(live, library, source, targets, expected, directory, warm, *, required_flips):
     directory.mkdir(mode=0o700)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
     env["PS5_SCOPED_READBACK_DIR"] = str(directory.resolve())
@@ -69,16 +69,32 @@ def launch(live, library, source, targets, expected, directory, warm):
     with log.open("wb") as err:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=err, timeout=1920, env=env)
     (directory / "report.json").write_bytes(result.stdout)
-    check(result.returncode == 0, f"session {directory.name} failed, inspect its private report")
-    report = json.loads(result.stdout)
-    check(report["executed"] and report["reason"] == "menu_probe_complete" and
-          report["menu_deliveries"] == 4 and report["specialized_attempts"] == 0 and
-          report["indexed_flips"] == report["shared_indexed_flips"] >= 0 and
-          report["worker_create_errors"] == 0, "incomplete or specialized menu session")
+    try:
+        report = json.loads(result.stdout)
+    except ValueError as error:
+        raise RuntimeError(f"session {directory.name} exited {result.returncode} without a valid report") from error
+    check(isinstance(report, dict), "invalid session report")
+    reason = report.get("reason")
+    if not isinstance(reason, str) or not re.fullmatch(r"[a-zA-Z0-9_+-]{1,96}", reason):
+        reason = "invalid_reason"
+    check(result.returncode == 0 and reason == "menu_probe_complete" and report.get("executed"),
+          f"session {directory.name} stopped with {reason} (exit {result.returncode})")
+    check(report.get("worker_create_errors") == 0, "worker creation failed")
+    routes = ("shared_indexed_flips", "automatic_dispatches", "automatic_flips",
+              "chain_dispatches", "chain_flips", "cpu_feedback_draws")
+    for key in ("specialized_attempts", "indexed_flips", *routes):
+        check(type(report.get(key)) is int and report[key] >= 0, f"missing or invalid {key}")
+    check(report["specialized_attempts"] == 0, "specialized renderer attempted")
+    indexed = report["indexed_flips"]
+    check(report["shared_indexed_flips"] == indexed, "unaccounted indexed flips")
+    check(report["automatic_flips"] == report["automatic_dispatches"], "incomplete automatic dispatch")
+    check(report["chain_flips"] <= report["chain_dispatches"], "unaccounted chain flips")
+    check(report[required_flips] > 0, f"no presentation via {required_flips}")
+    check(report.get("menu_deliveries") == 4, "incomplete menu input")
     counts = evidence(log.read_text(), warm, targets[-1])
     for number, digest in zip(targets, expected):
         check(image(directory / f"flip-{number}.ppm") == digest, f"unexpected image at flip {number}")
-    return counts
+    return dict(counts, **{key: report[key] for key in routes})
 
 
 def main(argv=None):
@@ -97,7 +113,8 @@ def main(argv=None):
     args.output.mkdir(mode=0o700)
     for number, guest in enumerate((first, second, first) * 2, 1):
         warm = number > 3
-        counts = launch(args.build / "ps5_live", args.shader_library, *guest, args.output / str(number), warm)
+        counts = launch(args.build / "ps5_live", args.shader_library, *guest, args.output / str(number),
+                        warm, required_flips="shared_indexed_flips" if guest is second else "automatic_flips")
         # Only CPU qualification persists. Preserve each fresh result and reuse the third.
         if number < 3:
             archive = Path(tempfile.mkdtemp(prefix=".cold-", dir=args.build))

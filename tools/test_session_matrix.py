@@ -28,6 +28,18 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             evidence(report(), True, 30)
 
+    def test_first_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, (reason, expected) in enumerate((
+                    ("unsupported_indexed_compute", "unsupported_indexed_compute"),
+                    ("/local/private/path", "invalid_reason"))):
+                result = subprocess.CompletedProcess([], 1, json.dumps(dict(reason=reason)).encode())
+                with patch("session_matrix.subprocess.run", return_value=result), \
+                        self.assertRaisesRegex(RuntimeError, f"session {index} stopped with {expected}"):
+                    launch(root, root, root, (10, 20, 30), (), root / str(index), False,
+                           required_flips="automatic_flips")
+
     def test_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
@@ -44,7 +56,7 @@ class MatrixTests(unittest.TestCase):
             runs = []
 
             result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
-                          specialized_attempts=0, worker_create_errors=0)
+                          specialized_attempts=0, worker_create_errors=0, cpu_feedback_draws=7)
 
             def run(command, *, env, stderr, **kwargs):
                 live, source, mode, option, targets = command[:5]
@@ -58,7 +70,9 @@ class MatrixTests(unittest.TestCase):
                     out = Path(env["PS5_SCOPED_READBACK_DIR"]) / f"flip-{10*i}.ppm"
                     out.write_bytes((source / name).read_bytes())
                 indexed = 3 if source.name == "pathless" else 0
-                info = dict(indexed_flips=indexed, shared_indexed_flips=indexed)
+                auto = 0 if indexed else 3
+                info = dict(indexed_flips=indexed, shared_indexed_flips=indexed,
+                            automatic_flips=auto, automatic_dispatches=auto, chain_dispatches=2, chain_flips=2)
                 info.update(result)
                 return subprocess.CompletedProcess(command, 0, json.dumps(info).encode())
 
@@ -66,14 +80,28 @@ class MatrixTests(unittest.TestCase):
                 main(args)
             self.assertEqual(runs, ["animal", "pathless", "animal"] * 2)
             expected = references(root)
+            # Completed CPU feedback alone cannot satisfy the indexed test slot.
+            with patch("session_matrix.subprocess.run", run), \
+                    patch.dict(result, indexed_flips=0, shared_indexed_flips=0), \
+                    self.assertRaisesRegex(RuntimeError, "no presentation via shared_indexed_flips"):
+                launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / "zero",
+                       True, required_flips="shared_indexed_flips")
+            # Chain and indexed flips are not automatic Metal execution.
+            with patch("session_matrix.subprocess.run", run), \
+                    self.assertRaisesRegex(RuntimeError, "no presentation via automatic_flips"):
+                launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / "no_auto",
+                       True, required_flips="automatic_flips")
             for key, value in (("indexed_flips", 4), ("specialized_attempts", 1), ("menu_deliveries", 3),
-                               ("shared_indexed_flips", 0), ("reason", "unsupported_indexed_compute"),
+                               ("chain_flips", 3), ("automatic_dispatches", 1),
+                               ("cpu_feedback_draws", -1), ("shared_indexed_flips", 0), ("reason", "unsupported_indexed_compute"),
                                ("reason", "submission_ready"), ("worker_create_errors", 1)):
                 with self.subTest(key=key), patch.dict(result, {key: value}), \
                         patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
-                    launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / (key + str(value)), True)
+                    launch(build / "ps5_live", build, root, (10, 20, 30), expected, build / (key + str(value)),
+                           True, required_flips="shared_indexed_flips")
             with patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
-                launch(build / "ps5_live", build, root, (10, 20, 30), expected[::-1], build / "wrong", True)
+                launch(build / "ps5_live", build, root, (10, 20, 30), expected[::-1], build / "wrong", True,
+                       required_flips="shared_indexed_flips")
             for bad in (b"P6\n2 1\n255\n" + bytes(6), b"P6\n2 1\n255\n" + bytes(5),
                         (root / samples[0]).read_bytes()):
                 (root / samples[2]).write_bytes(bad)

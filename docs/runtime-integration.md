@@ -61,8 +61,13 @@ successful guest pad reads deliver the press and release. Missing reads, skipped
 surfaces and specialized renderer attempts stop the probe. Indexed commands
 are eligible after shader and binding validation. The probe checks the selected
 renderer before its first append and counts shared flips after retirement.
-The driver requires every indexed flip to be accounted for and checks
-the three images exactly and requires generated ARM64 blocks and charges
+The driver requires every indexed flip to be accounted for. Each Animal Well
+launch must retire an ordered automatic flip. Each launch of The Pathless
+must retire a shared indexed Metal flip. The driver reports chain submissions
+and flips independently. Neither can satisfy these route checks. The separate
+`cpu_feedback_draws` count records completed CPU offscreen passes, even
+if later work fails. These passes cannot satisfy the flip check.
+The driver compares the three images exactly and requires generated ARM64 blocks and charges
 from the live engine. It reports checked FEX retirement separately. Normal
 window input and explicit checkpoint replay do not use this probe.
 
