@@ -215,11 +215,15 @@ class Snapshotter {
     }
 
     // AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp:
-    // kStandard256B uses 8x8 blocks for single-level RGBA8. This is a
+    // kStandard256B uses 8x8 blocks for single-level RGBA8 and RGB10A2. This is a
     // capture extent only, separate from the 64 KiB renderer layout.
     void standard_256_image(Words image) {
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
-        if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) ||
+        const auto format = image[1] & ~0xc00000ffu;
+        const bool supported = (format == (56u << 20) && image[3] == 0x90100fac) ||
+                               (format == (130u << 20) && image[3] == 0x90100f2e) ||
+                               (format == (50u << 20) && image[3] == 0xd0100fac);
+        if (!supported || (image[2] & ~0x0fffcfffu) ||
             image[4] || image[5] != 0x700000 || image[6] || image[7]) {
             missing(base, 4);
             return;
@@ -227,6 +231,25 @@ class Snapshotter {
         const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
         const Word height = 1 + (image[2] >> 14);
         fetch(base, Address((width + 7) / 8) * ((height + 7) / 8) * 256);
+    }
+
+    // GuestTextureResource.cpp, SW_LINEAR. Only dense, single-level rows.
+    // PERF_MOD affects neither pitch nor allocation size.
+    void dense_image(Words image) {
+        const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
+        const Word format = image[1] & ~0xc00000ffu;
+        const bool r8 = image[3] == 0x90000204;
+        const bool supported = (format == (5u << 20) && r8) ||
+                               (format == (27u << 20) && image[3] == 0x9000022c) ||
+                               (format == (29u << 20) && image[3] == 0xd000022c) ||
+                               (format == (22u << 20) && image[3] == 0xd0000204) ||
+                               (format == (56u << 20) && image[3] == 0xd0000f2e);
+        const Word width = 1 + (image[1] >> 30) + ((image[2] & 4095) << 2);
+        const Word pitch = width * (r8 ? 1 : 4);
+        if (!supported || pitch % 256 || (image[2] & ~0x0fffcfffu) ||
+            image[4] || (image[5] & ~0x00700000u) || image[6] || image[7])
+            missing(base, 4);
+        else fetch(base, Address(pitch) * (1 + (image[2] >> 14)));
     }
 
     void linear_image(Words image) {
@@ -356,20 +379,37 @@ class Snapshotter {
         }
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
-            for (Word i = 0; i < 32; i += 4) {
+            // COMPUTE_PGM_RSRC2 limits live user SGPRs. A short launch
+            // must not complete a descriptor with an inherited tail.
+            const Word bound = compute && resource ? (resource->front() >> 1) & 31 : 32;
+            for (Word i = 0; i + 4 <= bound; i += 4) {
                 const auto desc = at<4>(state.sh, bank + i);
                 if (!desc) continue;
                 auto& d = *desc;
                 const auto stride = d[1] >> 16;
                 const auto address = pointer(d) & 0xffffffffffffull;
-                if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
+                auto image_words = [&] {
+                    return i + 8 <= bound ? at<8>(state.sh, bank + i) : std::nullopt;
+                };
+                if (compute && resource && d[2] &&
+                    ((d[3] == 0x5204 && (stride == 4 || stride == 16)) ||
+                     (d[3] == 0x14204 && stride == 256))) {
+                    fetch(address, size_t(stride) * d[2]);
+                } else if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
                     (d[3] == 0x5004 && stride == 1)) {
                     fetch(address, size_t(stride) * d[2]);
+                } else if (d[3] == 0xd0100fac || d[3] == 0x90100fac || d[3] == 0x90100f2e) {
+                    if (auto image = image_words()) standard_256_image(*image);
+                    i += 4;
+                } else if (d[3] == 0xd0000f2e || d[3] == 0xd000022c || d[3] == 0xd0000204 ||
+                           (compute && !i && (d[3] == 0x9000022c || (resource && d[3] == 0x90000204)))) {
+                    if (auto image = image_words()) dense_image(*image);
+                    i += 4;
                 } else if (d[3] >> 28 == 13 || d[3] >> 28 == 10) {
-                    if (auto image = at<8>(state.sh, bank + i)) storage_image(*image);
+                    if (auto image = image_words()) storage_image(*image);
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
-                    if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
+                    if (auto pair = image_words()) vertex_data(state, *pair, count);
                 } else if ((d[3] == 0x90990f2e || d[3] == 0x90970f2e) && bank == 0xc && !i) {
                     if (auto image = at<8>(state.sh, bank)) {
                         const auto bytes = gpu::scoped_mip_allocation(*image);
@@ -380,10 +420,8 @@ class Snapshotter {
                         }
                     }
                     i += 4;
-                } else if (d[3] == 0x90100fac) {
-                    if (auto image = at<8>(state.sh, bank + i)) standard_256_image(*image);
                 } else if (d[3] == 0x90000fac) {
-                    if (auto image = at<8>(state.sh, bank + i)) linear_image(*image);
+                    if (auto image = image_words()) linear_image(*image);
                 } else if (d[3] == 0x01014fac) {
                     try {
                         auto b = gpu::describe_buffer(d, d[2]);
@@ -391,7 +429,7 @@ class Snapshotter {
                     } catch (const gpu::Error&) { missing(address, 4); }
                 } else if ((d[3] == 0x0004dfac || d[3] == 0x0004bfac) && stride == 16 && d[2]) {
                     fetch(address, size_t(stride) * d[2]);
-                } else if (auto image = at<8>(state.sh, bank + i);
+                } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
                     try {
                         auto t = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
@@ -427,6 +465,16 @@ class Snapshotter {
             const Word height = 1 + (dims->front() & 16383);
             if (mode && mode->front() == 0x09000000 && info->front() == 0x8028 && !(width % 64)) {
                 fetch(target, Address(width)*height*4);
+                continue;
+            }
+            // DecodeColorBuffer: linear BGRA8 or RG16_FLOAT, one slice,
+            // no multisampling or compression, dense 256-byte pitch.
+            if (mode && mode->front() == 0x4dc00000 &&
+                (info->front() == 0x8828 || info->front() == 0x40714)) {
+                const auto view = at<4>(state.cx, 0x31b + i*15);
+                if (!view || (*view)[0] || (*view)[2] || (*view)[3] != 0x48 || width % 64)
+                    missing(target, 4);
+                else fetch(target, Address(width)*height*4);
                 continue;
             }
             if (!mode || mode->front() != 0x4dc6c000) { missing(target, 4); continue; }

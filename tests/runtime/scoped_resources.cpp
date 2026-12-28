@@ -321,6 +321,107 @@ int main() try {
     check(loop.missing.size() == 1 && loop.missing[0].address == ib);
     verify(ib, 16, 0);
 
+    // A shorter RSRC2 declaration leaves the trailing V# words in SH
+    // registers. Only complete descriptors inside the new count are live.
+    {
+        constexpr uint32_t stale = 0x50000000;
+        ScopedResourceState bank;
+        auto bindings = make({0xc0107602,0x240,texture,4u<<16,3,0x5204,
+                              target,16u<<16,3,0x5204, large,256u<<16,3,0x14204,
+                              stale,4u<<16,5,0x5204});
+        const auto initial = capture_resources(*engine,mappings,bindings,shaders,&bank);
+        check(initial.missing.empty() && initial.overflow.empty() && bindings.resources.empty());
+        for (auto count : {16u,15u,12u,11u,8u,7u,4u,3u}) {
+            second = make({0xc0017602,0x213,count<<1, 0xc0031502,1,1,1,0x41});
+            const auto ranges = capture_resources(*engine,mappings,second,shaders,&bank);
+            check(ranges.overflow.empty() && second.resources.size() == std::min(3u,count/4));
+            if (count >= 4) verify(texture,12,61);
+            if (count >= 8) verify(target,48,62);
+            if (count >= 12) verify(large,768,63);
+            if (count == 16)
+                check(ranges.missing.size() == 1 && ranges.missing[0].address == stale &&
+                      ranges.missing[0].bytes == 20);
+            else check(ranges.missing.empty());
+        }
+    }
+
+    // Observe each T# independently so a matching render target cannot
+    // conceal a missing image dependency. The linear rows are unpadded.
+    {
+        constexpr uint32_t unmapped = 0x50000000;
+        auto image = [&](uint32_t address, uint32_t format, uint32_t control,
+                         uint32_t width, uint32_t height) {
+            return make({0xc0087602, 0x240, address >> 8, (format << 20) | ((width-1) << 30),
+                         ((height-1) << 14) | ((width-1) >> 2), control, 0, 0x700000, 0, 0,
+                         0xc0031502, 1, 1, 1, 1});
+        };
+        auto snapshot = [&](gpu::SubmissionCapture capture, uint32_t address, size_t bytes, uint8_t value) {
+            second = std::move(capture);
+            const auto result = capture_resources(*engine, mappings, second, shaders);
+            check(result.missing.empty() && result.overflow.empty() && second.resources.size() == 1);
+            verify(address, bytes, value);
+        };
+        auto absent = [&](gpu::SubmissionCapture capture, uint32_t address, size_t bytes) {
+            const auto result = capture_resources(*engine, mappings, capture, shaders);
+            check(result.missing.size() == 1 && result.missing.front().address == address &&
+                  result.missing.front().bytes == bytes && result.overflow.empty() && capture.resources.empty());
+        };
+        snapshot(image(texture,56,0xd0000f2e,64,3),texture,768,61);
+        snapshot(image(texture,130,0x90100f2e,9,9),texture,1024,61);
+        absent(image(texture,56,0x90100f2e,9,9),texture,4);
+        snapshot(image(texture,29,0xd000022c,64,3),texture,768,61);
+        snapshot(image(texture,22,0xd0000204,128,3),texture,1536,61);
+        snapshot(image(texture,27,0x9000022c,128,128),texture,65536,61);
+        // A four-word user bank cannot complete a T# from a stale tail.
+        auto short_bank = image(unmapped,27,0x9000022c,128,128);
+        auto& words = short_bank.commands.words;
+        words.insert(words.begin()+10, {0xc0017602,0x213,4u<<1});
+        auto observed = capture_resources(*engine, mappings, short_bank, shaders);
+        check(observed.missing.empty() && observed.overflow.empty() && short_bank.resources.empty());
+        words[12] = 8u<<1;
+        absent(std::move(short_bank),unmapped,65536);
+        snapshot(image(texture,50,0xd0100fac,3,3),texture,256,61);
+        snapshot(image(texture,50,0xd0100fac,9,3),texture,512,61);
+        absent(image(texture,22,0xd000022c,64,3),texture,4);
+        absent(image(texture,29,0xd0000204,64,3),texture,4);
+        absent(image(texture,29,0x9000022c,128,128),texture,4);
+        absent(image(texture,27,0xd0100fac,3,3),texture,4);
+        absent(image(texture,29,0xd000022c,63,3),texture,4);
+        auto metadata = image(texture,50,0xd0100fac,3,3);
+        metadata.commands.words[8] = 1;
+        absent(std::move(metadata),texture,4);
+        absent(image(unmapped,27,0x9000022c,128,128),unmapped,65536);
+        absent(image(unmapped,50,0xd0100fac,3,3),unmapped,256);
+
+        // Compute user 0 holds a linear R8_UINT T#. Its active row must
+        // already align to 256 bytes, without adding pitch padding.
+        auto r8 = [&](uint32_t width) {
+            auto capture = image(texture,5,0x90000204,width,3);
+            auto& words = capture.commands.words;
+            words.insert(words.begin()+10,{0xc0017602,0x213,8u<<1});
+            return capture;
+        };
+        snapshot(r8(256),texture,768,61);
+        snapshot(r8(512),texture,1536,61);
+        auto undeclared = image(texture,5,0x90000204,256,3);
+        const auto ignored = capture_resources(*engine,mappings,undeclared,shaders);
+        check(ignored.missing.empty() && ignored.overflow.empty() && undeclared.resources.empty());
+        absent(r8(64),texture,4);
+        auto packed = r8(256);
+        packed.commands.words[8] = 1u<<21;
+        absent(std::move(packed),texture,4);
+
+        // CX dimensions pack width above height, unlike the T#.
+        auto rg16f = [&](uint32_t address, uint32_t attr) {
+            return make({0xc0016900,0x318,address>>8, 0xc0046900,0x31b,0,0x40714,0,attr,
+                         0xc0016900,0x390,0, 0xc0016900,0x3b0,(63u<<14)|2,
+                         0xc0016900,0x3b8,0x4dc00000, 0xc0012d00,3,2});
+        };
+        snapshot(rg16f(target,0x48),target,768,62);
+        absent(rg16f(target,0x49),target,4);
+        absent(rg16f(unmapped,0x48),unmapped,768);
+    }
+
     auto storage = [&](uint32_t format, uint32_t control, uint32_t depth, size_t expected) {
         second = make({0xc0087602, 0x240, texture >> 8, format<<20, 0, control,
                        depth-1, 0x700000, 0, 0, 0xc0031502, 1, 1, 1, 1});
