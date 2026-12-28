@@ -2,6 +2,8 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
+[Cold-start probes and replay evidence](arm-cold-start.md)
+
 ## Default combined runtime
 
 [Frame, CPU, memory and service diagrams](arm-frame-flow.md)
