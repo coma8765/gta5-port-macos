@@ -1,10 +1,17 @@
 #pragma once
 
 #include "runtime/bounded.hpp"
+#include "cpu/gpu_lease.hpp"
 #include "window.hpp"
 #include "runtime/submission_registration.hpp"
 
 #include <memory>
+
+namespace ps5::live {
+class UmaTransaction;
+const cpu::GpuLease& flip_lease(const UmaTransaction&);
+void commit_flip(UmaTransaction&) noexcept;
+}
 
 namespace ps5::gpu { struct HostTiming; }
 namespace ps5::gpu::metal { class AdmittedFrame; }
@@ -23,6 +30,7 @@ struct RealtimeSubmission {
     // Async shader jobs may outlive replay on cancellation. Share the
     // immutable deferred snapshot, never a guest memory span.
     std::shared_ptr<const Result> snapshot{};
+    std::optional<cpu::GpuLease> direct_flip{};
 };
 
 struct RealtimeResource {
@@ -57,6 +65,7 @@ struct RealtimeCompletion {
     DisplayFrame display{};
     uint64_t shader_wait_us{};
     std::shared_ptr<const gpu::HostTiming> host_timing{};
+    std::shared_ptr<::ps5::live::UmaTransaction> direct_flip{};
 };
 
 using SessionRender = std::function<RealtimeCompletion(const RealtimeSubmission&, const cpu::Engine&)>;

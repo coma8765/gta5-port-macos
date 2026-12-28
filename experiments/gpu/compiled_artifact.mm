@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "compiled_artifact.hpp"
+#include "../live/uma_transaction.hpp"
 #include "indexed_batch.hpp"
 #include "indexed_pair_metal.hpp"
 #include "host_timing.hpp"
@@ -39,6 +40,11 @@
 #include <set>
 #include <string>
 #include <tuple>
+
+namespace ps5::live {
+const cpu::GpuLease& flip_lease(const UmaTransaction& t) { return t.lease; }
+void commit_flip(UmaTransaction& t) noexcept { t.commit(); }
+}
 
 namespace ps5::gpu {
 namespace {
@@ -497,6 +503,7 @@ struct ReplayCache {
     }
     realtime_detail::PipelineArchive archive;
     RealtimeTiledReadback tiler;
+    ::ps5::live::SharedBufferRegistry registry{device};
     // Retain only CPU snapshots of read-only sampled textures. Never trust
     // the guest address as evidence that bytes survived the last frame.
     std::map<Address, std::vector<uint8_t>> sampled_bytes;
@@ -1892,6 +1899,7 @@ void trace_metal_transfers(const OrderedReplayCompletion& result, const OrderedF
         const bool draw = resource.writer.writer == SurfaceWriter::draw;
         const bool flip = resource.address == result.surface.address;
         const bool gpu_tile = draw && flip && gpu_flip;
+        const char* tile_path = result.direct_flip ? "direct_tile" : "gpu_tile";
         const bool lease = leased_clears && resource.writer.writer == SurfaceWriter::clear;
         const auto surface = draw ? plan.textures.at(resource.address) : TiledSurface{};
         const size_t extent = resource.bytes.size();
@@ -1906,7 +1914,7 @@ void trace_metal_transfers(const OrderedReplayCompletion& result, const OrderedF
         }
         std::fprintf(stderr, "uma_metal\t%u\t%u\t%" PRIu64 "\t%s\t%s\t%zu\t%zu\t%zu\t%zu\t%u\t%u\t%u\t%d\n",
                      result.queue, result.sequence, resource.address, draw ? (flip ? "flip" : "target") : "fill",
-                     draw ? (gpu_tile ? "gpu_tile" : "cpu_tile") : (lease ? "fill_lease" : "fill_copy"),
+                     draw ? (gpu_tile ? tile_path : "cpu_tile") : (lease ? "fill_lease" : "fill_copy"),
                      extent, host, blit, gpu_tile ? extent : size_t{0}, surface.width, surface.height,
                      surface.row_bytes(), draw ? int(surface.format) : -1);
     }
@@ -1922,7 +1930,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                          NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
                          std::span<const OrderedReplayAttachment> initial_attachments = {},
                          ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false, bool display = false,
-                         const FragmentObserver* observer = nullptr, HostTiming* timing = nullptr) {
+                         const FragmentObserver* observer = nullptr, HostTiming* timing = nullptr,
+                         const cpu::GpuLease* direct_flip = nullptr) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -2184,17 +2193,41 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     // leased tiled buffer replaces the host swizzle only for full-width tiles.
     const auto& flip_target = plan.flip_target;
     id<MTLBuffer> tiled_flip = nil;
+    std::shared_ptr<::ps5::live::UmaTransaction> transaction;
+    uint64_t backup_ns = 0;
     if (completion && cache.optimized && flip_target.pixel_bytes() == 4 &&
         flip_target.width % 128 == 0 && flip_target.size >= 16u * 1024 * 1024 &&
         readback.offsets.contains(flip_target.address)) {
         for (const auto& dst : encoder.destinations()) {
             if (dst.address != flip_target.address) continue;
-            auto& leased = cache.completion_bytes->tiled_flip;
-            if (!leased || leased.length != flip_target.size)
-                leased = [device newBufferWithLength:flip_target.size options:MTLResourceStorageModeShared];
-            if (cache.tiler.encode(device, commands, flip_target, readback.buffer,
-                                   readback.offsets.at(flip_target.address), dst.buffer, leased))
-                tiled_flip = leased;
+            const auto packed_offset = readback.offsets.at(flip_target.address);
+            // A complete plan already checked the registered RGBA pitch,
+            // tile geometry and final writer. Qualify only that exact version.
+            if (direct_flip && plan.complete && direct_flip->address == flip_target.address &&
+                direct_flip->size == flip_target.size && direct_flip->offset % 16 == 0 &&
+                flip_target.format == TiledPixelFormat::rgba8_unorm &&
+                plan.flip_writer.writer == SurfaceWriter::draw &&
+                plan.flip_writer == plan.final_writers.at(flip_target.address)) {
+                cache.tiler.check_inputs(flip_target, readback.buffer, packed_offset, dst.buffer);
+                if (cache.tiler.prepare(device)) {
+                    const auto before = steady_ns();
+                    transaction = ::ps5::live::UmaTransaction::prepare(cache.registry, cache.queue, *direct_flip);
+                    backup_ns = steady_ns() - before;
+                }
+            }
+            if (transaction) {
+                const auto& view = transaction->view;
+                if (!cache.tiler.encode(device, commands, flip_target, readback.buffer, packed_offset,
+                                        dst.buffer, view.buffer, view.offset))
+                    throw reject("realtime_swizzle_output_failed");
+                tiled_flip = view.buffer;
+            } else {
+                auto& leased = cache.completion_bytes->tiled_flip;
+                if (!leased || leased.length != flip_target.size)
+                    leased = [device newBufferWithLength:flip_target.size options:MTLResourceStorageModeShared];
+                if (cache.tiler.encode(device, commands, flip_target, readback.buffer, packed_offset, dst.buffer, leased))
+                    tiled_flip = leased;
+            }
             break;
         }
     }
@@ -2286,9 +2319,11 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             }
             if (tiled_flip && extent.address == flip_target.address) {
                 const auto* guest = static_cast<const uint8_t*>(tiled_flip.contents);
-                if (!guest || extent.size != tiled_flip.length || writer.writer != SurfaceWriter::draw)
+                const auto offset = transaction ? transaction->view.offset : 0;
+                const auto length = transaction ? transaction->view.size : tiled_flip.length;
+                if (!guest || extent.size != length || writer.writer != SurfaceWriter::draw)
                     throw reject("realtime_swizzle_output_failed");
-                completion->resources.push_back({extent.address, {guest, extent.size}, writer});
+                completion->resources.push_back({extent.address, {guest + offset, extent.size}, writer});
                 continue;
             }
             auto& payload = payloads[i];
@@ -2316,9 +2351,16 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         completion->byte_storage = cache.completion_bytes;
         completion->labels = std::move(labels);
         completion->readback_us = elapsed_us(readback_start);
-        if (trace)
+        // All GPU work has joined. Transfer rollback responsibility to
+        // the publisher only after every resource has been validated.
+        completion->direct_flip = std::move(transaction);
+        if (trace) {
             trace_metal_transfers(*completion, plan, tiled_flip != nil, cache.optimized,
                                   tile_begin, tile_end, fill_copy_ns);
+            if (completion->direct_flip)
+                std::fprintf(stderr, "uma_direct_time\t%u\t%u\t%" PRIu64 "\t%zu\n",
+                             completion->queue, completion->sequence, backup_ns, flip_target.size);
+        }
     }
     if (rgba) {
         rgba->resize(size_t(output.width) * output.height * 4);
@@ -2712,7 +2754,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.plan_us = elapsed_us(start);
         const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
                                             after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu, input.display,
-                                            input.observe_fragment, input.host_timing);
+                                            input.observe_fragment, input.host_timing, input.direct_flip);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;
     }

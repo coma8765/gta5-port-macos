@@ -341,7 +341,8 @@ public:
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
              initial, async_gpu, input.admitted, direct_display,
-             observer && menu_trace->detail(input.capture.sequence) ? &observer : nullptr, spans.get()},
+             observer && menu_trace->detail(input.capture.sequence) ? &observer : nullptr, spans.get(),
+             input.direct_flip ? &*input.direct_flip : nullptr},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 if (preparing) {
                     if (!pending.empty() && pending.at(ordinal).valid())
@@ -382,6 +383,7 @@ public:
         result.rgba = frame.rgba;
         result.display = {std::move(frame.display_buffer), frame.display_offset, surface.width, surface.height};
         result.byte_storage = std::move(frame.byte_storage);
+        result.direct_flip = std::move(frame.direct_flip);
         result.plan_us = frame.plan_us;
         result.encode_us = frame.encode_us;
         result.wait_us = frame.wait_us;

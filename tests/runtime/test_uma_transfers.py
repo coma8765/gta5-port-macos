@@ -53,6 +53,35 @@ class Transfers(unittest.TestCase):
         self.assertEqual(row['unclassified_ns'], 10800)
         self.assertEqual(uma.measure(trace(), 1, 3)['plans'], dict(new=1, repeat=1, empty=1))
 
+    def test_direct_mixed_drain(self):
+        data = [s.replace('2\t4096\tflip\tgpu_tile', '2\t4096\tflip\tdirect_tile') for s in outputs()]
+        data.append('uma_direct_time\t1\t2\t1800\t256')
+        report = uma.measure(data, 3, 3, allocations=True)
+        direct = report['metal']['flip/direct_tile']
+        self.assertEqual(direct['guest_bytes'], 256)
+        self.assertEqual(direct['gpu_tile_bytes'], 256)
+        self.assertEqual(direct['host_publication_bytes'], 0)
+        self.assertEqual(direct['host_staging_bytes'], 0)
+        self.assertEqual(direct['gpu_backup_bytes'], 256)
+        self.assertEqual(report['metal']['flip/gpu_tile']['host_publication_bytes'], 256)
+        self.assertEqual(report['host_publication_bytes'], 256)
+        self.assertEqual(report['gpu_backup_bytes'], 256)
+        self.assertEqual(report['tracked_host_payload_bytes'], 64 + 256)
+        row, = report['timeline']
+        self.assertEqual([e['backup_ns'] for e in row['events']], [1800, 0])
+        self.assertEqual(row['publication_ns'], uma.measure(trace(), 3, 3)['timeline'][0]['publication_ns'])
+
+    def test_bad_direct_receipts(self):
+        staged = list(trace())
+        direct = [s.replace('2\t4096\tflip\tgpu_tile', '2\t4096\tflip\tdirect_tile') for s in staged]
+        backup = 'uma_direct_time\t1\t2\t1800\t256'
+        for bad in (direct, staged + [backup], direct + [backup, backup],
+                    direct + [backup.replace('256', '255')], direct + [backup.replace('1800', '999999')],
+                    direct + [backup.replace('1\t2', '1\t3')], direct + [backup.replace('1\t2', '2\t2')],
+                    [s.replace('flip\tdirect_tile', 'target\tdirect_tile') for s in direct] + [backup]):
+            with self.assertRaises(ValueError):
+                uma.measure(bad, 3, 3)
+
     def test_no_watch_vs_zero(self):
         for data, identity, watching in [(trace(), False, False), (outputs(False), True, False),
                                           (outputs(), True, True)]:
