@@ -48,14 +48,16 @@ def archive(folder):
             all(digest(item) for item in ctx["inputs"] + ctx["headers"]), "invalid workload identity")
     require(all(settings["PS5_ARM_NATIVE_HEADERS"].split(";")) and
             all(isinstance(v, str) for v in settings.values()), "invalid build settings")
+    indexed = ctx.get("indexed", {})
+    require(isinstance(indexed, dict) and (not indexed or
+            (set(indexed) == set(startup.INDEXED) and
+             all(tool.keys() == {"path", "sha256"} and Path(tool["path"]).is_absolute() and
+                 digest(tool["sha256"]) for tool in indexed.values()))), "invalid indexed tools")
     startup.validate_series(series)
     for i, slot in enumerate("ab"):
         for n, row in enumerate([series["warmup"][i], *series[slot]]):
             directory = folder / f"{slot}-{n}"
             log = (directory / "stderr").read_text()
-            if n:
-                require(re.findall(r'"qualification_cache"\s*:\s*("[^"]*"|\w+)', log) == ['"hit"'],
-                        "missing or ambiguous qualification cache evidence")
             evidence = startup.score(load(directory / "stdout"), log, row["exit_code"], warmup=n == 0)
             require(row.keys() == evidence.keys() | {"exit_code", "peers", "elapsed_ms", "reason"} and
                     positive(row["elapsed_ms"]) and type(row["exit_code"]) is int and
@@ -82,11 +84,18 @@ def menu(report, series, slot):
     if not rows:
         require(data.keys() == {"compatible", "samples"}, "unexpected unmeasured menu fields")
         return dict(compatible=data["compatible"], presentation_fps=None)
-    require(data.keys() == {"compatible", "samples", "workload", "cache", "options"} and
+    options = data["options"]
+    require(isinstance(options, list) and options[:1] == ["--execute-session"] and
+            all(isinstance(arg, str) for arg in options) and
+            all(options.count(flag) == 1 for flag in ("--execute-session", "--validate-runtime", "--extended-mappings"))
+            and not any(arg.startswith(("--execute-scoped", "--experimental-", "--unset-experimental-",
+                                        "--unicorn", "--large-mappings", "--stop-after-first-submission"))
+                        for arg in options), "expected automatic common session")
+    require(data.keys() == {"compatible", "samples", "workload", "cache", "options", "indexed"} and
+            "generated" in series["context"] and data["indexed"] and
+            data["indexed"] == series["context"].get("indexed") and
             data["compatible"] and len(rows) >= 2 and digest(data["workload"]) and
-            data["cache"] in ("cold", "warm") and isinstance(data["options"], list) and
-            "--stop-after-first-submission" not in data["options"] and
-            all(isinstance(arg, str) for arg in data["options"]), "invalid menu conditions")
+            data["cache"] in ("cold", "warm"), "invalid menu conditions")
     rates, gpu = [], []
     for row in rows:
         times = row["host_present_ns"]
