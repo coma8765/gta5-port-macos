@@ -96,6 +96,14 @@ inline gpu::ShaderAllocation program(const gpu::SubmissionCapture& capture, cons
 }
 } // namespace indexed_detail
 
+// Register snapshots are structural only. A renderer must prove the programs,
+// input ranges, attachment layout and ownership before staging any result.
+struct IndexedPassBindings {
+    size_t draw{};
+    gpu::DrawPacket index{};
+    indexed_detail::Bank cx, sh, uc;
+};
+
 // Retain the state at the offscreen draw, before any later display
 // program or user bank overwrites it. The caller verifies both programs.
 struct OffscreenBindings {
@@ -117,12 +125,14 @@ struct OffscreenBindings {
 inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     const gpu::SubmissionCapture& capture, uint32_t handle, uint32_t slot,
     uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr,
-    std::span<const size_t> dispatches = {}, OffscreenBindings* offscreen = nullptr) {
+    std::span<const size_t> dispatches = {}, OffscreenBindings* offscreen = nullptr,
+    std::vector<IndexedPassBindings>* passes = nullptr) {
     using namespace indexed_detail;
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_submission(capture, gpu::Layout::disjoint);
+    require(!passes || (!handle && !offscreen && passes->empty()));
     require(capture.queue_id == 1 && slot < gpu::video_slot_count &&
-            (handle || ((!dispatches.empty() || offscreen) && !slot && !target && !width && !height)));
+            (handle || ((!dispatches.empty() || offscreen || passes) && !slot && !target && !width && !height)));
     const auto surface = handle ? gpu::rgba_tiles(target, width, height) : gpu::TiledSurface{};
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
@@ -241,6 +251,11 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             const size_t total = size_t(packet.count) * packet.instances;
             indices_left -= total;
             const W vertex_offset = get(uc,0x24a);
+            if (passes) {
+                require(!waited && passes->size() < gpu::max_submission_resources);
+                passes->push_back({i, packet, cx, sh, uc});
+                break;
+            }
             if (offscreen && i == offscreen->draw) {
                 // Retain the complete selected interval. The feedback path
                 // proves geometry against its evaluator before rendering.
