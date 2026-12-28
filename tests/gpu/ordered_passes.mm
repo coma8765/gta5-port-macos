@@ -96,7 +96,7 @@ int main() {
         // the first draw's left pixel and replace only the right pixel.
         const std::array overlay{false, true};
         const std::span<const bool> layers = overlay;
-        unsigned encoded = 0, checked = 0;
+        unsigned encoded = 0;
         auto encode = [&](OrderedPasses& batch, id<MTLTexture> target, bool right, MTLLoadAction load) {
             ++encoded;
             if (load != (right ? MTLLoadActionLoad : MTLLoadActionClear))
@@ -107,15 +107,10 @@ int main() {
             if (!batch.draw({target, pipeline, load, state, bind, indexed, indices}))
                 throw std::runtime_error("split indexed draw failed");
         };
-        auto check_base = [&](std::span<const uint8_t> pixels) {
-            ++checked;
-            if (!std::ranges::equal(pixels, std::array<uint8_t,8>{0,0,255,255, 0,0,255,255}))
-                throw std::runtime_error("incorrect split base");
-        };
-        OrderedColorLayers split(queue, MTLPixelFormatRGBA8Unorm, 2, 1);
-        split.append(layers.first(1), encode, check_base);
-        split.append(layers.last(1), encode, check_base);
-        if (split.finish() != read_color8(a) || checked != 1 || encoded != 2)
+        OrderedColorLayers split(queue, MTLPixelFormatRGBA8Unorm, 2, 1, std::nullopt);
+        split.append(layers.first(1), encode);
+        split.append(layers.last(1), encode);
+        if (split.finish() != read_color8(a) || encoded != 2)
             throw std::runtime_error("split indexed result mismatch");
 
         auto must_reject = [](auto attempt) {
@@ -123,18 +118,21 @@ int main() {
             catch (const std::exception&) { return; }
             throw std::runtime_error("accepted invalid layer state");
         };
-        OrderedColorLayers empty(queue, MTLPixelFormatRGBA8Unorm, 2, 1);
+        OrderedColorLayers empty(queue, MTLPixelFormatRGBA8Unorm, 2, 1, std::nullopt);
         must_reject([&] { (void)empty.finish(); });
 
-        OrderedColorLayers failed(queue, MTLPixelFormatRGBA8Unorm, 2, 1);
+        OrderedColorLayers failed(queue, MTLPixelFormatRGBA8Unorm, 2, 1, std::nullopt);
         encoded = 0;
         struct Rejected {};
         try {
-            failed.append(layers, encode, [](auto&&) { throw Rejected{}; });
-            throw std::runtime_error("ignored base failure");
+            failed.append(layers, [&](auto&&... args) {
+                encode(args...);
+                throw Rejected{};
+            });
+            throw std::runtime_error("ignored encoding failure");
         } catch (const Rejected&) {}
-        must_reject([&] { failed.append(layers.first(1), encode, check_base); });
+        must_reject([&] { failed.append(layers.first(1), encode); });
         must_reject([&] { (void)failed.finish(); });
-        if (encoded != 1) throw std::runtime_error("encoded after base failure");
+        if (encoded != 1) throw std::runtime_error("encoded after encoding failure");
     }
 }
