@@ -24,6 +24,34 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         check(read(input.commands.address,commands.size()) == commands);
     };
 
+    GeneratedPairs pack;
+    for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","source"}) {
+        pack.write(input,bindings,fault);
+        ScopedIndexedWork work;
+        work.launches.push_back({state,{}});
+        ScopedWriteSet journal(engine,mappings,input,descriptor);
+        size_t rendered = 0;
+        auto provider = indexed_pack_provider(pack.root,pack.pins,[&](const auto&,const auto&) {
+            ++rendered;
+            return std::vector<uint8_t>(tile,0x35);
+        });
+        try {
+            stage_ordered_indexed(engine,mappings,input,descriptor,plan,journal,[]{return 0ull;},work,bindings,provider);
+            throw std::runtime_error("accepted_bad_indexed_pair");
+        } catch (const gpu::Error& e) {
+            const std::string_view reason = e.reason;
+            check(rendered == (fault=="swap" || fault=="directories" ? 0 : 1) && work.next == rendered);
+            check(reason == (fault=="swap" ? "indexed_pair_manifest_mismatch" :
+                fault=="color" ? "indexed_pair_color_mismatch" :
+                fault=="source" ? "indexed_pair_artifact_mismatch" :
+                fault=="stage" ? "invalid_compiled_stage_entry" :
+                fault=="program" ? "indexed_pair_program_mismatch" :
+                fault=="stale" ? "compiled_draw_capture_mismatch" :
+                fault=="binding" ? "indexed_pair_binding_mismatch" : "indexed_pair_draw_mismatch"));
+        }
+        pristine();
+    }
+    pack.write(input,bindings,{});
     enum class Fault { missing, binding, alias, shape, short_plane, no_acquire, kernel, rollback, none };
     for (auto fault : {Fault::missing,Fault::binding,Fault::alias,Fault::shape,Fault::short_plane,
                        Fault::no_acquire,Fault::kernel,Fault::rollback,Fault::none}) {
@@ -68,6 +96,15 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
             return result;
         };
         if (fault == Fault::missing) provider = {};
+        else if (fault == Fault::rollback || fault == Fault::none)
+            provider = indexed_pack_provider(pack.root,pack.pins,[draw=provider](const auto& request,const auto& pair) {
+                check(pair.draw.packet_word_offset == request.bindings.draw && pair.draw.vertex_count == 3 &&
+                      pair.draw.vertex.stage == gpu::CompiledStage::vertex &&
+                      pair.draw.fragment.stage == gpu::CompiledStage::fragment &&
+                      !pair.vertex.source.empty() && !pair.fragment.abi.empty());
+                check(check_indexed_functions(pair));
+                return draw(request);
+            });
         try {
             stage_ordered_indexed(host,mappings,input,descriptor,ordered,journal,[]{return 0ull;},work,passes,provider);
             check(seen == 2 && work.next == 1);

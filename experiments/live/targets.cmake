@@ -174,7 +174,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_compile_options(feedback_metal PRIVATE -fobjc-arc)
     target_link_libraries(feedback_metal PRIVATE ps5_gpu "-framework Foundation" "-framework Metal")
     target_link_libraries(scoped_constant_pixel_test PRIVATE feedback_metal)
-    target_link_libraries(scoped_indexed_plan_test PRIVATE feedback_metal)
+    target_sources(scoped_indexed_plan_test PRIVATE tests/runtime/scoped_indexed_functions.mm)
+    set_source_files_properties(tests/runtime/scoped_indexed_functions.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_target_properties(scoped_indexed_plan_test PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+    target_link_libraries(scoped_indexed_plan_test PRIVATE feedback_metal gpu_compiled_artifact)
 
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
         experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
