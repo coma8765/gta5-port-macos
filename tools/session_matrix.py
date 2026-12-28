@@ -21,6 +21,12 @@ def flips(text):
     return values
 
 
+def session_seconds(text):
+    if not re.fullmatch(r"[1-9][0-9]{0,3}", text) or int(text) > 5400:
+        raise argparse.ArgumentTypeError("expected 1 to 5400 seconds")
+    return int(text)
+
+
 def image(path):
     data = path.read_bytes()
     header = re.match(rb"P6\n([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\n255\n", data)
@@ -59,19 +65,20 @@ def evidence(log, warm, sequence):
     return dict(native_charges=charges, native_blocks=blocks, fex_retired=retired)
 
 
-def launch(live, library, source, targets, expected, directory, warm, *, required_flips, shader_exporter=None):
+def launch(live, library, source, targets, expected, directory, warm, *, required_flips,
+           shader_exporter=None, seconds=1800):
     directory.mkdir(mode=0o700)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
     env["PS5_SCOPED_READBACK_DIR"] = str(directory.resolve())
     command = [live, source, "--execute-session", "--menu-probe-flips", ",".join(map(str, targets)),
-               "--shader-library", library, "--validate-runtime", "--extended-mappings", "--scoped-seconds", "1800"]
+               "--shader-library", library, "--validate-runtime", "--extended-mappings", "--scoped-seconds", str(seconds)]
     if shader_exporter is not None:
         # The renderer creates this directory exclusively on first use.
         command.extend(["--shader-requests", directory.resolve() / "shader-requests",
                         "--shader-exporter", shader_exporter])
     log = directory / "session.log"
     with log.open("wb") as err:
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=err, timeout=1920, env=env)
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=err, timeout=seconds + 120, env=env)
     (directory / "report.json").write_bytes(result.stdout)
     try:
         report = json.loads(result.stdout)
@@ -107,6 +114,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("build", "shader-library", "animal", "pathless", "animal-reference", "pathless-reference", "output"):
         parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--session-seconds", type=session_seconds, default=1800,
+                        help="wall-clock budget per menu probe in seconds (1..5400, default 1800)")
     parser.add_argument("--shader-exporter", type=Path, help="trusted local exporter for extended shader libraries")
     for key in ("animal-flips", "pathless-flips"):
         parser.add_argument("--" + key, required=True, type=flips)
@@ -124,7 +133,7 @@ def main(argv=None):
     for number, guest in enumerate((first, second, first) * 2, 1):
         warm = number > 3
         counts = launch(args.build / "ps5_live", args.shader_library, *guest, args.output / str(number),
-                        warm, shader_exporter=args.shader_exporter,
+                        warm, shader_exporter=args.shader_exporter, seconds=args.session_seconds,
                         required_flips="shared_indexed_flips" if guest is second else "automatic_flips")
         # Only CPU qualification persists. Preserve each fresh result and reuse the third.
         if number < 3:

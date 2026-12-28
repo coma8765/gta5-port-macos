@@ -1533,7 +1533,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             if (!dir || !*dir || (changes && std::string_view(changes) == "1"))
                 throw std::runtime_error("menu_probe_requires_readback");
         }
-        if (!options.seconds || options.seconds > Checkpoints::max_seconds)
+        if (!options.valid_seconds())
             throw std::runtime_error("invalid_scoped_seconds");
         if (options.large_mappings && (options.enabled() || options.extended_mappings))
             throw std::runtime_error("invalid_large_mapping_options");

@@ -1,4 +1,5 @@
 """Exercise the restart driver with generated reports and pixels."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from session_matrix import evidence, launch, main, references
+from session_matrix import evidence, launch, main, references, session_seconds
 
 
 def report(warm=False, blocks=5, charges=17, sequence=30):
@@ -40,17 +41,29 @@ class MatrixTests(unittest.TestCase):
                     launch(root, root, root, (10, 20, 30), (), root / str(index), False,
                            required_flips="automatic_flips")
 
+    def test_seconds(self):
+        self.assertEqual(session_seconds("1"), 1)
+        self.assertEqual(session_seconds("5400"), 5400)
+        for bad in ("", "0", "01", "5401", "-1", "+1", "1.5", "1s", "1 ", "9" * 50):
+            with self.subTest(value=bad), self.assertRaises(argparse.ArgumentTypeError):
+                session_seconds(bad)
+
     def test_restart(self):
         self.check_restart(False)
 
     def test_restart_with_exporter(self):
         self.check_restart(True)
 
-    def check_restart(self, extended):
+    def test_long_probe(self):
+        self.check_restart(False, 5400)
+
+    def check_restart(self, extended, seconds=1800):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
             cache = build / ".cpu-qualification"
             args = ["--build", tmp, "--shader-library", tmp, "--output", str(build / "results")]
+            if seconds != 1800:
+                args.extend(["--session-seconds", str(seconds)])
             samples = ("menu.ppm", "navigation.ppm", "confirmation.ppm")
             for guest, offset in (("animal", 1), ("pathless", 10)):
                 root = build / guest
@@ -79,7 +92,8 @@ class MatrixTests(unittest.TestCase):
                 self.assertEqual((live, mode, option, targets),
                                  (build / "ps5_live", "--execute-session", "--menu-probe-flips", "10,20,30"))
                 self.assertEqual(command[5:7], ["--shader-library", build])
-                tail = ["--validate-runtime", "--extended-mappings", "--scoped-seconds", "1800"]
+                self.assertEqual(kwargs["timeout"], seconds + 120)
+                tail = ["--validate-runtime", "--extended-mappings", "--scoped-seconds", str(seconds)]
                 if extended:
                     directory = Path(env["PS5_SCOPED_READBACK_DIR"])
                     self.assertEqual(directory.stat().st_mode & 0o077, 0)
@@ -107,7 +121,7 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(runs, ["animal", "pathless", "animal"] * 2)
             self.assertEqual(len(requests), 6 if extended else 0)
             expected = references(root)
-            options = dict(shader_exporter=exporter.resolve() if extended else None)
+            options = dict(seconds=seconds, shader_exporter=exporter.resolve() if extended else None)
             # Completed shared feedback alone cannot satisfy the indexed test slot.
             with patch("session_matrix.subprocess.run", run), \
                     patch.dict(result, indexed_flips=0, shared_indexed_flips=0), \

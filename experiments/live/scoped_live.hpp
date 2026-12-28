@@ -22,8 +22,13 @@ struct Checkpoints {
     CpuRequest request{CpuRequest::automatic};
 
     static constexpr uint64_t max_seconds = 1800;
+    static constexpr uint64_t max_probe_seconds = 5400;
     uint64_t seconds = 360;
     unsigned guest_clock_divisor = 1;
+
+    bool valid_seconds() const {
+        return seconds && seconds <= (menu.enabled() ? max_probe_seconds : max_seconds);
+    }
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
@@ -73,7 +78,7 @@ struct Checkpoints {
                 auto result = std::from_chars(arg.data(), end, value);
                 if (result.ec != std::errc{} || result.ptr != end || !value) return false;
                 if (flag == "--scoped-seconds") {
-                    if (timeout_set || arg.front() == '0' || value > max_seconds) return false;
+                    if (timeout_set || arg.front() == '0') return false;
                     timeout_set = true;
                     seconds = value;
                 } else if (flag == "--guest-clock-divisor") {
@@ -89,6 +94,8 @@ struct Checkpoints {
         }
         if ((shader_requests && !shader_library) || (shader_exporter && !shader_requests) ||
             (shader_store && !shader_exporter)) return false;
+        // The menu flag may follow the deadline on the command line.
+        if (!valid_seconds()) return false;
         if (menu.enabled() && until_submission) return false;
         if ((menu.enabled() || until_submission) && (enabled() || capture || gpu_directory)) return false;
         // Neither archive size profile covers the large direct-memory budget.
