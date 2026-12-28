@@ -90,10 +90,18 @@ struct Fixture {
 };
 
 // Simulate the live packet layout offline. No frame submission or display.
-std::vector<uint8_t> synthetic_pair() {
+std::vector<uint8_t> synthetic_pair(bool primitive = false) {
     // Explicit constant position (0,0,0,1). Export a constant packed
     // fragment color to each declared MRT. Only MRT0 has writes enabled.
-    const Words vs{0x7e120280,0x7e140280,0x7e040280,0x7e0602f2,0xf80008cf,0x03020a09,0xbf810000};
+    Words vs{0x7e120280,0x7e140280,0x7e040280,0x7e0602f2};
+    if (primitive) {
+        // Extract the primitive count, set EXEC, export one primitive,
+        // then set EXEC from the vertex count before exporting position.
+        vs.insert(vs.end(), {0x9384ff03,0x80008,0x818404c0,0x90fe04c1,
+                             0xf8000941,0,0xbf800000,
+                             0x8704ff03,255,0x818404c0,0x90fe04c1});
+    }
+    vs.insert(vs.end(), {0xf80008cf,0x03020a09,0xbf810000});
     Words ps{0x7e040280,0x7e0602f2,0x5e080503,0x5e0a0702};
     for (Word i = 0; i < 6; ++i) {
         const Word done = i == 5 ? 0x1800 : 0;
@@ -104,6 +112,11 @@ std::vector<uint8_t> synthetic_pair() {
     auto& capture = f.capture;
     capture.origin = ps5::gpu::Origin::live;
     auto& stream = capture.commands.words;
+    if (primitive) {
+        auto instances = std::ranges::find(stream, 0xc0002f00u);
+        check(instances != stream.end() && instances+1 != stream.end());
+        instances[1] = 1; // One triangle, three distinct vertices.
+    }
     const Words draw(stream.end()-5,stream.end());
     stream.resize(stream.size()-draw.size());
     std::vector<size_t> offsets;
@@ -186,15 +199,16 @@ void ordinary_draw() {
 }
 
 int main(int argc, char** argv) try {
-    const auto bytes = synthetic_pair();
-    if (argc == 3 && std::string_view(argv[1]) == "--write-synthetic") {
+    const bool primitive = argc == 3 && std::string_view(argv[1]) == "--write-primitive";
+    const auto bytes = synthetic_pair(primitive);
+    if (argc == 3 && (primitive || std::string_view(argv[1]) == "--write-synthetic")) {
         std::ofstream out(argv[2],std::ios::binary);
         out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
         out.close();
         if (!out) throw std::runtime_error("cannot write synthetic submission");
         return 0;
     }
-    if (argc != 1) throw std::runtime_error("usage: indexed_stage_request_test [--write-synthetic PATH]");
+    if (argc != 1) throw std::runtime_error("usage: indexed_stage_request_test [--write-synthetic|--write-primitive PATH]");
     Fixture f;
     auto pass = f.pass();
     unsigned visits = 0;

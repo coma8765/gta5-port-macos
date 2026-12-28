@@ -640,7 +640,7 @@ int run_frame(const char* path, const std::filesystem::path& directory) {
 }
 
 auto compile_indexed(const RecompileRequest& request) {
-    if (request.shader.stage == ShaderStage::Vertex && request.context.waveSize == 64)
+    if (request.shader.stage == ShaderStage::Vertex)
         check_vertex_launch(request);
     RequestMemoryView bounded(request.context.memory);
     const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);

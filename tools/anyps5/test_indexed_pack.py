@@ -95,12 +95,33 @@ class IndexedPack(unittest.TestCase):
         vertex("s3", [0x7e120203], error)
         # An unconditional write kills the incoming definition.
         vertex("overwrite", [0xbe830380, 0x7e140203, 0x7e120280])
-        # Extract either byte into s4, set EXEC to ~0ull >> (64 - s4),
-        # then export v5. An off-by-one mask must fail the proof.
+        # Only the vertex count can guard the position export.
         for name, extract in (("low", [0x8704ff03, 255]), ("high", [0x9384ff03, 0x80008])):
             tail = [0x90fe04c1, 0xf80008cf, 0x05050505]
-            vertex(name, extract + [0x818404c0] + tail)
+            vertex(name, extract + [0x818404c0] + tail, error if name == "high" else None)
             vertex(name + "_short", extract + [0x818404bf] + tail, error)
+
+    def test_primitive_mask(self):
+        subprocess.run([fixture, "--write-primitive", self.frame], check=True)
+        data = self.frame.read_bytes()
+        effect = data.index(struct.pack("<II", 0xf8000941, 0))
+        stages = data.index(struct.pack("<II", 0x2d5, 0x02002000)) + 4
+        for wave in (32, 64):
+            def check(name, words, error="unsupported_indexed_vertex_launch_state"):
+                changed = bytearray(data)
+                struct.pack_into("<I", changed, stages, 0x02002000 | (0x400000 if wave == 32 else 0))
+                struct.pack_into("<" + "I"*len(words), changed, effect, *words)
+                struct.pack_into("<I", changed, len(changed)-4, zlib.crc32(changed[:-4]))
+                self.frame.write_bytes(changed)
+                self.compile_pair(0, name + str(wave), error)
+
+            check("primitive", (0xf8000941, 0), None)
+            check("position", (0xf80008cf, 0x03020a09))
+            # v_mov_b32 v2,1.0 under the primitive mask, then restore
+            # vertex EXEC. A triangle should get Z=[1,0,0]. A synthetic
+            # full mask folds this to Z=[1,1,1] before SPIR-V emission.
+            check("masked_z", (0x7e0402f2, 0xbf800000))
+            check("primitive_and_masked_z", (0xf8000941, 0, 0x7e0402f2))
 
     def test_receipt_pipe(self):
         if not translator:

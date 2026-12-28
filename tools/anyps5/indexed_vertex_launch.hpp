@@ -11,8 +11,9 @@
 namespace {
 using namespace ShaderRecompiler;
 // Match the indexed vertex front end before any constants have been folded.
-// AnyPS5 synthesizes s2 and s3 from the requested subgroup width, so a
-// wider target is safe only if those launch values cannot escape as data.
+// AnyPS5 synthesizes both counts in s3 from the subgroup width. In a
+// triangle draw the number of primitives can be smaller than the number
+// of vertices. Check the two masks independently on both guest widths.
 void check_vertex_launch(const RecompileRequest& req) {
     const auto& cx = req.context;
     const auto decoded = RdnaInstructionDecoder{}.Decode(req.shader.code);
@@ -55,7 +56,10 @@ void check_vertex_launch(const RecompileRequest& req) {
         if (reg == 2) { require(!s2); s2 = v->Argument(1); }
         if (reg == 3) { require(!s3); s3 = v->Argument(1); }
     }
-    require(literal(s2, (64u << 12) | (64u << 22)) && literal(s3, 64u | (64u << 8)));
+    const auto lanes = cx.waveSize;
+    require((lanes == 32 || lanes == 64) && req.target.subgroupSize == lanes &&
+            prog.Resources().stage == IrShaderStage::Vertex &&
+            literal(s2, (lanes << 12) | (lanes << 22)) && literal(s3, lanes | (lanes << 8)));
     SsaBuilder{}.Rewrite(prog);
     DeadCodeEliminator d;
     d.RemoveIdentities(prog);
@@ -73,10 +77,11 @@ void check_vertex_launch(const RecompileRequest& req) {
         // pinned translator's scalar BFE expansion before constant folding.
         Value count = first;
         require(first->Argument(0) == s3);
-        if (first->Opcode() == BitwiseAnd32) {
+        const bool primitive = first->Opcode() == ShiftRightLogical32;
+        if (!primitive) {
+            require(first->Opcode() == BitwiseAnd32);
             require(literal(first->Argument(1), 255));
         } else {
-            require(first->Opcode() == ShiftRightLogical32);
             auto field = [&](Value v, unsigned offset, unsigned bits) {
                 return v->Opcode() == BitFieldUExtract && literal(v->Argument(0), 0x80008) &&
                        literal(v->Argument(1), offset) && literal(v->Argument(2), bits);
@@ -97,8 +102,7 @@ void check_vertex_launch(const RecompileRequest& req) {
             require(valid->Opcode() == INotEqual32 && valid->Argument(0) == width &&
                     literal(valid->Argument(1), 0) && literal(count->Argument(2), 0));
         }
-        // ~0ull >> (64 - width) covers exactly the participating width.
-        // The mask itself may never escape, even through one of its words.
+        // ~0ull >> (64 - count). Neither the count nor the raw mask may escape.
         Value distance = only(count, ISub32, 1);
         Value mask = only(distance, ShiftRightLogical64, 1);
         Value ones = mask->Argument(0);
@@ -111,26 +115,46 @@ void check_vertex_launch(const RecompileRequest& req) {
             require(literal(word->Argument(1), k) && !half[k]);
             half[k] = word;
         }
-        require(half[0] && half[1]);
-        for (unsigned k : {0u, 1u}) for (Value use : half[k]->Uses()) {
+        const unsigned words = lanes / 32;
+        require(half[0] && bool(half[1]) == (words == 2));
+        for (unsigned k = 0; k < words; ++k) for (Value use : half[k]->Uses()) {
             if (use->Opcode() == BitwiseAnd32) {
-                // AND with the corresponding ballot word is the identity
-                // because no ballot bit outside the width can be set.
+                // Only the vertex mask covers every participating vertex.
                 Value bits = use->Argument(1);
-                require(use->Argument(0) == half[k] && bits->Opcode() == CompositeExtractU32x4 &&
+                require(!primitive && use->Argument(0) == half[k] && bits->Opcode() == CompositeExtractU32x4 &&
                         bits->Argument(0)->Opcode() == Ballot && literal(bits->Argument(1), k));
                 continue;
             }
-            // A participating invocation's own mask bit is always set.
-            require(use->Opcode() == SelectU32 && use->Argument(1) == half[0] && use->Argument(2) == half[1]);
-            Value cmp = use->Argument(0);
-            require(cmp->Opcode() == ULessThan32 && cmp->Argument(0)->Opcode() == LaneId &&
-                    literal(cmp->Argument(1), 32));
-            Value shifted = only(use, ShiftRightLogical32, 0);
+            if (primitive) require(half[k]->UseCount() == 1);
+            // Wave32 reads the low word directly. Wave64 selects by lane.
+            Value shifted = use;
+            if (words == 2) {
+                require(use->Opcode() == SelectU32 && use->Argument(1) == half[0] && use->Argument(2) == half[1]);
+                shifted = only(use, ShiftRightLogical32, 0);
+            } else {
+                require(use->Opcode() == ShiftRightLogical32 && use->Argument(0) == half[0]);
+            }
             Value index = shifted->Argument(1);
             Value bit = only(shifted, BitwiseAnd32, 0);
-            require(index->Opcode() == BitwiseAnd32 && index->Argument(0) == cmp->Argument(0) &&
+            require(index->Opcode() == BitwiseAnd32 && index->Argument(0)->Opcode() == LaneId &&
                     literal(index->Argument(1), 31) && literal(bit->Argument(1), 1));
+            if (words == 2) {
+                Value cmp = use->Argument(0);
+                require(cmp->Opcode() == ULessThan32 && cmp->Argument(0) == index->Argument(0) &&
+                        literal(cmp->Argument(1), 32));
+            }
+            if (primitive) {
+                // The high byte can only guard a primitive export. The
+                // pinned EmitSetAttribute stores that target in mesh stages
+                // only. A vertex write under this predicate is observable.
+                Value pred = only(bit, INotEqual32, 0);
+                require(literal(pred->Argument(1), 0));
+                Value output = only(pred, SetAttribute, 1);
+                const auto i = output->Flags<ExportFlags>().index;
+                const auto& exports = prog.Metadata().exportInfo;
+                require(i < exports.size() && exports[i].kind == ExportTargetKind::Primitive &&
+                        exports[i].target == 0x14);
+            }
         }
     }
 }

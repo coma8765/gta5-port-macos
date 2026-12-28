@@ -407,11 +407,12 @@ independent non-mesh passes and does not execute queue effects.
 
 Rebuild both `first_draw` and `translate_stage` for indexed export. The vertex
 request uses the recorded guest wave width so a wave64 ballot keeps both words.
-For wave64 the pinned compiler also changes its synthetic launch registers.
-Before constant folding, the exporter checks that the incoming `s2` is dead
-and the incoming `s3` only supplies counts for full-width execution masks.
-It accepts a mask only when used to read the invocation's own bit or to
-intersect the matching word of a ballot. Any other live use fails export.
+On both wave sizes, the pinned compiler synthesizes the vertex and primitive
+counts in `s3` from the wave width. Before constant folding, the exporter
+requires the incoming `s2` to be dead. The low byte of `s3` may form a vertex
+mask for self-bit tests and intersections with matching ballot words. The
+high byte counts primitives. Its mask may only guard a primitive export
+that the vertex backend ignores. Any other live use fails export.
 After validation, `indexed_pack.py` selects `indexed-vertex` mode. It replaces
 a read of the invocation's own ballot bit with the original predicate in memory.
 A wave-wide skip can become a local branch only when the skipped region has
