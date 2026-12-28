@@ -4,6 +4,14 @@
 
 namespace ps5::runtime::live_profile::scoped_detail {
 
+// AnyPS5 7251c7a8 Graphics/src/State.cpp decodePolygonMode. POLY_MODE
+// zero fills regardless of the type fields. KEEP_TOGETHER only affects
+// scheduling. Winding is immaterial without culling, and rects ignore cull.
+inline bool chain_filled(uint32_t raster, bool rectangle) {
+    if ((raster & ~0x010007ffu) || (!rectangle && (raster & 3))) return false;
+    return !(raster & 0x18) || (raster & 0x7f8) == 0x248;
+}
+
 // The effect decoder accepts normalized linear sampling with wrap on X/Y.
 // Resolve the four taps independently, including across tile and image edges.
 inline std::array<float,4> chain_sample(gpu::TiledSurface image, std::span<const uint8_t> data,
@@ -39,9 +47,9 @@ inline void raster_chain_effect_to(const std::array<ScopedEffectVertex,3>& verti
         require(cx.contains(key));
         return cx.at(key);
     };
-    require(reg(0x204) == 0x80000 && (reg(0x205) & ~3u) == 0x1000248);
+    require(reg(0x204) == 0x80000 && chain_filled(reg(0x205),true));
     const bool blend = reg(0x1e0) == 0x65010501;
-    require(blend || reg(0x1e0) == 0x20010001);
+    require(blend || !(reg(0x1e0) & 0xc000e000u));
     gpu::TiledSurface image{};
     if (pixel.textured) {
         image = gpu::tiled_image_geometry(pixel.image);
@@ -52,7 +60,10 @@ inline void raster_chain_effect_to(const std::array<ScopedEffectVertex,3>& verti
     // makes all interpolants affine over the inferred fourth corner.
     std::array<int64_t,3> x,y;
     const auto& [ox,oy,w,h] = viewport;
-    bool direct = !ox && !oy && w == surface.width && h == surface.height &&
+    // The existing tile helper also checks these precise encodings.
+    // Other equivalent states take the general raster path.
+    bool direct = (reg(0x205) & ~3u) == 0x1000248 && (blend || reg(0x1e0) == 0x20010001) &&
+                  !ox && !oy && w == surface.width && h == surface.height &&
                   scissor == std::array{0u,0u,surface.width,surface.height} &&
                   (!pixel.textured || (image.width == surface.width && image.height == surface.height)) &&
                   vertices[1].position[2] == vertices[2].position[2];

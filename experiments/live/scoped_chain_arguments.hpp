@@ -2,9 +2,10 @@
 
 #include "gpu/draw_packet.hpp"
 #include "gpu/submission.hpp"
+#include <algorithm>
 #include <array>
-#include <bit>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -16,6 +17,7 @@ struct ChainDrawPackets {
     std::span<const uint32_t> words;
     uint64_t inherited_base{};
     gpu::DrawState inherited_indices{};
+    std::optional<uint32_t> inherited_offset;
     auto begin() const { return words.begin(); }
     auto end() const { return words.end(); }
 };
@@ -23,7 +25,7 @@ struct ChainDrawPackets {
 inline uint64_t chain_argument_base(std::span<const uint32_t> packet, auto&& require) {
     require(packet.size()==4 && packet[0]==0xc0021100 && packet[1]==1);
     const auto base=packet[2] | (uint64_t(packet[3])<<32);
-    require(base && !(base&7) && base<(1ull<<48));
+    require(base && !(base&3) && base<(1ull<<48));
     return base;
 }
 
@@ -55,12 +57,16 @@ inline bool validate_chain_indirect(std::span<const uint32_t> packet, auto&& req
     const auto p = multi ? packet.subspan(3,10) : packet;
     const bool indexed = p[0]==(multi ? 0xc0083800u : 0xc0032500u);
     require(indexed || p[0]==(multi ? 0xc0082c00u : 0xc0032400u));
-    require(p[2]==0x280 && p[3]==0x280 && p.back()==(indexed ? 0u : 2u));
+    // AnyPS5 7251c7a8 Pm4.cpp: zero also denotes no SGPR destination.
+    auto disabled = [](uint32_t location) { return !location || location==0x280; };
+    require(disabled(p[2]) && disabled(p[3]) && p.back()==(indexed ? 0u : 2u));
     if (multi) {
         require(packet[0]==0xc0017904 && packet[1]==0x342 &&
                 packet[2]==(indexed ? 0xc6000005u : 0xc6000008u) &&
                 packet[13]==0xc0017904 && packet[14]==0x342 && packet[15]==0xc6000000);
-        require((p[4]&~0x40000000u)==0x280 && p[5] && p[8]>=(indexed ? 20u : 16u) && !(p[8]&3));
+        require(disabled(p[4]&~0x40000000u) && p[8]>=(indexed ? 20u : 16u) && !(p[8]&3));
+        if (p[4]&0x40000000u) require((p[6] || p[7]) && !(p[6]&3) && p[7]<=0xffff);
+        else require(!p[6] && !p[7]);
     }
     return indexed;
 }
@@ -70,12 +76,12 @@ struct ChainDrawRange {
     std::vector<uint32_t> ids;
 };
 
-// The packet and resource collector establish the 16/20-byte record sizes.
-// Decode the fields in MTLDraw[Indexed]PrimitivesIndirectArguments order.
-// Disabled SGPR locations and one instance make records independent. Keep
-// every complete triple in issue order, with no changes to direct draw state.
+// AnyPS5 7251c7a8 Execution/include/Pm4.hpp and Driver/Draw/Draw.cpp.
+// Record startVertex, vertexOffset and startInstance are SGPR payloads.
+// With disabled destinations only firstIndex selects a buffer window.
+// Non-indexed records each begin at the current GE_INDX_OFFSET.
 inline ChainDrawRange chain_indirect_range(std::span<const uint32_t> packet, uint64_t base,
-        auto&& input, auto&& require, const gpu::DrawState& indices = {}) {
+        auto&& input, auto&& require, const gpu::DrawState& indices = {}, uint32_t indx_offset = 0) {
     using W = uint32_t;
     constexpr uint64_t limit = 1ull<<48;
     const bool indexed = validate_chain_indirect(packet,require);
@@ -83,19 +89,18 @@ inline ChainDrawRange chain_indirect_range(std::span<const uint32_t> packet, uin
     const auto p = multi ? packet.subspan(3,10) : packet;
     const W size = indexed ? 20 : 16;
     W records=1, stride=size;
-    require(base && !(base&7) && !(p[1]&3) && base<=limit-size-p[1]);
+    require(base && !(base&3) && !(p[1]&3) && base<=limit-size-p[1]);
     if (multi) {
         stride=p[8];
         records=p[5];
         if (p[4]&0x40000000u) {
             const auto at=p[6] | (uint64_t(p[7])<<32);
-            require(at && !(at&3) && at<=limit-4);
             const auto count=input(at,4);
             require(count.size()==4);
             std::memcpy(&records,count.data(),4);
-            require(records<=p[5]);
-            if (!records) return {};
+            records=std::min(records,p[5]);
         }
+        if (!records) return {};
     }
     const uint64_t extent=uint64_t(records-1)*stride+size;
     const uint64_t at=base+p[1];
@@ -110,32 +115,29 @@ inline ChainDrawRange chain_indirect_range(std::span<const uint32_t> packet, uin
     for (W i=0;i<records;++i) {
         std::array<W,5> args{};
         std::memcpy(args.data(),data.data()+size_t(i)*stride,size);
-        const auto [count,instances,first,offset,base_instance]=args;
-        require(instances==1 && !base_instance && count && !(count%3) &&
-                count<=max_vertices-result.count);
+        const W count=args[0], instances=args[1];
+        if (!count || !instances) continue;
+        require(instances==1 && !(count%3) && count<=max_vertices-result.count);
         if (!indexed) {
-            require(!offset && gpu::generic_draw_range(count,first));
-            if (records==1) return {first,count};
-            for (W j=0;j<count;++j) result.ids.push_back(first+j);
+            require(gpu::generic_draw_range(count,indx_offset));
+            if (records==1) return {indx_offset,count};
+            for (W j=0;j<count;++j) result.ids.push_back(indx_offset+j);
         } else {
             // Same index window as DRAW_INDEX_OFFSET_2. Reuse the platform
             // capacity, element alignment and 48-bit extent checks.
             require(!(indices.type&0xc0));
             gpu::DrawPacket view;
             try {
-                view=indices.decode(std::array<W,5>{0xc0033500,count,first,count,0},0);
+                view=indices.decode(std::array<W,5>{0xc0033500,count,args[2],count,0},0);
             } catch (const gpu::Error&) {
                 require(false);
             }
             const auto raw=input(view.address,view.bytes);
             require(raw.size()==view.bytes);
-            const int64_t bias=std::bit_cast<int32_t>(offset);
             for (W j=0;j<count;++j) {
                 W index{};
                 std::memcpy(&index,raw.data()+size_t(j)*view.width,view.width);
-                const auto id=bias+index;
-                require(id>=0 && id<=UINT32_MAX);
-                result.ids.push_back(W(id));
+                result.ids.push_back(index);
             }
         }
         result.count+=count;
