@@ -222,9 +222,30 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
-         warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         state_transfer=False, skip_pairs=(), flag_flow=False, frame_offsets=False):
+def emit(blocks, spans, observed, regions=None, graphs=(), *, offsets=None,
+         state_transfer=False, skip_pairs=(), **options):
+    # Validate the frozen pair selection before opening a private output.
+    shortcuts = continuations(blocks)
+    graphs = tuple(graphs)
+    if state_transfer:
+        import native_graph
+        if offsets is None or regions:
+            raise ValueError('state transfer requires graph offsets without regions')
+        pairs = native_graph.pairs(blocks, offsets, graphs, shortcuts)
+        # Filter the frozen ranking. Dropping an unprofitable version must
+        # not bring a previously untested pair into the emitted program.
+        if any(not 1 <= rank <= len(pairs) for rank in skip_pairs):
+            raise ValueError('unknown state transfer pair rank')
+        graphs += tuple(pair for rank, pair in enumerate(pairs, 1) if rank not in skip_pairs)
+    elif skip_pairs:
+        raise ValueError('pair exclusions require state transfer')
+    return _emit(blocks, spans, observed, regions, graphs, shortcuts, offsets=offsets,
+                 state_transfer=state_transfer, **options)
+
+
+def _emit(blocks, spans, observed, regions, graphs, shortcuts, *, offsets, state_transfer,
+          stack=False, warm=None, warm_fallback_only=False, lazy_flags=False,
+          edge_accounting=False, flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     # Plan the exact public entries once. A single observed interior PC
@@ -261,7 +282,6 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             return f'[[clang::musttail]] return b{target}(m);'
         return 'return;'
 
-    shortcuts = continuations(blocks)
     # Dispatcher::validate checks these executable spans byte-for-byte.
     # Every shortcut must be covered by that proof, including the target
     # placed in a host hint by a direct CALL. No hint crosses a dispatch.
@@ -281,19 +301,6 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if j < 0 or target - starts[j] >= len(spans[j][1]):
                 raise ValueError('unvalidated region entry')
         yield from native_region.emit(path, blocks, bind, lower, fuse)
-    graphs = tuple(graphs)
-    if state_transfer:
-        import native_graph
-        if offsets is None or regions:
-            raise ValueError('state transfer requires graph offsets without regions')
-        pairs = native_graph.pairs(blocks, offsets, graphs, shortcuts)
-        # Filter the frozen ranking. Dropping an unprofitable version must
-        # not bring a previously untested pair into the emitted program.
-        if any(not 1 <= rank <= len(pairs) for rank in skip_pairs):
-            raise ValueError('unknown state transfer pair rank')
-        graphs += tuple(pair for rank, pair in enumerate(pairs, 1) if rank not in skip_pairs)
-    elif skip_pairs:
-        raise ValueError('pair exclusions require state transfer')
     graph_roots = set()
     for graph in graphs:
         import native_graph
@@ -554,12 +561,13 @@ def main():
         print('experimental regions', len(regions), 'cloned instructions',
               sum(len(blocks[pc]) for path in regions.values() for pc in path))
     os.umask(0o077)
+    lines = emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
+                 offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
+                 state_transfer=args.graph_state_transfer, skip_pairs=args.graph_skip_pair,
+                 lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
+                 flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets)
     with args.output.open('x') as f:
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
-                         offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
-                         state_transfer=args.graph_state_transfer, skip_pairs=args.graph_skip_pair,
-                         lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
-                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):
+        for line in lines:
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

@@ -184,7 +184,8 @@ class GraphTest(unittest.TestCase):
         self.assertIn(f'void graph{BASE+32}(', text)
         self.assertEqual(render([1, 2]), '\n'.join(arm.emit(blocks, spans, set(), offsets=weights)))
         with self.assertRaisesRegex(ValueError, 'unknown state transfer pair'):
-            render([3])
+            # Invalid CLI options must fail before opening the output file.
+            arm.emit(blocks, spans, set(), offsets=weights, state_transfer=True, skip_pairs=[3])
 
     def test_transfer_live_and_recovery_masks(self):
         # B overwrites EAX. A's result remains observable at B's guard.
