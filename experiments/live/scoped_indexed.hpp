@@ -18,10 +18,11 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
         QueueCompletion& completions, IndexedDispatchAudit* audit,
         IndexedLiveQueue& indexed_queue) {
-    const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
+    bool independent_inputs = false;
+    const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture, &independent_inputs);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
-                     .indexed_dependencies(draw_offset, copy_offset);
+                     .indexed_dependencies(draw_offset, copy_offset, independent_inputs ? &vm : nullptr);
     if (!extra.missing.empty()) {
         const auto& range = extra.missing.front();
         throw gpu::Error{"missing_indexed_dependency", draw_offset, range.address, range.bytes, "resource"};
