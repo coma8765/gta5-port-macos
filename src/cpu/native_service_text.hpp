@@ -29,8 +29,8 @@ struct ScalarRun {
 // Borrowed by the paused session owner. An epoch of zero forbids both
 // lookup and publication, even when a previous proof still matches.
 struct NativeServiceText {
-    // Live execution may inspect only immutable, readable code using the
-    // checked shared map. No fallback read or publication is permitted.
+    // Inspect immutable instructions, including execute-only text. This
+    // grants no guest data access and cannot publish a pending GPU write.
     virtual bool read_scalar_text(uint64_t, std::span<uint8_t>) { return false; }
     virtual Exit run_with_scalar(unsigned, uint64_t, std::chrono::steady_clock::time_point,
                                  uint64_t, NativeScalarService&) {

@@ -66,8 +66,10 @@ void exercise(Case scenario) {
         const cpu::GpuWriteRange fence{data + 3 * 4096, 8};
         check(engine->defer_gpu_writes({&fence, 1}, [&] { ++joined; }), "disjoint fence");
         std::array<uint8_t, 5> bytes;
-        check(engine->memory().read(code, bytes) != cpu::CopyResult::ok &&
-              direct.compiled(ret, slot, plt), "instruction proof granted guest data access");
+        check(engine->memory().read(code, bytes) == cpu::CopyResult::protected_access &&
+              direct.compiled(ret, slot, plt) &&
+              engine->memory().read(code, bytes) == cpu::CopyResult::protected_access,
+              "instruction proof granted guest data access");
     }
     if (scenario == Case::ready) {
         const auto& request = calls.request;
