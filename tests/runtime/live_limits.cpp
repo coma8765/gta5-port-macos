@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "scoped_live.hpp"
 #include "window.hpp"
 #include "gpu_launch.hpp"
 #include "fex_defaults.hpp"
@@ -16,6 +17,30 @@
 #include <utility>
 
 using namespace ps5::runtime;
+
+void scoped_failure_report() {
+    // Observe only bytes explicitly flushed before normal process cleanup.
+    struct Capture : std::stringbuf {
+        std::string published;
+        const std::ios::fmtflags flags = std::cout.flags();
+        std::streambuf* previous = std::cout.rdbuf(this);
+        ~Capture() override {
+            std::cout.rdbuf(previous);
+            std::cout.flags(flags);
+        }
+        int sync() override {
+            published = str();
+            return 0;
+        }
+    } output;
+    live_profile::Checkpoints options;
+    options.seconds = 0; // Rejected before opening content or creating an engine.
+    const std::atomic_bool interrupted{false};
+    const int status = live_profile::run_live_session("missing-source", interrupted, options, Backend::unicorn, nullptr);
+    if (status != 1 || !output.published.ends_with("}\n") ||
+        output.published.find(R"("executed":false,"reason":"invalid_scoped_seconds")") == std::string::npos)
+        throw std::logic_error("scoped failure report was not flushed intact");
+}
 
 void clockless_launch_limits() {
     using namespace std::chrono_literals;
@@ -779,6 +804,7 @@ int main(int argc, char** argv) {
     backend_requirements();
     cpu_gpu_selection();
     primary_fex_defaults();
+    scoped_failure_report();
     clockless_launch_limits();
     stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
