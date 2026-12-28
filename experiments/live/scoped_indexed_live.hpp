@@ -33,6 +33,19 @@ public:
             return {};
         }
     }
+    // Only the fresh graphics executor can prove a taken child restored
+    // its parent. History errors precede pinning. Journal protection and
+    // commit errors must escape and abort the transaction.
+    [[nodiscard]] IndexedRasterQueue pending_initial(const gpu::SubmissionCapture& capture,
+                                                      ScopedWriteSet& journal) const {
+        if (!tools) return {};
+        try {
+            return raster.pending_initial(capture,journal);
+        } catch (const gpu::Error&) {
+            return {};
+        }
+    }
+
     void publish(IndexedRasterQueue next) { raster = std::move(next); }
 
     void retired_other(const gpu::SubmissionCapture& capture, bool complete_parent) {
