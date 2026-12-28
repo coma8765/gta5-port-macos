@@ -823,13 +823,23 @@ Use a separate [owner CPU sample](../experiments/live/arm_pc_sample.md)
 on matching guest work. Neither diagnostic alone establishes an upper
 bound on all active guest threads. Keep both out of scored runs.
 
-`ARM_ARENA` reports a one-time snapshot at the first validated dispatch.
-The probe reserves an inaccessible extent beginning at guest offset zero
-or tries simultaneous bounded segments. It reports the mapped and
-reserved bytes, host page size, reservation time and resident bytes before
-and during reservation. It immediately releases its reservations. CPU,
-services and GPU continue to share the existing backing. A successful
-reservation establishes address space availability at that instant only.
+`ARM_ARENA` takes snapshots at first validated offset dispatch and after
+`ARM_ARENA_ACTIVITY 1` if active on the first frame. In each
+round (0 first, 1 repeat) it reserves an inaccessible contiguous extent
+from guest offset zero, releases it, then measures simultaneous bounded
+segments, one per region. `zero_based` identifies the strategy even on
+failure. Check `error` (errno), `released` against `reservations`, and
+`success` before comparing reservation latency and process RSS deltas.
+`holes` counts bytes within the extent. Of the occupied prospective host
+pages, `partial` have holes, `mixed` have differing mapped permissions and
+`split` span multiple regions. These overlap. `gpu_only_pages` uses guest
+page units. No trial replaces or copies existing backing.
+
+`ARM_ARENA_ACTIVITY` gives cumulative successful map, unmap, rollback,
+protection, write fence, nonempty release and read watch update counts
+for the memory owner at each reported frame. The range totals include
+repeat installations. Difference successive rows for deltas. See the
+[arena decision](arm-arena.md) before using these diagnostics.
 
 ### Sampling scalar transfers separately from checks
 
