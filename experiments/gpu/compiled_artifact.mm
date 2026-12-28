@@ -2828,9 +2828,11 @@ MTLVertexFormat indexed_vertex_format(Word format) {
 }
 }
 
-std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue> queue, const IndexedAttachment& target,
-        std::span<const uint8_t> initial, IndexedBatchItem item, NSDictionary* vertex_abi,
-        const IndexedBindingInputs& in) {
+namespace {
+// All borrowed spans and the binding closure refer to this stack frame.
+// Encode synchronously while the resolved buffers and sampled views exist.
+void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSDictionary* vertex_abi,
+        const IndexedBindingInputs& in, auto&& encode) {
     @autoreleasepool {
         const auto device = queue.device;
         if (!device.hasUnifiedMemory || item.vertex.device != device || item.fragment.device != device)
@@ -2914,13 +2916,10 @@ std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue> queue, const
                 [encoder setFragmentSamplerState:sampler atIndex:ps.sampler];
             }
         };
-        return replay_indexed_batch(queue,target,initial,{&item,1});
+        encode(item);
     }
 }
-}
 
-namespace ps5::gpu {
-namespace {
 void validate_indexed_outputs(const IndexedBatchItem& draw) {
     // Only full RGBA MRT0 reaches memory. Require a dense declaration
     // and matching float4 ABI even for the discarded MRTs.
@@ -2959,40 +2958,56 @@ MTLPixelFormat validate_indexed_plane(const IndexedAttachment& a, size_t size) {
     check_resource_range(a.color.address,size);
     return MTLPixelFormatBGRA8Unorm;
 }
+
+void encode_indexed_draw(metal::OrderedPasses& passes, id<MTLTexture> output,
+                         const IndexedAttachment& target, const IndexedBatchItem& d) {
+    validate_indexed_outputs(d);
+    const auto blend = decode_blend_equations(d.blend_control,0);
+    const auto& r = d.raster;
+    if (r.topology != PrimitiveTopology::triangle_list || r.first_vertex || !r.vertex_count ||
+        r.vertex_count%3 || !d.instances || r.vertex_count > generic_vertex_budget/d.instances ||
+        (d.index_width != 2 && d.index_width != 4) || d.indices.size() != size_t(r.vertex_count)*d.index_width ||
+        d.base_vertex > INT32_MAX || !d.bind || !std::isfinite(r.x) || !std::isfinite(r.y) ||
+        !(r.width > 0 && r.width <= 16384 && r.height > 0 && r.height <= 16384) ||
+        !r.scissor_width || !r.scissor_height || r.left >= target.width || r.top >= target.height ||
+        r.scissor_width > target.width-r.left || r.scissor_height > target.height-r.top)
+        fail("invalid_indexed_geometry");
+    auto device = output.device;
+    if (!device.hasUnifiedMemory || d.vertex.device != device || d.fragment.device != device ||
+        d.vertex.functionType != MTLFunctionTypeVertex || d.fragment.functionType != MTLFunctionTypeFragment)
+        fail("invalid_indexed_device_or_stage");
+    auto desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = d.vertex;
+    desc.fragmentFunction = d.fragment;
+    desc.vertexDescriptor = d.layout;
+    desc.colorAttachments[0].pixelFormat = output.pixelFormat;
+    configure_blend(desc.colorAttachments[0],blend);
+    auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+    if (!pipeline) fail("indexed_pipeline_setup");
+
+    auto index = [device newBufferWithBytes:d.indices.data() length:d.indices.size()
+                                   options:MTLResourceStorageModeShared];
+    auto encoder = passes.begin(output,false);
+    if (!index || !encoder) fail("indexed_encoder_setup");
+    const auto primitive = metal::bind_raster(encoder,pipeline,r,nil);
+    [encoder setFrontFacingWinding:d.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
+    [encoder setCullMode:d.cull_back ? MTLCullModeBack : MTLCullModeNone];
+    d.bind(encoder);
+    [encoder drawIndexedPrimitives:primitive indexCount:r.vertex_count
+        indexType:d.index_width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+        indexBuffer:index indexBufferOffset:0 instanceCount:d.instances baseVertex:d.base_vertex baseInstance:0];
+    passes.close();
 }
 
-std::vector<uint8_t> replay_indexed_batch(id<MTLCommandQueue> queue, const IndexedAttachment& target,
-        std::span<const uint8_t> initial, std::span<const IndexedBatchItem> items) {
+// A store/load boundary between draws preserves attachment precision. The
+// same shared texture survives command-buffer retirement until finish().
+template<class Draw>
+std::vector<uint8_t> replay_indexed_layers(id<MTLCommandQueue> queue, const IndexedAttachment& target,
+        std::span<const uint8_t> initial, std::span<const Draw> draws, auto&& prepare) {
     @autoreleasepool {
-        if (items.size() != 1) fail("expected_single_indexed_draw");
-        const auto& d = items.front();
         const auto format = validate_indexed_plane(target,initial.size());
-        validate_indexed_outputs(d);
-        const auto blend = decode_blend_equations(d.blend_control,0);
-        const auto& r = d.raster;
-        if (r.topology != PrimitiveTopology::triangle_list || r.first_vertex || !r.vertex_count ||
-            r.vertex_count%3 || !d.instances || r.vertex_count > generic_vertex_budget/d.instances ||
-            (d.index_width != 2 && d.index_width != 4) || d.indices.size() != size_t(r.vertex_count)*d.index_width ||
-            d.base_vertex > INT32_MAX || !d.bind || !std::isfinite(r.x) || !std::isfinite(r.y) ||
-            !(r.width > 0 && r.width <= 16384 && r.height > 0 && r.height <= 16384) ||
-            !r.scissor_width || !r.scissor_height || r.left >= target.width || r.top >= target.height ||
-            r.scissor_width > target.width-r.left || r.scissor_height > target.height-r.top)
-            fail("invalid_indexed_geometry");
-        auto device = queue.device;
-        if (!device.hasUnifiedMemory || d.vertex.device != device || d.fragment.device != device ||
-            d.vertex.functionType != MTLFunctionTypeVertex || d.fragment.functionType != MTLFunctionTypeFragment)
-            fail("invalid_indexed_device_or_stage");
-        auto desc = [MTLRenderPipelineDescriptor new];
-        desc.vertexFunction = d.vertex;
-        desc.fragmentFunction = d.fragment;
-        desc.vertexDescriptor = d.layout;
-        desc.colorAttachments[0].pixelFormat = format;
-        configure_blend(desc.colorAttachments[0],blend);
-        auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
-        if (!pipeline) fail("indexed_pipeline_setup");
-
+        if (!queue.device.hasUnifiedMemory) fail("invalid_indexed_device_or_stage");
         const auto w = target.width, h = target.height;
-        auto output = metal::color_texture(device,format,w,h,MTLTextureUsageRenderTarget);
         std::optional<TiledSurface> tiles;
         std::vector<uint8_t> linear;
         if (target.format == IndexedAttachmentFormat::rgb10a2_dcc) {
@@ -3000,31 +3015,80 @@ std::vector<uint8_t> replay_indexed_batch(id<MTLCommandQueue> queue, const Index
             linear.resize(size_t(target.row_bytes)*h);
             realtime_detail::unpack_attachment(*tiles,initial,linear);
         }
-        if (!metal::upload_color8(output,0,tiles ? std::span<const uint8_t>(linear) : initial,target.row_bytes))
-            fail("indexed_attachment_upload");
-        auto index = [device newBufferWithBytes:d.indices.data() length:d.indices.size()
-                                       options:MTLResourceStorageModeShared];
-        auto commands = [queue commandBuffer];
-        metal::ColorStreams streams;
-        metal::OrderedPasses passes(commands,streams);
-        auto encoder = passes.begin(output,false);
-        if (!index || !encoder) fail("indexed_encoder_setup");
-        const auto primitive = metal::bind_raster(encoder,pipeline,r,nil);
-        [encoder setFrontFacingWinding:d.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
-        [encoder setCullMode:d.cull_back ? MTLCullModeBack : MTLCullModeNone];
-        d.bind(encoder);
-        [encoder drawIndexedPrimitives:primitive indexCount:r.vertex_count
-            indexType:d.index_width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
-            indexBuffer:index indexBufferOffset:0 instanceCount:d.instances baseVertex:d.base_vertex baseInstance:0];
-        passes.close();
-        if (!metal::complete(commands)) fail("indexed_command_failed");
-        auto pixels = metal::read_color8(output);
+        metal::OrderedColorLayers layers(queue,format,w,h,tiles ? std::span<const uint8_t>(linear) : initial);
+        layers.append(draws,[&](metal::OrderedPasses& passes, id<MTLTexture> output,
+                                const Draw& draw, MTLLoadAction load) {
+            if (load != MTLLoadActionLoad) fail("invalid_indexed_load");
+            prepare(draw,[&](const IndexedBatchItem& item) {
+                encode_indexed_draw(passes,output,target,item);
+            });
+        });
+        auto pixels = layers.finish();
         if (!tiles) return pixels;
         std::vector<uint8_t> result(initial.size());
         const RealtimeSurfaceWrite write{*tiles,pixels,result,initial};
         write_realtime_guest_surfaces({&write,1});
         return result;
     }
+}
+}
+
+std::vector<uint8_t> replay_indexed_batch(id<MTLCommandQueue> queue, const IndexedAttachment& target,
+        std::span<const uint8_t> initial, std::span<const IndexedBatchItem> items) {
+    if (items.size() != 1) fail("expected_single_indexed_draw");
+    return replay_indexed_layers(queue,target,initial,items,
+        [](const auto& item, auto encode) { encode(item); });
+}
+
+std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue> queue, const IndexedAttachment& target,
+        std::span<const uint8_t> initial, IndexedBatchItem item, NSDictionary* vertex_abi,
+        const IndexedBindingInputs& in) {
+    std::vector<uint8_t> pixels;
+    with_indexed_bindings(queue,std::move(item),vertex_abi,in,[&](const IndexedBatchItem& bound) {
+        pixels = replay_indexed_batch(queue,target,initial,{&bound,1});
+    });
+    return pixels;
+}
+
+std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue> queue,
+        std::span<const uint8_t> initial, std::span<const RetainedIndexedDraw> draws) {
+    if (draws.empty()) fail("empty_indexed_batch");
+    const auto& target = draws.front().target;
+    const auto& first = draws.front().inputs.draw;
+    auto same = [](BufferRange a, BufferRange b) { return a.address == b.address && a.bytes == b.bytes; };
+    for (size_t i = 0; i < draws.size(); ++i) {
+        const auto& t = draws[i].target;
+        const auto& d = draws[i].inputs.draw;
+        if (!same(target.color,t.color) || !same(target.keys,t.keys) || t.format != target.format ||
+            t.width != target.width || t.height != target.height || t.row_bytes != target.row_bytes)
+            fail("indexed_attachment_change");
+        if (d.queue != first.queue || d.sequence != first.sequence ||
+            (i && d.packet_word_offset <= draws[i-1].inputs.draw.packet_word_offset))
+            fail("invalid_indexed_batch_order");
+    }
+    return replay_indexed_layers(queue,target,initial,draws,[&](const auto& draw, auto encode) {
+        // A retained target is newer than its journal snapshot after the
+        // first draw. Never satisfy feedback from the stale backing plane.
+        auto disjoint = [&](BufferRange input) {
+            check_resource_range(input.address,input.bytes);
+            for (const auto& plane : {target.color,target.keys})
+                if (plane.bytes && input.address < plane.address+plane.bytes &&
+                    plane.address < input.address+input.bytes)
+                    fail("indexed_batch_feedback");
+        };
+        auto inputs = draw.inputs;
+        if (inputs.read) inputs.read = [&](Address address, std::span<uint8_t> bytes) {
+            disjoint({address,bytes.size()});
+            draw.inputs.read(address,bytes);
+        };
+        if (inputs.dcc_sample) inputs.dcc_sample = [&] {
+            auto sample = draw.inputs.dcc_sample();
+            disjoint(sample.layout.color);
+            disjoint(sample.layout.keys);
+            return sample;
+        };
+        with_indexed_bindings(queue,draw.item,draw.vertex_abi,inputs,encode);
+    });
 }
 }
 

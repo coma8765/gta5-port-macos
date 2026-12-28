@@ -9,4 +9,17 @@ namespace ps5::gpu {
 std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue>, const IndexedAttachment&,
     std::span<const uint8_t> initial, IndexedBatchItem, NSDictionary* vertex_abi,
     const IndexedBindingInputs&);
+
+// The planner proves consecutive draws with no intervening effects, target
+// reads or aliasing inputs. Requests and compiled modules referenced by
+// inputs must outlive this synchronous call. No guest storage is published.
+struct RetainedIndexedDraw {
+    IndexedAttachment target;
+    IndexedBatchItem item;
+    NSDictionary* vertex_abi;
+    IndexedBindingInputs inputs;
+};
+
+std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue>,
+    std::span<const uint8_t> initial, std::span<const RetainedIndexedDraw>);
 }

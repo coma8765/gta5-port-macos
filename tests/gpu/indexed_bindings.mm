@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include "indexed_bindings.hpp"
+#include "gpu/guest_surface_write.hpp"
 #include "../../experiments/live/scoped_indexed_bindings.hpp"
 #include <iostream>
 
@@ -237,6 +238,83 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     for (size_t i=0;i<result.size();i+=4)
         if (result[i] || result[i+1] || (result[i+2]!=127 && result[i+2]!=128) || result[i+3]!=255)
             throw std::runtime_error("wrong sampled color or constant");
+    // Each draw owns a different reflected shader and sampled view. Keep
+    // the fixtures alive, but drain the temporary function/ABI pool before
+    // encoding. The retained batch must hold the Objective-C objects.
+    Fixture second;
+    second.bgra();
+    second.bindings.draw = second.draw.packet_word_offset = 11;
+    for (bool tiled : {false,true}) {
+        const IndexedAttachment attachment = tiled ?
+            IndexedAttachment{IndexedAttachmentFormat::rgb10a2_dcc,{0x30000,65536},{0x40000,4096},64,4,256} :
+            target;
+        std::vector<uint8_t> seed(attachment.color.bytes);
+        for (size_t i=0; i<seed.size(); ++i) seed[i] = uint8_t(19*i+7);
+        const auto original = seed;
+        std::array batch{
+            RetainedIndexedDraw{attachment,item,vs,indexed_binding_inputs(f,f.draw)},
+            RetainedIndexedDraw{attachment,item,vs,indexed_binding_inputs(second,second.draw)}};
+        @autoreleasepool {
+            NSMutableDictionary* abi = [ps mutableCopy];
+            abi[@"entry_point"] = @"ps_bgra";
+            abi[@"resources"] = resources(@2,@0,@0);
+            batch[1].item.fragment_abi = abi;
+            batch[1].item.fragment = [library newFunctionWithName:@"ps_bgra"];
+        }
+        batch[0].item.raster = {4,1,24,2,0,0,64,4};
+        batch[1].item.blend_control = indexed_source_over;
+        auto single = [&](const auto& d, const auto& bytes) {
+            return replay_bound_indexed_batch(queue,d.target,bytes,d.item,d.vertex_abi,d.inputs);
+        };
+        auto retained = [&] { return replay_retained_indexed_batch(queue,seed,batch); };
+        const auto first = single(batch[0],seed);
+        for (Word left : {16u,36u}) {
+            batch[1].item.raster = {double(left),1,24,2,0,0,64,4};
+            const auto expected = single(batch[1],first);
+            const auto actual = retained();
+            if (actual != expected || seed != original || first == seed || actual == first)
+                throw std::runtime_error("retained output differs from sequential replay");
+            // Both viewports cover rows 1 and 2. Verify order in their
+            // intersection and every untouched byte, including tile padding.
+            auto reference = original;
+            for (Word y=1; y<3; ++y) {
+                for (Word x=4; x<left+24; ++x) {
+                    const bool a = x<28, b = x>=left;
+                    if (!a && !b) continue;
+                    const auto at = tiled ? guest_surface_offset(rgba_tiles(0x30000,64,4),x,y) : 4*(64*y+x);
+                    if (a && b && !std::memcmp(actual.data()+at,first.data()+at,4))
+                        throw std::runtime_error("missing overlap");
+                    std::memcpy(reference.data()+at,actual.data()+at,4);
+                }
+            }
+            if (actual != reference) throw std::runtime_error("modified untouched attachment bytes");
+        }
+        // OrderedColorLayers submits its first draw separately. Put two
+        // different resource sets into the next command buffer and ensure
+        // both survive their per-draw autorelease pools until completion.
+        Fixture third;
+        third.bindings.draw = third.draw.packet_word_offset = 17;
+        std::array group{batch[0],batch[1],
+            RetainedIndexedDraw{attachment,item,vs,indexed_binding_inputs(third,third.draw)}};
+        group[2].item.raster = {28,1,12,2,0,0,64,4};
+        const auto expected = single(group[2],single(group[1],first));
+        if (replay_retained_indexed_batch(queue,seed,group) != expected)
+            throw std::runtime_error("lost in-flight indexed bindings");
+        batch[1].target.color.address += 65536;
+        reject("indexed_attachment_change",retained);
+        batch[1].target = attachment;
+        for (auto& draw : batch) draw.target.color.address = tiled ? 0x10000 : 0x9000;
+        reject("indexed_batch_feedback",retained);
+        for (auto& draw : batch) draw.target = attachment;
+        second.draw.packet_word_offset = f.draw.packet_word_offset;
+        reject("invalid_indexed_batch_order",retained);
+        second.draw.packet_word_offset = 11;
+        // The first command has completed privately when this read fails.
+        second.memory.stale = true;
+        reject("changed_indexed_binding",retained);
+        second.memory.stale = false;
+        if (seed != original) throw std::runtime_error("partial attachment escaped failed batch");
+    }
     f.memory.stale = true;
     reject("changed_indexed_binding",run);
     f.memory.stale = false;
