@@ -1443,7 +1443,9 @@ struct FexExecutor::Impl {
                     services += helpers;
                     if (scalar && scalar->calls.pending_ret) return leave(Boundary::stop);
                 }
-                if (!bridge) continue;
+                // A mapped PC outside the emitter's address domain also
+                // makes no progress. Preserve C5's checked handoff there.
+                if (!bridge && consumed) continue;
                 // A checked instruction may change TLS, FP state or mappings.
                 // Keep charged quanta visible to leave() even after admission ends.
                 cold_scalar = nullptr;
