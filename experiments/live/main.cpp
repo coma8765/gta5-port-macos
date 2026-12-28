@@ -21,6 +21,7 @@
 #include <sstream>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iomanip>
@@ -648,7 +649,38 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
 }
 
+// Never let a capability probe fall through to the compatibility launcher.
+// Until a runtime provider exists, no image, training files or cache are opened.
+static int arm_cold_preflight(const char* source) {
+    const auto now = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const auto selection = now();
+    const auto* opt = std::getenv("PS5_EXPERIMENT_ARM_COLD");
+    const auto* mode = std::getenv("PS5_ARM_COLD_CASE");
+    const bool cold = mode && std::string_view(mode) == "cold";
+    std::error_code ec;
+    const auto status = std::filesystem::status(source, ec);
+    if (!opt || std::string_view(opt) != "1" || !mode || (!cold && std::string_view(mode) != "warm") ||
+        ec || !(std::filesystem::is_regular_file(status) || std::filesystem::is_directory(status))) {
+        std::cerr << "reason=invalid_arm_preflight\n";
+        return 2;
+    }
+    const bool linked = ps5::cpu::arm_program_present();
+    const char* reason = linked ? "prelinked_program" :
+                         cold ? "cold_compiler_unavailable" : "warm_loader_unavailable";
+    const auto drain = now();
+    std::cerr << R"(ARM_STARTUP {"status":"unsupported","reason":")" << reason
+              << R"(","prelinked":)" << (linked ? "true" : "false")
+              << R"(,"training_reads":0,"cache_reads":0,"selection_ns":)" << selection
+              << R"(,"image_ready_ns":null,"drain_ns":)" << drain << R"(,"pending":0})" << '\n';
+    return 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 3 && std::string_view(argv[2]) == "--arm-cold-preflight")
+        return argc == 3 ? arm_cold_preflight(argv[1]) : 2;
     const bool windowed = argc > 1 && std::string_view(argv[1]) == "--window";
     if (windowed) {
         std::move(argv + 2, argv + argc + 1, argv + 1);
