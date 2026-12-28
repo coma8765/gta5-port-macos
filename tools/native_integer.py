@@ -133,18 +133,23 @@ def lower(i, operand=None):
             emit(f'if (!m.write({slot}, 8, {value})) return;')
             emit('m.r[4] -= 8;')
         return out, [end] if op == 'push' else [], None
-    if a.type == X86_OP_MEM and op in ('add', 'sub', 'and', 'or', 'xor'):
+    if a.type == X86_OP_MEM and op in ('add', 'sub', 'and', 'or', 'xor', 'inc', 'dec'):
         # Only unprefixed or operand-size-prefixed forms. LOCK, segments,
         # and address-size overrides were declined before reaching here.
-        require(len(args) == 2 and args[1].type in (X86_OP_REG, X86_OP_IMM))
-        rhs = read(args[1])
+        if op in ('inc', 'dec'):
+            require(len(args) == 1 and bits == 64)
+            result = f'm.add(value, 1, 64, {int(op == "dec")}, true)'
+        else:
+            require(len(args) == 2 and args[1].type in (X86_OP_REG, X86_OP_IMM))
+            rhs = read(args[1])
+            if op in ('add', 'sub'):
+                result = f'm.add(value, {rhs}, {bits}, {int(op == "sub")})'
+            else:
+                sym = {'and': '&', 'or': '|', 'xor': '^'}[op]
+                result = f'm.logic(value {sym} {rhs}, {bits})'
         emit(f'auto* p = m.ram<true>({address(a)}, {a.size}); if (!p) return;')
         emit(f'uint64_t value = 0; std::memcpy(&value, p, {a.size});')
-        if op in ('add', 'sub'):
-            emit(f'value = m.add(value, {rhs}, {bits}, {int(op == "sub")});')
-        else:
-            sym = {'and': '&', 'or': '|', 'xor': '^'}[op]
-            emit(f'value = m.logic(value {sym} {rhs}, {bits});')
+        emit(f'value = {result};')
         emit(f'std::memcpy(p, &value, {a.size});')
         return out, [end], None
     if op in ('shlx', 'shrx', 'sarx', 'andn', 'bextr', 'rorx'):
@@ -200,13 +205,17 @@ def lower(i, operand=None):
                     shift = '<<' if op == 'shlx' else '>>'
                     write(a, f'{x} {shift} count')
         return out, [end], None
-    if op == 'bt':
+    if op in ('bt', 'btr'):
         # A register index applied to memory can reach another word. Keep
         # that addressing mode outside the ordinary one-word RAM proof.
         require(len(args) == 2 and bits in (16, 32, 64) and a.type == X86_OP_REG)
         require(args[1].type in (X86_OP_REG, X86_OP_IMM))
+        if op == 'btr':
+            require(bits == 64 and not i.prefix[2] and args[1].type == X86_OP_REG and args[1].size == 8)
         emit(f'const unsigned bit = {read(args[1])} & {bits-1};')
         emit(f'm.flags = (m.flags & ~1u) | (({read(a)} >> bit) & 1);')
+        if op == 'btr':
+            write(a, f'{read(a)} & ~(1ULL << bit)')
         return out, [end], None
     if op in ('not', 'neg'):
         require(len(args) == 1 and a.type == X86_OP_REG)

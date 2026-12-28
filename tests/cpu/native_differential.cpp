@@ -28,8 +28,9 @@ struct Model : State {
     struct {
         bool text(uint64_t pc) const { return pc-code < 32768; }
     } memory;
-    bool ok{}, scoped_ss{};
+    bool ok{}, scoped_ss{}, readonly{};
     template<bool Write> uint8_t* ram(uint64_t a, unsigned n) {
+        if (Write && readonly) return nullptr;
         return n <= bytes.size() && a-data <= bytes.size()-n ? bytes.data() + (a-data) : nullptr;
     }
     bool read(uint64_t a, unsigned n, uint64_t& v) {
@@ -213,9 +214,27 @@ int main() try {
                                     op.bytes[0] == 0xc4 && (op.bytes[2] & 0x80);
             const bool vaes = std::strncmp(op.name,"vaesdec",7) == 0;
             const unsigned dst = ((op.bytes[4] >> 3) & 7) | ((~op.bytes[1] & 128) >> 4);
+            const bool update = op.bytes[0] == 0x48 && op.bytes[1] == 0xff &&
+                                (op.bytes[2] == 7 || op.bytes[2] == 15);
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
+                if (std::strncmp(op.name,"btr ",4) == 0) {
+                    constexpr uint64_t indices[] = {0,63,64,UINT64_MAX,0x87};
+                    m.r[2] = indices[k % std::size(indices)];
+                    check(uc_reg_write(u,regs[2],&m.r[2]));
+                }
+                if (update) {
+                    constexpr uint64_t values[] = {0,1,15,16,INT64_MAX,1ULL<<63,UINT64_MAX};
+                    const auto value = values[(k/2) % std::size(values)];
+                    m.flags = (m.flags & ~1u) | (k & 1);
+                    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
+                    std::memcpy(m.bytes.data()+36,&value,8);
+                    check(uc_mem_write(u,data+36,&value,8));
+                    // Protected, crossing, then unmapped (seed case 62).
+                    m.readonly = k == 60;
+                    if (k == 61) m.r[7] = data + m.bytes.size() - 7;
+                }
                 if (vaes) {
                     // A single nonzero byte anywhere in the destination's
                     // high bank must refuse without changing guest state.
@@ -248,6 +267,8 @@ int main() try {
                 }
                 const State before = m;
                 op.run(m);
+                if (update && m.ok != (k < 60 || k > 62))
+                    throw std::runtime_error("incorrect memory update guard");
                 if (vaes && (m.ok != (has_aes && k >= 16) ||
                              (m.ok && (m.modified != (1u << dst) || m.hi[dst][0] || m.hi[dst][1] ||
                                        m.flags != before.flags || m.mxcsr != before.mxcsr))))

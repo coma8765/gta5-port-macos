@@ -88,6 +88,14 @@ class NativeInteger(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
+    def test_refuse_unsupported_inc_dec_btr_and_packed_add(self):
+        # Locked or narrow memory updates, bit strings, immediate or narrow
+        # BTR, and packed adds with a memory source or 128-bit destination.
+        for code in ('f048ff07', 'f048ff0f', 'ff0f', '480fb317', '480fbaf001',
+                     '0fb3d0', 'c5f5fc07', 'c5f5fe07', 'c5f1fcc0', 'c5f1fec0'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                arm_native.lower(decode(code))
+
     def test_indirect_targets(self):
         for code in ('ffd0', 'ff10', 'ff20', 'ff25f0ffffff'):
             with self.subTest(code=code):

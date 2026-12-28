@@ -38,6 +38,16 @@ inline void load(auto& m, unsigned d, const uint8_t* src) {
     else std::memset(m.high + 16*d, 0, 16);
     m.modified |= 1u << d;
 }
+template<class Lane>
+inline void vpadd(auto& m, unsigned d, unsigned l, unsigned r) {
+    static_assert(std::is_same_v<Lane, uint8_t> || std::is_same_v<Lane, uint32_t>);
+    // Snapshot both banks before publishing an overlapping destination.
+    Lane left[32 / sizeof(Lane)], right[32 / sizeof(Lane)];
+    store<true>(m, reinterpret_cast<uint8_t*>(left), l);
+    store<true>(m, reinterpret_cast<uint8_t*>(right), r);
+    for (unsigned i = 0; i < 32 / sizeof(Lane); ++i) left[i] += right[i];
+    load<true>(m, d, reinterpret_cast<const uint8_t*>(left));
+}
 template<bool Last>
 inline bool vaesdec(auto& m, unsigned d, unsigned s) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
