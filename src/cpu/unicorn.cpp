@@ -15,7 +15,8 @@
 #include <arm_neon.h>
 #endif
 #include "fexcore.hpp"
-#ifdef PS5_ARM_NATIVE_HEADER
+#if defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_ARM_COLD_OWNER)
+#define PS5_ARM_OWNER 1
 #include "arm_native.hpp"
 #include "native_threads.hpp"
 #include "native_service_text.hpp"
@@ -41,7 +42,7 @@
 #define PS5_NATIVE_CHECKED_RET 1
 #endif
 
-#if defined(PS5_ARM_SERVICE_RESUME) && defined(PS5_NATIVE_CHECKED_RET) && !defined(PS5_FEX_REPLAY) && !defined(PS5_ARM_TRACE_FRAME) && !defined(PS5_ARM_WINDOW_REPLAY)
+#if (defined(PS5_ARM_SERVICE_RESUME) || defined(PS5_ARM_COLD_OWNER)) && defined(PS5_NATIVE_CHECKED_RET) && !defined(PS5_FEX_REPLAY) && !defined(PS5_ARM_TRACE_FRAME) && !defined(PS5_ARM_WINDOW_REPLAY)
 #define PS5_NATIVE_COMPILED_SERVICES 1
 #endif
 
@@ -208,7 +209,7 @@ public:
                (it->second.flags == 6 || (!writable && it->second.flags == 4));
     }
 
-#if defined(PS5_NATIVE_CHECKED_RET) || defined(PS5_ARM_NATIVE_HEADER)
+#if defined(PS5_NATIVE_CHECKED_RET) || defined(PS5_ARM_OWNER)
     bool immutable_exec_range(uint64_t pc, uint64_t bytes) const {
         const auto it = mappings.upper_bound(pc);
         return it != mappings.end() && it->second.start <= pc &&
@@ -553,7 +554,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
     FexMemory* shared_memory{};
 protected:
     bool checked_gpu_pages{};
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
     bool use_hosts{}, admitted{}, preparation_started{};
 #ifdef PS5_ARM_NATIVE_FIXTURE
     bool worker_fences{};
@@ -759,7 +760,7 @@ private:
     // The caller can explicitly omit the wall limit for native execution.
     // Re-evaluate it for each request, including a checked service return.
     bool deadline_expired(Clock::time_point limit) {
-#if defined(PS5_FEXCORE) && defined(PS5_ARM_NATIVE_HEADER)
+#ifdef PS5_ARM_OWNER
         if (use_hosts) {
             if (limit == Clock::time_point::max()) {
                 checked_deadline_bypasses += time_fallback;
@@ -1621,7 +1622,7 @@ public:
                                           trigger, start, now());
             }
         } wait{trigger};
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
         if (fence_host) return fence_host->on_owner([this] { retire_gpu_writes(); });
 #endif
         retire_gpu_writes();
@@ -2023,7 +2024,7 @@ public:
         return nullptr;
     }
 
-#if defined(PS5_ARM_SERVICE_RESUME) && defined(PS5_FEXCORE)
+#if (defined(PS5_ARM_SERVICE_RESUME) || defined(PS5_ARM_COLD_OWNER)) && defined(PS5_FEXCORE)
     // No Engine::read on this path. It can retire a pending producer or
     // invoke a callback. Copy only the operand from the checked shared map.
     static bool invoke_scalar(arm_native::ScalarRun& run, uint64_t plt, uint64_t slot,
@@ -2321,11 +2322,18 @@ public:
 #ifdef PS5_ARM_SERVICE_RESUME
                     boundary = executor->dispatch(engine.get(), run, continuation);
                 if (boundary == FexExecutor::Boundary::service) offered_controls = continuation;
-                if (run.scalar && run.scalar->closed) mark_started();
-                if (boundary == FexExecutor::Boundary::stop && run.scalar && scalar->calls.pending_ret)
-                    checkpoint = run.pc; // C3 remains the next instruction after a completed helper.
 #else
+#ifdef PS5_ARM_COLD_OWNER
+                if (scalar && admitted && deadline == Clock::time_point::max() && run.primary &&
+                    !service_stop && uc_reg_read(engine.get(), UC_X86_REG_FS_BASE, &scalar->fs) == UC_ERR_OK)
+                    run.scalar = scalar;
+#endif
                     boundary = executor->dispatch(engine.get(), run);
+#endif
+#if defined(PS5_ARM_SERVICE_RESUME) || defined(PS5_ARM_COLD_OWNER)
+                if (run.scalar && run.scalar->closed) mark_started();
+                if (boundary == FexExecutor::Boundary::stop && run.scalar && run.scalar->calls.pending_ret)
+                    checkpoint = run.pc; // C3 remains the next instruction after a completed helper.
 #endif
                 if (exits_seen && reenter && boundary == FexExecutor::Boundary::fallback)
                     executor->observe_reentry(reentry_pc, remaining - run.remaining);
@@ -2642,14 +2650,19 @@ public:
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
 
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
     bool prepare_arm_session(Clock::time_point limit) {
         if (!use_hosts || began_execution()) return false;
 #ifdef PS5_ARM_NATIVE_FIXTURE
         if (std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES") && !worker_fences) return false;
 #endif
         preparation_started = true;
+#ifdef PS5_ARM_COLD_OWNER
+        if (!executor->cold_active() || std::atomic_ref(cancelled).load(std::memory_order_relaxed) ||
+            deadline_expired(limit)) return false;
+#else
         if (!executor->prepare_arm_session(cancelled, limit)) return false;
+#endif
 #ifdef PS5_ARM_NATIVE_FIXTURE
         worker_fences = true;
 #endif
@@ -2685,6 +2698,8 @@ protected:
     uint64_t host_span_hits() const { return checked.span_stats.count(); }
     uint64_t host_span_writes() const { return checked.span_stats.writes; }
 #endif
+#endif
+#ifdef PS5_ARM_OWNER
     bool service_read_ready(uint64_t address, size_t size) const {
         return !gpu_failure && !pending_access(address, size);
     }
@@ -2916,12 +2931,12 @@ struct Backing { FexMemory pages; };
 #include "fex_replay.hpp"
 #endif
 class FexEngine final : private Backing, public CheckedEngine
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
                       , public NativeServiceText
 #endif
 {
     FexExecutor native;
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
     bool paused_at_service{};
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
@@ -2973,7 +2988,7 @@ public:
 #endif
     void profile_frame(uint64_t sequence) override {
         CheckedEngine::profile_frame(sequence);
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
         if (use_hosts && time_fallback) {
 #ifdef PS5_ARM_HOST_SPAN_STATS
             report_host_spans(sequence);
@@ -2998,7 +3013,9 @@ public:
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_COLD_OWNER
+        use_hosts = native.cold_active();
+#elif defined(PS5_ARM_NATIVE_HEADER)
         use_hosts = native.primary_execution();
         enable_host_spans();
 #ifdef PS5_ARM_WORKER_SHADOW
@@ -3026,7 +3043,7 @@ public:
         enable_native_blocks();
         std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");
     }
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
     unsigned create(Registers regs) override {
         const auto id = CheckedEngine::create(regs);
         // Contexts for callbacks bypass this override. Even a late callback
@@ -3063,7 +3080,7 @@ public:
     Exit run_with_scalar(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop,
                          NativeScalarService& calls) override {
 #ifdef PS5_NATIVE_COMPILED_SERVICES
-        if (admitted && thread < first_child && lazy &&
+        if (admitted && thread < first_child && (lazy || native.cold_active()) &&
             (!worker_gpu_pending() || pages.has_gpu_fences()) &&
             limit == Clock::time_point::max() && calls.admit && calls.max_calls &&
             !calls.completed && !calls.pending_ret) {
@@ -3226,7 +3243,7 @@ public:
 #endif
 #endif
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
         reject_fence_reentry();
         paused_at_service = false;
 #ifdef PS5_ARM_SERVICE_PROBE
@@ -3294,11 +3311,11 @@ private:
 #endif
         native.begin();
         auto result = run_quantum<true>(thread, budget, limit, stop, scalar);
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
         if (scalar) budget += scalar->closed;
 #endif
         native.end(budget - unspent(), result.reason == Reason::budget);
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_ARM_OWNER
         paused_at_service = result.reason == Reason::service && result.detail == "int3";
 #ifdef PS5_ARM_SERVICE_PROBE
         if (paused_at_service) observation.paused = result.state;
@@ -3359,7 +3376,7 @@ void watch_uma_outputs(Engine& engine, uint32_t sequence, std::span<const GpuWri
 }
 
 void release_guest_host(Engine& engine, unsigned thread) {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
     if (auto* fex = dynamic_cast<FexEngine*>(&engine)) fex->release_host(thread);
 #else
     (void)engine;
@@ -3368,7 +3385,7 @@ void release_guest_host(Engine& engine, unsigned thread) {
 }
 
 bool arm_native_active(const Engine& engine) {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
     if (const auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->arm_active();
 #else
     (void)engine;
@@ -3405,7 +3422,7 @@ bool arm_diagnostic_build() {
 }
 
 bool arm_session_active(const Engine& engine) {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
     if (auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->arm_session_active();
 #else
     (void)engine;
@@ -3414,7 +3431,7 @@ bool arm_session_active(const Engine& engine) {
 }
 
 bool prepare_arm_session(Engine& engine, Clock::time_point limit) {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
     if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->prepare_arm_session(limit);
 #else
     (void)engine;
@@ -3423,7 +3440,7 @@ bool prepare_arm_session(Engine& engine, Clock::time_point limit) {
     return false;
 }
 
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
@@ -3445,7 +3462,7 @@ NativeServiceText* native_service_text(Engine& engine) {
 #endif
 
 bool arm_native_service_timing(const Engine& engine) {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
     if (const auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->service_timing();
 #else
     (void)engine;
@@ -3454,13 +3471,13 @@ bool arm_native_service_timing(const Engine& engine) {
 }
 
 unsigned create_constructor(Engine& engine, Registers regs) {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
     if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->CheckedEngine::create(regs);
 #endif
     return engine.create(regs);
 }
 
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_OWNER
 #ifdef PS5_ARM_WORKER_SHADOW
 arm_native::WorkerShadowStats arm_native::worker_shadow_stats(Engine& engine) {
     return dynamic_cast<FexEngine&>(engine).worker_shadow_stats();

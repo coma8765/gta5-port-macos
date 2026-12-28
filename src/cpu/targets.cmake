@@ -393,6 +393,10 @@ if(PS5_FEXCORE)
                 target_compile_definitions(${adapter} PRIVATE PS5_FEX_CHECKED_IR)
                 if(NOT PS5_ARM_NATIVE_HEADER AND NOT PS5_FEX_STATIC_HEADER)
                     target_sources(${adapter} PRIVATE src/cpu/cold_compiler.cpp)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_COLD_OWNER INTERFACE PS5_ARM_NATIVE_SERVICES)
+                    if(PS5_ARM_MEMORY_STATS)
+                        target_compile_definitions(${adapter} PUBLIC PS5_ARM_MEMORY_STATS)
+                    endif()
                 endif()
             endif()
             target_include_directories(${adapter} SYSTEM PRIVATE "${FEX_ROOT}/include" "${FEX_ROOT}/generated")
@@ -1014,6 +1018,25 @@ if(PS5_FEXCORE)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" checked_vectors
                 REGEX "^#define FEXCORE_CHECKED_VEX_V1 ")
             if(checked_vectors)
+                if(NOT PS5_FEX_REPLAY AND EXISTS "${CPU_INCLUDE}/unicorn/x86-checked-ret.h")
+                    set(service_image "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.bin")
+                    set(service_include "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.inc")
+                    add_custom_command(OUTPUT "${service_include}"
+                        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regions_aot.py"
+                                --service-fixture "${service_image}" --include "${service_include}"
+                        DEPENDS tests/cpu/fex_regions_aot.py VERBATIM)
+                    add_executable(cold_owner_test tests/cpu/cold_owner.cpp "${service_include}")
+                    add_executable(cold_threads_test tests/cpu/native_threads.cpp)
+                    target_compile_definitions(cold_threads_test PRIVATE PS5_TEST_COLD_THREADS)
+                    foreach(case IN ITEMS cold_owner cold_threads)
+                        target_include_directories(${case}_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+                        target_link_libraries(${case}_test PRIVATE ps5_cpu)
+                        ps5_sign_cpu(${case}_test)
+                        add_test(NAME cpu.${case} COMMAND ${case}_test)
+                        set_tests_properties(cpu.${case} PROPERTIES TIMEOUT 30 ENVIRONMENT
+                            "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_EXPERIMENT_ARM_COLD=1")
+                    endforeach()
+                endif()
                 add_test(NAME cpu.cold_first_touch COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/cpu/cold_guest.py" "$<TARGET_FILE:cold_guest_test>"
                     "$<TARGET_FILE:fex_frontend_chain_test>")

@@ -82,3 +82,78 @@ for two handoffs and recompilation. It shows no median improvement.
 The engine fixture separately verified one emitted invocation per warm
 batch and zero further checked calls. These fixtures do not measure
 gameplay dispatcher share.
+
+## Cold memory, services and workers (#1127)
+
+The same opt-in reuses the generated owner's host-worker and GPU retirement
+paths. The first guest runs on the caller. Each runnable child gets one
+persistent host thread. A timer, queue wait or parked import keeps its
+worker until retirement or explicit release. GPU callbacks borrow the
+caller synchronously. Guest quanta remain serialized.
+
+```text
+Cold owner
+  MOV / CALL / RET -> dispatch-local RW range -> full-width access
+                       miss -> checked window -> decline at exact PC
+  E8 -> FF25 -> live slot, stack and helper policy
+                       hit -> update XMM0 -> checked RET -> continuation
+                       declined -> INT3 with pushed return
+                       interrupted after effect -> pending C3
+  child -> persistent worker -> park / wake on same host -> release
+```
+
+The cold owner borrows RW ranges only for one exclusive run. Every access
+checks the full width against its range. The underlying window checks page
+rights, GPU fences, watches and mapping epochs on a miss. Unaligned MOV
+uses an ordered copy after proving all bytes. Local ranges are cleared
+before calling a service. A paused mapping change invalidates the retained
+window through the existing memory epoch. Debug assertions independently
+check borrowed pointers.
+
+The scalar path requires an admitted session, an unrestricted main-thread
+request and the runtime's validated import policy. It handles only a direct
+CALL through a RIP-relative PLT jump. The helper runs under the current
+caller, slot, stub, stack and FP checks. It updates only XMM0's low float.
+A changed return or cancellation after the effect publishes a pending RET.
+A checked instruction ends eligibility in this dispatch. Unsupported calls
+and service families keep their ordinary exits. Cumulative
+`ARM_COLD_SERVICES` records helper calls, admission declines and pending
+returns. `ARM_DEADLINE` and `ARM_DUE` count per-frame deadline reads and
+bypasses when detailed timing is enabled. Finite limits still apply.
+
+### Synthetic checks
+
+Use the checked Release build above with Unicorn checked RET support.
+Build `cold_owner_test`, `cold_threads_test` and `cold_waits_test`. Run
+`ctest --test-dir build -R '^(cpu|runtime)\.cold_(owner|threads|waits)$' --repeat until-fail:2`.
+The signed fixtures check carry across DEC, cross-page accesses, revocation,
+GPU handoff, the live vector and stack image against Unicorn, helper
+cancellation, interrupted waits and worker retirement. A 260-dispatch
+unlimited wait run had zero deadline reads and 260 entry bypasses. The
+finite control had 260 reads and zero bypasses.
+
+Use `PS5_EXPERIMENT_ARM_COLD=1` with `cold_owner_test --bench-ram` and
+`cold_owner_test --bench`. In a separate generated fixture build with
+`PS5_ARM_NATIVE_FIXTURE=ON` and `PS5_ARM_SERVICE_RESUME=ON` run
+`native_service_resume_test --bench compiled`. The table reports nine
+shared-host diagnostic medians after a warm-up. Service pairs alternated
+order. Times include the fixture loop.
+
+| Workload | Optimized | Cold |
+|---|---:|---:|
+| 1,000,003 dependent 8-byte RAM loads, thread CPU ns/load | 1.800 | 1.805 |
+| 100,000 cosf continuations, elapsed ns/call | 43.29 | 60.73 |
+
+The RAM comparison calls the optimized WindowCache and the cold range
+helper on the same shuffled 4 KiB ring. A separate build with
+`PS5_ARM_MEMORY_STATS=ON` recorded one proof and 1,000,002 reuses.
+The median time in mapping queries divided by loop thread CPU was
+0.00875%. This covers misses only. The range check stays in the loop.
+The measurement excludes initialization, GPU traffic, other mappings
+and game execution. It cannot establish the 2% gameplay goal.
+
+Both service paths completed 100,000 native returns with result bits
+`3f3d34b0`. Cold continuation took about 40% longer. The next experiment
+should separate the repeated CALL and PLT decode cost from the live
+operand checks. Keep the dynamic authorization and post-effect checks
+on every call.

@@ -29,6 +29,7 @@
     !defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_FEX_STATIC_HEADER)
 #define PS5_HAS_COLD_COMPILER
 #include "cold_compiler.hpp"
+#include "native_service_text.hpp"
 #endif
 #ifdef FEXCORE_N0_TRACE
 #include "fex_n0.hpp"
@@ -740,17 +741,20 @@ struct FexExecutor::Impl {
     std::unique_ptr<arm_native::Dispatcher> arm;
     uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
-    uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
     unsigned long long xmm_reads{}, xmm_writes{}, xmm_misses{};
+#endif
+#if defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_HAS_COLD_COMPILER)
+    uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
 #endif
     // Only the active native dispatcher accepts a clock-free request.
     // Keep the 500x summary restricted to real wide-cadence clock reads.
     bool deadline_expired(std::chrono::steady_clock::time_point limit, bool wide_poll = false) {
 #ifdef PS5_HAS_COLD_COMPILER
-        if (cold_owner && limit == std::chrono::steady_clock::time_point::max()) return false;
-#endif
-#ifdef PS5_ARM_NATIVE_HEADER
+        if (cold_owner) {
+#elif defined(PS5_ARM_NATIVE_HEADER)
         if (primary_execution) {
+#endif
+#if defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_HAS_COLD_COMPILER)
             if (limit == std::chrono::steady_clock::time_point::max()) {
                 frame_deadline_bypasses += detailed_timing;
                 return false;
@@ -1221,6 +1225,9 @@ struct FexExecutor::Impl {
         auto& train = attempt.train;
         const auto start = detailed_timing ? now() : 0;
         bool imported = false;
+#ifdef PS5_HAS_COLD_COMPILER
+        auto* cold_scalar = r.scalar;
+#endif
         // Valid only after import and only until this continuous call exits.
         uint64_t entry_gprs[16];
 #ifdef FEXCORE_CHECKED_VEX_V1
@@ -1244,7 +1251,11 @@ struct FexExecutor::Impl {
         auto leave = [&](Boundary boundary) {
             if (imported) {
                 fesetenv(&env);
-                if (r.remaining != initial) {
+                if (r.remaining != initial
+#ifdef PS5_HAS_COLD_COMPILER
+                    || (r.scalar && r.scalar->closed)
+#endif
+                ) {
                     FexExit out{r.pc, flags, nullptr};
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
                     out.compact = compact;
@@ -1397,21 +1408,47 @@ struct FexExecutor::Impl {
             uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
 #ifdef PS5_HAS_COLD_COMPILER
             if (cold_owner && cold_owner->active() && !(flags & 0x40100)) {
-                // Borrow the existing GPRs. This tier neither reads nor
-                // modifies SIMD, FP controls or TLS. The checked engine
-                // retains its existing import and dirty-lane policy.
                 const auto available = r.deadline == std::chrono::steady_clock::time_point::max()
                     ? r.remaining : limit;
                 arm_native::Bank bank{cpu.gregs, nullptr, nullptr, r.pc, available, 0,
                     ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0), 0, false};
-                const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled);
-                if (bank.left != available) {
-                    ctx->SetFlagsFromCompactedEFLAGS(thread, bank.flags);
-                    r.pc = bank.pc;
-                    native += available - bank.left;
-                    r.remaining -= available - bank.left;
-                    if (!bridge) continue;
+                // Import the caller's live vectors once. This cold tier does
+                // not change FP controls. A checked step ends scalar admission.
+                auto* scalar = cold_scalar;
+                if (scalar) {
+                    const auto missing = static_cast<uint16_t>(~(run.VectorLive | run.VectorDirty));
+                    if (missing && !transfer(uc, *ctx, thread, {.vread = missing}, nullptr))
+                        throw std::runtime_error("arm_native_vector_import");
+                    run.VectorLive |= missing;
+                    bank.lo = cpu.xmm.sse.data;
+                    bank.hi = cpu.avx_high;
+                    bank.tls = scalar->fs;
+                    uint64_t fpcr{};
+                    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+                    bank.fp_enabled = !fpcr && !(flags & 0x30000) &&
+                        uc_reg_read(uc, UC_X86_REG_MXCSR, &bank.mxcsr) == UC_ERR_OK &&
+                        (bank.mxcsr & ~63u) == 0x1f80;
                 }
+                const auto closed = scalar ? scalar->closed : 0;
+                const auto calls = scalar ? scalar->calls.completed : 0;
+                const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled, scalar);
+                const auto consumed = available + (scalar ? scalar->closed - closed : 0) - bank.left;
+                if (consumed) {
+                    ctx->SetFlagsFromCompactedEFLAGS(thread, bank.flags);
+                    run.VectorDirty |= bank.dirty;
+                    r.pc = bank.pc;
+                    r.remaining = r.remaining - available + bank.left;
+                    const auto helpers = scalar ? scalar->calls.completed - calls : 0;
+                    native += consumed - helpers;
+                    services += helpers;
+                    if (scalar && scalar->calls.pending_ret) return leave(Boundary::stop);
+                }
+                // A mapped PC outside the emitter's address domain also
+                // makes no progress. Preserve C5's checked handoff there.
+                if (!bridge && consumed) continue;
+                // A checked instruction may change TLS, FP state or mappings.
+                // Keep charged quanta visible to leave() even after admission ends.
+                cold_scalar = nullptr;
                 // Lend exactly one instruction. A successful refill is
                 // permission to retry that same PC, never a retirement.
                 const auto remaining = r.remaining;
@@ -2223,6 +2260,13 @@ struct FexExecutor::Impl {
 
 FexExecutor::FexExecutor(FexMemory& mem, bool aot) : impl(std::make_unique<Impl>(mem, aot)) {}
 FexExecutor::~FexExecutor() = default;
+bool FexExecutor::cold_active() const {
+#ifdef PS5_HAS_COLD_COMPILER
+    return impl->cold_owner && impl->cold_owner->active();
+#else
+    return false;
+#endif
+}
 void FexExecutor::after_reference_resume(bool invalid_instruction) {
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
     if (!impl->hooks.run.EnableJumpPages) return;
@@ -2446,7 +2490,14 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 
 void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_HAS_COLD_COMPILER
-    if (impl->cold_owner) impl->cold_owner->report(sequence);
+    if (impl->cold_owner) {
+        impl->cold_owner->report(sequence);
+        if (impl->detailed_timing) {
+            std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
+                         sequence, impl->frame_deadline_reads, impl->frame_deadline_bypasses);
+            impl->frame_deadline_reads = impl->frame_deadline_bypasses = 0;
+        }
+    }
 #endif
 #ifdef PS5_FEX_BUILD_BLOCK_PROFILE
     static const bool profile_blocks = [] {

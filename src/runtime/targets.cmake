@@ -149,7 +149,21 @@ if(BUILD_TESTING)
     set(callable_test "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/integration/callable.py" "$<TARGET_FILE:ps5run>" "${FIXTURE_LLVM}")
     if(TARGET ps5_cpu)
-        if(TARGET arm_fixture)
+        if(TARGET cold_owner_test)
+            set(cold_image "${CMAKE_CURRENT_BINARY_DIR}/cold_waits.bin")
+            add_custom_command(OUTPUT "${cold_image}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regions_aot.py"
+                        --fixture "${cold_image}"
+                DEPENDS tests/cpu/fex_regions_aot.py VERBATIM)
+            add_executable(cold_waits_test tests/runtime/native_waits.cpp "${cold_image}")
+            target_compile_definitions(cold_waits_test PRIVATE PS5_TEST_COLD_THREADS)
+            target_link_libraries(cold_waits_test PRIVATE ps5_runtime)
+            ps5_sign_cpu(cold_waits_test)
+            add_test(NAME runtime.cold_waits COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/runtime/cold_waits.py" "$<TARGET_FILE:cold_waits_test>" "${cold_image}")
+            set_tests_properties(runtime.cold_waits PROPERTIES TIMEOUT 30 ENVIRONMENT
+                "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_TIMING=1;PS5_FEX_AOT_CACHE=;PS5_EXPERIMENT_ARM_COLD=1")
+        elseif(TARGET arm_fixture)
             add_executable(native_waits_test tests/runtime/native_waits.cpp)
             target_link_libraries(native_waits_test PRIVATE ps5_runtime)
             ps5_sign_cpu(native_waits_test)
