@@ -201,6 +201,14 @@ PROGRAMS.append([(0, '48894608 48895e10 eb16'), (32, '488b4608 eb1a'),
 PROGRAMS.append([(0, '48ffc0 488907 4088d6 488b4608 4889f2 488b5e10 eb0a'),
                  (32, '4889c1 eb1b'), (64, '4889d8 eb1b'), (96, '4889da eb1b')])
 
+# Copying RBP to RCX splits two nearby ordinary guards. The next block
+# reads the last eight bytes of a 1024-byte frame. On a failed proof
+# both initial loads must still complete before a fault at that edge.
+FRAME_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, '488b4500 4889e9 488b5d08 eb13'),
+                 (32, '488b95f8030000 eb17'),
+                 (64, '488b7508 eb1a'), (96, '488b7d00 eb1a')])
+
 
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
@@ -346,6 +354,7 @@ def generate(folder):
             + source + '\n#include "native_graph_state.hpp"\n')
     payload = ','.join(map(str, image))
     (folder / 'native_graph_image.hpp').write_text(
+        f'constexpr unsigned frame_slot = {FRAME_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
         'constexpr uint8_t image[] = {'+payload+'};\n')
 

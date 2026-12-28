@@ -535,6 +535,7 @@ With the data experiment active, the memory diagnostic also emits
 
 ```
 ARM_ACCESS sequence kind accesses validations refills denials bytes
+ARM_STACK_CHECKS sequence sp_single sp_grouped sp_probes bp_single bp_grouped bp_probes
 ARM_PROVEN sequence attempts denials successful_payloads bytes
 ARM_CHECK_NS sequence validation_ns invalidation_ns
 ```
@@ -546,6 +547,24 @@ ordinary window accesses. Payload counts and bytes include successful
 accesses only. Validation counts include unsuccessful probes and checked
 retries. Refills count nested calls to the mapping lookup on a miss.
 A denied probe can be followed by successful individual accesses.
+
+Regenerate the header before using `ARM_STACK_CHECKS`. The SP and BP
+columns classify checks by the live RSP or RBP base, before any window
+refill. Each original single operand or fused group contributes one
+check. A graph range admission contributes a probe even when it fails.
+An ordinary retry then counts its own checks. These six columns sum to
+`stack_hits + stack_misses`. The stack row in `ARM_ACCESS` also includes
+separate direct-call frame validations.
+
+To measure frame hoisting, keep the same input and graph plan and add
+only `--graph-frame-offsets` to the candidate. Use the data experiment
+on both sides. For a second count, leave `PS5_FEX_TIMING` unset in the
+memory diagnostic. It also enables `PS5_ARM_OFFSET_STATS`. Difference
+the cumulative `ARM_OFFSETS` fields (probes, refreshes, misses, reuses,
+groups) between returns. Refreshes are a subset of probes. On identical
+paths without misses, the additional groups covered minus additional
+probes should equal the drop in stack validations. Verify work, outputs
+and terminal state before comparing them. Never time a counter build.
 
 `ARM_PROVEN` is a subset of the affine row for the same return. It counts
 attempted span checks, rejected checks and the successful accesses and

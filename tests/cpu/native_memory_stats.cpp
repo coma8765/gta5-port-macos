@@ -13,8 +13,8 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
     auto data = m.r[0];
     auto* base = m.stack_ram<true, false>(data, 8);
     if (!base) return;
-    check(m.stack_ram<false, false>(data, 4) == base);
-    check(m.stack_ram<false, true>(data, 4) == base);
+    check(m.stack_ram<false, false>(data, 4, 1) == base);
+    check(m.stack_ram<false, true>(data, 4, 2) == base);
     check(m.ram<false>(data, 4) == base);
     auto read = m.operand<false>(data, base, 0, 4, false);
     check(m.ram<false>(read, 4) == base && !m.ram<true>(read, 4));
@@ -74,6 +74,8 @@ int main() {
     memory.protect(regs[0], 4096, 6);
     check(run() == 1);
     check(s.stack.accesses == 1 && s.stack.bytes == 4 && s.stack.validations == 3 && s.stack.refills == 1);
+    check(s.sp.single == 1 && !s.sp.grouped && s.sp.probes == 1);
+    check(!s.bp.single && s.bp.grouped == 1 && !s.bp.probes);
     check(s.fixed.accesses == 3 && s.fixed.bytes == 16 && s.fixed.validations == 4 && s.fixed.denials == 1);
     check(s.affine.accesses == 3 && s.affine.bytes == 20 && s.affine.validations == 3 && s.affine.denials == 1);
     check(s.arbitrary.accesses == 1 && s.arbitrary.bytes == 4 && s.arbitrary.validations == 1);
@@ -83,4 +85,5 @@ int main() {
     dispatcher.report_memory(3);
     check(!s.stack.accesses && !s.fixed.bytes && !s.affine.validations && !s.arbitrary.refills);
     check(!s.proven.accesses && !s.proven.bytes && !s.proven.validations && !s.proven.denials);
+    check(!s.sp.single && !s.sp.probes && !s.bp.grouped);
 }

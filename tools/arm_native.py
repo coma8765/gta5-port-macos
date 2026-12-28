@@ -198,7 +198,9 @@ def bind(seq, resume, *, data=False):
         if affine:
             guards[j] = name, f'm.affine_ram<{write}>(regs[{reg}], {lo}LL, {size})'
         else:
-            guards[j] = name, f'm.{ram}({addr}, {size})'
+            # Distinguish graph admissions from singleton and fused group checks.
+            uses = f", {len(g['uses'])}" if data and reg in (4, 5) else ''
+            guards[j] = name, f'm.{ram}({addr}, {size}{uses})'
         helper = 'affine_operand' if affine else 'operand'
         for k, d, p, width in g['uses']:
             addr = f'regs[{reg}] + {literal(d)}'

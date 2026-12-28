@@ -834,6 +834,52 @@ void frame_paths(Runner run) {
     }
 }
 
+void repeated_frame_reads() {
+    constexpr Runner run = data_graph;
+    auto initial = seed(frame_slot);
+    initial.r[5] = data+4608;
+    for (unsigned b = 0; b <= 10; ++b) compare(run,initial,{.budget=b});
+    for (unsigned n = 1; n <= 4; ++n) compare(run,initial,{.cancel_at=n});
+    for (Run cfg : {Run{}, Run{.protect=true}}) {
+        compare(run,initial,cfg);
+        auto result = initial;
+        const auto stats = run(result,cfg);
+        // A read-only frame declines the speculative RW proof, but every
+        // individual load is legal on the original checked path.
+        require(stats.probes == 1 && stats.misses == cfg.protect && !stats.refreshes &&
+                stats.groups == (cfg.protect ? 0u : 5u) && stats.reuses == (cfg.protect ? 0u : 3u) &&
+                result.retired == 10 && result.pc == initial.pc+128 &&
+                result.r[2] == word(initial,initial.r[5]+1016), "repeated frame checks");
+#ifdef PS5_ARM_MEMORY_STATS
+        // Count the speculative probe even when the ordinary checks retry.
+        require(stats.bp_probes == 1 && !stats.bp_grouped &&
+                stats.bp_single == (cfg.protect ? 5u : 0u), "frame admission counters");
+#endif
+    }
+    // The same guest interval now spans distinct allocations. Replace
+    // only the far word between dispatches, including a revoked mapping.
+    initial.r[5] = data+8192-1016;
+    for (Run cfg : {Run{.extra_permissions=6,.extra_value=11}, Run{},
+                    Run{.extra_permissions=4,.extra_value=22},
+                    Run{.fence=data+8193,.extra_permissions=6,.extra_value=33},
+                    Run{.extra_permissions=6,.extra_value=44}}) {
+        compare(run,initial,cfg);
+        auto result = initial;
+        const auto stats = run(result,cfg);
+        const bool readable = cfg.extra_permissions && !cfg.fence;
+        require(stats.probes == 1 && stats.misses == 1 && !stats.groups &&
+                result.r[0] == word(initial,initial.r[5]) && result.r[1] == initial.r[5] &&
+                result.r[3] == word(initial,initial.r[5]+8) &&
+                result.r[2] == (readable ? cfg.extra_value : initial.r[2]) &&
+                result.pc == initial.pc+(readable ? 128 : 32) && result.retired == (readable ? 10u : 4u),
+                "split frame lost prefix or reused stale backing");
+#ifdef PS5_ARM_MEMORY_STATS
+        require(stats.bp_probes == 1 && !stats.bp_grouped && stats.bp_single == (readable ? 5u : 3u),
+                "split frame recovery counters");
+#endif
+    }
+}
+
 void mixed_frame_flags() {
     for (bool logic : {false, true}) {
         auto initial = seed(29);
@@ -1088,6 +1134,7 @@ int main(int argc, char** argv) try {
     exercise(accounted_frame_flow_offset);
     frame_paths(accounted_frame_lazy_offset);
     frame_paths(accounted_frame_flow_offset);
+    repeated_frame_reads();
     mixed_frame_flags();
     dispatch_paths();
     accounting_paths();

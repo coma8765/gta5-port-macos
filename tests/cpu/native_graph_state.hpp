@@ -41,6 +41,7 @@ struct Stats {
     uint64_t accesses{}, validations{}, refills{}, denials{}, bytes{};
     uint64_t range_hits{}, range_misses{};
     uint64_t ordinary_accesses{}, ordinary_validations{};
+    uint64_t bp_single{}, bp_grouped{}, bp_probes{};
     uint64_t proven_accesses{}, proven_validations{}, proven_denials{}, proven_bytes{};
 #endif
     bool operator==(const Stats&) const = default;
@@ -126,6 +127,10 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     result.range_misses = dispatch.memory_stats.range_misses;
     result.ordinary_accesses = dispatch.memory_stats.arbitrary.accesses;
     result.ordinary_validations = dispatch.memory_stats.arbitrary.validations;
+    const auto& bp = dispatch.memory_stats.bp;
+    result.bp_single = bp.single;
+    result.bp_grouped = bp.grouped;
+    result.bp_probes = bp.probes;
     const auto& proven = dispatch.memory_stats.proven;
     result.proven_accesses = proven.accesses;
     result.proven_validations = proven.validations;

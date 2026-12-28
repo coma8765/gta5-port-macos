@@ -27,6 +27,9 @@ public:
                 bytes += width;
             }
         } stack, fixed, affine, arbitrary, proven; // proven is a subset of affine.
+        struct StackChecks {
+            uint64_t single{}, grouped{}, probes{};
+        } sp, bp;
         uint64_t validation_ns{}, range_hits{}, range_misses{};
         uint64_t charges{}, direct_hits{}, direct_misses{}, stack_hits{}, stack_misses{};
         uint64_t window_hits{}, window_misses{}, window_failures{}, stack_window_hits{};

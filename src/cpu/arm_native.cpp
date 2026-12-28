@@ -291,10 +291,15 @@ struct Machine {
         return p;
     }
     template<bool Write, bool BP>
-    PS5_MEMORY_BOUNDARY uint8_t* stack_ram(uint64_t addr, unsigned size) {
+    PS5_MEMORY_BOUNDARY uint8_t* stack_ram(uint64_t addr, unsigned size, [[maybe_unused]] unsigned uses = 0) {
 #ifdef PS5_ARM_MEMORY_STATS
-        if (data_offsets)
+        if (data_offsets) {
+            auto& counts = BP ? memory.native_stats->bp : memory.native_stats->sp;
+            if (!uses) ++counts.probes;
+            else if (uses == 1) ++counts.single;
+            else ++counts.grouped;
             return checked(memory.native_stats->stack, 0, [&] { return stack_lookup<Write, BP>(addr, size); });
+        }
 #endif
         return stack_lookup<Write, BP>(addr, size);
     }
@@ -582,6 +587,8 @@ void Dispatcher::report_memory(uint64_t frame) {
         report("fixed", s.fixed);
         report("affine", s.affine);
         report("arbitrary", s.arbitrary);
+        std::fprintf(stderr, "ARM_STACK_CHECKS %llu %llu %llu %llu %llu %llu %llu\n", frame,
+                     s.sp.single, s.sp.grouped, s.sp.probes, s.bp.single, s.bp.grouped, s.bp.probes);
         std::fprintf(stderr, "ARM_PROVEN %llu %llu %llu %llu %llu\n", frame,
                      s.proven.validations, s.proven.denials, s.proven.accesses, s.proven.bytes);
     }
