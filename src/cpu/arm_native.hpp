@@ -90,6 +90,7 @@ public:
 #endif
 #ifdef PS5_ARM_MEMORY_STATS
     FexMemory::NativeStats memory_stats;
+    bool arena_probed{};
     void report_memory(uint64_t frame);
 #endif
 #ifdef PS5_ARM_WINDOW_REPLAY
@@ -97,6 +98,7 @@ public:
     void report_windows(uint64_t frame);
 #endif
     bool trace_links{};
+    bool data_offsets{};
     Dispatcher();
     static bool has_warm_sites();
     std::span<const uint64_t> warm_sites() const;

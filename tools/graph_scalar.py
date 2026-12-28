@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from functools import reduce
 from operator import and_
 from typing import Optional
+import re
 
 from fex_regions_aot import X86_OP_MEM, X86_OP_REG
 
@@ -39,19 +40,54 @@ def move(i, body):
         return Move(index, load, mem.size, line[len(prefix):-len(suffix)])
 
 
+# Eight 32-bit lanes per split YMM register, above the scalar mask.
+VECTORS = ((1 << 128) - 1) << 17
+
+
+def lanes(reg, count=8):
+    return ((1 << count) - 1) << (17 + 8*reg)
+
+
+def vector_effects(i, body):
+    access = move(i, body)
+    if access:
+        # The checked VEX load zeroes every lane above its payload.
+        if access.load:
+            return 0, lanes(access.reg)
+        return lanes(access.reg, access.width // 4), 0
+    if i.mnemonic in ('vmovaps', 'vmovups') and len(body) == 1:
+        copy = re.fullmatch(r'm\.copy_vec\((\d+), (\d+)\);', body[0])
+        if copy:
+            dst, src = map(int, copy.groups())
+            return lanes(src, 4), lanes(dst)
+    if i.mnemonic == 'vsqrtss' and any('fp::root(' in line for line in body):
+        # The checked legacy helper preserves every lane except lane zero.
+        dst = int(i.reg_name(i.operands[0].reg)[3:])
+        return VECTORS, lanes(dst, 1)
+    return VECTORS, 0
+
+
+def barrier(i, body, transfer):
+    if not transfer:
+        return 0xffff
+    reads, writes = vector_effects(i, body)
+    return sum(1 << r for r in range(16) if lanes(r) & (reads | writes))
+
+
 @dataclass(frozen=True)
 class Plan:
     reg: Optional[int] = None
     incoming: frozenset[int] = frozenset()
 
 
-def plan(graph, blocks, hits):
+def plan(graph, blocks, hits, *, transfer=False):
     """A bit means all arrivals have a pending value, possibly different.
 
     The profile ranks opportunities only. Every root can be entered from
     outside and each unfamiliar vector operation observes the entire bank.
     """
-    events = [[move(i, body) for i, body, _, _ in blocks[node.pc] if i.mnemonic.startswith('v')]
+    events = [[move(i, body) or barrier(i, body, transfer)
+               for i, body, _, _ in blocks[node.pc] if i.mnemonic.startswith('v')]
               for node in graph.nodes]
     parents = [[] for _ in graph.nodes]
     incoming, outgoing = [0]*len(events), [0]*len(events)
@@ -64,8 +100,8 @@ def plan(graph, blocks, hits):
 
     def walk(k, mask, score=None):
         for access in events[k]:
-            if access is None:
-                mask = 0
+            if isinstance(access, int):
+                mask &= ~access
                 continue
             bit = 1 << access.reg
             if score is not None and mask & bit:

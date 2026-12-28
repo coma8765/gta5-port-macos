@@ -2404,6 +2404,11 @@ void FexExecutor::frame(uint64_t sequence) {
             x.frame_deadline_reads = x.frame_deadline_bypasses = 0;
         }
 #ifdef PS5_ARM_MEMORY_STATS
+        if (a.data_offsets) {
+            std::fprintf(stderr, "ARM_CHECK_NS %llu %llu %llu\n", sequence,
+                         a.memory_stats.validation_ns, x.memory.invalidation_ns);
+            x.memory.invalidation_ns = 0;
+        }
         a.report_memory(sequence);
 #endif
 #ifdef PS5_ARM_WINDOW_REPLAY

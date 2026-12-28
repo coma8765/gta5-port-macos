@@ -152,6 +152,7 @@ if(BUILD_TESTING)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/fex_build.cmake")
+option(PS5_ARM_MEMORY_SAMPLE "Separate ARM checks and scalar payloads for diagnostic PC sampling" OFF)
 option(PS5_ARM_MEMORY_STATS "Count native data checks and region searches per frame" OFF)
 option(PS5_ARM_DISPATCH_STATS "Trace native edges and checked calls per frame" OFF)
 if(PS5_ARM_DISPATCH_STATS AND NOT PS5_FEXCORE)
@@ -175,6 +176,10 @@ if(PS5_ARM_SERVICE_RESUME AND NOT PS5_FEXCORE)
     message(FATAL_ERROR "Service resume requires checked FEX")
 endif()
 option(PS5_ARM_FIXED_PAGES "Share proved fixed read pages within a native dispatch" OFF)
+if(PS5_ARM_MEMORY_SAMPLE AND (NOT PS5_FEXCORE OR NOT PS5_ARM_PC_SAMPLE OR
+                            PS5_ARM_MEMORY_STATS OR PS5_ARM_FIXED_PAGES OR PS5_ARM_WINDOW_REPLAY))
+    message(FATAL_ERROR "ARM memory sampling requires checked FEX and PC sampling without counters, fixed pages or window replay")
+endif()
 if(PS5_ARM_FIXED_PAGES AND (NOT PS5_FEXCORE OR PS5_ARM_WINDOW_REPLAY OR PS5_ARM_MEMORY_STATS))
     message(FATAL_ERROR "Fixed pages require checked FEX without memory counters or replay")
 endif()
@@ -280,6 +285,9 @@ if(PS5_FEXCORE)
     if(PS5_ARM_SERVICE_RESUME AND NOT PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "Service resume requires a native program or fixture")
     endif()
+    if(PS5_ARM_MEMORY_SAMPLE AND NOT PS5_ARM_NATIVE_HEADER)
+        message(FATAL_ERROR "ARM memory sampling requires a generated native program")
+    endif()
     if(PS5_ARM_FIXED_PAGES AND NOT PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "PS5_ARM_FIXED_PAGES requires a generated native program")
     endif()
@@ -304,6 +312,9 @@ if(PS5_FEXCORE)
             target_compile_definitions(${adapter} PRIVATE PS5_FEXCORE)
             if(PS5_ARM_NATIVE_HEADER)
                 target_sources(${adapter} PRIVATE src/cpu/arm_native.cpp)
+                if(PS5_ARM_MEMORY_SAMPLE)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_MEMORY_SAMPLE)
+                endif()
                 if(PS5_ARM_SERVICE_RESUME)
                     target_compile_definitions(${adapter} PRIVATE PS5_ARM_SERVICE_RESUME)
                 endif()
@@ -315,6 +326,7 @@ if(PS5_FEXCORE)
                 endif()
                 if(PS5_ARM_MEMORY_STATS)
                     target_compile_definitions(${adapter} PUBLIC PS5_ARM_MEMORY_STATS)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_OFFSET_STATS)
                 endif()
                 if(PS5_ARM_DISPATCH_STATS)
                     target_compile_definitions(${adapter} PUBLIC PS5_ARM_DISPATCH_STATS)
@@ -377,6 +389,10 @@ if(PS5_FEXCORE)
         target_compile_definitions(native_memory_stats_test PRIVATE PS5_ARM_MEMORY_STATS PS5_ARM_NATIVE_HEADER="native_trace.hpp")
         target_include_directories(native_memory_stats_test PRIVATE include src/cpu tests/cpu "${CPU_INCLUDE}")
         add_test(NAME cpu.native_memory_stats COMMAND native_memory_stats_test)
+        add_executable(fex_arena_test tests/cpu/fex_arena.cpp src/cpu/fex_memory.cpp)
+        target_compile_definitions(fex_arena_test PRIVATE PS5_ARM_MEMORY_STATS)
+        target_include_directories(fex_arena_test PRIVATE include)
+        add_test(NAME cpu.fex_arena COMMAND fex_arena_test)
         add_executable(native_memory_test tests/cpu/native_memory.cpp)
         target_link_libraries(native_memory_test PRIVATE ps5_cpu)
         add_test(NAME cpu.native_memory COMMAND native_memory_test)
@@ -480,7 +496,9 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_moves_test)
             add_test(NAME cpu.native_moves COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/native_moves.py" "$<TARGET_FILE:native_moves_test>")
-            set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
+            set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_transfer.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_checked.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.cpp"
@@ -492,9 +510,13 @@ if(PS5_FEXCORE)
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_flow.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.cpp"
-                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.cpp")
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_transfer_data.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_data_offset.cpp")
             add_custom_command(OUTPUT ${graph_sources}
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_transfer.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_checked.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.hpp"
@@ -507,15 +529,22 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_transfer_data.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_data_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
-                        "${CMAKE_CURRENT_BINARY_DIR}"
+                        "${CMAKE_CURRENT_BINARY_DIR}" "$<BOOL:${PS5_ARM_MEMORY_STATS}>"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
-                        tools/graph_scalar.py tools/graph_flags.py tools/graph_flag_flow.py
+                        tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})
+            if(PS5_ARM_MEMORY_STATS)
+                target_compile_definitions(native_graph_test PRIVATE PS5_ARM_MEMORY_STATS)
+            elseif(PS5_ARM_MEMORY_SAMPLE)
+                target_compile_definitions(native_graph_test PRIVATE PS5_ARM_MEMORY_SAMPLE)
+            endif()
             if(PS5_ARM_FIXED_PAGES)
                 target_compile_definitions(native_graph_test PRIVATE PS5_ARM_FIXED_PAGES)
                 add_executable(native_fixed_pages_test tests/cpu/native_fixed_pages.cpp src/cpu/fex_memory.cpp)
@@ -525,6 +554,7 @@ if(PS5_FEXCORE)
                 add_test(NAME cpu.native_fixed_pages COMMAND native_fixed_pages_test)
             endif()
             target_include_directories(native_graph_test PRIVATE include src/cpu tests/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+            target_link_libraries(native_graph_test PRIVATE "${CPU_LIBRARY}")
             ps5_sign_cpu(native_graph_test)
             add_test(NAME cpu.native_graph COMMAND native_graph_test)
             set_tests_properties(cpu.native_graph PROPERTIES TIMEOUT 30)

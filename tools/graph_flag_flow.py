@@ -9,12 +9,12 @@ PASS, BARRIER = object(), object()
 EAGER = (None,)
 
 
-def effect(i, body, cc, previous):
-    writer = producer(i, body)
+def effect(i, body, cc, previous, *, transfer=False):
+    writer = producer(i, body, carry=transfer)
     if writer:
         return writer
     if cc is not None:
-        # Only a local, unambiguous recipe may replace a branch's flag read.
+        # Only an unambiguous recipe may replace a branch's flag read.
         if not body and previous is not None and previous.condition(cc):
             return PASS
         return BARRIER
@@ -27,22 +27,22 @@ def effect(i, body, cc, previous):
     return BARRIER
 
 
-def classify(seq):
+def classify(seq, *, transfer=False):
     row, previous = [], None
     for i, body, _, cc in seq:
-        kind = effect(i, body, cc, previous)
+        kind = effect(i, body, cc, previous, transfer=transfer)
         row.append(kind)
         if kind is not PASS:
             previous = kind if isinstance(kind, Recipe) else None
     return row
 
 
-def select(nodes, effects):
+def select(nodes, effects, readers=()):
     # Least fixed point. A transparent cycle alone cannot justify deferral.
-    # A path to ANY full overwrite is useful, provided all other paths
-    # recover the saved recipe before observing the old flags.
+    # A path to a full overwrite or a proven reader is useful if all other
+    # paths recover the saved recipe before observing the old flags.
     first = [next((e for e in row if e is not PASS), PASS) for row in effects]
-    accepts = {k for k, e in enumerate(first) if isinstance(e, Recipe)}
+    accepts = set(readers) | {k for k, e in enumerate(first) if isinstance(e, Recipe)}
     while True:
         more = {k for k, node in enumerate(nodes)
                 if first[k] is PASS and any(v in accepts for v in node.successors)}
@@ -85,10 +85,38 @@ def entries(graph, effects, accepts, writers):
     return {k: tuple(row) or EAGER for k, row in incoming.items()}
 
 
+def inherited_branches(graph, blocks, effects):
+    # First ask which recipes could reach each branch if every producer
+    # were deferred. A root, unknown writer or conflicting join precludes
+    # direct use. Proven branches can pass the recipe to further readers.
+    writers = {(k, j): e for k, row in enumerate(effects)
+               for j, e in enumerate(row) if isinstance(e, Recipe)}
+    pending = {k for k, row in enumerate(effects)
+               if row[-1] is BARRIER and all(e is PASS for e in row[:-1])
+               and blocks[graph.nodes[k].pc][-1][3] is not None}
+    readers = set()
+    while pending:
+        incoming = entries(graph, effects, range(len(effects)), writers)
+        before = len(readers)
+        for k in pending:
+            if len(incoming[k]) != 1 or incoming[k] == EAGER:
+                continue
+            i, body, _, cc = blocks[graph.nodes[k].pc][-1]
+            if effect(i, body, cc, incoming[k][0], transfer=True) is PASS:
+                effects[k][-1] = PASS
+                readers.add(k)
+        if len(readers) == before:
+            break
+        pending -= readers
+    return readers
+
+
 class Flow(Recovery):
-    def __init__(self, graph, blocks):
-        effects = [classify(blocks[n.pc]) for n in graph.nodes]
-        self.accepts, self.writers = select(graph.nodes, effects)
+    def __init__(self, graph, blocks, *, transfer=False):
+        self.transfer = transfer
+        effects = [classify(blocks[n.pc], transfer=transfer) for n in graph.nodes]
+        readers = inherited_branches(graph, blocks, effects) if transfer else ()
+        self.accepts, self.writers = select(graph.nodes, effects, readers)
         incoming = entries(graph, effects, self.accepts, self.writers)
         super().__init__(self.writers.values(), incoming)
         self.effects, self.states = effects, []
@@ -107,7 +135,7 @@ class Flow(Recovery):
         if cc is not None and previous == EAGER:
             return
         before = previous[0] if len(previous) == 1 else None
-        if effect(i, body, cc, before) != self.effects[k][j]:
+        if effect(i, body, cc, before, transfer=self.transfer) != self.effects[k][j]:
             raise ValueError('changed graph flag flow')
 
     def condition(self, k):

@@ -138,7 +138,7 @@ def continuations(blocks):
     return targets
 
 
-def fuse(seq, stack_singles=False):
+def fuse(seq, stack_singles=False, *, data_singles=False):
     """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
     # Track ordinary PUSH/POP changes algebraically. Close a group on
     # any explicit register use (even a read) or implicit clobber. REG
@@ -180,10 +180,11 @@ def fuse(seq, stack_singles=False):
             changed.discard(4)
         for reg in changed:
             active.pop(reg, None)
-    return [g for g in groups if len(g['uses']) >= 2 or (stack_singles and g['base'] in (4, 5))]
+    return [g for g in groups if len(g['uses']) >= 2 or
+            (stack_singles if g['base'] in (4, 5) else data_singles)]
 
 
-def bind(seq, resume):
+def bind(seq, resume, *, data=False):
     guards, operands = {}, {}
     for g in fuse(seq, stack_singles=True):
         j, disp, pos, _ = g['uses'][0]
@@ -193,10 +194,18 @@ def bind(seq, resume):
         # check proves each nonnegative offset fits in that same object.
         addr = f'regs[{reg}] + {literal(disp + lo - pos)}'
         ram = f'stack_ram<{write}, {int(reg == 5)}>' if reg in (4, 5) else f'ram<{write}>'
-        guards[j] = name, f"m.{ram}({addr}, {g['end'] - lo})"
+        size = g['end'] - lo
+        affine = data and reg not in (4, 5)
+        if affine:
+            guards[j] = name, f'm.affine_ram<{write}>(regs[{reg}], {lo}LL, {size})'
+        else:
+            # Distinguish graph admissions from singleton and fused group checks.
+            uses = f", {len(g['uses'])}" if data and reg in (4, 5) else ''
+            guards[j] = name, f'm.{ram}({addr}, {size}{uses})'
+        helper = 'affine_operand' if affine else 'operand'
         for k, d, p, width in g['uses']:
             addr = f'regs[{reg}] + {literal(d)}'
-            operands[k] = f'm.operand<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
+            operands[k] = f'm.{helper}<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
     return guards, operands
 
 
@@ -226,7 +235,11 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
 def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
          stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False, bridges=()):
+         flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=()):
+    if state_transfer and (offsets is None or regions):
+        raise ValueError('state transfer requires graph offsets without regions')
+    if data_offsets and offsets is None:
+        raise ValueError('data offsets require graph offsets')
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     if dispatch_stats:
@@ -251,6 +264,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 yield f'  {literal(pc)},'
             yield '};'
     yield '// Generated private code. Do not commit.'
+    if data_offsets:
+        yield '#define PS5_ARM_DATA_OFFSETS 1'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
     yield 'static constexpr Span spans[] = {'
@@ -301,7 +316,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                                           dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
-                                          flag_flow=flag_flow, frame_offsets=frame_offsets)
+                                          flag_flow=flag_flow, frame_offsets=frame_offsets,
+                                          data_offsets=data_offsets, state_transfer=state_transfer)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     yield '#ifdef PS5_ARM_FIXED_PAGES'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'
@@ -316,7 +332,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         end = last.address + last.size
         split = pc in split_blocks
         resume = 'Resume' if split else 'false'
-        guards, operands = bind(seq, resume)
+        guards, operands = bind(seq, resume, data=data_offsets)
         ordinary = f'ordinary{pc}' if pc in regions or pc in graph_roots else f'b{pc}'
         # Machine::r is fixed for the dispatch. Snapshot only the host
         # pointer, never the guest registers. A guest store or helper call
@@ -347,7 +363,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
-        fast = native_frame.trace(seq, blocks, shortcuts, dispatch_stats=dispatch_stats)
+        fast = native_frame.trace(seq, blocks, shortcuts, dispatch_stats=dispatch_stats, data_offsets=data_offsets)
         if fast and split:
             yield '  if constexpr (!Resume) {'
         yield from fast
@@ -371,7 +387,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 name, probe = guards[j]
                 yield f'    if constexpr (!{resume}) {{'
                 yield f'      {name} = {probe};'
-                yield f'      if (!{name}) {exit_at}'
+                refuse = ' && !m.data_offsets' if probe.startswith('m.affine_ram<') else ''
+                yield f'      if (!{name}{refuse}) {exit_at}'
                 yield '    }'
             options = shortcuts.get(i.address)
             if options:
@@ -447,6 +464,10 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--graph-state-transfer', action='store_true',
+                     help='carry live registers and flags across selected graph edges (requires --graph-offsets)')
+    cli.add_argument('--graph-data-offsets', action='store_true',
+                     help='prove spans for stable base + displacement operands (requires --graph-offsets)')
     cli.add_argument('--graph-frame-offsets', action='store_true',
                      help='experimentally carry checked RBP ranges (requires --graph-offsets)')
     cli.add_argument('--graph-lazy-flags', action='store_true',
@@ -481,6 +502,10 @@ def main():
         cli.error('--graph-flag-flow requires --graph-trace')
     if args.graph_edge_accounting and not args.graph_trace:
         cli.error('--graph-edge-accounting requires --graph-trace')
+    if args.graph_state_transfer and not args.graph_offsets:
+        cli.error('--graph-state-transfer requires --graph-offsets')
+    if args.graph_data_offsets and not args.graph_offsets:
+        cli.error('--graph-data-offsets requires --graph-offsets')
     if args.graph_frame_offsets and not args.graph_offsets:
         cli.error('--graph-frame-offsets requires --graph-offsets')
     if args.graph_offsets and not args.graph_trace:
@@ -584,6 +609,7 @@ def main():
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
+                         data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
                          bridges=bridges):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),

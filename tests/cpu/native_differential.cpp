@@ -2,7 +2,7 @@
 // Unicorn frontend, including its VEX corrections and SSE delegation.
 #include "arm_fp.hpp"
 #include "guest_integer.hpp"
-#include "vex.hpp"
+#include "native_reference.hpp"
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -13,26 +13,7 @@ using integer::mask;
 using integer::sext;
 namespace {
 constexpr uint64_t code = 0x100000, data = 0x200000;
-constexpr int regs[] = {
-    UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-    UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
-    UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
-    UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15
-};
-void check(uc_err e) { if (e) throw std::runtime_error(uc_strerror(e)); }
-struct Memory {
-    uc_engine* u;
-    CopyResult read(uint64_t a, std::span<uint8_t> b) {
-        return uc_mem_read(u,a,b.data(),b.size()) == UC_ERR_OK ? CopyResult::ok : CopyResult::unmapped;
-    }
-    CopyResult fetch(uint64_t a, std::span<uint8_t> b) { return read(a,b); }
-    CopyResult probe_write(uint64_t a, size_t n) {
-        return n <= 4096 && a-data <= 4096-n ? CopyResult::ok : CopyResult::unmapped;
-    }
-    CopyResult write(uint64_t a, std::span<const uint8_t> b) {
-        return uc_mem_write(u,a,b.data(),b.size()) == UC_ERR_OK ? CopyResult::ok : CopyResult::unmapped;
-    }
-};
+using namespace native_reference;
 struct State {
     uint64_t lo[16][2]{}, hi[16][2]{}, r[16]{};
     uint32_t flags{}, mxcsr{};
@@ -136,17 +117,8 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
 
 bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsigned length) {
     auto* u = mem.u;
-    check(uc_reg_write(u,UC_X86_REG_RIP,&pc));
-    auto step = correct_vex(u,mem,pc,length,false,m.scoped_ss);
-    if (step.fault || (!step.next && step.detail)) return false;
-    auto next = step.next;
-    if (!next) {
-        check(uc_reg_read(u,UC_X86_REG_RIP,&next));
-        if (next == pc) {
-            check(uc_emu_start(u,pc,0,0,1));
-            check(uc_reg_read(u,UC_X86_REG_RIP,&next));
-        }
-    }
+    uint64_t next{};
+    if (!mem.execute(pc,length,next,m.scoped_ss)) return false;
     State ref;
     check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.flags));
     check(uc_reg_read(u,UC_X86_REG_MXCSR,&ref.mxcsr));
@@ -171,7 +143,7 @@ int main() try {
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
     check(uc_mem_map(u,code,32768+6*4096,5));
     check(uc_mem_map(u,data,4096,3));
-    Memory mem{u};
+    Memory mem{u,data,4096};
     unsigned accepted = 0, declined = 0;
     // Cross product, including opposite NaN signs, unequal quiet/signaling
     // payloads, 0/0, Inf/Inf, gradual underflow and overflow. Every valid

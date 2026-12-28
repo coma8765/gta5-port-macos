@@ -7,7 +7,8 @@ or propagate a pointer across a dispatch, side exit or service boundary.
 from collections import deque
 from dataclasses import dataclass
 
-from fex_regions_aot import literal
+from fex_regions_aot import REG, literal
+from native_region import modified
 from graph_grants import _ENTRY, _apply, _compact, _effect
 
 
@@ -16,6 +17,59 @@ class Plan:
     ranges: dict[int, tuple[int, int]]
     carry: set[tuple[int, int]]
     slots: dict[tuple[int, int], str]
+
+
+def data_spans(seq, fuse):
+    """Return first-use probes and direct operands for stable data bases.
+
+    A read of a base can split ordinary fusion without changing the pointer.
+    Merge only complete groups. No proof is live on any incoming edge, even
+    a backedge. An instruction can overwrite its own base after its last use.
+    """
+    before, last = [], [-1] * 16
+    for j, (i, body, *_) in enumerate(seq):
+        before.append(tuple(last))
+        writes = modified(i, body)
+        for r in i.regs_access()[1]:
+            reg = REG.get(i.reg_name(r))
+            if reg is not None:
+                writes |= 1 << reg
+        for reg in range(16):
+            if writes & (1 << reg):
+                last[reg] = j
+    candidates = {}
+    for g in fuse(seq, data_singles=True):
+        reg = g['base']
+        definition = before[g['uses'][0][0]][reg]
+        if reg in (4, 5) or before[g['uses'][-1][0]][reg] != definition:
+            continue
+        uses = [(j, d, w, g['write']) for j, d, _, w in g['uses']]
+        candidates.setdefault((reg, definition), []).append((g['start'], g['end'], uses))
+
+    # Clone at most one suffix per node. All selected bases must already
+    # have their final value when that suffix begins.
+    groups = [(reg, definition, _compact(items))
+              for (reg, definition), items in candidates.items()]
+    viable = [(reg, d, gs) for reg, d, gs in groups if sum(len(g[2]) for g in gs) >= 2]
+    if not viable:
+        return [], {}
+    first = min(gs[0][2][0][0] for _, _, gs in viable)
+    probes, slots = [], {}
+    for reg, definition, chosen in viable:
+        if definition >= first:
+            continue
+        uses = [use for _, _, items in chosen for use in items]
+        lo, hi = min(g[0] for g in chosen), max(g[1] for g in chosen)
+        write = int(any(store for _, _, _, store in uses))
+        name = f'data{reg}'
+        args = f'regs[{reg}], {lo}LL, {hi-lo}'
+        probes.append((name, f'm.proven_ram<{write}>({args})'))
+        for j, disp, width, _ in uses:
+            if not 0 < width <= hi-lo or not lo <= disp <= hi-width:
+                raise ValueError('invalid graph data offset')
+            addr = f'regs[{reg}] + {literal(disp)}'
+            slots[j] = f'm.operand<false, true>({addr}, {name}, {disp-lo}, {width}, {write})'
+    return probes, slots
 
 
 def _block(seq, fuse, root=4):

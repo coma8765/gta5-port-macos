@@ -18,7 +18,8 @@ void require(bool ok, const char* what) {
 auto observation(const Exit& e) {
     const auto& s = e.state;
     return std::tie(e.reason, e.detail, e.trap_pc, e.fault_address,
-                    s.rip, s.rsp, s.fs, s.rax, s.rdi, s.rsi, s.r9);
+                    s.rip, s.rsp, s.fs, s.rax, s.rdi, s.r11, s.rsi, s.rdx,
+                    s.rcx, s.r8, s.r9, s.rbp);
 }
 }
 
@@ -75,11 +76,14 @@ int main() try {
             default: throw std::runtime_error("unknown vector operation");
             }
         };
-        {
+        // A cut before the move leaves both seeded banks untouched. A
+        // cut just after it must publish the same state as a longer run.
+        for (unsigned budget : {0,1,32}) {
             std::copy(payload.begin(), payload.end(), host);
             if (mode == 'G') memory.fence_gpu_pages(std::array{GpuWriteRange{data+offset, width}});
             if (mode == 'P') memory.protect(data, 16384, 4);
             std::array<uint64_t, 16> r{};
+            for (unsigned i = 0; i < r.size(); ++i) r[i] = 0x123456789abcdef0ull + i;
             // Unmapped tests here straddle the end of the allocation.
             r[6] = data + (mode == 'U' ? payload.size() - width + 1 : offset);
             r[9] = 4;
@@ -95,12 +99,12 @@ int main() try {
             auto block = direct.lookup(current);
             require(block, "missing move");
             const auto count = direct.execute(block, memory, r.data(), lo.data(), hi.data(),
-                                               mxcsr, dirty, flags, current, 32, 0, 0, cancel);
-            const bool valid = mode == 'N' || mode == 'D';
+                                               mxcsr, dirty, flags, current, budget, 0, 0, cancel);
+            const bool valid = budget && (mode == 'N' || mode == 'D');
             auto changed = payload;
             if (valid) expected_move(low.data(), low.data()+128, high.data()+dst*16, changed);
             require(!direct.rejected && count == unsigned(valid) && current == pc+10+(valid ? length : 0) &&
-                    r == before && flags == 0x847 && mxcsr == 0x1fa0 &&
+                    r == before && flags == 0x847 && mxcsr == 0x1fa0 && !cancel &&
                     dirty == (valid && kind != 'S' ? 1u << dst : 0) && lo == low && hi == high &&
                     std::equal(changed.begin(), changed.end(), host), "incorrect direct move state");
             if (mode == 'G') memory.release_gpu_pages();

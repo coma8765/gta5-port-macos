@@ -1,4 +1,5 @@
 """Generate and execute synthetic native integer code with the checked Machine."""
+from dataclasses import replace
 from pathlib import Path
 import os
 import subprocess
@@ -8,7 +9,10 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools'))
+import arm_native
 import fex_regions_aot as aot
+import graph_flag_flow
+import native_graph
 import native_integer
 
 
@@ -19,7 +23,51 @@ def decode(hex_bytes):
     return insn
 
 
+def flag_graph(code, path, roots=(0,)):
+    base = 0x100000
+    blocks, spans, _ = arm_native.inventory([dict(pc=base, hex=code, retired=1)], 1)
+    trace = [base + offset if offset is not None else 0 for offset in path] * 2
+    graph, = native_graph.select(blocks, spans, trace, arm_native.continuations(blocks))
+    return replace(graph, roots=roots), blocks
+
+
 class NativeInteger(unittest.TestCase):
+    def test_inherited_carry(self):
+        # ADD, then a faultable store followed by two readers. Neither
+        # branch overwrites the flags, even on a side exit.
+        graph, blocks = flag_graph('89f8 83c001 eb00 4889c2 488916 7202 7302', [0, 7, 15])
+        self.assertFalse(graph_flag_flow.Flow(graph, blocks).writers)
+        flow = graph_flag_flow.Flow(graph, blocks, transfer=True)
+        recipe = flow.writers[0, 1]
+        self.assertEqual(flow.edge(0, 1, 'go'), 'go')
+        self.assertEqual(flow.condition(1).condition(2), 'uint32_t(flag_a + flag_b) < flag_a')
+        self.assertEqual(flow.condition(2).condition(3), '!(uint32_t(flag_a + flag_b) < flag_a)')
+        self.assertIn(recipe.recover(), flow.recover(flow.states[1][1], 'fault'))
+        self.assertIn(recipe.recover(), flow.edge(1, None, 'exit'))
+        i, body, _, cc = blocks[graph.nodes[1].pc][1]
+        with self.assertRaisesRegex(ValueError, 'changed graph flag flow'):
+            flow.check(1, 1, i, body + ['m.flags |= 1;'], cc)
+
+    def test_inherited_join(self):
+        # Two external producers. Only matching operation and width allow
+        # direct consumption. A third external entry always supplies flags.
+        for op in ('01d1', '29d1', '00d1', 'ffc1', '11d1', 'd3e1', '8bd1'):
+            with self.subTest(op=op):
+                graph, blocks = flag_graph(f'01d0 eb04 {op} eb00 7202',
+                                           [0, 8, None, 4, 8, None], (0, 1))
+                flow = graph_flag_flow.Flow(graph, blocks, transfer=True)
+                self.assertEqual(flow.condition(2) is not None, op == '01d1')
+                external = replace(graph, roots=(0, 1, 2))
+                self.assertFalse(graph_flag_flow.Flow(external, blocks, transfer=True).writers)
+
+    def test_inherited_call(self):
+        graph, blocks = flag_graph('01d0 e802000000 7202 c3', [0, 9, 7])
+        flow = graph_flag_flow.Flow(graph, blocks, transfer=True)
+        recipe = flow.condition(1)
+        self.assertEqual(recipe, flow.writers[0, 0])
+        self.assertIn(recipe.recover(), flow.recover(flow.states[0][1], 'call_fault'))
+        self.assertIn(recipe.recover(), flow.recover(flow.states[2][0], 'ret_fault'))
+
     def test_keep_original_lowering(self):
         for code in ('89d1', '48c7c0feffffff', 'e809000000', '7402', 'c3'):
             insn = decode(code)

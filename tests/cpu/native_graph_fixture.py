@@ -1,6 +1,8 @@
 """Build matching ordinary/graph dispatchers from synthetic x86 blocks only."""
+from contextlib import nullcontext
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
@@ -172,6 +174,51 @@ PROGRAMS.append([(0, '85c9 741c 29d0 eb38'), (32, '31c0 eb1c'),
                  (64, '488b2e eb1b'), (96, '8945f8 01d0 eb19')])
 
 
+# A copy of the guest pointer between reads breaks ordinary fusion but
+# leaves RSI stable. Consume the payload and follow the next guest link.
+PAIR = '488b4610 4889f2 488b7608 4801c3 eb10'
+PROGRAMS.append([(0, PAIR), (32, PAIR), (64, PAIR), (96, 'ffc9 759c')])
+
+# The second store can fault after the first one commits. On success a
+# store through RDI can alias the second load in the following pair.
+PROGRAMS.append([(0, '48894608 4889f2 48895e10 eb13'),
+                 (32, '488b4608 4c8907 4889f2 488b5e10 eb10'),
+                 (64, '488b4610 eb1a'), (96, '488b7e08 eb1a')])
+
+# Clobber SIL or reload RSI before the join. Read around DIV, which
+# implicitly changes the base in RAX even though its operand is R9D.
+PROGRAMS.append([(0, '8b06 85c9 741a 4088d6 488b1e eb32'), (32, '488b37 eb1b'),
+                 (64, '894604 4889f0 488b1e eb15'),
+                 (96, '488b38 31d2 41f7f1 488b7008 eb12')])
+
+# Ordinary fusion already groups these stores. Its early refusal must
+# not hide the first committed store on the experimental retry path.
+PROGRAMS.append([(0, '48894608 48895e10 eb16'), (32, '488b4608 eb1a'),
+                 (64, '488b5e10 eb1a'), (96, '4889f2 eb1b')])
+
+# The suffix must use the new SIL. A failed probe cannot repeat INC
+# and its observable store or miss the first load before a fence.
+PROGRAMS.append([(0, '48ffc0 488907 4088d6 488b4608 4889f2 488b5e10 eb0a'),
+                 (32, '4889c1 eb1b'), (64, '4889d8 eb1b'), (96, '4889da eb1b')])
+
+# Copying RBP to RCX splits two nearby ordinary guards. The next block
+# reads the last eight bytes of a 1024-byte frame. On a failed proof
+# both initial loads must still complete before a fault at that edge.
+FRAME_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, '488b4500 4889e9 488b5d08 eb13'),
+                 (32, '488b95f8030000 eb17'),
+                 (64, '488b7508 eb1a'), (96, '488b7d00 eb1a')])
+# A selected producer and consumer pass zero-extended EAX and ADD's carry.
+TRANSFER_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, '89f8 83c001 eb19'),
+                 (32, '4889c2 721b 488916 eb36'), (64, '48895608 eb1a')])
+
+# XMM8 stays pending across the disjoint XMM4 <- XMM0 copy. AX and BL
+# arrive dirty on different paths. SQRTSS preserves the upper lanes of XMM1.
+PROGRAMS.append([(0, '88d0 c57a1006 c5f810e0 7214 6689d0 eb2f'), (32, '88d3 eb1c'),
+                 (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
+
+
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
     # can rewrite its live return word through RSI. The next slot stays
@@ -222,31 +269,76 @@ def program():
     return image, blocks, spans, observed, graphs
 
 
-def generate(folder):
+def generate(folder, memory_stats=False):
     image, blocks, spans, observed, graphs = program()
     # Deterministic cancellation after the Nth admitted block, before the
     # following guard. Only the synthetic copies receive this test hook.
     source = (root / 'src/cpu/arm_native.cpp').read_text()
+    def instrument(hook, replacement):
+        nonlocal source
+        if source.count(hook) != 1:
+            raise ValueError(f'missing synthetic hook: {hook}')
+        source = source.replace(hook, replacement)
+
     hook = 'void record_entry([[maybe_unused]] uint64_t start) {'
-    if source.count(hook) != 1:
-        raise ValueError('missing block-entry hook')
-    source = source.replace(hook, hook + '''
+    instrument(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
-    for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
+    # Capture the actual failed operand before recovery, independently
+    # of the PC and balance returned by Dispatcher::execute.
+    instrument('struct Machine {', '''struct Machine {
+    inline static uint64_t denied_address, exit_left;
+    inline static unsigned denied_width;
+    inline static bool exit_refused;''')
+    instrument('return windows.select(addr).access<Write>(memory, addr, size);', '''
+        auto* p = windows.select(addr).access<Write>(memory, addr, size);
+        if (Write && !p) { denied_address = addr; denied_width = size; }
+        return p;''')
+    instrument('blocks += m.blocks;', '''blocks += m.blocks;
+    Machine::exit_left = m.left;
+    Machine::exit_refused = m.refused;''')
+    # Keep the original ordinary dispatcher for disabled-mode comparisons.
+    # The independent checked oracle authorizes each data operand in order.
+    fuse = arm.fuse
+
+    def stack_only(*args, **kwargs):
+        return [g for g in fuse(*args, **kwargs) if g['base'] in (4, 5)]
+
+    for name in ('ordinary', 'checked', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
                  'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset',
-                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset'):
-        plans = () if name == 'ordinary' else graphs
+                 'accounted_frame_lazy_offset', 'accounted_frame_flow_offset', 'accounted_frame_flow_data_offset',
+                 'transfer', 'transfer_data'):
+        plans = () if name in ('ordinary', 'checked') else graphs
         lazy = 'lazy' in name
-        flow = 'flow' in name
+        transfer = name.startswith('transfer')
+        flow = 'flow' in name or transfer
         granted = name.endswith('granted')
-        accounted = name.startswith('accounted')
-        diagnostic = name in ('ordinary', 'selected', 'accounted')
+        accounted = name.startswith('accounted') or transfer
+        # Keep dispatch instrumentation out of the timed controls.
+        diagnostic = name in ('ordinary', 'selected', 'accounted') or (memory_stats and 'data' in name)
+        data = 'data' in name
+        frame = 'frame' in name or name == 'transfer_data'
+        offsets = {} if name.endswith('offset') or transfer else None
         header = f'native_graph_{name}.hpp'
-        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
-                                    offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
-                                    edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name))
-        if ('frame_proof = proof +' in output) != ('frame' in name):
+        with patch.object(arm, 'fuse', stack_only) if name == 'checked' else nullcontext():
+            output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
+                                        offsets=offsets, lazy_flags=lazy, state_transfer=transfer,
+                                        edge_accounting=accounted, flag_flow=flow, frame_offsets=frame,
+                                        data_offsets=data))
+        if data:
+            body = output.split(f'void graph{BASE + 30*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if body.count('m.proven_ram<') != 3:
+                raise ValueError('expected one proof per dependent load pair')
+        if transfer:
+            start = BASE + TRANSFER_SLOT*256
+            body = output.split(f'void graph{start}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if ('uint32_t(flag_a + flag_b) < flag_a' not in body or 'regs[0] = m.r[0];' in body or
+                    'std::memcpy(regs,' in body or 'regs[2] = ' not in body):
+                raise ValueError('missing direct carry or integer transfer')
+            body = output.split(f'void graph{start+256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if 'm.copy_vec(4, 0);' not in body or ', 4, scalar)' not in body.split('m.copy_vec(4, 0);')[1]:
+                raise ValueError('missing scalar forwarding through vector copy')
+        if ('frame_proof = proof +' in output) != frame:
             raise ValueError('incorrect frame derivation mode')
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
             raise ValueError('incorrect accounting mode in graph fixture')
@@ -274,7 +366,7 @@ def generate(folder):
         if granted != ('entry4 =' in output):
             raise ValueError('incorrect stack grant policy in graph fixture')
         marker = 'm.publish_scalar(8, scalar)'
-        if name.endswith('offset'):
+        if offsets is not None:
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')
@@ -295,10 +387,20 @@ def generate(folder):
             f'#define PS5_ARM_NATIVE_HEADER "{header}"\nstatic unsigned cancel_after;\n'
             + source + '\n#include "native_graph_state.hpp"\n')
     payload = ','.join(map(str, image))
+    # Single-step the same bytes with the checked decoder. The table
+    # identifies instruction widths and block starts, never successors.
+    sizes = [0]*512
+    for pc, seq in blocks.items():
+        if BASE + TRANSFER_SLOT*256 <= pc < BASE + (TRANSFER_SLOT+2)*256:
+            for i, *_ in seq:
+                sizes[i.address-BASE-TRANSFER_SLOT*256] = i.size | (128 if i.address == pc else 0)
     (folder / 'native_graph_image.hpp').write_text(
+        'constexpr uint8_t image[] = {'+payload+'};\n'
+        f'constexpr unsigned frame_slot = {FRAME_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
-        'constexpr uint8_t image[] = {'+payload+'};\n')
+        f'constexpr unsigned transfer_slot = {TRANSFER_SLOT};\n'
+        'constexpr uint8_t transfer_sites[] = {' + ','.join(map(str, sizes)) + '};\n')
 
 
 if __name__ == '__main__':
-    generate(Path(sys.argv[1]))
+    generate(Path(sys.argv[1]), sys.argv[2:] == ['1'])

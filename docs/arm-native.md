@@ -547,6 +547,39 @@ Alternate roots start with concrete flags even when a backedge can bring a
 deferred value to the same block. The synthetic graph tests cover both
 the original and extended policies with and without edge accounting.
 
+### State transfer across verified edges
+
+Add `--graph-state-transfer` to `--graph-trace PATH --graph-offsets` for
+an experimental private header. This includes flag flow. The default
+generator and public entry signatures stay unchanged. For a matched
+comparison, use identical profile, trace, startup, fixed page and accounting
+settings. Omit only the transfer switch from the control. In a runtime
+build with the shared preset, use `PS5_EXPERIMENT_ARM_RUNTIME=1` in both
+arms. The compiler switch adds no environment variables.
+
+The generator propagates uses backward through verified successors.
+Each entry also needs every register that a predecessor may have changed,
+even if the next instruction overwrites it. A missing predecessor value
+comes from the backing bank on that edge. The recovery mask includes only
+possible earlier writes and the completed prefix of this block. Budget
+cuts, failed checks and cancellation publish the exact preceding state.
+The generated code never drops a guest memory operation or predicts a
+return without reading the return slot.
+
+A conditional branch can read a deferred calculation when all incoming
+paths supply the same operation and width. For example, an unsigned carry
+branch after a 32-bit addition compares the wrapped result with the first
+masked operand. External entrances and conflicting flag recipes require
+concrete flags at the branch. A pending scalar VEX load can cross a
+disjoint XMM register copy. A helper that may observe those lanes first
+receives the complete value, including the cleared upper half.
+
+State transfer uses only the existing selected graphs. It adds no entry
+points or additional hot pairs. Combine it with `--graph-frame-offsets`
+and `--graph-data-offsets` to test recovery through failed grants.
+Use `cpu.native_graph`, `cpu.native_moves` and
+`cpu.native_integer` for the synthetic cut and recovery checks.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing
@@ -588,9 +621,41 @@ A saved frame pointer can be overwritten through an alias. POP and memory loads 
 
 With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
 
+### Proving ordinary data ranges
+
+Add `--graph-data-offsets` to `--graph-trace` and `--graph-offsets` during
+generation. Use `PS5_EXPERIMENT_ARM_RUNTIME=1` with that program to activate
+the experiment. `PS5_EXPERIMENT_ARM_DATA_OFFSETS=0` overrides the preset.
+An ordinary header keeps the existing path. Neither option enables native
+execution on a caller that has disabled it.
+
+At the first eligible operand, the graph checks one interval per selected
+base. Each interval covers the selected constant offsets from one stable
+register definition and must fit within 1 KiB and one allocation.
+Two eight-byte loads at +8 and +16 need [8, 24). A store anywhere in the
+group requires a writable interval. The guest register stays unchanged
+by the translation. A signed displacement that wraps, a hole, a fenced
+page or a failed permission check takes the checked path. The prefix runs
+once. Each subsequent access executes in guest order, so an earlier
+store can commit before a later fault. Debug builds independently resolve
+the pointer through the mapping table.
+
+Proofs end at a base write, including partial and implicit writes, or at
+the end of a basic block. Unproven accesses keep their existing checks.
+The generated application does not probe an extra cache of writable
+ranges on scalar accesses. Services, mapping changes, GPU fence
+publication and ownership transfers require leaving the graph.
+
+Run `cpu.native_graph` and `cpu.native_graph_plan` in a generated fixture
+build. The independent data reference disables non-stack fusion. Under
+the exclusive host benchmark lease, run `native_graph_test --benchmark-data`
+in Release without memory diagnostics. This compares the original graph
+and the spans-only path on repeated and alternating allocations. The median time per load
+includes loop and dispatch work.
+
 ### Native data validation counts
 
-For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Keep only lines matching `^ARM_MEMORY ` from stderr for this analysis. The option defaults to OFF. Leave it off for timing comparisons.
+For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Collect the `ARM_MEMORY` rows and the applicable diagnostics below from stderr. The option defaults to OFF. Leave it off for timing comparisons.
 
 Each row covers one frame since the previous report, including startup in the first row. Columns after the marker are
 
@@ -602,6 +667,87 @@ sequence charges direct_hits direct_misses stack_hits stack_misses window_hits w
 * Fixed single-page reads check exactly four or eight bytes. Their translation hits equal `ordinary4 + ordinary8 - ordinary_fills`. Cross-page reads use windows. Failed reads count toward attempts.
 * `fills` counts actual data fill calls, including failures. `region_searches` counts the subset reaching the ordered mapping table after a region cache miss. Both exclude text, service and fallback work outside native data checks.
 * Compare `1000 * sum(region_searches) / sum(charges)` over frames with positive total native guest charges. Check charges against differences of cumulative `ARM_NATIVE` charges. Include zero-progress attempts. These nested counts measure validation frequency. They cannot establish a percentage of elapsed time or count every guest load and store.
+
+With the data experiment active, the memory diagnostic also emits
+
+```
+ARM_ACCESS sequence kind accesses validations refills denials bytes
+ARM_STACK_CHECKS sequence sp_single sp_grouped sp_probes bp_single bp_grouped bp_probes
+ARM_PROVEN sequence attempts denials successful_payloads bytes
+ARM_CHECK_NS sequence validation_ns invalidation_ns
+```
+
+Kinds reflect the generated access path. Stack includes RSP and frame
+grants, fixed covers specialized constant reads, affine covers grouped
+data and its checked retries, and arbitrary covers the remaining
+ordinary window accesses. Payload counts and bytes include successful
+accesses only. Validation counts include unsuccessful probes and checked
+retries. Refills count nested calls to the mapping lookup on a miss.
+A denied probe can be followed by successful individual accesses.
+
+Regenerate the header before using `ARM_STACK_CHECKS`. The SP and BP
+columns classify checks by the live RSP or RBP base, before any window
+refill. Each original single operand or fused group contributes one
+check. A graph range admission contributes a probe even when it fails.
+An ordinary retry then counts its own checks. These six columns sum to
+`stack_hits + stack_misses`. The stack row in `ARM_ACCESS` also includes
+separate direct-call frame validations.
+
+To measure frame hoisting, keep the same input and graph plan and add
+only `--graph-frame-offsets` to the candidate. Use the data experiment
+on both sides. For a second count, leave `PS5_FEX_TIMING` unset in the
+memory diagnostic. It also enables `PS5_ARM_OFFSET_STATS`. Difference
+the cumulative `ARM_OFFSETS` fields (probes, refreshes, misses, reuses,
+groups) between returns. Refreshes are a subset of probes. On identical
+paths without misses, the additional groups covered minus additional
+probes should equal the drop in stack validations. Verify work, outputs
+and terminal state before comparing them. Never time a counter build.
+
+`ARM_PROVEN` is a subset of the affine row for the same return. It counts
+attempted span checks, rejected checks and the successful accesses and
+bytes through admitted spans. Individual retries after rejection do not
+contribute to the last two fields. For coverage, divide the sum of
+successful span accesses by the sum of accesses across the four
+`ARM_ACCESS` kinds. Count each return once. To determine which checks a
+span can eliminate, compare its operands with the original fused groups
+and individually checked accesses. Replacing one existing fused check
+with one span check saves no validation, even with many payloads.
+
+The two intervals in `ARM_CHECK_NS` use the host uptime clock. An outer
+native data query includes its nested rights, bounds, refill and fence
+checks once. Invalidation covers protection, GPU fence changes, rollback
+and removal after detachment. The intervals include timer overhead and
+possible preemption. They omit validation in other execution engines.
+Use a separate [owner CPU sample](../experiments/live/arm_pc_sample.md)
+on matching guest work. Neither diagnostic alone establishes an upper
+bound on all active guest threads. Keep both out of scored runs.
+
+`ARM_ARENA` reports a one-time snapshot at the first validated dispatch.
+The probe reserves an inaccessible extent beginning at guest offset zero
+or tries simultaneous bounded segments. It reports the mapped and
+reserved bytes, host page size, reservation time and resident bytes before
+and during reservation. It immediately releases its reservations. CPU,
+services and GPU continue to share the existing backing. A successful
+reservation establishes address space availability at that instant only.
+
+### Sampling scalar transfers separately from checks
+
+For an unscored [owner CPU sample](../experiments/live/arm_pc_sample.md),
+configure a separate build with the generated `PS5_ARM_NATIVE_HEADER`,
+`-DPS5_ARM_PC_SAMPLE=ON` and `-DPS5_ARM_MEMORY_SAMPLE=ON`. The latter
+defaults to OFF and requires `PS5_ARM_FIXED_PAGES`, `PS5_ARM_MEMORY_STATS`
+and `PS5_ARM_WINDOW_REPLAY` to be OFF. Use independent sampling seeds
+and match guest work against the counter run.
+
+This build prevents inlining of selected checks and wraps scalar loads
+and stores in `payload_load` and `payload_store`. Inspect the matching
+binary to identify the actual 1-, 2-, 4- and 8-byte transfer instructions
+inside those wrappers. Count their PCs as payload work. Separate calls,
+width selection, spills and returns from both transfers and validation
+instructions. Leave ambiguous native code in `mixed` and PCs of uncertain
+scope unclassified. Vector accesses and inlined work can remain unresolved.
+The extra calls and changed code layout affect execution. Samples cannot
+establish the cost of removing checks from a normal build.
 
 ### Fixed RIP-relative reads
 
