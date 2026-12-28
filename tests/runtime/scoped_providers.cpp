@@ -188,11 +188,11 @@ void json_lifecycle(cpu::Engine& engine) {
 }
 
 void np_manager_lifecycle(cpu::Engine& engine) {
-    constexpr std::array<std::string_view, 11> expected{
+    constexpr std::array<std::string_view, 12> expected{
         "3Zl8BePTh9Y", "GpLQDNKICac", "KfGZg2y73oM", "O80NrhUOPGY", "Oad3rvY-NJQ",
-        "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY"};
+        "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY", "cRILAEvn+9M"};
     check(services::scoped_np_manager_nids == expected, "NP Manager export identity");
-    const auto& [poll, create, reach, premium, signup, notify, remove, user, online, account, registration] = expected;
+    const auto& [poll, create, reach, premium, signup, notify, remove, user, online, account, registration, remove_reach] = expected;
     constexpr uint32_t invalid = 0x80550003, offline = 0x80550006, missing = 0x80550014;
     constexpr uint32_t first = 0x20000001;
     constexpr uint64_t params = slots + 0xb00, result = params + 64;
@@ -201,7 +201,8 @@ void np_manager_lifecycle(cpu::Engine& engine) {
     auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
         return manager.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c});
     };
-    check(call(registration) == invalid && call(registration, text) == 0x8055001d, "offline callback slots");
+    check(call(registration) == invalid && call(registration, text) == 1 &&
+          call(remove_reach) == 0x80550009, "offline callback slots");
     stops("unsupported_np_manager_call", [&] { call("unknown", text); });
     check(!call(poll) && call(reach, first, 1) == missing && call(create) == first &&
           independent.dispatch(reach, engine.memory(), {.rdi = first, .rsi = 1}) == missing &&
