@@ -41,6 +41,26 @@ class MatrixTests(unittest.TestCase):
                     launch(root, root, root, (10, 20, 30), (), root / str(index), False,
                            required_flips="automatic_flips")
 
+    def test_report_requires_clean_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def probe(name):
+                launch(root, root, root, (10, 20, 30), (), root / name, False,
+                       required_flips="automatic_flips", seconds=1)
+
+            complete = json.dumps(dict(executed=True, reason="menu_probe_complete")).encode()
+            timeout = subprocess.TimeoutExpired(["ps5_live"], 301, output=complete)
+            with patch("session_matrix.subprocess.run", side_effect=timeout), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                probe("timeout")
+            for reason, code in (("menu_probe_complete", 1), ("deadline", 0)):
+                data = json.dumps(dict(executed=True, reason=reason)).encode()
+                result = subprocess.CompletedProcess([], code, data)
+                with patch("session_matrix.subprocess.run", return_value=result), \
+                        self.assertRaisesRegex(RuntimeError, f"stopped with {reason}"):
+                    probe(reason)
+
     def test_seconds(self):
         self.assertEqual(session_seconds("1"), 1)
         self.assertEqual(session_seconds("5400"), 5400)
@@ -92,7 +112,7 @@ class MatrixTests(unittest.TestCase):
                 self.assertEqual((live, mode, option, targets),
                                  (build / "ps5_live", "--execute-session", "--menu-probe-flips", "10,20,30"))
                 self.assertEqual(command[5:7], ["--shader-library", build])
-                self.assertEqual(kwargs["timeout"], seconds + 120)
+                self.assertEqual(kwargs["timeout"], seconds + 300)
                 tail = ["--validate-runtime", "--extended-mappings", "--scoped-seconds", str(seconds)]
                 if extended:
                     directory = Path(env["PS5_SCOPED_READBACK_DIR"])

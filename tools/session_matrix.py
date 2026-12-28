@@ -78,7 +78,7 @@ def launch(live, library, source, targets, expected, directory, warm, *, require
                         "--shader-exporter", shader_exporter])
     log = directory / "session.log"
     with log.open("wb") as err:
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=err, timeout=seconds + 120, env=env)
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=err, timeout=seconds + 300, env=env)
     (directory / "report.json").write_bytes(result.stdout)
     try:
         report = json.loads(result.stdout)
