@@ -111,6 +111,7 @@ public:
             }
         }
         Scope(const Scope&) = delete;
+        bool uninterrupted(Tick begin) const { return owner && owner->last == begin; }
         void finish(Tick end, bool fast = false) {
             if (!owner) return;
             owner->change(parent, end);

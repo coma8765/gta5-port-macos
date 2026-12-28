@@ -14,7 +14,7 @@ namespace ps5::runtime {
 
 struct PlanningStats {
     size_t prefixes{}, mutations{}, consumed{}, rejected{}, canceled{}, dropped{}, full{}, late{};
-    uint64_t snapshot_ns{}, worker_ns{}, queue_ns{}, overlap_ns{}, overlapping{};
+    uint64_t eligible_ns{}, snapshot_ns{}, worker_ns{}, queue_ns{}, overlap_ns{}, overlapping{};
 };
 
 // Packet agreement measures coverage only. Resources can still change after a draw.
@@ -179,7 +179,7 @@ public:
         };
         const auto lead = [&](uint64_t start) { return start && start <= handoff ? handoff - start : 0; };
         field("production_to_submit_ns", entries.empty() ? 0 : lead(entries.front().production));
-        field("eligible_ns", entries.empty() ? 0 : lead(entries.front().commit));
+        field("eligible_ns", planning.eligible_ns);
         field("complete_prefixes", planning.prefixes);
         field("mutations", planning.mutations);
         field("snapshot_ns", planning.snapshot_ns);

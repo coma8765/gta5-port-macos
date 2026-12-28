@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 #include "prt_detach.hpp"
+#include "paused_read.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "arm_capture_refresh.hpp"
 #endif
@@ -1581,6 +1582,9 @@ public:
     }
 #endif
 
+    bool service_read_ready(uint64_t address, size_t size) const {
+        return !gpu_failure && !pending_access(address, size);
+    }
     bool gpu_readable(uint64_t address, uint64_t size) const override {
         return checked.gpu_readable(address, size);
     }
@@ -2379,9 +2383,6 @@ protected:
     uint64_t host_span_hits() const { return checked.span_stats.count(); }
     uint64_t host_span_writes() const { return checked.span_stats.writes; }
 #endif
-    bool service_read_ready(uint64_t address, size_t size) const {
-        return !gpu_failure && !pending_access(address, size);
-    }
     bool worker_gpu_pending() const { return bool(retire); }
 #ifdef PS5_ARM_WORKER_SHADOW
     // A paused service can change the register image. An owner-routed
@@ -2961,6 +2962,11 @@ void release_guest_host(Engine& engine, unsigned thread) {
     (void)engine;
     (void)thread;
 #endif
+}
+
+bool unfenced_read(const Engine& engine, uint64_t address, size_t size) {
+    const auto* checked = dynamic_cast<const CheckedEngine*>(&engine);
+    return checked && checked->service_read_ready(address, size) && engine.gpu_readable(address, size);
 }
 
 bool arm_native_active(const Engine& engine) {

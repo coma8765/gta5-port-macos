@@ -114,6 +114,8 @@ void DrawPlanner::submit(uint64_t cutoff) {
     if (s.cutoff) { s.invalid = true; return; }
     s.cutoff = cutoff;
     s.stats.rejected = s.jobs.size();
+    if (!s.jobs.empty() && s.jobs.front()->queued < cutoff)
+        s.stats.eligible_ns = cutoff - s.jobs.front()->queued;
     for (auto& j : s.jobs) {
         const auto end = j->finished.load(std::memory_order_acquire);
         if (!end || end > cutoff) {
@@ -190,6 +192,7 @@ const DirectPlan* DrawPlanner::find(std::size_t offset, const gpu::Resource& cod
 // Credit a hit only after both ordinary materializations and final checks.
 void DrawPlanner::accepted() {
     auto& s = *state;
+    if (s.stats.consumed) return;
     for (const auto& j : s.jobs) {
         if (!j->used) continue;
         ++s.stats.consumed;

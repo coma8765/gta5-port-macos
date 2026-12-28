@@ -148,15 +148,22 @@ public:
     // Match complete register pairs, including HI flags, from the relocated
     // image. Multiple headers can share code. An ambiguous match cannot prove
     // either the original allocation extent or the header identity.
-    std::optional<Program> verified_program(cpu::GuestMemory& memory, const ProgramPair& pair) const {
+    // Inventory only. The caller must still verify the live header.
+    std::optional<Program> registered_program(const ProgramPair& pair) const {
         const Entry* match = nullptr;
         for (const auto& [header, entry] : live_) {
             if (entry.program != pair) continue;
             if (match) return std::nullopt;
             match = &entry;
         }
-        if (!match || !verified(memory, match->record.header)) return std::nullopt;
+        if (!match) return std::nullopt;
         return Program{match->record, match->sizes};
+    }
+
+    std::optional<Program> verified_program(cpu::GuestMemory& memory, const ProgramPair& pair) const {
+        auto program = registered_program(pair);
+        if (!program || !verified(memory, program->record.header)) return std::nullopt;
+        return program;
     }
 
     // Caller gates on AGC initialization and checks both direct mappings.

@@ -329,8 +329,9 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
         if (measured_engine_time) {
             const auto finished = Clock::now();
             *measured_engine_time += finished - started;
-            if (draw_timeline && !fast) draw_timeline->ran(started, finished);
 #ifdef PS5_ARM_OUTER_CLOCK
+            if (draw_timeline && !fast && engine_scope.uninterrupted(OuterClock::ns(started)))
+                draw_timeline->ran(started, finished);
             engine_scope.finish(OuterClock::ns(finished), fast.has_value());
 #endif
         }

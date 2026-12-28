@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/smem_plan.hpp"
 #include "services/shader.hpp"
+#include "cpu/paused_read.hpp"
 #include <algorithm>
 
 namespace ps5::runtime::smem {
@@ -82,10 +83,11 @@ struct DrawPrefix {
         // LO, HI, user count and the declared SGPRs starting at SH offset 12.
         const auto required = (3ull << 8) | (((2ull << count) - 1) << 11);
         if ((known & required) != required) return false;
-        const auto program = shaders.verified_program(engine.memory(), {8, sh[8], 9, sh[9]});
+        const auto program = shaders.registered_program({8, sh[8], 9, sh[9]});
         if (!program || program->record.type != 1 || !program->sizes.code || program->sizes.code > 65536 ||
-            !engine.gpu_readable(program->record.header, program->sizes.header) ||
-            !engine.gpu_readable(program->record.code, program->sizes.code)) return false;
+            !cpu::unfenced_read(engine, program->record.header, program->sizes.header) ||
+            !cpu::unfenced_read(engine, program->record.code, program->sizes.code) ||
+            !shaders.verified(engine.memory(), program->record.header)) return false;
         out.code.address = program->record.code;
         out.code.bytes.resize(program->sizes.code);
         if (engine.memory().read(out.code.address, out.code.bytes) != cpu::CopyResult::ok) return false;
@@ -108,7 +110,7 @@ private:
         sh[reg] = value;
     }
     static bool read(cpu::Engine& engine, uint64_t address, std::span<gpu::Word> data) {
-        return engine.gpu_readable(address, data.size_bytes()) &&
+        return cpu::unfenced_read(engine, address, data.size_bytes()) &&
                engine.memory().read(address, {reinterpret_cast<uint8_t*>(data.data()), data.size_bytes()})
                    == cpu::CopyResult::ok;
     }
