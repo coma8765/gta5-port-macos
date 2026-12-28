@@ -20,10 +20,11 @@ struct IndexedAttributes {
 // Capture only. The caller supplies effective triangle-list indices and SH
 // 0x8c..0x93 for the nonlegacy primitive route (AnyPS5 7251c7a8,
 // DrawDecode.cpp:127-132,188). A fetch may replace all earlier snapshots.
-template<class Fetch>
+template<class Fetch, class Matrix = std::nullptr_t>
 IndexedAttributes resolve_indexed_attributes(std::span<const Word> user,
                                              std::span<const Word> indices, Fetch&& fetch,
-                                             AttributeMetadata policy = AttributeMetadata::strict) {
+                                             AttributeMetadata policy = AttributeMetadata::strict,
+                                             Matrix matrix = nullptr) {
     static_assert(std::endian::native == std::endian::little);
     if (indices.empty() || indices.size() % 3 || indices.size() > generic_vertex_budget)
         throw Error{"invalid_attribute_indices", 0, 0, indices.size_bytes(), "resource"};
@@ -87,7 +88,9 @@ IndexedAttributes resolve_indexed_attributes(std::span<const Word> user,
     out.selected_address = out.stream + Address(out.first) * out.stride;
     out.selected_bytes = (Address(out.last) - out.first + 1) * out.stride;
     check(out.selected_address, out.selected_bytes);
-    read(out.uniform, 64);
+    if constexpr (std::is_same_v<Matrix,std::nullptr_t>) read(out.uniform, 64);
+    else if (matrix(out.uniform).size() != 64)
+        throw Error{"missing_range", 0, out.uniform, 64, "resource"};
     read(out.selected_address, out.selected_bytes);
     return out;
 }
