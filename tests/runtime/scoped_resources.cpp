@@ -119,6 +119,15 @@ int main() try {
         check(!mappings.owns_virtual(list,sizeof(pairs)) && mappings.covers_virtual(list,sizeof(pairs)));
         for (size_t i = 0; i < pairs.size(); ++i) write(list + 4*i,pairs[i]);
         tables(true);
+        {
+            services::ScopedVm vm;
+            auto root = make({0xc0036400,list,0,0x80000000,8});
+            const auto& words = root.commands.words;
+            engine->write(root.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+            const auto inventory = IndexedLiveInventory::capture(*engine,mappings,shaders,root,slot,vm,false);
+            inventory.validate_owners(*engine,mappings,vm,{});
+            check(inventory.table(list,8).size() == sizeof(pairs));
+        }
         // A cached table cannot authorize an ordinary read, in either order.
         for (bool before : {false,true}) {
             auto mixed = make({0xc0039f00,boundary-8,0,0x80000000,2});

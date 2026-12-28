@@ -82,6 +82,11 @@ static void indexed_inventory_test(cpu::Engine& engine, const services::ScopedMa
                            .display_dependencies(vm,0,0);
     check(extra.missing.empty() && extra.overflow.size() == 1 && extra.overflow.front().address == last);
     const auto inventory = capture(root);
+    using Source = IndexedOperand::Source;
+    check(inventory.descriptor() == descriptor && inventory.mapping_generation() == mappings.generation());
+    check(inventory.operands().size() == count && inventory.operands().contains({last,8,Source::register_table}));
+    inventory.validate_owners(engine,mappings,vm,{});
+    fails("stale_scoped_mapping",[&] { inventory.validate_owners(engine,services::ScopedMap{},vm,{}); });
     check(root.resources.empty() && inventory.memory().size() == count);
     check(inventory.diagnostic().resources.size() == gpu::max_submission_resources);
     check(gpu::encode_submission(inventory.diagnostic()) == gpu::encode_submission(diagnostic));
@@ -104,6 +109,23 @@ static void indexed_inventory_test(cpu::Engine& engine, const services::ScopedMa
     fails("stale_agc_commands",[&] { inventory.validate(engine); });
     fails("missing_indexed_dependency",[&] { capture(make(1,commands)); });
     fails("missing_indexed_dependency",[&] { capture(make(1,base+(16u<<20))); });
+    // A repeated table and an ordinary 8-byte operand share bytes but
+    // require two independent permission proofs, in either order.
+    for (bool before : {true,false}) {
+        auto mixed = make(2,lists,1,0);
+        auto& words = mixed.commands.words;
+        words.insert(before ? words.begin() : words.end(),{0xc0079300,0x10,lists,0,0,0,0,0,0});
+        const auto inputs = observe(mixed);
+        check(inputs.memory().size() == 1 && inputs.operands().size() == 2);
+        check(inputs.operands().contains({lists,8,Source::mapping}));
+        check(inputs.operands().contains({lists,8,Source::register_table}));
+        inputs.validate_owners(engine,mappings,vm,{});
+    }
+    resource_detail::IndexedProvenance proof{descriptor,mappings.generation(),{}};
+    for (size_t i = 0; i < gpu::max_submission_words; ++i)
+        proof.record({lists+i,8,Source::mapping});
+    proof.record({lists,8,Source::mapping});
+    fails("indexed_operand_limit",[&] { proof.record({lists,8,Source::register_table}); });
     const auto full = capture(make(4096,lists));
     check(full.memory().size() == 4096 && full.table(lists+4095*8,1).size() == 8);
     fails("missing_indexed_dependency",[&] { capture(make(4097,lists)); });
