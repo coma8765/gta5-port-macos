@@ -194,7 +194,7 @@ struct FexMemory::Arena {
     }
 
     bool eligible(uint64_t address, uint64_t size, unsigned elf) const {
-        return (elf == 4 || elf == 6) && !((address | size) % granule) &&
+        return (elf == 4 || elf == 6) && address % granule == 0 && size >= granule &&
                address < extent && size <= extent - address;
     }
 
@@ -286,6 +286,21 @@ void FexMemory::Rights::mark(std::span<const GpuWriteRange> ranges, uint8_t mask
             tag = deny ? tag | mask : tag & ~mask;
 }
 
+void FexMemory::refresh_segment() {
+    const auto start = rights->candidate;
+    if (start == Rights::extent) return;
+    rights->segment = {};
+    const auto it = regions.find(start + page);
+    if (it == regions.end() || it->second.start != start) {
+        rights->candidate = Rights::extent;
+        return;
+    }
+    const auto& r = it->second;
+    if (r.owner->reservation || r.owner.use_count() != 1 || r.owner->flags.size() != 1 ||
+        r.permissions.front() != 4 || gpu_page(start) || watched_page(start)) return;
+    rights->segment = {start, r.bytes};
+}
+
 void FexMemory::replace_ranges(std::vector<GpuWriteRange>& current,
                                std::span<const GpuWriteRange> next, uint8_t mask) {
     if (rights) {
@@ -294,17 +309,21 @@ void FexMemory::replace_ranges(std::vector<GpuWriteRange>& current,
 #ifdef PS5_ARM_MEMORY_STATS
         Invalidation timer{arena_activity.rights_ns};
 #endif
+        rights->segment = {};
         rights->mark(current, mask, false);
         rights->mark(next, mask, true);
     }
     current.assign(next.begin(), next.end());
+    if (rights) refresh_segment();
 }
 
 FexMemory::Allocation::Allocation(uint64_t address, uint64_t size, unsigned elf,
                                  const std::shared_ptr<Arena>& arena)
     : host_length(host_extent(size)), flags(size / page, static_cast<uint8_t>(elf)) {
     if (arena && arena->eligible(address, size, elf)) {
-        if (auto* p = arena->claim(address, size)) {
+        // Claim the full final host page. Only complete guest granules
+        // receive rights, and padding never becomes a guest mapping.
+        if (auto* p = arena->claim(address, host_length)) {
             reservation = arena;
             base = p;
             return;
@@ -354,6 +373,7 @@ std::optional<FexMemory::SharedSpan> FexMemory::shared_span(
     if (has_gpu_fences()) return std::nullopt;
     const auto* r = shareable_region(address, size, write);
     if (!r) return std::nullopt;
+    if (rights && rights->candidate == r->start) rights->segment = {};
     auto& allocation = *r->owner;
     if (!allocation.generation) allocation.generation = next_epoch();
     return SharedSpan{r->owner, allocation.generation, r->bytes, allocation.host_length,
@@ -382,7 +402,14 @@ uint8_t* FexMemory::map_region(uint64_t address, uint64_t size, unsigned elf) {
         throw std::runtime_error("overlapping_guest_mapping");
     if (size > mapping_budget - live_bytes) throw std::runtime_error("fex_mapping_limit");
     auto& region = regions.try_emplace(next, address + size, address, size, elf, arena)->second;
-    if (rights) rights->update(address, size, &region);
+    if (rights) {
+        rights->update(address, size, &region);
+        if (elf == 4 && size == page && address < Rights::extent && address % Rights::granule &&
+            rights->candidate == Rights::extent) {
+            rights->candidate = address;
+            refresh_segment();
+        }
+    }
     live_bytes += size;
 #ifdef PS5_ARM_MEMORY_STATS
     ++arena_activity.maps;
@@ -407,7 +434,13 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
     tlb.fill({});
     cache.fill(nullptr);
     data_epoch = code_epoch = next_epoch();
-    if (rights) rights->update(address, size, nullptr);
+    if (rights) {
+        rights->update(address, size, nullptr);
+        if (rights->overlaps(address, size)) {
+            rights->segment = {};
+            rights->candidate = Rights::extent;
+        }
+    }
     live_bytes -= size;
     regions.erase(it);
 #ifdef PS5_ARM_MEMORY_STATS
@@ -438,7 +471,18 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
     const auto tail = std::prev(last);
     if (end < tail->first)
         fragments.try_emplace(tail->first, tail->second, end, tail->first);
-    detach();
+    if (rights && rights->overlaps(address, size)) {
+        rights->segment = {};
+        try {
+            detach();
+        } catch (...) {
+            refresh_segment();
+            throw;
+        }
+        rights->candidate = Rights::extent;
+    } else {
+        detach();
+    }
 
     // No allocations or fallible state changes after successful detachment.
 #ifdef PS5_ARM_MEMORY_STATS
@@ -500,8 +544,11 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
                 if (region.owner->generation) region.owner->generation = data_epoch;
                 region.uniform = (lo == region.permissions.begin() && hi == region.permissions.end()) ||
                                  (region.uniform && region.permissions.front() == elf);
+                const bool segment = rights && rights->overlaps(pos, next - pos);
+                if (segment) rights->segment = {};
                 std::fill(lo, hi, static_cast<uint8_t>(elf));
                 if (rights) rights->update(pos, next - pos, &region);
+                if (segment) refresh_segment();
             } else if (!std::all_of(lo, hi, [](auto f) { return f == 4 || f == 6 || f == gpu_only; }))
                 throw std::invalid_argument("invalid_data_range");
             pos = next;

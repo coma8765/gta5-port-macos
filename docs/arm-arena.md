@@ -109,8 +109,9 @@ placement only. Generated memory operations still go through existing
 rights, bounds and GPU checks.
 
 The owner reserves the low 2 GiB domain before installing guest mappings.
-Only R or RW allocations fully within the domain with host-page-aligned
-start and size may claim it. Each claim activates anonymous pages with
+The initial implementation admitted R or RW allocations fully within
+the domain with host-page-aligned start and size. The immediate-access
+experiment below extends that geometry. Each claim activates pages with
 `mprotect`. Host RW lets trusted loaders and consumers share the original
 allocation. Guest access remains governed by the narrower software rights.
 No executable or device-only mapping is admitted. There is no fixed
@@ -234,13 +235,35 @@ only reserves the arena for native primary execution with checked GPU
 pages. Its rights table authorizes ordinary data on the eligible host.
 Leave the switch unset for the checked window and fixed-read control.
 
+For aligned data mappings of at least one host page, the arena can
+claim a rounded final page. Only complete 16 KiB pages can receive
+arena grants. The checked path handles the final guest pages, and
+padding remains outside the guest mapping.
+
+A separate read grant can cover one private 4 KiB allocation. The
+first read-only single-page mapping starting off a 16 KiB boundary
+within the low domain occupies this slot until rollback or detach.
+The grant borrows the existing allocation without copying or remapping.
+Only one intact guest page with a unique owner and no pending watch
+or fence qualifies. No part of a larger, split or writable mapping can
+qualify. A guest-page match and exact width check bound each read.
+Writes always use the original checked path for this segment.
+
+The engine revokes the private pointer before detach, permission
+changes, lease publication and range replacement. Failed detach restores
+eligibility. After a protection or GPU range transition it resolves
+the candidate guest address again and checks the current owner,
+permissions, watches and fences. A lease holder may keep detached
+storage alive. A new map always uses its own backing and grant.
+
 After calculating the guest effective address with the existing
 instruction semantics, the generated owner tries an immediate arena
 grant on an arbitrary scalar or vector operand or an uncached fixed
 read. It checks the resulting unsigned address against the 2 GiB
 domain before indexing the table. The complete nonzero width must fit
-the remaining bytes of one 16 KiB granule. A tag of 4 or 6 permits
-reads. Only 6 permits writes. The native pointer is formed after all
+the remaining bytes of one 16 KiB granule. An arena tag of 4 or 6
+permits reads. Only 6 permits writes. A read refused by the table
+can try the private segment. The native pointer is formed after all
 checks. Guest alignment restrictions still apply. A self-replacing
 load produces an untrusted guest value for the next operation.
 
@@ -295,11 +318,19 @@ entry function including recovery code.
 | Variant | Instruction bytes | SP-relative instructions | Call sites |
 | --- | ---: | ---: | ---: |
 | Checked control | 1,488 | 8 | 4 |
-| Compiler-managed base | 1,748 | 7 | 4 |
-| X28 at use | 1,752 | 8 | 4 |
+| Compiler-managed base | 1,472 | 7 | 4 |
+| X28 at use | 1,496 | 7 | 4 |
 
-All four calls are fallback refills. The admitted sequence forms
-base-plus-offset pointers and uses native LDR, LDRB and STRB instructions
-without a mapping helper. The compiler-managed base avoids a register
-constraint and had one fewer SP-relative instruction. These counts
-include stack traffic beyond spills and cannot predict gameplay speedup.
+Both immediate-access variants call the same read helper at two sites
+even on success. Their other two calls are fallback refills. Counting
+the out-of-line helper once adds 244 bytes to the compiler-managed
+entry and 264 bytes to the X28 entry. The latter helper also saves and
+restores X28. Keep the compiler-managed base. The payload uses native
+LDR, LDRB and STRB instructions without changes to the mappings.
+These counts include stack traffic beyond spills and cannot predict
+gameplay speedup.
+
+Release and UBSan arena tests covered the rounded claim, private-page
+bounds, neighboring storage, protection changes, overlapping watches
+and fences, failed detach, remapping under a retained lease and rollback.
+Release tests for the generated owner and access counters also passed.

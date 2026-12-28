@@ -33,6 +33,17 @@ void rights() {
           !m.arena_access<true>(span - 1, 2) && !m.arena_access<false>(0, 0) &&
           !m.arena_access<false>(0, UINT_MAX) && !m.arena_access<false>(limit, 1) &&
           !m.arena_access<false>(UINT64_MAX, 2), "arena width or domain");
+    auto* prefix = m.map(4 * span, span + page, 6);
+    check(m.arena_access<true>(5 * span - 1, 1) == prefix + span - 1 &&
+          !m.arena_access<false>(5 * span, 1) && !m.lookup(5 * span + page, 1, 4),
+          "rounded tail exposed guest bytes");
+    auto* neighbor = m.map(5 * span + page, span - page, 6);
+    check(neighbor != prefix + span + page && !m.arena_access<false>(5 * span + page, 1),
+          "padding became an alias");
+    m.discard_unpublished(4 * span, span + page);
+    check(!m.arena_access<false>(4 * span, 1) && m.lookup(5 * span + page, 1, 6) == neighbor,
+          "tail rollback changed neighbor");
+    m.discard_unpublished(5 * span + page, span - page);
     m.protect(page, page, 4);
     check(!m.arena_access<false>(0, 1) && !m.arena_access<true>(page, 1) &&
           m.lookup(0, 1, 6) == data && m.arena_access<true>(span, 1) == data + span,
@@ -78,6 +89,72 @@ void rights() {
           "split backing treated as one object");
     m.discard_unpublished(limit - span, span);
     check(!m.arena_access<false>(limit - 1, 1), "stale rollback grant");
+}
+
+void private_segment() {
+    if (getpagesize() != int(span)) return;
+    FexMemory m;
+    check(m.reserve_arena(), "private reservation");
+    m.map(high + page, page, 4);
+    m.map(0, page, 4);
+    m.map(page, page, 6);
+    m.map(2 * page, page, 5);
+    m.map_gpu_only(3 * page, page);
+    m.map(span + page, 2 * page, 4);
+    m.unmap_data(span + 2 * page, page, [] {});
+    m.protect(span + page, page, 4);
+    for (auto a : {high + page, uint64_t{0}, page, 2 * page, 3 * page, span + page})
+        check(!m.arena_access<false>(a, 1), "unsupported private page");
+    const auto start = 2 * span + page, end = start + page;
+    auto* data = m.map(start, page, 4);
+    data[0] = 17;
+    m.map(end, page, 4);
+    check(m.arena_access<false>(start, 8) == data && !m.arena_access<true>(start, 1) &&
+          m.arena_access<false>(end - 8, 8) == data + page - 8 &&
+          !m.arena_access<false>(end - 7, 8) && !m.arena_access<false>(start - 1, 2) &&
+          !m.arena_access<false>(end, 1) && !m.arena_access<false>(start, UINT_MAX) &&
+          !m.arena_access<false>(start, 0) && !m.arena_access<false>(high + start, 1),
+          "private segment bounds");
+    m.protect(start, page, 6);
+    check(!m.arena_access<false>(start, 1) && !m.arena_access<true>(start, 1) &&
+          m.lookup(start, 1, 6) == data, "writable private grant");
+    m.protect(start, page, FexMemory::gpu_only);
+    check(!m.arena_access<false>(start, 1), "device-only private grant");
+    m.protect(start, page, 4);
+    check(m.arena_access<false>(start, 1) == data, "private protect restore");
+
+    const std::array watch{GpuWriteRange{end - 1, 1}};
+    const std::array ticket{GpuWriteRange{start, 1, 9}};
+    m.watch_gpu_reads(watch);
+    m.fence_gpu_pages(ticket);
+    m.watch_gpu_reads({});
+    check(!m.arena_access<false>(end - 1, 1), "lost private fence");
+    m.watch_gpu_reads(watch);
+    m.release_gpu_pages();
+    check(!m.arena_access<false>(start, 1), "lost private watch");
+    m.watch_gpu_reads({});
+    try {
+        m.unmap_data(start, page, [&] {
+            check(!m.arena_access<false>(start, 1), "private detach exposed grant");
+            throw std::bad_alloc();
+        });
+        check(false, "private detach unexpectedly succeeded");
+    } catch (const std::bad_alloc&) {}
+    check(m.arena_access<false>(start, 1) == data, "failed private detach lost grant");
+    auto lease = m.shared_span(start, 1, false).value();
+    m.watch_gpu_reads(watch);
+    m.watch_gpu_reads({});
+    check(!m.arena_access<false>(start, 1), "leased private page regranted");
+    m.unmap_data(start, page, [] {});
+    check(!m.arena_access<false>(start, 1), "detached private grant");
+    m.watch_gpu_reads(watch);
+    auto* fresh = m.map(start, page, 4);
+    check(!m.arena_access<false>(start, 1) && fresh != data && *data == 17 && !*fresh,
+          "private remap aliased old lease");
+    m.watch_gpu_reads({});
+    check(m.arena_access<false>(start, 1) == fresh, "private remap lost grant");
+    m.discard_unpublished(start, page);
+    check(!m.arena_access<false>(start, 1), "private rollback retained grant");
 }
 
 void lease_handoff() {
@@ -220,6 +297,7 @@ void exercise(FexMemory& memory, uint64_t base, uint8_t* backing) {
 
 int main() {
     rights();
+    private_segment();
     lease_handoff();
     activation_failure();
     shared_backing();
