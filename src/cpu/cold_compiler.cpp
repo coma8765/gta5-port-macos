@@ -27,7 +27,7 @@ uint64_t now() {
 // (or a LEA value), and a private result. No host branches to guest values.
 struct Result { uint64_t value, rhs; };
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*);
-enum class Flags { none, add, sub, logic };
+enum class Flags { none, add, sub, logic, dec };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, service };
 struct Block {
     Entry entry{};
@@ -165,6 +165,19 @@ struct Builder {
                 store(m.reg,8);
             }
             return m.length;
+        }
+        // DEC after a scalar continuation preserves the incoming CF. If
+        // earlier arithmetic set it, publish those flags in a separate leaf.
+        if (op==0xff && ((modrm>>3)&7)==1) {
+            if (b.flags!=Flags::none) return 0;
+            load(rm,8,wide);
+            literal(9,1);
+            word(wide?0xcb09010a:0x4b09010a); // SUB X10/W10,X8/W8,X9/W9
+            store(rm,10);
+            word(0xa900244a);
+            b.flags=Flags::dec;
+            b.bits=bits;
+            return i;
         }
         if (op==0xff && ((reg&7)==4 || (reg&7)==2) && !b.count) {
             b.edge=(reg&7)==2 ? Edge::call_reg : Edge::indirect;
@@ -410,9 +423,9 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         }
         if (b->flags==Flags::logic) integer::logic(bank.flags,result.value,b->bits);
         else if (b->flags!=Flags::none) {
-            const bool sub=b->flags==Flags::sub;
+            const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
-            integer::add(bank.flags,lhs,result.rhs,b->bits,sub);
+            integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
         }
         bank.pc=b->end;
         if (b->indirect()) bank.pc=result.value;
