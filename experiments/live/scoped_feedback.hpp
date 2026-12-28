@@ -19,7 +19,8 @@ struct FeedbackCopy {
 // attachment and updates the sampled texture before any display draw.
 inline FeedbackCopy stage_scoped_feedback_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, const gpu::SubmissionCapture& capture,
-        const OffscreenBindings& pass, ScopedWriteSet& journal, auto&& owned) {
+        const OffscreenBindings& pass, ScopedWriteSet& journal, auto&& owned,
+        IndexedDispatchAudit* audit = nullptr) {
     auto authenticate = [&](services::Shader::ProgramPair pair) {
         std::vector<uint8_t> verified;
         const auto program = shaders.verified_program(engine.memory(), pair, owned, nullptr, &verified);
@@ -87,7 +88,7 @@ inline FeedbackCopy stage_scoped_feedback_draw(cpu::Engine& engine, const servic
         return read(input.address, input.bytes);
     };
     const auto linear = feedback_pixels(surface, read(base, surface.size, false),
-        mask(0), mask(1), values, sh(0xa));
+        mask(0), mask(1), values, sh(0xa), audit);
     journal.stage_dense_image(target, linear);
     return {target, surface};
 }

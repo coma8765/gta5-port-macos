@@ -1,21 +1,18 @@
 #pragma once
 
 #include "gpu/compiled_sampling.hpp"
-#include "gpu/guest_surface_write.hpp"
+#include "indexed_dispatch_audit.hpp"
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/scalar_views.hpp"
-#include "scoped_texel.hpp"
 #include "scoped_feedback_layout.hpp"
-#include <cstring>
-#include <optional>
-#include <vector>
-#include <algorithm>
-#include <cmath>
+
 #include <array>
-#include <bit>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace ps5::runtime::live_profile {
 struct FeedbackBindings {
@@ -83,56 +80,33 @@ inline uint32_t feedback_float_mode(const gpu::Resource& header) {
     return *result;
 }
 
-// IMAGE_SAMPLE_LZ followed by V_ADD_F32_SDWA clamp and V_CVT_PKRTZ_F16_F32.
-// The selected addend must be finite. AnyPS5 7251c7a8 OperandAccess.cpp
-// applyF32ResultModifiers and SpirvAluEmitterMath.cpp EmitFPSaturate32
-// map NaN to +0 only with DX10_CLAMP. Evaluate the exceptional lanes after
-// accounting for the add, so a NaN plus a positive bias stays NaN until clamp.
-inline uint16_t feedback_channel(uint16_t bits, float bias) {
-    const int exp = (bits >> 10) & 31;
-    if (exp == 31) return bits == 0x7c00 ? 0x3c00 : 0;
-    const int sig = (bits & 1023) + (exp ? 1024 : 0);
-    const float sample = std::ldexp(float(bits & 0x8000 ? -sig : sig), std::max(1, exp) - 25);
-    const float sum = sample + bias;
-    if (sum <= 0) return 0;
-    if (sum >= 1) return 0x3c00;
-    return scoped_detail::texel_half_rtz(std::bit_cast<uint32_t>(sum));
+// The prepared run borrows this single validated draw until synchronous
+// completion. Keep the provider visible before append for route auditing.
+struct FeedbackDraw {
+    gpu::TiledSurface surface;
+    std::span<const uint8_t> tiled, first, second;
+    std::array<float,2> addends;
+    uint32_t ps_resource1;
+};
+
+std::unique_ptr<gpu::metal::OrderedRuns> prepare_feedback_runs(const FeedbackDraw& draw);
+
+inline std::vector<uint8_t> execute_feedback_run(gpu::metal::OrderedRuns& runs, IndexedDispatchAudit* audit) {
+    if (audit) audit->require_shared(runs);
+    runs.append(1);
+    auto rows = runs.finish();
+    // This pass can complete before a subsequent copy or display failure.
+    if (audit) ++audit->shared_feedback_draws;
+    return rows;
 }
 
 inline std::vector<uint8_t> feedback_pixels(gpu::TiledSurface surface, std::span<const uint8_t> tiled,
         std::span<const uint8_t> mask1, std::span<const uint8_t> mask2,
-        std::array<float,2> addends, uint32_t ps_resource1) {
-    validate_feedback_image(surface, tiled.size());
-    auto valid_mask = [&](std::span<const uint8_t> bytes) {
-        return bytes.size() == 4 || bytes.size() == 256 || bytes.size() == surface.size;
-    };
-    if (!(ps_resource1 & (1u << 21)) ||
-        !valid_mask(mask1) || !valid_mask(mask2) ||
-        !std::isfinite(addends[0]) || !std::isfinite(addends[1]))
-        throw std::runtime_error("unsupported_feedback_inputs");
-    const std::array masks{mask1,mask2};
-    std::vector<uint8_t> linear(surface.size);
-    // The verified quad negates clip Y. Negative viewport scale then maps
-    // nearest UV sample (x+0.5,y+0.5) to the same framebuffer pixel.
-    for (uint32_t y = 0; y < surface.height; ++y)
-        for (uint32_t x = 0; x < surface.width; ++x) {
-            const auto at = gpu::guest_surface_offset(surface, x, y);
-            std::array<uint16_t,2> rg{};
-            std::memcpy(rg.data(), tiled.data() + at, sizeof(rg));
-            for (unsigned i = 0; i < 2; ++i) {
-                const auto red = masks[i][masks[i].size() == surface.size ? at : 0];
-                rg[i] = feedback_channel(rg[i], red >= 128 ? addends[i] : 0.f);
-            }
-            std::memcpy(linear.data() + y * surface.row_bytes() + x * 4, rg.data(), sizeof(rg));
-        }
-    return linear;
+        std::array<float,2> addends, uint32_t ps_resource1, IndexedDispatchAudit* audit = nullptr) {
+    const FeedbackDraw draw{surface,tiled,mask1,mask2,addends,ps_resource1};
+    auto runs = prepare_feedback_runs(draw);
+    return execute_feedback_run(*runs, audit);
 }
 
-// Swizzle only at the copy dispatch, using the journal's latest linear version.
-inline std::vector<uint8_t> feedback_tile(gpu::TiledSurface surface, std::span<const uint8_t> linear) {
-    validate_feedback_image(surface, linear.size());
-    std::vector<uint8_t> tiled(surface.size);
-    gpu::write_guest_surface(surface, linear, tiled);
-    return tiled;
-}
+std::vector<uint8_t> feedback_tile(gpu::TiledSurface surface, std::span<const uint8_t> linear);
 }

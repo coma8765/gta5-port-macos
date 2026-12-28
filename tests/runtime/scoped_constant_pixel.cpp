@@ -1,6 +1,12 @@
 #include "scoped_feedback_fragment.hpp"
 #include "scoped_constant_pixel.hpp"
+#include "gpu/guest_surface_write.hpp"
+#include "scoped_texel.hpp"
 #include "scoped_linear_copy.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -214,6 +220,53 @@ void registered_float_mode() {
     rejects(error,mode);
 }
 
+// IMAGE_SAMPLE_LZ followed by V_ADD_F32_SDWA clamp and V_CVT_PKRTZ_F16_F32.
+// The selected addend must be finite. AnyPS5 7251c7a8 OperandAccess.cpp
+// applyF32ResultModifiers and SpirvAluEmitterMath.cpp EmitFPSaturate32
+// map NaN to +0 only with DX10_CLAMP. Evaluate the exceptional lanes after
+// accounting for the add, so a NaN plus a positive bias stays NaN until clamp.
+inline uint16_t feedback_channel(uint16_t bits, float bias) {
+    const int exp = (bits >> 10) & 31;
+    if (exp == 31) return bits == 0x7c00 ? 0x3c00 : 0;
+    const int sig = (bits & 1023) + (exp ? 1024 : 0);
+    const float sample = std::ldexp(float(bits & 0x8000 ? -sig : sig), std::max(1, exp) - 25);
+    const float sum = sample + bias;
+    if (sum <= 0) return 0;
+    if (sum >= 1) return 0x3c00;
+    return scoped_detail::texel_half_rtz(std::bit_cast<uint32_t>(sum));
+}
+
+std::vector<uint8_t> checked_feedback(gpu::TiledSurface surface, std::span<const uint8_t> tiled,
+        std::span<const uint8_t> mask1, std::span<const uint8_t> mask2,
+        std::array<float,2> addends, uint32_t ps_resource1) {
+    IndexedDispatchAudit audit;
+    const auto actual = feedback_pixels(surface, tiled, mask1, mask2, addends, ps_resource1, &audit);
+    if (audit.shared_feedback_draws != 1 || audit.cpu_feedback_draws ||
+        audit.specialized_attempts || audit.shared_flips)
+        throw std::logic_error("incorrect feedback provider evidence");
+    const std::array masks{mask1,mask2};
+    std::vector<uint8_t> linear(surface.size);
+    // The verified quad negates clip Y. Negative viewport scale then maps
+    // nearest UV sample (x+0.5,y+0.5) to the same framebuffer pixel.
+    for (uint32_t y = 0; y < surface.height; ++y)
+        for (uint32_t x = 0; x < surface.width; ++x) {
+            const auto at = gpu::guest_surface_offset(surface, x, y);
+            std::array<uint16_t,2> rg{};
+            std::memcpy(rg.data(), tiled.data() + at, sizeof(rg));
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto red = masks[i][masks[i].size() == surface.size ? at : 0];
+                rg[i] = feedback_channel(rg[i], red >= 128 ? addends[i] : 0.f);
+            }
+            std::memcpy(linear.data() + y * surface.row_bytes() + x * 4, rg.data(), sizeof(rg));
+        }
+    if (actual != linear) throw std::logic_error("feedback Metal result differs from CPU reference");
+    std::vector<uint8_t> expected(surface.size);
+    gpu::write_guest_surface(surface, linear, expected);
+    if (feedback_tile(surface, actual) != expected)
+        throw std::logic_error("feedback Metal tile copy differs from CPU reference");
+    return actual;
+}
+
 void tiled_feedback() {
     constexpr uint32_t resource = 0x22c0141;
     const auto surface = gpu::color_tiles(0x30000, 128, 128, gpu::TiledPixelFormat::rg16_float);
@@ -247,26 +300,38 @@ void tiled_feedback() {
     }
     const auto original = source;
     std::array<uint8_t,4> on{128,0,0,0}, off{127,255,255,255};
-    const auto result = feedback_pixels(surface, source, on, on, {0.5f,0.25f}, resource);
+    struct Rejected final : gpu::metal::OrderedRuns {
+        explicit Rejected(Route route) : OrderedRuns(route) {}
+        void append(size_t) override { throw std::runtime_error("feedback_append_failed"); }
+        std::vector<uint8_t> finish() override { throw std::logic_error("unexpected feedback finish"); }
+    };
+    using Route = gpu::metal::OrderedRuns::Route;
+    IndexedDispatchAudit audit;
+    Rejected specialized(Route::specialized), failed(Route::shared);
+    rejects("menu_probe_specialized_indexed", [&] { execute_feedback_run(specialized, &audit); });
+    rejects("feedback_append_failed", [&] { execute_feedback_run(failed, &audit); });
+    if (audit.specialized_attempts != 1 || audit.shared_feedback_draws || audit.cpu_feedback_draws)
+        throw std::logic_error("incorrect rejected feedback evidence");
+    const auto result = checked_feedback(surface, source, on, on, {0.5f,0.25f}, resource);
     const auto copy = feedback_tile(surface, result);
     if (result != linear || source != original || copy != tiled)
         throw std::logic_error("incorrect RG feedback or tile copy");
 
     // A second draw samples the copy with both biases disabled.
-    if (feedback_pixels(surface, copy, off, off, {1.f,1.f}, resource) != linear)
+    if (checked_feedback(surface, copy, off, off, {1.f,1.f}, resource) != linear)
         throw std::logic_error("incorrect feedback round trip");
 
     // Smallest positive subnormal plus half a step truncates to one step.
     put(source, 0x14, 1, 0);
-    const auto red = feedback_pixels(surface, source, on, off, {0x1p-25f,0.5f}, resource);
-    const auto green = feedback_pixels(surface, source, off, on, {1.f,0.5004f}, resource);
+    const auto red = checked_feedback(surface, source, on, off, {0x1p-25f,0.5f}, resource);
+    const auto green = checked_feedback(surface, source, off, on, {1.f,0.5004f}, resource);
     const size_t at = (128+1)*4;
     if (!std::ranges::equal(std::span(red).subspan(at,4), std::array<uint8_t,4>{1,0,0,0}) ||
         !std::ranges::equal(std::span(green).subspan(at,4), std::array<uint8_t,4>{1,0,0,0x38}))
         throw std::logic_error("incorrect independent mask selection or half truncation");
 
     std::array<uint8_t,256> padded{255};
-    const auto saturated = feedback_pixels(surface, source, on, padded, {-0.25f,2.f}, resource);
+    const auto saturated = checked_feedback(surface, source, on, padded, {-0.25f,2.f}, resource);
     if (!std::ranges::equal(std::span(saturated).subspan(at,4), std::array<uint8_t,4>{0,0,0,0x3c}))
         throw std::logic_error("incorrect padded mask or saturation");
 
@@ -282,14 +347,14 @@ void tiled_feedback() {
     const auto wide = gpu::color_tiles(0x50000, 256, 128, surface.format);
     Bytes pair(wide.size);
     put(pair, 65536, 0x3400, 0x3800);
-    auto rows = feedback_pixels(wide, pair, off, off, {}, resource);
+    auto rows = checked_feedback(wide, pair, off, off, {}, resource);
     if (rows[513] != 0x34 || rows[515] != 0x38 || feedback_tile(wide, rows) != pair)
         throw std::logic_error("second tile mismatch");
     Bytes red_mask(wide.size), green_mask(wide.size);
     red_mask[65536] = 128;
     green_mask[0] = 255;
     green_mask[65536] = 127;
-    rows = feedback_pixels(wide, pair, red_mask, green_mask, {0.5f,0.25f}, resource);
+    rows = checked_feedback(wide, pair, red_mask, green_mask, {0.5f,0.25f}, resource);
     if (rows[1] || rows[3] != 0x34 || rows[513] != 0x3a || rows[515] != 0x38 || rows[517])
         throw std::logic_error("incorrect nonuniform masks");
     rejects(error, [&] { feedback_pixels(wide, pair, source, green_mask, {}, resource); });
@@ -299,6 +364,19 @@ void tiled_feedback() {
     rejects(error, [&] { feedback_pixels(surface, source, std::span(on).first(3), on, {}, resource); });
     rejects(error, [&] { feedback_pixels(surface, source, on, {}, {}, resource); });
     rejects(error, [&] { feedback_pixels(gpu::rgba_tiles(0x30000,128,128), source, on, on, {}, resource); });
+    // Every binary16 encoding in both channels, including signed zeros,
+    // subnormals and NaN payloads. Cross both horizontal and vertical tiles.
+    const auto square = gpu::color_tiles(0x80000,256,256,surface.format);
+    Bytes all(square.size), a(square.size), b(square.size);
+    for (uint32_t i = 0; i < 65536; ++i) {
+        put(all, i*4, uint16_t(i), uint16_t(~i));
+        a[i*4] = 127 + (i & 1);
+        b[i*4] = 127 + ((i >> 1) & 1);
+    }
+    checked_feedback(square, all, off, off, {}, resource);
+    checked_feedback(square, all, on, on, {0x1p-25f,-0x1p-24f}, resource);
+    checked_feedback(square, all, a, b, {0.5004f,-0.125f}, resource);
+
     using F = std::numeric_limits<float>;
     for (float v : {F::infinity(), -F::infinity(), F::quiet_NaN()}) {
         rejects(error, [&] { feedback_pixels(surface, source, on, on, {v,0.f}, resource); });
@@ -307,11 +385,14 @@ void tiled_feedback() {
 }
 }
 
-int main() {
+int main() try {
     fragment_program();
     feedback_ranges();
     copy_binding();
     pixel_binding();
     registered_float_mode();
     tiled_feedback();
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what()) == "feedback_uma_unavailable") return 77;
+    throw;
 }

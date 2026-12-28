@@ -158,11 +158,17 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "$<BOOL:${PS5_TRACE_SCOPED_MAP}>" "--config=$<CONFIG>")
     set_tests_properties(services.scoped_map_trace PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_library(feedback_metal STATIC experiments/live/scoped_feedback.mm)
+    target_compile_options(feedback_metal PRIVATE -fobjc-arc)
+    target_link_libraries(feedback_metal PRIVATE ps5_gpu "-framework Foundation" "-framework Metal")
+    target_link_libraries(scoped_constant_pixel_test PRIVATE feedback_metal)
+    target_link_libraries(scoped_indexed_plan_test PRIVATE feedback_metal)
+
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
         experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
     set_source_files_properties(experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(live_session PRIVATE "-framework Foundation" "-framework Metal")
+    target_link_libraries(live_session PRIVATE feedback_metal "-framework Foundation" "-framework Metal")
     target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
     target_include_directories(live_session PUBLIC experiments/live)
     add_executable(gpu_scoped_mip_test tests/gpu/scoped_mip.cpp)
@@ -273,11 +279,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         ps5run bounded_test traps_test loader_plan_test native_startup_test
         native_boundary_test live_backing_test live_limits_test)
     set(stamp "${CMAKE_CURRENT_BINARY_DIR}/live_build.cpp")
-    set(archives "$<TARGET_FILE:live_session>;$<TARGET_FILE:ps5_runtime>;$<TARGET_FILE:ps5_gpu>;$<TARGET_FILE:ps5_cpu>;$<TARGET_FILE:ps5_loader>;$<TARGET_FILE:ps5_content>;${CPU_LIBRARY}")
+    set(archives "$<TARGET_FILE:live_session>;$<TARGET_FILE:feedback_metal>;$<TARGET_FILE:ps5_runtime>;$<TARGET_FILE:ps5_gpu>;$<TARGET_FILE:ps5_cpu>;$<TARGET_FILE:ps5_loader>;$<TARGET_FILE:ps5_content>;${CPU_LIBRARY}")
     add_custom_command(OUTPUT "${stamp}"
         COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${stamp}" "-DCONFIG=$<CONFIG>"
             "-DARCHIVES=${archives}" -P "${CMAKE_CURRENT_LIST_DIR}/build_id.cmake"
-        DEPENDS live_session ps5_runtime ps5_gpu ps5_cpu ps5_loader ps5_content "${CPU_LIBRARY}"
+        DEPENDS live_session feedback_metal ps5_runtime ps5_gpu ps5_cpu ps5_loader ps5_content "${CPU_LIBRARY}"
             "${CMAKE_CURRENT_LIST_DIR}/build_id.cmake" VERBATIM)
     add_library(live_build_id OBJECT "${stamp}")
     foreach(control IN LISTS controls ITEMS ps5_live)

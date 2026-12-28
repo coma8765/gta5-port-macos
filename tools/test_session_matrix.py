@@ -56,7 +56,8 @@ class MatrixTests(unittest.TestCase):
             runs = []
 
             result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
-                          specialized_attempts=0, worker_create_errors=0, cpu_feedback_draws=7)
+                          specialized_attempts=0, worker_create_errors=0, cpu_feedback_draws=0,
+                          feedback_dispatches=7, shared_feedback_draws=7)
 
             def run(command, *, env, stderr, **kwargs):
                 live, source, mode, option, targets = command[:5]
@@ -80,7 +81,7 @@ class MatrixTests(unittest.TestCase):
                 main(args)
             self.assertEqual(runs, ["animal", "pathless", "animal"] * 2)
             expected = references(root)
-            # Completed CPU feedback alone cannot satisfy the indexed test slot.
+            # Completed shared feedback alone cannot satisfy the indexed test slot.
             with patch("session_matrix.subprocess.run", run), \
                     patch.dict(result, indexed_flips=0, shared_indexed_flips=0), \
                     self.assertRaisesRegex(RuntimeError, "no presentation via shared_indexed_flips"):
@@ -93,7 +94,8 @@ class MatrixTests(unittest.TestCase):
                        True, required_flips="automatic_flips")
             for key, value in (("indexed_flips", 4), ("specialized_attempts", 1), ("menu_deliveries", 3),
                                ("chain_flips", 3), ("automatic_dispatches", 1),
-                               ("cpu_feedback_draws", -1), ("shared_indexed_flips", 0), ("reason", "unsupported_indexed_compute"),
+                               ("cpu_feedback_draws", 1), ("shared_feedback_draws", -1), ("feedback_dispatches", 8),
+                               ("shared_indexed_flips", 0), ("reason", "unsupported_indexed_compute"),
                                ("reason", "submission_ready"), ("worker_create_errors", 1)):
                 with self.subTest(key=key), patch.dict(result, {key: value}), \
                         patch("session_matrix.subprocess.run", run), self.assertRaises(RuntimeError):
