@@ -23,6 +23,7 @@ struct Checkpoints {
 
     static constexpr uint64_t max_seconds = 1800;
     static constexpr uint64_t max_probe_seconds = 5400;
+    uint64_t skip_draw_flips{};
     uint64_t seconds = 360;
     unsigned guest_clock_divisor = 1;
 
@@ -77,7 +78,10 @@ struct Checkpoints {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, value);
                 if (result.ec != std::errc{} || result.ptr != end || !value) return false;
-                if (flag == "--scoped-seconds") {
+                if (flag == "--skip-draw-flips") {
+                    if (skip_draw_flips || value < 2 || value > 10000) return false;
+                    skip_draw_flips = value;
+                } else if (flag == "--scoped-seconds") {
                     if (timeout_set || arg.front() == '0') return false;
                     timeout_set = true;
                     seconds = value;
@@ -96,6 +100,8 @@ struct Checkpoints {
             (shader_store && !shader_exporter)) return false;
         // The menu flag may follow the deadline on the command line.
         if (!valid_seconds()) return false;
+        if (skip_draw_flips && (menu.enabled() || until_submission || enabled() || capture ||
+                                gpu_directory || shader_library)) return false;
         if (menu.enabled() && until_submission) return false;
         if ((menu.enabled() || until_submission) && (enabled() || capture || gpu_directory)) return false;
         // Neither archive size profile covers the large direct-memory budget.
