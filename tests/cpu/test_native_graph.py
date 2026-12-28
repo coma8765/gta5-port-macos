@@ -181,6 +181,19 @@ class GraphTest(unittest.TestCase):
         hits = {(BASE + 8*16, BASE + 10*16): 100}
         self.assertEqual(native_graph_emit.fixed_pages([graph], blocks, hits), [pages[-1], *pages[:7]])
 
+    def test_ordinary_fixed_reads(self):
+        # Include a negative displacement, a store and a crossing qword.
+        rows = [(0, '488b05f9efffff'), (16, '488905e9efffff'), (32, '488b05d5ffffff')]
+        blocks, spans = inventory(rows)
+        text = '\n'.join(arm.emit(blocks, spans, set(blocks), arm_runtime=True,
+                                  image_range=(BASE, 4096), offsets={(BASE, BASE+16): 9}))
+        self.assertEqual(text.count('m.fixed_read<'), 1)
+        self.assertIn('m.fixed_read<0xff000ULL, true>()', text)
+        self.assertIn('fixed_read_pages{0xff000ULL}', text)
+        self.assertIsNone(native_graph_emit.fixed_read(blocks[BASE+32][0][0]))
+        full = list(range(0, 8*4096, 4096))
+        self.assertEqual(native_graph_emit.ordinary_pages(full, [], blocks, {(BASE, BASE+16): 9}), full)
+
     def test_independent_accounting_distances(self):
         # A long two-block arm and a shorter three-block arm reach a load
         # and indirect exit. A refusal of that load counts the admission.

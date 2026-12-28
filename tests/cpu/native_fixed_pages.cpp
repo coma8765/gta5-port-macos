@@ -2,6 +2,8 @@
 #include <array>
 #include <cstdint>
 #define PS5_ARM_FIXED_READ_PLAN 1
+#define PS5_ARM_OWNER_GRAPHS 2
+#define PS5_ARM_IMAGE_RANGE 0x100000, 4096
 namespace ps5::cpu::arm_native {
 static constexpr std::array<uint64_t, 2> fixed_read_pages{0x201000, 0x200000};
 }
@@ -36,6 +38,19 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
     m.commit(code + 3, 0);
 }
 
+static PS5_ARM_BLOCK void ordinary(Machine& m) {
+    check(m.direct_memory == bool(m.r[1]));
+    check(!m.page_grants[0] && !m.page_grants[1]);
+    if (!m.read(m.fixed_read<data+8, true>(), 8, m.r[0])) {
+        check(!m.page_grants[1]);
+        return m.refuse(code, m.left);
+    }
+    check(bool(m.page_grants[1]) == m.direct_memory);
+    if (!m.write(data+8, 4, 0x42)) return m.refuse(code+1, m.left-1);
+    check(m.read(m.fixed_read<data+8, true>(), 4, m.r[2]) && m.r[2] == 0x42);
+    m.commit(code+3, 0);
+}
+
 void setup(FexMemory& memory) {
     std::memcpy(memory.map(code, page, 5), image, sizeof(image));
 }
@@ -58,7 +73,50 @@ void run(Dispatcher& d, FexMemory& mem, unsigned done) {
 }
 }
 
+static void ordinary_reads() {
+    unsetenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
+    unsetenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+    Dispatcher control;
+    setenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY", "1", 1);
+    Dispatcher candidate;
+    unsetenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+    FexMemory mem;
+    setup(mem);
+    auto run = [&](Dispatcher& owner, bool owned, bool enabled, unsigned done, uint64_t expected) {
+        check(owner.admit(mem));
+        uint64_t regs[16]{0xab, enabled}, pc = code;
+        uint32_t flags = 2, mxcsr = 0x1f80;
+        uint16_t dirty{};
+        uint8_t cancel{};
+        check(owner.execute(ordinary, mem, regs, nullptr, nullptr, mxcsr, dirty, flags,
+                            pc, 3, 0, 0, cancel, false, owned) == done);
+        check(pc == code+done && regs[0] == expected && !dirty && flags == 2);
+    };
+    mem.map(data, 2*page, 6)[8] = 23;
+    run(control, true, false, 3, 23);
+    run(candidate, false, false, 3, 0x42);
+    run(candidate, true, true, 3, 0x42);
+    mem.protect(data, page, 4);
+    run(candidate, true, true, 1, 0x42);
+    const std::array<GpuWriteRange,1> fence{{{data+page-1,1}}};
+    mem.watch_gpu_reads(fence);
+    run(candidate, true, true, 0, 0xab);
+    mem.watch_gpu_reads({});
+    mem.fence_gpu_pages(fence);
+    run(candidate, true, true, 0, 0xab);
+    mem.release_gpu_pages();
+    mem.unmap_data(data, page, []{});
+    run(candidate, true, true, 0, 0xab);
+    mem.map(data, page, 6)[8] = 29;
+    run(candidate, true, true, 3, 29);
+    FexMemory changed;
+    changed.map(code, page, 5)[0] = 0xcc;
+    check(!candidate.admit(changed));
+    run(candidate, true, true, 3, 0x42);
+}
+
 int main() {
+    ordinary_reads();
     Dispatcher dispatch;
     FexMemory mem, other;
     setup(mem);
@@ -99,5 +157,8 @@ int main() {
     check(!m.read(m.fixed_read<1ULL << 47>(), 4, value));
     check(m.read(m.fixed_read<data + 8>(), 2, value) && value == 0x5678);
     check(!m.read(m.fixed_read<data + 2*page>(), 4, value));
+    m.direct_memory = true;
+    check(!m.read(m.fixed_read<data + page - 4, true>(), 8, value));
+    check(!m.read(m.fixed_read<UINT64_MAX - 2, true>(), 8, value));
     std::puts("fixed page grants, aliases, boundaries and dispatch invalidation passed");
 }

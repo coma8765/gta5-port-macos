@@ -42,6 +42,17 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(stats['activity']['maps'], 0)
         self.assertEqual(summarize(data.splitlines(), 1, 1)['activity']['maps'], 1)
 
+    def test_fixed_page_subset(self):
+        data = fixture(1).replace('fixed 1 1 0 0 8', 'fixed 4 3 0 1 32').replace(
+            'ARM_MEMORY 1 100 4', 'ARM_MEMORY 1 100 7')
+        lines = (data + "ARM_FIXED 1 2 1 3 24\n").splitlines()
+        stats = summarize(lines, 1, 1)
+        self.assertEqual(stats['fixed_pages']['accesses'], 3)
+        self.assertEqual(stats['total']['accesses'], 11)
+        for bad in ('ARM_FIXED 1 2 1 5 40', 'ARM_FIXED 1 3 1 3 24'):
+            with self.assertRaises(Invalid):
+                summarize([*lines[:-1], bad], 1, 1)
+
     def test_inconsistent(self):
         for old, new in [
             ('ARM_NATIVE 2 1 1 200', 'ARM_NATIVE 2 1 1 201'),

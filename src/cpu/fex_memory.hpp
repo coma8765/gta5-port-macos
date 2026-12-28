@@ -30,7 +30,7 @@ public:
                 ++accesses;
                 bytes += width;
             }
-        } stack, fixed, affine, arbitrary, proven; // proven is a subset of affine.
+        } stack, fixed, affine, arbitrary, proven, pages; // proven ⊆ affine, pages ⊆ fixed.
         // Partition of arbitrary. Keys come exclusively from generated code.
         enum class Kind { indexed, replacing, fixed, stack, object, changing, first, other, count };
         using Breakdown = std::array<Access, static_cast<size_t>(Kind::count)>;

@@ -311,11 +311,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 raise ValueError('unvalidated region entry')
         yield from native_region.emit(path, blocks, bind, lower, fuse, compiled_services=compiled_services,
                                       dispatch_stats=dispatch_stats)
+    import native_graph_emit
     graphs = tuple(graphs)
     graph_roots = set()
     for ordinal, graph in enumerate(graphs, 1):
         import native_graph
-        import native_graph_emit
         native_graph.validate(graph, blocks, spans, starts, shortcuts)
         for k in graph.roots:
             pc = graph.nodes[k].pc
@@ -330,7 +330,9 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                                           flag_flow=flag_flow, frame_offsets=frame_offsets,
                                           data_offsets=data_offsets, state_transfer=state_transfer)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
-    yield '#ifdef PS5_ARM_FIXED_PAGES'
+    if arm_runtime:
+        pages = native_graph_emit.ordinary_pages(pages, graphs, blocks, offsets or {})
+    yield '#if defined(PS5_ARM_FIXED_PAGES) || (defined(PS5_ARM_MEMORY_STATS) && !defined(PS5_ARM_NATIVE_REGISTRY))'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'
     addresses = ', '.join(map(literal, pages))
     yield f'static constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
@@ -412,6 +414,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 continue
             if j in operands:
                 body, _, _ = lower(i, operands[j])
+            elif arm_runtime and (fixed := native_graph_emit.fixed_read(i)) is not None and (fixed & ~4095) in pages:
+                body, _, _ = lower(i, f'm.fixed_read<{literal(fixed)}, true>()')
             for line in body:
                 # Materialize PC and remaining budget only at an edge or a
                 # guard failure. A resume path includes only its own prefix.
