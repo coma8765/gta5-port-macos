@@ -81,10 +81,12 @@ def launch(live, library, source, targets, expected, directory, warm, *, require
           f"session {directory.name} stopped with {reason} (exit {result.returncode})")
     check(report.get("worker_create_errors") == 0, "worker creation failed")
     routes = ("shared_indexed_flips", "automatic_dispatches", "automatic_flips",
-              "chain_dispatches", "chain_flips", "cpu_feedback_draws")
+              "chain_dispatches", "chain_flips", "cpu_feedback_draws", "feedback_dispatches", "shared_feedback_draws")
     for key in ("specialized_attempts", "indexed_flips", *routes):
         check(type(report.get(key)) is int and report[key] >= 0, f"missing or invalid {key}")
     check(report["specialized_attempts"] == 0, "specialized renderer attempted")
+    check(report["cpu_feedback_draws"] == 0, "CPU feedback executed")
+    check(report["feedback_dispatches"] == report["shared_feedback_draws"], "unaccounted feedback draws")
     indexed = report["indexed_flips"]
     check(report["shared_indexed_flips"] == indexed, "unaccounted indexed flips")
     check(report["automatic_flips"] == report["automatic_dispatches"], "incomplete automatic dispatch")

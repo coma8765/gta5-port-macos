@@ -1,4 +1,5 @@
 #pragma once
+#include "indexed_dispatch_audit.hpp"
 #include "scoped_indexed_plan.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "../gpu/scoped_indexed.hpp"
@@ -25,18 +26,6 @@ inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface s
     }
     return gpu::prepare_indexed_runs(surface.width, surface.height, inputs, initial);
 }
-
-// Probe state belongs to this execution only. Provider calls and checked CPU
-// continuations do not select a graphics renderer.
-struct IndexedDispatchAudit {
-    uint64_t shared_flips{}, specialized_attempts{}, cpu_feedback_draws{};
-
-    void require_shared(const gpu::metal::OrderedRuns& runs) {
-        if (runs.route == gpu::metal::OrderedRuns::Route::shared) return;
-        ++specialized_attempts;
-        throw std::runtime_error("menu_probe_specialized_indexed");
-    }
-};
 
 // All passes share one journal. Take the original display image once, before
 // rendering, so padding and the stale-write check use the same snapshot.

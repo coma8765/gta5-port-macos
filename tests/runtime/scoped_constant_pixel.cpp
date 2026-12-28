@@ -239,7 +239,11 @@ inline uint16_t feedback_channel(uint16_t bits, float bias) {
 std::vector<uint8_t> checked_feedback(gpu::TiledSurface surface, std::span<const uint8_t> tiled,
         std::span<const uint8_t> mask1, std::span<const uint8_t> mask2,
         std::array<float,2> addends, uint32_t ps_resource1) {
-    const auto actual = feedback_pixels(surface, tiled, mask1, mask2, addends, ps_resource1);
+    IndexedDispatchAudit audit;
+    const auto actual = feedback_pixels(surface, tiled, mask1, mask2, addends, ps_resource1, &audit);
+    if (audit.shared_feedback_draws != 1 || audit.cpu_feedback_draws ||
+        audit.specialized_attempts || audit.shared_flips)
+        throw std::logic_error("incorrect feedback provider evidence");
     const std::array masks{mask1,mask2};
     std::vector<uint8_t> linear(surface.size);
     // The verified quad negates clip Y. Negative viewport scale then maps
@@ -296,14 +300,18 @@ void tiled_feedback() {
     }
     const auto original = source;
     std::array<uint8_t,4> on{128,0,0,0}, off{127,255,255,255};
-    unsigned attempts = 0;
-    rejects("denied_feedback_provider", [&] {
-        feedback_pixels(surface, source, on, on, {}, resource, [&](const gpu::metal::OrderedRuns&) {
-            ++attempts;
-            throw std::runtime_error("denied_feedback_provider");
-        });
-    });
-    if (attempts != 1) throw std::logic_error("feedback route inspection count");
+    struct Rejected final : gpu::metal::OrderedRuns {
+        explicit Rejected(Route route) : OrderedRuns(route) {}
+        void append(size_t) override { throw std::runtime_error("feedback_append_failed"); }
+        std::vector<uint8_t> finish() override { throw std::logic_error("unexpected feedback finish"); }
+    };
+    using Route = gpu::metal::OrderedRuns::Route;
+    IndexedDispatchAudit audit;
+    Rejected specialized(Route::specialized), failed(Route::shared);
+    rejects("menu_probe_specialized_indexed", [&] { execute_feedback_run(specialized, &audit); });
+    rejects("feedback_append_failed", [&] { execute_feedback_run(failed, &audit); });
+    if (audit.specialized_attempts != 1 || audit.shared_feedback_draws || audit.cpu_feedback_draws)
+        throw std::logic_error("incorrect rejected feedback evidence");
     const auto result = checked_feedback(surface, source, on, on, {0.5f,0.25f}, resource);
     const auto copy = feedback_tile(surface, result);
     if (result != linear || source != original || copy != tiled)

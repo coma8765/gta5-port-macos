@@ -94,9 +94,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     FeedbackCopy feedback{};
     const auto linear = stage_ordered_color(plan, journal, surface, clock_ticks, [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {
-            feedback = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass, journal, owned);
-            // This CPU pass can finish even if a later draw fails before retirement.
-            if (audit) ++audit->cpu_feedback_draws;
+            if (audit) ++audit->feedback_dispatches;
+            feedback = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass, journal, owned, audit);
         } else if (offset == plan.offscreen_dispatch && plan.offscreen_dispatch) {
             stage_scoped_feedback_copy(journal, feedback);
             if (!pass.sampled.empty()) {

@@ -129,6 +129,8 @@ struct Progress {
                       << R"(,"automatic_dispatches":)" << menu.automatic_dispatches
                       << R"(,"automatic_flips":)" << menu.automatic_flips
                       << R"(,"chain_dispatches":)" << menu.chain_dispatches
+                      << R"(,"feedback_dispatches":)" << indexed_audit.feedback_dispatches
+                      << R"(,"shared_feedback_draws":)" << indexed_audit.shared_feedback_draws
                       << R"(,"cpu_feedback_draws":)" << indexed_audit.cpu_feedback_draws
                       << R"(,"shared_indexed_flips":)" << indexed_audit.shared_flips
                       << R"(,"specialized_attempts":)" << indexed_audit.specialized_attempts << ',';

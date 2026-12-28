@@ -1,14 +1,13 @@
 #pragma once
 
 #include "gpu/compiled_sampling.hpp"
-#include "gpu/metal/ordered_runs.hpp"
+#include "indexed_dispatch_audit.hpp"
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/scalar_views.hpp"
 #include "scoped_feedback_layout.hpp"
 
 #include <array>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -92,16 +91,21 @@ struct FeedbackDraw {
 
 std::unique_ptr<gpu::metal::OrderedRuns> prepare_feedback_runs(const FeedbackDraw& draw);
 
-using InspectFeedback = std::function<void(const gpu::metal::OrderedRuns&)>;
+inline std::vector<uint8_t> execute_feedback_run(gpu::metal::OrderedRuns& runs, IndexedDispatchAudit* audit) {
+    if (audit) audit->require_shared(runs);
+    runs.append(1);
+    auto rows = runs.finish();
+    // This pass can complete before a subsequent copy or display failure.
+    if (audit) ++audit->shared_feedback_draws;
+    return rows;
+}
 
 inline std::vector<uint8_t> feedback_pixels(gpu::TiledSurface surface, std::span<const uint8_t> tiled,
         std::span<const uint8_t> mask1, std::span<const uint8_t> mask2,
-        std::array<float,2> addends, uint32_t ps_resource1, const InspectFeedback& inspect = {}) {
+        std::array<float,2> addends, uint32_t ps_resource1, IndexedDispatchAudit* audit = nullptr) {
     const FeedbackDraw draw{surface,tiled,mask1,mask2,addends,ps_resource1};
     auto runs = prepare_feedback_runs(draw);
-    if (inspect) inspect(*runs);
-    runs->append(1);
-    return runs->finish();
+    return execute_feedback_run(*runs, audit);
 }
 
 std::vector<uint8_t> feedback_tile(gpu::TiledSurface surface, std::span<const uint8_t> linear);
