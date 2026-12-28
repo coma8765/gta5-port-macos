@@ -2,6 +2,8 @@
 
 #include "native_program.hpp"
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace ps5::cpu {
 class FexMemory;
@@ -16,6 +18,10 @@ struct Links {
     uint64_t owner_runs{}, invocations{}, direct_hits{}, direct_misses{},
              indirect_hits{}, indirect_misses{}, recompiled{}, checked{};
 };
+struct Promotions {
+    uint64_t hinted{}, queued{}, coalesced{}, deferred{}, stale{}, declined{}, published{}, invocations{},
+             queue_ns{}, cpu_ns{}, publish_ns{}, peak_publish_ns{}, peak_schedule_ns{}, bytes{};
+};
 
 // One serialized engine owner. No entry, page or bank escapes its session.
 class Compiler {
@@ -23,8 +29,8 @@ class Compiler {
     std::unique_ptr<Impl> impl;
     bool started{};
 public:
-    // Only the differential fixture constructs an unlinked control.
-    explicit Compiler(bool linking = true);
+    // Only differential fixtures disable links or promotion.
+    explicit Compiler(bool linking = true, bool optimize = true);
     ~Compiler();
     bool active() const;
     void first_guest();
@@ -35,6 +41,11 @@ public:
              arm_native::ScalarRun* scalar = nullptr, VectorInputs* vectors = nullptr);
     void report(uint64_t sequence) const;
     const Links& links() const;
+    const Promotions& promotions() const;
+    // Hints skip sampling only. Every recipe is derived from live immutable
+    // instructions. Only published loops in the requested epoch are exported.
+    void hint_register_loop(uint64_t pc, uint32_t size, uint64_t epoch);
+    std::vector<std::pair<uint64_t,uint32_t>> completed_register_loops(uint64_t epoch) const;
 };
 }
 }

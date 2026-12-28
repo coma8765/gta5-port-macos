@@ -1,6 +1,7 @@
 """Evidence for ARM startup. The preflight never executes guest instructions."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -10,7 +11,8 @@ from ssh_bench import digest, save
 
 
 CASES = ('cold', 'warm', 'optimized')
-HEADERS = ('PS5_ARM_NATIVE_HEADER', 'PS5_ARM_NATIVE_HEADERS', 'PS5_FEX_STATIC_HEADER')
+LEGACY_HEADERS = ('PS5_ARM_NATIVE_HEADER', 'PS5_ARM_NATIVE_HEADERS', 'PS5_FEX_STATIC_HEADER')
+HEADERS = (*LEGACY_HEADERS, 'PS5_ARM_WARM_HEADERS')
 FIXTURES = ('PS5_ARM_NATIVE_FIXTURE', 'PS5_FEX_REGIONS_FIXTURE')
 REASONS = {'cold': 'cold_compiler_unavailable', 'warm': 'warm_loader_unavailable'}
 
@@ -36,12 +38,14 @@ def build_inventory(build, case):
             settings[name] = value
     require(settings.get('CMAKE_BUILD_TYPE') == 'Release' and settings.get('PS5_FEXCORE') == 'ON',
             'expected a checked Release build')
-    require(all(key in settings for key in (*HEADERS, *FIXTURES, 'PS5_CPU_PROFILE_USE')),
+    require(all(key in settings for key in (*LEGACY_HEADERS, *FIXTURES, 'PS5_CPU_PROFILE_USE')),
             'incomplete build inventory')
     require(all(settings[k] == 'OFF' for k in FIXTURES), 'fixture build')
     require(not settings['PS5_FEX_STATIC_HEADER'], 'embedded static regions')
+    # Older linked controls predate warm modules. Their headers remain
+    # required. Warm native bindings are still compiled into the host.
     artifacts = [(key, path) for key in (*HEADERS, 'PS5_CPU_PROFILE_USE')
-                 for path in settings[key].split(';') if path]
+                 for path in settings.get(key, '').split(';') if path]
     if case == 'optimized':
         require(any(k in HEADERS for k, _ in artifacts), 'missing optimized program')
     else:
@@ -49,10 +53,15 @@ def build_inventory(build, case):
         for key, flags in settings.items():
             if key.startswith('CMAKE_') and 'FLAGS' in key:
                 require(not any(flag in flags for flag in ('-fprofile-use', '-fprofile-instr-use',
-                            '-fprofile-sample-use', 'PS5_ARM_NATIVE_HEADER', 'PS5_FEX_STATIC_HEADER')),
+                            '-fprofile-sample-use', 'PS5_ARM_NATIVE_HEADER', 'PS5_FEX_STATIC_HEADER',
+                            'PS5_ARM_WARM_')),
                         'unexpected compiler training input')
     # Record digests privately. Never publish title-specific paths, contents or hashes.
     files = [dict(kind=k, sha256=digest(Path(p))) for k, p in artifacts]
+    for i in range(sum(k == 'PS5_ARM_WARM_HEADERS' for k, _ in artifacts)):
+        payload = build / f'arm_modules-{i}.bin'
+        require(payload.is_file() and not payload.is_symlink(), 'missing warm metadata')
+        files.append(dict(kind='warm_metadata', sha256=digest(payload)))
     local = build / 'cpu-local.profdata'
     if settings.get('PS5_CPU_AUTO_PGO') == 'ON' and local.is_file():
         files.append(dict(kind='synthetic_pgo', sha256=digest(local)))
@@ -196,8 +205,12 @@ def control(build, log, reference, first, last, assess):
             'control executable or header changed')
     expected = fex_compare.identity(reference)
     actual = fex_compare.identity(run)
-    require(actual == expected and decode((run / 'options.json').read_text()) ==
-            decode((reference / 'options.json').read_text()), 'input, control, guest state or capture mismatch')
+    warm = any(f['kind'] == 'warm_metadata' for f in linked['artifacts'])
+    options = decode((run / 'options.json').read_text())
+    if warm:
+        require(options.pop('PS5_EXPERIMENT_ARM_COLD', None) == '1', 'missing warm module opt-in')
+    require(actual == expected and options == decode((reference / 'options.json').read_text()),
+            'input, control, guest state or capture mismatch')
     inputs, terminal, frames, captures = actual
     load, skip, count, lag = numbers(inputs, 'load', 'skip', 'frames', 'frame_lag')
     require(first >= load + skip and last == load + skip + count - 1, 'unexpected gameplay window')
@@ -206,6 +219,15 @@ def control(build, log, reference, first, last, assess):
             terminal.get('source_unchanged') is True and terminal.get('reason') == 'live_frame_limit' and
             terminal.get('submissions_returned') == last, 'incomplete or invalid control session')
     lines = log.read_text().splitlines()
+    module = None
+    if warm:
+        markers = [line for line in lines if line.lstrip().startswith('ARM_MODULE')]
+        require(len(markers) == 1, 'missing or duplicate module evidence')
+        hit = re.fullmatch(r'ARM_MODULE result=hit reason=ok lookup_ns=([0-9]+) validation_ns=([0-9]+) '
+                           r'relocation_ns=([0-9]+) publication_ns=([0-9]+) fixed=1 services=1', markers[0])
+        require(hit, 'warm module unavailable or unsupported')
+        module = dict(zip(('lookup_ns', 'validation_ns', 'relocation_ns', 'publication_ns'),
+                          map(int, hit.groups())))
     records = fex_bench.frames(log)
     fex_bench.check_lag(records, 1)
     require(all(f['nonblack_pixels'] > 0 for f in records[first-1:]), 'empty gameplay frame')
@@ -226,7 +248,7 @@ def control(build, log, reference, first, last, assess):
     return dict(case='optimized', status='control', cold_ready=False, prelinked=True,
                 input_artifacts=len(linked['artifacts']), captures=len(captures), frame_lag=1,
                 first=first, last=last, frames=last-first+1, startup=startup,
-                linked_preparation_ns=counters['compilation']['initial_ns'],
+                module=module, linked_preparation_ns=counters['compilation']['initial_ns'],
                 diagnostic_only=True, cpu_upper=metric('cpu_upper_ns', 10_000_000),
                 adjusted_host=metric('host_ns', 16_000_000),
                 dispatch={k: counters[k] for k in ('first_return', 'window', 'all_frames')},

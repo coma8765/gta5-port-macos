@@ -5,6 +5,8 @@
 #include "ps5/loader.hpp"
 
 #ifdef __APPLE__
+#include "loader/module.hpp"
+#include "runtime/selected_executable.hpp"
 #include "runtime/startup.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -439,9 +441,19 @@ Report preflight(const std::filesystem::path& source, Request request, const loa
         Json j;
         j << R"({"schema_version":1,"executed":false,"descriptor":)";
         descriptor(j, app);
-        if (request == Request::inspect)
+        if (request == Request::inspect) {
+#ifdef __APPLE__
+            if (cold_selection_enabled()) {
+                uint64_t remaining = module_read_budget;
+                const auto file = read_planned_module(*tree, app.entry, remaining);
+                if (!file) throw std::runtime_error("missing_entry");
+                loader::inspect(*file);
+                j << R"(,"executable_sha256":)";
+                j.quote(source_sha256(*file));
+            }
+#endif
             j << R"(,"track":"inspect","status":"pass","reason":"ok","last_stage":"identified"})";
-        else {
+        } else {
             j << R"(,"track":"check")";
             check(j, *tree, app.entry, options);
         }

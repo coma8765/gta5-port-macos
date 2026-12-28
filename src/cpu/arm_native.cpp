@@ -1,4 +1,7 @@
 #include "arm_native.hpp"
+#ifdef PS5_ARM_WARM_MODULES
+#include "native_module.hpp"
+#endif
 #include "native_service_text.hpp"
 #ifdef PS5_ARM_WINDOW_REPLAY
 #include "arm_window_replay.hpp"
@@ -586,12 +589,16 @@ static constexpr Program programs[] = {{spans, entries,
 #endif
 }};
 #endif
+#ifdef PS5_ARM_WARM_MODULES
+static_assert(std::size(bindings) > 0 && std::size(programs) == 0);
+#else
 static_assert(std::size(programs) > 0);
 static_assert([] {
     for (auto& program : programs)
         if (program.text.empty() || program.code.empty() || program.hints.size() > 4096) return false;
     return true;
 }());
+#endif
 
 #if defined(PS5_ARM_FIXED_PAGES) && !defined(PS5_ARM_FIXED_READ_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --graph-offsets before using fixed pages"
@@ -642,7 +649,13 @@ static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; 
 
 std::span<const Program> Dispatcher::linked_programs() { return programs; }
 
-Dispatcher::Dispatcher() { bind(linked_programs()); }
+Dispatcher::Dispatcher() {
+#ifdef PS5_ARM_WARM_MODULES
+    const auto* cold = std::getenv("PS5_EXPERIMENT_ARM_COLD");
+    resolve_module = cold && std::string_view(cold) == "1";
+#endif
+    bind(linked_programs());
+}
 
 Dispatcher::Dispatcher(std::shared_ptr<const Program> program) : pin(std::move(program)) {
     // Only built-in fixtures may use partial diagnostic images.
@@ -657,7 +670,7 @@ void Dispatcher::bind(std::span<const Program> available) {
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     data_offsets = pin || only_owner_programs() || !option || std::string_view(option) == "1";
     const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
-    direct_memory = data_offsets && direct && std::string_view(direct) == "1";
+    direct_memory = data_offsets && (!direct || std::string_view(direct) == "1");
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -882,6 +895,22 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
         owner_generation = 0;
         windows = {};
         ++validations;
+#ifdef PS5_ARM_WARM_MODULES
+        // Resolve only against the immutable loaded image. Revalidation
+        // after publication may only resume this session's original pin.
+        if (!pin && resolve_module) {
+            auto result = module::resolve(memory, bindings);
+            if (result.program && index(*result.program)) {
+                pin = std::move(result.program);
+                candidates.push_back(pin.get());
+                selected = pin.get();
+            }
+            generation = memory.text_epoch();
+            if (!selected) ++rejected;
+            result.report(selected != nullptr);
+            return selected != nullptr;
+        }
+#endif
         const Program* match = nullptr;
         for (const auto* program : candidates) {
             if (!program->matches(program->text, memory)) continue;

@@ -29,6 +29,8 @@
     !defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_FEX_STATIC_HEADER)
 #define PS5_HAS_COLD_COMPILER
 #include "cold_compiler.hpp"
+#include "cold_trace.hpp"
+#include "cold_recipe_session.hpp"
 #include "native_service_text.hpp"
 #endif
 #ifdef FEXCORE_N0_TRACE
@@ -731,6 +733,10 @@ struct FexExecutor::Impl {
     std::unique_ptr<invert::Bridge> inversion;
 #ifdef PS5_HAS_COLD_COMPILER
     std::unique_ptr<cold::Compiler> cold_owner;
+    struct Gap { uint64_t calls{}, retired{}, ticks{}; };
+    std::unordered_map<uint64_t, Gap> cold_gaps;
+    uint64_t cold_retired{};
+    cold::cache::Session recipes;
 #endif
 #ifdef PS5_FEX_STATIC_HEADER
     std::unique_ptr<ps5::cpu::aot::Bridge> regions;
@@ -1429,6 +1435,7 @@ struct FexExecutor::Impl {
                 }
                 const auto closed = scalar ? scalar->closed : 0;
                 const auto calls = scalar ? scalar->calls.completed : 0;
+                if (!recipes.inspected()) recipes.prepare(*cold_owner, memory, bank.pc);
                 cold::VectorInputs vectors{static_cast<uint16_t>(run.VectorLive | run.VectorDirty)};
                 const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled, scalar, &vectors);
                 const auto consumed = available + (scalar ? scalar->closed - closed : 0) - bank.left;
@@ -1680,6 +1687,16 @@ struct FexExecutor::Impl {
         if (run.Entered) chained += run.Entered - 1;
         if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
         const auto retired = limit - run.Remaining;
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner && cold::trace_enabled()) {
+            cold_retired += retired;
+            // Bucket zero covers excess sites, keeping diagnostic memory bounded.
+            auto& gap = cold_gaps[cold_gaps.size() < 65536 || cold_gaps.contains(r.pc) ? r.pc : 0];
+            ++gap.calls;
+            gap.retired += retired;
+            gap.ticks += ticks;
+        }
+#endif
 #ifdef PS5_ARM_DISPATCH_STATS
         if (primary_execution && detailed_timing)
             arm->dispatch.record(retry ? (retired ? 'R' : 'E') : (retired ? 'F' : 'Z'));
@@ -2148,6 +2165,12 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+#ifdef PS5_HAS_COLD_COMPILER
+        for (const auto& [pc, gap] : cold_gaps)
+            std::fprintf(stderr, "ARM_CHECKED_SITE %llu %llu %llu %llu\n",
+                         pc, gap.calls, gap.retired, ticks_to_ns(gap.ticks));
+        recipes.finish(cold_owner, memory);
+#endif
 #ifdef PS5_ARM_SERVICE_RESUME
         if (resume_services)
             std::fprintf(stderr, "ARM_RESUME_CONTROLS offered=%llu resumed=%llu verified=%llu mxcsr=%llu\n",
@@ -2498,6 +2521,8 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_HAS_COLD_COMPILER
     if (impl->cold_owner) {
         impl->cold_owner->report(sequence);
+        if (cold::trace_enabled())
+            std::fprintf(stderr, "ARM_CHECKED_CHARGES %llu %llu\n", sequence, impl->cold_retired);
         if (impl->detailed_timing) {
             std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
                          sequence, impl->frame_deadline_reads, impl->frame_deadline_bypasses);
@@ -2590,6 +2615,10 @@ void FexExecutor::frame(uint64_t sequence) {
     );
 }
 #ifdef PS5_ARM_NATIVE_HEADER
+bool FexExecutor::arm_direct_memory() const {
+    return impl->arm && impl->arm->direct_memory;
+}
+
 bool FexExecutor::prepare_arm_session(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     using Clock = std::chrono::steady_clock;
     if (!impl->primary_execution || limit == Clock::time_point::max()) return false;

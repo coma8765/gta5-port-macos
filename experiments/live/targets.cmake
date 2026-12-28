@@ -1,8 +1,8 @@
 option(PS5_ARM_PC_SAMPLE "Enable unscored host PC sampling in ps5_live (native macOS arm64 only)" OFF)
 option(PS5_ARM_OUTER_CLOCK "Measure unscored native live dispatch and service intervals" OFF)
 if(PS5_ARM_OUTER_CLOCK AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_TESTING
-                           OR NOT PS5_FEXCORE OR NOT PS5_ARM_NATIVE_HEADER))
-    message(FATAL_ERROR "PS5_ARM_OUTER_CLOCK requires a native macOS arm64 ps5_live build with a native program")
+                           OR NOT PS5_FEXCORE OR (NOT PS5_ARM_NATIVE_HEADER AND NOT PS5_FEX_CHECKED_IR)))
+    message(FATAL_ERROR "PS5_ARM_OUTER_CLOCK requires a native macOS arm64 ps5_live build with a native program or checked IR")
 endif()
 if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_TESTING))
     message(FATAL_ERROR "PS5_ARM_PC_SAMPLE requires a native macOS arm64 ps5_live build")
@@ -117,6 +117,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
     add_test(NAME runtime.arm_startup COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tools/test_arm_startup.py")
+    add_test(NAME runtime.arm_cold_report COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tools/test_arm_cold_report.py")
     add_test(NAME runtime.arm_preflight COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/arm_preflight.py" "$<TARGET_FILE:ps5_live>")
     add_test(NAME runtime.session_matrix COMMAND "${Python3_EXECUTABLE}" -B
@@ -309,6 +311,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(ps5_live PRIVATE live_session ZLIB::ZLIB "-framework Foundation")
     if(PS5_ARM_OUTER_CLOCK)
         target_compile_definitions(ps5_runtime PRIVATE PS5_ARM_OUTER_CLOCK)
+        target_compile_definitions(live_session PRIVATE PS5_ARM_OUTER_CLOCK)
         target_compile_definitions(ps5_live PRIVATE PS5_ARM_OUTER_CLOCK)
         add_executable(arm_outer_clock_test tests/runtime/outer_clock.cpp)
         target_include_directories(arm_outer_clock_test PRIVATE src)

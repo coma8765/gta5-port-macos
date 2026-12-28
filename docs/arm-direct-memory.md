@@ -2,13 +2,16 @@
 
 ## Scope and rollback
 
-The optimized generated owner is the control. Leave
-`PS5_EXPERIMENT_ARM_DIRECT_MEMORY` unset to use it. Set it to exactly
-`1` before launch for the experiment. The option selects shared arena
-placement, GPU-aware grants, the bounded read-only segment and the
-extra ordinary fixed reads together. No additional per-stage switch
-is required. To roll back, clear the option and start a new process.
-Never change the memory policy under a running engine.
+Direct memory is enabled by default on the generated ARM owner.
+Leave `PS5_EXPERIMENT_ARM_DIRECT_MEMORY` unset or set it to exactly
+`1`. Set it to `0` before launching a new process to restore the
+control. Other explicit values also disable it. This setting selects
+shared arena placement, GPU-aware grants, the bounded read-only
+segment and the extra ordinary fixed reads together.
+
+The measurements below predate the default change. To reproduce the
+comparison on a current build, use explicit values for both training
+and replay (`0` for A and `1` for B).
 
 The arena keeps one allocation for CPU, checked execution, services
 and Metal. It only admits complete uniformly protected host pages.
@@ -143,7 +146,8 @@ tested route and provide limited evidence about magnitude elsewhere.
 
 **The intermediate and final timing targets failed.** Neither B mean
 reached 13 ms CPU. No scored return met the joint 10 ms CPU and 16 ms
-adjusted host budget. Keep direct memory opt-in. Further work needs
+adjusted host budget. The default change uses the paired gains as
+evidence. Further work needs
 to identify the remaining checks and measure the unsampled worker
 contribution before drawing conclusions about #1005. The rejected
 stack, loop and placement alternatives have no runtime selectors.
