@@ -34,9 +34,10 @@ public:
         // Partition of arbitrary. Keys come exclusively from generated code.
         enum class Kind { indexed, replacing, fixed, stack, object, changing, first, other, count };
         using Breakdown = std::array<Access, static_cast<size_t>(Kind::count)>;
-        Breakdown dynamic{};
+        Breakdown dynamic{}, arena_dynamic{};
+        Access arena_fixed{};
         std::unordered_map<uint64_t, uint64_t> previous;
-        std::unordered_map<unsigned, Breakdown> graphs;
+        std::unordered_map<unsigned, Breakdown> graphs, arena_graphs;
         struct StackChecks {
             uint64_t single{}, grouped{}, probes{};
         } sp, bp;
@@ -114,11 +115,22 @@ private:
         static constexpr uint8_t fence = 8, watch = 16;
         uint8_t* base{};
         std::array<uint8_t, extent / granule> tags{};
+        // One whole private read-only guest page. Only the candidate
+        // address survives revocation while publication is pending.
+        uint64_t candidate{extent};
+        struct Segment {
+            uint64_t start{extent};
+            uint8_t* host{};
+        } segment;
+        bool overlaps(uint64_t address, uint64_t size) const {
+            return candidate != extent && candidate >= address && candidate - address < size;
+        }
         std::span<uint8_t> touched(uint64_t address, uint64_t size);
         void update(uint64_t address, uint64_t size, const Region* region);
         void mark(std::span<const GpuWriteRange>, uint8_t mask, bool deny);
     };
     std::unique_ptr<Rights> rights;
+    void refresh_segment();
     void replace_ranges(std::vector<GpuWriteRange>&, std::span<const GpuWriteRange>, uint8_t mask);
 
     // Exclusive ends. Distinct adjacent allocations are never treated as
@@ -284,6 +296,17 @@ public:
     [[nodiscard, gnu::always_inline]] uint8_t* arena_access(uint64_t address, unsigned width) const {
         if (!rights || address >= Rights::extent || !width ||
             width > Rights::granule - address % Rights::granule) return nullptr;
+        // A validated one-page read needs only a single unsigned range
+        // comparison at constant widths. An empty grant starts at extent.
+        if constexpr (!Write) {
+            const auto& segment = rights->segment;
+            const auto offset = address - segment.start;
+            if (width <= page && offset <= page - width) {
+                auto* p = segment.host + offset;
+                assert(check_direct(address, width, false) == p);
+                return p;
+            }
+        }
         const auto tag = rights->tags[address / Rights::granule];
         if (tag != 6 && (Write || tag != 4)) return nullptr;
         auto* p = rights->base + address;

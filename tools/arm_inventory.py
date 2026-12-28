@@ -30,6 +30,8 @@ FIELDS = {
     'ARM_DYNAMIC': ACCESS,
     'ARM_GRAPH_ACCESS': ['accesses', 'bytes'],
     'ARM_ARENA_ACTIVITY': ACTIVITY,
+    'ARM_ARENA_ACCESS': ['validations', 'accesses', 'bytes'],
+    'ARM_ARENA_GRAPH': ['accesses', 'bytes'],
 }
 
 
@@ -47,12 +49,15 @@ def parse(lines, first, last):
         values = parts[2:]
         fields = FIELDS[tag]
         group = None
-        if tag in ('ARM_ACCESS', 'ARM_DYNAMIC', 'ARM_GRAPH_ACCESS'):
-            graph = tag == 'ARM_GRAPH_ACCESS'
+        if tag in ('ARM_ACCESS', 'ARM_DYNAMIC', 'ARM_GRAPH_ACCESS', 'ARM_ARENA_ACCESS', 'ARM_ARENA_GRAPH'):
+            graph = tag in ('ARM_GRAPH_ACCESS', 'ARM_ARENA_GRAPH')
             require(len(values) == len(fields) + 1 + graph, 'invalid width for ' + tag)
             ordinal = uint(values.pop(0)) if graph else None
             kind = values.pop(0)
-            require(ordinal != 0 and kind in (KINDS if tag == 'ARM_ACCESS' else DYNAMIC),
+            kinds = KINDS if tag == 'ARM_ACCESS' else DYNAMIC
+            if tag == 'ARM_ARENA_ACCESS':
+                kinds += ('literal',)
+            require(ordinal != 0 and kind in kinds,
                     'unknown category for ' + tag)
             group = (ordinal, kind) if graph else kind
         elif tag == 'ARM_ARENA_ACTIVITY':
@@ -70,7 +75,8 @@ def reconcile(frame, seq, previous):
     def check(ok, name):
         require(ok, f'{name} mismatch at frame {seq}')
 
-    check(FIELDS.keys() - {'ARM_ARENA_ACTIVITY', 'ARM_GRAPH_ACCESS', 'ARM_FIXED'} <= frame.keys(), 'required rows')
+    optional = {'ARM_ARENA_ACTIVITY', 'ARM_GRAPH_ACCESS', 'ARM_ARENA_ACCESS', 'ARM_ARENA_GRAPH', 'ARM_FIXED'}
+    check(FIELDS.keys() - optional <= frame.keys(), 'required rows')
     access, dynamic = frame['ARM_ACCESS'], frame['ARM_DYNAMIC']
     check(access.keys() == set(KINDS) and dynamic.keys() == set(DYNAMIC), 'categories')
     memory, proof = frame['ARM_MEMORY'], frame['ARM_PROVEN']
@@ -86,7 +92,15 @@ def reconcile(frame, seq, previous):
     for part in (*access.values(), *dynamic.values(), proof, pages):
         check(part['denials'] <= part['validations'] and part['refills'] <= part['validations']
               and part['accesses'] <= part['bytes'] <= 32 * part['accesses'], 'payload')
-    ranged_hits = memory['direct_hits'] - pages['accesses']
+    arena = frame.get('ARM_ARENA_ACCESS', {})
+    if arena:
+        check(arena.keys() == set(DYNAMIC) | {'literal'}, 'arena categories')
+    for kind, part in arena.items():
+        outer = access['fixed'] - pages if kind == 'literal' else dynamic[kind]
+        check(part <= outer and part['accesses'] <= part['validations'] and
+              part['accesses'] <= part['bytes'] <= 32 * part['accesses'], 'arena subset')
+    # Arena literals and fixed page grants are disjoint subsets of fixed.
+    ranged_hits = memory['direct_hits'] - pages['accesses'] - sum(row['accesses'] for row in arena.values())
     check(proof <= access['affine'] and pages <= access['fixed'] and
           pages['validations'] - pages['denials'] <= pages['accesses'] and
           proof['accesses'] <= ranged_hits <= access['stack']['accesses'] + access['affine']['accesses'],
@@ -99,6 +113,12 @@ def reconcile(frame, seq, previous):
         check(0 < part['accesses'] <= part['bytes'] <= 32 * part['accesses'], 'graph payload')
         graph_sums[kind].update(part)
     check(all(part <= dynamic[kind] for kind, part in graph_sums.items()), 'graph subsets')
+    granted = defaultdict(Counter)
+    for key, part in frame.get('ARM_ARENA_GRAPH', {}).items():
+        check(part <= frame.get('ARM_GRAPH_ACCESS', {}).get(key, Counter()) and
+              0 < part['accesses'] <= part['bytes'] <= 32 * part['accesses'], 'arena graph')
+        granted[key[1]].update(part)
+    check(all(part <= arena.get(kind, Counter()) for kind, part in granted.items()), 'arena graph subset')
     # A scalar service can call the mapping lookup outside an outer native query.
     check(sum(part['refills'] for part in access.values()) <= memory['fills'], 'fills')
 
@@ -108,6 +128,7 @@ def summarize(lines, first=1822, last=1940):
     rows = parse(lines, first, last)
     require(first == 1 or 'ARM_NATIVE' in rows[first-1], 'missing preceding ARM_NATIVE')
     fixed = any('ARM_FIXED' in f for f in rows.values())
+    arena = any('ARM_ARENA_ACCESS' in f for f in rows.values())
     activity = any('ARM_ARENA_ACTIVITY' in f for f in rows.values())
     require(not activity or first == 1 or 'ARM_ARENA_ACTIVITY' in rows[first-1], 'missing preceding activity')
     totals = dict(first=first, last=last, frames=last-first+1, total=Counter(), access=defaultdict(Counter),
@@ -121,6 +142,13 @@ def summarize(lines, first=1822, last=1940):
         if fixed:
             require('ARM_FIXED' in frame, f'missing fixed counts at frame {seq}')
             totals.setdefault('fixed_pages', Counter()).update(frame['ARM_FIXED'])
+        if arena:
+            require('ARM_ARENA_ACCESS' in frame, f'missing arena counts at frame {seq}')
+            counts = totals.setdefault('arena', defaultdict(Counter))
+            for kind, part in frame['ARM_ARENA_ACCESS'].items():
+                counts[kind].update(part)
+            for (ordinal, kind), part in frame.get('ARM_ARENA_GRAPH', {}).items():
+                totals.setdefault('arena_graphs', {}).setdefault(ordinal, defaultdict(Counter))[kind].update(part)
         if activity:
             current = frame.get('ARM_ARENA_ACTIVITY')
             require(current is not None and current >= before, f'invalid activity at frame {seq}')
