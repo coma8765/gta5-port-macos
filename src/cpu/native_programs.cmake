@@ -10,6 +10,8 @@ function(ps5_native_registry output)
         string(APPEND body "namespace program_${index} {\n#undef PS5_ARM_DISPATCH_PLAN\n#include \"${header}\"\n"
             "#if defined(PS5_ARM_DISPATCH_STATS) && !defined(PS5_ARM_DISPATCH_PLAN)\n"
             "#error \"Generate each ARM program with --dispatch-stats\"\n#endif\n"
+            "#if defined(PS5_ARM_OWNER_GRAPHS) && PS5_ARM_OWNER_GRAPHS != 2\n"
+            "#error \"Regenerate this private ARM program with tools/arm_native.py for single-graph execution\"\n#endif\n"
             "static constexpr Program program{spans, entries,\n"
             "#ifdef PS5_ARM_WARM_SITES\n warm_sites,\n#undef PS5_ARM_WARM_SITES\n#else\n {},\n#endif\n"
             "#ifdef PS5_ARM_PAGE_BRIDGES\n bridge_spans, bridge_entries,\n#undef PS5_ARM_PAGE_BRIDGES\n#else\n {}, {},\n#endif\n"

@@ -420,14 +420,21 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     namespace profile = ps5::runtime::live_profile;
     std::signal(SIGINT, interrupt);
     const auto caps = profile::cpu_capabilities(std::getenv);
-    auto prepare_cpu = [&](profile::CpuPlan plan, bool pad, bool correctness_only) {
+    auto prepare_cpu = [&](const profile::CpuPlan& plan, bool pad, bool correctness_only) {
+        if (const auto* conflict = profile::arm_runtime_conflict(plan, std::getenv)) {
+            std::cerr << "reason=arm_runtime_configuration option=" << conflict->name
+                      << " expected=" << conflict->value;
+            if (conflict->diagnostic) std::cerr << '|' << conflict->diagnostic;
+            std::cerr << '\n';
+            return 2;
+        }
         if (!qualify(pad, correctness_only) || interrupted) {
             ps5::runtime::LiveReport blocked;
             blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
             print(blocked);
             return 1;
         }
-        if (!profile::configure_arm_runtime(plan, caps, std::getenv,
+        if (!profile::configure_arm_runtime(plan, std::getenv,
                 [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; }) ||
             !profile::configure_primary_fex(
                 plan, std::getenv, [](const char* name) { return ::setenv(name, "1", 0) == 0; })) {

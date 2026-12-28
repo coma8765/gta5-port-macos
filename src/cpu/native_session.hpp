@@ -2,9 +2,11 @@
 #include "ps5/cpu.hpp"
 
 namespace ps5::cpu {
-// Build capability for live launcher defaults. Session admission still
+// Single ARM path for complete generated programs. Session admission still
 // requires a bounded check of the immutable program and cancellation.
-bool arm_runtime_default_available();
+bool arm_runtime_available();
+// Standalone synthetic programs and instrumentation may lack owner graphs.
+bool arm_diagnostic_build();
 
 // Paused owner, before first execution. Prepare under a finite limit and
 // report whether a generated program matches the current immutable text.

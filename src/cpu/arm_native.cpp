@@ -484,6 +484,9 @@ struct Program {
     enum class Data { off, standalone, owner } data{};
 };
 #include PS5_ARM_NATIVE_HEADER
+#if defined(PS5_ARM_OWNER_GRAPHS) && PS5_ARM_OWNER_GRAPHS != 2
+#error "Regenerate this private ARM program with tools/arm_native.py for single-graph execution"
+#endif
 #if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --dispatch-stats"
 #endif
