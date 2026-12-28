@@ -74,7 +74,6 @@ void run(Dispatcher& d, FexMemory& mem, unsigned done) {
 }
 
 static void ordinary_reads() {
-    setenv("PS5_EXPERIMENT_ARM_RUNTIME", "1", 1);
     unsetenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     unsetenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
     Dispatcher control;
