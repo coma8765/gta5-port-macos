@@ -4,8 +4,8 @@ using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
 namespace {
-void check(bool value) {
-    if (!value) throw std::logic_error("indexed_compute_test_failed");
+void check(bool value, int line = __builtin_LINE()) {
+    if (!value) throw std::logic_error("indexed_compute_test_failed at " + std::to_string(line));
 }
 using Pair = services::Shader::ProgramPair;
 auto prefix(Pair pair) {
@@ -74,7 +74,9 @@ void buffer_fill(bool vector) {
 }
 }
 
-int main() {
+#include "scoped_mixed_copy_test.hpp"
+
+static int register_tests() {
     buffer_fill(false);
     buffer_fill(true);
     gpu::SubmissionCapture capture{gpu::Origin::generated, 1, 1, 0x100, {0x1000, {}}, {}, {}, {}};
@@ -143,4 +145,13 @@ int main() {
         return 0;
     }
     return 1;
+}
+
+int main() try {
+    if (register_tests()) return 1;
+    mixed_copy_test();
+    return 0;
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
 }

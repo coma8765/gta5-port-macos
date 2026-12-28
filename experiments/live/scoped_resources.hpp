@@ -4,6 +4,7 @@
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "scoped_extra_inputs.hpp"
+#include "scoped_copy_extent.hpp"
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include <string_view>
@@ -292,7 +293,8 @@ class Snapshotter {
     void bindings(const Registers& state, bool compute, Word count = 0) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
-        if (copy_inputs && compute) {
+        const auto resource = at<1>(state.sh, 0x213);
+        if (compute && (copy_inputs || (indexed_inputs && resource && resource->front() == copy_resource2))) {
             const auto uniform = at<4>(state.sh, 0x248);
             const auto target = at<2>(state.sh, 0x24c);
             if (!uniform || !target) throw std::runtime_error("missing_copy_descriptors");
@@ -304,7 +306,6 @@ class Snapshotter {
             return;
         }
         if (indexed_inputs && compute) {
-            const auto resource = at<1>(state.sh, 0x213);
             if (resource && resource->front() == 0x90) {
                 // The eight-word buffer kernels load either one or four
                 // dwords. Never consume stale image words above their bank.

@@ -2,8 +2,7 @@
 #include "scoped_indexed_shader.hpp"
 #include "ordered_color.hpp"
 #include "scoped_indexed_draw.hpp"
-#include "scoped_indexed_compute.hpp"
-#include "scoped_compute.hpp"
+#include "scoped_indexed_work.hpp"
 #include "scoped_feedback.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_indexed_plan.hpp"
@@ -32,27 +31,11 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
                          resource.bytes.size(), "resource"};
     }
     const auto plan = plan_scoped_indexed(capture);
-    // Validate the registered entry against paused memory, then decode the
-    // same immutable bytes protected by the submission write journal.
-    std::vector<ScopedDispatchState> dispatches;
-    if (!plan.offscreen_draw) dispatches = capture_indexed_compute(capture, plan.dispatches,
-            [&](services::Shader::ProgramPair pair) {
-        const auto program = shaders.verified_program(engine.memory(), pair, owned);
-        if (!program || pair[0] != 0x20c)
-            throw std::runtime_error("unverified_indexed_compute");
-        const auto entry = (uint64_t(pair[3] & 255) << 40) | (uint64_t(pair[1]) << 8);
-        const auto offset = entry - program->record.code;
-        const auto bytes = scoped_input(capture, program->record.code, program->sizes.code);
-        if (offset > bytes.size() || bytes.size() - offset < 15 * sizeof(uint32_t))
-            throw std::runtime_error("invalid_indexed_compute_entry");
-        std::array<uint32_t, scoped_extra_words> prefix{};
-        std::memcpy(prefix.data(), bytes.data() + offset, std::min<size_t>(bytes.size() - offset, sizeof(prefix)));
-        const auto kind = decode_scoped_extra(prefix);
-        if (kind != ScopedExtraKernel::buffer_x && kind != ScopedExtraKernel::buffer_xyzw &&
-            !decode_scoped_image_store(prefix))
-            throw std::runtime_error("unsupported_indexed_compute");
-        return prefix;
-    });
+    ScopedIndexedWork work;
+    if (!plan.offscreen_draw)
+        work = capture_indexed_work(capture, plan.dispatches, [&](auto pair) {
+            return shaders.verified_program(engine.memory(), pair, owned);
+        });
     uint32_t width{}, height{};
     uint64_t target{};
     gpu::TiledSurface surface{};
@@ -109,7 +92,6 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         (void)pending.update(reg, std::span(&value, 1));
     ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
     FeedbackCopy feedback{};
-    size_t launch = 0;
     const auto linear = stage_ordered_color(plan, journal, surface, clock_ticks, [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {
             feedback = stage_scoped_feedback_draw(engine, mappings, shaders, capture, pass, journal, owned);
@@ -123,15 +105,13 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
                 journal.read_ordered_image(feedback.sampled.address,
                                            std::span(pass.sampled).first(feedback.sampled.size));
             }
-        } else if (launch < dispatches.size() && dispatches[launch].offset == offset) {
-            stage_scoped_compute(capture, dispatches[launch++], journal);
         } else {
-            throw std::runtime_error("incomplete_indexed_work");
+            work.stage(engine, mappings, capture, journal, offset);
         }
     }, [&](auto original) {
         return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
     }, audit);
-    if (launch != dispatches.size() || (plan.handle && linear.empty()))
+    if (work.next != work.launches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");
     const auto ticks = plan.handle ? counter() : 0;
     video.complete_graphics(completions, plan, ticks, [&] {
