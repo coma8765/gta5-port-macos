@@ -3,6 +3,58 @@
 #include "scoped_image_copy.hpp"
 
 namespace {
+inline std::vector<uint32_t> generated_copy_program(bool array, uint32_t base) {
+    using Word = uint32_t;
+    const Word xy = base/2, input = xy+2, output = xy+4, data = xy+8;
+    const Word sizes = base, origins = base+4, target = base+12;
+    std::vector<Word> code;
+    auto emit = [&](Word w) { code.push_back(w); };
+    auto global = [&](Word axis) {
+        emit(0xd7460000 | (xy+axis));
+        emit((14+axis) | (131u << 9) | ((256+axis) << 18));
+    };
+    global(base == 32);
+    global(base != 32);
+    emit(0xf4280004 | (sizes << 6));
+    emit(0xfa000020);
+    emit(0xbf8c0000);
+    emit(0xbf0a0010 | ((sizes+2) << 8));
+    emit(0x8598807e); // s[24:25] = Z in range ? EXEC : 0
+    emit(0x7d880000 | (xy << 9) | sizes);
+    emit(0x7d8800f9 | ((xy+1) << 9));
+    emit(0x06869a00 | (sizes+1)); // Y mask in s[26:27]
+    emit(0x879c186a); // X & Z
+    emit(0x87ea1c1a); // Y & (X & Z)
+    emit(0xbeea246a);
+    const auto branch = code.size();
+    emit(0xbf880000);
+    emit(0xf42c0004 | (origins << 6));
+    emit(0xfa000000);
+    emit(0xbf8cc07f);
+    auto add = [&](Word dest, Word axis, Word offset) {
+        emit(0x4a000000 | ((dest+axis) << 17) | ((xy+axis) << 9) | (origins+offset+axis));
+    };
+    for (Word axis : {1u,0u}) {
+        add(output, axis, 0);
+        add(input, axis, 4);
+    }
+    if (array) {
+        emit(0x4a0000f9 | ((output+2) << 17) | ((origins+2) << 9));
+        emit(0x86860610);
+    }
+    if (base == 48) emit(0xbf800003);
+    emit(0xf40c0006 | (target << 6));
+    emit(0xfa000000);
+    emit(0xf0000f08);
+    emit(input | (data << 8));
+    emit(0xbf8c0070);
+    emit(array ? 0xf0200f28 : 0xf0200f08);
+    emit(output | (data << 8) | (target << 14));
+    code[branch] |= Word(code.size()-branch-1);
+    emit(0xbf810000);
+    return code;
+}
+
 void verify_copy_program(auto check, auto reject) {
     using namespace ps5;
     using namespace ps5::runtime::live_profile;
@@ -11,53 +63,10 @@ void verify_copy_program(auto check, auto reject) {
     // Assemble synthetic kernels with independent scalar/vector allocation,
     // reordered coordinate arithmetic and optional instruction padding.
     for (bool array : {false,true}) for (Word base : {32u,48u}) {
-        const Word xy = base/2, input = xy+2, output = xy+4, data = xy+8;
-        const Word sizes = base, origins = base+4, target = base+12;
-        std::vector<Word> code;
-        auto emit = [&](Word w) { code.push_back(w); };
-        auto global = [&](Word axis) {
-            emit(0xd7460000 | (xy+axis));
-            emit((14+axis) | (131u << 9) | ((256+axis) << 18));
-        };
-        global(base == 32);
-        global(base != 32);
-        emit(0xf4280004 | (sizes << 6));
-        emit(0xfa000020);
-        emit(0xbf8c0000);
-        emit(0xbf0a0010 | ((sizes+2) << 8));
-        emit(0x8598807e); // s[24:25] = Z in range ? EXEC : 0
-        emit(0x7d880000 | (xy << 9) | sizes);
-        emit(0x7d8800f9 | ((xy+1) << 9));
-        emit(0x06869a00 | (sizes+1)); // Y mask in s[26:27]
-        emit(0x879c186a); // X & Z
-        emit(0x87ea1c1a); // Y & (X & Z)
-        emit(0xbeea246a);
-        const auto branch = code.size();
-        emit(0xbf880000);
-        emit(0xf42c0004 | (origins << 6));
-        emit(0xfa000000);
-        emit(0xbf8cc07f);
-        auto add = [&](Word dest, Word axis, Word offset) {
-            emit(0x4a000000 | ((dest+axis) << 17) | ((xy+axis) << 9) | (origins+offset+axis));
-        };
-        for (Word axis : {1u,0u}) {
-            add(output, axis, 0);
-            add(input, axis, 4);
-        }
-        if (array) {
-            emit(0x4a0000f9 | ((output+2) << 17) | ((origins+2) << 9));
-            emit(0x86860610);
-        }
-        if (base == 48) emit(0xbf800003);
-        emit(0xf40c0006 | (target << 6));
-        emit(0xfa000000);
-        emit(0xf0000f08);
-        emit(input | (data << 8));
-        emit(0xbf8c0070);
-        emit(array ? 0xf0200f28 : 0xf0200f08);
-        emit(output | (data << 8) | (target << 14));
-        code[branch] |= Word(code.size()-branch-1);
-        emit(0xbf810000);
+        auto code = generated_copy_program(array, base);
+        const auto branch = size_t(std::ranges::find_if(code, [](auto w) {
+            return (w >> 16) == 0xbf88;
+        }) - code.begin());
         auto prove = [](std::span<const Word> words) {
             return scoped_copy_is_array({reinterpret_cast<const uint8_t*>(words.data()), words.size_bytes()}, 256);
         };

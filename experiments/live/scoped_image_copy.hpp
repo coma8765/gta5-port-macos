@@ -61,6 +61,32 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
     journal.stage_wave_image(op.target.keys.address, metadata);
 }
 
+inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& mappings,
+        ScopedWriteSet& journal, const ScopedCopyShader& shader,
+        std::span<const gpu::Snapshot> memory, size_t& budget) {
+    std::array<uint32_t,12> c;
+    std::array<uint32_t,8> dst;
+    std::memcpy(c.data(), gpu::resource_range(shader.constants, sizeof(c), memory).data(), sizeof(c));
+    std::memcpy(dst.data(), gpu::resource_range(shader.destination, sizeof(dst), memory).data(), sizeof(dst));
+    if ((shader.source[6] | dst[6]) & (1u << 21)) {
+        stage_dcc_copy(journal, mappings, plan_dcc_copy(shader, c, dst), budget);
+        return;
+    }
+    const auto op = plan_image_copy(shader, c, dst);
+    if (op.source.slice_pitch > (4u << 20) || op.target.slice_pitch > (4u << 20) ||
+        op.target.slice_pitch > budget || !mappings.owns_virtual(op.target.address, op.target.footprint))
+        throw std::runtime_error("invalid_scoped_copy_allocation");
+    budget -= op.target.slice_pitch;
+    const auto out = op.target.address + op.layer * op.target.slice_pitch;
+    std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);
+    journal.read_ordered_image(op.source.address, source);
+    if (!engine.gpu_readable(out, target.size()) ||
+        engine.memory().read(out, target) != cpu::CopyResult::ok)
+        throw std::runtime_error("unreadable_scoped_copy_image");
+    apply_image_copy(op, source, target);
+    journal.stage_dense_image(out, target);
+}
+
 inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned) {
@@ -79,28 +105,8 @@ inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services:
     size_t budget = 8u << 20;
     stage_scoped_ordered(plan, journal, clock_ticks, [&](size_t offset) {
         const auto shader = verified_scoped_copy(engine, shaders, capture, offset, owned, plan.dispatches);
-        std::array<uint32_t,12> c;
-        std::array<uint32_t,8> dst;
-        std::memcpy(c.data(), gpu::resource_range(shader.constants, sizeof(c), memory).data(), sizeof(c));
-        std::memcpy(dst.data(), gpu::resource_range(shader.destination, sizeof(dst), memory).data(), sizeof(dst));
+        stage_image_copy(engine, mappings, journal, shader, memory, budget);
         pending.update(0x240, shader.user);
-        if ((shader.source[6] | dst[6]) & (1u << 21)) {
-            stage_dcc_copy(journal, mappings, plan_dcc_copy(shader, c, dst), budget);
-            return;
-        }
-        const auto op = plan_image_copy(shader, c, dst);
-        if (op.source.slice_pitch > (4u << 20) || op.target.slice_pitch > (4u << 20) ||
-            op.target.slice_pitch > budget || !mappings.owns_virtual(op.target.address, op.target.footprint))
-            throw std::runtime_error("invalid_scoped_copy_allocation");
-        budget -= op.target.slice_pitch;
-        const auto out = op.target.address + op.layer * op.target.slice_pitch;
-        std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);
-        journal.read_ordered_image(op.source.address, source);
-        if (!engine.gpu_readable(out, target.size()) ||
-            engine.memory().read(out, target) != cpu::CopyResult::ok)
-            throw std::runtime_error("unreadable_scoped_copy_image");
-        apply_image_copy(op, source, target);
-        journal.stage_dense_image(out, target);
     });
     journal.commit();
     registers = pending;

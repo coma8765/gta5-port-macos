@@ -10,6 +10,8 @@ namespace ps5::runtime::live_profile {
 // The proven coordinate expressions shift each XY group ID by three.
 // DISPATCH_DIRECT supplies group counts. The XYZ comparisons mask lanes
 // beyond the actual texel extent in the last group on each axis.
+// Fourteen user SGPRs, XYZ group IDs and XY local IDs.
+inline constexpr uint32_t copy_resource2 = (14u << 1) | 0xb80;
 inline constexpr std::array<uint32_t,3> copy_local_threads{8,8,1};
 
 inline uint32_t validate_copy_extent(std::span<const uint32_t> c, std::span<const uint32_t> grid,

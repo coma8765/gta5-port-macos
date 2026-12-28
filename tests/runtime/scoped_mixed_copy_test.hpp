@@ -1,0 +1,139 @@
+#pragma once
+
+#include "scoped_copy_program_test.hpp"
+#include "scoped_indexed_work.hpp"
+#include "scoped_queue.hpp"
+#include "ordered_color.hpp"
+
+namespace {
+void mixed_copy_test() {
+    using Word = uint32_t;
+    // Keep data and program storage distinct from the immutable command
+    // stream. Use real registration, map ownership and journal publication.
+    constexpr Word base = 0x1000000, slot = 0x100000, dcb = base, desc = base+0x1000;
+    constexpr Word header = base+0x2000, code = base+0x3000, table = base+0x4000;
+    constexpr Word constants = base+0x5000, indices = base+0x6000, label = base+0x7000;
+    constexpr Word source = base+0x10000, target = base+0x30000, display = base+0x80000;
+    constexpr Word in_keys = base+0x90000, out_keys = base+0xa0000;
+    constexpr size_t tile = 65536;
+    auto engine = cpu::unicorn();
+    engine->map(slot,0x4000,6);
+    engine->protect_data(slot,0x4000,6);
+    engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(uint64_t(base)));
+    services::ScopedMap mappings;
+    auto all = [](uint64_t,uint64_t) { return true; };
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=0x100000,.rdx=0x32,.rcx=0x10},all,all));
+    auto write = [&](Word address, std::span<const Word> words) {
+        engine->write(address,{reinterpret_cast<const uint8_t*>(words.data()),words.size_bytes()});
+    };
+    auto owned = [&](uint64_t at, size_t size, bool) { return mappings.owns_virtual(at,size); };
+    auto kernel = generated_copy_program(true,32);
+    std::array<Word,28> meta{};
+    meta[0] = 0x34333231;
+    meta[1] = 0x18;
+    meta[8] = 64;
+    meta[16] = sizeof(meta);
+    meta[17] = Word(4*kernel.size());
+    meta[23] = 2;
+    meta[24] = 0x20c;
+    meta[26] = 0x20d;
+    write(header,meta);
+    write(code,kernel);
+    services::ScopedShader shaders;
+    check(!shaders.create(engine->memory(),slot+8,header,code,owned));
+
+    // The SH table supplies the two destination pointer words. The direct
+    // bank supplies the other twelve. T# starts in the unused last CB lane.
+    const std::array<Word,18> sh{0x20c,code>>8,0x20d,0,0x212,9,0x213,0xb9c,
+        0x207,8,0x208,8,0x209,1,0x24c,constants+44,0x24d,0};
+    write(table,sh);
+    std::array<Word,19> args{0,0,1,0,0,0,0,0,128,128,1,
+        target>>8,0xc2200000,0x1fc01f,0xd1b003ac,1,0x700070,0x6b0000,out_keys>>16};
+    write(constants,args);
+    gpu::SubmissionCapture input{gpu::Origin::live,1,1,0x100,{dcb,{}},{},{},{}};
+    input.commands.words = {
+        0xc0036300,table,0,0x80000000,9,
+        0xc00c7600,0x240,source>>8,0xc2200000,0x1fc01f,0x91b003ac,0,0x700070,
+        0x6b0000,in_keys>>16,constants,0x100000,3,0x4dfac,
+        0xc0031500,16,16,1,0x41,0xc0004600,0x407,
+        0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0,
+        0xc0021018,4,1,0,0xc0002f00,1,0xc0012600,indices,0,0xc0001300,3,
+        0xc0017a00,0x20000243,0x401,0xc0033500,3,0,3,0,
+        0xc004105c,4,1,1,0,0,0xc0064900,0x528,0x42000000,label,0,42,0,0};
+    write(dcb,input.commands.words);
+    engine->write(source,std::vector<uint8_t>(2*tile,0x37));
+    engine->write(in_keys,std::vector<uint8_t>(512,0xff));
+    engine->write(target,std::vector<uint8_t>(4*tile,0x99));
+    engine->write(out_keys,std::vector<uint8_t>(1024,0));
+    auto read = [&](Word address) {
+        std::array<uint8_t,1> b{};
+        engine->read(address,b);
+        return b.front();
+    };
+    auto run = [&](bool fail_draw) {
+        auto capture = input;
+        check(scoped_queue_work(capture,false) == ScopedQueueWork::indexed);
+        const auto [draw,copy] = scoped_feedback_offsets(capture);
+        ScopedResourceState state;
+        const auto deps = resource_detail::Snapshotter(*engine,mappings,capture,shaders,state,nullptr)
+                              .indexed_dependencies(draw,copy);
+        check(deps.missing.empty() && deps.overflow.empty());
+        const auto plan = plan_scoped_indexed(capture);
+        check(plan.dispatches.size() == 1 && plan.draws.size() == 1);
+        auto work = capture_indexed_work(capture,plan.dispatches,[&](auto pair) {
+            return shaders.verified_program(engine->memory(),pair,owned);
+        });
+        ScopedWriteSet journal(*engine,mappings,capture,desc);
+        // Observe the draw boundary without issuing GPU work. Both planes
+        // must be forwarded together while guest storage is still untouched.
+        struct Draw final : gpu::metal::OrderedRuns {
+            Draw() : OrderedRuns(Route::shared) {}
+            size_t seen{};
+            void append(size_t n) override { seen += n; }
+            std::vector<uint8_t> finish() override {
+                check(seen == 1);
+                return std::vector<uint8_t>(128*128*4,0x45);
+            }
+        };
+        auto pixels = stage_ordered_color(plan,journal,gpu::rgba_tiles(display,128,128),
+            []{return 1ull;},[&](size_t offset) {
+                work.stage(*engine,mappings,capture,journal,offset);
+            },[&](auto original) {
+                check(original.size() == tile && work.next == 1);
+                std::vector<uint8_t> color(4*tile), keys(1024);
+                journal.read_ordered_image(target,color);
+                journal.read_ordered_image(out_keys,keys);
+                check(color[3*tile-1] == 0 && color[3*tile] == 0x37 && color.back() == 0x37);
+                check(std::ranges::all_of(keys,[](auto v){return v == 0xff;}));
+                check(read(target) == 0x99 && read(out_keys) == 0 && read(label) == 0);
+                if (fail_draw) throw std::runtime_error("draw_aborted");
+                return std::make_unique<Draw>();
+            });
+        check(!pixels.empty() && read(display) == 0);
+        journal.commit();
+    };
+    auto reject = [&](std::string_view reason, bool fail_draw = false) {
+        try { run(fail_draw); }
+        catch (const std::runtime_error& e) {
+            check(reason == e.what() && read(target) == 0x99 && read(out_keys) == 0 && read(label) == 0);
+            return;
+        }
+        check(false);
+    };
+    reject("draw_aborted",true);
+    engine->write(in_keys,std::array<uint8_t,1>{0});
+    reject("unsupported_scoped_copy_dcc_keys");
+    engine->write(in_keys,std::array<uint8_t,1>{0xff});
+    args[2] = 2;
+    write(constants,args);
+    reject("invalid_scoped_copy_extent");
+    args[2] = 1;
+    write(constants,args);
+    write(code,std::array<Word,1>{0xe01c2000});
+    reject("unsupported_scoped_copy_shader");
+    write(code,kernel);
+    run(false);
+    check(read(target) == 0 && read(target+3*tile) == 0x37 && read(out_keys) == 0xff && read(label) == 42 &&
+          read(display) == 0x45);
+}
+}
