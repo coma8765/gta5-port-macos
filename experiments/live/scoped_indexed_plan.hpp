@@ -27,6 +27,7 @@ struct ScopedIndexedPlan {
     size_t render_wait{SIZE_MAX}; // Packet offset, absent for independent-only submissions.
     std::vector<SyncStep> effects;
     ScopedSyncResult sync;
+    std::vector<size_t> buffer_continuations; // Grids sharing a final partial flush and acquire.
 };
 
 // Structural planning only. The caller must prove the register bindings,
@@ -232,6 +233,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             if (tail[0] == 0xc0036300) {
                 require(tail.size() >= 5, 15);
                 require(tail.size() >= 10 && tail[5] == 0xc0087600 && tail[6] == 0x240, 20);
+                plan.buffer_continuations.push_back(at + 15 + 5 + 10);
             } else {
                 // One CX restore may precede the flush without changing SH.
                 // Leave the table and both sync packets for normal validation.
