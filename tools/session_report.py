@@ -31,7 +31,7 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
-def archive(folder, slots="ab"):
+def archive(folder, slots="ab", *, baseline=False):
     series = load(folder / "results.json")
     ctx = series["context"]
     settings = ctx["settings"]
@@ -57,7 +57,8 @@ def archive(folder, slots="ab"):
         for n, row in enumerate([series["warmup"][i], *series[slot]]):
             directory = folder / f"{slot}-{n}"
             log = (directory / "stderr").read_text()
-            evidence = startup.score(load(directory / "stdout"), log, row["exit_code"], warmup=n == 0)
+            evidence = startup.score(load(directory / "stdout"), log, row["exit_code"], warmup=n == 0,
+                                     require_coverage=slots == "a" and not baseline)
             require(row.keys() == evidence.keys() | {"exit_code", "peers", "elapsed_ms", "reason"} and
                     positive(row["elapsed_ms"]) and type(row["exit_code"]) is int and
                     type(row["peers"]) is int and all(type(row[k]) is type(v) and row[k] == v
@@ -133,8 +134,8 @@ def same_menu(a, b):
             len(a["samples"]) == len(b["samples"]))
 
 
-def single_archive(folder):
-    series = archive(folder, "a")
+def single_archive(folder, *, baseline=False):
+    series = archive(folder, "a", baseline=baseline)
     path = folder / "menu.json"
     evidence = load(path) if path.exists() else None
     return series, menu(evidence, series, "a", single=True)
@@ -150,7 +151,7 @@ def single_report(candidate, baseline=None):
         reason = (f"different native execution modes ({startup.BASE_MODES[BASE]} vs {mode})"
                   if mode != startup.BASE_MODES[BASE] else "no baseline archive")
     else:
-        base, left = single_archive(baseline)
+        base, left = single_archive(baseline, baseline=True)
         require(base["revision"] == BASE and trial["revision"] != BASE and
                 base["binary"] != trial["binary"], "invalid build pair")
         try:
