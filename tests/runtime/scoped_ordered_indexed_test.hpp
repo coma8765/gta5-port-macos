@@ -1,5 +1,6 @@
 #pragma once
 
+#include "scoped_ordered_grid_test.hpp"
 #include "scoped_split_attachment_test.hpp"
 
 namespace {
@@ -26,6 +27,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         check(read(input.commands.address,commands.size()) == commands);
     };
 
+    ordered_grid_test(engine,mappings,input,descriptor,state);
     split_attachment_test(input,descriptor,plan,bindings,state);
     GeneratedPairs pack;
     for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","source","write","atomic"}) {
