@@ -115,6 +115,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.${name} COMMAND ${name}_test)
     endforeach()
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
+    add_test(NAME runtime.arm_startup COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tools/test_arm_startup.py")
+    add_test(NAME runtime.arm_preflight COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/arm_preflight.py" "$<TARGET_FILE:ps5_live>")
     add_test(NAME runtime.session_matrix COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tools/test_session_matrix.py")
     add_test(NAME runtime.session_launch COMMAND "${Python3_EXECUTABLE}" -B
