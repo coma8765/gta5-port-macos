@@ -1,0 +1,183 @@
+#pragma once
+
+#include "scoped_image_copy.hpp"
+
+namespace {
+void split_copy_test() {
+    using namespace ps5;
+    using namespace ps5::runtime::live_profile;
+    constexpr uint64_t slot = 0x100000, base = services::ScopedVm::base;
+    constexpr size_t tile = 65536, slice = 2*tile, extent = 2*slice;
+    constexpr uint64_t image = base + 8*tile, source = base + tile, label = base + 128;
+    auto engine = cpu::unicorn();
+    engine->map(slot,16384,6);
+    engine->protect_data(slot,16384,6);
+    auto store = [&](uint64_t address, uint64_t value) {
+        engine->write(address,std::bit_cast<std::array<uint8_t,8>>(value));
+    };
+    auto read = [&](uint64_t address) {
+        std::array<uint8_t,1> b;
+        engine->read(address,b);
+        return b.front();
+    };
+    services::ScopedMap mappings;
+    auto all = [](auto,auto) { return true; };
+    auto map = [&](uint64_t at, size_t size, unsigned prot = 0x32) {
+        store(slot,at);
+        check(!mappings.map(*engine,{.rdi=slot,.rsi=size,.rdx=prot,.rcx=0x10,.r8=at-base},all,all));
+    };
+    auto reserve = [&](services::ScopedVm& vm, uint64_t at, size_t size) {
+        store(slot,at);
+        check(!vm.reserve(engine->memory(),slot,size,0x10,tile));
+    };
+    map(base,4*tile);
+    map(image,3*tile);
+    services::ScopedVm vm, separate;
+    reserve(vm,image,extent);
+    reserve(separate,image,3*tile);
+    reserve(separate,image+3*tile,tile);
+    gpu::SubmissionCapture capture{gpu::Origin::live,1,1,0x100,{base,{0x80000000}},{},{},{}};
+    store(base,0x80000000);
+    auto journal = [&](const services::ScopedVm* owner) {
+        return ScopedWriteSet(*engine,mappings,capture,base+16,owner);
+    };
+    auto deny = [&](std::string_view reason, auto action) {
+        try { action(); }
+        catch (const gpu::Error& e) {
+            if (reason != e.reason) throw std::logic_error(e.reason);
+            check(!e.address && e.bytes == extent && e.offset == 15);
+            return;
+        } catch (const std::runtime_error& e) { if (reason != e.what()) throw; return; }
+        check(false);
+    };
+    auto view = [&](auto owner, uint64_t at = image) {
+        journal(owner).check_standard_view({at,extent},15);
+    };
+    deny("scoped_copy_unmapped_range",[&]{ view(&vm); });
+    map(image+3*tile,tile);
+    deny("scoped_copy_split_mapping",[&]{ view(&separate); });
+    deny("scoped_copy_split_mapping",[&]{ view(nullptr); });
+    for (unsigned i : {0u,1u}) {
+        const uint64_t at = image + (i+1)*extent;
+        reserve(vm,at,extent);
+        const size_t cut = i ? tile : tile/2;
+        map(at,cut);
+        map(at+cut,extent-cut,i ? 2 : 0x32);
+        deny("scoped_copy_invalid_tile_owner",[&]{ view(&vm,at); });
+    }
+
+    // Two padded RGBA32_UINT layers. Only layer one crosses the cut.
+    ScopedCopyShader shader{};
+    shader.source = {uint32_t(source>>8),0xc4b00000,16,0x90900fac,0,0x700000,0,0};
+    shader.array = true;
+    shader.grid = {9,1,1};
+    shader.constants = base+256;
+    shader.destination = base+512;
+    std::array<uint32_t,12> args{0,0,0,0,0,0,0,0,68,1,1,0};
+    auto dst = shader.source;
+    dst[0] = uint32_t(image>>8);
+    dst[3] = 0xd0900fac;
+    dst[4] = 1;
+    auto bytes = [](const auto& a) {
+        return std::span(reinterpret_cast<const uint8_t*>(a.data()),sizeof(a));
+    };
+    std::array<gpu::Snapshot,2> memory{{{shader.constants,bytes(args)},{shader.destination,bytes(dst)}}};
+    engine->write(source,std::vector<uint8_t>(slice,0x35));
+    auto copy = [&](ScopedWriteSet& j, unsigned layer) {
+        args[2] = layer;
+        size_t budget = slice;
+        stage_image_copy(*engine,mappings,j,shader,memory,budget);
+        check(!budget);
+    };
+    const std::array<uint8_t,4> mark{1,2,3,4};
+    {
+        auto j = journal(&vm);
+        j.stage(image+3*tile,mark);
+        deny("partial_scoped_write_overlap",[&]{ copy(j,1); });
+        std::vector<uint8_t> incomplete(slice);
+        deny("invalid_scoped_image_input",[&]{ j.read_ordered_image(image+slice,incomplete); });
+        deny("closed_scoped_write_set",[&]{ j.commit(); });
+    }
+    {
+        auto j = journal(&vm);
+        j.protect_draw_input(image+3*tile,4);
+        deny("scoped_write_input_alias",[&]{ copy(j,1); });
+        deny("closed_scoped_write_set",[&]{ j.commit(); });
+    }
+    {
+        auto j = journal(&vm);
+        copy(j,1);
+        deny("scoped_write_input_alias",[&]{ j.stage(image+3*tile,mark); });
+        deny("closed_scoped_write_set",[&]{ j.commit(); });
+    }
+    {
+        auto expired = vm;
+        auto j = journal(&expired);
+        copy(j,0);
+        check(!expired.munmap(image,extent));
+        deny("stale_scoped_copy_reservation",[&]{ j.commit(); });
+    }
+    {
+        auto j = journal(&vm);
+        j.stage(label,mark);
+        copy(j,0);
+        copy(j,1);
+        store(image+extent-8,7);
+        deny("stale_scoped_write_target",[&]{ j.commit(); });
+        check(!read(label) && !read(image) && !read(image+slice) && !read(image+3*tile));
+        store(image+extent-8,0);
+    }
+    // Inject a late write failure after the label and first tile reached
+    // memory. The journal must roll back both and the attempted tile.
+    {
+        struct Fault final : cpu::GuestMemory {
+            cpu::GuestMemory& ram;
+            unsigned writes{};
+            explicit Fault(cpu::GuestMemory& ram) : ram(ram) {}
+            cpu::CopyResult read(uint64_t a, std::span<uint8_t> b) override { return ram.read(a,b); }
+            cpu::CopyResult write(uint64_t a, std::span<const uint8_t> b) override {
+                const auto result = ram.write(a,b);
+                if (++writes == 3) throw std::runtime_error("late_tile_failure");
+                return result;
+            }
+        };
+        struct Proxy final : cpu::Engine {
+            cpu::Engine& cpu;
+            Fault fault;
+            explicit Proxy(cpu::Engine& e) : cpu(e), fault(e.memory()) {}
+            cpu::GuestMemory& memory() override { return fault; }
+            bool gpu_readable(uint64_t a, uint64_t n) const override { return cpu.gpu_readable(a,n); }
+            bool gpu_writable(uint64_t a, uint64_t n) const override { return cpu.gpu_writable(a,n); }
+            void map(uint64_t,uint64_t,unsigned) override { check(false); }
+            void write(uint64_t,std::span<const uint8_t>) override { check(false); }
+            void read(uint64_t,std::span<uint8_t>) override { check(false); }
+            unsigned create(cpu::Registers) override { throw std::logic_error("unexpected create"); }
+            void set_r11(unsigned,uint64_t) override { check(false); }
+            cpu::Exit run(unsigned,uint64_t,std::chrono::steady_clock::time_point,uint64_t) override {
+                throw std::logic_error("unexpected run");
+            }
+            bool began_execution() const override { return false; }
+            void cancel() override { check(false); }
+        } proxy(*engine);
+        ScopedWriteSet j(proxy,mappings,capture,base+16,&vm);
+        j.stage(label,mark);
+        copy(j,1);
+        deny("late_tile_failure",[&]{ j.commit(); });
+        check(proxy.fault.writes == 6 && !read(label) && !read(image+slice) && !read(image+3*tile));
+    }
+    auto j = journal(&vm);
+    j.stage(label,mark);
+    copy(j,0);
+    copy(j,1);
+    std::vector<uint8_t> staged(slice);
+    j.read_ordered_image(image+slice,staged);
+    check(staged.front()==0x35 && staged[tile]==0x35 && !staged.back());
+    deny("partial_scoped_image_dependency",[&]{
+        j.read_ordered_image(image+slice,std::span(staged).first(tile));
+    });
+    check(!read(label) && !read(image+3*tile));
+    j.commit();
+    check(read(label)==1 && read(image)==0x35 && read(image+slice)==0x35 &&
+          read(image+3*tile)==0x35 && !read(image+extent-1));
+}
+}

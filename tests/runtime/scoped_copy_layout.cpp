@@ -60,10 +60,9 @@ void verify_2d_copy() {
     const auto op = plan_image_copy(shader, c, target);
     check(op.layer == 0 && op.target.slice_pitch == 4 * 65536 &&
           op.target.width == 260 && op.target.height == 129);
-    ps5::services::ScopedMap unmapped;
     auto failure = [&](ScopedImageCopy copy, size_t budget, std::string_view reason,
                        std::string_view stage, size_t bytes) {
-        try { check_copy_allocation(copy, unmapped, 42, budget); check(false); }
+        try { check_copy_allocation(copy, 42, budget); check(false); }
         catch (const ps5::gpu::Error& e) {
             check(reason == e.reason && stage == e.stage && !e.address && e.offset == 42 && e.bytes == bytes);
             std::ostringstream out;
@@ -73,7 +72,6 @@ void verify_2d_copy() {
         }
     };
     failure(op, 0, "scoped_copy_batch_budget", "target_slice", op.target.slice_pitch);
-    failure(op, op.target.slice_pitch, "scoped_copy_unmapped_range", "target_view", op.target.footprint);
     auto oversized = op;
     oversized.target.slice_pitch = 65*65536;
     failure(oversized, 0, "scoped_copy_plane_limit", "target_slice", 65*65536);

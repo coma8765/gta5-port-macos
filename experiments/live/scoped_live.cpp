@@ -846,7 +846,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case Work::copy:
                     complete_offscreen([&] {
                         result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
-                                                     capture, descriptor, clock_ticks, owned);
+                                                     capture, descriptor, clock_ticks, owned, vm);
                     });
                     break;
                 case Work::automatic: {

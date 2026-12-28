@@ -38,6 +38,11 @@ class ScopedWriteSet {
     std::vector<gpu::WordBuffer> parents;
     std::vector<gpu::BufferRange> immutable;
     std::vector<Write> writes;
+    // A split standard copy is still one logical image for forwarding.
+    // Journal stores use independently checked, rollback-safe tiles.
+    struct SplitCopy { gpu::BufferRange slice; size_t pending_offset; };
+    std::vector<SplitCopy> split_copies;
+    std::vector<gpu::BufferRange> split_views;
     std::vector<uint8_t> original, pending;
     std::vector<Surface> surfaces;
     size_t owned_bytes{};
@@ -251,13 +256,71 @@ public:
         immutable.push_back({address, bytes});
     }
 
+    // Only a validated standard tiled copy can request split ownership.
+    // Check every mapping intersection of the complete view, including
+    // untouched layers. Never infer write permission from coverage alone.
+    void check_standard_view(gpu::BufferRange view, size_t offset) {
+        const auto [address,n] = view;
+        constexpr size_t tile = 65536;
+        begin();
+        if (!address || !n || address % tile || n % tile || address > UINT64_MAX-n)
+            throw std::runtime_error("invalid_scoped_copy_storage");
+        if (mappings.owns_virtual(address,n)) {
+            closed = false;
+            return;
+        }
+        if (!mappings.covers_virtual(address,n))
+            throw gpu::Error{"scoped_copy_unmapped_range",offset,0,n,"target_view"};
+        if (!reservations || !reservations->contains(address,n))
+            throw gpu::Error{"scoped_copy_split_mapping",offset,0,n,"target_view"};
+        for (const auto& m : mappings.query_mappings()) {
+            const auto lo = std::max(address,m.address), hi = std::min(address+n,m.address+m.size);
+            if (lo >= hi) continue;
+            if (lo % tile || hi % tile || (m.protection & 0x30) != 0x30 ||
+                !engine.gpu_readable(lo,hi-lo) || !engine.gpu_writable(lo,hi-lo))
+                throw gpu::Error{"scoped_copy_invalid_tile_owner",offset,0,n,"target_view"};
+        }
+        split_views.push_back(view);
+        closed = false;
+    }
+
+    void stage_standard_slice(uint64_t address, std::span<const uint8_t> data) {
+        constexpr size_t tile = 65536;
+        if (mappings.owns_virtual(address,data.size())) return stage_dense_image(address,data);
+        begin();
+        if (data.empty() || data.size() > (4u << 20) || data.size() > (8u << 20) - dense_bytes ||
+            address % tile || data.size() % tile ||
+            std::ranges::none_of(split_views, [&](auto v) {
+                return address >= v.address && data.size() <= v.bytes && address-v.address <= v.bytes-data.size();
+            }))
+            throw std::runtime_error("invalid_scoped_dense_image");
+        const auto start = pending.size();
+        for (size_t off = 0; off < data.size(); off += tile) {
+            if (off) begin();
+            dense_bytes += tile;
+            append(address+off,data.subspan(off,tile),false,true);
+        }
+        // Publish the forwarding record only after every tile succeeded.
+        begin();
+        split_copies.push_back({{address,data.size()},start});
+        closed = false;
+    }
+
     // A copy can consume an entire earlier image without publishing it to
     // guest memory. Never fill a partial dependency from a stale snapshot.
     void read_ordered_image(uint64_t address, std::span<uint8_t> data) {
         const auto n = data.size();
         if (closed || !address || !n || address > UINT64_MAX - n ||
-            !mappings.owns_virtual(address, n) || !engine.gpu_readable(address, n) ||
-            overlaps(address, n, commands.address, command_bytes()))
+            !engine.gpu_readable(address, n) || overlaps(address, n, commands.address, command_bytes()))
+            throw std::runtime_error("invalid_scoped_image_input");
+        for (const auto& copy : split_copies) {
+            if (!overlaps(address,n,copy.slice.address,copy.slice.bytes)) continue;
+            if (address != copy.slice.address || n != copy.slice.bytes)
+                throw std::runtime_error("partial_scoped_image_dependency");
+            std::memcpy(data.data(), pending.data()+copy.pending_offset, n);
+            return;
+        }
+        if (!mappings.owns_virtual(address,n))
             throw std::runtime_error("invalid_scoped_image_input");
         for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
             if (!overlaps(address, n, it->address, it->size)) continue;
@@ -469,6 +532,9 @@ public:
 
     void commit() {
         begin();
+        for (const auto& view : split_views)
+            if (!reservations || !reservations->contains(view.address,view.bytes))
+                throw std::runtime_error("stale_scoped_copy_reservation");
         if (!captured.empty()) throw std::runtime_error("incomplete_scoped_attachment");
         auto& memory = engine.memory();
         std::vector<uint8_t> live;

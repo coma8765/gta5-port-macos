@@ -47,7 +47,7 @@ inline void require_copy_mapping(const services::ScopedMap& mappings, gpu::Buffe
                      offset, 0, range.bytes, stage};
 }
 
-inline void check_copy_allocation(const ScopedImageCopy& op, const services::ScopedMap& mappings,
+inline void check_copy_allocation(const ScopedImageCopy& op,
                                   size_t offset, size_t budget) {
     if (op.source.slice_pitch > (4u << 20))
         throw gpu::Error{"scoped_copy_plane_limit", offset, 0, op.source.slice_pitch, "source_slice"};
@@ -55,7 +55,6 @@ inline void check_copy_allocation(const ScopedImageCopy& op, const services::Sco
         throw gpu::Error{"scoped_copy_plane_limit", offset, 0, op.target.slice_pitch, "target_slice"};
     if (op.target.slice_pitch > budget)
         throw gpu::Error{"scoped_copy_batch_budget", offset, 0, op.target.slice_pitch, "target_slice"};
-    require_copy_mapping(mappings, {op.target.address, op.target.footprint}, offset, "target_view");
 }
 
 // Both output planes share the existing rollback and stale-memory checks.
@@ -94,7 +93,8 @@ inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& map
         return;
     }
     const auto op = plan_image_copy(shader, c, dst);
-    check_copy_allocation(op, mappings, shader.dispatch_offset, budget);
+    check_copy_allocation(op, shader.dispatch_offset, budget);
+    journal.check_standard_view({op.target.address,op.target.footprint}, shader.dispatch_offset);
     budget -= op.target.slice_pitch;
     const auto out = op.target.address + op.layer * op.target.slice_pitch;
     std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);
@@ -103,12 +103,13 @@ inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& map
         engine.memory().read(out, target) != cpu::CopyResult::ok)
         throw std::runtime_error("unreadable_scoped_copy_image");
     apply_image_copy(op, source, target);
-    journal.stage_dense_image(out, target);
+    journal.stage_standard_slice(out, target);
 }
 
 inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedQueueRegisters& registers,
-        gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned) {
+        gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned,
+        const services::ScopedVm& vm) {
     const auto plan = plan_scoped_copy(capture);
     if (plan.dispatches.size() > 32) throw std::runtime_error("scoped_copy_work_limit");
     ScopedResourceState fresh;
@@ -120,7 +121,7 @@ inline ScopedSyncResult execute_scoped_copy(cpu::Engine& engine, const services:
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     ScopedQueueRegisters pending = registers;
     ScopedQueueRegisters::register_prefix(capture, pending);
-    ScopedWriteSet journal(engine, mappings, capture, descriptor);
+    ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
     size_t budget = 8u << 20;
     stage_scoped_ordered(plan, journal, clock_ticks, [&](size_t offset) {
         const auto shader = verified_scoped_copy(engine, shaders, capture, offset, owned, plan.dispatches);
