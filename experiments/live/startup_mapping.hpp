@@ -21,14 +21,18 @@ inline void map_startup_segment(cpu::Engine& engine, uint64_t start, const loade
     if (segment.filesz) engine.write(start, file.subspan(segment.offset, segment.filesz));
 }
 
-enum class StartupHeap { primary, extended };
+enum class StartupHeap { primary, extended, expanded };
+
+inline constexpr uint64_t secondary_bytes(StartupHeap arenas) {
+    if (arenas == StartupHeap::primary) return 0;
+    return arenas == StartupHeap::expanded ? services::Heap::expanded_capacity : services::Heap::secondary_capacity;
+}
 
 inline void map_startup_heap(cpu::Engine& engine, StartupHeap arenas) {
     using services::Heap;
     static_assert(Heap::secondary_base >= services::DirectMemory::base + services::DirectMemory::capacity);
-    static_assert(Heap::secondary_base + Heap::secondary_capacity <= main_thread_fs);
+    static_assert(Heap::secondary_base + Heap::expanded_capacity <= main_thread_fs - (1u << 20));
     engine.map(Heap::base, Heap::capacity, 6);
-    if (arenas == StartupHeap::extended)
-        engine.map(Heap::secondary_base, Heap::secondary_capacity, 6);
+    if (const auto size = secondary_bytes(arenas)) engine.map(Heap::secondary_base, size, 6);
 }
 }

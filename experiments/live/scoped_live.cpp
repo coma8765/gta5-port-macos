@@ -35,7 +35,7 @@
 #include "scoped_automatic.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
-#include "startup_mapping.hpp"
+#include "session_heap.hpp"
 #include "services/scoped_batch.hpp"
 #include "services/batch11.hpp"
 #include "services/scoped_query.hpp"
@@ -180,7 +180,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
-             const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity,
+             const std::atomic_bool& interrupted, const Checkpoints& options, const SessionHeap& layout,
              Window* host) {
     using scoped_detail::check;
     std::optional<ScopedCpuTiming> timing;
@@ -274,8 +274,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ThreadPad thread_pad;
     uint64_t pad_parent{};
     services::Ngs2 ngs2;
-    map_startup_heap(engine, StartupHeap::extended);
-    heap.enable_secondary_arena();
+    map_startup_heap(engine, layout.arenas);
+    heap.enable_secondary_arena(secondary_bytes(layout.arenas));
     services::NativeLibc libc;
     std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
     allowed.push_back({json_pure_virtual, json_pure_virtual + 1});
@@ -499,8 +499,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
         checkpoint::Archive archive(options.extended_mappings);
-        if (load) archive.load(options.load, identity, state);
-        else archive.save(options.save, identity, state);
+        if (load) archive.load(options.load, layout.identity, state);
+        else archive.save(options.save, layout.identity, state);
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
                   << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start).count()
@@ -1592,7 +1592,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         engine = make_engine(backend);
         if (backend != Backend::fex) std::cerr << "CPU_BACKEND unicorn\n";
         cpu::enable_scoped_vdivss(*engine);
-        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects);
+        const auto layout = session_heap(options.extended_mappings, options.load, hash);
+        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas);
         services::ScopedProcess process;
         try {
             process = services::scoped_process(plan, *image, &engine->memory());
@@ -1604,7 +1605,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
             execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
-                    interrupted, options, hash.finish(), host);
+                    interrupted, options, layout, host);
         } catch (...) {
             if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
             if (progress.stream) progress.stream->finish();

@@ -59,7 +59,7 @@ struct Allocation {
             return address;
         }
         if (nid == calloc_nid) {
-            if (r.rsi && size > Heap::capacity / r.rsi) return 0;
+            if (r.rsi && size > heap.request_limit() / r.rsi) return 0;
             size *= r.rsi;
         } else if (nid != malloc_nid && nid != operator_new_nid && nid != array_new_nid) {
             throw std::runtime_error("unsupported_allocation");

@@ -103,7 +103,8 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
 // outlive PreparedStartup, which borrows bindings for the service dispatcher.
 inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::Plan& plan,
                                            std::span<const uint8_t> elf,
-                                           const services::NativeObjects& objects) {
+                                           const services::NativeObjects& objects,
+                                           StartupHeap arenas = StartupHeap::extended) {
     using scoped_detail::check;
     const auto process = verify_native_process(plan, elf, {
         .indirect_environment = true, .eager_environment = true,
@@ -139,7 +140,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     reserve(object_base, object_base + services::NativeObjects::extent);
     reserve(traps, traps + 4 * page);
     reserve(services::Heap::base, services::Heap::base + services::Heap::capacity);
-    reserve(services::Heap::secondary_base, services::Heap::secondary_base + services::Heap::secondary_capacity);
+    if (auto bytes = secondary_bytes(arenas))
+        reserve(services::Heap::secondary_base, services::Heap::secondary_base + bytes);
     reserve(top - scoped_stack_size - page, top); // leave a guard below the stack
     uint64_t budget = 256u << 20;
     uint64_t tail = 0;

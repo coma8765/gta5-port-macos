@@ -25,6 +25,7 @@ struct Memory final : cpu::GuestMemory {
     static constexpr auto start = Heap::base - 64;
     std::vector<uint8_t> bytes = std::vector<uint8_t>(64 + Heap::capacity, 0xa5);
     bool writable = true;
+    size_t secondary_write{};
 
     cpu::CopyResult read(uint64_t addr, std::span<uint8_t> out) override {
         auto i = addr - start;
@@ -34,6 +35,12 @@ struct Memory final : cpu::GuestMemory {
     }
     cpu::CopyResult write(uint64_t addr, std::span<const uint8_t> in) override {
         if (!writable) return cpu::CopyResult::protected_access;
+        // Check a full secondary calloc without keeping another arena-sized copy.
+        if (addr == Heap::secondary_base && in.size() <= Heap::expanded_capacity) {
+            require(std::ranges::all_of(in, [](auto byte) { return byte == 0; }), "nonzero secondary calloc");
+            secondary_write = in.size();
+            return cpu::CopyResult::ok;
+        }
         auto i = addr - start;
         if (i > bytes.size() || in.size() > bytes.size() - i) return cpu::CopyResult::unmapped;
         std::copy(in.begin(), in.end(), bytes.data() + i);
@@ -128,4 +135,13 @@ int main() {
     Heap other;
     rejects("invalid_heap_free", [&] { Allocation{}.prepare(free_nid, other, memory, {.rdi = full}); });
     call(free_nid, full);
+
+    heap.enable_secondary_arena(Heap::expanded_capacity);
+    constexpr auto count = Heap::expanded_capacity / 8;
+    require(!call(calloc_nid, count + 1, 8) && !call(calloc_nid, (1ull << 61) + 1, 8) &&
+            !memory.secondary_write, "expanded calloc limit or multiplication overflow");
+    auto large = call(calloc_nid, count, 8);
+    require(large == Heap::secondary_base && heap.owns(large, Heap::expanded_capacity) &&
+            memory.secondary_write == Heap::expanded_capacity, "expanded calloc extent");
+    call(free_nid, large);
 }
