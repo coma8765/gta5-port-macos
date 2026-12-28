@@ -13,10 +13,20 @@
 #include <cmath>
 #import "GeneratedReport.h"
 
+// CI distributions keep the signed app and its writable worker tree together.
+static NSString *workerPath(NSString *configured) {
+#ifdef PS5_PACKAGED_UI
+    NSString *root = NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent;
+    return [[root stringByAppendingPathComponent:@"runner"] stringByAppendingPathComponent:configured.lastPathComponent];
+#else
+    return configured;
+#endif
+}
+
 static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     int rc;
 #ifdef LIVE_RUNNER
-    if (index >= 2) rc = generated_frame(DRAW_DIRECTORY, index == 2 ? 'A' : 'B', frame);
+    if (index >= 2) rc = generated_frame(workerPath(@DRAW_DIRECTORY).fileSystemRepresentation, index == 2 ? 'A' : 'B', frame);
     else
 #endif
     rc = synthetic_frame(index == 1, frame);
@@ -676,19 +686,19 @@ struct ReplaySession {
 
 - (void)run:(NSButton *)sender {
     if (_busy || (!_source && !(_runtimeProbe && sender == _launch))) return;
-    NSString *worker = @STATIC_RUNNER;
+    NSString *worker = workerPath(@STATIC_RUNNER);
     NSString *operation = sender.title;
     NSArray *args;
 #ifdef RUNTIME_FIXTURE
     if (_runtimeProbe) {
-        worker = @RUNTIME_FIXTURE;
+        worker = workerPath(@RUNTIME_FIXTURE);
         operation = @"Generated runtime probe";
         args = @[@"--generated"];
     } else
 #endif
 #ifdef LIVE_RUNNER
     if (sender == _launch || sender == _prepare) {
-        worker = @LIVE_RUNNER;
+        worker = workerPath(@LIVE_RUNNER);
         NSInteger index = _mode.indexOfSelectedItem;
         if (index < 0 || index >= (NSInteger)startupModes.size()) return;
         const auto& mode = startupModes[index];

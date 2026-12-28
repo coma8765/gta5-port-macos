@@ -13,15 +13,19 @@ concurrency:
   group: macos-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  checks:
+  build:
+    name: Build
     runs-on: macos-26
     timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
       FIXTURE_TOOLS: ${{ github.workspace }}/fixture-tools
@@ -75,7 +79,7 @@ jobs:
           curl -fsSL --retry 3 https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4 \
             -o build/deps/unicorn-2.1.4.tar.gz
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
+            -DPS5_PACKAGED_UI=ON -DPS5_SSH_BENCH=ON -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
@@ -83,6 +87,44 @@ jobs:
         run: |
           cmake --build build --parallel 4
           "$RUNNER_TEMP/ccache" --show-stats
+          mkdir -p build/tests/cpu
+          cp tests/cpu/serialized.py build/tests/cpu/
+      - name: Package CLI and GUI
+        run: |
+          python3 -B tools/package_macos.py build
+          # Keep the executable bits, symlinks and generated CTest metadata.
+          tar -cf checks.tar --exclude=CMakeFiles --exclude='*.a' --exclude=.cpu-qualification \
+            build fixture-tools
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checks
+          path: checks.tar
+          retention-days: 1
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: ps5-cli-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: ps5-gui-macos-arm64.zip
+
+  test:
+    name: Test
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: checks
+      - name: Restore signed executables and test fixtures
+        run: |
+          tar -xf checks.tar
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
       - name: Test benchmark analysis with synthetic inputs
         run: |
           python3 -B tools/test_cpu_bench.py
@@ -103,7 +145,25 @@ jobs:
           sort -u .github/macos-standard.txt execution.txt > selected.txt
           ctest --test-dir build --parallel 4 --tests-from-file "$PWD/selected.txt" \
             --no-tests=error --output-on-failure
-      - name: Verify FEX startup before GPU dispatch (synthetic guest)
+
+  benchmark:
+    name: Benchmark
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ps5-cli-macos-arm64.zip
+          skip-decompress: true
+      - name: Verify packaged FEX startup before GPU dispatch
         run: |
-          build/scoped_validation_fixture "$RUNNER_TEMP/graphics" 1 graphics
-          python3 -B tools/first_submission.py build/ps5_live "$RUNNER_TEMP/graphics" | tee -a "$GITHUB_STEP_SUMMARY"
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          ditto -x -k ps5-cli-macos-arm64.zip "$RUNNER_TEMP"
+          cli="$RUNNER_TEMP/ps5-cli"
+          "$cli/scoped_validation_fixture" "$RUNNER_TEMP/graphics" 1 graphics
+          echo '### Synthetic FEX startup (no game data)' >> "$GITHUB_STEP_SUMMARY"
+          python3 -B tools/first_submission.py "$cli/ps5_live" "$RUNNER_TEMP/graphics" | tee -a "$GITHUB_STEP_SUMMARY"
