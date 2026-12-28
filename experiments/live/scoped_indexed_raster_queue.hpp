@@ -1,11 +1,15 @@
 #pragma once
 
+#include "scoped_child_draw.hpp"
+#include "scoped_compute.hpp"
 #include "scoped_context.hpp"
+#include "scoped_graphics_plan.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
 #include "scoped_scissors.hpp"
 #include "gpu/buffer_view.hpp"
 #include "gpu/submission.hpp"
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string_view>
@@ -51,6 +55,107 @@ public:
         return cx;
     }
     const Bank& inherited(const gpu::SubmissionCapture&) const && = delete;
+
+    // Work::initial only. Use the same paused capture and empty journal as
+    // stage_scoped_graphics. Install the result only after that executor and
+    // journal.commit() succeed. The proof covers one taken call and any
+    // skipped calls. Ordinary indexed work has no such proof.
+    [[nodiscard]] IndexedRasterQueue pending_initial(const gpu::SubmissionCapture& capture,
+                                                     ScopedWriteSet& journal) const {
+        inherited(capture);
+        gpu::validate_submission(capture);
+        const auto words = std::span(capture.commands.words);
+        gpu::check_resource_range(capture.commands.address,words.size_bytes());
+        auto next = *this;
+        next.serial = capture.sequence;
+        size_t at = 0;
+        auto require = [&](bool ok) {
+            if (!ok) throw gpu::Error{"unsupported_indexed_raster_history",at};
+        };
+        require(!journal.size());
+        // Charge each use, even when the same captured table is read twice.
+        // Register each dependency for comparison at commit only once.
+        enum class Kind { predicate, child, table };
+        struct Input { Kind role; gpu::WordBuffer buffer; };
+        std::map<uint64_t,Input> inputs;
+        size_t remaining = gpu::max_submission_words;
+        auto read = [&](uint64_t address, size_t count, Kind kind, bool shader = false)
+                -> std::span<const uint32_t> {
+            require(address && !(address % 4) && count && count <= remaining);
+            remaining -= count;
+            gpu::check_resource_range(address,count*4);
+            const auto bytes = shader ? scoped_chain_table(capture,address,count*4)
+                                      : scoped_input(capture,address,count*4);
+            const auto [it,added] = inputs.try_emplace(address);
+            auto& [role,buffer] = it->second;
+            if (added) {
+                require(inputs.size() <= gpu::max_submission_resources);
+                role = kind;
+                buffer.address = address;
+                buffer.words.resize(count);
+                std::memcpy(buffer.words.data(),bytes.data(),bytes.size());
+            }
+            require(role == kind && buffer.words.size() == count);
+            return buffer.words;
+        };
+        auto table = [&](std::span<const uint32_t> p, bool shader) {
+            require(p.size() >= 5 && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff);
+            return read(p[1] | (uint64_t(p[2]) << 32),2*p[4],Kind::table,shader);
+        };
+        // Reconstruct the fresh graphics executor's input in issue order.
+        // A child may inherit a live pixel program or a topology.
+        ScopedChildState state;
+        bool taken = false;
+        try {
+            for (const auto& unit : plan_scoped_graphics(words,capture.commands.address)) {
+                at = unit.offset;
+                const auto p = words.subspan(at,unit.length);
+                if (unit.kind == ScopedGraphicsUnit::registers) {
+                    if ((p[0] & 0xffff) == 0x7600) {
+                        require(p[1] >= 0x240 && p[1] < 0x250 && p.size()-2 <= 0x250-p[1]);
+                        for (size_t j = 2; j < p.size(); ++j) state.shader[p[1]+j-2] = p[j];
+                        continue;
+                    }
+                    const auto pairs = table(p,p[0] == 0xc0036300);
+                    auto& bank = p[0] == 0xc0036300 ? state.shader : state.user_config;
+                    for (size_t j = 0; j < pairs.size(); j += 2) {
+                        const auto reg = pairs[j];
+                        require(reg < 0x400);
+                        if (p[0] != 0xc0039f00) bank[reg] = pairs[j+1];
+                        else if (auto it = next.cx.find(reg); it != next.cx.end()) it->second = pairs[j+1];
+                    }
+                } else if (unit.kind == ScopedGraphicsUnit::conditional) {
+                    const auto jump = scoped_predicated_jump(p);
+                    const auto predicate = read(jump.predicate,2,Kind::predicate);
+                    if (!predicate[0] && !predicate[1]) continue;
+                    require(!taken);
+                    taken = true;
+                    const auto body = read(jump.child,jump.count,Kind::child);
+                    validate_scoped_jump_child(body);
+                    require(body.front() == 0xc0031068);
+                    // Preflight proved packet boundaries. Pin indirect inputs
+                    // before expanding them, including repeated table uses.
+                    for (auto q = body; !q.empty();) {
+                        const auto h = q.front();
+                        if (h == 0xc0039f00 || h == 0xc0036300 || h == 0xc0036400)
+                            (void)table(q,false);
+                        q = q.subspan(h >> 30 == 2 || h == 0xffff1000 ? 1 : 2 + ((h >> 16) & 0x3fff));
+                    }
+                    // ApplyContextState 3 saves and clears CX only. The shared
+                    // validator confines every CX write to that scope, checks
+                    // each draw and requires a matching operation 2 on return.
+                    // SH, UC and instances survive the pop.
+                    state = scoped_noop_child(capture,jump,state);
+                }
+            }
+        } catch (const std::runtime_error&) {
+            throw gpu::Error{"unsupported_indexed_raster_history",at};
+        }
+        // Only install pins after the entire proof succeeds. Journal errors
+        // are terminal for this transaction, including a failed pin.
+        for (const auto& [address,input] : inputs) journal.protect_parent(input.buffer);
+        return next;
+    }
 
     // Derive the successor from the complete, immutable parent stream,
     // including restores after the last draw. Stage alongside the ordinary

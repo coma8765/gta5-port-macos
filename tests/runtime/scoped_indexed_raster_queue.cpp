@@ -1,6 +1,10 @@
 #include "scoped_indexed_raster_queue.hpp"
 #include "scoped_indexed_raster.hpp"
+#include "scoped_graphics.hpp"
 
+#include <array>
+#include <bit>
+#include <cstring>
 #include <iostream>
 
 using namespace ps5;
@@ -31,9 +35,181 @@ void table(gpu::SubmissionCapture& c, uint64_t address, std::vector<uint32_t> wo
     r.bytes.resize(words.size()*4);
     std::memcpy(r.bytes.data(),words.data(),r.bytes.size());
 }
+
+void initial_graphics() {
+    using W = uint32_t;
+    constexpr W base = 0x10000, page = 0x4000, slot = 0x100000, descriptor = base+0x200;
+    constexpr W sh = base+0x300, uc = base+0x340, before = base+0x380, after = base+0x390;
+    constexpr W predicate = base+0x400, skipped = base+0x410, child = base+0x500, other = base+0x600;
+    constexpr W cx = base+0x700, scalar = base+0x800, label = base+0x810, output = base+0x900;
+    constexpr W compute = base+0x1000, primitive = base+0x1200;
+    auto engine = cpu::unicorn();
+    auto store = [&](uint64_t address, auto value) {
+        engine->write(address,std::bit_cast<std::array<uint8_t,sizeof(value)>>(value));
+    };
+    auto load = [&](W address) {
+        std::array<uint8_t,8> bytes{};
+        engine->read(address,bytes);
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    engine->map(slot,page,6);
+    engine->protect_data(slot,page,6);
+    store(slot,uint64_t{base});
+    services::ScopedMap mappings;
+    auto all = [](uint64_t,uint64_t) { return true; };
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=4*page,.rdx=0x32,.rcx=0x10},all,all));
+
+    // Register both generated programs so the ordinary paused capture can
+    // resolve the broadcast and the guarded auto draw, even on a false branch.
+    services::ScopedShader shaders;
+    auto owned = [&](uint64_t at, size_t n, bool) { return mappings.gpu_readable(*engine,at,n); };
+    auto program = [&](W code, W type, auto words) {
+        const auto reg = services::Shader::program_registers[type];
+        std::array<W,28> header{0x34333231,0x18};
+        header[8] = 96-32;
+        header[16] = sizeof(header);
+        header[17] = sizeof(words);
+        header[22] = type << 16;
+        header[23] = 2;
+        header[24] = reg;
+        header[26] = reg+1;
+        store(code+256,header);
+        store(code,words);
+        check(!shaders.create(engine->memory(),slot+16,code+256,code,owned));
+    };
+    program(compute,0,std::array<W,9>{0xd7460000,0x04010c08,0xf4201a82,0xfa000000,0xbf8cc07f,
+                                      0x7e02026a,0xe0102000,0x80000100,0xbf810000});
+    program(primitive,2,std::array<W,1>{0xbf810000});
+    store(sh,std::array<W,12>{0x20c,compute>>8,0x20d,0,0x207,64,0x208,1,0x209,1,0x213,0x90});
+    store(uc,std::array<W,2>{0x242,4}); // Child draw inherits topology.
+    store(before,std::array<W,2>{0x205,0x246});
+    store(after,std::array<W,2>{0x203,0x10});
+    store(cx,std::array<W,26>{0,0x60,0x200,0x70,0x202,0xcc0000,0x10,3,0x2f8,0,
+                             0x12,100,0x13,200,0x14,100,0x15,200,0x1a,1,0x1b,2,0x1c,1,0x1d,2});
+    store(scalar,42u);
+    store(predicate,1ull<<32);
+    store(skipped,uint64_t{0});
+    store(other,std::array<W,3>{0xc0016900,0x205,0}); // Unscoped write must be skipped.
+    constexpr auto body = std::to_array<W>({
+        0xc0031068,3,0,0,0,0xc0001000,0,0xc0039f00,cx,0,0x80000000,13,
+        0xc0016900,0x205,0,0xc0027600,0xc8,primitive>>8,0,0xc0012d00,3,2,
+        0xc0011068,2,0,0xc0001000,0});
+    store(child,body);
+    auto capture = submission(1,{
+        0xc0036300,sh,0,0x80000000,6,0xc0087600,0x240,output,4<<16,64,0x14204,scalar,16<<16,1,0x4dfac,
+        0xc0031500,1,1,1,0x41,0xc0036400,uc,0,0x80000000,1,0xc0039f00,before,0,0x80000000,1,
+        0xc0022000,0x31100,predicate,0,0xc0023f01,child,0,0x0f200000|W(body.size()),0xc0022000,0x1100,0,0,
+        0xc0022000,0x31100,skipped,0,0xc0023f01,other,0,0x0f200003,0xc0022000,0x1100,0,0,
+        0xc0039f00,after,0,0x80000000,1,0xc0021018,7,2,0,0xc004105c,7,2,1,13,0,
+        0xc0064900,0x528,0x42000000,label,0,77,0,0});
+    const auto& words = capture.commands.words;
+    store(descriptor,std::array<uint64_t,2>{base,words.size()});
+    engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+    std::vector<ScopedDispatchState> dispatches;
+    capture_scoped_state(*engine,mappings,shaders,descriptor,capture,owned,&dispatches);
+    const auto units = plan_scoped_graphics(words,base);
+    const auto fresh = IndexedRasterQueue::initial();
+    const auto next = submission(2,{0xc0004600,0x407});
+    const auto initial = fresh.inherited(capture);
+    auto expected = initial;
+    expected[0x205] = 0x246;
+    expected[0x203] = 0x10;
+    auto exercise = [&](const auto& input, W stale) {
+        for (const auto& r : input.resources) engine->write(r.address,r.bytes);
+        store(label,UINT64_MAX);
+        store(output,UINT64_MAX);
+        auto queue = fresh;
+        ScopedWriteSet journal(*engine,mappings,input,descriptor);
+        auto pending = queue.pending_initial(input,journal);
+        check(!journal.size() && pending.inherited(next) == expected);
+        const auto frame = stage_scoped_graphics(input,units,dispatches,journal,[] { return uint64_t{}; });
+        check(frame.handle == 7 && frame.index == 2 && frame.sync.interrupt && journal.size() == 2);
+        check(queue.inherited(input) == initial && load(label) == UINT64_MAX && load(output) == UINT64_MAX);
+        if (stale) store(stale,0xdeadbeefu);
+        try {
+            journal.commit();
+            queue = std::move(pending);
+        } catch (const std::runtime_error& e) {
+            check(stale && std::string_view(e.what()) == "stale_scoped_commands");
+            check(queue.inherited(input) == initial && load(label) == UINT64_MAX && load(output) == UINT64_MAX);
+            return;
+        }
+        check(!stale && queue.inherited(next) == expected && load(label) == 77 && load(output) == 0x2a0000002aull);
+    };
+    reject("unsupported_indexed_raster_history",[&] { (void)fresh.pending(capture); });
+    for (W stale : {0u,child+4,predicate+4,skipped,sh,uc+4,cx+4,after+4}) exercise(capture,stale);
+    auto untaken = capture;
+    auto resource = [](auto& input,W at) -> auto& {
+        auto it = std::ranges::find(input.resources,at,&gpu::Resource::address);
+        check(it != input.resources.end());
+        return it->bytes;
+    };
+    resource(untaken,predicate).assign(8,0);
+    exercise(untaken,0);
+    exercise(untaken,predicate);
+
+    auto invalid = [&](auto change, int line = __builtin_LINE()) {
+        auto bad = capture;
+        change(bad);
+        const auto& root = bad.commands.words;
+        engine->write(base,{reinterpret_cast<const uint8_t*>(root.data()),root.size()*4});
+        for (const auto& r : bad.resources) engine->write(r.address,r.bytes);
+        ScopedWriteSet journal(*engine,mappings,bad,descriptor);
+        try { (void)fresh.pending_initial(bad,journal); }
+        catch (const gpu::Error&) {
+            check(!journal.size() && fresh.inherited(capture) == initial,line);
+            return;
+        }
+        check(false,line);
+    };
+    for (W missing : {child,predicate,cx,uc})
+        invalid([&](auto& bad) { std::erase_if(bad.resources,[&](const auto& r) { return r.address == missing; }); });
+    invalid([&](auto& bad) { resource(bad,child).resize(sizeof(body)+4); });
+    invalid([&](auto& bad) { resource(bad,child).resize(sizeof(body)-4); });
+    invalid([&](auto& bad) {
+        // Inherited PS prevents the no-op draw even inside a balanced scope.
+        const std::array<W,4> pixel{8,primitive>>8,9,0};
+        std::memcpy(resource(bad,sh).data(),pixel.data(),sizeof(pixel));
+    });
+    const auto branch = std::ranges::find(units,ScopedGraphicsUnit::conditional,&ScopedGraphicsUnit::kind);
+    check(branch != units.end() && branch->offset+24 <= words.size());
+    const auto first = branch->offset;
+    invalid([&](auto& bad) {
+        // A second taken call needs its own proof, even to the same valid IB.
+        auto& root = bad.commands.words;
+        std::copy_n(root.begin()+first,12,root.begin()+first+12);
+    });
+    invalid([&](auto& bad) {
+        // Bound expansion across the entire submission, including repeated
+        // references to the same small immutable table in one child.
+        std::vector<W> large(body.begin(),body.begin()+7);
+        for (size_t i = 0; i < 2200; ++i) large.insert(large.end(),body.begin()+7,body.begin()+12);
+        large.insert(large.end(),body.begin()+12,body.end());
+        bad.commands.words[first+5] = base+page;
+        bad.commands.words[first+7] = 0x0f200000 | W(large.size());
+        table(bad,base+page,std::move(large));
+    });
+    invalid([](auto& bad) { bad.queue_id = 2; });
+    invalid([](auto& bad) { bad.sequence = 2; });
+    auto replace = [&](size_t at, std::initializer_list<W> packet, int line = __builtin_LINE()) {
+        invalid([&](auto& bad) {
+            check(at+packet.size() <= body.size());
+            std::memcpy(resource(bad,child).data()+4*at,packet.begin(),4*packet.size());
+        },line);
+    };
+    replace(7,{0xc0031068,3,0,0,0}); // Nested push.
+    replace(1,{1}); // Save without clearing CX.
+    replace(15,{0xc0023f01,other,0,0x0f200003});
+    replace(21,{0x22}); // Unsupported draw initiator.
+    replace(22,{0xc0011000,0,0}); // No pop.
+    replace(23,{1});
+    replace(19,{0xc0011068,2,0,0xc0016900,0x205,0}); // CX after pop.
+    check(!engine->began_execution());
+}
 }
 
 int main() try {
+    initial_graphics();
     // Apply direct and indirect CX in issue order. SH and UC can name
     // identical offsets and even contain header-shaped data.
     auto setup = submission(1,{
