@@ -58,14 +58,20 @@ inline gpu::IndexedManifestHash inventory_digest(const IndexedLiveInventory& inv
 }
 
 inline auto compiler(const MixedIndexedRun& run, const IndexedCompilerTools& tools) {
-    return [hash=inventory_digest(run.inventory),stop=run.stop,tools](
-            const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) {
+    return [hash=inventory_digest(run.inventory),stop=run.stop,tools,total=run.offsets.size(),
+            batch=std::unique_ptr<IndexedWindowBatch>{},next=size_t{}](
+            const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) mutable {
         active(stop);
         const auto context=indexed_context_wire(w.ordinal,w.pass,hash);
-        if (request.ordinal!=w.ordinal || request.offset!=w.pass.draw ||
+        if (w.ordinal!=next || next>=total || request.ordinal!=w.ordinal || request.offset!=w.pass.draw ||
             !same_pass(w.pass,decode_indexed_context(w.capture,w.ordinal,context)))
             throw std::runtime_error("indexed_window_selection_mismatch");
-        return IndexedCompilerJob::compile_window(tools,w.capture,request,context,stop);
+        if (!(next%gpu::max_submission_resources))
+            batch=std::make_unique<IndexedWindowBatch>(tools,next,
+                    std::min(total-next,gpu::max_submission_resources),stop);
+        auto pair=batch->compile(w.capture,request,context);
+        ++next;
+        return pair;
     };
 }
 

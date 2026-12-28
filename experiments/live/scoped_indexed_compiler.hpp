@@ -2,6 +2,7 @@
 
 #include "../gpu/indexed_pair.hpp"
 #include <stop_token>
+#include <memory>
 
 namespace ps5::runtime::live_profile {
 // Absolute paths supplied by the trusted host configuration. No path or
@@ -15,6 +16,7 @@ struct IndexedCompilerTools {
 class IndexedCompilerJob {
     std::string directory;
     std::vector<gpu::IndexedManifestHash> manifests;
+    friend class IndexedWindowBatch;
     IndexedCompilerJob();
 public:
     IndexedCompilerJob(const IndexedCompilerTools&, const gpu::SubmissionCapture&,
@@ -27,5 +29,17 @@ public:
 
     std::filesystem::path root() const { return std::filesystem::path(directory) / "pack"; }
     const auto& pins() const { return manifests; }
+};
+
+// One private exporter per contiguous group. Only a single projection
+// and its result occupy the workspace at a time.
+class IndexedWindowBatch {
+    struct State;
+    std::unique_ptr<State> state;
+public:
+    IndexedWindowBatch(const IndexedCompilerTools&, size_t first, size_t count, std::stop_token);
+    ~IndexedWindowBatch();
+    gpu::IndexedPair compile(const gpu::SubmissionCapture&, const gpu::IndexedPairRequest&,
+                             std::span<const uint8_t> context);
 };
 }

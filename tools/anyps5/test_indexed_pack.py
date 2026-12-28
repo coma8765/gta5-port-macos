@@ -99,6 +99,78 @@ class IndexedPack(unittest.TestCase):
         self.assertEqual(list(out.iterdir()), [out/"pair256"])
         self.compile_pair(256, "independent", error="unsupported_scoped_indexed_submission")
 
+    def test_shared_window_translations(self):
+        if not translator or not validator:
+            self.skipTest("requires indexed export tools")
+        context = self.root / "context"
+        subprocess.run([fixture, "--write-window", self.frame, context], check=True)
+        original = context.read_bytes()
+        args = SimpleNamespace(capture=self.frame, sha256=exporter.sha(self.frame.read_bytes()),
+                               window=context, receipt_fd=3, first_draw=compiler,
+                               spirv_val=validator, translate_stage=translator)
+
+        def project(ordinal, name, cache):
+            wire = bytearray(original)
+            struct.pack_into("<II", wire, 4, ordinal, 35+5*ordinal)
+            context.write_bytes(wire)
+            args.window_sha256 = exporter.sha(wire)
+            args.output = self.root / name
+            receipt = exporter.pack(args, cache)
+            pair = args.output / f"pair{ordinal}"
+            self.assertEqual(receipt[36:68], bytes.fromhex(args.window_sha256))
+            self.assertEqual(receipt[68:76], wire[4:12])
+            self.assertEqual(receipt[76:].hex(), exporter.sha((pair/"manifest.json").read_bytes()))
+            return receipt
+
+        cache = exporter.WindowTranslations(args)
+        with patch.object(exporter, "run", wraps=exporter.run) as run, \
+                patch.object(exporter, "check_reflection", wraps=exporter.check_reflection) as reflection:
+            first = project(255, "first", cache)
+            second = project(256, "second", cache)
+            self.assertNotEqual(first[76:], second[76:])
+            self.assertEqual(reflection.call_count, 4)
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [validator, translator, validator, translator])
+        # Fresh, uncached export must produce exactly the same receipt.
+        self.assertEqual(second, project(256, "uncached", None))
+        # Exercise a changed descriptor without changing the selected range.
+        # The current capture must be checked even on both translation hits.
+        original_frame = self.frame.read_bytes()
+        at = original_frame.index(struct.pack("<4I", 0x7000, 16 << 16, 4, 0x5204))
+
+        def change_capacity(records):
+            data = bytearray(original_frame)
+            struct.pack_into("<I", data, at + 8, records)
+            struct.pack_into("<I", data, len(data)-4, zlib.crc32(data[:-4]))
+            self.frame.write_bytes(data)
+            args.sha256 = exporter.sha(data)
+
+        change_capacity(5)
+        with patch.object(exporter, "run", wraps=exporter.run) as run:
+            updated = project(256, "updated", cache)
+            self.assertNotEqual(updated[4:36], second[4:36])
+            self.assertNotEqual(updated[76:], second[76:])
+            run.assert_not_called()
+        self.assertEqual(updated, project(256, "updated-uncached", None))
+        change_capacity(1)
+        with self.assertRaises(subprocess.CalledProcessError):
+            project(256, "short", cache)
+        self.assertFalse(args.output.exists())
+        change_capacity(4)
+
+        # A different module or stage cannot hit. Exhaustion is a cache
+        # miss, never a reason to change the artifact or accept a short key.
+        key = next(iter(cache.stages))
+        self.assertNotIn((key[0], key[1]+b"x"), cache.stages)
+        args.spirv_val = "other-validator"
+        with self.assertRaisesRegex(ValueError, "indexed_window_tools_changed"):
+            project(256, "different-tools", cache)
+        args.spirv_val = validator
+        cache.remaining = 0
+        cache.stages.clear()
+        self.assertEqual(second, project(256, "full", cache))
+        self.assertFalse(cache.stages)
+
     def test_identity(self):
         self.assertEqual([d["packet_word_offset"] for d in self.draws], [35, 95])
         cold = self.compile_pair(0, "cold")

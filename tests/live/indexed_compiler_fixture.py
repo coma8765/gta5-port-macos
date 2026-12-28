@@ -19,6 +19,7 @@ parser.add_argument("--translate-stage", required=True)
 parser.add_argument("--receipt-fd", type=int, required=True)
 parser.add_argument("--window", type=Path)
 parser.add_argument("--window-sha256")
+parser.add_argument("--window-count", type=int, default=1)
 args = parser.parse_args()
 mode = args.first_draw.name
 capture = hashlib.sha256(args.capture.read_bytes())
@@ -30,28 +31,41 @@ reply = bytearray(header)
 # Exercise the actual live queue using generated shader pairs. The
 # fixture stages the generated files into the job-owned directory.
 if args.first_draw.is_dir():
-    shutil.copytree(args.first_draw, args.output)
-    selection = range(2)
-    if args.window:
-        context = args.window.read_bytes()
-        state = hashlib.sha256(context)
-        assert state.hexdigest() == args.window_sha256
-        magic, ordinal, offset = struct.unpack_from("<4sII", context)
-        assert magic == b"ICW1"
-        reply = bytearray(struct.pack("<4s32s32s", b"IPW1", capture.digest(), state.digest()))
-        selection = [ordinal]
-    for ordinal in selection:
-        pair = args.output / f"pair{ordinal}"
-        data = json.loads((pair / "vertex.json").read_bytes())
-        if data["capture_sha256"] != capture.hexdigest():
-            raise ValueError("wrong indexed input")
-        pin = hashlib.sha256((pair / "manifest.json").read_bytes()).digest()
-        reply += struct.pack("<II32s", ordinal, data["draw"]["packet_word_offset"], pin)
-    if Path(args.spirv_val).name == "stale":
-        reply[-1] ^= 1
-    if args.window and Path(args.spirv_val).name in ("projection", "inventory", "ordinal", "offset"):
-        reply[dict(projection=4, inventory=36, ordinal=68, offset=72)[Path(args.spirv_val).name]] ^= 1
-    os.write(args.receipt_fd, reply)
+    fault = Path(args.spirv_val).name
+    for i in range(args.window_count):
+        if i:
+            hashes = os.read(4, 64)
+            capture = hashlib.sha256(args.capture.read_bytes())
+            assert hashes[:32] == capture.digest()
+            args.window_sha256 = hashes[32:].hex()
+        shutil.copytree(args.first_draw, args.output)
+        selection = range(2)
+        if args.window:
+            context = args.window.read_bytes()
+            state = hashlib.sha256(context)
+            assert state.hexdigest() == args.window_sha256
+            magic, ordinal, offset = struct.unpack_from("<4sII", context)
+            assert magic == b"ICW1"
+            reply = bytearray(struct.pack("<4s32s32s", b"IPW1", capture.digest(), state.digest()))
+            selection = [ordinal]
+        for ordinal in selection:
+            pair = args.output / f"pair{ordinal}"
+            data = json.loads((pair / "vertex.json").read_bytes())
+            if data["capture_sha256"] != capture.hexdigest():
+                raise ValueError("wrong indexed input")
+            pin = hashlib.sha256((pair / "manifest.json").read_bytes()).digest()
+            reply += struct.pack("<II32s", ordinal, data["draw"]["packet_word_offset"], pin)
+        if Path(args.spirv_val).name == "stale":
+            reply[-1] ^= 1
+        if args.window and Path(args.spirv_val).name in ("projection", "inventory", "ordinal", "offset"):
+            reply[dict(projection=4, inventory=36, ordinal=68, offset=72)[Path(args.spirv_val).name]] ^= 1
+        if i and fault == "late-state":
+            reply[36] ^= 1
+        os.write(args.receipt_fd, reply)
+        if i and fault == "late-exit":
+            raise SystemExit(1)
+        if i and fault == "late-tail":
+            os.write(args.receipt_fd, b"x")
     raise SystemExit(0)
 
 forged = bytearray(header)

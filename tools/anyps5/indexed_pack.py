@@ -1,4 +1,4 @@
-"""Export independent non-mesh indexed pairs from a single private PS5S segment."""
+"""Export independent indexed pairs or a private stream of authenticated draw windows."""
 
 import argparse
 import json
@@ -84,7 +84,22 @@ def check_module(module, stage, identity, digest, spv):
                     "invalid_indexed_storage")
 
 
-def build_pair(args, snapshot, pair, identity, context=None):
+class WindowTranslations:
+    """Process-local only. The validator, translator, flags and revision are fixed for this job."""
+    def __init__(self, args):
+        require(run(args.translate_stage, "--revision") == CROSS_REVISION, "wrong_spirv_cross_revision")
+        self.tools = args.spirv_val, args.translate_stage
+        self.remaining = 4 * 1024 * 1024
+        self.stages = {}
+
+    def remember(self, key, source, abi):
+        size = len(key[1]) + len(source) + len(abi)
+        if key not in self.stages and size <= self.remaining:
+            self.stages[key] = (source, abi)
+            self.remaining -= size
+
+
+def build_pair(args, snapshot, pair, identity, context=None, translations=None):
     command = [args.first_draw, "--indexed-pair", snapshot, str(identity["ordinal"]), pair]
     if context is not None:
         command[1] = "--indexed-window"
@@ -104,18 +119,31 @@ def build_pair(args, snapshot, pair, identity, context=None):
     for stage in STAGES:
         spv = pair / (stage + ".spv")
         module = json.loads(artifact(spv.with_suffix(".json")))
-        check_module(module, stage, identity, args.sha256, artifact(spv))
+        binary = artifact(spv)
+        check_module(module, stage, identity, args.sha256, binary)
         if stage == "fragment":
             require(module["draw"] == vertex_draw, "indexed_pair_mismatch")
         metal, abi = spv.with_suffix(".metal"), spv.with_suffix(".abi.json")
-        run(args.spirv_val, "--target-env", "vulkan1.1", spv)
-        mode = "indexed-vertex" if stage == "vertex" else stage
-        run(args.translate_stage, spv, mode, metal, abi, "--inline-precise", "--scalar-regions")
-        require(sha(spv.read_bytes()) == module["spirv_sha256"], "indexed_spirv_changed")
-        msl = artifact(metal).decode()
-        reflection = stage_abi(json.loads(artifact(abi)), msl)
+        key = (stage, binary)
+        cached = translations.stages.get(key) if translations is not None else None
+        if cached is None:
+            run(args.spirv_val, "--target-env", "vulkan1.1", spv)
+            mode = "indexed-vertex" if stage == "vertex" else stage
+            run(args.translate_stage, spv, mode, metal, abi, "--inline-precise", "--scalar-regions")
+        else:
+            # Never copy metadata, bindings, draw identity or a manifest.
+            # New files are pinned and reflected against this draw below.
+            with metal.open("xb") as source, abi.open("xb") as interface:
+                source.write(cached[0])
+                interface.write(cached[1])
+        require(spv.read_bytes() == binary, "indexed_spirv_changed")
+        source, interface = artifact(metal), artifact(abi)
+        msl = source.decode()
+        reflection = stage_abi(json.loads(interface), msl)
         require(reflection["entry_point"] == stage + "_main", "invalid_indexed_entry")
         check_reflection(stage, reflection, module)
+        if translations is not None:
+            translations.remember(key, source, interface)
         if stage == "vertex":
             vertex_draw = module["draw"]
             vertex = reflection
@@ -133,7 +161,7 @@ def build_pair(args, snapshot, pair, identity, context=None):
     return bytes.fromhex(sha(encoded))
 
 
-def pack(args):
+def pack(args, translations=None):
     require(not os.path.lexists(args.output), "output_exists")
     with args.capture.open("rb") as stream:
         data = stream.read(4 * 1024 * 1024 + 1)
@@ -154,7 +182,11 @@ def pack(args):
     else:
         require(getattr(args, "window_sha256", None) is None, "missing_indexed_context")
         receipt = bytearray(struct.pack("<4s32sI", b"IPN1", bytes.fromhex(digest), len(draws)))
-    require(run(args.translate_stage, "--revision") == CROSS_REVISION, "wrong_spirv_cross_revision")
+    if translations is None:
+        require(run(args.translate_stage, "--revision") == CROSS_REVISION, "wrong_spirv_cross_revision")
+    else:
+        require(context is not None and translations.tools == (args.spirv_val, args.translate_stage),
+                "indexed_window_tools_changed")
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         snapshot = Path(tmp) / "frame.ps5s"
         snapshot.write_bytes(data)
@@ -166,7 +198,7 @@ def pack(args):
         result = Path(tmp) / "result"
         result.mkdir(mode=0o700)
         for draw in draws:
-            pin = build_pair(args, snapshot, result / f"pair{draw['ordinal']}", draw, context)
+            pin = build_pair(args, snapshot, result / f"pair{draw['ordinal']}", draw, context, translations)
             receipt.extend(struct.pack("<II32s", draw["ordinal"], draw["packet_word_offset"], pin))
         if context is not None:
             require(context.read_bytes() == wire, "indexed_context_changed")
@@ -176,6 +208,26 @@ def pack(args):
     return bytes(receipt)
 
 
+def stream_windows(args, pipe):
+    require(args.window is not None and stat.S_ISSOCK(os.fstat(4).st_mode), "invalid_window_channel")
+    os.set_inheritable(4, False)
+    translations = WindowTranslations(args)
+    with os.fdopen(4, "rb") as requests:
+        for i in range(args.window_count):
+            if i:
+                # Host has imported the preceding receipt and replaced the two inputs.
+                hashes = requests.read(64)
+                require(len(hashes) == 64, "truncated_window_request")
+                args.sha256, args.window_sha256 = hashes[:32].hex(), hashes[32:].hex()
+            receipt = pack(args, translations)
+            ordinal, offset = struct.unpack_from("<II", receipt, 68)
+            if i:
+                require(ordinal == previous + 1 and offset > last, "unordered_indexed_window")
+            previous, last = ordinal, offset
+            pipe.write(receipt)
+            pipe.flush()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
@@ -183,18 +235,24 @@ if __name__ == "__main__":
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--window", type=Path)
     parser.add_argument("--window-sha256")
+    parser.add_argument("--window-count", type=int, default=1)
     parser.add_argument("--receipt-fd", type=int, help="inherited compiler pipe for ordered manifest pins")
     for flag in ("--first-draw", "--spirv-val", "--translate-stage"):
         parser.add_argument(flag, required=True, type=Path)
     try:
         args = parser.parse_args()
+        require(1 <= args.window_count <= 256, "invalid_window_count")
         if args.receipt_fd is None:
+            require(args.window_count == 1, "missing_window_channel")
             pack(args)
         else:
             fd = args.receipt_fd
             require(fd >= 3 and stat.S_ISFIFO(os.fstat(fd).st_mode), "invalid_indexed_receipt_pipe")
             os.set_inheritable(fd, False)
             with os.fdopen(fd, "wb") as pipe:
-                pipe.write(pack(args))
+                if args.window_count == 1:
+                    pipe.write(pack(args))
+                else:
+                    stream_windows(args, pipe)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"indexed_pack: {error}\n")
