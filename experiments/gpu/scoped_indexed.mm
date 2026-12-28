@@ -52,10 +52,14 @@ void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw
     size_t remaining = 64u << 20;
     for (const auto& draw : draws) {
         validate_indexed_bindings(draw);
+        if (draw.variant == IndexedVariant::modulation) {
+            float alpha_adjust;
+            std::memcpy(&alpha_adjust, draw.controls.data() + 8, sizeof(alpha_adjust));
+            require(std::isfinite(alpha_adjust), "invalid_indexed_alpha");
+        }
         require(!draw.vertices.empty() && draw.vertices.size() % 40 == 0 &&
                 !draw.indices.empty() && draw.indices.size() % 3 == 0, "invalid_indexed_inputs");
         if (indexed_binding_layout(draw.variant).coverage) {
-            require(&draw != &draws.front(), "invalid_indexed_mask");
             float effect;
             std::memcpy(&effect, draw.controls.data() + 16, 4);
             require(effect == 0, "unsupported_indexed_effect");
@@ -73,18 +77,6 @@ void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw
         for (auto index : draw.indices)
             require(index < draw.vertices.size() / 40, "indexed_vertex_out_of_range");
     }
-
-    // UNORM readback can round translucent alpha to 255. Prove opacity
-    // before blending and use the transparent clear only to detect holes.
-    const auto& first = draws.front();
-    uint32_t control_z = 0;
-    if (first.variant != IndexedVariant::interpolated)
-        std::memcpy(&control_z, first.controls.data() + 8, sizeof(control_z));
-    require(first.rgba[3] == 255 && (control_z & 0x7fffffffu) == 0,
-            "nonopaque_indexed_first_draw");
-    if (first.clip_space) return;
-    for (auto index : first.indices)
-        require(first.vertices[size_t(index) * 40 + 35] == 255, "nonopaque_indexed_first_draw");
 }
 
 // Source-over modulation with a 2D affine transform and optional contrast
@@ -276,16 +268,14 @@ struct Pipeline : metal::ColorQueue {
 }
 
 std::unique_ptr<metal::OrderedRuns> prepare_indexed_runs(uint32_t width, uint32_t height,
-                                                        std::span<const ScopedIndexedDraw> draws) {
+                                                        std::span<const ScopedIndexedDraw> draws,
+                                                        metal::InitialColor8 initial) {
     validate(width, height, draws);
     @autoreleasepool {
         @try {
             static const Pipeline pipeline;
             return metal::prepare_color_runs(pipeline.queue, MTLPixelFormatBGRA8Unorm,
-                width, height, draws, std::cref(pipeline), [](std::span<const uint8_t> pixels) {
-                    for (size_t a = 3; a < pixels.size(); a += 4)
-                        require(pixels[a] == 255, "incomplete_indexed_coverage");
-                });
+                width, height, draws, std::cref(pipeline), initial);
         } @catch (NSException*) {
             throw std::runtime_error("indexed_metal_exception");
         }

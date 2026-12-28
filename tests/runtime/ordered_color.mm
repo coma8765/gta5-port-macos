@@ -86,7 +86,7 @@ void exercise(id<MTLDevice> device, bool stale) {
     auto work = [&](size_t offset) {
         hidden();
         if (offset == plan.offscreen_draw) {
-            auto runs = gpu::prepare_indexed_runs(128,128,draws);
+            auto runs = gpu::prepare_indexed_runs(128,128,draws,std::nullopt);
             runs->append(2);
             journal.stage_dense_image(source,runs->finish());
             order += 'D';
@@ -110,13 +110,14 @@ void exercise(id<MTLDevice> device, bool stale) {
         hidden();
         order += 'L';
         return uint64_t{77};
-    },work,[&] {
+    },work,[&](auto original) {
         hidden();
         journal.read_ordered_image(sampled,texture);
         draws[0].rgba = std::span(texture).first(4);
         draws[1].rgba = std::span(texture).last(4);
-        return gpu::prepare_indexed_runs(2,1,draws);
-    },[&] { hidden(); order += 'D'; });
+        order += 'D';
+        return prepare_indexed_display(journal,surface,original,base+4096,4096,draws);
+    });
     const std::vector<uint8_t> expected{0,255,0,255, 255,0,0,255};
     check(linear == expected && order == "DCDL");
     hidden();
@@ -141,6 +142,43 @@ void exercise(id<MTLDevice> device, bool stale) {
     check(actual == expected);
     engine->read(label,actual);
     check(std::ranges::equal(actual,bytes(uint64_t{77})));
+
+    // A new submission covers only the right half. CMASK chooses between
+    // the preceding tiled BGRA (including alpha) and a zero clear. Check
+    // a swizzled row and the padding outside the active rectangle.
+    const auto partial = gpu::rgba_tiles(display,8,3);
+    const auto pixel = gpu::guest_surface_offset(partial,2,2);
+    const auto touched = gpu::guest_surface_offset(partial,6,2);
+    const std::array<uint8_t,4> prior{99,42,27,63};
+    const ScopedIndexedPlan next{.handle=1,.draws={24}};
+    for (int mode : {0,1,2}) {
+        const bool load = mode != 0;
+        const bool changed = mode == 2;
+        std::vector<uint8_t> tiled(tile,0x91);
+        std::ranges::copy(prior,tiled.begin()+pixel);
+        engine->write(display,tiled);
+        engine->write(base+4096,std::vector<uint8_t>(4096,load ? 0xff : 0));
+        ScopedWriteSet update(*engine,mappings,capture,base+512);
+        const auto rows = stage_ordered_color(next,update,partial,[] { return uint64_t{}; },
+            [](size_t) { check(false); }, [&](auto original) {
+                return prepare_indexed_display(update,partial,original,base+4096,4096,
+                                               std::span(draws).last(1));
+            });
+        const auto untouched = load ? prior : std::array<uint8_t,4>{};
+        check(std::ranges::equal(std::span(rows).subspan((2*8+2)*4,4),untouched));
+        if (changed) engine->write(display+pixel,std::array<uint8_t,1>{0});
+        try { update.commit(); check(!changed); }
+        catch (const std::runtime_error& e) {
+            check(changed && std::string_view(e.what()) == "stale_scoped_write_target");
+        }
+        engine->read(display,tiled);
+        if (changed) check(!tiled[pixel] && tiled[touched] == 0x91);
+        else {
+            check(std::ranges::equal(std::span(tiled).subspan(pixel,4),untouched));
+            check(std::ranges::equal(std::span(tiled).subspan(touched,4),std::span(expected).last(4)));
+        }
+        check(tiled.back() == 0x91);
+    }
 }
 }
 

@@ -58,5 +58,6 @@ inline bool indexed_rgb_varies(std::span<const uint8_t> pixels) {
 
 // Construct after any ordered feedback has updated borrowed samples.
 std::unique_ptr<metal::OrderedRuns> prepare_indexed_runs(uint32_t width, uint32_t height,
-                                                        std::span<const ScopedIndexedDraw> draws);
+                                                        std::span<const ScopedIndexedDraw> draws,
+                                                        metal::InitialColor8 initial);
 }

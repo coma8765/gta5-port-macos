@@ -494,6 +494,31 @@ int main() try {
         fails("scoped_write_input_alias", [&] { stage_scoped_feedback_copy(alias, {image, dst}); });
         pristine();
     }
+    // CMASK is both an input to blending and a journal output. A stale
+    // byte must veto earlier labels, even if the final mask is uniform.
+    {
+        using Load = ScopedWriteSet::ColorLoad;
+        constexpr size_t n = 4096;
+        const std::vector<uint8_t> expanded(n,0xff), cleared(n);
+        engine->write(image, expanded);
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage(label, block.first(8));
+        check(journal.stage_color_mask(image,n) == Load::preserve);
+        engine->write(image+n-1, std::array<uint8_t,1>{0});
+        fails("stale_scoped_write_target", [&] { journal.commit(); });
+        ScopedWriteSet mixed(*engine, mappings, capture, descriptor);
+        fails("unsupported_scoped_color_mask", [&] { mixed.stage_color_mask(image,n); });
+        fails("closed_scoped_write_set", [&] { mixed.commit(); });
+
+        ScopedWriteSet ordered(*engine, mappings, capture, descriptor);
+        ordered.stage(image,cleared);
+        check(ordered.stage_color_mask(image,n) == Load::clear_zero);
+        ordered.commit();
+        std::vector<uint8_t> readback(n);
+        engine->read(image,readback);
+        check(readback == expanded);
+        engine->write(image,cleared);
+    }
     // Two adjacent draws, a timestamp, a draw, compute and a final draw.
     // A failed second run must leave no guest output and never retry.
     for (bool reject_run : {true, false}) {
@@ -520,8 +545,11 @@ int main() try {
             const auto result = stage_ordered_color(mixed, journal, surface,
                 [&] { trace += 'T'; return uint64_t{11}; },
                 [&](size_t at) { check(at == 32); trace += 'C'; },
-                [&] { trace += 'P'; return std::make_unique<Layers>(trace,reject_run); },
-                [&] { trace += 'M'; });
+                [&](auto original) {
+                    check(std::ranges::equal(original,block));
+                    trace += 'P';
+                    return std::make_unique<Layers>(trace,reject_run);
+                });
             check(result == std::vector<uint8_t>(8,0x27));
         };
         if (reject_run) {
@@ -529,7 +557,7 @@ int main() try {
             check(trace == "P2T1");
         } else {
             stage();
-            check(trace == "P2T1C1FM" && snapshot() == expected);
+            check(trace == "P2T1C1F" && snapshot() == expected);
             journal.commit();
             engine->write(base,expected);
         }
@@ -577,11 +605,10 @@ int main() try {
                 for (auto offset : offsets) execute(offset);
             });
         } else {
-            auto unavailable = []() -> std::unique_ptr<gpu::metal::OrderedRuns> {
+            auto unavailable = [](auto) -> std::unique_ptr<gpu::metal::OrderedRuns> {
                 throw std::runtime_error("unexpected_display_renderer");
             };
-            check(stage_ordered_color(ordered, journal, {}, clock, execute, unavailable,
-                                      [] { check(false); }).empty());
+            check(stage_ordered_color(ordered, journal, {}, clock, execute, unavailable).empty());
         }
         std::vector<size_t> wanted{ordered.offscreen_draw, ordered.offscreen_dispatch};
         wanted.insert(wanted.end(), ordered.draws.begin(), ordered.draws.end());
