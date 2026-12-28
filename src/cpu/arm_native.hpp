@@ -3,6 +3,7 @@
 #include <array>
 #include <span>
 #include <memory>
+#include <string>
 #include <unordered_map>
 
 namespace ps5::cpu::arm_native {
@@ -51,7 +52,23 @@ public:
         uint64_t frames{}, returns{}, hits{};
         uint64_t regions{}, region_blocks{}, region_charges{};
         uint64_t offset_probes{}, offset_refreshes{}, offset_misses{}, offset_reuses{}, offset_groups{};
+#ifdef PS5_ARM_DISPATCH_STATS
+        uint64_t local{}, tails{}, lookup_hits{}, lookup_misses{};
+#endif
     } links;
+#ifdef PS5_ARM_DISPATCH_STATS
+    const char* exit{};
+    struct DispatchTrace {
+        uint64_t outer{}, entries{}, retries{}, reference{};
+        std::string events;
+        void record(char event) {
+            // Never present a truncated frame as complete evidence.
+            constexpr size_t capacity = 1 << 22;
+            if (events.size() < capacity) events.push_back(event);
+            else events.front() = '?';
+        }
+    } dispatch;
+#endif
 #ifdef PS5_ARM_MEMORY_STATS
     FexMemory::NativeStats memory_stats;
     void report_memory(uint64_t frame);

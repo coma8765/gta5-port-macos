@@ -119,6 +119,54 @@ Run the same input with the option unset and with the desired scope. Compare cha
 
 Measure fallback independently. Subtract consecutive cumulative counts, using zero before frame one. Take native entries from the third number after `ARM_NATIVE` and fallback calls from the fourth number after `FEX_FRAME`. Divide fallback calls by the sum of both counts for each nonempty frame. Report the peak as well as the aggregate. A change to deadline handling can reduce native entries and raise the ratio even when fallback calls stay constant. This ratio does not measure time. Use separate counters-only launches for timings.
 
+### Verify internal transfers and checked calls
+
+The normal build has no dispatch trace. For a separate diagnostic build,
+add `--dispatch-stats` to the existing program generation command and
+`-DPS5_ARM_DISPATCH_STATS=ON` to CMake. Every program in a registry needs
+the instrumented header. Use the checked primary ARM path with
+`PS5_FEX_TIMING=1`. Keep this binary, its generated program and the event
+stream private. Use the ordinary header and a separate build without the
+option for timings.
+
+For a self-contained check, use `-DPS5_ARM_NATIVE_FIXTURE=ON` in place
+of a private header. Build `arm_native_test` and `native_graph_test` and run
+`ctest -R '^cpu\.(arm_native|native_graph|arm_runtime_criteria)$'`.
+The graph fixture checks a conditional loop, CALL and RET, an indirect
+jump and an overwritten live return word. It compares registers, flags,
+the complete data and stack image, retired work and the exit reason with
+a synthetic oracle. The adapter test compares with Unicorn and checks
+that a service after a fully generated run requires no checked fallback.
+
+Each detailed frame emits two records. `ARM_DISPATCH` contains the frame
+number followed by counts for that frame in this order.
+
+| Fields | Meaning |
+| --- | --- |
+| `local tails` | Guest transfers inside a generated path and linked transfers to other generated blocks. Entry and resume wrappers are excluded. |
+| `lookup_hits lookup_misses` | Target resolutions inside the native loop. A lookup can reach a stop or service guard. A miss alone does not imply fallback. |
+| `outer entries` | Checked adapter invocations and productive ARM entries. One adapter invocation can execute multiple entries. |
+| `checked retries empty` | All checked FEX calls, calls after a data or vector refill with no intervening work, and calls retiring zero instructions. The last two are overlapping subsets. |
+| `reference` | Reference-path fallbacks, including stream-store assists, corresponding to the fallback call count in `FEX_FRAME`. |
+
+`ARM_DISPATCH_TRACE` contains the frame number and one event string.
+`D` enters the adapter, `A` returns productive ARM work, and `U` selects
+reference fallback. `F` and `Z` are productive and empty checked calls.
+`R` and `E` identify the same outcomes on retries. A dash means no events.
+An overflow beyond 4 MiB in a frame invalidates the trace.
+
+```sh
+python3 -B tools/arm_runtime_criteria.py "$DETAIL" --first "$FIRST" --last "$LAST" --require-dispatch
+```
+
+The checker reconciles the event counts with the frame counters and
+the cumulative deltas from frame one, including startup. Only productive
+ARM entries and all checked FEX calls contribute to the denominator.
+A missing record, inconsistent trace or empty denominator leaves the
+result unverified. A frame with a FEX share of exactly 1% fails.
+Check frame identities, output digests, guest work and terminal state
+against checked execution separately.
+
 ### Observe ordinary service transitions
 
 Configure a separate native diagnostic build with `-DPS5_ARM_SERVICE_PROBE=ON`.

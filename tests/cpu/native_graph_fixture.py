@@ -173,9 +173,17 @@ PROGRAMS.append([(0, '85c9 741c 29d0 eb38'), (32, '31c0 eb1c'),
 
 
 def program():
-    image = bytearray([0xcc] * 8192)
+    # Three trips around CALL, RET and a conditional backedge. The callee
+    # can rewrite its live return word through RSI. The next slot stays
+    # outside the graph: linked JMP, indirect JMP R10, then a final store
+    # and JMP to the stop. The alternate RET path rejoins at DEC ECX.
+    loop = [(0, '48890f eb01'), (6, 'e815000000 ffc9 75f1 e9ec000000'),
+            (32, '4c8906 c3')]
+    linked = [(0, '41ffe2'), (16, '488907 eb1b'), (32, 'e9e6feffff'), (48, 'ffc0')]
+    programs = (*PROGRAMS, loop, linked)
+    image = bytearray([0xcc] * (4096 * ((len(programs)+15)//16)))
     rows = []
-    for j, fragments in enumerate(PROGRAMS):
+    for j, fragments in enumerate(programs):
         for offset, raw in fragments:
             code = bytes.fromhex(raw)
             start = 256*j + offset
@@ -183,10 +191,10 @@ def program():
             for i in arm.decoder.disasm(code, BASE+start):
                 rows.append(dict(pc=i.address, hex=code[i.address-BASE-start:].hex(), retired=100))
     blocks, spans, observed = arm.inventory(rows, len(rows))
-    if sum(len(data) for _, data in spans) != sum(len(bytes.fromhex(raw)) for p in PROGRAMS for _, raw in p):
+    if sum(len(data) for _, data in spans) != sum(len(bytes.fromhex(raw)) for p in programs for _, raw in p):
         raise ValueError('unlowered graph test instruction')
     graphs = []
-    for j in range(len(PROGRAMS)):
+    for j in range(len(programs)-1):
         start = BASE + 256*j
         pcs = [pc for pc in blocks if start <= pc < start+256]
         nodes = []
@@ -204,7 +212,7 @@ def program():
                 possible = edges[:1]
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
-        roots = (0, pcs.index(start+11)) if j in (0, 24) else (0,)
+        roots = (0, pcs.index(start+11)) if j in (0, 24, len(PROGRAMS)) else (0,)
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -233,8 +241,9 @@ def generate(folder):
         flow = 'flow' in name
         granted = name.endswith('granted')
         accounted = name.startswith('accounted')
+        diagnostic = name in ('ordinary', 'selected', 'accounted')
         header = f'native_graph_{name}.hpp'
-        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted,
+        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
                                     edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name))
         if ('frame_proof = proof +' in output) != ('frame' in name):
@@ -279,13 +288,16 @@ def generate(folder):
         elif marker in output or 'm.fixed_read<' in output:
             raise ValueError('offset optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
-        (folder / f'native_graph_{name}.cpp').write_text(
+        definitions = '#define PS5_ARM_DISPATCH_STATS 1\n' if diagnostic else ''
+        (folder / f'native_graph_{name}.cpp').write_text(definitions +
             '#define PS5_ARM_OFFSET_STATS 1\n'
             f'#define arm_native arm_graph_{name}\n#define RUN_GRAPH {name}\n'
             f'#define PS5_ARM_NATIVE_HEADER "{header}"\nstatic unsigned cancel_after;\n'
             + source + '\n#include "native_graph_state.hpp"\n')
     payload = ','.join(map(str, image))
-    (folder / 'native_graph_image.hpp').write_text('constexpr uint8_t image[] = {'+payload+'};\n')
+    (folder / 'native_graph_image.hpp').write_text(
+        f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
+        'constexpr uint8_t image[] = {'+payload+'};\n')
 
 
 if __name__ == '__main__':

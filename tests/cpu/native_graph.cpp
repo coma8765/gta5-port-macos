@@ -96,6 +96,99 @@ State seed(unsigned k, unsigned variant = 0) {
 }
 
 using Runner = Stats (*)(State&,Run);
+
+// Each runner calls Dispatcher::execute exactly once. Check the entire
+// state against an independent oracle, including untouched stack bytes.
+void dispatch_paths() {
+    auto verify = [](const State& initial, Run cfg, const State& expected, Path graph) {
+        for (Runner run : {selected, accounted, ordinary}) {
+            auto result = initial;
+            Path observed, path = graph;
+            cfg.path = &observed;
+            run(result,cfg);
+            if (run == ordinary) {
+                // The non-graph control links these same edges by tail call.
+                path.tails += path.local;
+                path.local = 0;
+            }
+            if (result != expected || observed != path) {
+                std::fprintf(stderr, "%s dispatch expected %s, observed %s, PC +%llu, "
+                             "retired %llu, blocks %llu, local %llu, tails %llu, hits %llu, misses %llu\n",
+                             run == ordinary ? "ordinary" : run == selected ? "graph" : "accounted",
+                             path.exit.data(),observed.exit.empty() ? "none" : observed.exit.data(),
+                             result.pc-initial.pc,result.retired,result.blocks,
+                             observed.local,observed.tails,observed.hits,observed.misses);
+                throw std::runtime_error("incorrect native dispatch state or transfers");
+            }
+            ++checks;
+        }
+    };
+    auto initial = seed(dispatch_slot);
+    const auto base = initial.pc, end = base+304;
+    initial.r[1] = 3;
+    initial.r[6] = data+4608;
+    initial.r[7] = data+320;
+    initial.r[10] = base+272;
+
+    // Seven instructions in four blocks per trip. The last branch
+    // links to JMP R10, then the store and a guarded destination.
+    auto done = initial;
+    done.pc = end;
+    done.r[1] = 0;
+    done.flags = 0x47; // DEC 1 preserves carry.
+    done.retired = 25;
+    done.blocks = 15;
+    put(done,sp-8,base+11);
+    put(done,done.r[6],done.r[8]);
+    put(done,done.r[7],done.r[0]);
+    // One lookup finds the indirect target, the other rechecks the stop.
+    verify(initial,{.stop=end},done,{"stop",12,2,2});
+    verify(initial,{.service=end},done,{"service",12,2,2});
+
+    // Each live return now needs one lookup and an extra linked jump
+    // to the DEC root. A stale shortcut would still finish the loop.
+    auto changed = initial;
+    changed.r[6] = sp-8;
+    changed.r[8] = base+288;
+    auto alternate = done;
+    put(alternate,initial.r[6],word(initial,initial.r[6]));
+    alternate.r[6] = changed.r[6];
+    alternate.r[8] = changed.r[8];
+    put(alternate,sp-8,changed.r[8]);
+    alternate.retired += 3;
+    alternate.blocks += 3;
+    verify(changed,{.stop=end},alternate,{"stop",9,5,5});
+
+    // Executable text with no generated entry. RET consumes the word
+    // and restores RSP before the lookup misses.
+    changed.r[8] = base+400;
+    auto unknown = changed;
+    put(unknown,sp-8,changed.r[8]);
+    put(unknown,changed.r[7],changed.r[1]);
+    unknown.pc = changed.r[8];
+    unknown.retired = 5;
+    unknown.blocks = 3;
+    verify(changed,{},unknown,{"unknown",2,0,0,1});
+
+    verify(initial,{.mutate=true},initial,{"generation"});
+    auto prefix = initial;
+    prefix.pc = base+32;
+    prefix.r[4] -= 8;
+    put(prefix,sp-8,base+11);
+    put(prefix,prefix.r[7],prefix.r[1]);
+    prefix.retired = 3;
+    prefix.blocks = 3; // Failed store was admitted but did not retire.
+    verify(initial,{.protect=true},prefix,{"refused",2});
+    auto cancelled = prefix;
+    cancelled.cancel = 1;
+    --cancelled.blocks;
+    verify(initial,{.cancel_at=2},cancelled,{"cancel",2,0,1});
+    put(prefix,prefix.r[6],prefix.r[8]);
+    prefix.pc = base+35;
+    ++prefix.retired;
+    verify(initial,{.budget=4},prefix,{"budget",2});
+}
+
 void compare(Runner run, const State& initial, Run cfg) {
     auto a = initial, b = initial;
     ordinary(a,cfg);
@@ -815,6 +908,7 @@ int main() try {
     frame_paths(accounted_frame_lazy_offset);
     frame_paths(accounted_frame_flow_offset);
     mixed_frame_flags();
+    dispatch_paths();
     accounting_paths();
     flag_paths();
     offset_paths();

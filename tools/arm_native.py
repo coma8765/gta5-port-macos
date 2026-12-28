@@ -199,7 +199,7 @@ def bind(seq, resume):
     return guards, operands
 
 
-def verified_ret(slot, options, refusal, remaining):
+def verified_ret(slot, options, refusal, remaining, dispatch_stats):
     """RET to a compiled continuation in this validated immutable epoch."""
     # Only inventory-produced block entries can be predicted. The ordinary
     # slot read is authoritative, including a pivot or a changed target.
@@ -207,13 +207,13 @@ def verified_ret(slot, options, refusal, remaining):
     if len(options) > 4:
         yield 'if (auto next = m.recall(regs[4], target)) {'
         yield f'  regs[4] += 8; m.commit(target, {remaining});'
-        yield '  [[clang::musttail]] return next(m);'
+        yield '  ' + native_region.tail('next', dispatch_stats)
         yield '}'
     else:
         for pc in sorted(options):
             yield f'if (target == {literal(pc)}) {{'
             yield f'  regs[4] += 8; m.commit(target, {remaining});'
-            yield f'  [[clang::musttail]] return b{pc}(m);'
+            yield '  ' + native_region.tail(f'b{pc}', dispatch_stats)
             yield '}'
     # Without an exact match, require the ordinary canonical address and
     # executable mapping before committing anything, including RSP.
@@ -222,11 +222,13 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
+def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=False, stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
+    if dispatch_stats:
+        yield '#define PS5_ARM_DISPATCH_PLAN 1'
     # Plan the exact public entries once. A single observed interior PC
     # enables every interior boundary for cold resumes after budget cuts.
     entrypoints, split_blocks = {}, set()
@@ -258,7 +260,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
 
     def go(target):
         if target in blocks:
-            return f'[[clang::musttail]] return b{target}(m);'
+            return native_region.tail(f'b{target}', dispatch_stats)
         return 'return;'
 
     shortcuts = continuations(blocks)
@@ -280,7 +282,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             j = bisect_right(starts, target) - 1
             if j < 0 or target - starts[j] >= len(spans[j][1]):
                 raise ValueError('unvalidated region entry')
-        yield from native_region.emit(path, blocks, bind, lower, fuse)
+        yield from native_region.emit(path, blocks, bind, lower, fuse, dispatch_stats=dispatch_stats)
     graphs = tuple(graphs)
     graph_roots = set()
     for graph in graphs:
@@ -292,7 +294,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets,
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, dispatch_stats=dispatch_stats,
+                                          stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
                                           flag_flow=flag_flow, frame_offsets=frame_offsets)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
@@ -337,7 +340,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
-        fast = native_frame.trace(seq, blocks, shortcuts)
+        fast = native_frame.trace(seq, blocks, shortcuts, dispatch_stats=dispatch_stats)
         if fast and split:
             yield '  if constexpr (!Resume) {'
         yield from fast
@@ -366,7 +369,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             options = shortcuts.get(i.address)
             if options:
                 slot = operands.get(j, 'regs[4]')
-                for line in verified_ret(slot, options, exit_at, f'budget - {j+1}'):
+                for line in verified_ret(slot, options, exit_at, f'budget - {j+1}', dispatch_stats):
                     yield '    '+line
                 yield '  }'
                 continue
@@ -405,6 +408,8 @@ def main():
     source.add_argument('--raw', type=Path)
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, default=1000)
+    cli.add_argument('--dispatch-stats', action='store_true',
+                     help='instrument internal guest transfers for PS5_ARM_DISPATCH_STATS')
     cli.add_argument('--warm-sites', type=Path,
                      help='optional full n0-sites.tsv for private fallback precompilation')
     cli.add_argument('--warm-fallback-only', action='store_true',
@@ -535,6 +540,7 @@ def main():
     os.umask(0o077)
     with args.output.open('x') as f:
         for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
+                         dispatch_stats=args.dispatch_stats,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):

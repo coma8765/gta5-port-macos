@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace graph_test {
+#include "native_graph_image.hpp"
 constexpr uint64_t code = 0x100000, data = 0x200000, sp = data+2048;
 struct State {
     uint64_t r[16]{}, lo[16][2]{}, hi[16][2]{};
@@ -15,6 +17,11 @@ struct State {
     std::array<uint8_t,8192> page{};
     bool operator==(const State&) const = default;
 };
+struct Path {
+    std::string_view exit;
+    uint64_t local{}, tails{}, hits{}, misses{};
+    bool operator==(const Path&) const = default;
+};
 struct Run {
     uint64_t budget{256}, stop{}, service{};
     unsigned cancel_at{};
@@ -22,6 +29,7 @@ struct Run {
     uint64_t fence{};
     unsigned extra_permissions{};
     uint64_t extra_value{};
+    Path* path{};
 };
 struct Stats {
     uint64_t regions, blocks, steps;
@@ -43,7 +51,6 @@ Stats accounted_frame_lazy_offset(State&, Run);
 Stats accounted_frame_flow_offset(State&, Run);
 
 #ifdef RUN_GRAPH
-#include "native_graph_image.hpp"
 Stats RUN_GRAPH(State& s, Run cfg) {
     using namespace ps5::cpu;
     static arm_native::Dispatcher dispatch;
@@ -57,7 +64,8 @@ Stats RUN_GRAPH(State& s, Run cfg) {
         auto* extra = memory.map(data+s.page.size(),4096,cfg.extra_permissions);
         std::memcpy(extra,&cfg.extra_value,8);
     }
-    if (cfg.mutate) { text[11] ^= 1; memory.bump_text_epoch(); }
+    const auto start = s.pc-code;
+    if (cfg.mutate) { text[start] ^= 1; memory.bump_text_epoch(); }
     if (cfg.protect) memory.protect(data+4096,4096,4);
     if (cfg.fence) {
         GpuWriteRange range{cfg.fence,1};
@@ -72,12 +80,16 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     s.retired = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,s.modified,s.flags,
                                  s.pc,cfg.budget,cfg.stop,cfg.service,s.cancel);
     s.blocks = dispatch.blocks - before;
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (cfg.path) *cfg.path = {dispatch.exit,dispatch.links.local,dispatch.links.tails,
+                               dispatch.links.lookup_hits,dispatch.links.lookup_misses};
+#endif
     std::memcpy(s.page.data(),host,s.page.size());
     if (cfg.fence) memory.release_gpu_pages();
     // This synthetic backing was never published to a second engine.
     if (cfg.extra_permissions) memory.discard_unpublished(data+s.page.size(),4096);
     if (cfg.protect) memory.protect(data+4096,4096,6);
-    if (cfg.mutate) { text[11] ^= 1; memory.bump_text_epoch(); }
+    if (cfg.mutate) { text[start] ^= 1; memory.bump_text_epoch(); }
     if (std::memcmp(text,image,sizeof(image))) throw std::runtime_error("text modified");
     return {dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges,
             dispatch.links.offset_probes,dispatch.links.offset_misses,dispatch.links.offset_reuses,

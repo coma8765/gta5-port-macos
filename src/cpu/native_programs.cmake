@@ -7,7 +7,9 @@ function(ps5_native_registry output)
         if(NOT IS_ABSOLUTE "${header}" OR "${header}" MATCHES "[\"\r\n]")
             message(FATAL_ERROR "Expected an absolute native program header path")
         endif()
-        string(APPEND body "namespace program_${index} {\n#include \"${header}\"\n"
+        string(APPEND body "namespace program_${index} {\n#undef PS5_ARM_DISPATCH_PLAN\n#include \"${header}\"\n"
+            "#if defined(PS5_ARM_DISPATCH_STATS) && !defined(PS5_ARM_DISPATCH_PLAN)\n"
+            "#error \"Generate each ARM program with --dispatch-stats\"\n#endif\n"
             "static constexpr Program program{spans, entries,\n"
             "#ifdef PS5_ARM_WARM_SITES\n warm_sites\n#undef PS5_ARM_WARM_SITES\n#endif\n};\n}\n")
         string(APPEND records "    program_${index}::program,\n")
