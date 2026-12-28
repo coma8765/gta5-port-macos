@@ -240,9 +240,44 @@ int main() try {
           plan.sync.waits == 1 && plan.sync.dma == 1 && plan.sync.interrupt);
     auto reject = [&](const auto& bad) {
         try { (void)plan_scoped_indexed(bad); }
-        catch (const std::runtime_error&) { return; }
+        catch (const gpu::Error&) { return; }
         throw std::runtime_error("indexed_plan_accepted_invalid_stream");
     };
+    auto diagnostic = [&](const auto& input, bool preflight, size_t offset, std::string_view reason,
+                          std::string_view stage = "packet") {
+        try {
+            if (preflight) (void)scoped_feedback_offsets(input);
+            else (void)plan_scoped_indexed(input);
+        } catch (const gpu::Error& e) {
+            check(e.reason == reason && e.offset == offset && e.stage && e.stage == stage);
+            if (offset < input.commands.words.size()) check(e.operation == input.commands.words[offset]);
+            else check(offset == input.commands.words.size() && !e.operation);
+            return e;
+        }
+        throw std::runtime_error("missing_indexed_diagnostic");
+    };
+    constexpr auto unsupported = "unsupported_scoped_indexed_submission";
+    for (bool preflight : {true, false}) {
+        auto bad = capture;
+        bad.commands.words[offsets.front()] = 0xc0031500;
+        diagnostic(bad, preflight, offsets.front(), unsupported);
+        bad = capture;
+        bad.commands.words[offsets.front()-9] = 0;
+        diagnostic(bad, preflight, offsets.front()-10, "invalid_instances");
+        bad = capture;
+        bad.commands.words[offsets.back()+2] = UINT32_MAX;
+        const auto extent = diagnostic(bad, preflight, offsets.back(), "invalid_index_extent");
+        check(extent.address == 0x800000 && extent.bytes == 48);
+        bad = capture;
+        bad.commands.words[call+9] = 0;
+        diagnostic(bad, preflight, call, "invalid_scoped_jump");
+        bad = capture;
+        bad.commands.words[nop+33] = 2;
+        diagnostic(bad, preflight, nop+25, unsupported);
+        bad = capture;
+        bad.commands.words.resize(w.size()-8);
+        diagnostic(bad, preflight, bad.commands.words.size(), unsupported);
+    }
     check(plan.dispatches.empty());
     {
         // Set type before the remaining state. The second draw reuses all
@@ -338,6 +373,13 @@ int main() try {
             reject(bad);
         }
         auto bad = mixed;
+        bad.commands.words[flush+1] = 0;
+        for (bool preflight : {true, false}) diagnostic(bad, preflight, flush, unsupported);
+        bad = mixed;
+        bad.commands.words[flush+9] = 0;
+        for (bool preflight : {true, false})
+            diagnostic(bad, preflight, flush+2, "unsupported_scoped_submission");
+        bad = mixed;
         bad.commands.words[16] = 0xc0039f00; // missing first SH table
         reject(bad);
 
@@ -357,7 +399,9 @@ int main() try {
         reject(bad);
         bad = restored;
         bad.commands.words.resize(flush + 14);
-        reject(bad);
+        for (bool preflight : {true, false}) diagnostic(bad, preflight, flush+7, unsupported);
+        bad.commands.words.resize(flush + 7);
+        for (bool preflight : {true, false}) diagnostic(bad, preflight, flush+7, unsupported);
         bad = restored;
         bad.commands.words.insert(bad.commands.words.begin()+flush+5,
                                   {0xc0039f00, 0x920000, 0, 0x80000000, 2});
@@ -412,7 +456,8 @@ int main() try {
         auto raw = mixed;
         raw.resources.clear();
         check(scoped_feedback_offsets(raw) == std::pair<size_t,size_t>{47,dispatch});
-        reject(raw);
+        const auto missing = diagnostic(raw, false, 32, "missing_range", "resource");
+        check(missing.address == 0x900000 && missing.bytes == 8);
         check(checked.offscreen_draw == 47 && checked.offscreen_dispatch == dispatch &&
               checked.dispatches.empty() && checked.draws.size() == 2 &&
               checked.draws.front() == offsets.front() + prefix.size() &&
@@ -464,7 +509,9 @@ int main() try {
         check(scoped_feedback_offsets(indirect).first == 47);
         check(plan_scoped_indexed(indirect).offscreen_draw == 47);
         indirect.resources.back().bytes[4] = 1;
-        reject(indirect);
+        check(scoped_feedback_offsets(indirect).first == 47);
+        const auto fault = diagnostic(indirect, false, 47, "invalid_index_extent");
+        check(fault.address == 0x800002 && fault.bytes == 36);
         auto reordered = mixed;
         auto& stream = reordered.commands.words;
         std::rotate(stream.begin() + 37, stream.begin() + 42, stream.begin() + 47);
