@@ -1,7 +1,7 @@
 #pragma once
 #include "scoped_indexed_shader.hpp"
 #include "ordered_color.hpp"
-#include "scoped_ordered_indexed.hpp"
+#include "scoped_indexed_live.hpp"
 #include "scoped_indexed_work.hpp"
 #include "scoped_feedback.hpp"
 #include "scoped_graphics.hpp"
@@ -17,7 +17,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
         QueueCompletion& completions, IndexedDispatchAudit* audit,
-        const IndexedMetalProvider& provider = {}) {
+        IndexedLiveQueue& indexed_queue) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -58,6 +58,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     pass.dispatch = plan.offscreen_dispatch;
     std::vector<IndexedPassBindings> passes;
     const bool independent = !plan.handle && !plan.draws.empty();
+    auto next_raster = indexed_queue.pending(capture,independent);
     const auto draws = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
         &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr,
         independent ? &passes : nullptr);
@@ -115,7 +116,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     std::vector<uint8_t> linear;
     if (independent) {
         // No implicit compiler, cache lookup or fallback when unbound.
-        stage_ordered_indexed(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes, provider.draw());
+        indexed_queue.stage(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes);
     } else {
         linear = stage_ordered_color(plan, journal, surface, clock_ticks, execute, [&](auto original) {
             return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
@@ -127,6 +128,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     video.complete_graphics(completions, plan, ticks, [&] {
         journal.commit();
         registers = pending;
+        indexed_queue.publish(std::move(next_raster));
     });
     if (plan.handle && audit) ++audit->shared_flips;
     if (plan.handle && varied) *varied = gpu::indexed_rgb_varies(linear);

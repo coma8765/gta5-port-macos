@@ -252,6 +252,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Counter counter;
     services::Heap heap;
     std::stop_source file_stop;
+    IndexedLiveQueue indexed_queue(indexed_live_tools(),bool(options.load),file_stop.get_token());
     services::GuestFiles files(tree, file_stop.get_token());
     ServiceRegistry registry{random, counter, system, intent, heap, startup.targets, &files};
     // Scaled RDTSC and kernel counter imports share one session origin.
@@ -863,7 +864,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                         capture, descriptor, clock_ticks, owned, flip_ticks,
                         options.varied ? &varied_flip : nullptr, vm, completions,
-                        menu.enabled() ? &progress.indexed_audit : nullptr);
+                        menu.enabled() ? &progress.indexed_audit : nullptr, indexed_queue);
                     result = completed.sync;
                     if (completed.handle) {
                         ++progress.indexed_flips;
@@ -886,6 +887,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     break;
                 }
                 }
+                // A chain can replace the parent capture. Automatic replay
+                // reduces its own stream and does not prove terminal CX.
+                if (!compute && work != Work::indexed)
+                    indexed_queue.retired_other(capture,work != Work::chain && work != Work::automatic);
                 if (result.blank_flip) {
                     const auto ticks = counter.read();
                     video.retire_blank(ticks);
@@ -1035,6 +1040,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (parked) throw std::runtime_error("scoped_rewind_pending");
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
                 suspended_serial = progress.serials[0];
+                indexed_queue.suspend(suspended_serial);
             } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
                                             ? scoped_driver_progression_index(b, pc)
                                             : services::progression_index(b, pc);

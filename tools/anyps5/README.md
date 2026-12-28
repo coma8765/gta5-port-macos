@@ -426,3 +426,21 @@ buffers and array images remain unsupported. Keep all artifacts private.
 Configure this directory with `INDEXED_TRANSLATE_STAGE` and `INDEXED_SPIRV_VAL`
 set to the corresponding executable paths to include end-to-end Metal pack
 validation in `ctest -R indexed.compile`. The test generates its own inputs.
+
+### Live independent indexed draws
+
+Configure the trusted host tools before starting the scoped live runner.
+Use absolute executable paths in `PS5_INDEXED_FIRST_DRAW`,
+`PS5_INDEXED_SPIRV_VAL` and `PS5_INDEXED_TRANSLATE_STAGE`. The build selects
+Python and the repository copy of `indexed_pack.py`. Leave all three variables
+unset to keep the compiler disabled. A partial configuration cannot compile
+a draw. The compiler receives private capture data, so use local tools from
+the verified build only.
+
+Only independent indexed draws start a compiler job. The graphics queue
+checks the exact preceding serial and the parent stream before starting the
+job. The importer checks each manifest against the digest returned on the
+private pipe. The temporary pack is removed after synchronous staging.
+A missing context after checkpoint restore, unresolved child or unsupported
+queue history blocks this route until a successful graphics suspend. A
+compiler, import or Metal error aborts publication without a renderer retry.

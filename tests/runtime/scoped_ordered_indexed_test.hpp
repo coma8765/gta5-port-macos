@@ -123,6 +123,79 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         check(raster.inherited(next).at(0x95) == (mode=="commit" ? 0x800040u : 0x40004000u));
         pristine();
     }
+    // The live caller owns history across submissions. Exercise its real
+    // compiler pipe, manifest validation, ordered staging and publication.
+    IndexedCompilerTools tools{INDEXED_TEST_PYTHON,INDEXED_TEST_EXPORTER,pack.root,
+                               "/fixture/valid","/fixture/translate"};
+    auto second = input;
+    ++second.sequence;
+    auto blocked = [&](const IndexedLiveQueue& queue, const auto& capture) {
+        try {
+            (void)queue.pending(capture,true);
+            throw std::runtime_error("accepted_unknown_live_raster");
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason)=="unverified_indexed_raster_queue");
+        }
+    };
+    IndexedLiveQueue resumed(tools,true,{});
+    blocked(resumed,input);
+    resumed.suspend(1);
+    (void)resumed.pending(second,true);
+    auto compute = input;
+    compute.queue_id = 2;
+    resumed.retired_other(compute,true);
+    (void)resumed.pending(second,true);
+    resumed.retired_other(second,false);
+    auto third = second;
+    ++third.sequence;
+    blocked(resumed,third);
+    auto child = input;
+    child.commands.words = {0xc0022000,0x31100,0x20000,0,0xc0023f01,0x30000,0,0x0f200003,
+                            0xc0022000,0x1100,0,0};
+    child.resources = {{0x20000,{1,0,0,0,0,0,0,0}}};
+    IndexedLiveQueue conditional(tools,false,{});
+    conditional.retired_other(child,true);
+    blocked(conditional,second);
+
+    for (std::string_view mode : {"unbound","stale","rollback","commit"}) {
+        tools.spirv_val = mode=="stale" ? "/fixture/stale" : "/fixture/valid";
+        IndexedLiveQueue queue(mode=="unbound" ? std::nullopt : std::optional{tools},false,{});
+        auto successor = queue.pending(input,true);
+        ScopedIndexedWork work;
+        work.launches.push_back({state,{}});
+        InterruptedCommit interrupted(engine);
+        auto& host = mode=="rollback" ? static_cast<cpu::Engine&>(interrupted) : engine;
+        ScopedWriteSet journal(host,mappings,input,descriptor);
+        try {
+            queue.stage(host,mappings,input,descriptor,plan,journal,[]{return 0ull;},work,bindings);
+            pristine();
+            journal.commit();
+            queue.publish(std::move(successor));
+            check(mode=="commit" && work.next==1 && read(label,8).front()==31);
+            auto pixels = read(image,tile);
+            for (size_t i=0; i<tile; i+=4) {
+                const bool green = i%linear.row_bytes < linear.row_bytes/2;
+                check(!pixels[i] && pixels[i+1]==(green?255:0) && pixels[i+2]==(green?0:255) && pixels[i+3]==255);
+            }
+            blocked(queue,input);
+            (void)queue.pending(second,true);
+            for (auto r : {packed.color,packed.keys,linear.color,gpu::BufferRange{label,8}})
+                engine.write(r.address,std::vector<uint8_t>(r.bytes));
+            engine.write(input.commands.address,commands);
+        } catch (const gpu::Error& e) {
+            if (mode=="unbound") check(std::string_view(e.reason)=="unsupported_indexed_offscreen_draw" && !work.next);
+            else if (mode=="stale") check(std::string_view(e.reason)=="indexed_pair_manifest_mismatch" && work.next==1);
+            else throw;
+        } catch (const std::runtime_error& e) {
+            if (mode!="rollback" || std::string_view(e.what())!="scoped_write_failed" || interrupted.calls()!=6)
+                throw;
+        }
+        if (mode!="commit" && mode!="unbound") {
+            (void)queue.pending(input,true);
+            blocked(queue,second);
+        }
+        pristine();
+    }
     enum class Fault { missing, binding, alias, shape, short_plane, no_acquire, kernel, rollback, none };
     for (auto fault : {Fault::missing,Fault::binding,Fault::alias,Fault::shape,Fault::short_plane,
                        Fault::no_acquire,Fault::kernel,Fault::rollback,Fault::none}) {
