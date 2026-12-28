@@ -1,5 +1,7 @@
 #pragma once
 
+#include "scoped_split_attachment_test.hpp"
+
 namespace {
 // The test provider consumes the first draw's expanded DCC color and the
 // intervening compute clear. All shader inputs are generated here.
@@ -24,6 +26,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         check(read(input.commands.address,commands.size()) == commands);
     };
 
+    split_attachment_test(input,descriptor,plan,bindings,state);
     GeneratedPairs pack;
     for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","source","write","atomic"}) {
         pack.write(input,bindings,fault);

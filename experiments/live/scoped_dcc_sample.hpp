@@ -23,11 +23,7 @@ public:
             samples.size() >= gpu::max_submission_resources)
             throw gpu::Error{"dcc_sample_budget",0,color.address,color.bytes,"resource"};
         remaining -= color.bytes + keys.bytes;
-        std::vector<uint8_t> metadata(keys.bytes), pixels(color.bytes);
-        journal.read_ordered_image(keys.address,metadata);
-        journal.read_ordered_image(color.address,pixels);
-        gpu::materialize_dcc_sample(layout,pixels,metadata);
-        return samples.emplace_back(std::move(pixels));
+        return samples.emplace_back(journal.read_dcc_sample(layout));
     }
 };
 }

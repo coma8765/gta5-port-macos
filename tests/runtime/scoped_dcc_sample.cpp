@@ -101,6 +101,124 @@ void binding_tests(cpu::Engine& engine, services::ScopedMap& mappings, gpu::Subm
           result.tiles[0] == 0xff && result.tiles.back() == 0x3f);
 }
 
+void split_samples(cpu::Engine& engine, services::ScopedMap& mappings,
+                   const gpu::SubmissionCapture& capture, uint64_t slot) {
+    constexpr uint64_t base = services::ScopedVm::base;
+    constexpr size_t page = services::ScopedVm::page, tile = 65536, size = 4u << 20, arena = 16u << 20;
+    constexpr uint64_t meta = base+size+4096, label = base+arena-tile;
+    auto put = [&](uint64_t at) { engine.write(slot,std::bit_cast<std::array<uint8_t,8>>(at)); };
+    auto reserve = [&](services::ScopedVm& vm, uint64_t at, size_t bytes) {
+        put(at);
+        check(!vm.reserve(engine.memory(),slot,bytes,0x10,page));
+    };
+    services::ScopedVm vm;
+    reserve(vm,base,arena);
+    auto map = [&](uint64_t at, size_t bytes, unsigned prot = 0x32) {
+        put(at);
+        check(!mappings.map(engine,{.rdi=slot,.rsi=bytes,.rdx=prot,.rcx=0x10,.r8=at-base+arena},
+                            [&](auto a,auto n) { return vm.contains(a,n); },[](auto,auto) { return true; }));
+    };
+    auto descriptor = [&](uint64_t at, uint64_t metadata) {
+        auto d = image;
+        d[0] = uint32_t(at>>8);
+        d[6] |= uint32_t(metadata>>8)<<24;
+        d[7] = uint32_t(metadata>>16);
+        return d;
+    };
+    auto journal = [&](const services::ScopedVm* owner) {
+        return ScopedWriteSet(engine,mappings,capture,capture.commands.address+512,owner);
+    };
+    auto denied = [&](const auto& d, const services::ScopedVm* owner) {
+        auto j = journal(owner);
+        reject("invalid_scoped_image_input",[&] { ScopedDccSamples{}.load(d,j); });
+        reject("closed_scoped_write_set",[&] { j.commit(); });
+    };
+
+    // Register backing out of address order. A reservation cannot fill
+    // the missing second tile or the final 4 KiB of the key plane.
+    map(label,tile);
+    map(base+2*tile,size-2*tile);
+    map(base,tile);
+    map(base+size,page);
+    map(base+size+page,page);
+    const auto d = descriptor(base,meta);
+    denied(d,&vm);
+    map(base+tile,tile,0x30); // Synchronized GPU-only interior, no guest CPU grant.
+    denied(descriptor(base,meta+page),&vm);
+    denied(d,nullptr);
+    for (auto cut : {base+tile,base+size,base+size+page}) {
+        services::ScopedVm separate;
+        reserve(separate,base,cut-base);
+        reserve(separate,cut,base+arena-cut);
+        denied(d,&separate);
+    }
+    for (auto cut : {page,tile}) {
+        const auto at = base+(cut==page ? 6u : 10u)*1024*1024;
+        map(at,cut);
+        map(at+cut,size-cut,cut==page ? 0x32 : 2);
+        denied(descriptor(at,meta),&vm); // Sub-tile boundary or CPU-only tail.
+    }
+    std::vector<uint8_t> raw(size);
+    for (size_t i=0; i<size; i+=256) raw[i] = uint8_t(1+i/tile);
+    engine.write(base,raw);
+    engine.write(meta,std::vector<uint8_t>(page,0x10));
+    // At half width the keys need just 8 KiB. Exercise each kind of
+    // split alone, with the sibling plane contained in one mapping.
+    for (bool split_color : {true,false}) {
+        const size_t off = split_color ? 0 : 2*tile;
+        auto half = descriptor(base+off,split_color ? meta : meta+8192);
+        half[2] &= ~0x80u;
+        denied(half,nullptr);
+        auto j = journal(&vm);
+        ScopedDccSamples samples;
+        const auto pixels = samples.load(half,j);
+        check(pixels.size()==size/2 && pixels.front()==raw[off] && pixels[pixels.size()-4]==raw[off+size/2-256]);
+        j.commit();
+    }
+    const std::array<uint8_t,4> mark{1,2,3,4};
+    for (auto at : {base+tile,meta+page-4}) {
+        auto j = journal(&vm);
+        j.stage(at,mark);
+        reject("partial_scoped_image_dependency",[&] { ScopedDccSamples{}.load(d,j); });
+        reject("closed_scoped_write_set",[&] { j.commit(); });
+    }
+    {
+        reject("invalid_scoped_image_input",[&] { journal(&vm).read_ordered_image(base,raw); });
+        auto j = journal(&vm);
+        ScopedDccSamples samples;
+        const auto pixels = samples.load(d,j);
+        for (size_t i=0; i<size; i+=256)
+            check(pixels[i]==raw[i] && pixels[i+252]==raw[i] && !pixels[i+255]);
+        j.commit();
+        std::array<uint8_t,4> denied_cpu{};
+        check(engine.memory().read(base+tile,denied_cpu)==cpu::CopyResult::protected_access);
+    }
+    for (auto end : {base+size,meta+page}) {
+        auto j = journal(&vm);
+        ScopedDccSamples{}.load(d,j);
+        reject("scoped_write_input_alias",[&] { j.stage(end-4,mark); });
+
+        auto stale = journal(&vm);
+        stale.stage(label,mark);
+        ScopedDccSamples{}.load(d,stale);
+        std::array<uint8_t,4> before{}, after{};
+        engine.read(end-4,before);
+        engine.write(end-4,mark);
+        reject("stale_scoped_image_input",[&] { stale.commit(); });
+        engine.read(label,after);
+        check(after == std::array<uint8_t,4>{});
+        engine.write(end-4,before);
+    }
+    auto remapped = journal(&vm);
+    ScopedDccSamples{}.load(d,remapped);
+    map(label-tile,tile);
+    reject("stale_scoped_mapping",[&] { remapped.commit(); });
+    auto revoked = journal(&vm);
+    ScopedDccSamples{}.load(d,revoked);
+    check(!vm.munmap(base,arena));
+    reject("stale_scoped_dcc_reservation",[&] { revoked.commit(); });
+}
+
 void layout_tests() {
     const auto l = scoped_dcc_sample_layout(image);
     check(l.width == 1024 && l.height == 1024 && l.color.address == color &&
@@ -188,7 +306,9 @@ int main() try {
     reject("partial_scoped_image_dependency",[&] { other.load(image,c); });
     auto outside = image;
     outside[7] += 2;
-    reject("invalid_scoped_image_input",[&] { other.load(outside,c); });
+    ScopedWriteSet beyond(*engine,mappings,capture,base+512);
+    reject("invalid_scoped_image_input",[&] { other.load(outside,beyond); });
+    split_samples(*engine,mappings,capture,slot);
     return 0;
 } catch (const std::runtime_error& e) {
     std::cerr << e.what() << '\n';

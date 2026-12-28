@@ -22,8 +22,9 @@ void check(bool ok) {
 class InterruptedCommit final : public cpu::Engine {
     struct Memory final : cpu::GuestMemory {
         cpu::GuestMemory& guest;
-        unsigned calls{};
-        explicit Memory(cpu::GuestMemory& guest) : guest(guest) {}
+        unsigned calls{}, fail_at;
+        uint64_t failed_address{};
+        Memory(cpu::GuestMemory& guest, unsigned fail_at) : guest(guest), fail_at(fail_at) {}
         cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
             return guest.read(address,bytes);
         }
@@ -33,7 +34,8 @@ class InterruptedCommit final : public cpu::Engine {
             return std::ranges::equal(live,expected);
         }
         cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
-            if (++calls != 3) return guest.write(address,bytes);
+            if (++calls != fail_at) return guest.write(address,bytes);
+            failed_address = address;
             check(guest.write(address,bytes.first(bytes.size()/2)) == cpu::CopyResult::ok);
             return cpu::CopyResult::protected_access;
         }
@@ -41,9 +43,10 @@ class InterruptedCommit final : public cpu::Engine {
     cpu::Engine& engine;
     uint64_t device;
 public:
-    explicit InterruptedCommit(cpu::Engine& engine, uint64_t device=0)
-        : proxy(engine.memory()), engine(engine), device(device) {}
+    explicit InterruptedCommit(cpu::Engine& engine, uint64_t device=0, unsigned fail_at=3)
+        : proxy(engine.memory(),fail_at), engine(engine), device(device) {}
     unsigned calls() const { return proxy.calls; }
+    uint64_t failed_address() const { return proxy.failed_address; }
     cpu::GuestMemory& memory() override { return proxy; }
     bool gpu_readable(uint64_t at, uint64_t n) const override { return engine.gpu_readable(at,n); }
     bool gpu_writable(uint64_t at, uint64_t n) const override { return engine.gpu_writable(at,n); }
