@@ -1552,7 +1552,7 @@ int main() try {
     std::memcpy(expected.data() + (label - base), values.data(), sizeof(values));
     expected[scratch - base] = 1;
     check(snapshot() == expected && !engine->began_execution());
-    {
+    for (bool mixed : {false,true}) {
         // Command-only live input. Distinct UC lists put the last index
         // type and the jump predicate outside the diagnostic projection.
         constexpr uint32_t lists = base + 0x200000, indices = lists + 0x2000;
@@ -1562,11 +1562,25 @@ int main() try {
         root.resources.clear();
         root.commands.address = base + 0x100000;
         auto& v = root.commands.words;
-        v = {0xc0021018,4,1,0, 0xc0002f00,2, 0xc0012600,indices,0, 0xc0001300,12};
+        v.clear();
+        if (!mixed) v.insert(v.end(), {0xc0021018,4,1,0});
+        v.insert(v.end(), {0xc0002f00,2, 0xc0012600,indices,0, 0xc0001300,12});
+        size_t first_missing = SIZE_MAX, wait = 0;
         for (uint32_t j = 0; j < count; ++j) {
+            if (j == gpu::max_submission_resources) first_missing = v.size()+3;
             engine->write(lists+8*j, std::bit_cast<std::array<uint8_t,8>>(std::array{0x243u,0x400u}));
             v.insert(v.end(), {0xc0017600,0x8c,j, 0xc0036400,lists+8*j,0,0x80000000,1,
                                0xc0033500,6,0,6,0});
+        }
+        if (mixed) {
+            v.insert(v.end(), {0xc0039f00,indices+64,0,0x80000000,1,
+                0xc0064900,0x528,0x60000000,label,0,0,0,0});
+            wait = v.size();
+            v.insert(v.end(), {0xc0021018,4,1,0, 0xc0064900,0x528,0x60000000,label+8,0,0,0,0,
+                0xc0004600,0x407, 0xc0004600,0x410, 0xc0004600,0x2e, 0xc0004600,0x2c});
+            const auto start = v.size();
+            v.insert(v.end(), w.begin()+nop, w.begin()+nop+47);
+            for (auto j : {14,20,28,31}) v[start+j] = root.commands.address + 4*(start+1);
         }
         const auto suffix = v.size();
         for (uint32_t first : {0u,6u})
@@ -1589,10 +1603,11 @@ int main() try {
         check(projection.resources.size() == gpu::max_submission_resources &&
               gpu::find_resource_range(last,8,inventory.memory()).size() == 8 &&
               std::ranges::none_of(projection.resources,[&](const auto& r) { return r.address >= last; }));
-        diagnostic(projection,false,11+13*gpu::max_submission_resources+3,"missing_range","resource");
+        diagnostic(projection,false,first_missing,"missing_range","resource");
         const auto ordered = plan_scoped_indexed(inventory);
-        check(ordered.pre_wait_count == 0 && ordered.draws.size() == count+2 &&
-              ordered.render_wait == 0 && ordered.draws[count] == suffix+3 &&
+        check(ordered.pre_wait_count == (mixed ? count : 0) && ordered.draws.size() == count+2 &&
+              ordered.render_wait == wait && ordered.sync.waits == unsigned(mixed) &&
+              ordered.draws[count] == suffix+3 &&
               ordered.draws.back() == suffix+11 && ordered.sync.interrupt &&
               gpu::encode_submission(projection) == encoded);
         auto refused = [&](size_t offset) {
