@@ -235,7 +235,8 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
 def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
          stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(), arm_runtime=False):
+         flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
+         arm_runtime=False, image_range=None):
     if state_transfer and (offsets is None or regions):
         raise ValueError('state transfer requires graph offsets without regions')
     if data_offsets and offsets is None:
@@ -244,7 +245,13 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         raise ValueError('frame offsets require graph offsets')
     # Keep the capability in the preamble, before variable-length warm data.
     if arm_runtime:
+        if image_range is None:
+            raise ValueError('missing native image range')
+        base, size = image_range
+        if not 0 < base < LIMIT or not 0 < size <= LIMIT - base:
+            raise ValueError('invalid native image range')
         yield '#define PS5_ARM_OWNER_GRAPHS 2'
+        yield f'#define PS5_ARM_IMAGE_RANGE {literal(base)}, {size}ULL'
     if dispatch_stats:
         yield '#define PS5_ARM_DISPATCH_PLAN 1'
     # Plan the exact public entries once. A single observed interior PC
@@ -467,7 +474,7 @@ def main():
     cli.add_argument('--include-startup', action='store_true',
                      help='append verified N0 shapes after the selected gameplay rows')
     cli.add_argument('--startup-text', nargs=2, metavar=('BASE', 'FILE'),
-                     help='decode bounded conditional fallthroughs and direct call continuations from raw RX text')
+                     help='supply raw RX text for bounded continuations and limit combined code to this image')
     cli.add_argument('--page-bridges', action='store_true',
                      help='compile verified straight-line gaps across RX pages for admitted native owners')
     cli.add_argument('--output', type=Path, required=True)
@@ -552,6 +559,18 @@ def main():
         if args.startup_text:
             text = native_warm.StartupText(*args.startup_text)
         warm = native_warm.hints(args.warm_sites, rows, startup=startup, text=text)
+    if args.arm_runtime:
+        # Validate the entire N0 inventory above, including unselected rows.
+        # Session-generated services can differ between launchers. They are
+        # checked exits, never part of this file-backed image or its hints.
+        def owned(row):
+            return text.match(row['pc'], bytes.fromhex(row['hex']))
+
+        ranked = sorted(rows, key=lambda r: -r['retired'])[:args.blocks]
+        rows = list(filter(owned, ranked))
+        startup = list(filter(owned, startup))
+        warm = [pc for pc in warm if text.base <= pc < text.base + len(text.data)]
+        print('outside image in ranked cut', len(ranked) - len(rows))
     # A sparse gameplay cut can be entirely unsupported while valid
     # startup code still exists. Only the preliminary pass may be empty.
     blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup))
@@ -595,6 +614,8 @@ def main():
         checked = sorted(spans + bridge_spans) if bridges else spans
         if any(a + len(data) > b for (a, data), (b, _) in zip(checked, checked[1:])):
             raise ValueError('overlapping startup span')
+        if args.arm_runtime and not all(text.match(pc, data) for pc, data in checked):
+            raise ValueError('native span outside startup text')
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
@@ -628,7 +649,8 @@ def main():
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
                          data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
-                         bridges=bridges, arm_runtime=args.arm_runtime):
+                         bridges=bridges, arm_runtime=args.arm_runtime,
+                         image_range=(text.base, len(text.data)) if text else None):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

@@ -359,6 +359,27 @@ class Startup(unittest.TestCase):
         self.assertNotIn('control_graph', ordinary)
         self.assertNotIn('m.try_service(', ordinary)
 
+    def test_combined_image_ownership(self):
+        raw, trace = self.root / 'text', self.root / 'trace'
+        raw.write_bytes(bytes.fromhex('90c3'))
+        trace.write_bytes(b''.join(pc.to_bytes(8, 'little') for pc in (128, 4096, 8192)))
+        args = [*self.extended, '--startup-text', 4096, raw, '--graph-trace', trace]
+        # Reduced and startup-only foreign rows cannot create code or hints.
+        # The sole image row can also come exclusively from startup.
+        sites = [(128, 1, 'c3'), (4096, 2, '90c3'), (8192, 1, '90')]
+        for reduced in ((0,), (0, 1)):
+            self.evidence(sites, reduced)
+            header = self.cli(*args, '--warm-fallback-only')
+            self.assertEqual(entries(header), {4096})
+            self.assertEqual(spans(header), {4096: raw.read_bytes()})
+            self.assertNotIn('PS5_ARM_WARM_SITES', header)
+        # No replacement from below the ranked cut. An intersecting
+        # publication must match in full, even below that cut.
+        self.cli(*args, '--blocks', 1, error=True)
+        for pc, data in ((4095, '9090'), (4097, 'c390'), (4096, '91')):
+            self.evidence([*sites, (pc, 1, data)], (0, 1, 3))
+            self.cli(*args, '--blocks', 2, error=True)
+
     def test_page_bridge_isolated_from_ordinary_entries(self):
         raw = self.root / 'text'
         # The profile contains two fully decoded prefixes. Each declared

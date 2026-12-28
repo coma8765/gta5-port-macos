@@ -612,7 +612,8 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
                         --generate "${owner_header}" "${owner_image}"
                 DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py
-                    tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_owner.py VERBATIM)
+                    tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tools/native_graph.py
+                    tools/native_warm.py tests/cpu/native_owner.py VERBATIM)
             add_executable(native_owner_test tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
                 "${owner_header}" "${owner_image}")
             target_compile_definitions(native_owner_test PRIVATE PS5_ARM_NATIVE_HEADER="${owner_header}")

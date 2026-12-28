@@ -482,6 +482,9 @@ struct Program {
     std::span<const Span> bridge_text{};
     std::span<const Entry> bridges{};
     enum class Data { off, standalone, owner } data{};
+    uint64_t image_base{}, image_size{};
+
+    bool matches(std::span<const Span>, FexMemory&) const;
 };
 #include PS5_ARM_NATIVE_HEADER
 #if defined(PS5_ARM_OWNER_GRAPHS) && PS5_ARM_OWNER_GRAPHS != 2
@@ -503,7 +506,10 @@ static constexpr Program programs[] = {{spans, entries,
     {}, {},
 #endif
 #ifdef PS5_ARM_OWNER_GRAPHS
-    Program::Data::owner
+#ifndef PS5_ARM_IMAGE_RANGE
+#error "Regenerate the combined ARM program with tools/arm_native.py for image ownership"
+#endif
+    Program::Data::owner, PS5_ARM_IMAGE_RANGE
 #elif defined(PS5_ARM_DATA_OFFSETS)
     Program::Data::standalone
 #endif
@@ -687,8 +693,12 @@ std::span<const uint64_t> Dispatcher::warm_sites() const {
     return selected ? selected->hints : std::span<const uint64_t>{};
 }
 
-static bool matches(std::span<const Span> text, FexMemory& memory) {
-    for (auto [pc, code] : text) {
+bool Program::matches(std::span<const Span> required, FexMemory& memory) const {
+    for (auto [pc, code] : required) {
+        if (data == Data::owner) {
+            const auto offset = pc - image_base;
+            if (pc < image_base || offset >= image_size || code.size() > image_size - offset) return false;
+        }
         if (code.empty()) return false;
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
@@ -708,7 +718,11 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
         ++validations;
         const Program* match = nullptr;
         for (const auto& program : programs) {
-            if (!matches(program.text, memory)) continue;
+            // A combined image must still occupy one immutable mapping.
+            // Matching fragments in unrelated allocations are insufficient.
+            if (program.data == Program::Data::owner &&
+                !memory.immutable(program.image_base, program.image_size)) continue;
+            if (!program.matches(program.text, memory)) continue;
             if (match) {
                 match = nullptr; // Never resolve overlapping identities by list order.
                 break;
@@ -731,7 +745,7 @@ bool Dispatcher::admit(FexMemory& memory) {
     // A changed registry selection needs its own bounded startup. Only
     // the originally admitted image may resume after a mapping change.
     if (!validate_generation(memory) || (admitted && selected != admitted) ||
-        !matches(selected->bridge_text, memory)) return false;
+        !selected->matches(selected->bridge_text, memory)) return false;
     admitted = selected;
     owner_generation = generation;
     return true;
