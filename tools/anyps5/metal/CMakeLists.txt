@@ -45,6 +45,8 @@ if(APPLE)
     find_program(SPIRV_AS spirv-as)
     if(SPIRV_AS)
       get_filename_component(spirv_bin "${SPIRV_AS}" DIRECTORY)
+      add_test(NAME metal.vertex_ballot COMMAND Python3::Interpreter -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_vertex_ballot.py" $<TARGET_FILE:translate_stage> "${SPIRV_AS}")
       if(EXISTS "${spirv_bin}/spirv-val" AND EXISTS "${spirv_bin}/spirv-dis")
         add_test(NAME metal.physical COMMAND Python3::Interpreter
           "${CMAKE_CURRENT_SOURCE_DIR}/test_physical.py" $<TARGET_FILE:execute_draw> "${spirv_bin}")

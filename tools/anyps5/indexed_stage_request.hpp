@@ -193,7 +193,12 @@ inline void with_requests(const SubmissionCapture& capture, const IndexedPassBin
                           vertex,memory,vs.mode,{},{}};
     const GuestContext pc{pixel.wave32 ? 32u : 64u,0,ps.users,std::nullopt,pixel,
                           std::nullopt,memory,ps.mode,{},{}};
-    consume(RecompileRequest{linked[0].binary,vc,Target(),{0,0,0,124},vg,false},
+    // Keep both ballot words for wave64 until the vertex translator can
+    // prove a lane-independent result. This is an intermediate SPIR-V
+    // width, not a claim about the device's native SIMD group size.
+    auto vertex_target = Target();
+    vertex_target.subgroupSize = vc.waveSize;
+    consume(RecompileRequest{linked[0].binary,vc,vertex_target,{0,0,0,124},vg,false},
             RecompileRequest{linked[1].binary,pc,Target(true),{0,0,0,128},pg,false}, range);
 }
 }
