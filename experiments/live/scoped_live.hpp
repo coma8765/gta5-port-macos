@@ -17,7 +17,7 @@ struct Checkpoints {
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{}, until_submission{};
     uint64_t observe{}, expected_prefix{};
-    bool extended_mappings{}, validate_runtime{}, large_mappings{};
+    bool prepare_only{}, extended_mappings{}, validate_runtime{}, large_mappings{};
     MenuProbe menu;
     CpuRequest request{CpuRequest::automatic};
 

@@ -223,8 +223,11 @@ struct ReplaySession {
         _smokeCapture = [NSURL fileURLWithPath:args[flag + 1]];
     }
     if ([args containsObject:@"--smoke-launch"]) {
-        if (args.count != 3 || ![args[1] isEqual:@"--smoke-launch"] || !_mode.numberOfItems ||
-            ![_launch.toolTip isEqual:@"--execute-launch"]) exit(2);
+        if (args.count != 3 || ![args[1] isEqual:@"--smoke-launch"]) exit(2);
+        // This private diagnostic asserts the staged worker's boundary report.
+        [_mode selectItemWithTitle:@"Staged launch diagnostic"];
+        [self modeChanged:nil];
+        if (![_launch.toolTip isEqual:@"--execute-launch"]) exit(2);
         _smokeImage = [NSURL fileURLWithPath:args[2]];
     }
 #ifdef RUNTIME_FIXTURE
@@ -437,8 +440,8 @@ struct ReplaySession {
     _inspect.enabled = _check.enabled = !busy && _source;
     _draw.enabled = _sample.enabled = !busy && _viewport.device;
 #ifdef LIVE_RUNNER
-    _prepare.enabled = _launch.enabled = _mode.enabled = !busy && _source &&
-        !_source.hasDirectoryPath;
+    _prepare.enabled = _launch.enabled = !busy && _source;
+    _mode.enabled = _launch.enabled && !_source.hasDirectoryPath;
 #else
     _prepare.enabled = _launch.enabled = _mode.enabled = NO;
 #endif
@@ -551,6 +554,12 @@ struct ReplaySession {
 
 - (void)selectSource:(NSURL *)url {
     _source = url;
+#ifdef LIVE_RUNNER
+    if (url.hasDirectoryPath) {
+        [_mode selectItemAtIndex:0];
+        [self modeChanged:nil];
+    }
+#endif
     _path.stringValue = url.lastPathComponent;
     _path.toolTip = url.path;
     [self run:_inspect];
@@ -703,7 +712,7 @@ struct ReplaySession {
         if (index < 0 || index >= (NSInteger)startupModes.size()) return;
         const auto& mode = startupModes[index];
         operation = [NSString stringWithFormat:@"%@ · %@", sender.title, @(mode.title)];
-        args = @[_source.path, @(sender == _prepare ? mode.prepare : mode.launch)];
+        args = mode.arguments(_source.path, sender == _prepare);
     } else
 #endif
     {

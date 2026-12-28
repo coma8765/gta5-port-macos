@@ -1,15 +1,24 @@
 #pragma once
+#import <Foundation/Foundation.h>
 #include <array>
 
 struct StartupMode {
     const char *title;
     const char *prepare;
     const char *launch;
+    bool session_window{};
+
+    NSArray<NSString *> *arguments(NSString *path, bool preparing) const {
+        if (preparing) return @[path, @(prepare)];
+        if (session_window) return @[@"--window", path, @(launch)];
+        return @[path, @(launch)];
+    }
 };
 
 // Default to automatic progression. Keep the diagnostic stops opt-in.
 inline constexpr std::array startupModes{
-    StartupMode{"Automatic", "--prepare-launch", "--execute-launch"},
+    StartupMode{"Automatic", "--prepare-session", "--auto", true},
+    StartupMode{"Staged launch diagnostic", "--prepare-launch", "--execute-launch"},
     StartupMode{"5C · First import", "--prepare", "--execute"},
     StartupMode{"5D · Return from _init_env", "--prepare", "--execute-init-env"},
     StartupMode{"5D · Register atexit · Before DT_INIT", "--prepare-atexit", "--execute-atexit"},

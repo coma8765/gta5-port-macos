@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
-        NSArray *prepare = @[@"--prepare-launch", @"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service", @"--prepare-pad-init", @"--prepare-initial-user", @"--prepare-pad-open", @"--prepare-pad-info", @"--prepare-copy", @"--prepare-sysmodule", @"--prepare-ngs2-query", @"--prepare-allocate", @"--prepare-ngs2-create", @"--prepare-sampler", @"--prepare-submixer", @"--prepare-voices",
+        NSArray *prepare = @[@"--prepare-session", @"--prepare-launch", @"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service", @"--prepare-pad-init", @"--prepare-initial-user", @"--prepare-pad-open", @"--prepare-pad-info", @"--prepare-copy", @"--prepare-sysmodule", @"--prepare-ngs2-query", @"--prepare-allocate", @"--prepare-ngs2-create", @"--prepare-sampler", @"--prepare-submixer", @"--prepare-voices",
                             @"--prepare-outputs", @"--prepare-threads", @"--prepare-records", @"--prepare-dialogs",
                             @"--prepare-missing", @"--prepare-registration", @"--prepare-graphics", @"--prepare-agc",
                             @"--prepare-defaults",
@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
                             @"--prepare-image-inflate",
                             @"--prepare-image-pixels",
                             @"--prepare-texture-upload"];
-        NSArray *launch = @[@"--execute-launch", @"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
+        NSArray *launch = @[@"--auto", @"--execute-launch", @"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
                             @"--execute-outputs", @"--execute-threads", @"--execute-records", @"--execute-dialogs",
                             @"--execute-missing", @"--execute-registration", @"--execute-graphics", @"--execute-agc",
                             @"--execute-defaults",
@@ -426,9 +426,20 @@ int main(int argc, char **argv) {
         for (const auto& mode : startupModes) {
             if ([startupDescription(@(mode.launch)) isEqual:@"Run to the selected startup boundary."]) return 1;
 #ifdef TEST_LIVE_RUNNER
-            // Exercise each menu choice without qualifying or executing a guest.
+            if (&mode == &startupModes.front()) {
+                for (NSString *path in @[source, [source stringByAppendingPathComponent:@"image.dat"]]) {
+                    if (![mode.arguments(path, false) isEqual:@[@"--window", path, @"--auto"]] ||
+                        ![mode.arguments(path, true) isEqual:@[path, @"--prepare-session"]]) return 1;
+                }
+                [runner run:@TEST_LIVE_RUNNER arguments:mode.arguments(source, true) completion:complete];
+                wait();
+                if (![error isEqual:@"worker_exit_1"] || ![report[@"executed"] isEqual:@NO] ||
+                    ![report[@"reason"] isEqual:@"missing_scoped_module"]) return 1;
+                continue;
+            }
+            // Exercise staged choices without qualifying or executing a guest.
             NSString *fixture = [source stringByAppendingPathComponent:@"eboot.bin"];
-            [runner run:@TEST_LIVE_RUNNER arguments:@[fixture, @(mode.prepare)] completion:complete];
+            [runner run:@TEST_LIVE_RUNNER arguments:mode.arguments(fixture, true) completion:complete];
             wait();
             if (![error isEqual:@"worker_exit_1"] || ![report[@"reason"] isEqual:@"unsupported_source"] ||
                 ![report[@"executed"] isEqual:@NO] || ![report[@"dispatch_count"] isEqual:@0] ||

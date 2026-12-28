@@ -1595,18 +1595,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
 }
 }
 
-static constexpr std::string_view compatibility_digest = "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3";
-
-// Routing is advisory. live() independently pins and verifies the snapshot
-// used for execution, including a second read after teardown.
-bool compatibility_image(const std::filesystem::path& source) {
-    const auto status = std::filesystem::symlink_status(source);
-    if (std::filesystem::is_directory(status)) return false;
-    if (!std::filesystem::is_regular_file(status)) throw std::runtime_error("invalid_source");
-    bool matched = false;
-    content::ImageFile(source).read([&](const auto& bytes) { matched = hash(bytes) == compatibility_digest; });
-    return matched;
-}
+// Only explicit staged diagnostics rely on recorded addresses and service sites.
+// Never use this precondition to select a session.
+static constexpr std::string_view staged_image_digest = "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3";
 
 LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits) {
     auto start = Clock::now();
@@ -1622,7 +1613,7 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
         auto image = file.read([&](const auto& bytes) { before = hash(bytes); });
         try {
             prep.check();
-            require(before == compatibility_digest,
+            require(before == staged_image_digest,
                     "unsupported_source");
             auto tree = content::image_tree(std::move(image));
             // A grouped checkpoint verifies each shorter prefix in a fresh
