@@ -110,6 +110,10 @@ public:
     bool trace_links{};
     bool data_offsets{};
     bool direct_memory{};
+private:
+    // Explicitly supplied (including null) pins never consult a catalog.
+    bool resolve_module{};
+public:
     Dispatcher();
     explicit Dispatcher(std::shared_ptr<const Program>);
     static std::span<const Program> linked_programs();

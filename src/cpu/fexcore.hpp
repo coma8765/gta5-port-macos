@@ -54,6 +54,7 @@ public:
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
+    bool arm_direct_memory() const;
     bool prepare_arm_session(uint8_t&, std::chrono::steady_clock::time_point);
     struct Controls { uint64_t pc{}; uint32_t flags{}, mxcsr{}; uint64_t tls{}; };
     Boundary run_native(uc_engine*, Run&, Controls&);
