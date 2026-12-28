@@ -111,7 +111,91 @@ void tiled_store_test(cpu::Engine& engine, const services::ScopedMap& mappings,
                                          std::span(initial).first(tile),std::span(result).first(tile));
         });
     }
-    // R32 preserves a NaN payload. RG16 truncates half-way values toward
+    // Linear load -> clear -> load on one plane. The first draw has no
+    // prior clear. Only the last result may become visible to the guest.
+    for (std::string_view mode : {"commit","adjacent","stale","alias","short","missing_acquire"}) {
+        auto input=original;
+        const auto at=kernel.offset;
+        auto& w=input.commands.words;
+        w[at-12]=output>>8;
+        if (mode=="adjacent") {
+            const auto next=plan_scoped_indexed(input).draws.back()+5;
+            w.insert(w.begin()+next,{0xc0017600,0xc,19,0xc0033500,3,0,3,0});
+            const auto scratch=next+3+5+8;
+            for (auto j : {14,20,28,31}) w[scratch+j]=input.commands.address+4*(scratch+1);
+        }
+        const bool commit=mode=="commit" || mode=="adjacent";
+        w[at-11]=0xc1d00000;
+        w[at-9]=0xd000022c;
+        for (auto& r : input.resources) {
+            if (r.address!=cx && r.bytes.size()!=39*8) continue;
+            for (size_t i=0;i<r.bytes.size();i+=8) {
+                uint32_t reg,value;
+                std::memcpy(&reg,r.bytes.data()+i,4);
+                switch (reg) {
+                case 0x318: value=output>>8; break;
+                case 0x31c: value=0x40714; break;
+                case 0x31e: value=0x48; break;
+                case 0x325: value=0; break;
+                case 0x3b8: value=0x4dc00000; break;
+                case 0x8e: value=3; break;
+                default: continue;
+                }
+                std::memcpy(r.bytes.data()+i+4,&value,4);
+            }
+        }
+        write_commands(input);
+        auto plan=plan_scoped_indexed(input);
+        if (mode=="missing_acquire")
+            std::erase_if(plan.effects,[&](auto& e){return e.kind==SyncStep::acquire && e.offset>at;});
+        std::vector<IndexedPassBindings> passes;
+        scoped_indexed_draws(input,0,0,0,0,0,nullptr,plan.dispatches,nullptr,&passes);
+        const auto states=capture_indexed_compute(input,plan.dispatches,[&](auto){return kernel.code;});
+        ScopedIndexedWork work;
+        work.launches.push_back({states.at(0),{}});
+        ScopedWriteSet journal(engine,mappings,input,descriptor);
+        const auto old=read(output,tile);
+        auto expected=old;
+        const auto label=plan.effects.back().address;
+        size_t seen=0;
+        auto draw=[&](const IndexedPassRequest& r) {
+            check(r.ordinal==seen && r.target.format==IndexedAttachmentFormat::rg16_float_linear);
+            check(read(output,tile)==old && read(label,8)==std::vector<uint8_t>(8));
+            ++seen;
+            if (seen==3) check(std::ranges::equal(expected,r.initial));
+            else if (seen==2) {
+                for (size_t i=0;i<tile;i+=4)
+                    check(r.initial[i]==0 && r.initial[i+1]==0x3c && !r.initial[i+2] && !r.initial[i+3]);
+                if (mode=="alias") r.memory.read_ordered_image(output,expected);
+            } else check(std::ranges::equal(old,r.initial));
+            expected.assign(r.initial.begin(),r.initial.end());
+            expected[seen]=0x66;
+            if (mode=="short" && seen==2) expected.pop_back();
+            return expected;
+        };
+        try {
+            stage_ordered_indexed(engine,mappings,input,descriptor,plan,journal,[]{return 0ull;},work,passes,draw);
+            check(seen==(mode=="adjacent" ? 3u : 2u) && work.next==1 && read(output,tile)==old);
+            if (mode=="stale") engine.write(output,std::array<uint8_t,1>{uint8_t(old.front()^1)});
+            journal.commit();
+            check(commit && read(output,tile)==expected && read(label,8).front()==31);
+        } catch (const gpu::Error& e) {
+            const std::string_view reason=e.reason;
+            if (mode=="missing_acquire") check(reason=="missing_indexed_pass_acquire" && seen==1);
+            else check(mode=="short" && reason=="invalid_indexed_pass_result" && seen==2);
+        } catch (const std::runtime_error& e) {
+            const std::string_view reason=e.what();
+            check((mode=="alias" && reason=="indexed_pass_self_alias") ||
+                  (mode=="stale" && reason=="stale_scoped_write_target"));
+        }
+        if (!commit) {
+            check(read(label,8)==std::vector<uint8_t>(8));
+            if (mode!="stale") check(read(output,tile)==old);
+        }
+        engine.write(output,old);
+        engine.write(label,std::array<uint8_t,8>{});
+    }
+    // R32 preserves a NaN payload. RG16 truncates fractional values toward
     // zero independently and ignores the two unbound channels.
     for (bool rg : {true,false}) {
         const std::array<uint32_t,8> view{output>>8,0xc0000000u|((rg?29u:22u)<<20),
