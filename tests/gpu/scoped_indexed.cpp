@@ -109,6 +109,22 @@ int main() try {
     invalid[0].controls = nan_control;
     reject_initial(std::nullopt, invalid, "invalid_indexed_alpha");
 
+    auto reject_overwrite = [&](ScopedIndexedDraw first) {
+        try { (void)prepare_indexed_runs(width,height,std::span(&first,1),std::nullopt,true); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "nonopaque_indexed_first_draw") return;
+            throw;
+        }
+        throw std::runtime_error("accepted_destination_dependent_draw");
+    };
+    // Binary16 alpha can round up to 255 on storage. Require the source
+    // proof even if readback alone would pass.
+    reject_overwrite({indices, vertices, identity, near_opaque, red});
+    reject_overwrite({indices, tinted, identity, controls, red});
+    reject_overwrite({indices, vertices, identity, controls, faded});
+    reject_overwrite({indices, vertices, identity, controls, faded, {},
+                      IndexedVariant::interpolated, true});
+
     const auto pixels = render(width, height, draws);
     auto runs = prepare_indexed_runs(width, height, draws, std::nullopt);
     runs->append(1);
@@ -153,6 +169,7 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_indexed_binding");
     };
+    reject_overwrite(masked[1]);
     auto bad = masked[1];
     bad.matrix = {};
     reject_binding(bad, "invalid_indexed_matrix_binding");

@@ -518,16 +518,29 @@ int main() try {
         engine->write(image, expanded);
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);
         journal.stage(label, block.first(8));
-        check(journal.stage_color_mask(image,n) == Load::preserve);
+        check(journal.stage_color_mask(image,n,image+tile) == Load::preserve);
         engine->write(image+n-1, std::array<uint8_t,1>{0});
         fails("stale_scoped_write_target", [&] { journal.commit(); });
         ScopedWriteSet mixed(*engine, mappings, capture, descriptor);
-        fails("unsupported_scoped_color_mask", [&] { mixed.stage_color_mask(image,n); });
+        fails("unsupported_scoped_color_mask", [&] { (void)mixed.stage_color_mask(image,n,image+tile); });
         fails("closed_scoped_write_set", [&] { mixed.commit(); });
+        const auto display = image + tile;
+        for (bool reader : {true, false}) {
+            ScopedWriteSet alias(*engine, mappings, capture, descriptor);
+            if (reader) alias.protect_draw_input(display+4,4);
+            else alias.stage(display+4,block.first(4));
+            alias.capture_chain_surface(display,tile);
+            fails(reader ? "scoped_write_input_alias" : "partial_scoped_write_overlap",
+                  [&] { (void)alias.stage_color_mask(image,n,display); });
+        }
+        ScopedWriteSet unresolved(*engine, mappings, capture, descriptor);
+        unresolved.capture_chain_surface(display,tile);
+        check(unresolved.stage_color_mask(image,n,display) == Load::require_overwrite);
+        fails("incomplete_scoped_attachment", [&] { unresolved.commit(); });
 
         ScopedWriteSet ordered(*engine, mappings, capture, descriptor);
         ordered.stage(image,cleared);
-        check(ordered.stage_color_mask(image,n) == Load::clear_zero);
+        check(ordered.stage_color_mask(image,n,image+tile) == Load::clear_zero);
         ordered.commit();
         std::vector<uint8_t> readback(n);
         engine->read(image,readback);
