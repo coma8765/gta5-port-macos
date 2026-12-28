@@ -655,7 +655,7 @@ Dispatcher::Dispatcher() {
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     data_offsets = only_owner_programs() || !option || std::string_view(option) == "1";
     const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
-    direct_memory = data_offsets && direct && std::string_view(direct) == "1";
+    direct_memory = data_offsets && (!direct || std::string_view(direct) == "1");
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
