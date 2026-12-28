@@ -72,6 +72,7 @@ public:
 #include "scoped_indexed_import_test.hpp"
 #include "scoped_ordered_indexed_test.hpp"
 #include "scoped_split_compute_test.hpp"
+#include "scoped_tiled_store_test.hpp"
 
 int main() try {
     for (bool shifted : {false, true}) {
@@ -832,6 +833,7 @@ int main() try {
                 move(0,16),move(1,17),move(2,18),move(3,19),0xf0200f28,4,0xbf810000};
         });
         engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(stream.data()), stream.size()*4});
+        tiled_store_test(*engine,mappings,input,descriptor,cx,image,states.at(0));
         ordered_indexed_test(*engine,mappings,input,descriptor,ordered,bindings,states.at(0));
         split_compute_test(input,descriptor,label,states.at(0));
         ScopedWriteSet journal(*engine,mappings,input,descriptor);
