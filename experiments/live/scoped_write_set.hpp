@@ -1,5 +1,7 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
+#include "scoped_resources.hpp"
+#include "runtime/agc_submit.hpp"
 
 #include "cpu/zero_snapshot.hpp"
 #include "gpu/dcc_sample.hpp"
@@ -41,6 +43,20 @@ class ScopedWriteSet {
     gpu::WordBuffer commands;
     std::vector<gpu::WordBuffer> parents;
     std::vector<gpu::BufferRange> immutable;
+    // The inventory owns the bytes. Sort only views, since PS5S can skip
+    // a large range and still include a later, smaller one.
+    struct IndexedInputs {
+        const IndexedLiveInventory& inventory;
+        resource_detail::ShaderOwner owned;
+        std::vector<gpu::Snapshot> ranges;
+
+        IndexedInputs(const IndexedLiveInventory& inputs, resource_detail::ShaderOwner owner)
+            : inventory(inputs), owned(std::move(owner)),
+              ranges(inputs.memory().begin(),inputs.memory().end()) {
+            std::ranges::sort(ranges,{},&gpu::Snapshot::address);
+        }
+    };
+    std::unique_ptr<IndexedInputs> indexed;
     std::vector<Write> writes;
     // One verified dispatch, one contiguous pending image, possibly several
     // independently checked snapshot and rollback entries.
@@ -109,6 +125,48 @@ class ScopedWriteSet {
         return n && m && (a >= b ? a - b < m : b - a < n);
     }
     size_t command_bytes() const { return commands.words.size() * sizeof(uint32_t); }
+
+    void check_input_alias(uint64_t address, size_t n) const {
+        for (const auto& r : immutable)
+            if (overlaps(address,n,r.address,r.bytes))
+                throw std::runtime_error("scoped_write_input_alias");
+        if (!indexed) return;
+        const auto& ranges = indexed->ranges;
+        const auto next = std::ranges::lower_bound(ranges,address,{},&gpu::Snapshot::address);
+        if ((next != ranges.end() && next->address-address < n) ||
+            (next != ranges.begin() && address-std::prev(next)->address < std::prev(next)->data.size()))
+            throw std::runtime_error("scoped_write_input_alias");
+    }
+
+    // The descriptor is CPU metadata. Reuse the ABI reader so its padding
+    // stays unspecified, while all sixteen bytes remain protected from writes.
+    void verify_indexed(std::vector<uint8_t>& scratch) const {
+        const auto& inventory = indexed->inventory;
+        inventory.validate_owners(engine,mappings,*reservations,indexed->owned);
+        cpu::Registers args{};
+        args.rdi = inventory.descriptor();
+        const auto packet = read_submit_dcb(engine,inventory.diagnostic().submit_pc,args);
+        if (packet.commands.address != commands.address || packet.commands.bytes != command_bytes())
+            throw std::runtime_error("stale_indexed_descriptor");
+
+        // One comparison per distinct backing, independent of draw count.
+        // A declined UMA comparison must use the original checked CPU path.
+        // The device-only fallback for writable targets cannot authorize reads.
+        auto& memory = engine.memory();
+        for (const auto& [address,bytes] : indexed->ranges) {
+            if (const auto match = memory.compare_snapshot(address,bytes)) {
+                if (!*match) throw gpu::Error{"stale_indexed_dependency",0,address,bytes.size(),"resource"};
+                continue;
+            }
+            scratch.resize(std::min<size_t>(bytes.size(),1u<<20));
+            for (size_t at = 0; at < bytes.size(); at += scratch.size()) {
+                auto part = std::span(scratch).first(std::min(scratch.size(),bytes.size()-at));
+                if (memory.read(address+at,part) != cpu::CopyResult::ok ||
+                    std::memcmp(part.data(),bytes.data()+at,part.size()))
+                    throw gpu::Error{"stale_indexed_dependency",0,address,bytes.size(),"resource"};
+            }
+        }
+    }
 
     void check_target(uint64_t address, size_t n) const {
         if (!address || !n || address > UINT64_MAX - n || !engine.gpu_readable(address, n) ||
@@ -188,9 +246,7 @@ class ScopedWriteSet {
         check_target(address, n);
         if (!scratch && overlaps(address, n, commands.address, command_bytes()))
             throw std::runtime_error("scoped_write_command_alias");
-        for (const auto& r : immutable)
-            if (overlaps(address, n, r.address, r.bytes))
-                throw std::runtime_error("scoped_write_input_alias");
+        check_input_alias(address,n);
 
         // Identical ranges may be written repeatedly in issue order. All
         // original snapshots are taken before any guest byte changes.
@@ -239,24 +295,47 @@ class ScopedWriteSet {
         closed = false;
     }
 
-public:
-    ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
-                   const gpu::SubmissionCapture& capture, uint64_t descriptor,
-                   const services::ScopedVm* vm = nullptr)
-        : engine(cpu), mappings(owners), mapping_generation(owners.generation()), reservations(vm) {
+    void bind_commands(const gpu::SubmissionCapture& capture, uint64_t descriptor) {
         gpu::validate_submission(capture);
         if (capture.origin != gpu::Origin::live || !descriptor || descriptor % 8 ||
             descriptor > UINT64_MAX - 16 || !capture.commands.address)
             throw std::runtime_error("invalid_scoped_write_submission");
         commands = capture.commands;
-        if (!owners.gpu_readable(engine, commands.address, command_bytes()) ||
+        if (!mappings.gpu_readable(engine, commands.address, command_bytes()) ||
             overlaps(commands.address, command_bytes(), descriptor, 16))
             throw std::runtime_error("invalid_scoped_write_submission");
         immutable.push_back({descriptor, 16});
         for (const auto* w : {&capture.vertex, &capture.fragment})
             if (!w->words.empty()) immutable.push_back({w->address, w->words.size() * sizeof(uint32_t)});
+    }
+
+public:
+    ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
+                   const gpu::SubmissionCapture& capture, uint64_t descriptor,
+                   const services::ScopedVm* vm = nullptr)
+        : engine(cpu), mappings(owners), mapping_generation(owners.generation()), reservations(vm) {
+        bind_commands(capture,descriptor);
         for (const auto& r : capture.resources) immutable.push_back({r.address, r.bytes.size()});
     }
+
+    // The paused caller retains the inventory and VM through commit. This
+    // overload protects the complete inventory, including diagnostic overflow.
+    ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
+                   const IndexedLiveInventory& inventory, uint64_t descriptor,
+                   const services::ScopedVm* vm, resource_detail::ShaderOwner owned)
+        : engine(cpu), mappings(owners), mapping_generation(inventory.mapping_generation()), reservations(vm) {
+        if (!vm || descriptor != inventory.descriptor())
+            throw std::runtime_error("invalid_scoped_write_submission");
+        verify_owners();
+        bind_commands(inventory.diagnostic(),descriptor);
+        validate_agc_submission(engine,inventory.diagnostic(),descriptor);
+        indexed = std::make_unique<IndexedInputs>(inventory,std::move(owned));
+        std::vector<uint8_t> scratch;
+        verify_indexed(scratch);
+        verify_owners();
+    }
+    ScopedWriteSet(cpu::Engine&, const services::ScopedMap&, const IndexedLiveInventory&&,
+                   uint64_t, const services::ScopedVm*, resource_detail::ShaderOwner) = delete;
     ScopedWriteSet(const ScopedWriteSet&) = delete;
     ScopedWriteSet& operator=(const ScopedWriteSet&) = delete;
 
@@ -557,9 +636,7 @@ public:
             check_target(address, data.size());
             if (closed || overlaps(address, data.size(), commands.address, command_bytes()))
                 throw std::runtime_error("invalid_scoped_wave_output");
-            for (const auto& r : immutable)
-                if (overlaps(address, data.size(), r.address, r.bytes))
-                    throw std::runtime_error("scoped_write_input_alias");
+            check_input_alias(address,data.size());
             for (const auto& w : writes)
                 if (overlaps(address, data.size(), w.address, w.size))
                     throw std::runtime_error("partial_scoped_write_overlap");
@@ -617,9 +694,7 @@ public:
             // repeats these checks against any intervening operations.
             if (overlaps(display, size, commands.address, command_bytes()))
                 throw std::runtime_error("scoped_write_command_alias");
-            for (const auto& r : immutable)
-                if (overlaps(display, size, r.address, r.bytes))
-                    throw std::runtime_error("scoped_write_input_alias");
+            check_input_alias(display,size);
             for (const auto& w : prior)
                 if (overlaps(display, size, w.address, w.size))
                     throw std::runtime_error("partial_scoped_write_overlap");
@@ -845,7 +920,7 @@ public:
         // Recheck DCC and compute ownership before reading retained planes.
         // Ordinary journals still diagnose a missing target before a
         // replacement mapping with otherwise identical permissions.
-        if (!split_matrices.empty() || !dcc_inputs.empty() || !dcc_reservations.empty() || !compute_images.empty())
+        if (indexed || !split_matrices.empty() || !dcc_inputs.empty() || !dcc_reservations.empty() || !compute_images.empty())
             verify_owners();
         else verify_reservations();
         for (const auto& image : compute_images) check_compute_image(image);
@@ -861,6 +936,7 @@ public:
         };
         for (const auto& parent : parents) verify(parent);
         verify(commands);
+        if (indexed) verify_indexed(live);
         // No guest store until every snapshot, including the original
         // compressed inputs, has compared equal.
         auto matches = [&](uint64_t address, std::span<const uint8_t> before, bool stream) {

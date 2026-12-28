@@ -11,6 +11,7 @@ void check(bool value, int line = __builtin_LINE()) {
 }
 }
 
+#include "scoped_inventory_journal_test.hpp"
 #include "scoped_fetch_test.hpp"
 #include "scoped_empty_fetch_test.hpp"
 #include "scoped_inventory_test.hpp"
@@ -127,6 +128,12 @@ int main() try {
             const auto inventory = IndexedLiveInventory::capture(*engine,mappings,shaders,root,slot,vm,false);
             inventory.validate_owners(*engine,mappings,vm,{});
             check(inventory.table(list,8).size() == sizeof(pairs));
+            submit_descriptor(*engine,inventory);
+            ScopedWriteSet journal(*engine,mappings,inventory,slot,&vm,{});
+            journal.stage(label,std::array<uint8_t,4>{1});
+            engine->protect_gpu_only(boundary,16384);
+            journal_reject("stale_indexed_dependency",[&] { journal.commit(); });
+            engine->protect_data(boundary,16384,6);
         }
         // A cached table cannot authorize an ordinary read, in either order.
         for (bool before : {false,true}) {
