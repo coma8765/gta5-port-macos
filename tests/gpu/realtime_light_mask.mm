@@ -192,7 +192,15 @@ struct MaskFixture {
                 return a.before == clear ? action({a, horizontal, vertical}, vertical.after) :
                                            action({tiles, a, horizontal, vertical}, vertical.after);
             };
-            if (filtered(h, v) != (a.before == clear ? preserve_rgb : cover_tiles)) return false;
+            unsigned calls = 0;
+            const auto plan = [&] {
+                ++calls;
+                return std::vector{filtered(h, v)};
+            };
+            const auto guest = color_actions(ColorWritePolicy::guest, plan);
+            if (calls || guest(0) != normal) return false;
+            const auto legacy = color_actions(ColorWritePolicy::legacy_lighting, plan);
+            if (calls != 1 || legacy(0) != (a.before == clear ? preserve_rgb : cover_tiles)) return false;
             if (a.before == clear)
                 for (size_t partial : {0, 1, 2})
                     if (action({a, h, v}, v.after, partial) != normal) return false;
@@ -272,6 +280,11 @@ int main() {
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
         pipeline.fragmentFunction = [library newFunctionWithName:@"assemble"];
+        // The assembly exports one in red, but the guest stores only GBA.
+        configure_blend(pipeline.colorAttachments[0], decode_blend_equations(0x21010101, 0));
+        pipeline.colorAttachments[0].writeMask = MTLColorWriteMaskGreen | MTLColorWriteMaskBlue | MTLColorWriteMaskAlpha;
+        auto assembly = [device newRenderPipelineStateWithDescriptor:pipeline error:nullptr];
+        if (!assembly) return 19;
         configure_mask_coverage(pipeline.colorAttachments[0]);
         auto coverage = [device newRenderPipelineStateWithDescriptor:pipeline error:nullptr];
         if (!coverage) return 14;
@@ -297,27 +310,38 @@ int main() {
         }
         pass.colorAttachments[0].clearColor = MTLClearColorMake(37.0/255, 89.0/255, 173.0/255, 0);
 
-        // Both zero masks have the same bytes. Only the producer history
-        // distinguishes a missing light plane from an opaque black tile.
-        const auto missing = fixture.action({fixture.missing}, fixture.missing.after);
-        const auto tiled = fixture.action({fixture.tiles, fixture.assembly}, fixture.assembly.after);
-        struct Case { LightAction action; uint8_t red; Pixel expected; };
-        for (const auto& test : {Case{missing, 0, {37, 89, 173, 255}},
-                                 Case{tiled, 85, {12, 30, 58, 255}},
-                                 Case{tiled, 0, {0, 0, 0, 255}},
-                                 Case{LightAction::normal, 0, {0, 0, 0, 255}}}) {
+        const auto legacy = [&] {
+            return std::vector{fixture.action({fixture.missing}, fixture.missing.after),
+                               fixture.action({fixture.tiles, fixture.assembly}, fixture.assembly.after)};
+        };
+        const auto guest = color_actions(ColorWritePolicy::guest, legacy);
+        const auto compat = color_actions(ColorWritePolicy::legacy_lighting, legacy);
+        // One packed RGBA8 word per pixel. Both forms of intentional black
+        // must extinguish the scene even when the assembly exports red one.
+        constexpr Pixel lit{37, 89, 173, 255}, dark{0, 0, 0, 255};
+        struct Case { LightAction action; Word packed; Pixel expected; };
+        for (const auto& test : {Case{guest(0), 0x00ffffff, lit},
+                                 Case{guest(0), 0xff000000, dark},
+                                 Case{guest(0), 0, dark},
+                                 Case{guest(1), 0, dark},
+                                 Case{compat(0), 0, lit},
+                                 Case{compat(1), 0xff000055, {12, 30, 58, 255}},
+                                 Case{compat(1), 0xff000000, dark}}) {
             auto commands = [queue commandBuffer];
             auto producer = [MTLRenderPassDescriptor renderPassDescriptor];
             producer.colorAttachments[0].texture = mask;
             producer.colorAttachments[0].loadAction = MTLLoadActionClear;
             producer.colorAttachments[0].storeAction = MTLStoreActionStore;
-            producer.colorAttachments[0].clearColor = MTLClearColorMake(test.red / 255., 0, 0, 1);
+            const auto channel = [&](unsigned i) { return ((test.packed >> (8*i)) & 255) / 255.; };
+            producer.colorAttachments[0].clearColor = MTLClearColorMake(channel(0), channel(1), channel(2), channel(3));
             auto writer = [commands renderCommandEncoderWithDescriptor:producer];
             if (!writer) return 3;
             if (test.action == LightAction::cover_tiles) {
                 [writer setRenderPipelineState:coverage];
                 [writer drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
+            [writer setRenderPipelineState:assembly];
+            [writer drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [writer endEncoding];
             auto render = [commands renderCommandEncoderWithDescriptor:pass];
             if (!render) return 11;
