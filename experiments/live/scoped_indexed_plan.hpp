@@ -20,7 +20,9 @@ struct ScopedIndexedPlan {
     uint64_t argument{};
     size_t offscreen_draw{}, offscreen_dispatch{};
     std::vector<size_t> dispatches; // DISPATCH_DIRECT offsets before the rendering wait
-    std::vector<size_t> draws; // Display draws or independent offscreen draws, never both
+    std::vector<size_t> draws; // Ordinary draws in packet order, excluding paired feedback.
+    size_t pre_wait_count{}; // Prefix of draws targeting independent attachments.
+    size_t render_wait{SIZE_MAX}; // Packet offset, absent for independent-only submissions.
     std::vector<SyncStep> effects;
     ScopedSyncResult sync;
 };
@@ -80,7 +82,11 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         require(rest.size() >= 55 && rest[j] == 0xc0081000, relative + j);
     };
-    bool awaiting_flush = false;
+    bool awaiting_flush = false, awaiting_draw = false;
+    size_t expected_wait = SIZE_MAX;
+    // Match the live indexed renderer. Resource and compiler limits are
+    // separate from the number of packets that can reuse the same inputs.
+    constexpr size_t max_draws = 4096;
     const auto start = empty_context_prefix(words);
     for (at = start; at < words.size();) {
         const auto p = words.subspan(at);
@@ -90,6 +96,12 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         // to the ordinary validators so UC updates and budgets stay ordered.
         const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
         const bool graphics_user = n <= p.size() && scoped_graphics_user_write(p.first(n));
+        // A new graphics bank may begin the next draw in the same pass.
+        // Only index setup and graphics user writes may precede that draw.
+        if (awaiting_draw && !graphics_user)
+            require(p[0] == 0xc0036400 || p[0] == 0xc0002f00 || p[0] == 0xc0012600 ||
+                    p[0] == 0xc0001300 || p[0] == 0xc0017a00 ||
+                    p[0] == 0xc0033500 || p[0] == 0xc0042700);
         if (awaiting_flush && !graphics_user &&
             p[0] != 0xc0039f00 && p[0] != 0xc0036300 && p[0] != 0xc0036400) {
             partial_flush(0);
@@ -142,7 +154,9 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         switch (p[0]) {
         case 0xc0021018:
-            require(!plan.handle && plan.draws.empty() && p[1] && p[2] < gpu::video_slot_count && !p[3]);
+            require(!plan.handle && (plan.draws.empty() || at == expected_wait) &&
+                    p[1] && p[2] < gpu::video_slot_count && !p[3]);
+            plan.render_wait = at;
             plan.handle = p[1];
             plan.index = p[2];
             break;
@@ -200,41 +214,60 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             continue;
         }
         case 0xc0033500: case 0xc0042700: {
+            awaiting_draw = false;
+            require(plan.draws.size() < max_draws);
             // The offset-only pass precedes capture of indirect index state.
             // The executable plan always validates the resolved interval.
             if (!pending_type) {
                 const auto draw = index.decode(p.first(n), at);
-                require(!draw.predicated && !draw.initiator && !(index.type & 0xc0) &&
-                        draw.count <= indices_left / draw.instances);
-                indices_left -= size_t(draw.count) * draw.instances;
+                require(!draw.predicated && !draw.initiator && !(index.type & 0xc0));
             }
+            // Both indexed forms place the count immediately before the
+            // initiator. Its expanded cost is known even with unresolved UC.
+            const auto count = p[n-2];
+            require(count && index.instances && count <= indices_left / index.instances);
+            indices_left -= size_t(count) * index.instances;
             if (plan.handle) {
                 plan.draws.push_back(at);
                 break;
             }
             require(at && !plan.offscreen_draw);
             const auto q = p.subspan(n);
-            if (!q.empty() && (q.front() == 0xc0039f00 || q.front() == 0xc0004600)) {
-                // An independent pass ends at a full barrier, optionally
-                // after restoring context. No image copy is implied. Keep
-                // subsequent grids in the ordinary dispatch sequence.
+            if (!q.empty() && (q.front() & 0xc000ffffu) == 0xc0007600) {
+                const size_t length = 2 + ((q.front() >> 16) & 0x3fff);
+                require(length <= q.size() && scoped_graphics_user_write(q.first(length)), n);
+                awaiting_draw = true;
+            } else if (!q.empty() && (q.front() == 0xc0039f00 || q.front() == 0xc0004600)) {
                 const bool restore = q.front() == 0xc0039f00;
                 if (restore) table(n, 0xc0039f00);
-                barrier(n + (restore ? 5 : 0));
-                require(plan.draws.size() < gpu::max_submission_resources);
-                plan.draws.push_back(at);
-                break;
+                const size_t end = n + (restore ? 5 : 0);
+                // A restored pass may hand off to display between two
+                // timestamp releases. Preserve both for the sync decoder.
+                if (restore && p.size() > end && p[end] == 0xc0064900) {
+                    for (auto pos : {end, end + 12})
+                        require(p.size() >= pos + 8 && p[pos] == 0xc0064900 &&
+                                p[pos+2] == 0x60000000 && (p[pos+3] || p[pos+4]), pos);
+                    require(p[end+8] == 0xc0021018, end+8);
+                    expected_wait = at + end + 8;
+                    barrier(end + 20);
+                } else {
+                    barrier(end);
+                }
+            } else {
+                // The paired feedback pass has distinct ownership rules.
+                require(plan.draws.empty());
+                table(n, 0xc0036300);
+                require(q.size() >= 21 && q[5] == 0xc00e7600 && q[6] == 0x240, n + 5);
+                barrier(n + 21);
+                require(q.size() >= 21 + 55 + 5, n + 21 + 55);
+                plan.offscreen_draw = at;
+                at += n + 21; // Leave all sync effects to the shared decoder.
+                plan.offscreen_dispatch = at + 55;
+                continue;
             }
-            // The paired feedback pass has distinct ownership rules.
-            require(plan.draws.empty());
-            table(n, 0xc0036300);
-            require(q.size() >= 21 && q[5] == 0xc00e7600 && q[6] == 0x240, n + 5);
-            barrier(n + 21);
-            require(q.size() >= 21 + 55 + 5, n + 21 + 55);
-            plan.offscreen_draw = at;
-            at += n + 21; // Leave all sync effects to the shared decoder.
-            plan.offscreen_dispatch = at + 55;
-            continue;
+            plan.draws.push_back(at);
+            ++plan.pre_wait_count;
+            break;
         }
         case 0xc0031500:
             require(at == plan.offscreen_dispatch && plan.offscreen_draw && !plan.handle &&
@@ -255,7 +288,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             continue;
         }
         case 0xc0022000: {
-            require(plan.handle && !plan.draws.empty() && p.size() >= 12);
+            require(plan.handle && plan.draws.size() > plan.pre_wait_count && p.size() >= 12);
             const auto jump = decode("invalid_scoped_jump", [&] { return scoped_predicated_jump(p.first(12)); });
             predicate = jump.predicate;
             if (!preliminary) {
@@ -268,7 +301,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             continue;
         }
         case 0xc004105c:
-            require(plan.handle && !plan.draws.empty() && p[1] == plan.handle && p[2] == plan.index && p[3] == 1);
+            require(plan.handle && plan.draws.size() > plan.pre_wait_count && p[1] == plan.handle && p[2] == plan.index && p[3] == 1);
             plan.argument = p[4] | (uint64_t(p[5]) << 32);
             flipped = true;
             break;
@@ -276,7 +309,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         at += n;
     }
-    require(!awaiting_flush);
+    require(!awaiting_flush && !awaiting_draw);
     if (plan.offscreen_draw && !plan.dispatches.empty())
         throw gpu::Error{"unsupported_scoped_indexed_submission",
                          std::max(plan.offscreen_draw, plan.dispatches.front())};
@@ -330,6 +363,9 @@ inline void stage_scoped_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& wri
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("invalid_scoped_operation_order");
     };
+    // The current staging callbacks own one attachment mode only. Never
+    // render the pre-wait prefix into the display or publish its effects.
+    require(!plan.handle || !plan.pre_wait_count);
     size_t next = 0, nop = SIZE_MAX;
     auto effects = std::span(plan.effects);
     auto before = [&](size_t offset) {
