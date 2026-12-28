@@ -39,6 +39,92 @@ void table(gpu::SubmissionCapture& c, uint64_t address, std::vector<uint32_t> wo
     std::memcpy(r.bytes.data(),words.data(),r.bytes.size());
 }
 
+void mixed_history() {
+    using W = uint32_t;
+    constexpr W base = 0x10000, slot = 0x100000, descriptor = base+0x8000, lists = base+0x9000;
+    constexpr W indices = base+0xa000, cx = indices+64, sh = cx+16, uc = sh+16;
+    constexpr W pred = uc+16, child = pred+16, label = child+32;
+    auto engine = cpu::unicorn();
+    auto store = [&](W address, auto value) {
+        engine->write(address,std::bit_cast<std::array<uint8_t,sizeof(value)>>(value));
+    };
+    engine->map(slot,0x4000,6);
+    store(slot,uint64_t{base});
+    auto all = [](uint64_t,uint64_t) { return true; };
+    services::ScopedMap mappings;
+    services::ScopedShader shaders;
+    services::ScopedVm vm;
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=0x10000,.rdx=0x32,.rcx=0x10},all,all));
+
+    // Long pre-wait run pushes the restore, both other banks and the
+    // predicate past the diagnostic projection. No shaders are executed.
+    auto root = submission(1,{0xc0002f00,2,0xc0012600,indices,0,0xc0001300,12});
+    auto& w = root.commands.words;
+    for (W i=0; i<482; ++i) {
+        store(lists+8*i,std::array<W,2>{0x243,0x400});
+        w.insert(w.end(),{0xc0017600,0x8c,i,0xc0036400,lists+8*i,0,0x80000000,1,
+                          0xc0033500,6,0,6,0});
+    }
+    store(cx,std::array<W,2>{0x205,0x240});
+    store(sh,std::array<W,2>{0x205,0x123});
+    store(uc,std::array<W,2>{0x205,0x456});
+    store(pred,uint64_t{0});
+    store(child,std::array<W,3>{0xc0016900,0x205,0x777});
+    w.insert(w.end(),{0xc0039f00,cx,0,0x80000000,1,
+        0xc0064900,0x528,0x60000000,label,0,0,0,0,0xc0021018,4,1,0,
+        0xc0064900,0x528,0x60000000,label+8,0,0,0,0,
+        0xc0004600,0x407,0xc0004600,0x410,0xc0004600,0x2e,0xc0004600,0x2c});
+    const W scratch = base + 4*(w.size()+1);
+    w.insert(w.end(),{
+        0xc0081000,0,0,0,0,0,0,0,0,0,0xc0055000,0x40000000,0,0,scratch,0,4,
+        0xc0064900,0x514,0x20000000,scratch,0,1,0,0,0xc0027904,0x342,0xc8010000,scratch,
+        0xc0053c00,0x13,scratch,0,1,UINT32_MAX,0x19,0xc0017904,0x342,0xc8000000,
+        0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103c0,
+        0xc0036300,sh,0,0x80000000,1,0xc0036400,uc,0,0x80000000,1,
+        0xc0017a00,0x20000243,0x401,0xc0033500,6,0,6,0,0xc0033500,6,6,6,0,
+        0xc0022000,0x31100,pred,0,0xc0023f01,child,0,0x0f200003,0xc0022000,0x1100,0,0,
+        0xc004105c,4,1,1,7,9,0xc0064900,0x528,0x42000000,label+16,0,42,0,0});
+    store(descriptor,std::array<W,4>{base,0,W(w.size()),0});
+    engine->write(base,{reinterpret_cast<const uint8_t*>(w.data()),4*w.size()});
+    auto capture = [&] {
+        return IndexedLiveInventory::capture(*engine,mappings,shaders,root,descriptor,vm,false);
+    };
+    const auto inputs = capture();
+    const auto plan = plan_scoped_indexed(inputs);
+    check(plan.pre_wait_count==482 && plan.draws.size()==484);
+    auto queue = IndexedRasterQueue::initial();
+    const auto following = submission(2,{0xc0004600,0x407});
+    reject("missing_range",[&] { (void)queue.pending(inputs.diagnostic()); });
+    auto next = queue.pending(inputs);
+    check(next.inherited(following).at(0x205)==0x240 && queue.inherited(root).at(0x205)==0);
+    reject("unverified_indexed_raster_queue",[&] { (void)next.pending(inputs); });
+    for (auto address : {cx,sh,uc}) {
+        // A table operand cannot authorize another pair count. A change
+        // to any bank must abort even when that bank does not update CX.
+        reject("invalid_indexed_table",[&] { (void)inputs.table(address,2); });
+        ScopedWriteSet changed(*engine,mappings,inputs,descriptor,&vm,{});
+        store(address,W{0x400});
+        reject("stale_indexed_dependency",[&] { changed.commit(); });
+        reject("unsupported_indexed_raster_history",[&] { (void)queue.pending(capture()); });
+        store(address,W{0x205});
+    }
+    ScopedWriteSet stale(*engine,mappings,inputs,descriptor,&vm,{});
+    store(pred,uint64_t{1}<<32);
+    reject("unsupported_indexed_raster_history",[&] { (void)queue.pending(capture()); });
+    reject("stale_indexed_dependency",[&] { stale.commit(); });
+    check(queue.inherited(root).at(0x205)==0);
+    store(pred,uint64_t{0});
+    // A new transaction must derive its own successor after failure.
+    store(cx+4,W{0x246});
+    const auto retry = capture();
+    ScopedWriteSet journal(*engine,mappings,retry,descriptor,&vm,{});
+    auto staged = queue.pending(retry);
+    check(queue.inherited(root).at(0x205)==0);
+    journal.commit();
+    queue = std::move(staged);
+    check(queue.inherited(following).at(0x205)==0x246 && !engine->began_execution());
+}
+
 void initial_graphics() {
     using W = uint32_t;
     constexpr W base = 0x10000, page = 0x4000, slot = 0x100000, descriptor = base+0x200;
@@ -290,6 +376,7 @@ void initial_graphics() {
 
 int main() try {
     initial_graphics();
+    mixed_history();
     // Apply direct and indirect CX in issue order. SH and UC can name
     // identical offsets and even contain header-shaped data.
     auto setup = submission(1,{

@@ -7,6 +7,7 @@
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
 #include "scoped_scissors.hpp"
+#include "scoped_resources.hpp"
 #include "gpu/buffer_view.hpp"
 #include "gpu/submission.hpp"
 #include <cstring>
@@ -166,6 +167,20 @@ public:
         gpu::validate_submission(capture);
         std::vector<gpu::Snapshot> memory;
         for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+        return successor(capture,memory,nullptr);
+    }
+
+    // Use the same immutable owner as mixed draw reduction and its journal.
+    // Overflow can contain any register list, the final restore or predicate.
+    // Only the queue owner may publish the returned state after commit.
+    [[nodiscard]] IndexedRasterQueue pending(const IndexedLiveInventory& inventory) const {
+        inherited(inventory.diagnostic());
+        return successor(inventory.diagnostic(),inventory.memory(),&inventory);
+    }
+
+private:
+    IndexedRasterQueue successor(const gpu::SubmissionCapture& capture,
+            std::span<const gpu::Snapshot> memory, const IndexedLiveInventory* inventory) const {
         const auto words = std::span(capture.commands.words);
         if (!capture.commands.address) throw gpu::Error{"invalid_command_range",0};
         gpu::check_resource_range(capture.commands.address,words.size_bytes());
@@ -192,13 +207,18 @@ public:
                 // export masks, shader data and topology remain pass-local.
                 if (auto it = next.cx.find(reg); it != next.cx.end()) it->second = value;
             };
-            if (header == 0xc0039f00) {
-                // inspect bounds repeated expansion. Also require one
-                // unambiguous 48-bit allocation for the full pair table.
+            if (header == 0xc0039f00 || (inventory && (header == 0xc0036300 || header == 0xc0036400))) {
+                // inspect bounds expansion but accepts adjacent snapshots.
+                // Require the exact observed operand before consuming pairs.
                 require(p.address != 0);
-                (void)gpu::resource_range(p.address,p.pairs.size()*4,memory);
-                for (size_t j = 0; j < p.pairs.size(); j += 2)
-                    write(p.pairs[j],p.pairs[j+1]);
+                if (inventory) {
+                    try { (void)inventory->table(p.address,p.pairs.size()/2); }
+                    catch (gpu::Error& e) { e.offset = at; throw; }
+                } else (void)gpu::resource_range(p.address,p.pairs.size()*4,memory);
+                for (size_t j = 0; j < p.pairs.size(); j += 2) {
+                    if (header == 0xc0039f00) write(p.pairs[j],p.pairs[j+1]);
+                    else require(p.pairs[j] < 0x400); // SH and UC stay in the draw reducer.
+                }
             } else if ((header & 0xc000ffff) == 0xc0006900) {
                 const auto w = p.payload;
                 require(w.size() >= 2 && w[0] < 0x400 && w.size()-1 <= 0x400-w[0]);
@@ -211,6 +231,11 @@ public:
                     if (header == 0xc0022000) {
                         // Only skip a child with an immutable false predicate.
                         const auto jump = scoped_predicated_jump(tail.first(count));
+                        if (inventory) {
+                            require(inventory->operands().contains({jump.predicate,8,IndexedOperand::Source::mapping}));
+                            const auto it = std::ranges::find(memory,jump.predicate,&gpu::Snapshot::address);
+                            require(it != memory.end() && it->data.size() == 8);
+                        }
                         const auto predicate = gpu::resource_range(jump.predicate,8,memory);
                         require(std::ranges::all_of(predicate,[](auto byte) { return !byte; }));
                     } else {
