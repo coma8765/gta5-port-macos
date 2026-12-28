@@ -56,3 +56,46 @@ microseconds and exclude guest execution, image mapping and code emission.
 The hit costs more than an empty lookup. A net benefit depends on avoiding
 enough sampling or baseline execution. These timings establish neither a
 gameplay improvement nor native machine-code reuse.
+
+## Checked owner integration
+
+The no-header checked CPU inspects only the immutable executable allocation
+containing its first owner PC. A program with multiple executable allocations
+therefore has partial recipe coverage. The cache never retains an RX pointer.
+A text-epoch change invalidates outstanding hints. Only completed promotions
+in the final epoch are eligible for saving. At teardown the owner takes
+that snapshot, joins the optimizer, releases its file lease and rechecks
+the current image before saving a changed batch. Unchanged batches avoid
+disk writes. A miss leaves the normal first-touch compiler running.
+
+```mermaid
+flowchart LR
+    RX[Loaded RX allocation] --> Find[Validate recipe file]
+    Find -->|Hit| Hint[Offer offsets for this epoch]
+    Find -->|Miss| Sample[Count taken edges]
+    Hint --> Decode[Decode reached PC locally]
+    Sample --> Decode
+    Decode --> Check[Check register loop and epoch]
+    Check --> Emit[Emit ARM locally]
+    Emit --> Install[Publish on owner]
+    Install --> Save[Save completed hints after drain]
+```
+
+Build `cold_recipes_test` with checked FEX IR and no linked header. Run
+`cpu.cold_recipes` for direct compiler checks, then `cpu.cold_recipe_session`
+for three separate processes against one temporary directory. The first
+uses warm policy with an empty directory. The second consumes its generated
+hint. The last uses the strict cold policy against the populated directory.
+Cold policy performs no file reads or writes. No preflight path is changed.
+
+In two shared-host Release repetitions of the process fixture, each initial
+miss saved one 188-byte record file. Both hits moved the optimization
+request to the first two-iteration visit. Both misses waited until the
+following 128-iteration visit. The hits consumed one hint each and took
+81.083 and 89.042 microseconds for session cache preparation. Both emitted
+84 bytes of fresh ARM code, with 208 and 250 nanoseconds of publication
+time. The optimized loop ran 49 times on both paths. The fixture sleeps
+between calls to let the worker finish, so these observations cannot
+establish a throughput improvement or application-level startup time.
+`ARM_RECIPE_SESSION` measures cache preparation separately from compiler
+setup and reports hints actually consumed by a matching decoded block.
