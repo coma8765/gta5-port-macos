@@ -182,7 +182,24 @@ class Cases(unittest.TestCase):
             verify()
         (run / 'samples' / 'one.rgba').write_bytes(b'visible')
         log = run / 'stderr.log'
-        log.write_text('\n'.join(log.read_text().splitlines()[:-1]))
+        self.configure(PS5_ARM_WARM_HEADERS=header)
+        with self.assertRaisesRegex(ValueError, 'missing warm metadata'):
+            verify()
+        (self.build / 'arm_modules-0.bin').write_bytes(b'metadata')
+        with self.assertRaisesRegex(ValueError, 'missing warm module opt-in'):
+            verify()
+        startup.save(run / 'options.json', {'PS5_FEX_TIMING': '0', 'PS5_EXPERIMENT_ARM_COLD': '1'})
+        with self.assertRaisesRegex(ValueError, 'module evidence'):
+            verify()
+        log.write_text('ARM_MODULE result=hit reason=ok lookup_ns=11 validation_ns=21 '
+                       'relocation_ns=7 publication_ns=2 fixed=1 services=1\n' + log.read_text())
+        self.assertEqual(verify()['module']['validation_ns'], 21)
+        log.write_text(log.read_text().replace('result=hit', 'result=miss'))
+        with self.assertRaisesRegex(ValueError, 'warm module unavailable'):
+            verify()
+        self.configure(PS5_ARM_NATIVE_HEADER=header)
+        startup.save(run / 'options.json', {'PS5_FEX_TIMING': '0'})
+        log.write_text('\n'.join(log.read_text().splitlines()[1:-1]))
         with self.assertRaises(ValueError):
             verify()
 

@@ -144,8 +144,8 @@ handoffs. A worker synchronously returns before the next owner handoff.
 Drain outstanding callbacks, join the workers, then destroy the dispatcher.
 Its pin is released after the index and grants. A null pin fails closed.
 `Machine`, C++ spans and function pointers stay inside the host adapter.
-Dynamic loading and cache serialization remain separate work in #1124 and
-#1130.
+The experimental warm metadata path below keeps native bindings inside
+the signed host. Cache serialization remains separate work in #1130.
 
 For an isolated call-cost check, build `native_fixed_pages_test` with
 `PS5_ARM_NATIVE_FIXTURE=ON` and `PS5_ARM_FIXED_PAGES=ON`, then run
@@ -155,6 +155,66 @@ Both paths check the full charge count, accumulator and fixed-page grant.
 The timed samples exclude admission and measure CPU time for the entire
 batch. Use a second fixture build with fixed pages off and
 `PS5_ARM_SERVICE_RESUME=ON` for the multi-program compiled service tests.
+
+### Experimental warm metadata (#1124)
+
+For a trusted combined owner build, leave both linked header selectors
+empty. In the usual checked Release configuration add
+
+```sh
+cmake -S . -B "$BUILD" -DPS5_ARM_NATIVE_HEADER= -DPS5_ARM_NATIVE_HEADERS= \
+  "-DPS5_ARM_WARM_HEADERS=$PRIVATE/a.hpp;$PRIVATE/b.hpp" \
+  -DPS5_ARM_FIXED_PAGES=ON -DPS5_ARM_SERVICE_RESUME=ON
+cmake --build "$BUILD" --target ps5_live
+PS5_EXPERIMENT_ARM_COLD=1 "$BUILD/ps5_live" "$SOURCE" --execute-session
+```
+
+Use ordinary session inputs and limits. Keep the generated
+`arm_modules-<index>.bin` files beside the executable. They contain private
+guest text, relative entry records and fallback hints. The signed host
+contains the trusted entry banks, expected package digests and image
+descriptors. The current catalog shares up to eight distinct fixed pages
+across headers. An unsupported catalog fails the build.
+
+```mermaid
+flowchart LR
+    RX[Immutable RX allocation] --> ID[Select one compatible owner]
+    ID --> Check[Check package size and digest]
+    Check --> Bind[Bind host ordinals and verify text]
+    Bind --> Publish[Pin program and publish index]
+    Publish --> Drain[Drain callbacks and join workers]
+    Drain --> Release[Release index and package]
+```
+
+Only the runtime build chooses package names. The loader reads a bounded
+regular file into owned storage and checks the same bytes it decodes.
+A miss publishes no entry. Each ordinary or bridge relocation must agree
+with its signed ordinal and guest PC. The only permitted service ABI is
+the checked scalar callback supplied by the current dispatch. Page grants
+start empty in each machine and clear on service entry. A changed text
+epoch revalidates the pinned identity. A new image needs a new session.
+
+On a hit, `ARM_MODULE` measures four consecutive elapsed intervals.
+Lookup includes the complete loaded image digest. Validation includes file
+I/O and package hashing. Relocation includes descriptor and span checks,
+entry binding and bridge validation. Publication includes the dispatcher
+index and pin. The `fixed` and `services` fields identify compiled features.
+Confirm actual use with execution counters and the synthetic revocation
+test. These intervals overlap CPU preparation and must not be added to it.
+
+The hardened development host rejected a separate ad hoc signed library
+under platform library validation. This approach keeps library validation
+enabled. It releases package data after the worker and owner handoffs
+drain. Native functions still have process lifetime, so adding an optimized
+title requires rebuilding the signed host. Startup inventory treats this
+build as prelinked. It cannot qualify as an independent warm installation
+or a clean cold launch. A platform-approved independently signed code
+provider remains open.
+
+Run `cpu.native_modules` to check same-PC owner selection, a crossing
+bridge, GPU-only permission changes, worker callback lifetime, and
+incompatible or corrupt packages. Compare against an ordinary linked
+control with the same owner header and replay inputs.
 
 ### Dispatch
 
