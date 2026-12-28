@@ -525,3 +525,9 @@ to a writable location. No private applications or shader libraries are included
 Test and Benchmark run independently after Build. Test uses the normal
 build tree. Benchmark exercises the packaged CLI on a generated guest
 and reports [elapsed time before GPU dispatch](docs/session-bench.md#first-submission-diagnostic-without-rendering).
+
+Build reuses the test bundle and both ZIPs when the hosted image, tool paths,
+workspace and tracked build inputs match. Only this README and the docs
+directory are excluded from the input fingerprint. Changes to code, build
+recipes or workflows trigger a rebuild with the compiler and dependency
+caches. Test and Benchmark run again on every workflow run.
