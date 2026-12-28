@@ -19,6 +19,7 @@
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
+#include "cpu/native_session.hpp"
 #include "ps5/content.hpp"
 #include "ps5/cpu.hpp"
 
@@ -27,6 +28,7 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
+#include <stop_token>
 #include <stdexcept>
 
 namespace ps5::runtime {
@@ -1245,8 +1247,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return;
     }
     const auto* clockless_mode = std::getenv("PS5_EXPERIMENT_ARM_CLOCKLESS");
-    const bool clockless = clockless_mode &&
+    bool clockless = clockless_mode &&
         clockless_live_launch(clockless_mode, mode, prep.limits, cpu::arm_native_active(*engine));
+    // A native-capable engine may still decline the loaded text. Keep the
+    // original preparation limit and cancellation through image validation.
+    if (const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
+        clockless && runtime && std::string_view(runtime) == "1") {
+        std::stop_callback cancel(prep.limits.cancel, [&] { engine->cancel(); });
+        clockless = cpu::prepare_arm_session(*engine, prep.deadline);
+        prep.check();
+    }
     run_prepared(*engine, startup, result, prep.limits, clockless ? Clock::time_point::max() : prep.deadline);
     if (through == Through::launch)
         report.texture_source_released = result.verified_releases == 1 &&

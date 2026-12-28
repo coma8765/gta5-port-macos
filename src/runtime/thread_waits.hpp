@@ -33,6 +33,7 @@ class ThreadWaits {
     size_t retries{};
     std::optional<uint64_t> saved_caller;
     explicit ThreadWaits(Session& owner) : session(owner) {}
+    void pause(unsigned thread);
     bool owns_parent(unsigned thread) const {
         return handoff_child && !waiting.empty() && waiting.front().event.thread == thread;
     }

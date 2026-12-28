@@ -2,6 +2,45 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
+## Native execution ownership
+
+Use `PS5_EXPERIMENT_ARM_RUNTIME=1` on a compatible, cancellable live launch.
+The preset fills missing component settings and respects explicit opt-outs.
+Leave it unset for the original checked adapter. The image must match under
+the finite preparation limit, including any separately generated text across
+page boundaries. Finite execution limits, unavailable worker fences and
+unmatched images retain checked dispatch. Services and guest timers keep
+their normal scheduling and external cancellation.
+
+The native loop owns the resident guest's integer registers, split vector
+lanes, compact flags, PC, TLS, FP controls and remaining charges. The guest
+stack stays in checked guest memory. A service publishes the controls and
+stack pointer. A validated RET can forward controls to the same context.
+A switch spills dirty state before restoring the other guest. Host code
+writes invalidate prepared text even before the first guest is created.
+
+On a missing entry or a refused operation, the checked frontend gets one
+instruction. A refill retries that instruction with the same remaining work.
+After retirement, the native loop checks the resulting PC again. A genuine
+refusal leaves the reference engine at the exact original instruction.
+A blocked child releases engine ownership while parked on its existing host.
+The scheduler rechecks the actual wakeup and service result before dispatch.
+Only retirement releases that host for slot reuse.
+
+Detailed runs emit cumulative `ARM_OWNER` rows with frame number, native loop
+entries, checked adapter entries and fallback requests. Dispatch diagnostics
+record `O` for native ownership and `D` for checked adapter selection. Neither
+counts as a productive ARM entry. A request may require multiple FEX calls.
+Use `tools/arm_runtime_criteria.py --require-dispatch` on the detailed trace.
+Compare physical entries and calls to a separate matched control for the
+legacy counts. Keep both traces private.
+
+Run `cpu.native_owner` with the generated fixture for exact routing checks.
+For the paired microbenchmark, run
+`python3 -B tests/cpu/native_owner.py BUILD/native_owner_test --benchmark`
+under the exclusive host lock on an idle machine. It alternates the control
+and preset in both orders with the same work and no dispatch tracing.
+
 ## Build and run
 
 Use only authorized input and a trusted compiler. The generated header is C++ source. It contains private instruction bytes, as do the resulting objects and executable. Keep the profile, header, build directory, plans and logs outside the repository. Never use a header supplied by an untrusted source.
@@ -57,6 +96,35 @@ Only a direct call continuation that consumes its entire extent in fewer than 16
 The extra instruction counts toward both the 16-instruction sequence limit and the shared limit of 1,024 new instructions. Each added instruction receives a cold entry with zero profile weight. Conflicting evidence or an empty result fails generation.
 
 The runtime checks immutable text as usual. Fallback handles the end of the new sequence and any declined instruction. Check charge counts and the live replay separately. A candidate entry in the header does not guarantee a successful execution.
+
+### Compile an instruction that crosses two executable pages
+
+Add `--page-bridges` to the `--startup-text` invocation for the native runtime
+experiment. An N0 publication can count a final instruction while omitting
+its bytes when it crosses a 4 KiB page boundary. The compiler requires
+a fully decoded prefix exactly one instruction short, an existing compiled
+fallthrough, and a complete, count-matched publication at the next compiled
+block. It decodes one supported straight-line instruction from the separate
+image. Any overlapping publication, even an empty record, excludes the gap.
+Generation requires at least one qualifying gap.
+
+If the gameplay selection omitted the entire prefix, the compiler can add
+it to the same entry after an existing compiled fallthrough. The preceding
+publication must be complete and count-matched. The prefix must be isolated
+from other publications and decode fully to supported straight-line code.
+Only after such a prefix can the crossing instruction also be a direct CALL.
+Both callee and return must have complete, independently compiled entries.
+The ordinary stack guard applies and RET reads the live return address.
+Including the page crossing must reproduce the declared count. Each entry
+is limited to 64 instructions and the table to 1,024 instructions in total.
+
+The compiler emits a separate table and keeps the original entries, direct
+edges, warm hints and validation spans intact. With
+`PS5_EXPERIMENT_ARM_RUNTIME=1`, admission also checks the full bytes across
+both immutable pages. Only the admitted dispatcher uses this table on a
+lookup miss. Each instruction uses its ordinary guards and costs one charge
+on retirement. Continuing across the gap within a productive ARM entry
+does not add another entry. Refused operations retain checked recovery.
 
 ### Train the CPU compiler on a private replay
 
@@ -276,6 +344,45 @@ mode the engine independently reads all three controls from Unicorn
 before reuse and fails on any mismatch. Require a positive `resumed`
 count equal to `verified` in this mode. Compare complete signed replays
 including scheduler transitions, outputs and final state in both orders.
+
+### Compiled scalar imports
+
+Generate with `tools/arm_native.py --compiled-services` in addition to the
+usual program options. Build with `-DPS5_ARM_SERVICE_RESUME=ON`. The
+generated hooks are inert unless `PS5_EXPERIMENT_ARM_RUNTIME=1` selects
+the runtime preset on a compatible primary launch. The preset supplies
+clockless execution, page spans, worker fences, shared inputs, SMEM scratch,
+lazy state and service resume where unset. Existing options take precedence.
+In particular, service resume set to `0` or `verify` disables compiled calls.
+The launch retains its preparation deadline until the loaded text matches.
+
+Only the ordinary single-runnable main-thread drain can lend the CPU a
+prepared `sinf` or `cosf` binding. The live generated PLT exit must match
+the immutable direct CALL, jump, slot, stub, TLS and stack word. The CPU
+may inspect a single-page instruction on execute-only text without granting
+guest data reads. It drops borrowed ranges and checks cancellation and the
+remaining budgets.
+Tracing, finite deadlines, nonfinite inputs and overlapping GPU writes
+take the ordinary path. Disjoint pending writes require active page fences.
+The existing scalar helper replaces just the low float in XMM0.
+
+Before the helper, a decline leaves the import trap unconsumed. After it,
+a failed live return check leaves the guest RET pending. After a committed
+RET, dispatch continues at the actual target even when it lacks a generated
+block. A successful call charges the trap and preserves the separate logical
+return and caller quanta. Internal transfers add no ARM entries. Detailed
+logs emit `ARM_COMPILED_SCALAR` with completed and pending counts per frame.
+The outer clock charges the helper body once as service time.
+
+For the synthetic comparison use `-DPS5_ARM_NATIVE_FIXTURE=ON` with service
+resume enabled and the default page and tracing options. Run
+`cpu.native_service_xmm`, `cpu.native_service_calls`,
+`cpu.native_service_resume` and `runtime.native_scalar_calls`. On an idle
+host under the exclusive benchmark lock, run the signed Release
+`native_service_resume_test --bench checked` and `--bench compiled` in both
+orders, then repeat with `miss` appended to each. Each process measures
+100,000 complete synthetic calls, including the ordinary path on a miss.
+Use separate detailed and upper-only lag-one replays for application results.
 
 ### Worker-local register checks
 

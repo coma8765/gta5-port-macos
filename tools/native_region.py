@@ -133,13 +133,29 @@ def grants(path, blocks):
     return probes, slots
 
 
+def service_call(i):
+    """Only a canonical PLT JMP supplies a fixed slot, never a binding."""
+    if i.mnemonic == 'jmp' and i.size == 6 and i.bytes[:2] == b'\xff\x25':
+        slot = i.address + i.size + i.disp
+        if 0 < slot <= LIMIT - 8:
+            return f'm.try_service({literal(i.address)}, {literal(slot)});'
+
+
+def indirect_exit(i, commit, compiled_services):
+    # Publish all live state and retire the JMP before admission. Neither
+    # a guard miss nor an accepted service can reuse this path's grants.
+    if compiled_services and (call := service_call(i)):
+        return f'{{ {commit} {call} return; }}'
+    return 'return ' + commit
+
+
 def tail(target, dispatch_stats):
     """Only guest edges count. Wrapper, guard and resume calls are plumbing."""
     event = 'if (m.links) ++m.links->tails; ' if dispatch_stats else ''
     return f'{event}[[clang::musttail]] return {target}(m);'
 
 
-def emit(path, blocks, bind, lower, fuse, *, dispatch_stats=False):
+def emit(path, blocks, bind, lower, fuse, *, compiled_services=False, dispatch_stats=False):
     """Generate a straight-line fast path and a state map per side exit.
 
     The entry wrapper proves a sufficient budget for the entire path.
@@ -200,7 +216,8 @@ def emit(path, blocks, bind, lower, fuse, *, dispatch_stats=False):
                     # RET/indirect control has actually loaded and validated
                     # its target. On a mismatch exit with the observed target.
                     check = f'if (target != {literal(nxt)}) ' if nxt else ''
-                    put(f'    {check}return {save("target", index+1)}')
+                    leave = indirect_exit(i, save("target", index+1), compiled_services)
+                    put(f'    {check}{leave}')
                 else:
                     target = nxt or edges[0]
                     if cc is not None:

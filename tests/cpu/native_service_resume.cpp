@@ -1,11 +1,15 @@
 // A generated integer fixture enters an arbitrary service through RET.
 // Compare its continuation with a complete reference Unicorn execution.
 #include "ps5/cpu.hpp"
+#ifdef PS5_ARM_SERVICE_RESUME
+#include "native_service_compiled.hpp"
+#endif
 #include <array>
 #include <bit>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -156,7 +160,29 @@ auto state(const Exit& e) {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--compiled") {
+#ifdef PS5_ARM_SERVICE_RESUME
+        using Test = compiled_service::Case;
+        for (auto test : {Test::normal, Test::missing, Test::redirected, Test::after_cancel,
+                          Test::before_cancel, Test::short_budget, Test::exhausted, Test::disabled,
+                          Test::finite_deadline, Test::stop_at_ret, Test::resume_disabled,
+                          Test::checked_prefix, Test::unprepared})
+            compiled_service::compare(test);
+        return 0;
+#else
+        return 77;
+#endif
+    }
+#ifdef PS5_ARM_SERVICE_RESUME
+    if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--bench") {
+        const std::string_view mode = argv[2];
+        check(mode == "checked" || mode == "compiled", "expected checked or compiled");
+        check(argc == 3 || std::string_view(argv[3]) == "miss", "expected miss");
+        compiled_service::bench(mode == "compiled", argc == 4);
+        return 0;
+    }
+#endif
     std::array<uint8_t,43> image;
     check(std::fread(image.data(),1,image.size(),stdin) == image.size(),"fixture input");
     for (int k = 0; k < count; ++k) {

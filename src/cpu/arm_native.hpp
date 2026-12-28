@@ -8,6 +8,7 @@
 
 namespace ps5::cpu::arm_native {
 struct Machine;
+struct ScalarRun;
 struct Program;
 // Internal register convention for generated blocks only. Every direct
 // edge, resume wrapper and indirect function pointer must agree.
@@ -34,11 +35,29 @@ public:
     }
 };
 
+// One guest owns the resident bank until publication to a service, a
+// different guest or the reference engine. The split SIMD and integer
+// slots are shared with checked execution, never copied between backends.
+// TLS is preserved in the guest context. Generated code cannot modify it.
+struct Bank {
+    uint64_t* gpr;
+    void* lo;
+    void* hi;
+    uint64_t pc, left, tls;
+    uint32_t flags, mxcsr;
+    bool fp_enabled;
+    uint16_t dirty{};
+};
+enum class Exit { service, stop, yield, cancelled, invalidated, fetch, fence, unsupported };
+
 // No generated program can select a host pointer. A guest target must match
 // an entry compiled into this binary and the immutable text generation.
 class Dispatcher {
     uint64_t generation{};
     const Program* selected{};
+    const Program* admitted{};
+    uint64_t owner_generation{};
+    Block owned_lookup(uint64_t) const;
     std::vector<Entry> table;
     WindowCache windows;
     // Keep the layout independent of private build definitions.
@@ -82,6 +101,15 @@ public:
     static bool has_warm_sites();
     std::span<const uint64_t> warm_sites() const;
     bool validate_generation(FexMemory&);
+    bool admit(FexMemory&);
+    bool current(FexMemory& memory) {
+        return owner_generation == memory.text_epoch() || (admitted && admit(memory));
+    }
+    // A checked step may refill as often as required, but must either
+    // retire one instruction or return the precise recovery boundary.
+    using Step = bool (*)(void*, Bank&);
+    Exit run(Bank&, FexMemory&, uint64_t stop, uint64_t service, uint8_t& cancel,
+             bool gpu_pending, bool scoped_ss, void* opaque, Step, ScalarRun* scalar = nullptr);
     ~Dispatcher();
     void fallback(uint64_t pc, uint64_t retired);
     void report_fallbacks(uint64_t frame);
@@ -89,6 +117,7 @@ public:
     uint64_t execute(Block, FexMemory&, uint64_t* regs, void* xmm, void* high,
                      uint32_t& mxcsr, uint16_t& modified,
                      uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                     uint64_t service, uint8_t& cancel, bool scoped_ss = false);
+                     uint64_t service, uint8_t& cancel, bool scoped_ss = false, bool owned = false,
+                     ScalarRun* scalar = nullptr);
 };
 }

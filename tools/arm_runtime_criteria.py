@@ -4,6 +4,8 @@
 
 Use --require-dispatch for a dispatch diagnostic build. Every frame must
 have both counters and an event trace when either record is present.
+An owner event requires matching cumulative ARM_OWNER counts on every
+frame. Normal builds can report ownership without dispatch diagnostics.
 The inclusive window is reported separately. Every frame from 1 through the
 expected final frame must pass, including startup. Output is aggregate JSON.
 Exit 0 means the recorded criteria passed, 1 indicates a missed target and
@@ -36,22 +38,37 @@ DISPATCH = ('local', 'tails', 'lookup_hits', 'lookup_misses', 'outer', 'entries'
             'checked', 'retries', 'empty', 'reference')
 # The base FEX schema may include four link counters and four checked IR counters.
 WIDTHS = {'ARM_NATIVE': (9,), 'FEX_FRAME': (29, 33, 37), 'FEX_COMPILE': (5,),
+          'ARM_OWNER': (4,),
           'ARM_DISPATCH': (1 + len(DISPATCH),), 'ARM_DISPATCH_TRACE': (2,),
           'ARM_DEADLINE': (3,), 'ARM_DUE': (3,)}
 FIELDS = {'ARM_WARM': {'regions', 'compile_ns', 'bytes', 'wall_ns'},
           'FEX_DEADLINE_500X': {'interval', 'polls', 'skipped'}}
 
 
-def trace_counts(seq, events):
+def trace_counts(seq, events, *, ownership=False):
     # Reduce private events immediately. A retry is one checked call, and
     # can also be empty. Stops and services can enter D without a fallback.
     if events == '-':
         events = ''
-    d, a, f, z, r, e, u = (events.count(key) for key in 'DAFZREU')
-    require((not events or events.startswith('D')) and d+a+f+z+r+e+u == len(events) and
-            not any(pair in events for pair in ('DR', 'DE', 'AR', 'AE', 'UR', 'UE')),
+    d, o, a, f, z, r, e, u = (events.count(key) for key in 'DOAFZREU')
+    require((not events or events.startswith(('D', 'O'))) and d+o+a+f+z+r+e+u == len(events) and
+            not any(pair in events for pair in ('OR', 'OE', 'DR', 'DE', 'AR', 'AE', 'UR', 'UE')),
             'invalid ARM_DISPATCH_TRACE events')
-    return uint(seq), d, a, f+z+r+e, r+e, z+e, u
+    counts = uint(seq), d, a, f+z+r+e, r+e, z+e, u
+    if not ownership:
+        return counts  # Same layout as the ARM_DISPATCH fields used by the fixture.
+    # Only first attempts under O are owner requests. Retries still count
+    # as checked calls, as do all attempts under the checked adapter D.
+    requests = f+z if o else 0
+    if o and d:
+        native = False
+        requests = 0
+        for event in events:
+            if event in 'OD':
+                native = event == 'O'
+            elif native and event in 'FZ':
+                requests += 1
+    return (*counts, o, requests)
 
 
 def parse(lines, last, require_dispatch=False):
@@ -65,7 +82,7 @@ def parse(lines, last, require_dispatch=False):
         if tag in WIDTHS:
             series = rows[tag]
             require(len(fields) in WIDTHS[tag], 'invalid ' + tag + ' width')
-            row = trace_counts(*fields) if tag == 'ARM_DISPATCH_TRACE' else tuple(map(uint, fields))
+            row = trace_counts(*fields, ownership=True) if tag == 'ARM_DISPATCH_TRACE' else tuple(map(uint, fields))
             require(not series or len(row) == len(series[0]), 'changing ' + tag + ' width')
             # Partial deadline telemetry can report observed reads, never a pass.
             previous = series[-1][0] if series else 0
@@ -85,6 +102,8 @@ def parse(lines, last, require_dispatch=False):
     if require_dispatch or rows['ARM_DISPATCH'] or rows['ARM_DISPATCH_TRACE']:
         for tag in ('ARM_DISPATCH', 'ARM_DISPATCH_TRACE'):
             require(len(rows[tag]) == last, 'incomplete ' + tag)
+    if rows['ARM_OWNER'] or any(trace[7] for trace in rows['ARM_DISPATCH_TRACE']):
+        require(len(rows['ARM_OWNER']) == last, 'incomplete ARM_OWNER')
     require('ARM_WARM' in markers, 'missing ARM_WARM')
     return rows, markers
 
@@ -138,8 +157,8 @@ def reconcile(rows, frames):
     for frame, fex, stats, trace in zip(frames, rows['FEX_FRAME'], rows['ARM_DISPATCH'],
                                        rows['ARM_DISPATCH_TRACE'], strict=True):
         seq, entries, calls, _, retired, _ = frame
-        require(stats[5:] == trace[1:], f'dispatch trace mismatch at frame {seq}')
-        _, arm, checked, _, empty, fallback = trace[1:]
+        require(stats[5:] == trace[1:7], f'dispatch trace mismatch at frame {seq}')
+        _, arm, checked, _, empty, fallback = trace[1:7]
         require((arm, checked, fallback) == (entries, calls, fex[19] - reference) and
                 checked - empty <= retired and bool(checked - empty) == bool(retired),
                 f'dispatch counter mismatch at frame {seq}')
@@ -147,6 +166,27 @@ def reconcile(rows, frames):
         for key, value in zip(DISPATCH, stats[1:], strict=True):
             totals[key] += value
     return dict(frames=len(frames), **totals)
+
+
+def ownership(rows, frames):
+    previous = (0, 0, 0)
+    for owner, frame in zip(rows['ARM_OWNER'], frames, strict=True):
+        seq, _, calls, _, retired, _ = frame
+        runs, adapter, requests = (a-b for a, b in zip(owner[1:], previous, strict=True))
+        require(runs >= 0 and adapter >= 0 and runs + adapter > 0 and
+                0 <= requests <= calls and (runs or not requests) and
+                (adapter or (bool(requests) == bool(calls) and retired <= requests)),
+                f'inconsistent ARM_OWNER counters at frame {seq}')
+        if rows['ARM_DISPATCH_TRACE']:
+            trace = rows['ARM_DISPATCH_TRACE'][seq-1]
+            require((runs, adapter, requests) == (trace[7], trace[1], trace[8]),
+                    f'owner trace mismatch at frame {seq}')
+            # With no adapter slice, every productive checked attempt
+            # must return to the owner after exactly one instruction.
+            require(adapter or retired == calls - trace[5],
+                    f'owner fallback exceeded one instruction at frame {seq}')
+        previous = owner[1:]
+    return dict(runs=previous[0], adapter=previous[1], requests=previous[2])
 
 
 def compile_cost(rows, warm):
@@ -203,6 +243,8 @@ def assess(lines, first, last, *, require_dispatch=False):
                       window=share(frames[first-1:]), compilation=compile_report, deadlines=evidence)
         if rows['ARM_DISPATCH']:
             report['dispatch'] = reconcile(rows, frames)
+        if rows['ARM_OWNER']:
+            report['ownership'] = ownership(rows, frames)
         return report
     except Invalid as exc:
         return dict(status='unverified', reason=str(exc))

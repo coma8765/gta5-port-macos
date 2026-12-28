@@ -1,4 +1,5 @@
 #include "arm_native.hpp"
+#include "native_service_text.hpp"
 #ifdef PS5_ARM_WINDOW_REPLAY
 #include "arm_window_replay.hpp"
 #endif
@@ -6,6 +7,7 @@
 #include "guest_integer.hpp"
 #include "arm_fp.hpp"
 #include <algorithm>
+#include <mach/mach_time.h>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -32,6 +34,8 @@ struct Machine {
     uint64_t blocks{};
 
     bool refused{};
+    ScalarRun* scalar{};
+    uint64_t replenished{};
     Dispatcher::Links* links{};
 #ifdef PS5_ARM_WINDOW_REPLAY
     WindowReplay* replay{};
@@ -158,6 +162,33 @@ struct Machine {
         uint64_t start{}, size{};
         uint8_t* host{};
     } stack[2]{};
+    // The emitted PLT exit has already published the jump and all registers.
+    // Nothing below can consume a trap on a refused admission.
+    [[gnu::noinline]] void try_service(uint64_t plt, uint64_t slot) {
+        if (!scalar || !left || pc == stop || service ||
+            scalar->calls.completed >= scalar->calls.max_calls) return;
+        stack[0] = stack[1] = {};
+#ifdef PS5_ARM_FIXED_PAGES
+        page_grants.fill(nullptr);
+#endif
+        depth = 0;
+        const auto rsp = r[4];
+        if (!scalar->invoke(*scalar, plt, slot, pc, rsp, xmm)) return;
+        modified |= 1;
+        // The helper has run. Publish the exact pending C3 if the live
+        // return check failed. Never fall back to the INT3 in that case.
+        if (scalar->calls.pending_ret) {
+            refuse(pc + 1, left);
+            return;
+        }
+        r[4] += 8;
+        pc = scalar->target;
+        ++scalar->calls.completed;
+        replenished += scalar->quantum - left;
+        scalar->closed += scalar->quantum - left + 1;
+        left = scalar->quantum;
+    }
+
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
 #ifdef PS5_ARM_WINDOW_REPLAY
@@ -297,6 +328,8 @@ struct Program {
     std::span<const Span> text;
     std::span<const Entry> code;
     std::span<const uint64_t> hints{};
+    std::span<const Span> bridge_text{};
+    std::span<const Entry> bridges{};
 };
 #include PS5_ARM_NATIVE_HEADER
 #if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
@@ -305,7 +338,12 @@ struct Program {
 #ifndef PS5_ARM_NATIVE_REGISTRY
 static constexpr Program programs[] = {{spans, entries,
 #ifdef PS5_ARM_WARM_SITES
-    warm_sites
+    warm_sites,
+#else
+    {},
+#endif
+#ifdef PS5_ARM_PAGE_BRIDGES
+    bridge_spans, bridge_entries
 #endif
 }};
 #endif
@@ -464,8 +502,8 @@ std::span<const uint64_t> Dispatcher::warm_sites() const {
     return selected ? selected->hints : std::span<const uint64_t>{};
 }
 
-static bool matches(const Program& program, FexMemory& memory) {
-    for (auto [pc, code] : program.text) {
+static bool matches(std::span<const Span> text, FexMemory& memory) {
+    for (auto [pc, code] : text) {
         if (code.empty()) return false;
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
@@ -480,10 +518,12 @@ static bool matches(const Program& program, FexMemory& memory) {
 
 bool Dispatcher::validate_generation(FexMemory& memory) {
     if (generation != memory.text_epoch()) {
+        owner_generation = 0;
+        windows = {};
         ++validations;
         const Program* match = nullptr;
         for (const auto& program : programs) {
-            if (!matches(program, memory)) continue;
+            if (!matches(program.text, memory)) continue;
             if (match) {
                 match = nullptr; // Never resolve overlapping identities by list order.
                 break;
@@ -501,16 +541,92 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
     return selected != nullptr;
 }
 
+bool Dispatcher::admit(FexMemory& memory) {
+    if (owner_generation == memory.text_epoch()) return true;
+    // A changed registry selection needs its own bounded startup. Only
+    // the originally admitted image may resume after a mapping change.
+    if (!validate_generation(memory) || (admitted && selected != admitted) ||
+        !matches(selected->bridge_text, memory)) return false;
+    admitted = selected;
+    owner_generation = generation;
+    return true;
+}
+
+Block Dispatcher::owned_lookup(uint64_t pc) const {
+    auto block = lookup(pc);
+    // The generator bounds each straight-line prefix to 64 instructions. The
+    // extra table is never consulted before independent image validation.
+    if (block || (pc & 4095) <= 4096 - 64 * 15 || !owner_generation) return block;
+    const auto entries = selected->bridges;
+    const auto it = std::ranges::lower_bound(entries, pc, {}, &Entry::pc);
+    return it != entries.end() && it->pc == pc ? it->run : nullptr;
+}
+
+Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t service,
+                     uint8_t& cancel, bool gpu_pending, bool scoped_ss, void* opaque, Step step,
+                     ScalarRun* scalar) {
+    for (;;) {
+        if (owner_generation != memory.text_epoch()) return Exit::invalidated;
+        const auto* code = bank.pc ? memory.text(bank.pc) : nullptr;
+        if (!code) return Exit::fetch;
+        if (bank.pc == stop || bank.pc == service) return Exit::stop;
+        if (!bank.left) return Exit::yield;
+        if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
+        if (gpu_pending && !memory.has_gpu_fences()) return Exit::fence;
+        if (*code == 0xcc) {
+            ++bank.pc;
+            --bank.left;
+            return Exit::service;
+        }
+        const auto start = trace_links ? mach_absolute_time() : 0;
+        ++probes;
+        uint64_t retired{};
+        if (auto b = owned_lookup(bank.pc)) {
+            uint16_t modified{};
+            uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
+            const auto closed = scalar ? scalar->closed : 0;
+            const auto completed = scalar ? scalar->calls.completed : 0;
+            retired = execute(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
+                              bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar);
+            if (bank.fp_enabled) bank.mxcsr = status;
+            bank.dirty |= modified;
+            if (scalar) {
+                // A compiled INT3 closes this slice. Its checked RET is
+                // charged by Session, then the caller gets a new slice.
+                bank.left += scalar->closed - closed;
+                bank.left -= scalar->calls.completed - completed;
+            }
+            bank.left -= retired;
+        }
+        if (trace_links) ticks += mach_absolute_time() - start;
+#ifdef PS5_ARM_DISPATCH_STATS
+        if (retired && trace_links) dispatch.record('A');
+#endif
+        if (scalar && scalar->calls.pending_ret) {
+            --bank.left; // The INT3 committed, but RIP still points at C3.
+            return Exit::stop;
+        }
+        if (retired) continue;
+        // A cancelled block can refuse without progress. Do not charge
+        // that instruction or treat cancellation as unsupported execution.
+        if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
+        // Even a zero-progress check can retire a fence or invalidate
+        // the conditions under which this service offer was made.
+        scalar = nullptr;
+        if (!step(opaque, bank)) return Exit::unsupported;
+    }
+}
+
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                             uint64_t service, uint8_t& cancel, bool scoped_ss) {
+                             uint64_t service, uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar) {
 #ifdef PS5_ARM_DISPATCH_STATS
     if (trace_links) exit = b ? "generation" : "unknown";
 #endif
     if (!b || !validate_generation(memory)) return 0;
 #ifdef PS5_ARM_NATIVE_REGISTRY
-    if (b != lookup(pc)) return 0; // Caller may hold a block from a previous generation.
+    if (b != (owned ? owned_lookup(pc) : lookup(pc))) return 0; // Caller may hold a block from a previous generation.
 #endif
 #ifdef PS5_ARM_MEMORY_STATS
     struct Restore {
@@ -522,6 +638,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
 #endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
+    m.scalar = scalar;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued
@@ -536,20 +653,22 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     if (trace_links && trace && trace->active()) m.trace = trace.get();
 #endif
     do {
-        const auto before = m.left;
+        const auto before = m.left - m.replenished;
         b(m);
-        if (before == m.left || !m.left || m.refused) break;
+        if (before == m.left - m.replenished || !m.left || m.refused) break;
         // Dynamic returns are resolved inside native dispatch. Direct edges
         // are compulsory tail calls, including backward branches.
-        b = lookup(m.pc);
+        b = owned ? owned_lookup(m.pc) : lookup(m.pc);
 #ifdef PS5_ARM_DISPATCH_STATS
         if (m.links) ++(b ? links.lookup_hits : links.lookup_misses);
 #endif
     } while (b);
+    const auto retired = limit + m.replenished - m.left;
 #ifdef PS5_ARM_DISPATCH_STATS
     if (m.links) {
-        dispatch.entries += limit != m.left;
-        if (m.refused) exit = "refused";
+        dispatch.entries += retired != 0;
+        if (scalar && scalar->calls.pending_ret) exit = "stop";
+        else if (m.refused) exit = "refused";
         else if (m.pc == stop) exit = "stop";
         else if (m.pc == service) exit = "service";
         else if (!m.left) exit = "budget";
@@ -569,10 +688,10 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     modified = m.modified;
     mxcsr = m.mxcsr;
 #ifdef PS5_ARM_MEMORY_STATS
-    memory_stats.charges += limit - m.left;
+    memory_stats.charges += retired;
 #endif
-    charges += limit - m.left;
-    entries += limit != m.left;
-    return limit - m.left;
+    charges += retired;
+    entries += retired != 0;
+    return retired;
 }
 }

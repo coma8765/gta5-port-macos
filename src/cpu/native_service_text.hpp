@@ -1,10 +1,41 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include <stop_token>
 
 namespace ps5::cpu {
+// Borrowed synchronously for one owner dispatch. Only the prepared runtime
+// can authorize a helper. Guest values never select a host address directly.
+struct NativeScalarService {
+    using Helper = float (*)(float);
+    void* context{};
+    Helper (*admit)(void*, uint64_t pc, uint64_t rsp, uint64_t fs,
+                    uint64_t ret, uint64_t slot, uint64_t plt){};
+    std::stop_token cancel;
+    uint64_t max_calls{}, completed{}, pending_ret{};
+};
+
+namespace arm_native {
+// A committed INT3 closes the current quantum. A checked RET owns a
+// separate dispatch, and the generated continuation gets a full quantum.
+struct ScalarRun {
+    NativeScalarService& calls;
+    uint64_t quantum;
+    void* owner;
+    bool (*invoke)(ScalarRun&, uint64_t plt, uint64_t slot, uint64_t trap, uint64_t rsp, uint8_t* xmm);
+    uint64_t closed{}, fs{}, target{};
+};
+}
+
 // Borrowed by the paused session owner. An epoch of zero forbids both
 // lookup and publication, even when a previous proof still matches.
 struct NativeServiceText {
+    // Inspect immutable instructions, including execute-only text. This
+    // grants no guest data access and cannot publish a pending GPU write.
+    virtual bool read_scalar_text(uint64_t, std::span<uint8_t>) { return false; }
+    virtual Exit run_with_scalar(unsigned, uint64_t, std::chrono::steady_clock::time_point,
+                                 uint64_t, NativeScalarService&) {
+        throw std::logic_error("unsupported_native_scalar_run");
+    }
 #ifdef PS5_ARM_SERVICE_PROBE
     struct Snapshot { bool resident{}, native{}, gpu_pending{}; };
     virtual Snapshot service_snapshot(unsigned) const { return {}; }

@@ -13,6 +13,7 @@
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
 #include "arm_native.hpp"
+#include "native_service_text.hpp"
 #endif
 #include "fex_checked_plan.hpp"
 #include "fex_goal30.hpp"
@@ -50,6 +51,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <utility>
 #include <stdexcept>
 #include <unordered_map>
 #include <string_view>
@@ -714,6 +716,8 @@ struct FexExecutor::Impl {
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
     std::unique_ptr<arm_native::Dispatcher> arm;
+    bool prepare_native{};
+    uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
     uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
     unsigned long long xmm_reads{}, xmm_writes{}, xmm_misses{};
@@ -1162,6 +1166,19 @@ struct FexExecutor::Impl {
         } else ++slot.short_runs;
     }
 
+    struct Attempt {
+        uint64_t initial, entry;
+        bool train{};
+        unsigned retries{};
+        uint64_t first_page{};
+        FexFPHelper fp{};
+        uint16_t* vector_hint{};
+        bool resume_native{};
+#ifdef PS5_ARM_DISPATCH_STATS
+        uint64_t refill_budget{};
+#endif
+    };
+
     // The checked frontend uses guest RIP throughout. The engine owner
     // serializes publication of mappings, code writes, and guest execution.
     // Never dispatch a private fragment through the guest-address context.
@@ -1176,7 +1193,8 @@ struct FexExecutor::Impl {
         auto& cpu = frame.State;
         const auto initial = r.remaining;
         const auto entry = r.pc;
-        bool train = false;
+        Attempt attempt{initial, entry};
+        auto& train = attempt.train;
         const auto start = detailed_timing ? now() : 0;
         bool imported = false;
         // Valid only after import and only until this continuous call exits.
@@ -1184,9 +1202,9 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_VEX_V1
         // Keep full YMM values across linked blocks, deadline polls and
         // checked refills. A fresh Unicorn handoff invalidates that residency.
-        FexFPHelper fp;
+        auto& fp = attempt.fp;
 #ifdef PS5_ARM_NATIVE_HEADER
-        bool resume_native = false;
+        auto& resume_native = attempt.resume_native;
         bool fp_checked = false;
         bool fp_enabled = false;
         // Before the first JIT handoff only generated ARM code needs the
@@ -1195,7 +1213,7 @@ struct FexExecutor::Impl {
         uint32_t compact_flags = flags;
 #endif
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
-        auto* const vector_hint = vector_hints
+        auto* const vector_hint = attempt.vector_hint = vector_hints
             ? &(*vector_hints)[(entry ^ (entry >> 12)) % vector_hints->size()] : nullptr;
 #endif
         fenv_t env;
@@ -1260,13 +1278,7 @@ struct FexExecutor::Impl {
             r.decline = why;
             return leave(Boundary::fallback);
         };
-        unsigned retries = 0;
-#ifdef PS5_ARM_DISPATCH_STATS
-        // A successful data or vector refill retries the same instruction
-        // only if no guest work intervenes before the next ExecuteThread.
-        uint64_t refill_budget = 0;
-#endif
-        uint64_t first_page = 0;
+        auto& retries = attempt.retries;
         for (;;) {
             const auto* code = r.pc ? memory.text(r.pc) : nullptr;
             if (!code) return decline(Decline::code_fetch);
@@ -1515,250 +1527,260 @@ struct FexExecutor::Impl {
                 }
                 if (!limit) continue;
             }
-#ifdef FEXCORE_N0_TRACE
-            if (hooks.n0) hooks.n0->reset();
-#endif
-            run.Remaining = limit;
-            run.Stop = r.stop;
-            run.Service = r.service;
-            run.Cancelled = &r.cancelled;
-            run.FaultWidth = run.GuardExit = run.Entered = 0;
-            frame.SynchronousFaultData = {};
-            cpu.rip = r.pc;
-            const auto compiled = run.CompiledBlocks;
-            const auto t = detailed_timing ? mach_absolute_time() : 0;
-#ifdef FEXCORE_CHECKED_DIRECT_PAGE_V1
-            // Mirrors borrow the read-only TLB only for this dispatch.
-            // No tag survives a refill, protection change or GPU fence.
-            if (run.DirectPage) run.StackPage.Tag = run.DataPage.Tag = 0;
-#endif
-#ifdef PS5_ARM_DISPATCH_STATS
-            if (arm && detailed_timing) arm->dispatch.retries += refill_budget == r.remaining;
-#endif
-            ctx->ExecuteThread(thread);
-            const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
-            fex_ticks += ticks;
-            ++calls;
-            if (compiled == run.CompiledBlocks) ++hits;
-            else cold_ticks += ticks;
-            used = run.CompiledBlocks;
-            block_exits += run.Entered;
-            if (run.Entered) chained += run.Entered - 1;
-            if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
-            const auto retired = limit - run.Remaining;
-#ifdef PS5_ARM_DISPATCH_STATS
-            if (arm && detailed_timing) {
-                const bool retry = refill_budget == r.remaining;
-                arm->dispatch.record(retry ? (retired ? 'R' : 'E') : (retired ? 'F' : 'Z'));
-            }
-#endif
-#ifdef FEXCORE_N0_TRACE
-            if (hooks.n0) hooks.n0->record(run.Entered, retired, ticks_to_ns(ticks));
-#endif
-            if (retired && checked_plan.recording) checked_plan.observe(r.pc);
-#ifdef PS5_ARM_NATIVE_HEADER
-            if (arm) {
-                fex_retired += retired;
-#ifdef FEXCORE_CHECKED_VEX_V1
-                if (retired) resume_native = false;
-#endif
-                if (detailed_timing) arm->fallback(r.pc, retired);
-            }
-#endif
-            native += retired;
-            r.remaining -= retired;
-            r.pc = cpu.rip;
-            if (retired) retries = 0;
-
-            const auto trap = frame.SynchronousFaultData.TrapNo;
-#ifdef PS5_FEX_STATIC_HEADER
-            if (regions && regions->verifying())
-                regions->verify(memory, retired, cpu.rip, cpu.gregs,
-                                ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0),
-                                r.stop, r.service, trap == 14 || std::atomic_ref(r.cancelled).load());
-#endif
-            if (in_loop) {
-                ++inversion->calls;
-                inversion->fex_ticks += ticks;
-                if (inversion->live.count)
-                    inversion->verify(cpu, ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0),
-                                      retired, trap == 14 || std::atomic_ref(r.cancelled).load());
-            }
-            if (trap == 14) {
-                const auto addr = run.FaultAddress, size = run.FaultWidth;
-                const auto access = run.FaultPermission & ~8ULL;
-                const bool store = access == 6;
-                const bool unaligned = run.FaultPermission & 8;
-                if (!std::has_single_bit(size) || size > 32 || (!store && access != 4))
-                    throw std::runtime_error("fex_guest_fault");
-                // The opt-in bit applies only to IR which emits a checked
-                // unaligned operation. Every refill still fits one page.
-                if ((addr & 4095) > 4096 - size || (!unaligned && (addr & (size - 1)))) {
-                    // Pointer alignment varies with guest inputs. Throttle
-                    // only failed probes from live TCG after two misses at
-                    // this entry. Never cache an address or a fault, and
-                    // leave primary and linked executions unconditional.
-                    if (profit && !r.primary && initial == r.remaining) {
-                        auto& slot = indexed(entry);
-                        if (slot.known && slot.pc == entry && ++slot.skip >= 2) {
-                            slot.skip = 0;
-                            slot.hook_skip = 7;
-                        }
-                    }
-                    return decline(Decline::memory_alignment);
-                }
-                // Refill only ordinary memory. Never replay a committed
-                // prefix or continue after a second miss without progress.
-                ++refused;
-                // A checked indirect call or push can read one page and
-                // write a different stack page. Never retry a stale hit.
-                const uint64_t page = addr >> 12;
-                if (r.gpu_pending && memory.gpu_page(addr)) return decline(Decline::memory_gpu);
-                if (!retries) first_page = page;
-                if (++retries > 2 || (retries == 2 && page == first_page))
-                    return decline(store ? Decline::memory_write : Decline::memory_read);
-                // Count attempted host lookups, including permission and mapping failures.
-                const auto lookup_start = profile_refills ? mach_absolute_time() : 0;
-                const auto* mapped = store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size);
-                if (profile_refills) {
-                    lookup_ticks += mach_absolute_time() - lookup_start;
-                    ++lookup_probes;
-                }
-                if (!mapped) return decline(store ? Decline::memory_write : Decline::memory_read);
-                ++refills;
-#ifdef PS5_ARM_DISPATCH_STATS
-                refill_budget = r.remaining;
-#endif
-                continue;
-            }
-            if (trap != 3) throw std::runtime_error("fex_guest_exit");
-#ifdef FEXCORE_CHECKED_VEX_V1
-            if (run.VectorRequest) {
-                const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
-                if (missing == (1ULL << 17)) {
-                    // This instruction was refunded, including at a linked
-                    // successor. Retire it only within the current poll slice.
-                    if (fp_helper && run.Remaining && r.remaining && r.pc && r.pc != r.stop && r.pc != r.service &&
-                        !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
-                        // The helper uses only registers or the previously
-                        // checked source snapshot, never a fresh guest read.
-                        if (const auto* bytes = memory.text(r.pc)) {
-                            const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
-                            if (auto length = fp.retire(cpu, run, {bytes, span})) {
-                                ++fp_insns;
-                                --r.remaining;
-                                r.pc += length;
-                                retries = 0;
-                                run.VectorRequest = 0;
-                                continue;
-                            }
-                        }
-                    }
-                    // The refusing instruction may be in a linked successor.
-                    // Attribute the live exit RIP, never the original entry.
-                    if (profile_vex) {
-                        const auto* bytes = memory.text(r.pc);
-                        const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
-                        declined_key = bytes ? leading_key(bytes, span) : 0;
-                    }
-                    return decline(Decline::fp_input);
-                }
-                // Corrected operations require sticky precision. The
-                // reference delegates legacy SSE operations without writing
-                // MXCSR, so those require only the common control mode.
-                constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
-#ifndef FEXCORE_CHECKED_SCOPED_DIVSS_V1
-                // Older dispatchers share this approval across a linked block,
-                // including destructive SSE divides. Never grant it for scoped AVX.
-                if (scoped_ss && (missing & legacy)) return decline(Decline::fp_mode);
-#endif
-                if (missing & (sticky | legacy)) {
-                    uint32_t mxcsr{};
-                    uint64_t fpcr{};
-                    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-#ifdef PS5_ARM_NATIVE_HEADER
-                    // Generated FP may have set sticky precision since the
-                    // last export. Keep the ordinary adapter's import policy.
-                    if (arm && fp.changed) mxcsr = fp.mxcsr;
-                    else
-#endif
-                    if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
-                        throw std::runtime_error("fex_guest_mxcsr");
-                    if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
-                        return decline(Decline::fp_mode);
-                    if (missing & sticky) fp.mxcsr = mxcsr;
-                }
-                if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
-                    !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
-                    throw std::runtime_error("fex_guest_vector_import");
-                // Never predict MXCSR/FPCR guards or mark an unimported
-                // register live. Dirty outputs already satisfy their reads.
-                if (vector_hint) *vector_hint |= static_cast<uint16_t>(missing);
-                run.VectorLive |= missing;
-                run.VectorRequest = 0;
-#ifdef PS5_ARM_DISPATCH_STATS
-                refill_budget = r.remaining;
-#endif
-                continue;
-            }
-#endif
-            if (!run.Remaining || (r.pc && (r.pc == r.stop || r.pc == r.service)) ||
-                std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) continue;
-            const auto* next = r.pc ? memory.text(r.pc) : nullptr;
-            if (!next) return decline(Decline::code_fetch);
-            const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
-            if (*next == 0xcc) continue;
-#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
-            if (run.GuardExit == 4 && !jump_recovery) {
-                // Checked FF /4 completed its single ordered RAM read and
-                // refunded the jump. Commit that exact target only after
-                // proving immutable guest text. Noncanonical, mutable and
-                // unbacked targets retain the reference fetch/fault order.
-                const auto target = run.BranchOperand;
-                if (target >= 4096 && target < (1ULL << 47) && memory.text(target)) {
-                    run.JumpPages[(target >> 12) & 63] = target & ~4095ULL;
-                    ++jumps; // Host completion after the translated jump refunded its budget.
-                    --r.remaining;
-                    r.pc = target;
-                    retries = 0;
-                    continue;
-                }
-            }
-#endif
-            if (run.GuardExit == 3 || run.GuardExit == 4) {
-                // A data-dependent refusal is not a decoder miss.
-                if (profile_vex) declined_key = leading_key(next, span);
-                return decline(Decline::unsupported);
-            }
-            if (run.GuardExit) {
-                ++short_span;
-                if (run.GuardExit == 2)
-                    return decline(Decline::checkpoint);
-                return decline(run.Remaining == r.remaining ? Decline::budget : Decline::poll);
-            }
-            ++rejected;
-            // Only permanent decoder boundaries train the cost model.
-            // Never learn from stops, short budgets, or faulting RAM.
-            train = true;
-            auto& hint = indexed(r.pc);
-            if (!hint.known || hint.pc != r.pc) {
-                hint = {r.pc};
-                hint.known = true;
-            }
-            hint.skip = profit ? 0 : 63;
-            // This exact entry reached the decoder's unsupported exit.
-            // Avoid probing it from every correction callback. Never use
-            // a rejection to suppress execution inside a linked FEX block.
-            hint.hook_skip = 255;
-            declined_key = profile_vex ? leading_key(next, span) : 0;
-            if (*next == 0xc4 || *next == 0xc5) {
-                const auto why = vex_reason(next, span);
-                if (why == Decline::vex_move) declined_key |= unhandled_move;
-                return decline(why);
-            }
-            return decline(*next == 0x0f ? Decline::unsupported_0f :
-                           *next == 0xf0 ? Decline::unsupported_lock : Decline::unsupported);
+            if (auto why = checked_attempt(uc, r, attempt, limit, in_loop))
+                return decline(*why);
         }
+    }
+
+    // One real checked entry. A successful refill is deliberately not
+    // progress. Both owners retry it with the original PC and work limit.
+    std::optional<Decline> checked_attempt(uc_engine* uc, Run& r, Attempt& attempt,
+                                           uint64_t limit, bool in_loop) {
+        auto& run = hooks.run;
+        auto& frame = *thread->CurrentFrame;
+        auto& cpu = frame.State;
+#ifdef FEXCORE_N0_TRACE
+        if (hooks.n0) hooks.n0->reset();
+#endif
+        run.Remaining = limit;
+        run.Stop = r.stop;
+        run.Service = r.service;
+        run.Cancelled = &r.cancelled;
+        run.FaultWidth = run.GuardExit = run.Entered = 0;
+        frame.SynchronousFaultData = {};
+        cpu.rip = r.pc;
+        const auto compiled = run.CompiledBlocks;
+        const auto t = detailed_timing ? mach_absolute_time() : 0;
+#ifdef FEXCORE_CHECKED_DIRECT_PAGE_V1
+        // Mirrors borrow the read-only TLB only for this dispatch.
+        // No tag survives a refill, protection change or GPU fence.
+        if (run.DirectPage) run.StackPage.Tag = run.DataPage.Tag = 0;
+#endif
+#ifdef PS5_ARM_DISPATCH_STATS
+        const bool retry = attempt.refill_budget == r.remaining;
+        if (arm && detailed_timing) arm->dispatch.retries += retry;
+#endif
+        ctx->ExecuteThread(thread);
+        const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
+        fex_ticks += ticks;
+        ++calls;
+        if (compiled == run.CompiledBlocks) ++hits;
+        else cold_ticks += ticks;
+        used = run.CompiledBlocks;
+        block_exits += run.Entered;
+        if (run.Entered) chained += run.Entered - 1;
+        if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
+        const auto retired = limit - run.Remaining;
+#ifdef PS5_ARM_DISPATCH_STATS
+        if (arm && detailed_timing)
+            arm->dispatch.record(retry ? (retired ? 'R' : 'E') : (retired ? 'F' : 'Z'));
+#endif
+#ifdef FEXCORE_N0_TRACE
+        if (hooks.n0) hooks.n0->record(run.Entered, retired, ticks_to_ns(ticks));
+#endif
+        if (retired && checked_plan.recording) checked_plan.observe(r.pc);
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (arm) {
+            fex_retired += retired;
+#ifdef FEXCORE_CHECKED_VEX_V1
+            if (retired) attempt.resume_native = false;
+#endif
+            if (detailed_timing) arm->fallback(r.pc, retired);
+        }
+#endif
+        native += retired;
+        r.remaining -= retired;
+        r.pc = cpu.rip;
+        if (retired) attempt.retries = 0;
+
+        const auto trap = frame.SynchronousFaultData.TrapNo;
+#ifdef PS5_FEX_STATIC_HEADER
+        if (regions && regions->verifying())
+            regions->verify(memory, retired, cpu.rip, cpu.gregs,
+                            ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0),
+                            r.stop, r.service, trap == 14 || std::atomic_ref(r.cancelled).load());
+#endif
+        if (in_loop) {
+            ++inversion->calls;
+            inversion->fex_ticks += ticks;
+            if (inversion->live.count)
+                inversion->verify(cpu, ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0),
+                                  retired, trap == 14 || std::atomic_ref(r.cancelled).load());
+        }
+        if (trap == 14) {
+            const auto addr = run.FaultAddress, size = run.FaultWidth;
+            const auto access = run.FaultPermission & ~8ULL;
+            const bool store = access == 6;
+            const bool unaligned = run.FaultPermission & 8;
+            if (!std::has_single_bit(size) || size > 32 || (!store && access != 4))
+                throw std::runtime_error("fex_guest_fault");
+            // The opt-in bit applies only to IR which emits a checked
+            // unaligned operation. Every refill still fits one page.
+            if ((addr & 4095) > 4096 - size || (!unaligned && (addr & (size - 1)))) {
+                // Pointer alignment varies with guest inputs. Throttle
+                // only failed probes from live TCG after two misses at
+                // this entry. Never cache an address or a fault, and
+                // leave primary and linked executions unconditional.
+                if (profit && !r.primary && attempt.initial == r.remaining) {
+                    auto& slot = indexed(attempt.entry);
+                    if (slot.known && slot.pc == attempt.entry && ++slot.skip >= 2) {
+                        slot.skip = 0;
+                        slot.hook_skip = 7;
+                    }
+                }
+                return Decline::memory_alignment;
+            }
+            // Refill only ordinary memory. Never replay a committed
+            // prefix or continue after a second miss without progress.
+            ++refused;
+            // A checked indirect call or push can read one page and
+            // write a different stack page. Never retry a stale hit.
+            const uint64_t page = addr >> 12;
+            if (r.gpu_pending && memory.gpu_page(addr)) return Decline::memory_gpu;
+            if (!attempt.retries) attempt.first_page = page;
+            if (++attempt.retries > 2 || (attempt.retries == 2 && page == attempt.first_page))
+                return store ? Decline::memory_write : Decline::memory_read;
+            // Count attempted host lookups, including permission and mapping failures.
+            const auto lookup_start = profile_refills ? mach_absolute_time() : 0;
+            const auto* mapped = store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size);
+            if (profile_refills) {
+                lookup_ticks += mach_absolute_time() - lookup_start;
+                ++lookup_probes;
+            }
+            if (!mapped) return store ? Decline::memory_write : Decline::memory_read;
+            ++refills;
+#ifdef PS5_ARM_DISPATCH_STATS
+            attempt.refill_budget = r.remaining;
+#endif
+            return {};
+        }
+        if (trap != 3) throw std::runtime_error("fex_guest_exit");
+#ifdef FEXCORE_CHECKED_VEX_V1
+        if (run.VectorRequest) {
+            const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
+            if (missing == (1ULL << 17)) {
+                // This instruction was refunded, including at a linked
+                // successor. Retire it only within the current poll slice.
+                if (fp_helper && run.Remaining && r.remaining && r.pc && r.pc != r.stop && r.pc != r.service &&
+                    !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
+                    // The helper uses only registers or the previously
+                    // checked source snapshot, never a fresh guest read.
+                    if (const auto* bytes = memory.text(r.pc)) {
+                        const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+                        if (auto length = attempt.fp.retire(cpu, run, {bytes, span})) {
+                            ++fp_insns;
+                            --r.remaining;
+                            r.pc += length;
+                            attempt.retries = 0;
+                            run.VectorRequest = 0;
+                            return {};
+                        }
+                    }
+                }
+                // The refusing instruction may be in a linked successor.
+                // Attribute the live exit RIP, never the original entry.
+                if (profile_vex) {
+                    const auto* bytes = memory.text(r.pc);
+                    const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+                    declined_key = bytes ? leading_key(bytes, span) : 0;
+                }
+                return Decline::fp_input;
+            }
+            // Corrected operations require sticky precision. The
+            // reference delegates legacy SSE operations without writing
+            // MXCSR, so those require only the common control mode.
+            constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
+#ifndef FEXCORE_CHECKED_SCOPED_DIVSS_V1
+            // Older dispatchers share this approval across a linked block,
+            // including destructive SSE divides. Never grant it for scoped AVX.
+            if (scoped_ss && (missing & legacy)) return Decline::fp_mode;
+#endif
+            if (missing & (sticky | legacy)) {
+                uint32_t mxcsr{};
+                uint64_t fpcr{};
+                asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+#ifdef PS5_ARM_NATIVE_HEADER
+                // Generated FP may have set sticky precision since the
+                // last export. Keep the ordinary adapter's import policy.
+                if (arm && attempt.fp.changed) mxcsr = attempt.fp.mxcsr;
+                else
+#endif
+                if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
+                    throw std::runtime_error("fex_guest_mxcsr");
+                if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
+                    return Decline::fp_mode;
+                if (missing & sticky) attempt.fp.mxcsr = mxcsr;
+            }
+            if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
+                !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
+                throw std::runtime_error("fex_guest_vector_import");
+            // Never predict MXCSR/FPCR guards or mark an unimported
+            // register live. Dirty outputs already satisfy their reads.
+            if (attempt.vector_hint) *attempt.vector_hint |= static_cast<uint16_t>(missing);
+            run.VectorLive |= missing;
+            run.VectorRequest = 0;
+#ifdef PS5_ARM_DISPATCH_STATS
+            attempt.refill_budget = r.remaining;
+#endif
+            return {};
+        }
+#endif
+        if (!run.Remaining || (r.pc && (r.pc == r.stop || r.pc == r.service)) ||
+            std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) return {};
+        const auto* next = r.pc ? memory.text(r.pc) : nullptr;
+        if (!next) return Decline::code_fetch;
+        const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+        if (*next == 0xcc) return {};
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+        if (run.GuardExit == 4 && !jump_recovery) {
+            // Checked FF /4 completed its single ordered RAM read and
+            // refunded the jump. Commit that exact target only after
+            // proving immutable guest text. Noncanonical, mutable and
+            // unbacked targets retain the reference fetch/fault order.
+            const auto target = run.BranchOperand;
+            if (target >= 4096 && target < (1ULL << 47) && memory.text(target)) {
+                run.JumpPages[(target >> 12) & 63] = target & ~4095ULL;
+                ++jumps; // Host completion after the translated jump refunded its budget.
+                --r.remaining;
+                r.pc = target;
+                attempt.retries = 0;
+                return {};
+            }
+        }
+#endif
+        if (run.GuardExit == 3 || run.GuardExit == 4) {
+            // A data-dependent refusal is not a decoder miss.
+            if (profile_vex) declined_key = leading_key(next, span);
+            return Decline::unsupported;
+        }
+        if (run.GuardExit) {
+            ++short_span;
+            if (run.GuardExit == 2)
+                return Decline::checkpoint;
+            return run.Remaining == r.remaining ? Decline::budget : Decline::poll;
+        }
+        ++rejected;
+        // Only permanent decoder boundaries train the cost model.
+        // Never learn from stops, short budgets, or faulting RAM.
+        attempt.train = true;
+        auto& hint = indexed(r.pc);
+        if (!hint.known || hint.pc != r.pc) {
+            hint = {r.pc};
+            hint.known = true;
+        }
+        hint.skip = profit ? 0 : 63;
+        // This exact entry reached the decoder's unsupported exit.
+        // Avoid probing it from every correction callback. Never use
+        // a rejection to suppress execution inside a linked FEX block.
+        hint.hook_skip = 255;
+        declined_key = profile_vex ? leading_key(next, span) : 0;
+        if (*next == 0xc4 || *next == 0xc5) {
+            const auto why = vex_reason(next, span);
+            if (why == Decline::vex_move) declined_key |= unhandled_move;
+            return why;
+        }
+        return *next == 0x0f ? Decline::unsupported_0f :
+                       *next == 0xf0 ? Decline::unsupported_lock : Decline::unsupported;
     }
 #endif
     explicit Impl(FexMemory& m, bool ahead) : memory(m), aot(ahead) {
@@ -1776,7 +1798,11 @@ struct FexExecutor::Impl {
             }
 #endif
 #ifdef FEXCORE_CHECKED_METRICS_V1
-            if (arm->has_warm_sites()) checked_plan.pending = true;
+            // An empty filtered hint list still needs a timed image check.
+            // Use the same one-shot preparation as an explicit checked plan.
+            const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
+            prepare_native = runtime && std::string_view(runtime) == "1";
+            if (prepare_native || arm->has_warm_sites()) checked_plan.pending = true;
 #endif
 #else
             throw std::invalid_argument("arm_native_header_unavailable");
@@ -2370,6 +2396,9 @@ void FexExecutor::frame(uint64_t sequence) {
         auto& a = *x.arm;
         if (x.detailed_timing) {
             a.report_fallbacks(sequence);
+            if (x.prepare_native)
+                std::fprintf(stderr, "ARM_OWNER %llu %llu %llu %llu\n",
+                             sequence, x.owner_runs, x.adapter_runs, x.fallback_requests);
             std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
                          sequence, x.frame_deadline_reads, x.frame_deadline_bypasses);
             x.frame_deadline_reads = x.frame_deadline_bypasses = 0;
@@ -2412,9 +2441,35 @@ void FexExecutor::frame(uint64_t sequence) {
 #endif
     );
 }
-bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
+#ifdef PS5_ARM_NATIVE_HEADER
+bool FexExecutor::prepare_arm_session(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
+    using Clock = std::chrono::steady_clock;
+    if (!impl->arm || !impl->prepare_native || limit == Clock::time_point::max()) return false;
+    uint64_t reads{};
+    const auto live = [&] {
+        if (std::atomic_ref(cancelled).load()) return false;
+        ++reads;
+        return Clock::now() < limit;
+    };
+    // The dispatcher can be active without a matching program. Consume the
+    // existing one-shot preparation and check the validated generation.
+    const bool matched = live() && prepare(cancelled, limit, &reads) && live() &&
+                         impl->arm->admit(impl->memory) && live();
+    if (impl->detailed_timing)
+        std::fprintf(stderr, "ARM_PREPARE_DUE reads=%llu matched=%d\n",
+                     static_cast<unsigned long long>(reads), int(matched));
+    return matched;
+}
+#endif
+
+bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit,
+                          uint64_t* startup_reads) {
     auto stop = [&] {
-        return std::atomic_ref(cancelled).load() || impl->deadline_expired(limit);
+        if (std::atomic_ref(cancelled).load()) return true;
+        // Paused, bounded preparation is outside the first guest frame.
+        if (!startup_reads) return impl->deadline_expired(limit);
+        ++*startup_reads;
+        return std::chrono::steady_clock::now() >= limit;
     };
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     auto& x = *impl;
@@ -2510,8 +2565,12 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
             // The optional private N0 tail is only a compilation hint. Match
             // the current program first, then decode live immutable memory
             // through the checked frontend. No guest instructions run here.
-            const auto hints = !stop() && x.arm->validate_generation(x.memory)
+            const auto hints = !stop() && (startup_reads ? x.arm->admit(x.memory) :
+                                           x.arm->validate_generation(x.memory))
                 ? x.arm->warm_sites() : std::span<const uint64_t>{};
+            // Recheck caller cancellation and timeout after validation even
+            // when the program has no hints or the live image did not match.
+            prepared = prepared || x.prepare_native;
             if (!hints.empty()) {
                 prepared = true;
                 size_t submitted = 0;
@@ -2669,6 +2728,197 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
 #endif
 }
 
+#ifdef PS5_ARM_NATIVE_HEADER
+FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& handoff) {
+#if defined(FEXCORE_CHECKED_FRONTEND_V1) && defined(FEXCORE_CHECKED_VEX_V1)
+    auto& x = *impl;
+    // A host patch or mapping change can intervene between quanta. A
+    // mismatch returns ownership to the checked adapter until the image
+    // matches again, even after a finite-deadline call refreshed its index.
+    if (!x.arm->current(x.memory)) {
+#ifdef PS5_ARM_SERVICE_RESUME
+        return dispatch(uc, r, handoff);
+#else
+        return dispatch(uc, r);
+#endif
+    }
+    auto& cpu = x.thread->CurrentFrame->State;
+    const auto start = x.detailed_timing ? now() : 0;
+    if (x.detailed_timing) ++x.owner_runs;
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (x.detailed_timing) x.arm->dispatch.record('O');
+#endif
+#ifdef PS5_ARM_SERVICE_PROBE
+    x.native_service = false;
+    x.service_charges = 0;
+#endif
+    // Only a checked RET can forward controls from a previous service.
+    // All other resumptions read the real paused guest, including FS.
+    Controls controls{};
+#ifdef PS5_ARM_SERVICE_RESUME
+    const auto previous = std::exchange(handoff, {});
+    const bool reuse = previous.pc && x.resume_services && r.primary && x.pending &&
+                       x.live_vectors == 0xffff;
+    if (!reuse || x.verify_services)
+#endif
+    {
+        constexpr int ids[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS, UC_X86_REG_MXCSR, UC_X86_REG_FS_BASE};
+        void* values[]{&controls.pc, &controls.flags, &controls.mxcsr, &controls.tls};
+        if (uc_reg_read_batch(uc, ids, values, 4) != UC_ERR_OK)
+            throw std::runtime_error("arm_guest_controls");
+    }
+#ifdef PS5_ARM_SERVICE_RESUME
+    if (reuse) {
+        if (x.verify_services) {
+            if (controls.pc != previous.pc || controls.flags != previous.flags ||
+                controls.mxcsr != previous.mxcsr || controls.tls != previous.tls)
+                throw std::runtime_error("arm_service_resume_mismatch");
+            ++x.verified;
+        }
+        ++x.resumed;
+        ++x.reused_mxcsr;
+        controls = previous;
+    }
+#endif
+    r.pc = controls.pc;
+    if (controls.flags & 0x40100) {
+        r.decline = Decline::single_step;
+        return Boundary::fallback;
+    }
+    // On a context switch spill_resident saves dirty lanes to the
+    // per-thread context. A checked step aliases the same GPR/YMM slots.
+    FexRegs inputs{.read = 0xffff, .vread = 0xffff, .banks = x.banks};
+    if (x.pending) {
+        ++x.resumes;
+        inputs.read = 0;
+        inputs.vread = static_cast<uint16_t>(~x.live_vectors);
+    }
+    if ((inputs.read || inputs.vread) && !transfer(uc, *x.ctx, x.thread, inputs, nullptr))
+        throw std::runtime_error("arm_guest_import");
+    fenv_t env;
+    fegetenv(&env);
+    uint64_t fpcr{};
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    arm_native::Bank bank{cpu.gregs, cpu.xmm.sse.data, cpu.avx_high, controls.pc, r.remaining,
+                          controls.tls, controls.flags, controls.mxcsr,
+                          !fpcr && (controls.mxcsr & ~63u) == 0x1f80};
+    const auto initial = bank.left;
+    const auto before = x.arm->charges;
+    struct Bridge {
+        Impl& owner;
+        uc_engine* uc;
+        Run& r;
+        uint32_t mxcsr;
+        bool used{};
+    } bridge{x, uc, r, controls.mxcsr};
+    auto step = [](void* opaque, arm_native::Bank& b) {
+        auto& [x, uc, r, entry_mxcsr, used] = *static_cast<Bridge*>(opaque);
+        used = true;
+        if (x.detailed_timing) ++x.fallback_requests;
+        auto& run = x.hooks.run;
+        run.VectorLive = 0xffff;
+        run.VectorDirty = b.dirty;
+        run.VectorRequest = 0;
+        x.ctx->SetFlagsFromCompactedEFLAGS(x.thread, b.flags);
+        r.pc = b.pc;
+        r.remaining = b.left;
+        Impl::Attempt attempt{b.left, b.pc};
+        attempt.fp = {b.mxcsr, b.mxcsr != entry_mxcsr};
+        // A refill cannot spend the instruction. Keep the same work
+        // limit across every checked retry and return on first progress.
+        do {
+            const auto live = run.VectorLive;
+            const auto retries = attempt.retries;
+            if (auto why = x.checked_attempt(uc, r, attempt, 1, false)) {
+                r.decline = *why;
+                return false;
+            }
+            if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) break;
+            if (r.remaining == b.left && live == run.VectorLive && retries == attempt.retries) {
+                // No refill and no retirement. The reference engine
+                // observes the original faulting instruction.
+                r.decline = Decline::unsupported;
+                return false;
+            }
+        } while (r.remaining == b.left);
+        b.pc = r.pc;
+        b.left = r.remaining;
+        b.flags = x.ctx->ReconstructCompactedEFLAGS(x.thread, false, nullptr, 0);
+        b.dirty |= run.VectorDirty;
+        b.mxcsr = attempt.fp.mxcsr;
+        return true;
+    };
+    arm_native::ScalarRun* scalar = nullptr;
+#ifdef PS5_ARM_SERVICE_RESUME
+    if (r.scalar && x.deadline_500x && bank.fp_enabled && x.lazy_state && x.resume_services &&
+        !x.verify_services && !x.profit && r.primary && !(bank.flags & 0x30000) &&
+        r.scalar->fs == bank.tls)
+        scalar = r.scalar;
+#endif
+    using Exit = arm_native::Exit;
+    const auto reason = x.arm->run(bank, x.memory, r.stop, r.service, r.cancelled,
+                                   r.gpu_pending, x.scoped_ss, &bridge, step, scalar);
+    fesetenv(&env);
+    r.pc = bank.pc;
+    r.remaining = bank.left;
+    x.native += x.arm->charges - before;
+    // Count every committed helper as a service. Neither a checked RET
+    // nor an internal edge is a new physical ARM dispatch.
+    if (scalar) x.services += scalar->calls.completed + bool(scalar->calls.pending_ret);
+    const auto charged = initial + (scalar ? scalar->closed : 0) - bank.left;
+    Boundary result = Boundary::fallback;
+    switch (reason) {
+    case Exit::stop: result = Boundary::stop; break;
+    case Exit::yield: result = Boundary::budget; break;
+    case Exit::cancelled: result = Boundary::cancelled; break;
+    case Exit::service: ++x.services; result = Boundary::service; break;
+    case Exit::fence: r.decline = Decline::memory_gpu; break;
+    case Exit::fetch: r.decline = Decline::code_fetch; break;
+    case Exit::invalidated: r.decline = Decline::changed_code; break;
+    case Exit::unsupported: break;
+    }
+    if (charged) {
+        FexExit out{bank.pc, controls.flags, bank.mxcsr == controls.mxcsr ? nullptr : &bank.mxcsr,
+                    true, true, bank.flags};
+        FexRegs publish{.write = 0xffff, .vwrite = static_cast<uint16_t>(bank.dirty | x.dirty_vectors),
+                        .flags = true, .banks = x.banks};
+        if (x.lazy_state && result != Boundary::fallback) {
+            x.pending = true;
+            x.live_vectors = 0xffff;
+            x.dirty_vectors = publish.vwrite;
+            publish.write = 1u << 4;
+            publish.vwrite = 0;
+        } else if (x.pending) {
+            x.pending = false;
+            x.dirty_vectors = x.live_vectors = 0;
+            ++x.spills;
+        }
+        if (!transfer(uc, *x.ctx, x.thread, publish, &out))
+            throw std::runtime_error("arm_guest_export");
+        if (result == Boundary::service && r.primary && !bridge.used && x.pending &&
+            bank.fp_enabled && x.arm->charges != before) {
+#ifdef PS5_ARM_SERVICE_PROBE
+            x.native_service = true;
+            x.service_rip = bank.pc;
+            x.service_epoch = x.memory.text_epoch();
+            x.service_charges = charged;
+#endif
+#ifdef PS5_ARM_SERVICE_RESUME
+            if (x.resume_services) {
+                handoff = {bank.pc, out.published_flags(bank.flags), bank.mxcsr, bank.tls};
+                ++x.offered;
+            }
+#endif
+        }
+    }
+    if (x.detailed_timing) x.native_ns += now() - start;
+    return result;
+#else
+    throw std::logic_error("arm_native_unavailable");
+#endif
+}
+#endif
+
 FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
 #ifdef PS5_ARM_SERVICE_RESUME
     Controls unused;
@@ -2680,6 +2930,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& han
     handoff = {};
 #endif
     auto& x = *impl;
+#ifdef PS5_ARM_NATIVE_HEADER
+    if (x.prepare_native && x.detailed_timing) ++x.adapter_runs;
+#endif
 #ifdef PS5_ARM_DISPATCH_STATS
     if (x.arm && x.detailed_timing) {
         ++x.arm->dispatch.outer;

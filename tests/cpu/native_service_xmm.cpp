@@ -1,5 +1,8 @@
 #include "cpu/native_threads.hpp"
 #include "native_flags.hpp"
+#ifdef PS5_ARM_SERVICE_RESUME
+#include "native_service_compiled.hpp"
+#endif
 #include <string_view>
 #include <array>
 #include <bit>
@@ -24,6 +27,15 @@ auto state(const Exit& e) {
 }
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--compiled") {
+#ifdef PS5_ARM_SERVICE_RESUME
+        for (uint32_t lane : {0u, 0x80000000u, 0x3fa00000u, 0x7fc01234u, 0xff800123u})
+            compiled_service::compare(compiled_service::Case::normal, lane);
+        return 0;
+#else
+        return 77;
+#endif
+    }
     constexpr uint64_t code = 0x1700000, entry = code+64, target = code+36, after = code+128,
                        cold = code+192, data = code+16384;
     // Target is the ADD/RET entry of the generated integer fixture. Other

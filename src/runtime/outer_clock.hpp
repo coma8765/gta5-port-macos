@@ -130,6 +130,18 @@ public:
         if (active) ++active->row.retries;
     }
 
+    // Keep the logical RET and continuation quanta aligned with Session::ticks.
+    // Both execute inside the existing engine interval. Only the scalar payload
+    // moves to its own exclusive handler interval.
+    static void compiled_returns(Tick calls) {
+        if (!active) return;
+        auto& r = active->row;
+        r.visits[dispatch] += 2 * calls;
+        r.visits[engine] += 2 * calls;
+        r.boundaries.checked += calls;
+        r.boundaries.fast += calls;
+    }
+
     template<class F, class Args>
     static auto payload(F& invoke, const Args& before, Kind kind = Kind::regular) {
         Scope service(handler, kind);

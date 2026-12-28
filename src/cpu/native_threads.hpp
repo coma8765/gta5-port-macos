@@ -55,6 +55,7 @@ public:
     }
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
+    std::thread::id id() const { return host.get_id(); }
 
     template<class Fn> void invoke(Fn& fn) {
         job = Task::bind(fn);
@@ -86,4 +87,5 @@ struct Stats {
 
 // Internal diagnostics, intentionally outside the Engine ABI.
 Stats thread_stats(Engine&);
+std::thread::id host_id(const Engine&, unsigned thread);
 }

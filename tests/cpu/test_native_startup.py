@@ -326,6 +326,122 @@ class Startup(unittest.TestCase):
                 self.assertEqual(entries(after), {4096, 4102+n} | set(range(4101, 4117)))
                 self.assertEqual(spans(after)[4101], b'\x90' * 16)
 
+    def test_page_bridge_isolated_from_ordinary_entries(self):
+        raw = self.root / 'text'
+        # The profile contains two fully decoded prefixes. Each declared
+        # count also includes the instruction missing across a page edge.
+        data = bytearray(4100)
+        data[:6] = bytes.fromhex('90c5fa2cc1c3')  # VCVTTSS2SI
+        data[4096:] = bytes.fromhex('90ffc8c3')  # DEC
+        raw.write_bytes(data)
+        self.evidence([(8190, 2, '90'), (8193, 1, 'c3'),
+                       (4094, 2, '90'), (4099, 1, 'c3')], reduced=(0, 2))
+        before = self.cli(*self.extended)
+        after = self.cli(*self.extended, '--startup-text', 4094, raw, '--page-bridges')
+        self.assertEqual(entries(before), entries(after))
+        self.assertEqual(spans(before), spans(after))
+        self.assertNotIn('PS5_ARM_PAGE_BRIDGES', before)
+        self.assertNotIn('return b4095(m)', after)
+        self.assertNotIn('return b8191(m)', after)
+        self.assertIn('bridge_entries[] = {\n  {0xfffULL, b4095},\n  {0x1fffULL, b8191},\n};', after)
+        self.assertIn('bridge_4095[] = {197,250,44,193};', after)
+        self.assertIn('bridge_8191[] = {255,200};', after)
+        self.assertIn('m.enter(0xfffULL, 4, 1)', after)
+        self.assertIn('if (!fp::truncate(', after)
+        self.assertIn('m.refuse(0xfffULL, budget - 0)', after)
+        self.assertIn('m.commit(0x1003ULL, budget - 1)', after)
+        self.assertIn('return b4099(m)', after)
+
+    def test_page_bridge_rejections(self):
+        raw = self.root / 'text'
+        self.cli(*self.extended, '--page-bridges', error=True)
+        for base, head, n, gap, tail, extra in [
+                (4092, '90', 2, 'ffc8', 1, []),  # No page crossing.
+                (4093, '90', 2, 'ffc8', 1, []),  # Ends exactly at the edge.
+                (4094, '90', 1, 'ffc8', 1, []),  # No missing instruction.
+                (4094, '90', 3, 'ffc8', 1, []),  # Two missing.
+                (4094, '90', 2, 'ffc8', 2, []),  # Inconsistent successor.
+                (4093, 'eb00', 2, 'ffc8', 1, []),  # No direct fallthrough.
+                (4094, '90', 2, 'ffc8', 1, [(4095, 0, '')]),
+                (4094, '90', 2, 'ffc8', 1, [(4096, 0, '')]),
+                (4094, '90', 2, 'ffc8', 1, [(4095, 1, 'ff')]),
+                (4094, '90', 2, 'ffc890', 1, []),
+                (4094, '90', 2, '7500', 1, []),
+                (4094, '90', 2, '0f0b', 1, [])]:
+            with self.subTest(base=base, head=head, n=n, gap=gap, tail=tail, extra=extra):
+                raw.write_bytes(bytes.fromhex(head + gap + 'c3'))
+                self.evidence([(base, n, head), (base + len(head + gap)//2, tail, 'c3'),
+                               *extra], reduced=(0, 1))
+                self.cli(*self.extended, '--startup-text', base, raw, '--page-bridges', error=True)
+
+    def test_page_bridge_includes_an_isolated_prefix(self):
+        raw = self.root / 'text'
+        args = [*self.extended, '--startup-text', 4031, raw, '--page-bridges']
+        # A fully published NOP leads to 63 other NOPs and a missing DEC.
+        # Only the first NOP and final RET belong to the original tables.
+        raw.write_bytes(bytes.fromhex('90' * 64 + 'ffc8c3'))
+        sites = [(4031, 1, '90'), (4032, 64, '90' * 63), (4097, 1, 'c3')]
+        self.evidence(sites)
+        header = self.cli(*args)
+        self.assertEqual(entries(header), {4031, 4097})
+        self.assertEqual(spans(header), {4031: b'\x90', 4097: b'\xc3'})
+        self.assertIn('bridge_4032[] = {' + '144,' * 63 + '255,200};', header)
+        self.assertIn('m.enter(0xfc0ULL, 65, 64)', header)
+        self.assertIn('m.commit(0x1001ULL, budget - 64)', header)
+        # Even an empty conflicting publication invalidates the prefix.
+        for additional in [(4032, 0, ''), (4050, 0, ''), (4050, 1, '90')]:
+            self.evidence(sites + [additional])
+            self.cli(*args, error=True)
+        for prefix in ['90' * 64, '7400', 'eb00', '0f0b', '9048']:
+            start = 4095 - len(prefix)//2
+            raw.write_bytes(bytes.fromhex('90' + prefix + 'ffc8c3'))
+            self.evidence([(start-1, 1, '90'), (start, 65 if len(prefix) == 128 else 2, prefix),
+                           (4097, 1, 'c3')])
+            self.cli(*self.extended, '--startup-text', start-1, raw, '--page-bridges', error=True)
+
+    def test_page_bridge_total_instructions_bounded(self):
+        raw = self.root / 'text'
+        data, sites = bytearray(18 * 4096), []
+        for page in range(1, 18):
+            pc = (page + 1) * 4096 - 65
+            offset = pc - 4096
+            data[offset:offset+67] = bytes.fromhex('90' * 64 + 'ffc8c3')
+            sites.extend([(pc, 1, '90'), (pc + 1, 64, '90' * 63), (pc + 66, 1, 'c3')])
+        raw.write_bytes(data)
+        args = [*self.extended, '--startup-text', 4096, raw, '--page-bridges']
+        self.evidence(sites[:-3])
+        self.assertEqual(self.cli(*args).count(', bridge_'), 16)
+        self.evidence(sites)
+        self.cli(*args, error=True)
+
+    def test_page_bridge_direct_call_after_isolated_prefix(self):
+        raw = self.root / 'text'
+        args = [*self.extended, '--startup-text', 4093, raw, '--page-bridges']
+        # The isolated NOP prefix ends in a CALL across two text pages.
+        # The return and callee each have their own published RET.
+        raw.write_bytes(bytes.fromhex('9090e801000000c3c3'))
+        prefix = [(4093, 1, '90'), (4094, 2, '90')]
+        targets = [(4100, 1, 'c3'), (4101, 1, 'c3')]
+        self.evidence(prefix + targets)
+        header = self.cli(*args)
+        self.assertEqual(entries(header), {4093, 4100, 4101})
+        self.assertIn('bridge_4094[] = {144,232,1,0,0,0};', header)
+        self.assertIn('m.enter(0xffeULL, 6, 2)', header)
+        self.assertIn('8, 0x1004ULL)) return m.refuse(0xfffULL, budget - 1)', header)
+        self.assertIn('m.commit(0x1005ULL, budget - 2)', header)
+        self.assertIn('return b4101(m)', header)
+        # A missing, incomplete or overlapping publication invalidates the
+        # entire entry. A standalone gap cannot introduce a CALL either.
+        for sites in [prefix + targets[:1], prefix + targets[1:],
+                      prefix + [targets[0], (4101, 2, 'c3')],
+                      prefix + targets + [(4096, 0, '')],
+                      [(4093, 3, '9090')] + targets]:
+            self.evidence(sites)
+            self.cli(*args, error=True)
+        raw.write_bytes(bytes.fromhex('9090ffd0c3'))
+        self.evidence(prefix + [(4097, 1, 'c3')])
+        self.cli(*args, error=True)
+
     def test_static_call_bridge_rejections(self):
         raw = self.root / 'text'
         call = 'e8fb0f0000'

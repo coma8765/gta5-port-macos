@@ -243,7 +243,33 @@ if(PS5_FEXCORE)
                     --base 0x1700000 ${dispatch_args} --output "${PS5_ARM_NATIVE_HEADER}.tmp"
             COMMAND "${CMAKE_COMMAND}" -E rename "${PS5_ARM_NATIVE_HEADER}.tmp" "${PS5_ARM_NATIVE_HEADER}"
             DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_fp.py tools/native_integer.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
-        add_custom_target(arm_fixture DEPENDS "${PS5_ARM_NATIVE_HEADER}")
+        set(fixture_sources "${PS5_ARM_NATIVE_HEADER}")
+        # The multi-program fixture cannot use the single-program page
+        # table. Trace and replay builds deliberately retain service exits.
+        if(PS5_ARM_SERVICE_RESUME AND NOT PS5_ARM_FIXED_PAGES AND NOT PS5_ARM_TRACE_FRAME
+           AND NOT PS5_ARM_WINDOW_REPLAY AND NOT PS5_FEX_REPLAY)
+            set(native_scalar_fixture ON)
+            set(service_header "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.hpp")
+            if(PS5_ARM_DISPATCH_STATS)
+                set(service_header "${CMAKE_CURRENT_BINARY_DIR}/service_fixture_dispatch.hpp")
+            endif()
+            set(service_image "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.bin")
+            set(service_include "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.inc")
+            add_custom_command(OUTPUT "${service_header}" "${service_include}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regions_aot.py"
+                        --service-fixture "${service_image}" --include "${service_include}"
+                COMMAND "${CMAKE_COMMAND}" -E rm -f "${service_header}.tmp"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py"
+                        --raw "${service_image}" --base 0x1800000 --compiled-services ${dispatch_args}
+                        --output "${service_header}.tmp"
+                COMMAND "${CMAKE_COMMAND}" -E rename "${service_header}.tmp" "${service_header}"
+                DEPENDS tools/arm_native.py tools/native_graph_emit.py tools/native_region.py tools/native_frame.py
+                    tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
+            set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/fixture_registry.hpp")
+            ps5_native_registry("${PS5_ARM_NATIVE_HEADER}" "${fixture_sources}" "${service_header}")
+            list(APPEND fixture_sources "${service_header}" "${service_include}")
+        endif()
+        add_custom_target(arm_fixture DEPENDS ${fixture_sources})
     endif()
     if(PS5_ARM_DISPATCH_STATS AND NOT PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "PS5_ARM_DISPATCH_STATS requires a generated native program")
@@ -368,10 +394,17 @@ if(PS5_FEXCORE)
                 target_link_libraries(native_service_resume_test PRIVATE ps5_cpu)
                 ps5_sign_cpu(native_service_resume_test)
                 add_test(NAME cpu.native_service_resume COMMAND "${Python3_EXECUTABLE}" -B
-                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_service_resume.py" "$<TARGET_FILE:native_service_resume_test>")
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_service_resume.py" "$<TARGET_FILE:native_service_resume_test>" ${dispatch_args})
                 set_tests_properties(cpu.native_service_resume PROPERTIES TIMEOUT 60)
             endif()
             add_executable(native_service_calls_test tests/cpu/native_service_calls.cpp)
+            if(native_scalar_fixture)
+                foreach(target IN ITEMS native_service_calls_test native_service_xmm_test native_service_resume_test)
+                    target_include_directories(${target} PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
+                    target_compile_definitions(${target} PRIVATE PS5_ARM_SERVICE_RESUME)
+                    add_dependencies(${target} arm_fixture)
+                endforeach()
+            endif()
             target_compile_definitions(ps5_cpu PRIVATE PS5_ARM_NATIVE_READ_STATS)
             include("${PROJECT_SOURCE_DIR}/tests/cpu/host_spans.cmake")
             add_executable(native_host_spans_bench EXCLUDE_FROM_ALL tests/cpu/native_host_spans_bench.cpp)
@@ -527,6 +560,24 @@ if(PS5_FEXCORE)
             target_link_libraries(native_differential_test PRIVATE ps5_cpu)
             ps5_sign_cpu(native_differential_test)
             add_test(NAME cpu.native_differential COMMAND native_differential_test)
+            # Substitute only the fixture's compiled program. Exercise the
+            # real checked adapter and engine from the production CPU archive.
+            set(owner_header "${CMAKE_CURRENT_BINARY_DIR}/native_owner.hpp")
+            set(owner_image "${CMAKE_CURRENT_BINARY_DIR}/native_owner.inc")
+            add_custom_command(OUTPUT "${owner_header}" "${owner_image}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
+                        --generate "${owner_header}" "${owner_image}"
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py
+                    tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_owner.py VERBATIM)
+            add_executable(native_owner_test tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
+                "${owner_header}" "${owner_image}")
+            target_compile_definitions(native_owner_test PRIVATE PS5_ARM_NATIVE_HEADER="${owner_header}")
+            target_include_directories(native_owner_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+            target_link_libraries(native_owner_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(native_owner_test)
+            add_test(NAME cpu.native_owner COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:native_owner_test>")
+            set_tests_properties(cpu.native_owner PROPERTIES TIMEOUT 30)
             add_executable(arm_warm_test tests/cpu/arm_warm.cpp)
             target_link_libraries(arm_warm_test PRIVATE ps5_cpu)
             ps5_sign_cpu(arm_warm_test)

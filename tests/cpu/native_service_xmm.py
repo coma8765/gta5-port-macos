@@ -7,8 +7,13 @@ import sys
 from fex_regions_aot import IMAGE
 
 
+clean = {k:v for k,v in os.environ.items() if not k.startswith('PS5_')}
+compiled = subprocess.run([sys.argv[1], '--compiled'], env=clean)
+if compiled.returncode != 77:  # This build uses the single-program fixture
+    compiled.check_returncode()
+
 for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,1,1,0)):
-    env = {k:v for k,v in os.environ.items() if not k.startswith('PS5_')}
+    env = clean.copy()
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_EXPERIMENT_ARM_NATIVE=str(arm),
                PS5_FEX_LAZY_STATE=str(lazy), PS5_FEX_BANKS=str(banks), PS5_FEX_TIMING=str(timing))
     p = subprocess.run([sys.argv[1]], env=env, input=IMAGE, capture_output=True)
