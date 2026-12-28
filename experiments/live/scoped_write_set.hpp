@@ -1,5 +1,7 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
+#include "scoped_capture.hpp"
+#include "gpu/tiled.hpp"
 #include "scoped_resources.hpp"
 #include "runtime/agc_submit.hpp"
 
@@ -16,13 +18,13 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
-struct ScopedDispatchState;
 
 // One paused submission, one publication attempt. CPU copies only. No guest
 // code may run between decoding, snapshot collection and publication.
@@ -64,6 +66,8 @@ class ScopedWriteSet {
         gpu::BufferRange range;
         size_t first, end;
         bool replaced{};
+        // Only a checked R64KB_X BGRA8 dispatch may bind a tiled target.
+        std::optional<gpu::TiledSurface> tiled;
     };
     std::vector<ComputeImage> compute_images;
     // A split store is still one logical image for forwarding. Keep DCC
@@ -812,17 +816,78 @@ public:
         closed = false;
         return {this, index};
     }
+    // Bind the layout to the very dispatch we stage. An arbitrary callback
+    // producing the same uniform bytes cannot establish a tile equation.
+    [[nodiscard]] DenseProducer stage_tiled_compute(const gpu::SubmissionCapture& capture,
+                                                   const ScopedDispatchState& state) try {
+        const auto at = state.offset;
+        const auto& user = state.user;
+        const auto& words = commands.words;
+        if (capture.commands != commands || at < 14 || at > words.size() ||
+            words[at-14] != 0xc00c7600 || words[at-13] != 0x240 ||
+            !std::equal(user.begin(),user.begin()+12,words.begin()+at-12) ||
+            user[3] != 0xd1b00f2e || !decode_scoped_image_store(state.code))
+            throw std::runtime_error("invalid_tiled_image_producer");
+        // Reject packet-shaped data inside another packet (including NOPs).
+        for (size_t i = 0; i < at-14;) {
+            const auto h = words[i];
+            const size_t n = 2 + ((h >> 16) & 0x3fff);
+            if (h >> 30 != 3 || n > at-14-i)
+                throw std::runtime_error("invalid_tiled_image_producer");
+            i += n;
+        }
+        // A reduced scalar capture may omit most of the inventory. Require
+        // the exact Float4 read and the same bytes as the protected input.
+        const auto scalar = scoped_image_store_input(state.code,user);
+        if (!scalar) throw std::runtime_error("invalid_tiled_image_producer");
+        const auto [address,n] = *scalar;
+        const auto it = std::ranges::find_if(capture.resources,[&](const auto& r) {
+            return r.address == address && r.bytes.size() == n;
+        });
+        if (it == capture.resources.end()) throw std::runtime_error("missing_scoped_compute_range");
+        if (indexed) {
+            if (!indexed->inventory.operands().contains({address,n,IndexedOperand::Source::mapping}) ||
+                !std::ranges::equal(it->bytes,gpu::resource_range(address,n,indexed->ranges)))
+                throw std::runtime_error("mismatched_indexed_inventory");
+        } else {
+            protect_draw_input(address,n);
+        }
+        const auto producer = stage_dense_compute([&] { stage_scoped_compute(capture,state,*this); });
+        auto& image = compute_images[producer.index];
+        // encode_dense_image has proved the format, single level and slice,
+        // ownership extent, full 128x128 blocks and matching dispatch grid.
+        const auto surface = gpu::rgba_tiles(image.range.address,
+            1+(user[1]>>30)+((user[2]&4095)<<2), 1+(user[2]>>14));
+        if (surface.size != image.range.bytes)
+            throw std::runtime_error("invalid_tiled_image_producer");
+        image.tiled = surface;
+        return producer;
+    } catch (...) { discard(); throw; }
+
+    // Both spans are complete guest-layout bytes. The caller proves the
+    // attachment's BGRA selectors and passes its decoded R64KB_X geometry.
+    void replace_tiled_image(DenseProducer producer, gpu::TiledSurface surface,
+                             std::span<const uint8_t> consumed, std::span<const uint8_t> result) {
+        replace_compute_image(producer,surface.address,surface,consumed,result);
+    }
+    void replace_dense_image(DenseProducer producer, uint64_t address,
+                             std::span<const uint8_t> consumed, std::span<const uint8_t> result) {
+        replace_compute_image(producer,address,std::nullopt,consumed,result);
+    }
+private:
     // Match the complete version consumed by the draw, including padding.
     // Only the private output changes. Retain the original snapshot, dense
     // budget, exclusive immutable reservation and rollback slot.
-    void replace_dense_image(DenseProducer producer, uint64_t address,
-                             std::span<const uint8_t> consumed, std::span<const uint8_t> result) {
+    void replace_compute_image(DenseProducer producer, uint64_t address,
+                               std::optional<gpu::TiledSurface> tiled,
+                               std::span<const uint8_t> consumed, std::span<const uint8_t> result) {
         begin();
         if (producer.journal != this || producer.index >= compute_images.size())
             throw std::runtime_error("invalid_scoped_image_producer");
         auto& image = compute_images[producer.index];
         const auto n = image.range.bytes;
-        if (image.replaced || image.range.address != address || n != result.size() || consumed.size() != n)
+        if (image.replaced || image.tiled != tiled || image.range.address != address ||
+            n != result.size() || consumed.size() != n)
             throw std::runtime_error("invalid_scoped_image_producer");
         verify_owners();
         check_compute_image(image);
@@ -836,6 +901,7 @@ public:
         image.replaced = true;
         closed = false;
     }
+public:
     // Permit one checked display attachment in addition to the ordinary
     // packet budget. Keep the same alias checks and atomic rollback.
     void stage_attachment(uint64_t address, std::span<const uint8_t> data) {

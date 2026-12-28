@@ -18,6 +18,99 @@ void tiled_store_test(cpu::Engine& engine, const services::ScopedMap& mappings,
         return data;
     };
     const auto before = read(image,5*tile+size);
+    // Two whole blocks, deliberately rectangular. A transpose has the same
+    // footprint but is a different attachment. Use nonuniform guest bytes.
+    {
+        const auto target = gpu::rgba_tiles(output,256,128);
+        auto input = original;
+        auto& w = input.commands.words;
+        const auto at = kernel.offset;
+        auto state = kernel;
+        w[at-12] = state.user[0] = output>>8;
+        w[at-10] = state.user[2] = (127u<<14)|63;
+        w[at-9] = state.user[3] = 0xd1b00f2e;
+        w[at+1] = 32;
+        write_commands(input);
+        const auto old = read(output,target.size);
+        std::vector<uint8_t> result(target.size,0x63), initial(target.size), observed(target.size);
+        result[1] = 0x34;
+        result[tile+2] = 0x91;
+        auto reject = [](std::string_view reason, auto action) {
+            try { action(); }
+            catch (const std::runtime_error& e) { if (reason == e.what()) return; throw; }
+            throw std::runtime_error("accepted_invalid_tiled_replacement");
+        };
+        for (std::string_view mode : {"transpose","format","address","length","short","linear",
+                                      "foreign","stale","repeat","alias","commands","permission",
+                                      "target","rollback","commit"}) {
+            InterruptedCommit interrupted(engine,0,1);
+            auto& host = mode=="rollback" ? static_cast<cpu::Engine&>(interrupted) : engine;
+            ScopedWriteSet journal(host,mappings,input,descriptor);
+            auto token = journal.stage_tiled_compute(input,state);
+            journal.read_ordered_image(output,initial);
+            check(initial[2]==255 && initial[tile+2]==255 && journal.size()==1);
+            auto surface = target;
+            if (mode=="transpose") std::swap(surface.width,surface.height);
+            if (mode=="format") surface.format = gpu::TiledPixelFormat::rg16_float;
+            if (mode=="address") surface.address += tile;
+            if (mode=="length") surface.size -= tile;
+            if (mode=="stale") initial.back() ^= 1;
+            ScopedWriteSet other(host,mappings,input,descriptor);
+            if (mode=="foreign") token = other.stage_tiled_compute(input,state);
+            auto replace = [&] {
+                if (mode=="linear") journal.replace_dense_image(token,output,initial,result);
+                else journal.replace_tiled_image(token,surface,initial,
+                    std::span(result).first(result.size()-(mode=="short")));
+            };
+            if (mode=="permission") {
+                engine.protect_gpu_readonly(output,tile);
+                reject("scoped_dense_engine_write_denied",replace);
+                engine.protect_data(output,tile,6);
+            } else if (mode=="stale") reject("stale_scoped_image_version",replace);
+            else if (mode=="transpose" || mode=="format" || mode=="address" || mode=="length" ||
+                     mode=="foreign" || mode=="short" || mode=="linear")
+                reject("invalid_scoped_image_producer",replace);
+            else {
+                replace();
+                journal.read_ordered_image(output,observed);
+                check(observed==result && read(output,target.size)==old && journal.bytes()==target.size);
+                if (mode=="repeat") reject("invalid_scoped_image_producer",replace);
+                if (mode=="alias") reject("scoped_write_input_alias",[&] {
+                    journal.stage(output+tile,std::array<uint8_t,4>{});
+                });
+                if (mode=="target") {
+                    engine.write(output,result);
+                    reject("stale_scoped_write_target",[&] { journal.commit(); });
+                    check(read(output,target.size)==result);
+                    engine.write(output,old);
+                }
+                if (mode=="commands") {
+                    write_commands(original);
+                    reject("stale_scoped_commands",[&] { journal.commit(); });
+                    write_commands(input);
+                }
+                if (mode=="rollback") {
+                    reject("scoped_write_failed",[&] { journal.commit(); });
+                    check(interrupted.calls()==2 && interrupted.failed_address()==output);
+                }
+                if (mode=="commit") {
+                    journal.commit();
+                    check(read(output,target.size)==result);
+                    engine.write(output,old);
+                }
+            }
+            reject("closed_scoped_write_set",[&] { journal.commit(); });
+            check(read(output,target.size)==old);
+        }
+        ScopedWriteSet linear(engine,mappings,original,descriptor);
+        reject("invalid_tiled_image_producer",[&] { (void)linear.stage_tiled_compute(original,kernel); });
+        ScopedWriteSet ordinary(engine,mappings,original,descriptor);
+        const auto token = ordinary.stage_dense_compute([&] { stage_scoped_compute(original,kernel,ordinary); });
+        reject("invalid_scoped_image_producer",[&] {
+            ordinary.replace_tiled_image(token,gpu::rgba_tiles(image,128,128),
+                                         std::span(initial).first(tile),std::span(result).first(tile));
+        });
+    }
     for (std::string_view mode : {"linear","kernel","swizzle","local","grid","metadata","owner","rollback","commit"}) {
         auto input = original;
         auto& w = input.commands.words;
