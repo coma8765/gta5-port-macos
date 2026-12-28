@@ -60,6 +60,7 @@ public:
     void completed() const {
         if (services % 1'000'000 == 0) emit("progress");
     }
+    void skipped_flip() const { emit("skipped"); }
     void indexed_flip() const { emit("indexed"); }
     void chain_flip() const { emit("chain"); }
 };

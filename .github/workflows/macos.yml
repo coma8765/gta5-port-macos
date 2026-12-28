@@ -1,0 +1,218 @@
+name: macOS checks
+on:
+  pull_request:
+  # Populate the default-branch caches that new pull requests can restore.
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      test_jobs:
+        description: Number of parallel macOS test jobs (1–8)
+        type: number
+        default: 4
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build
+    runs-on: macos-26
+    timeout-minutes: 60
+    outputs:
+      shards: ${{ steps.inputs.outputs.shards }}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+      FIXTURE_TOOLS: ${{ github.workspace }}/fixture-tools
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fingerprint build inputs and plan test jobs
+        id: inputs
+        env:
+          TEST_JOBS: ${{ github.event_name == 'workflow_dispatch' && inputs.test_jobs || 4 }}
+        run: |
+          [[ "$TEST_JOBS" =~ ^[1-8]$ ]] || exit 1
+          echo "shards=$(jq -cn --argjson n "$TEST_JOBS" '[range(1; $n+1)]')" >> "$GITHUB_OUTPUT"
+          # CTest embeds absolute paths. Reuse complete packages only on an
+          # identical runner image, toolchain, workspace and input tree.
+          key=$({
+            echo "$ImageVersion $RUNNER_ARCH $GITHUB_WORKSPACE $DEVELOPER_DIR"
+            command -v python3 cmake ninja
+            git ls-files --stage -- . ':!README.md' ':!docs/**'
+          } | shasum -a 256 | cut -d' ' -f1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: products
+        with:
+          key: macos-products-v1-${{ steps.inputs.outputs.key }}
+          path: |
+            checks.tar.zst
+            ps5-cli-macos-arm64.zip
+            ps5-gui-macos-arm64.zip
+      - uses: actions/cache@v6
+        if: steps.products.outputs.cache-hit != 'true'
+        id: tools
+        with:
+          path: ${{ env.FIXTURE_TOOLS }}
+          key: macos-arm64-ndk-23.1.7779620-v1
+      - name: Install fixture tools
+        if: steps.products.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
+        run: |
+          managers=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
+          "${managers[0]}" --sdk_root="$ANDROID_HOME" "ndk;23.1.7779620"
+          llvm="$ANDROID_HOME/ndk/23.1.7779620/toolchains/llvm/prebuilt/darwin-x86_64"
+          mkdir -p "$FIXTURE_TOOLS"/{bin,lib64}
+          cp -L "$llvm"/bin/{ld.lld,llvm-readobj,llvm-objcopy} "$FIXTURE_TOOLS/bin/"
+          cp -L "$llvm"/lib64/{libc++.1,libc++abi.1,libxml2.2.9.10}.dylib "$FIXTURE_TOOLS/lib64/"
+      - uses: actions/cache@v6
+        if: steps.products.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: macos-26-xcode-26.5-${{ github.sha }}
+          restore-keys: macos-26-xcode-26.5-
+      - uses: actions/cache@v6
+        if: steps.products.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build/deps/checked-*/prefix
+            build/deps/checked-*/*/opt
+            build/deps/fex-*/prefix
+            build/deps/fex-*/*/lib
+            build/deps/fex-*/*/include
+            build/deps/fex-*/*/generated
+            build/deps/fex-*/*/build/include
+            build/deps/fex-*/*/source/FEXCore
+            build/deps/fex-*/*/source/External/fmt/include
+            build/deps/fex-*/*/source/External/unordered_dense/include
+          key: cpu-xcode26.5-${{ hashFiles('experiments/fex/**', 'experiments/jit-lock/**', 'experiments/cpu/optimized.cmake', 'src/cpu/fex_build.cmake') }}
+      - name: Configure Release with checked Unicorn and FEXCore
+        if: steps.products.outputs.cache-hit != 'true'
+        run: |
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz -o ccache.tgz
+          echo 'de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  ccache.tgz' | shasum -a 256 -c -
+          tar -xzf ccache.tgz --strip-components=1 ccache-4.14.4-darwin/ccache
+          cd "$GITHUB_WORKSPACE"
+          xcodebuild -version
+          python3 -m pip install --target build/deps --only-binary=:all: unicorn==2.1.4
+          curl -fsSL --retry 3 https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4 \
+            -o build/deps/unicorn-2.1.4.tar.gz
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DPS5_PACKAGED_UI=ON -DPS5_SSH_BENCH=OFF -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
+            -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
+      - name: Build
+        if: steps.products.outputs.cache-hit != 'true'
+        run: |
+          cmake --build build --parallel 4
+          "$RUNNER_TEMP/ccache" --show-stats
+          # Keep the executable bits, symlinks and generated CTest metadata.
+          tar -cf - --exclude=CMakeFiles --exclude=.cpu-qualification \
+            build fixture-tools | zstd -T3 -1 --long=26 -o checks.tar.zst
+      - name: Package CLI and GUI
+        if: steps.products.outputs.cache-hit != 'true'
+        run: |
+          # Relink the launcher for relocatable controls. Keep the normal
+          # build and its qualification cache for repeated CTest launches.
+          cmake -S . -B build -DPS5_SSH_BENCH=ON
+          cmake --build build --target ps5_live --parallel 4
+          python3 -B tools/package_macos.py build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checks
+          path: checks.tar.zst
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: ps5-cli-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: ps5-gui-macos-arm64.zip
+
+  test:
+    name: Test ${{ matrix.shard }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: checks
+      - name: Restore signed executables and test fixtures
+        run: |
+          zstd -dc checks.tar.zst | tar -xf -
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+      - name: Test benchmark analysis with synthetic inputs
+        if: matrix.shard == 1
+        run: |
+          python3 -B tools/test_skip_draw.py
+          python3 -B tools/test_cpu_bench.py
+          PYTHONPATH=. python3 -B tools/test_session_bench.py
+          # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
+      - name: Run standard, CPU and runtime checks
+        run: |
+          # CTest silently ignores unknown names in --tests-from-file.
+          ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > registered.txt
+          if grep -Fxv -f registered.txt .github/macos-standard.txt; then
+            echo 'Missing expected tests'
+            exit 1
+          fi
+          grep -E '^(cpu[._]|runtime[.]|services[.]|ps5_(rosetta|unicorn)_smoke$|synthetic_startup$|integration[.])' registered.txt > execution.txt
+          for test in cpu.fex_vectors cpu.fex_fallback ps5_unicorn_smoke synthetic_startup runtime.startup runtime.session; do
+            grep -Fx "$test" execution.txt
+          done
+          sort -u .github/macos-standard.txt execution.txt > selected.txt
+          python3 -B .github/test_shard.py ${{ strategy.job-index }} ${{ strategy.job-total }}
+          ctest --test-dir build --parallel 4 --tests-from-file "$PWD/shard.txt" \
+            --no-tests=error --output-on-failure
+
+  benchmark:
+    name: Benchmark
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ps5-cli-macos-arm64.zip
+          skip-decompress: true
+      - name: Verify packaged FEX startup before GPU dispatch
+        run: |
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          ditto -x -k ps5-cli-macos-arm64.zip "$RUNNER_TEMP"
+          cli="$RUNNER_TEMP/ps5-cli"
+          "$cli/scoped_validation_fixture" "$RUNNER_TEMP/graphics" 1 graphics
+          echo '### Synthetic FEX startup (no game data)' >> "$GITHUB_STEP_SUMMARY"
+          python3 -B tools/first_submission.py "$cli/ps5_live" "$RUNNER_TEMP/graphics" | tee -a "$GITHUB_STEP_SUMMARY" || {
+            tail -100 "$cli/Testing/Temporary/LastTest.log"
+            exit 1
+          }

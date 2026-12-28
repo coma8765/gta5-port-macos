@@ -14,6 +14,26 @@ frames. Count actual presentations independently of packets and offscreen
 renders. If either revision lacks a usable menu, report the comparison
 as unavailable and describe candidate compatibility separately.
 
+## First-submission diagnostic without rendering
+
+For a regular Release build with checked FEXCore and Unicorn, run this locally
+with an application source. The CI job uses an original generated guest only.
+
+```sh
+python3 -B tools/first_submission.py build/ps5_live "$ANIMAL_WELL"
+```
+
+The diagnostic requests FEXCore and stops at the first graphics packet before
+dispatch. It rejects missing backend evidence, retired submissions or frames.
+No shader library or window is requested. Keep the application on a trusted
+local host. Do not pass private content to pull request jobs.
+
+The JSON reports three nested elapsed intervals in milliseconds. `wall_ms`
+covers process launch through exit, including CPU qualification. `session_ms`
+covers the scoped execution loop. `engine_ms` sums completed guest engine runs,
+including any fallback inside them. These are instrumented elapsed times.
+Use the matched benchmark below for native coverage and revision comparisons.
+
 **Check native mode before scheduling a comparison.** The default baseline
 `44fa9ca8` uses legacy graphs. The separately pinned `5fbc7622` uses owner
 graphs v1. The single-graph generator from #1066 uses owner graphs v2.

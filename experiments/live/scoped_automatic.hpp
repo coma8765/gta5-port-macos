@@ -39,8 +39,8 @@ inline ScopedSyncResult stage_automatic_labels(const gpu::FrameCommands& frame,
 inline ScopedGraphicsResult execute_scoped_automatic(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, gpu::SubmissionCapture& capture,
         uint64_t descriptor, auto&& owned, auto&& flip_ticks, QueueCompletion& completions,
-        uint32_t suspended_serial, const SessionRender& render, bool* varied) {
-    if (!render) throw std::runtime_error("session_shader_library_required");
+        uint32_t suspended_serial, const SessionRender& render, bool* varied, bool skip_draw) {
+    if (!skip_draw && !render) throw std::runtime_error("session_shader_library_required");
     auto inputs = capture_automatic_inputs(engine, mappings, shaders, capture, owned, descriptor);
     const auto& frame = inputs.frame;
     const bool resumed = frame.reset_state == gpu::no_frame_reset_packet;
@@ -55,6 +55,17 @@ inline ScopedGraphicsResult execute_scoped_automatic(cpu::Engine& engine, const 
     ScopedWriteSet journal(engine, mappings, capture, descriptor);
     for (const auto& backing : inputs.sampled)
         journal.protect_image(backing.resource.address, backing.resource.bytes.size());
+
+    // Diagnostic only. Keep synchronization writes and flip notifications,
+    // but no draw, attachment writeback, readback or host presentation.
+    if (skip_draw) {
+        const auto sync = stage_automatic_labels(frame, capture.commands, journal);
+        const auto ticks = flip_ticks();
+        completions.publish(ticket, [&] { journal.commit(); }, [&](uint32_t index) noexcept {
+            video.retire_validated_flip(index, flip.argument, ticks);
+        });
+        return {sync, flip.handle, flip.buffer, flip.argument};
+    }
 
     Result result;
     result.submission_registration = registration;
