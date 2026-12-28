@@ -25,6 +25,7 @@ class ScopedWriteSet {
         uint64_t address;
         size_t offset, size;
         bool owned{}; // offset indexes surfaces instead of the packed byte arrays
+        bool dense_image{}; // complete packed image, never a tile of a split write
     };
     struct Surface {
         std::unique_ptr<uint8_t[]> original;
@@ -286,7 +287,11 @@ public:
 
     void stage_standard_slice(uint64_t address, std::span<const uint8_t> data) {
         constexpr size_t tile = 65536;
-        if (mappings.owns_virtual(address,data.size())) return stage_dense_image(address,data);
+        if (mappings.owns_virtual(address,data.size())) {
+            stage_dense_image(address,data);
+            writes.back().dense_image = false;
+            return;
+        }
         begin();
         if (data.empty() || data.size() > (4u << 20) || data.size() > (8u << 20) - dense_bytes ||
             address % tile || data.size() % tile ||
@@ -451,6 +456,49 @@ public:
             throw std::runtime_error("invalid_scoped_dense_image");
         dense_bytes += data.size();
         append(address, data, false, true);
+        writes.back().dense_image = true;
+    }
+    // Only the queue owner wrapping one verified dense compute dispatch
+    // obtains a producer. Ordinary feedback, copy and attachment stores
+    // do not grant permission to replace their output.
+    class DenseProducer {
+        friend class ScopedWriteSet;
+        const ScopedWriteSet* journal;
+        size_t index;
+        DenseProducer(const ScopedWriteSet* owner, size_t i) : journal(owner), index(i) {}
+    };
+    [[nodiscard]] DenseProducer stage_dense_compute(auto&& execute) {
+        if (closed) throw std::runtime_error("closed_scoped_write_set");
+        const auto index = writes.size();
+        try { execute(); }
+        catch (...) { closed = true; throw; }
+        begin();
+        if (writes.size() != index + 1 || !writes.back().dense_image)
+            throw std::runtime_error("invalid_scoped_image_producer");
+        closed = false;
+        return {this, index};
+    }
+    // Match the complete version consumed by the draw, including padding.
+    // Only the private output changes. Retain the original snapshot, dense
+    // budget, exclusive immutable reservation and rollback slot.
+    void replace_dense_image(DenseProducer producer, uint64_t address,
+                             std::span<const uint8_t> consumed, std::span<const uint8_t> result) {
+        begin();
+        if (producer.journal != this || producer.index >= writes.size())
+            throw std::runtime_error("invalid_scoped_image_producer");
+        auto& write = writes[producer.index];
+        if (!write.dense_image || write.address != address || write.size != result.size() ||
+            consumed.size() != write.size)
+            throw std::runtime_error("invalid_scoped_image_producer");
+        if (!std::ranges::equal(output(write), consumed))
+            throw std::runtime_error("stale_scoped_image_version");
+        check_target(address, write.size);
+        for (const auto& [base, surface] : captured)
+            if (overlaps(address, write.size, base, surface.bytes))
+                throw std::runtime_error("scoped_write_input_alias");
+        std::memcpy(pending.data() + write.offset, result.data(), write.size);
+        write.dense_image = false;
+        closed = false;
     }
     // Permit one checked display attachment in addition to the ordinary
     // packet budget. Keep the same alias checks and atomic rollback.

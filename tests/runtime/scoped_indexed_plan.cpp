@@ -668,10 +668,14 @@ int main() try {
         engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(stream.data()), stream.size()*4});
         ScopedWriteSet journal(*engine,mappings,input,descriptor);
         std::vector<size_t> trace;
+        std::optional<ScopedWriteSet::DenseProducer> producer;
+        auto clear = [&](ScopedWriteSet& writes) {
+            return writes.stage_dense_compute([&] { stage_scoped_compute(input,states.at(0),writes); });
+        };
         auto tick = [] { return 0ull; };
         stage_indexed_passes(ordered,journal,tick,[&](size_t at) {
             trace.push_back(at);
-            stage_scoped_compute(input,states.at(0),journal);
+            producer = clear(journal);
         },bindings,[&](const auto& pass, size_t ordinal) {
             check(ordinal == (pass.draw == first ? 0u : 1u));
             trace.push_back(pass.draw);
@@ -680,11 +684,87 @@ int main() try {
                 journal.read_ordered_image(image,data);
                 for (size_t i = 0; i < tile; i += 4)
                     check(!data[i] && !data[i+1] && data[i+2] == 255 && data[i+3] == 255);
+                auto drawn = data;
+                drawn[0] = 17;
+                drawn[tile-1] = 91;
+                const auto count = journal.size(), bytes = journal.bytes();
+                journal.replace_dense_image(producer.value(),image,data,drawn);
+                check(journal.size() == count && journal.bytes() == bytes);
+                journal.read_ordered_image(image,data);
+                check(data == drawn);
                 engine->read(image,data);
                 check(std::ranges::all_of(data,[](auto v) { return !v; }));
             }
         });
         check(trace == std::vector<size_t>{first,grid,second} && snapshot() == expected);
+        std::vector<uint8_t> latest(tile), live(tile), zero(tile);
+        journal.read_ordered_image(image,latest);
+        check(latest.front() == 17 && latest.back() == 91);
+        journal.commit();
+        engine->read(image,live);
+        check(live == latest);
+        engine->write(image,zero);
+        engine->write(label,std::span(expected).subspan(label-base,8));
+        engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(stream.data()), stream.size()*4});
+
+        // Use the real clear dispatch for every producer. A failed
+        // replacement must also prevent publication of the earlier clear.
+        constexpr auto invalid_producer = "invalid_scoped_image_producer";
+        enum class Fault { foreign, address, length, stale, captured, reused };
+        for (auto mode : {Fault::foreign, Fault::address, Fault::length, Fault::stale, Fault::captured, Fault::reused}) {
+            ScopedWriteSet denied(*engine,mappings,input,descriptor);
+            const auto key = clear(denied);
+            std::vector<uint8_t> prior(tile);
+            denied.read_ordered_image(image,prior);
+            if (mode == Fault::stale) prior.back() ^= 1;
+            if (mode == Fault::captured) denied.capture_chain_surface(image,tile);
+            if (mode == Fault::reused) denied.replace_dense_image(key,image,prior,latest);
+            fails(mode == Fault::stale ? "stale_scoped_image_version" :
+                  mode == Fault::captured ? "scoped_write_input_alias" : invalid_producer, [&] {
+                denied.replace_dense_image(mode == Fault::foreign ? *producer : key, image + (mode == Fault::address ? tile : 0),
+                                           prior, std::span(latest).first(mode == Fault::length ? tile-1 : tile));
+            });
+            fails("closed_scoped_write_set",[&] { denied.commit(); });
+        }
+        for (bool copy : {false,true}) {
+            ScopedWriteSet denied(*engine,mappings,input,descriptor);
+            fails(invalid_producer,[&] {
+                (void)denied.stage_dense_compute([&] {
+                    if (copy) denied.stage_standard_slice(image,block);
+                    else denied.stage_wave_image(image,block);
+                });
+            });
+        }
+        {
+            ScopedWriteSet alias(*engine,mappings,input,descriptor);
+            const auto key = clear(alias);
+            alias.read_ordered_image(image,live);
+            alias.replace_dense_image(key,image,live,latest);
+            fails("scoped_write_input_alias",[&] { alias.stage(image+tile-8,block.first(8)); });
+        }
+        {
+            ScopedWriteSet stale(*engine,mappings,input,descriptor);
+            const auto key = clear(stale);
+            stale.read_ordered_image(image,live);
+            engine->write(image,block);
+            stale.replace_dense_image(key,image,live,latest);
+            fails("stale_scoped_write_target",[&] { stale.commit(); });
+            engine->read(image,live);
+            check(std::ranges::equal(live,block));
+            engine->write(image,zero);
+        }
+        {
+            InterruptedCommit interrupted(*engine);
+            ScopedWriteSet rollback(interrupted,mappings,input,descriptor);
+            rollback.stage(label,block.first(8));
+            const auto key = clear(rollback);
+            rollback.stage(label+8,block.first(8));
+            rollback.read_ordered_image(image,live);
+            rollback.replace_dense_image(key,image,live,latest);
+            fails("scoped_write_failed",[&] { rollback.commit(); });
+            engine->read(image,live);
+            check(interrupted.calls() == 6 && live == zero);
+        }
         std::swap(bindings.front(), bindings.back());
         ScopedWriteSet mismatched(*engine,mappings,input,descriptor);
         fails("mismatched_indexed_pass", [&] {
