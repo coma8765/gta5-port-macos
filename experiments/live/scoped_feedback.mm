@@ -36,7 +36,23 @@ uint channel(uint h, float bias) {
     return 0u;
 }
 
-struct Parameters { float2 addends; uint columns, full_masks; };
+struct Parameters { float2 addends; uint2 base_size, first_size, second_size; };
+
+uint tiled_offset(uint2 xy, uint width, constant ushort* offsets) {
+    uint tile = (xy.y >> 7) * ((width + 127u) >> 7) + (xy.x >> 7);
+    uint block = (xy.y & 127u) * 32u + ((xy.x & 127u) >> 2);
+    return tile * 65536u + offsets[block] + (xy.x & 3u) * 4u;
+}
+
+// floor((pixel + 0.5) * mask_extent / output_extent), with exact
+// integer products for the validated 14-bit dimension fields.
+uint mask_offset(uint2 xy, uint2 size, uint2 base_size, uint at, constant ushort* offsets) {
+    if (all(size == 1u)) return 0;
+    if (all(size == base_size)) return at;
+    uint2 texel = ((2u * xy + 1u) * size) / (2u * base_size);
+    return tiled_offset(texel, size.x, offsets);
+}
+
 fragment uint feedback_fragment(float4 position [[position]],
         device const uint* base [[buffer(0)]],
         device const uchar* first [[buffer(1)]],
@@ -44,12 +60,12 @@ fragment uint feedback_fragment(float4 position [[position]],
         constant ushort* offsets [[buffer(3)]],
         constant Parameters& p [[buffer(4)]]) {
     uint2 xy = uint2(position.xy);
-    uint tile = (xy.y >> 7) * p.columns + (xy.x >> 7);
-    uint block = (xy.y & 127u) * 32u + ((xy.x & 127u) >> 2);
-    uint at = tile * 65536u + offsets[block] + (xy.x & 3u) * 4u;
+    uint at = tiled_offset(xy, p.base_size.x, offsets);
     uint packed = base[at >> 2];
-    float r = first[(p.full_masks & 1u) ? at : 0u] >= 128 ? p.addends.x : 0.f;
-    float g = second[(p.full_masks & 2u) ? at : 0u] >= 128 ? p.addends.y : 0.f;
+    uint a = mask_offset(xy, p.first_size, p.base_size, at, offsets);
+    uint b = mask_offset(xy, p.second_size, p.base_size, at, offsets);
+    float r = first[a] >= 128 ? p.addends.x : 0.f;
+    float g = second[b] >= 128 ? p.addends.y : 0.f;
     return channel(packed & 65535u, r) | (channel(packed >> 16, g) << 16);
 }
 )metal";
@@ -99,8 +115,12 @@ const FeedbackPipeline& pipeline() {
 std::unique_ptr<gpu::metal::OrderedRuns> prepare_feedback_runs(const FeedbackDraw& draw) {
     const auto& [surface, tiled, mask1, mask2, addends, ps_resource1] = draw;
     validate_feedback_image(surface, tiled.size());
-    auto valid_mask = [&](std::span<const uint8_t> bytes) {
-        return bytes.size() == 4 || bytes.size() == 256 || bytes.size() == surface.size;
+    auto valid_mask = [](const FeedbackMaskView& view) {
+        const auto [width,height] = view.extent;
+        const auto bytes = view.data.size();
+        if (width == 1 && height == 1 && (bytes == 4 || bytes == 256)) return true;
+        return width && height && width <= 16384 && height <= 16384 && bytes <= feedback_max_bytes &&
+               bytes == size_t((width+127)/128) * ((height+127)/128) * 65536;
     };
     if (!(ps_resource1 & (1u << 21)) ||
         !valid_mask(mask1) || !valid_mask(mask2) ||
@@ -114,17 +134,17 @@ std::unique_ptr<gpu::metal::OrderedRuns> prepare_feedback_runs(const FeedbackDra
                 [](gpu::metal::OrderedPasses& passes, id<MTLTexture> target,
                    const FeedbackDraw& d, MTLLoadAction load) {
                     const auto& p = pipeline();
-                    struct Parameters { std::array<float,2> addends; uint32_t columns, full_masks; };
-                    const Parameters uniforms{d.addends, d.surface.width / 128,
-                        (d.first.size() == d.surface.size ? 1u : 0u) |
-                        (d.second.size() == d.surface.size ? 2u : 0u)};
+                    struct Parameters { std::array<float,2> addends; FeedbackExtent base, first, second; };
+                    static_assert(sizeof(Parameters) == 32);
+                    const Parameters uniforms{d.addends, {d.surface.width,d.surface.height},
+                                              d.first.extent, d.second.extent};
                     auto encoder = passes.begin(target, false, MTLClearColorMake(0,0,0,0));
                     if (!encoder || load != MTLLoadActionClear)
                         throw std::runtime_error("feedback_encoder_unavailable");
                     [encoder setRenderPipelineState:p.pipeline];
                     [encoder setFragmentBuffer:p.upload(d.tiled) offset:0 atIndex:0];
-                    [encoder setFragmentBuffer:p.upload(d.first) offset:0 atIndex:1];
-                    [encoder setFragmentBuffer:p.upload(d.second) offset:0 atIndex:2];
+                    [encoder setFragmentBuffer:p.upload(d.first.data) offset:0 atIndex:1];
+                    [encoder setFragmentBuffer:p.upload(d.second.data) offset:0 atIndex:2];
                     [encoder setFragmentBuffer:p.offsets offset:0 atIndex:3];
                     [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:4];
                     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

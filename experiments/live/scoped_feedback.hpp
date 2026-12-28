@@ -83,12 +83,11 @@ inline FeedbackCopy stage_scoped_feedback_draw(cpu::Engine& engine, const servic
 
     // The sampled base is the only read-then-write range. Its original
     // bytes remain in the journal through commit and rollback.
-    auto mask = [&](unsigned channel) {
-        const auto& input = masks[order[channel]];
-        return read(input.address, input.bytes);
-    };
-    const auto linear = feedback_pixels(surface, read(base, surface.size, false),
-        mask(0), mask(1), values, sh(0xa), audit);
+    const auto& first = masks[order[0]];
+    const auto& second = masks[order[1]];
+    const auto linear = feedback_pixels({surface, read(base, surface.size, false),
+        {read(first.address, first.bytes), first.extent},
+        {read(second.address, second.bytes), second.extent}, values, sh(0xa)}, audit);
     journal.stage_dense_image(target, linear);
     return {target, surface};
 }

@@ -184,6 +184,11 @@ void pixel_binding() {
         bindings.masks[1].address != (2ull << 40) + 0x42000 || bindings.masks[1].bytes != 4)
         throw std::logic_error("incorrect feedback descriptors");
     user[10] = 0x1fc01f;
+    const auto smaller = validate_constant_descriptors(user, table);
+    if (smaller.masks[0].extent != FeedbackExtent{128,128} || smaller.masks[0].bytes != 65536 ||
+        smaller.masks[1].extent != FeedbackExtent{1,1})
+        throw std::logic_error("incorrect independent mask extent");
+    user[10] = (1023u << 14) | 511u; // 2048x1024 exceeds the image budget.
     rejects(error, verify);
     user[10] = user[2];
     table[10] = 2;
@@ -265,6 +270,48 @@ std::vector<uint8_t> checked_feedback(gpu::TiledSurface surface, std::span<const
     if (feedback_tile(surface, actual) != expected)
         throw std::logic_error("feedback Metal tile copy differs from CPU reference");
     return actual;
+}
+
+void independent_masks() {
+    // All three views occupy two tiles, with three different dimensions.
+    // Fill inactive texels with a sentinel so padding cannot act as a mask.
+    const auto base = gpu::color_tiles(0x100000,256,128,gpu::TiledPixelFormat::rg16_float);
+    const auto first = gpu::rgba_tiles(0x120000,191,65);
+    const auto second = gpu::rgba_tiles(0x140000,65,191);
+    auto pattern = [](unsigned x, unsigned y) { return (x + 3*y) % 5 < 2; };
+    auto mask = [&](gpu::TiledSurface view) {
+        std::vector<uint8_t> bytes(view.size,255);
+        for (unsigned y = 0; y < view.height; ++y)
+            for (unsigned x = 0; x < view.width; ++x)
+                bytes[gpu::guest_surface_offset(view,x,y)] = pattern(x,y) ? 128 : 127;
+        return bytes;
+    };
+    const auto a = mask(first), b = mask(second);
+    std::vector<uint8_t> zero(base.size);
+    FeedbackDraw draw{base,zero,{a,{first.width,first.height}},{b,{second.width,second.height}},
+                      {0.5f,0.25f},1u<<21};
+    const auto rows = feedback_pixels(draw);
+    if (rows.size() != base.size) throw std::logic_error("incomplete feedback output");
+    for (unsigned y = 0; y < base.height; ++y)
+        for (unsigned x = 0; x < base.width; ++x) {
+            const double u = (x + 0.5) / base.width, v = (y + 0.5) / base.height;
+            auto sample = [&](gpu::TiledSurface view) {
+                return pattern(unsigned(u * view.width),unsigned(v * view.height));
+            };
+            const uint32_t expected = (sample(first) ? 0x3800u : 0u) |
+                                      (sample(second) ? 0x34000000u : 0u);
+            uint32_t pixel;
+            std::memcpy(&pixel,rows.data() + y*base.row_bytes() + 4*x,sizeof(pixel));
+            if (pixel != expected) throw std::logic_error("incorrect normalized feedback mask");
+        }
+    constexpr auto error = "unsupported_feedback_inputs";
+    draw.first.data = std::span(a).first(a.size()-1);
+    rejects(error, [&] { feedback_pixels(draw); });
+    draw.first.data = a;
+    for (auto extent : {FeedbackExtent{0,128}, FeedbackExtent{128,128}, FeedbackExtent{UINT32_MAX,2}}) {
+        draw.first.extent = extent;
+        rejects(error, [&] { feedback_pixels(draw); });
+    }
 }
 
 void tiled_feedback() {
@@ -392,6 +439,7 @@ int main() try {
     pixel_binding();
     registered_float_mode();
     tiled_feedback();
+    independent_masks();
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "feedback_uma_unavailable") return 77;
     throw;

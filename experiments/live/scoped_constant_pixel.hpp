@@ -15,9 +15,11 @@
 #include <vector>
 
 namespace ps5::runtime::live_profile {
+using FeedbackExtent = std::array<uint32_t,2>;
+
 struct FeedbackBindings {
     gpu::TiledSurface base;
-    struct Mask { uint64_t address; size_t bytes; };
+    struct Mask { uint64_t address; size_t bytes; FeedbackExtent extent; };
     std::array<Mask,2> masks;
     uint64_t addends;
 };
@@ -31,20 +33,20 @@ inline FeedbackBindings validate_constant_descriptors(std::span<const uint32_t> 
     };
     require(user30.size() == 30 && table12.size() == 12);
     const auto base = feedback_surface(user30.first<8>());
-    // Nearest sampling at pixel centers needs either the origin of a
-    // single-texel view or the same R_X byte offset as the base image.
+    // Each normalized sample uses its own T# dimensions. Even equal-sized
+    // allocations may have different pitches and active rectangles.
     auto mask = [&](std::span<const uint32_t,8> image) -> FeedbackBindings::Mask {
         if (image[3] == 0x90100fac) {
             const uint64_t address = (uint64_t(image[0]) << 8) | (uint64_t(image[1] & 255) << 40);
             require(address && (image[1] & ~255u) == (56u << 20) && !image[2] && !image[4] &&
                     image[5] == 0x700000 && !image[6] && !image[7]);
             gpu::check_resource_range(address, 4);
-            return {address,4};
+            return {address,4,{1,1}};
         }
         require(image[3] == 0x91b00fac);
         const auto view = gpu::tiled_image_geometry(image);
-        require(view.width == base.width && view.height == base.height);
-        return {view.address,view.size};
+        require(view.size <= feedback_max_bytes);
+        return {view.address,view.size,{view.width,view.height}};
     };
     const std::array masks{mask(user30.subspan<8,8>()), mask(user30.subspan<16,8>())};
     // AnyPS5 7251c7a8 GuestSamplerResource.cpp maps clamp mode 2 to
@@ -80,11 +82,17 @@ inline uint32_t feedback_float_mode(const gpu::Resource& header) {
     return *result;
 }
 
+struct FeedbackMaskView {
+    std::span<const uint8_t> data;
+    FeedbackExtent extent;
+};
+
 // The prepared run borrows this single validated draw until synchronous
 // completion. Keep the provider visible before append for route auditing.
 struct FeedbackDraw {
     gpu::TiledSurface surface;
-    std::span<const uint8_t> tiled, first, second;
+    std::span<const uint8_t> tiled;
+    FeedbackMaskView first, second;
     std::array<float,2> addends;
     uint32_t ps_resource1;
 };
@@ -100,12 +108,20 @@ inline std::vector<uint8_t> execute_feedback_run(gpu::metal::OrderedRuns& runs, 
     return rows;
 }
 
+inline std::vector<uint8_t> feedback_pixels(const FeedbackDraw& draw, IndexedDispatchAudit* audit = nullptr) {
+    auto runs = prepare_feedback_runs(draw);
+    return execute_feedback_run(*runs, audit);
+}
+
+// Convenience for callers with scalar or output-sized masks.
 inline std::vector<uint8_t> feedback_pixels(gpu::TiledSurface surface, std::span<const uint8_t> tiled,
         std::span<const uint8_t> mask1, std::span<const uint8_t> mask2,
         std::array<float,2> addends, uint32_t ps_resource1, IndexedDispatchAudit* audit = nullptr) {
-    const FeedbackDraw draw{surface,tiled,mask1,mask2,addends,ps_resource1};
-    auto runs = prepare_feedback_runs(draw);
-    return execute_feedback_run(*runs, audit);
+    auto mask = [&](std::span<const uint8_t> bytes) -> FeedbackMaskView {
+        return {bytes, bytes.size() == 4 || bytes.size() == 256 ? FeedbackExtent{1,1} :
+                                                               FeedbackExtent{surface.width,surface.height}};
+    };
+    return feedback_pixels({surface,tiled,mask(mask1),mask(mask2),addends,ps_resource1}, audit);
 }
 
 std::vector<uint8_t> feedback_tile(gpu::TiledSurface surface, std::span<const uint8_t> linear);
