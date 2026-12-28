@@ -1,4 +1,5 @@
 #pragma once
+#include "scoped_vertex_matrix.hpp"
 
 #include "cpu/zero_snapshot.hpp"
 #include "gpu/dcc_sample.hpp"
@@ -58,6 +59,7 @@ class ScopedWriteSet {
     std::vector<gpu::DccSampleLayout> split_attachments;
     std::vector<gpu::Resource> dcc_inputs;
     size_t dcc_input_bytes{};
+    std::map<uint64_t,std::array<uint8_t,64>> split_matrices;
     std::vector<uint8_t> original, pending;
     std::vector<Surface> surfaces;
     size_t owned_bytes{};
@@ -515,6 +517,23 @@ public:
         if (owners.color.size() > 1 || owners.keys.size() > 1) split_attachments.push_back(layout);
     } catch (...) { discard(); throw; }
 
+    // Display bindings borrow the capture. Keep the original columns
+    // for a final ownership and byte check before publishing any output.
+    void protect_vertex_matrix(uint64_t address, std::span<const uint8_t> expected) {
+        if (mappings.owns_virtual(address,64)) return;
+        begin();
+        verify_owners();
+        if (expected.size() != 64 || !writes.empty() || overlaps(address,64,commands.address,command_bytes()))
+            throw std::runtime_error("invalid_scoped_draw_input");
+        if (auto error = vertex_matrix_error(engine,mappings,reservations,address))
+            throw std::runtime_error(error);
+        auto& bytes = split_matrices[address];
+        if (engine.memory().read(address,bytes) != cpu::CopyResult::ok || !std::ranges::equal(bytes,expected))
+            throw std::runtime_error("stale_indexed_vertex_buffer");
+        immutable.push_back({address,64});
+        closed = false;
+    }
+
     // A copy can consume an entire earlier image without publishing it to
     // guest memory. Never fill a partial dependency from a stale snapshot.
     void read_ordered_image(uint64_t address, std::span<uint8_t> data) {
@@ -826,7 +845,8 @@ public:
         // Recheck DCC and compute ownership before reading retained planes.
         // Ordinary journals still diagnose a missing target before a
         // replacement mapping with otherwise identical permissions.
-        if (!dcc_inputs.empty() || !dcc_reservations.empty() || !compute_images.empty()) verify_owners();
+        if (!split_matrices.empty() || !dcc_inputs.empty() || !dcc_reservations.empty() || !compute_images.empty())
+            verify_owners();
         else verify_reservations();
         for (const auto& image : compute_images) check_compute_image(image);
         if (!captured.empty()) throw std::runtime_error("incomplete_scoped_attachment");
@@ -854,6 +874,12 @@ public:
             }
             return true;
         };
+        for (const auto& [address,bytes] : split_matrices) {
+            live.resize(bytes.size());
+            if (vertex_matrix_error(engine,mappings,reservations,address) ||
+                memory.read(address,live) != cpu::CopyResult::ok || !std::ranges::equal(live,bytes))
+                throw std::runtime_error("stale_indexed_vertex_buffer");
+        }
         for (const auto& [address,bytes] : dcc_inputs) {
             if (!mappings.gpu_readable(engine,address,bytes.size()) || !matches(address,bytes,true))
                 throw std::runtime_error("stale_scoped_image_input");

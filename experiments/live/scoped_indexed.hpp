@@ -21,11 +21,12 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     bool independent_inputs = false;
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture, &independent_inputs);
     ScopedResourceState fresh;
-    auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
-                     .indexed_dependencies(draw_offset, copy_offset, independent_inputs ? &vm : nullptr);
+    resource_detail::Snapshotter inputs_snapshot(engine,mappings,capture,shaders,fresh,nullptr);
+    auto extra = independent_inputs ? inputs_snapshot.indexed_dependencies(draw_offset,copy_offset,&vm)
+                                    : inputs_snapshot.display_dependencies(vm,draw_offset,copy_offset);
     if (!extra.missing.empty()) {
         const auto& range = extra.missing.front();
-        throw gpu::Error{"missing_indexed_dependency", draw_offset, range.address, range.bytes, "resource"};
+        throw gpu::Error{extra.first_failure, draw_offset, range.address, range.bytes, "resource"};
     }
     if (!extra.overflow.empty()) {
         const auto& resource = extra.overflow.front();
@@ -97,6 +98,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     for (const auto& [reg, value] : final_sh)
         (void)pending.update(reg, std::span(&value, 1));
     ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
+    for (const auto& draw : draws)
+        journal.protect_vertex_matrix(draw.matrix_address,draw.vertex_uniform);
     FeedbackCopy feedback{};
     auto execute = [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {

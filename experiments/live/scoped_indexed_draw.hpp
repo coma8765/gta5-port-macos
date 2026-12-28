@@ -32,7 +32,7 @@ struct ScopedIndexedDraw {
     std::span<const uint8_t> vertices, vertex_uniform, fragment_uniform, texture;
     gpu::ShaderAllocation vertex, fragment;
     size_t offset{};
-    uint64_t mask_address{};
+    uint64_t matrix_address{}, mask_address{};
     size_t mask_bytes{};
     std::span<const uint8_t> coverage{};
     gpu::ProgramRegisters programs{};
@@ -323,6 +323,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
                                                                gpu::AttributeMetadata::scoped_padding);
             draw.stream_id = view.stream_id;
             draw.vertices = fetch(view.selected_address, view.selected_bytes);
+            draw.matrix_address = view.uniform;
             draw.vertex_uniform = fetch(view.uniform, 64);
             // All supported vertex inputs are per-vertex. Replay identical
             // triangles in instance order to preserve blending multiplicity.

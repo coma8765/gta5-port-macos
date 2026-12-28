@@ -1,4 +1,5 @@
 #pragma once
+#include "scoped_vertex_matrix.hpp"
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
@@ -24,6 +25,7 @@ namespace ps5::runtime::live_profile {
 struct CapturedResources {
     std::vector<gpu::Resource> overflow;
     std::vector<gpu::BufferRange> missing;
+    const char* first_failure = "missing_indexed_dependency";
 };
 
 // Observation only. The original packets, including unsupported ones, remain
@@ -66,6 +68,7 @@ class Snapshotter {
     bool indexed_inputs = false;
     bool copy_inputs = false;
     const services::ScopedVm* independent_vm{};
+    const services::ScopedVm* display_vm{};
     size_t feedback_draw{}, feedback_copy{};
     gpu::TiledSurface feedback_texture{};
     CapturedResources result;
@@ -140,8 +143,16 @@ class Snapshotter {
             }
         }
         for (const auto& r : submission.resources) {
-            if (lo >= r.address && hi - r.address <= r.bytes.size())
+            if (lo >= r.address && hi - r.address <= r.bytes.size()) {
+                // A previous capture can supply a split resource without
+                // its local split_reads tag. Check the operand, not the
+                // enclosing resource, so either owned subrange still works.
+                if (source == Source::mapping && !mappings.owns_virtual(base,n)) {
+                    missing(base,n);
+                    return {};
+                }
                 return std::span(r.bytes).subspan(base - r.address, n);
+            }
             if (aliases(r.address, r.bytes.size())) {
                 missing(base, n);
                 return {};
@@ -168,6 +179,19 @@ class Snapshotter {
         if (split && !mappings.owns_virtual(lo, length)) split_reads.insert(lo);
         auto it = data.emplace(lo, std::move(bytes)).first;
         return std::span(it->second).subspan(base-lo, n);
+    }
+
+    std::span<const uint8_t> matrix(Address address) {
+        if (!display_vm || mappings.owns_virtual(address,64)) return fetch(address,64);
+        const bool first = result.missing.empty();
+        if (const auto error = vertex_matrix_error(engine,mappings,display_vm,address)) {
+            if (first) result.first_failure = error;
+            missing(address,64);
+            return {};
+        }
+        auto bytes = fetch(address,64,Source::vertex_input);
+        if (first && bytes.empty()) result.first_failure = "indexed_vertex_snapshot_failed";
+        return bytes;
     }
 
     template<size_t N>
@@ -472,6 +496,16 @@ class Snapshotter {
                     return i + 8 <= bound && (!declared || declared->direct_images[i])
                         ? at<8>(state.sh, bank + i) : std::nullopt;
                 };
+                // Display draws consume exactly one four-column matrix at
+                // the head of the eight-word vertex user bank. A matching
+                // scalar pattern in an unrelated bank grants no access.
+                if (display_vm && indexed && bank == 0x8c && !i && stride == 16 &&
+                    d[2] == 4 && d[3] == 0x4dfac && at<1>(state.sh,0x8b) == std::array{0x30010u} &&
+                    ((vertex && vertex->direct_buffers[0] && vertex->buffers == 4 && vertex->attributes == 6) ||
+                     legacy_primitives.contains(program_pair(state,0xc8)))) {
+                    matrix(address);
+                    continue;
+                }
                 if (declared && declared->direct_buffers[i]) {
                     const bool typed = (stride == 16 && d[3] == 0x5204) ||
                         (stride == 4 && (d[3] == 0x1d22c || d[3] == 0x39fac));
@@ -661,7 +695,8 @@ class Snapshotter {
         }
         try {
             gpu::resolve_indexed_attributes(*user, effective,
-                [&](Address a, size_t n) { return fetch(a, n); }, gpu::AttributeMetadata::scoped_padding);
+                [&](Address a, size_t n) { return fetch(a, n); }, gpu::AttributeMetadata::scoped_padding,
+                [&](Address a) { return resource->front() == 0x30010 ? matrix(a) : fetch(a,64); });
         } catch (const gpu::Error& e) {
             // Other vertex layouts remain raw. Propagate capture budget errors.
             const std::string_view reason(e.reason);
@@ -903,6 +938,11 @@ public:
     CapturedResources copy_dependencies() {
         copy_inputs = true;
         return indexed_dependencies();
+    }
+
+    CapturedResources display_dependencies(const services::ScopedVm& vm, size_t draw, size_t dispatch) {
+        display_vm = &vm;
+        return indexed_dependencies(draw,dispatch);
     }
 
     CapturedResources indexed_dependencies(size_t draw = 0, size_t dispatch = 0,

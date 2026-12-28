@@ -1,4 +1,7 @@
 #include "scoped_indexed_shader.hpp"
+#include "scoped_resources.hpp"
+#include "scoped_indexed_plan.hpp"
+#include "scoped_write_set.hpp"
 #include "indexed_fragment_cases.hpp"
 
 #include <iostream>
@@ -438,9 +441,177 @@ void test_mask_draw(Mask kind) {
             x.bytes(address).pop_back();
         }, "missing_range");
 }
+
+void split_matrix(bool declared) {
+    Fixture f;
+    auto& direct = f.capture;
+    direct.origin = gpu::Origin::live;
+    direct.commands.address = 0x24000;
+    f.emit({0xc0064900,0x528,0x42000000,0x28000,0,42,0,0});
+    bool independent = true;
+    const auto offsets = scoped_feedback_offsets(direct,&independent);
+    check(!independent && !offsets.first && !offsets.second);
+    f.change(sh,0xc8,vs_code>>8);
+    auto backend = cpu::unicorn();
+    auto& engine = *backend;
+    constexpr uint64_t output = 0x30000, page = services::ScopedVm::page;
+    constexpr auto start = services::ScopedVm::base, tile = 4*page, at = start+tile-40;
+    engine.map(output,page,6);
+    services::ScopedMap mappings;
+    services::ScopedVm vm;
+    auto write = [&](uint64_t address, auto v) {
+        engine.write(address,std::bit_cast<std::array<uint8_t,sizeof(v)>>(v));
+    };
+    auto reserve = [&](auto& owner, uint64_t address, size_t size) {
+        write(output,address);
+        check(!owner.reserve(engine.memory(),output,size,0x10,page));
+    };
+    reserve(vm,start,4*tile);
+    auto map = [&](uint64_t address, size_t size, Word protection = 0x32) {
+        write(output,address);
+        check(!mappings.map(engine,{.rdi=output,.rsi=size,.rdx=protection,.rcx=0x10,
+            .r8=address<start ? 0 : address-start+0x40000},
+            [&](auto a,auto n) { return a<start || vm.contains(a,n); },[](auto,auto){return true;}));
+    };
+    map(0x10000,0x20000);
+    // Install the 40-byte head after the 24-byte tail.
+    map(start+tile,tile);
+    map(start,tile);
+    map(start+2*tile,page,2);
+    write(0x20000,0x80000000u);
+    services::ScopedShader registry;
+    for (auto header : {vs_header,ps_header}) {
+        const bool vs = header == vs_header;
+        const auto code = vs ? vs_code : ps_code;
+        auto& h = f.bytes(header);
+        f.put(header,4,0);
+        f.put(header,8,96-32);
+        f.put(header,25,0);
+        // Register fresh, unrelocated synthetic metadata. The declared
+        // layout has a direct V# at word 0 and table pointers at 4 and 6.
+        if (vs && declared) {
+            h.resize(224);
+            f.put(header,16,224);
+            f.put(header,2,112-8);
+            f.put(header,12,208-48);
+            f.put(header,20,1);
+            f.put(header,28,168-112);
+            f.put(header,36,192-144);
+            f.put(header,39,11);
+            f.put(header,41,1);
+            std::fill_n(h.begin()+168,22,0xff);
+            f.put(header,46,0xffff0004);
+            f.put(header,47,6);
+            f.put(header,48,0x8000);
+        }
+        engine.write(header,h);
+        engine.write(code,f.bytes(code));
+        check(!registry.create(engine.memory(),output,header,code,[](auto...){return true;}));
+    }
+    std::erase_if(direct.resources,[](const auto& r) { return r.address==matrix ||
+        r.address==vs_header || r.address==ps_header || r.address==vs_code || r.address==ps_code; });
+    auto& cmd = direct.commands.words;
+    auto descriptor_at = [&](uint64_t address) {
+        cmd[f.pixel-8] = Word(address);
+        cmd[f.pixel-7] = Word(address>>32) | (16u<<16);
+    };
+    auto observe = [&](auto& capture, const services::ScopedVm* owner, std::string_view failure = {}) {
+        ScopedResourceState state;
+        resource_detail::Snapshotter observer(engine,mappings,capture,registry,state,nullptr);
+        auto result = owner ? observer.display_dependencies(*owner,offsets.first,offsets.second) : observer.indexed_dependencies();
+        check(result.overflow.empty());
+        if (failure.empty()) check(result.missing.empty());
+        else check(result.missing.size()==1 && result.first_failure==failure);
+        return result.missing;
+    };
+    descriptor_at(start+2*tile-40);
+    auto denied = direct;
+    observe(denied,&vm,"denied_indexed_vertex_buffer");
+    descriptor_at(start+3*tile-40);
+    auto gap = direct;
+    observe(gap,&vm,"unmapped_indexed_vertex_buffer");
+    descriptor_at(at);
+    services::ScopedVm adjacent;
+    reserve(adjacent,start,tile);
+    reserve(adjacent,start+tile,tile);
+    std::array<uint8_t,64> expected_bytes{};
+    for (size_t i=0;i<64;++i) expected_bytes[i] = uint8_t(i+1);
+    engine.write(at,expected_bytes);
+    engine.write(direct.commands.address,{reinterpret_cast<const uint8_t*>(cmd.data()),cmd.size()*4});
+    const auto original = direct;
+    auto strict = original;
+    observe(strict,nullptr,"missing_indexed_dependency");
+    observe(direct,&vm);
+    check(plan_scoped_indexed(direct).draws.size()==2);
+    const auto draws = f.bind();
+    check(draws.size()==2);
+    for (const auto& draw : draws)
+        check(draw.matrix_address==at && std::ranges::equal(draw.vertex_uniform,expected_bytes));
+    // Cached matrix bytes confer neither reservation nor ordinary read access.
+    auto cached = direct;
+    observe(cached,&adjacent,"unreserved_indexed_vertex_buffer");
+    // A second pass sees the matrix in submission.resources instead of
+    // the local cache. WAIT_REG_MEM64 needs its own single mapping either way.
+    for (bool enriched : {false,true}) for (bool before : {false,true}) {
+        for (unsigned offset : {32u,36u,40u}) {
+            auto mixed = enriched ? direct : original;
+            auto& p = mixed.commands.words;
+            const auto wait = at+offset;
+            p.insert(before ? p.begin() : p.end(),{0xc0079300,0x10,Word(wait),Word(wait>>32),0,0,0,0,0});
+            const bool crossing = offset==36;
+            const auto missing = observe(mixed,&vm,crossing ? "missing_indexed_dependency" : "");
+            if (crossing) check(missing.front().address==wait && missing.front().bytes==8);
+            check(mixed.resources == direct.resources);
+        }
+    }
+    auto overlap = original;
+    overlap.resources.push_back({at+60,std::vector<uint8_t>(8)});
+    observe(overlap,&vm,"indexed_vertex_snapshot_failed");
+    auto alias_commands = original;
+    alias_commands.commands.address = at+40;
+    observe(alias_commands,&vm,"indexed_vertex_snapshot_failed");
+    engine.protect_gpu_only(start+tile,page);
+    auto inaccessible = original;
+    observe(inaccessible,&vm,"indexed_vertex_snapshot_failed");
+    engine.protect_data(start+tile,page,6);
+    auto deny = [&](const char* reason, auto action) {
+        try { action(); check(false); }
+        catch (const std::runtime_error& e) { check(std::string_view(e.what()) == reason); }
+    };
+    std::array<uint8_t,64> bytes{};
+    ScopedWriteSet ok(engine,mappings,direct,output,&vm);
+    deny("invalid_scoped_image_input",[&] { ok.read_ordered_image(at,bytes); });
+    ok.protect_vertex_matrix(at,draws.front().vertex_uniform);
+    ok.commit();
+    constexpr uint64_t label = start+128;
+    const auto value = std::bit_cast<std::array<uint8_t,8>>(uint64_t{99});
+    auto unchanged = [&] {
+        std::array<uint8_t,8> current{};
+        check(engine.memory().read(label,current)==cpu::CopyResult::ok && current==std::array<uint8_t,8>{});
+    };
+    write(label,uint64_t{0});
+    enum Cause { content, reservation, generation };
+    for (auto cause : {content,reservation,generation}) {
+        auto owner = vm;
+        ScopedWriteSet stale(engine,mappings,direct,output,&owner);
+        stale.protect_vertex_matrix(at,draws.front().vertex_uniform);
+        stale.stage(label,value);
+        if (cause==content) write(at+63,uint8_t{0});
+        if (cause==reservation) check(!owner.munmap(start,4*tile));
+        if (cause==generation) map(start+3*tile,page);
+        deny(cause==generation ? "stale_scoped_mapping" : "stale_indexed_vertex_buffer",[&] { stale.commit(); });
+        unchanged();
+        write(at+63,expected_bytes.back());
+    }
+    ScopedWriteSet alias(engine,mappings,direct,output,&vm);
+    alias.protect_vertex_matrix(at,draws.front().vertex_uniform);
+    deny("scoped_write_input_alias",[&] { alias.stage(at+40,value); });
+}
 }
 
 int main() try {
+    split_matrix(true);
+    split_matrix(false);
     indexed_intervals();
     feedback_interval();
     // Metadata-selected fetches follow each validated table index, unlike
