@@ -2,6 +2,7 @@
 #include "native_session.hpp"
 #include "prt_detach.hpp"
 #include "uma_reads.hpp"
+#include "gpu_lease.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "arm_capture_refresh.hpp"
 #endif
@@ -1415,6 +1416,40 @@ private:
     }
 
 public:
+#ifdef PS5_FEXCORE
+    std::optional<GpuLease> pin_output(uint64_t address, uint64_t size, bool write) const {
+        if (!shared_memory || retire || retirement_depth || gpu_failure ||
+            !checked.ordinary_data(address, size, write) ||
+            !(write ? gpu_writable(address, size) : gpu_readable(address, size))) return {};
+        const auto span = shared_memory->shared_span(address, size, write);
+        if (!span || span->guest_length != span->host_length) return {};
+        return GpuLease{span->owner, span->generation, address, span->host_length,
+                        span->guest_length, span->offset, size, span->base};
+    }
+
+    bool current_output(const GpuLease& lease, bool write) const {
+        return shared_memory && !gpu_failure && shared_memory->current_span(lease, write) &&
+               checked.ordinary_data(lease.address, lease.size, write) &&
+               (write ? gpu_writable(lease.address, lease.size) : gpu_readable(lease.address, lease.size));
+    }
+
+    void commit_output(const GpuLease& lease) {
+        // retire_gpu_writes removes the callback and checked fences before
+        // entering owner publication. Never drain recursively from here.
+        if (retire || !current_output(lease, true) || shared_memory->has_gpu_fences())
+            throw std::invalid_argument("invalid_gpu_lease");
+        // Ordinary shared ranges cannot cover executable or hooked memory.
+        checked.invalidate_write(lease.address, lease.size);
+#ifdef PS5_ARM_NATIVE_HEADER
+        checked.clear_grants();
+#endif
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
+        if (uma_reads) uma_reads->access(lease.address, lease.size, true);
+    }
+#endif
+
     void watch_outputs(uint32_t sequence, std::span<const GpuWriteRange> ranges, std::FILE* log) {
         if (ranges.empty()) return;
         if (!sequence || !log) throw std::invalid_argument("invalid_uma_observation");
@@ -3148,6 +3183,29 @@ private:
     }
 };
 #endif
+}
+
+std::optional<GpuLease> pin_gpu(Engine& engine, uint64_t address, uint64_t size, bool write) {
+#ifdef PS5_FEXCORE
+    if (auto* backend = dynamic_cast<CheckedEngine*>(&engine))
+        return backend->pin_output(address, size, write);
+#endif
+    return {};
+}
+
+bool current_gpu(Engine& engine, const GpuLease& lease, bool write) {
+#ifdef PS5_FEXCORE
+    if (auto* backend = dynamic_cast<CheckedEngine*>(&engine))
+        return backend->current_output(lease, write);
+#endif
+    return false;
+}
+
+void commit_gpu(Engine& engine, const GpuLease& lease) {
+#ifdef PS5_FEXCORE
+    if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) return backend->commit_output(lease);
+#endif
+    throw std::invalid_argument("invalid_gpu_lease");
 }
 
 void watch_uma_outputs(Engine& engine, uint32_t sequence, std::span<const GpuWriteRange> ranges,

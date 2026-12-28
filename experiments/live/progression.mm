@@ -622,13 +622,18 @@ struct RealtimeProgression::State {
         }
     }
 
-    void enqueue(const std::shared_ptr<Work>& work) {
+    bool enqueue(const std::shared_ptr<Work>& work, auto&& install_fence) {
         std::unique_lock lock(mutex);
         require(!active && !closing, "realtime_submission_queue_busy");
         if (prepare && !preparer.joinable()) preparer = std::thread([this] { run(true); });
+        // Complete all fallible admission steps before installing the callback.
+        // No worker can access the request until this mutex is released.
+        require(!work->cancel.stop_requested(), "cancelled");
+        const bool pending = install_fence();
         work->prepared = !prepare;
         active = work;
         changed.notify_all();
+        return pending;
     }
 
     void await(Work& work) {
@@ -770,11 +775,14 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
                          ns(writes_start), times.checked, times.copied, times.released, ns(retired), observed);
         }
     };
-    s.enqueue(request);
 #ifdef PS5_ARM_OUTER_CLOCK
     if (defer && OuterClock::measuring()) s.snapshots.observe(input, result);
 #endif
-    if (defer && engine.defer_gpu_writes(ranges, publish)) return SubmissionDisposition::pending;
+    const bool pending = s.enqueue(request, [&] {
+        return defer && engine.defer_gpu_writes(ranges, publish);
+    });
+    if (pending) return SubmissionDisposition::pending;
+    // With no fence the owner stays paused until publication.
     publish();
     return SubmissionDisposition::resume;
 } catch (const gpu::Error& e) {

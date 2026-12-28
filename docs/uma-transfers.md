@@ -91,20 +91,26 @@ do not measure game read frequency.
 
 ## Registration boundary
 
-The `live.shared_buffer` test is the only Metal registry consumer. It accepts
-four-byte-aligned blit ranges inside one whole, uniform, host-page-sized
-allocation. Split mappings, padding, incompatible permissions, outstanding
-fences and registration failures decline. The registry is per device and
-retains up to sixteen entries. Mapping changes conservatively invalidate all
-entries through the memory epoch. A Metal buffer retains its allocation
-through its deallocator block. A view must be reacquired after mapping changes.
+The registry accepts four-byte-aligned blit ranges in a whole, uniform
+allocation with no host padding. Sixteen entries per device retain the
+physical owner through Metal's deallocator. Permission changes advance that
+allocation's generation. A sliced or remapped allocation cannot satisfy
+an old lease, even at the same guest address.
 
-No worker may use these views for live rendering. Enqueue currently precedes
-installation of deferred-write fences and retirement releases the page fences
-before owner publication. A backing reference prevents deallocation but does
-not prevent competing accesses or roll back a failed GPU store. Keep the
-staged path until protection precedes handoff and failure cannot expose
-partial bytes.
+The owner checks admission and starts any preparation thread before installing
+the fence under the queue lock. Nothing fallible follows installation before
+handoff. If deferral declines, the owner stays paused until publication.
+The engine serializes guest execution, host access and worker handoffs. A
+conflicting access joins the owner callback. The callback has exclusive
+access while guest execution is suspended and waits for the renderer before
+touching guest bytes. Mapping changes drain pending work first. Failed
+retirement poisons the engine. Never let a renderer escape with outstanding
+GPU work.
+
+For speculative writes, the transaction requires a completed GPU backup
+before mutation. An uncommitted transaction restores the exact slice after
+the worker joins, including padding. Only a validated owner publication
+may discard that backup. The synchronous backup costs a GPU copy and wait.
 
 ## Animal Well diagnostic replay
 
