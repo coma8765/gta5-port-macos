@@ -126,7 +126,32 @@ template<bool Biased>
     return address;
 }
 
-void measure(bool alternate) {
+// Frame addresses are independent of the previous payload. Model three
+// separate stack checks, consuming both halves of the wide operand.
+template<bool Biased>
+[[gnu::noinline]] uint64_t frames(Dispatch<Biased>& d, const uint64_t* bases, unsigned start) {
+    uint64_t sum=0;
+    for (unsigned i=0;i<steps;++i) {
+        const auto frame=bases[(start+i)%count];
+        uint64_t a, b[2], c;
+        auto* p=d.template access<false>(frame-16,8);
+        if (!p) return 0;
+        std::memcpy(&a,p,8);
+        p=d.template access<false>(frame-288,16);
+        if (!p) return 0;
+        std::memcpy(b,p,16);
+        p=d.template access<false>(frame-8,8);
+        if (!p) return 0;
+        std::memcpy(&c,p,8);
+        sum+=a+b[0]+b[1]+c;
+    }
+    return sum;
+}
+
+enum class Pattern { Single, Alternate, Frame };
+void measure(Pattern pattern) {
+    const bool alternate=pattern==Pattern::Alternate;
+    const bool frame=pattern==Pattern::Frame;
     FexMemory m;
     constexpr unsigned bytes=count*8;
     auto* a=m.map(base,bytes,6);
@@ -144,23 +169,37 @@ void measure(bool alternate) {
         auto* p=(alternate && (i&1) ? b : a)+8*order[i];
         std::memcpy(p,&dest,8);
     }
+    std::array<uint64_t,count> bases{};
+    uint64_t checksum=0;
+    if (frame) {
+        std::array<unsigned,count> inverse{};
+        for (unsigned i=0;i<count;++i) inverse[order[i]]=i;
+        for (unsigned i=0;i<count;++i) {
+            const unsigned index=36+order[i]%(count-36);
+            bases[i]=base+8*index;
+            for (unsigned delta : {2u,36u,35u,1u}) checksum+=address(inverse[index-delta]+1);
+        }
+        checksum*=steps/count;
+    }
     Dispatch<false> cached{m,windows};
     Dispatch<true> biased{m,windows};
     for (unsigned round=0;round<28;++round) {
         const unsigned start=rng()%count;
-        const auto initial=address(start), expected=address(start+steps+17);
+        const auto initial=address(start), expected=frame ? checksum : address(start+steps+17);
         const bool reverse=round%4==1 || round%4==2;
         double times[2]{};
         for (unsigned j=0;j<2;++j) {
             const unsigned mode=j^unsigned(reverse);
             using Clock=std::chrono::steady_clock;
             const auto begin=Clock::now();
-            const auto result=mode ? chase(biased,initial,steps+17) : chase(cached,initial,steps+17);
+            const auto result=frame
+                ? (mode ? frames(biased,bases.data(),start) : frames(cached,bases.data(),start))
+                : (mode ? chase(biased,initial,steps+17) : chase(cached,initial,steps+17));
             const auto end=Clock::now();
             require(result==expected);
-            times[mode]=std::chrono::duration<double,std::nano>(end-begin).count()/(steps+17);
+            times[mode]=std::chrono::duration<double,std::nano>(end-begin).count()/(frame ? 3*steps : steps+17);
         }
-        if (round>=4) std::printf("%s %s %.6f %.6f\n",alternate?"alternate":"same",reverse?"BA":"AB",times[0],times[1]);
+        if (round>=4) std::printf("%s %s %.6f %.6f\n",frame?"frame":alternate?"alternate":"same",reverse?"BA":"AB",times[0],times[1]);
     }
 }
 }
@@ -169,11 +208,16 @@ int main(int argc,char** argv) {
     boundaries<false>();
     boundaries<true>();
     if (argc==1) return 0;
-    require(argc==2 && std::string_view(argv[1])=="--benchmark");
+    require(argc==2);
+    const std::string_view option=argv[1];
+    require(option=="--benchmark" || option=="--frames");
 #ifndef NDEBUG
     throw std::runtime_error("use Release for timing");
 #else
-    measure(false);
-    measure(true);
+    if (option=="--frames") measure(Pattern::Frame);
+    else {
+        measure(Pattern::Single);
+        measure(Pattern::Alternate);
+    }
 #endif
 }

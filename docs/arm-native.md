@@ -507,7 +507,7 @@ in a full graph.
 
 Build the optional `native_stack_bias_bench` target with FEX and tests
 enabled on arm64. Run it without arguments for correctness checks in
-Debug or Release. Use `--benchmark` only in Release under the exclusive
+Debug or Release. Use `--benchmark` or `--frames` only in Release under the exclusive
 benchmark lease. The target is excluded from the default build and CTest.
 
 The control uses `Machine::Grant`. The candidate borrows the same
@@ -525,12 +525,17 @@ unmap, replacement and rollback. They check boundary results against
 before a denied one. Never round guest permissions to a host page or
 combine adjacent allocations.
 
-Timing follows a shuffled chain of dependent eight-byte reads in one
+With `--benchmark` the fixture follows a shuffled chain of dependent eight-byte reads in one
 warmed 32 KiB allocation or alternating between two. Each sample checks
 the final address. After four warmups each case prints 24 balanced pairs
 with case, order, cached ns/read and biased ns/read. This includes the
 load, loop and any checked misses. It excludes dispatch setup and mapping
 changes. Use it to evaluate address arithmetic in isolation.
+
+With `--frames` a shuffled array supplies frame bases independently of
+the payload. Each frame reads 8, 16 and 8 bytes at offsets −16, −288
+and −8 with separate guards. Each sample checks a checksum computed
+from the original permutation and reports ns per guarded read.
 
 ### Proving ordinary data ranges
 
