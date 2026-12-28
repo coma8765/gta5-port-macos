@@ -20,10 +20,11 @@ def generate(path, pc, value, hints, *, bridge=False):
         # Compiled NOP, isolated NOP prefix, crossing CALL, NOP continuation and RET callee.
         rows += [dict(pc=pc+8189, hex='90', retired=1), dict(pc=pc+8196, hex='90', retired=1),
                  dict(pc=pc+8200, hex='c3', retired=1)]
-        # The ordinary and owner graphs share public PCs. A denied second
-        # store must retry per operand only on the admitted owner path.
+        # Enter the graph root through an ordinary JMP as well as by lookup.
+        # A denied second store can retry per operand only on the owner path.
         from native_graph import Block, Graph
-        rows += [dict(pc=pc+64, hex='48890648894608eb00', retired=1),
+        rows += [dict(pc=pc+62, hex='eb00', retired=1),
+                 dict(pc=pc+64, hex='48890648894608eb00', retired=1),
                  dict(pc=pc+73, hex='ffe2', retired=1)]
         graph = Graph((0,), (Block(pc+64, 3, 9, 'direct', (1,)),
                             Block(pc+73, 1, 2, 'indirect', ())))

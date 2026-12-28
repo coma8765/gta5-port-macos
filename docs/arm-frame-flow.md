@@ -1,6 +1,6 @@
 # CPU path through a gameplay frame
 
-See [launch policy](arm-native.md). The live launcher prepares the image under
+See [launch policy](arm-native.md). Generated primary launches always enable ARM native execution and the combined runtime. The live launcher prepares the image under
 a finite limit. The diagrams below describe the admitted path at GPU lag one.
 Labels in parentheses name the measured fields in [the outer clock](../tools/arm_outer_clock.py).
 
@@ -34,7 +34,7 @@ the CPU interval in this sum.
 ```mermaid
 flowchart TD
     T[Runnable guest] --> Q{Admitted?}
-    Q -->|no| C[Checked adapter]
+    Q -->|finite or declined| C[Checked adapter]
     Q -->|yes| N[Native owner · registers, flags, PC, TLS]
     N --> A[Compiled ARM graph]
     A -->|verified edge| A
@@ -49,7 +49,8 @@ flowchart TD
     A -->|import or wait| H[Service or scheduler]
     H -->|resume| N
     H -->|switch| T
-    C --> H
+    C --> I[Ordinary guarded block or checked instruction]
+    I --> H
 ```
 
 A parked guest keeps its host worker. Engine ownership remains serialized.

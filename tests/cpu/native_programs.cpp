@@ -28,6 +28,7 @@ struct Session {
         code[1] = value;
         extra[0] = third ? 0xb8 : 0;
         extra[1] = 33;
+        extra[62] = 0xeb; // JMP to the graph root at +64.
         constexpr uint8_t stores[]{0x48,0x89,0x06,0x48,0x89,0x46,0x08,0xeb,0x00,0xff,0xe2};
         std::memcpy(extra + 64, stores, sizeof(stores));
         extra[4094] = 0x90;
@@ -94,9 +95,31 @@ struct Session {
         };
         run(true, 0); // Matching ordinary text alone cannot admit the owner.
         check(dispatcher.admit(memory), "graph admission");
+        dispatcher.trace_links = true;
         run(false, 0);
+        check(!dispatcher.links.regions, "ordinary lookup entered a graph");
         run(true, 1);
+        check(dispatcher.links.regions == 1, "owner skipped its graph");
         run(false, 0);
+
+        // A finite direct edge also goes through the public wrapper. Check
+        // the exact budget and both guards before either store can execute.
+        regs[6] -= 8;
+        auto jump = [&](uint64_t budget, uint64_t stop, uint64_t service, bool stores) {
+            uint64_t pc = other + 62, saved[2]{};
+            std::memset(end - 8, 0, 16);
+            const auto count = dispatcher.execute(dispatcher.lookup(pc), memory, regs, low, high,
+                mxcsr, dirty, flags, pc, budget, stop, service, cancel);
+            std::memcpy(saved, end - 8, sizeof(saved));
+            check(count == (stores ? 4u : 1u) && pc == other + (stores ? 73 : 64) &&
+                  saved[0] == (stores ? 42u : 0u) && saved[1] == saved[0] &&
+                  dispatcher.links.regions == 1, "finite edge bypassed ordinary guards");
+        };
+        jump(3, 0, 0, false);
+        jump(4, other + 67, 0, false);
+        jump(4, 0, other + 67, false);
+        jump(4, 0, 0, true);
+        dispatcher.trace_links = false;
     }
 
     void page_bridge() {

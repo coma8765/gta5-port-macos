@@ -316,9 +316,7 @@ class Startup(unittest.TestCase):
         trace = self.root / 'trace'
         trace.write_bytes((4096).to_bytes(8, 'little'))
         args = [*self.extended, '--startup-text', 4096, raw, '--graph-trace', trace]
-        control = self.cli(*args, '--no-arm-runtime', '--graph-offsets')
-        self.assertNotIn('PS5_ARM_OWNER_GRAPHS', control)
-        self.assertNotIn('m.try_service(', control)
+        self.cli(*args, '--no-arm-runtime', error=True)
         self.assertNotIn('PS5_ARM_OWNER_GRAPHS', self.cli(*args, '--graph-stack-ranges'))
 
     def test_static_call_bridge_instruction_limit(self):
@@ -344,15 +342,17 @@ class Startup(unittest.TestCase):
         self.cli(*self.extended, '--arm-runtime', error=True)
         self.cli(*args, '--graph-stack-ranges', '--arm-runtime', error=True)
         header = self.cli(*args)
-        self.assertTrue(header.startswith('#define PS5_ARM_OWNER_GRAPHS 1\n'))
+        self.assertTrue(header.startswith('#define PS5_ARM_OWNER_GRAPHS 2\n'))
         self.assertEqual(header, self.cli(*args, '--arm-runtime'))
-        self.assertIn('#define PS5_ARM_OWNER_GRAPHS 1', header)
+        self.assertIn('#define PS5_ARM_OWNER_GRAPHS 2', header)
         self.assertIn('#define PS5_ARM_DATA_OFFSETS 1', header)
         self.assertNotIn('#define PS5_ARM_PAGE_BRIDGES', header)
-        self.assertIn('if (!m.owned)', header)
-        self.assertIn('return control_graph4096(m)', header)
-        self.assertIn('return graph4096(m)', header)
-        self.assertIn('m.try_service(', header)
+        self.assertNotIn('control_graph', header)
+        self.assertEqual(header.count('void graph4096(Machine& m)'), 1)
+        for pc in (4096, 4098, 4100, 4102):
+            self.assertIn(f'void b{pc}(Machine& m) {{ if (!m.owned) {{ [[clang::musttail]] '
+                          f'return ordinary{pc}(m); }} [[clang::musttail]] return graph4096(m); }}', header)
+        self.assertIn('if (m.owned) m.try_service(', header)
         ordinary = self.cli(*self.extended, '--graph-trace', trace, '--graph-offsets')
         self.assertEqual(entries(header), entries(ordinary))
         self.assertEqual(spans(header), spans(ordinary))

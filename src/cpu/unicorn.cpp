@@ -3114,12 +3114,21 @@ bool arm_native_active(const Engine& engine) {
     return false;
 }
 
-bool arm_runtime_default_available() {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE) && defined(PS5_NATIVE_COMPILED_SERVICES) && \
-    !defined(PS5_ARM_MEMORY_SAMPLE) && !defined(PS5_ARM_MEMORY_STATS) && !defined(PS5_ARM_DISPATCH_STATS) && \
-    !defined(PS5_ARM_SERVICE_PROBE) && !defined(PS5_ARM_WORKER_SHADOW) && !defined(PS5_ARM_HOST_SPAN_STATS)
+bool arm_runtime_available() {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE) && defined(PS5_NATIVE_COMPILED_SERVICES)
     // A checked plan and bounded owner preparation both require FEX metrics.
     return generated_arm_available(true) && arm_native::Dispatcher::only_owner_programs();
+#else
+    return false;
+#endif
+}
+
+bool arm_diagnostic_build() {
+#if defined(PS5_ARM_NATIVE_FIXTURE) || defined(PS5_FEX_REPLAY) || defined(PS5_ARM_TRACE_FRAME) || \
+    defined(PS5_ARM_WINDOW_REPLAY) || defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_MEMORY_SAMPLE) || \
+    defined(PS5_ARM_DISPATCH_STATS) || defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_WORKER_SHADOW) || \
+    defined(PS5_ARM_HOST_SPAN_STATS)
+    return true;
 #else
     return false;
 #endif

@@ -13,6 +13,12 @@ bool automatic_fex_enabled(bool capable, Get get) {
     return capable && (!value || std::string_view(value) != "0");
 }
 
+// Instrumented and fixture headers may omit the owner graphs. They still
+// use the same positive launch settings as the production program.
+constexpr ArmRuntime generated_runtime(bool combined, bool diagnostic) {
+    return combined || diagnostic ? ArmRuntime::required : ArmRuntime::unavailable;
+}
+
 template<class Get>
 CpuCapabilities cpu_capabilities(Get get) {
     auto compatible = [&](const char* name, std::string_view expected) {
@@ -27,45 +33,57 @@ CpuCapabilities cpu_capabilities(Get get) {
         (!invert || !*invert || std::string_view(invert) == "0");
     const bool primary = compatible("PS5_FEX_CONTINUOUS", "1") && compatible("PS5_FEX_PRIMARY", "1") &&
                          compatible("PS5_FEX_COVERAGE", "0");
-    const bool native_ok = compatible("PS5_EXPERIMENT_ARM_NATIVE", "0") ||
-                           (generated && compatible("PS5_EXPERIMENT_ARM_NATIVE", "1"));
+    const auto runtime = primary && generated
+        ? generated_runtime(cpu::arm_runtime_available(), cpu::arm_diagnostic_build())
+        : ArmRuntime::none;
+    // A bad override must reach validation even on scoped automatic launches,
+    // where an incompatible primary would otherwise select Unicorn.
+    const bool native_ok = runtime != ArmRuntime::none || compatible("PS5_EXPERIMENT_ARM_NATIVE", "0");
     return {cpu::fexcore_available(), checked, automatic_fex_enabled(checked, get),
-            primary && native_ok, primary && generated && !get("PS5_EXPERIMENT_ARM_NATIVE"),
-            primary && generated && compatible("PS5_EXPERIMENT_ARM_NATIVE", "1") &&
-                cpu::arm_runtime_default_available()};
+            primary && native_ok, primary && generated && !get("PS5_EXPERIMENT_ARM_NATIVE"), runtime};
 }
 
-// Only expand the preset for a compatible checked launch with generated code.
-// A caller can still pin an individual option, including an explicit zero.
+struct ArmSetting {
+    const char* name;
+    const char* value;
+    bool supply{true};
+    const char* diagnostic{};
+};
+
+inline constexpr ArmSetting arm_settings[]{
+    // Primary defaults supply NATIVE. PRIMARY_DEFAULTS and DATA_OFFSETS
+    // already default to enabled with the runtime.
+    {"PS5_EXPERIMENT_ARM_NATIVE", "1", false},
+    {"PS5_FEX_PRIMARY_DEFAULTS", "1", false},
+    {"PS5_EXPERIMENT_ARM_DATA_OFFSETS", "1", false},
+    {"PS5_EXPERIMENT_ARM_RUNTIME", "1"},
+    {"PS5_EXPERIMENT_ARM_CLOCKLESS", "all"},
+    {"PS5_EXPERIMENT_ARM_HOST_SPANS", "pages"},
+    {"PS5_EXPERIMENT_ARM_WORKER_FENCES", "1"},
+    {"PS5_EXPERIMENT_ARM_SHARE_INPUTS", "1"},
+    {"PS5_EXPERIMENT_ARM_SMEM_SCRATCH", "1"},
+    {"PS5_FEX_LAZY_STATE", "1"},
+    {"PS5_EXPERIMENT_ARM_SERVICE_RESUME", "1", true, "verify"},
+};
+
+template<class Get>
+const ArmSetting* arm_runtime_conflict(const CpuPlan& launch, Get get) {
+    if (launch.arm_runtime != ArmRuntime::required) return nullptr;
+    for (const auto& option : arm_settings) {
+        const auto* value = get(option.name);
+        if (value && std::string_view(value) != option.value &&
+            (!option.diagnostic || std::string_view(value) != option.diagnostic))
+            return &option;
+    }
+    return nullptr;
+}
+
 template<class Get, class Set>
-bool configure_arm_runtime(CpuPlan& launch, CpuCapabilities caps, Get get, Set set) {
-    auto is = [&](const char* name, std::string_view value) {
-        const auto* current = get(name);
-        return current && value == current;
-    };
-    const auto* runtime = get("PS5_EXPERIMENT_ARM_RUNTIME");
-    if ((runtime ? std::string_view(runtime) != "1" : !caps.arm_runtime_default) ||
-        launch.backend != Backend::fex ||
-        !caps.checked || !caps.primary_compatible || is("PS5_FEX_PRIMARY_DEFAULTS", "0") ||
-        (get("PS5_EXPERIMENT_ARM_NATIVE") ? !is("PS5_EXPERIMENT_ARM_NATIVE", "1") : !caps.generated_arm))
-        return true;
-
-    // Leave explicit values alone, including an opt-out. The engine and
-    // runtime read the same setting at preparation and at execution.
-    if (!runtime && !set("PS5_EXPERIMENT_ARM_RUNTIME", "1")) return false;
-
-    // Explicit --experimental-fexcore normally skips automatic selection.
-    launch.primary_defaults = launch.native_first = true;
-    auto supply = [&](const char* name, const char* value) {
-        return get(name) || set(name, value);
-    };
-    return supply("PS5_EXPERIMENT_ARM_CLOCKLESS", "all") &&
-           supply("PS5_EXPERIMENT_ARM_HOST_SPANS", "pages") &&
-           supply("PS5_EXPERIMENT_ARM_WORKER_FENCES", "1") &&
-           supply("PS5_EXPERIMENT_ARM_SHARE_INPUTS", "1") &&
-           supply("PS5_EXPERIMENT_ARM_SMEM_SCRATCH", "1") &&
-           supply("PS5_FEX_LAZY_STATE", "1") &&
-           supply("PS5_EXPERIMENT_ARM_SERVICE_RESUME", "1");
+bool configure_arm_runtime(const CpuPlan& launch, Get get, Set set) {
+    if (launch.arm_runtime == ArmRuntime::none) return true;
+    for (const auto& option : arm_settings)
+        if (option.supply && !get(option.name) && !set(option.name, option.value)) return false;
+    return true;
 }
 
 // Resolve primary launch once before any JIT policy is cached.

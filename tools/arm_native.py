@@ -244,7 +244,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         raise ValueError('frame offsets require graph offsets')
     # Keep the capability in the preamble, before variable-length warm data.
     if arm_runtime:
-        yield '#define PS5_ARM_OWNER_GRAPHS 1'
+        yield '#define PS5_ARM_OWNER_GRAPHS 2'
     if dispatch_stats:
         yield '#define PS5_ARM_DISPATCH_PLAN 1'
     # Plan the exact public entries once. A single observed interior PC
@@ -315,13 +315,6 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        # One binary retains the original graph for non-owner dispatches.
-        # Both bodies use the same immutable entry and fixed-page tables.
-        if arm_runtime:
-            yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse,
-                                              dispatch_stats=dispatch_stats, offsets=offsets,
-                                              lazy_flags=lazy_flags, edge_accounting=edge_accounting,
-                                              flag_flow=flag_flow, control=True)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
                                           arm_runtime=arm_runtime,
                                           dispatch_stats=dispatch_stats,
@@ -417,6 +410,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
                 if compiled_services and (call := native_region.service_call(i)):
+                    if arm_runtime:
+                        call = 'if (m.owned) ' + call
                     yield '    '+call
                 yield '    return;'
             elif cc is not None:
@@ -458,8 +453,8 @@ def main():
     source.add_argument('--raw', type=Path)
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, default=1000)
-    cli.add_argument('--arm-runtime', action=argparse.BooleanOptionalAction,
-                     help='build ordinary and native-owner graphs with frame/data proofs, state transfer, '
+    cli.add_argument('--arm-runtime', action='store_true',
+                     help='build native-owner graphs with frame/data proofs, state transfer, '
                           'compiled services and verified page bridges (default with graph trace and startup text)')
     cli.add_argument('--compiled-services', action='store_true',
                      help='emit guarded service calls at indirect PLT exits (requires the ARM runtime preset)')
@@ -502,8 +497,8 @@ def main():
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
-    if args.arm_runtime is None:
-        args.arm_runtime = bool(args.graph_trace and args.startup_text and not args.graph_stack_ranges)
+    if args.graph_trace and args.startup_text and not args.graph_stack_ranges:
+        args.arm_runtime = True
     if args.arm_runtime:
         if not args.graph_trace or not args.startup_text:
             cli.error('--arm-runtime requires --graph-trace and --startup-text')

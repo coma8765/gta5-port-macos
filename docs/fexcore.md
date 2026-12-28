@@ -18,10 +18,11 @@ respects explicit overrides and avoids adding primary mode during coverage.
 With a trusted `PS5_ARM_NATIVE_HEADER`, normal and fresh scoped launches
 using checked primary FEX try generated ARM64 blocks first. FEX hosts the
 shared CPU state and continues at the current guest PC on a miss, declined
-guard or unsupported instruction. Set `PS5_EXPERIMENT_ARM_NATIVE=0` to
-disable generated dispatch. Explicit compatibility FEX keeps its existing
-settings. To request generated dispatch there, set `PS5_FEX_CONTINUOUS=1`,
-`PS5_FEX_PRIMARY=1` and `PS5_EXPERIMENT_ARM_NATIVE=1`. Coverage, N0 capture,
+guard or unsupported instruction. Generated primary launches use the
+[combined runtime](arm-native.md#default-combined-runtime) with both
+`PS5_EXPERIMENT_ARM_NATIVE=1` and `PS5_EXPERIMENT_ARM_RUNTIME=1` implied.
+Regenerate old headers with the matching startup text and graph trace.
+Coverage, N0 capture,
 edge training and inversion runs do not automatically enable it. Unicorn's `--experimental-native-blocks` uses
 a separate accelerator.
 
@@ -34,7 +35,8 @@ is executable C++ source. Keep it, the profile, logs and binaries local.
 set -eu
 umask 077
 mkdir "$PRIVATE"
-python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 6000 \
+python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 --arm-runtime \
+  --startup-text "$RX_BASE" "$RX_TEXT" --graph-trace "$TRAIN_TRACE" \
   --output "$PRIVATE/program.hpp"
 cmake -S . -B "$PRIVATE/build" -DCMAKE_BUILD_TYPE=Release \
   -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
