@@ -29,6 +29,59 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             evidence(report(), True, 30)
 
+    def test_exact_menu_readbacks(self):
+        # Two tiny selection positions with identical color histograms, plus
+        # a separate panel. Missing one marker must fail even in a large image.
+        def frame(*lit, background=0):
+            rgb = bytearray([background]) * (96 * 54 * 3)
+            for x, y in lit:
+                offset = 3 * (96 * y + x)
+                rgb[offset:offset+3] = bytes([255, 255, 255])
+            return b"P6\n96 54\n255\n" + rgb
+
+        labels = ((49, 45), (50, 45), (49, 47), (50, 47))
+        menu = frame(*labels, (47, 45))
+        navigation = frame(*labels, (47, 47))
+        confirmation = frame((42, 20), (43, 20), (44, 20))
+        samples = (menu, navigation, confirmation)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, pixels in zip(("menu", "navigation", "confirmation"), samples):
+                (root / (name + ".ppm")).write_bytes(pixels)
+            expected = references(root)
+            result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
+                          specialized_attempts=0, worker_create_errors=0, cpu_feedback_draws=0,
+                          feedback_dispatches=0, shared_feedback_draws=0, indexed_flips=30,
+                          shared_indexed_flips=30, automatic_dispatches=0, automatic_flips=0,
+                          chain_dispatches=0, chain_flips=0)
+
+            def probe(name, frames):
+                def run(command, *, env, stderr, **kwargs):
+                    stderr.write(report().encode())
+                    for number, pixels in zip((10, 20, 30), frames):
+                        (Path(env["PS5_SCOPED_READBACK_DIR"]) / f"flip-{number}.ppm").write_bytes(pixels)
+                    return subprocess.CompletedProcess(command, 0, json.dumps(result).encode())
+
+                with patch("session_matrix.subprocess.run", run):
+                    launch(root, root, root, (10, 20, 30), expected, root / name, False,
+                           required_flips="shared_indexed_flips")
+
+            probe("exact", samples)
+            # Keep the reference set fixed. Neither input delivery nor a
+            # visually plausible near-match can substitute for exact pixels.
+            for name, index, pixels, reason in (
+                ("loading", 0, frame((91, 49), (92, 50)), "unexpected image at flip 10"),
+                ("solid", 1, frame(background=123), "solid menu image"),
+                ("unchanged", 1, menu, "unexpected image at flip 20"),
+                ("animation_only", 1, frame(*labels, (47, 45), (0, 0)), "unexpected image at flip 20"),
+                ("animated_selection", 1, frame(*labels, (47, 47), (0, 0)), "unexpected image at flip 20"),
+                ("no_confirmation", 2, navigation, "unexpected image at flip 30"),
+            ):
+                frames = list(samples)
+                frames[index] = pixels
+                with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, reason):
+                    probe(name, frames)
+
     def test_first_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
