@@ -326,6 +326,30 @@ class Startup(unittest.TestCase):
                 self.assertEqual(entries(after), {4096, 4102+n} | set(range(4101, 4117)))
                 self.assertEqual(spans(after)[4101], b'\x90' * 16)
 
+    def test_combined_runtime(self):
+        # Four linked blocks and a PLT exit, with no cross-page gaps.
+        raw, trace = self.root / 'text', self.root / 'trace'
+        data = bytes.fromhex('eb00 eb00 eb00 ff2500000000')
+        raw.write_bytes(data)
+        self.evidence([(4096, 4, data.hex())])
+        trace.write_bytes(b''.join(pc.to_bytes(8, 'little') for pc in [4096,4098,4100,4102,0]*4))
+        args = [*self.extended, '--startup-text', 4096, raw, '--graph-trace', trace]
+        self.cli(*self.extended, '--arm-runtime', error=True)
+        self.cli(*args, '--graph-stack-ranges', '--arm-runtime', error=True)
+        header = self.cli(*args, '--arm-runtime')
+        self.assertIn('#define PS5_ARM_OWNER_GRAPHS 1', header)
+        self.assertIn('#define PS5_ARM_DATA_OFFSETS 1', header)
+        self.assertNotIn('#define PS5_ARM_PAGE_BRIDGES', header)
+        self.assertIn('if (!m.owned)', header)
+        self.assertIn('return control_graph4096(m)', header)
+        self.assertIn('return graph4096(m)', header)
+        self.assertIn('m.try_service(', header)
+        ordinary = self.cli(*self.extended, '--graph-trace', trace, '--graph-offsets')
+        self.assertEqual(entries(header), entries(ordinary))
+        self.assertEqual(spans(header), spans(ordinary))
+        self.assertNotIn('control_graph', ordinary)
+        self.assertNotIn('m.try_service(', ordinary)
+
     def test_page_bridge_isolated_from_ordinary_entries(self):
         raw = self.root / 'text'
         # The profile contains two fully decoded prefixes. Each declared

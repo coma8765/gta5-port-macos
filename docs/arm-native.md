@@ -2,6 +2,49 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
+## Combined runtime experiment
+
+The **one launch switch** is `PS5_EXPERIMENT_ARM_RUNTIME=1`. Leave it
+unset or set it to `0` to run the original adapter in the same binary.
+Use a fresh process for each setting. The following offline generation
+step prepares both graph bodies, the compiled import hooks and validated
+page bridges. An older private header does not contain the new code.
+
+```sh
+umask 077
+python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 \
+  --warm-sites "$N0_RUN/n0-sites.tsv" --include-startup --warm-fallback-only \
+  --startup-text "$RX_BASE" "$RX_TEXT" --graph-trace "$TRAIN_TRACE" \
+  --graph-lazy-flags --graph-edge-accounting --arm-runtime \
+  --output "$PRIVATE/combined.hpp"
+cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_FEXCORE=ON \
+  -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
+  -DPS5_ARM_SERVICE_RESUME=ON -DPS5_ARM_FIXED_PAGES=ON \
+  -DPS5_ARM_NATIVE_HEADER="$PRIVATE/combined.hpp"
+cmake --build "$BUILD" --target ps5_live
+PS5_EXPERIMENT_ARM_RUNTIME=1 "$BUILD/ps5_live" "$@"
+```
+
+Pass your normal live arguments in `"$@"`. Use the same authorized image
+and training trace for both modes. The example uses the measured offline
+block limit and existing lazy flags and edge accounting in both arms.
+The combined generator accepts images without qualifying page bridges.
+Only verified bridges enter the supplemental table.
+
+After image admission, the native owner selects the combined graph at
+each public root. Internal edges retain that selection. Generated code
+can carry frame and ordinary data proofs, forward registers and flags on
+verified edges, and resume eligible scalar imports. Checked dispatches
+use the control graph, including finite runs and rejected admissions.
+Explicit component opt-outs still apply. No additional hot pairs,
+trained branch layouts or speculative draw workers are enabled.
+
+Run `cpu.native_startup` for generator checks and `cpu.native_programs`
+for a same-image owner and control comparison across a failing store.
+Verify both runtime settings against a checked application replay before
+timing. Compare the control and experiment in both orders, including
+the final drain. Enabling this experiment makes no frame-time guarantee.
+
 ## Native execution ownership
 
 Use `PS5_EXPERIMENT_ARM_RUNTIME=1` on a compatible, cancellable live launch.
@@ -63,7 +106,7 @@ cmake --build "$BUILD" --target ps5_live
 
    To experiment with less startup compilation, add `--warm-fallback-only` alongside `--warm-sites`. After selecting the usual tail, the generator drops exact PCs in the final native dispatch table, including interior resume entries. It keeps all other hints in order without backfilling. An empty result omits the embedded list. A separately supplied checked plan still applies. This option defaults off and changes only the header's hints. A native entry can still decline execution and require on-demand FEX compilation. Compare first-frame preparation and compilation, later frame peaks, dispatch counts and guest results with the original header.
 
-   If the filtered list is empty and there is no `PS5_FEX_CHECKED_PLAN`, the usual no-hints path emits neither `ARM_OFFLINE` nor `ARM_WARM`. The runtime criteria checker requires `ARM_WARM` and reports the evidence as unverified. A missing record cannot establish zero preparation time.
+   If the filtered list is empty and there is no `PS5_FEX_CHECKED_PLAN`, the ordinary no-hints path emits neither `ARM_OFFLINE` nor `ARM_WARM`. The runtime preset still measures image admission and emits `ARM_WARM` with checked metrics enabled. The runtime criteria checker requires `ARM_WARM` and reports the evidence as unverified. A missing record cannot establish zero preparation time.
 
 The compiler ranks profile shapes by retired instructions. It also accepts `--raw PATH --base ADDRESS` for one executable range. It rejects contradictory bytes and overlapping supported instructions. The profile helps select code and cannot grant permission to execute it. After each code generation change the dispatcher compares all compiled spans with immutable guest text. A mismatch disables the entire program until revalidation. Unsupported operations, missing blocks, declined guards and short budgets without an interior entry resume checked execution.
 

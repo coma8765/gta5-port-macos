@@ -28,6 +28,8 @@ struct Session {
         code[1] = value;
         extra[0] = third ? 0xb8 : 0;
         extra[1] = 33;
+        constexpr uint8_t stores[]{0x48,0x89,0x06,0x48,0x89,0x46,0x08,0xeb,0x00,0xff,0xe2};
+        std::memcpy(extra + 64, stores, sizeof(stores));
         extra[4094] = 0x90;
         extra[4095] = 0xc5;
         tail[0] = 0xfa;
@@ -70,6 +72,31 @@ struct Session {
         check(!dispatcher.validate_generation(memory), "non-unique selection accepted");
         check(!dispatcher.lookup(shared) && !dispatcher.lookup(other), "fallback retained entry");
         check(dispatcher.warm_sites().empty(), "fallback retained warm hints");
+    }
+
+    void owner_graph() {
+        constexpr uint64_t data = 0x400000;
+        auto* end = memory.map(data, 4096, 6) + 4088;
+        uint64_t regs[16]{42};
+        regs[6] = data + 4088;
+        uint8_t low[256]{}, high[256]{}, cancel{};
+        uint32_t flags = 2, mxcsr = 0x1f80;
+        uint16_t dirty{};
+        dispatcher.data_offsets = true;
+        auto run = [&](bool owned, uint64_t expected) {
+            uint64_t pc = other + 64, saved{};
+            std::memset(end, 0, 8);
+            const auto count = dispatcher.execute(dispatcher.lookup(pc), memory, regs, low, high,
+                mxcsr, dirty, flags, pc, 8, 0, 0, cancel, false, owned);
+            std::memcpy(&saved, end, sizeof(saved));
+            check(count == expected && pc == other + 64 + expected * 3 &&
+                  saved == expected * 42, "wrong owner graph or committed prefix");
+        };
+        run(true, 0); // Matching ordinary text alone cannot admit the owner.
+        check(dispatcher.admit(memory), "graph admission");
+        run(false, 0);
+        run(true, 1);
+        run(false, 0);
     }
 
     void page_bridge() {
@@ -197,6 +224,7 @@ int main() {
     first.run(a, shared, 0);
     first.load(44, true);
     first.select(other, 33, true);
+    first.owner_graph();
     first.page_bridge();
     first.call_bridge();
     first.load(11);
