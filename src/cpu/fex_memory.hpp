@@ -2,6 +2,7 @@
 
 #include "ps5/cpu.hpp"
 #include <array>
+#include <cassert>
 #include <map>
 #include <optional>
 #include <vector>
@@ -29,7 +30,7 @@ public:
                 ++accesses;
                 bytes += width;
             }
-        } stack, fixed, affine, arbitrary, proven; // proven is a subset of affine.
+        } stack, fixed, affine, arbitrary, proven, pages; // proven ⊆ affine, pages ⊆ fixed.
         // Partition of arbitrary. Keys come exclusively from generated code.
         enum class Kind { indexed, replacing, fixed, stack, object, changing, first, other, count };
         using Breakdown = std::array<Access, static_cast<size_t>(Kind::count)>;
@@ -55,16 +56,30 @@ public:
     };
     // Diagnostic snapshot of the paused owner's current mappings. No
     // reservation or borrowed pointer escapes the probe.
-    struct ArenaProbe {
-        uint64_t extent{}, mapped{}, reserved{}, reservations{}, reserve_ns{};
+    struct ArenaActivity {
+        uint64_t maps{}, unmaps{}, rollbacks{}, protects{}, fences{}, releases{}, watches{};
+        uint64_t write_ranges{}, read_ranges{};
+        bool requested{}, reserved{};
+        uint64_t reserve_ns{}, admitted{}, admitted_bytes{}, failures{}, rights_ns{};
         int64_t rss_before{-1}, rss_reserved{-1};
-        bool zero_based{}, success{};
+        void report(uint64_t sequence) const;
+    } arena_activity;
+    struct ArenaProbe {
+        uint64_t extent{}, mapped{}, spans{}, occupied{}, partial{}, mixed{}, split{}, gpu_only_pages{};
+        struct Trial {
+            uint64_t reserved{}, reservations{}, reserve_ns{}, released{};
+            int64_t rss_before{-1}, rss_reserved{-1};
+            int error{};
+        };
+        std::array<Trial, 2> contiguous{}, segmented{};
         void report() const;
     };
     [[nodiscard]] ArenaProbe probe_arena() const;
 private:
 #endif
     static constexpr uint64_t page = 4096;
+    struct Arena;
+    std::shared_ptr<Arena> arena;
     // Unicorn borrows direct pointers into a demand-paged anonymous mapping.
     // Slices of it can share a 16 KiB host page even after a 4 KiB unmap.
     struct Allocation {
@@ -74,7 +89,8 @@ private:
         uint64_t generation{};
         std::vector<uint8_t> flags;
         uint8_t* base;
-        Allocation(uint64_t size, unsigned elf);
+        std::shared_ptr<Arena> reservation;
+        Allocation(uint64_t address, uint64_t size, unsigned elf, const std::shared_ptr<Arena>&);
         ~Allocation();
         Allocation(const Allocation&) = delete;
         Allocation& operator=(const Allocation&) = delete;
@@ -85,11 +101,25 @@ private:
         std::span<uint8_t> permissions;
         uint8_t* bytes;
         bool uniform{true};
-        Region(uint64_t address, uint64_t size, unsigned elf);
+        Region(uint64_t address, uint64_t size, unsigned elf, const std::shared_ptr<Arena>&);
         Region(const Region& source, uint64_t address, uint64_t end);
         Region(const Region&) = delete;
         Region& operator=(const Region&) = delete;
     };
+
+    // These rights belong to the exclusive engine owner. Lease destruction
+    // can run on another thread and touches only Arena occupancy.
+    struct Rights {
+        static constexpr uint64_t extent = 1ull << 31, granule = 16384;
+        static constexpr uint8_t fence = 8, watch = 16;
+        uint8_t* base{};
+        std::array<uint8_t, extent / granule> tags{};
+        std::span<uint8_t> touched(uint64_t address, uint64_t size);
+        void update(uint64_t address, uint64_t size, const Region* region);
+        void mark(std::span<const GpuWriteRange>, uint8_t mask, bool deny);
+    };
+    std::unique_ptr<Rights> rights;
+    void replace_ranges(std::vector<GpuWriteRange>&, std::span<const GpuWriteRange>, uint8_t mask);
 
     // Exclusive ends. Distinct adjacent allocations are never treated as
     // one host object, even if they happen to have adjacent host pointers.
@@ -189,6 +219,8 @@ public:
                 visit(region.start, std::span<const uint8_t>(region.bytes, end - region.start));
     }
     explicit FexMemory(uint64_t byte_limit = 1ull << 47) : mapping_budget(byte_limit) {}
+    // Before publishing any mappings. Failure leaves ordinary backing enabled.
+    bool reserve_arena();
     uint64_t mapped_bytes() const { return live_bytes; }
     FexMemory(const FexMemory&) = delete;
     FexMemory& operator=(const FexMemory&) = delete;
@@ -225,14 +257,7 @@ public:
     // Guest accesses fall back to byte-range hooks even after retirement.
     void watch_gpu_reads(std::span<const GpuWriteRange> sorted_union);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
-    void release_gpu_pages() {
-        if (gpu_ranges.empty()) return;
-#ifdef PS5_ARM_MEMORY_STATS
-        Invalidation timer{invalidation_ns};
-#endif
-        data_epoch = next_epoch();
-        gpu_ranges.clear();
-    }
+    void release_gpu_pages();
     bool has_gpu_fences() const { return !gpu_ranges.empty(); }
     bool gpu_page(uint64_t address) const;
     // Independent of cached grants and TLB state. Only used by asserts.
@@ -251,6 +276,19 @@ public:
                 return nullptr;
         }
         return r.bytes + offset;
+    }
+    // One immediate scalar/vector operation on the exclusive dispatch
+    // owner. Never retain across a callback, worker handoff or side exit.
+    // Any refusal must retry through the existing checked path.
+    template<bool Write>
+    [[nodiscard, gnu::always_inline]] uint8_t* arena_access(uint64_t address, unsigned width) const {
+        if (!rights || address >= Rights::extent || !width ||
+            width > Rights::granule - address % Rights::granule) return nullptr;
+        const auto tag = rights->tags[address / Rights::granule];
+        if (tag != 6 && (Write || tag != 4)) return nullptr;
+        auto* p = rights->base + address;
+        assert(check_direct(address, width, Write) == p);
+        return p;
     }
     [[nodiscard]] uint8_t* lookup(uint64_t address, uint64_t size, unsigned elf) const {
         // Executable writes must take the invalidating backend path.

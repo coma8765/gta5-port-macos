@@ -28,7 +28,7 @@ def measure(build, *, correctness_only=False):
 
     def run(target, *args, timeout=10):
         command = [build / target, *args]
-        if target != "cpu_test" or os.environ.get("PS5_EXPERIMENT_ARM_NATIVE") != "1":
+        if target != "cpu_test":
             return subprocess.check_output(command, timeout=timeout)
         # Each cancellation control also creates its own FEX engine. Keep its
         # teardown reports distinct from the live parent's telemetry. Relay
@@ -138,8 +138,11 @@ def qualify(build, *, correctness_only=False):
         result.update(last_stage="configuration_checked", reason="missing_controls")
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "controls.xml"
+            env = dict(os.environ, PS5_CONTROL_ROOT=str(build.resolve()))
+            if not (build / "CMakeCache.txt").exists():
+                env["PATH"] = str(build.resolve() / "bin") + os.pathsep + os.environ.get("PATH", "")
             run = subprocess.run(["ctest", "--test-dir", build, "-R", PATTERN, "--output-junit", path],
-                                 stdout=sys.stderr, timeout=120)
+                                 stdout=sys.stderr, timeout=120, env=env)
             checks = {}
             for case in ET.parse(path).iter("testcase"):
                 status = case.attrib["status"]

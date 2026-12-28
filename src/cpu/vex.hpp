@@ -125,7 +125,8 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
             return {0, {}, reason};
         return delegate;
     }
-    if (op[0] == 0xc4 && op[3] == 0xf7) return bmi_step(uc, memory, pc, size);
+    if (op[0] == 0xc4 && (op[3] == 0xf7 || (op[3] == 0xf5 && (op[1] & 31) == 2)))
+        return bmi_step(uc, memory, pc, size);
     if (size < op.size()) return vector_step(uc, memory, pc, size, accelerated, scoped_vdivss);
     // Two-byte VEX register VXORPS, VXORPD and VPXOR with identical
     // sources clear all 256 bits for either vector length.

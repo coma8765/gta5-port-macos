@@ -1,4 +1,10 @@
 // Exercise the same private Machine helpers used by generated blocks.
+#include <array>
+#include <cstdint>
+#define PS5_ARM_FIXED_READ_PLAN 1
+namespace ps5::cpu::arm_native {
+static constexpr std::array<uint64_t, 2> fixed_read_pages{4096, 12288};
+}
 #define PS5_ARM_DATA_OFFSETS 1
 #include "arm_native.cpp"
 
@@ -44,12 +50,6 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
 }
 
 int main() {
-    unsetenv("PS5_EXPERIMENT_ARM_RUNTIME");
-    setenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS", "1", 1);
-    check(!Dispatcher{}.data_offsets);
-    setenv("PS5_EXPERIMENT_ARM_RUNTIME", "1", 1);
-    setenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS", "0", 1);
-    check(!Dispatcher{}.data_offsets);
     unsetenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     FexMemory memory;
     Dispatcher dispatcher;
@@ -103,4 +103,17 @@ int main() {
     check(!s.stack.accesses && !s.fixed.bytes && !s.affine.validations && !s.arbitrary.refills);
     check(!s.proven.accesses && !s.proven.bytes && !s.proven.validations && !s.proven.denials);
     check(!s.sp.single && !s.sp.probes && !s.bp.grouped);
+
+    WindowCache windows;
+    uint8_t cancel{};
+    Machine m{memory, windows, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 2, cancel};
+    memory.native_stats = &s;
+    m.direct_memory = m.data_offsets = true;
+    check(m.ram<false>(m.fixed_read<4096, true>(), 4));
+    check(m.ram<false>(m.fixed_read<4100, true>(), 8));
+    check(!m.ram<false>(m.fixed_read<12288, true>(), 4));
+    check(s.pages.validations == 2 && s.pages.denials == 1 && s.pages.accesses == 2 && s.pages.bytes == 12);
+    check(s.fixed.accesses == 2 && s.fixed.validations == 2 && s.direct_hits == 2);
+    check(s.arbitrary.validations == 1 && s.arbitrary.denials == 1 && !s.arbitrary.accesses);
+    memory.native_stats = nullptr;
 }

@@ -509,3 +509,31 @@ The clean Release suite passed ten default checks and the optional image regress
 Both workers completed 20 cold launches and 100 cancellations within the cancellation budget. Neither qualifies for real input. Evaluate a CPU backend with coherent shared atomics before attempting live startup. These timings cover the fixed synthetic tick only.
 
 A → B → A reached service exits with EAX values 42, 13 and 42. B's stub returned −22. The public C1 check verified 18 packets and rejected both missing state and truncation. The read-only private check found the five expected loadable segments and 17 direct dependencies. The first unresolved root-level name was `libSceAgcDriver.prx`. No private code ran. No frame was rendered.
+
+## macOS CI downloads
+
+The **macOS checks** workflow produces two Apple Silicon developer ZIPs.
+Use macOS 26 with Rosetta and Xcode 26.5 for the startup controls. These
+builds use ad hoc signing and are not notarized. Extract the full folder
+to a writable location. No private applications or shader libraries are included.
+
+* **ps5-cli-macos-arm64.zip** includes `ps5run`, `ps5_live` and their controls.
+  From the extracted folder run `./ps5run inspect fixtures/A --json`.
+* **ps5-gui-macos-arm64.zip** contains `ps5_ui.app` and its adjacent `runner`
+  directory. Keep both together. The GUI needs a Metal-capable desktop.
+
+Test and Benchmark run independently after Build. Test uses the normal
+build tree. Benchmark exercises the packaged CLI on a generated guest
+and reports [elapsed time before GPU dispatch](docs/session-bench.md#first-submission-diagnostic-without-rendering).
+
+Build reuses the test bundle and both ZIPs when the hosted image, tool paths,
+workspace and tracked build inputs match. Only this README and the docs
+directory are excluded from the input fingerprint. Changes to code, build
+recipes or workflows trigger a rebuild with the compiler and dependency
+caches. Test and Benchmark run again on every workflow run.
+
+Test defaults to four parallel macOS jobs. Set `test_jobs` to 1–8 when
+starting a manual run. Three groups cover the slow serial live sessions,
+each of which requires CPU qualification on a fresh runner. The other
+tests use four local CTest workers per runner. Smaller matrices combine
+groups and larger ones distribute the remaining tests across more runners.

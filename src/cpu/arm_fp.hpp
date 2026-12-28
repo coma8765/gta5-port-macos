@@ -38,6 +38,89 @@ inline void load(auto& m, unsigned d, const uint8_t* src) {
     else std::memset(m.high + 16*d, 0, 16);
     m.modified |= 1u << d;
 }
+template<class Lane>
+inline void vpadd(auto& m, unsigned d, unsigned l, unsigned r) {
+    static_assert(std::is_same_v<Lane, uint8_t> || std::is_same_v<Lane, uint32_t>);
+    // Snapshot both banks before publishing an overlapping destination.
+    Lane left[32 / sizeof(Lane)], right[32 / sizeof(Lane)];
+    store<true>(m, reinterpret_cast<uint8_t*>(left), l);
+    store<true>(m, reinterpret_cast<uint8_t*>(right), r);
+    for (unsigned i = 0; i < 32 / sizeof(Lane); ++i) left[i] += right[i];
+    load<true>(m, d, reinterpret_cast<const uint8_t*>(left));
+}
+
+#if defined(__aarch64__)
+// Compute both banks before publishing either, even when d aliases a source.
+inline void put_ymm(auto& m, unsigned d, uint8x16_t lo, uint8x16_t hi) {
+    vst1q_u8(m.xmm + 16*d, lo);
+    vst1q_u8(m.high + 16*d, hi);
+    m.modified |= 1u << d;
+}
+inline void put_xmm(auto& m, unsigned d, uint8x16_t v) {
+    vst1q_u8(m.xmm + 16*d, v);
+    mark(m, d);
+}
+inline void binary_ymm(auto& m, unsigned d, unsigned l, unsigned r, auto operation) {
+    auto half = [&](const uint8_t* bank) {
+        return operation(vld1q_u8(bank + 16*l), vld1q_u8(bank + 16*r));
+    };
+    put_ymm(m, d, half(m.xmm), half(m.high));
+}
+inline uint8x16_t vpminud(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u32(vminq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b)));
+}
+inline uint8x16_t vpackssdw(uint8x16_t a, uint8x16_t b) {
+    auto lo = vqmovn_s32(vreinterpretq_s32_u8(a));
+    return vreinterpretq_u8_s16(vqmovn_high_s32(lo, vreinterpretq_s32_u8(b)));
+}
+inline uint8x16_t vpacksswb(uint8x16_t a, uint8x16_t b) {
+    auto lo = vqmovn_s16(vreinterpretq_s16_u8(a));
+    return vreinterpretq_u8_s8(vqmovn_high_s16(lo, vreinterpretq_s16_u8(b)));
+}
+inline void vpmovsxbd(auto& m, unsigned d, const uint8_t* p) {
+    auto words = vmovl_s8(vreinterpret_s8_u8(vld1_u8(p)));
+    put_ymm(m, d, vreinterpretq_u8_s32(vmovl_s16(vget_low_s16(words))),
+            vreinterpretq_u8_s32(vmovl_high_s16(words)));
+}
+inline void vpmovsxbw(auto& m, unsigned d, const uint8_t* p) {
+    auto bytes = vreinterpretq_s8_u8(vld1q_u8(p));
+    put_ymm(m, d, vreinterpretq_u8_s16(vmovl_s8(vget_low_s8(bytes))),
+            vreinterpretq_u8_s16(vmovl_high_s8(bytes)));
+}
+template<unsigned Count>
+inline void vpsllw(auto& m, unsigned d, unsigned s) {
+    auto half = [&](const uint8_t* bank) {
+        if constexpr (Count >= 16) return vdupq_n_u8(0);
+        else return vreinterpretq_u8_u16(vshlq_n_u16(vreinterpretq_u16_u8(vld1q_u8(bank + 16*s)), Count));
+    };
+    put_ymm(m, d, half(m.xmm), half(m.high));
+}
+template<unsigned Imm>
+inline void vpermq(auto& m, unsigned d, unsigned s) {
+    // Each two-bit selector addresses the entire source, across banks.
+    uint64_t q[4];
+    store<true>(m, reinterpret_cast<uint8_t*>(q), s);
+    const uint64_t out[] = {q[Imm & 3], q[(Imm >> 2) & 3], q[(Imm >> 4) & 3], q[Imm >> 6]};
+    load<true>(m, d, reinterpret_cast<const uint8_t*>(out));
+}
+inline void vpcmpgtb(auto& m, unsigned d, unsigned l, const uint8_t* p) {
+    put_xmm(m, d, vcgtq_s8(vreinterpretq_s8_u8(vld1q_u8(m.xmm + 16*l)),
+                          vreinterpretq_s8_u8(vld1q_u8(p))));
+}
+inline void vpunpckldq(auto& m, unsigned d, unsigned l, const uint8_t* p) {
+    auto left = vreinterpretq_u32_u8(vld1q_u8(m.xmm + 16*l));
+    put_xmm(m, d, vreinterpretq_u8_u32(vzip1q_u32(left, vreinterpretq_u32_u8(vld1q_u8(p)))));
+}
+inline void vpbroadcastq(auto& m, unsigned d, unsigned s) {
+    auto q = vld1_u8(m.xmm + 16*s);
+    put_xmm(m, d, vcombine_u8(q, q));
+}
+template<unsigned High>
+inline void vextracti128(auto& m, unsigned d, unsigned s) {
+    put_xmm(m, d, vld1q_u8((High ? m.high : m.xmm) + 16*s));
+}
+#endif
+
 template<bool Last>
 inline bool vaesdec(auto& m, unsigned d, unsigned s) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES)

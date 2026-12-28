@@ -1,3 +1,4 @@
+#include "direct_flip.hpp"
 #include "uma_transaction.hpp"
 
 #include <algorithm>
@@ -11,6 +12,20 @@ using ps5::live::UmaTransaction;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+using ps5::runtime::live_profile::DirectFlip;
+using ps5::runtime::live_profile::direct_flip_mode;
+constexpr ps5::gpu::TiledSurface flip{0x100000, 2048, 2048, 16u << 20};
+static_assert(direct_flip_mode(flip, nullptr, nullptr) == DirectFlip::fenced);
+static_assert(direct_flip_mode(flip, "0", "1") == DirectFlip::staged);
+static_assert(direct_flip_mode(flip, "invalid", nullptr) == DirectFlip::staged);
+static_assert(direct_flip_mode(flip, nullptr, "0") == DirectFlip::synchronous);
+static_assert(direct_flip_mode(flip, "1", "1") == DirectFlip::fenced);
+static_assert(direct_flip_mode({flip.address, 2047, 2048, flip.size}, nullptr, nullptr) == DirectFlip::staged);
+static_assert(direct_flip_mode({flip.address, 2048, 1024, flip.size / 2}, "1", nullptr) == DirectFlip::staged);
+static_assert(direct_flip_mode({flip.address, 2048, 2048, flip.size, ps5::gpu::TiledPixelFormat::rg16_float},
+                               nullptr, nullptr) == DirectFlip::staged);
+
+
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }

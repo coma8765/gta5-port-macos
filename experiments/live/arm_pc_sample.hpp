@@ -195,15 +195,14 @@ class ArmPcSample {
     }
 
 public:
-    explicit ArmPcSample(unsigned limit) {
+    ArmPcSample(unsigned limit, bool native) {
         const auto* value = std::getenv("PS5_ARM_PC_SAMPLE");
         if (const auto* requested = std::getenv("PS5_ARM_PC_ACTIVE_SEED")) {
             seed = number(requested);
             if (!value) throw std::runtime_error("arm_pc_window");
         }
         if (!value) return;
-        const auto* native = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
-        if (!native || std::string_view(native) != "1") throw std::runtime_error("arm_pc_requires_native");
+        if (!native) throw std::runtime_error("arm_pc_requires_native");
         const std::string_view window(value);
         const auto colon = window.find(':');
         if (colon == window.npos) throw std::runtime_error("arm_pc_window");

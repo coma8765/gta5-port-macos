@@ -22,6 +22,7 @@ FIELDS = {
     'ARM_MEMORY': ('charges direct_hits direct_misses stack_hits stack_misses window_hits '
                    'window_misses window_failures stack_window_hits ordinary4 ordinary8 '
                    'ordinary_fills ordinary_failures fills region_searches').split(),
+    'ARM_FIXED': 'validations denials accesses bytes'.split(),
     'ARM_PROVEN': 'validations denials accesses bytes'.split(),
     'ARM_STACK_CHECKS': 'sp_single sp_grouped sp_probes bp_single bp_grouped bp_probes'.split(),
     'ARM_CHECK_NS': ['validation_ns', 'invalidation_ns'],
@@ -69,25 +70,28 @@ def reconcile(frame, seq, previous):
     def check(ok, name):
         require(ok, f'{name} mismatch at frame {seq}')
 
-    check(FIELDS.keys() - {'ARM_ARENA_ACTIVITY', 'ARM_GRAPH_ACCESS'} <= frame.keys(), 'required rows')
+    check(FIELDS.keys() - {'ARM_ARENA_ACTIVITY', 'ARM_GRAPH_ACCESS', 'ARM_FIXED'} <= frame.keys(), 'required rows')
     access, dynamic = frame['ARM_ACCESS'], frame['ARM_DYNAMIC']
     check(access.keys() == set(KINDS) and dynamic.keys() == set(DYNAMIC), 'categories')
     memory, proof = frame['ARM_MEMORY'], frame['ARM_PROVEN']
+    pages = frame.get('ARM_FIXED', Counter())
     check(frame['ARM_NATIVE']['charges'] - previous == memory['charges'], 'charges')
     checks = sum(frame['ARM_STACK_CHECKS'].values())
     check(checks == memory['stack_hits'] + memory['stack_misses'] <= access['stack']['validations'],
           'stack checks')
     check(memory['stack_window_hits'] <= min(memory['stack_misses'], memory['window_hits']) and
           memory['window_failures'] <= memory['window_misses'] and
-          memory['ordinary_failures'] <= memory['ordinary_fills'] <= memory['ordinary4'] + memory['ordinary8']
+          memory['ordinary_failures'] <= memory['ordinary_fills'] <= memory['ordinary4'] + memory['ordinary8'] + pages['validations']
           and memory['region_searches'] <= memory['fills'], 'nested checks')
-    for part in (*access.values(), *dynamic.values(), proof):
+    for part in (*access.values(), *dynamic.values(), proof, pages):
         check(part['denials'] <= part['validations'] and part['refills'] <= part['validations']
               and part['accesses'] <= part['bytes'] <= 32 * part['accesses'], 'payload')
-    check(proof <= access['affine'] and
-          proof['accesses'] <= memory['direct_hits'] <= access['stack']['accesses'] + access['affine']['accesses'],
+    ranged_hits = memory['direct_hits'] - pages['accesses']
+    check(proof <= access['affine'] and pages <= access['fixed'] and
+          pages['validations'] - pages['denials'] <= pages['accesses'] and
+          proof['accesses'] <= ranged_hits <= access['stack']['accesses'] + access['affine']['accesses'],
           'direct and proven subsets')
-    for part in (*dynamic.values(), access['fixed']):
+    for part in (*dynamic.values(), access['fixed'] - pages):
         check(part['accesses'] + part['denials'] == part['validations'], 'single checks')
     check(sum(dynamic.values(), Counter()) == access['arbitrary'], 'dynamic partition')
     graph_sums = defaultdict(Counter)
@@ -103,6 +107,7 @@ def summarize(lines, first=1822, last=1940):
     require(1 <= first <= last, 'invalid frame range')
     rows = parse(lines, first, last)
     require(first == 1 or 'ARM_NATIVE' in rows[first-1], 'missing preceding ARM_NATIVE')
+    fixed = any('ARM_FIXED' in f for f in rows.values())
     activity = any('ARM_ARENA_ACTIVITY' in f for f in rows.values())
     require(not activity or first == 1 or 'ARM_ARENA_ACTIVITY' in rows[first-1], 'missing preceding activity')
     totals = dict(first=first, last=last, frames=last-first+1, total=Counter(), access=defaultdict(Counter),
@@ -113,6 +118,9 @@ def summarize(lines, first=1822, last=1940):
         frame = rows[seq]
         reconcile(frame, seq, previous)
         previous = frame['ARM_NATIVE']['charges']
+        if fixed:
+            require('ARM_FIXED' in frame, f'missing fixed counts at frame {seq}')
+            totals.setdefault('fixed_pages', Counter()).update(frame['ARM_FIXED'])
         if activity:
             current = frame.get('ARM_ARENA_ACTIVITY')
             require(current is not None and current >= before, f'invalid activity at frame {seq}')

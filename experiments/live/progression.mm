@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "progression.hpp"
+#include "direct_flip.hpp"
 #include "cpu/uma_reads.hpp"
 #include "runtime/uma_capture.hpp"
 #include "realtime.hpp"
@@ -720,11 +721,10 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     }
 
     const auto& surface = attachment.surface;
-    const auto* direct = std::getenv("PS5_UMA_DIRECT");
-    if (direct && std::string_view(direct) == "1" && surface.format == TiledPixelFormat::rgba8_unorm &&
-        surface.width % 128 == 0 && surface.size >= 16u * 1024 * 1024) {
+    const auto mode = direct_flip_mode(surface, std::getenv("PS5_UMA_DIRECT"), flag);
+    if (mode != DirectFlip::staged) {
         submission.direct_flip = cpu::pin_gpu(engine, surface.address, surface.size, true);
-        if (submission.direct_flip && !conflicts) defer = false;
+        if (submission.direct_flip && mode == DirectFlip::synchronous) defer = false;
     }
 
     const auto* resident = std::getenv("PS5_UMA_RESIDENT");

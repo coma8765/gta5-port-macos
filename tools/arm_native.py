@@ -19,13 +19,15 @@ def vector_move(i, operand=None):
     # Checked VEX loads and register moves clear the high YMM bank.
     # No broad AVX emulation. Exclude register merges, wide VEX and EVEX.
     widths = {'vmovss': 4, 'vmovsd': 8, 'vmovlps': 8, 'vmovlpd': 8,
-              'vmovaps': 16, 'vmovups': 16}
+              'vmovaps': 16, 'vmovups': 16, 'vmovdqa': 16}
     require(i.mnemonic in widths and len(i.operands) == 2 and i.addr_size == 8)
     require(i.bytes[0] in (0xc4, 0xc5) and not any(i.prefix))
     ctrl = i.bytes[2 if i.bytes[0] == 0xc4 else 1]
     require((ctrl & 0x7c) == 0x78)
     width = widths[i.mnemonic]
     dst, src = i.operands
+    if i.mnemonic == 'vmovdqa':
+        require(src.type == X86_OP_MEM)
     if i.mnemonic in ('vmovlpd', 'vmovlps'):
         require(dst.type == X86_OP_MEM and (i.bytes[0] != 0xc4 or not ctrl & 128))
 
@@ -49,7 +51,7 @@ def vector_move(i, operand=None):
             parts.append(f'{x.scale} * m.r[{REG[name]}]')
         return operand or ' + '.join(parts)
 
-    align = int(i.mnemonic == 'vmovaps')
+    align = int(i.mnemonic in ('vmovaps', 'vmovdqa'))
     if dst.type == X86_OP_MEM:
         line = f'if (!m.store_vec<{width},{align}>({addr(dst)}, {xmm(src)})) return;'
     elif src.type == X86_OP_MEM:
@@ -172,6 +174,8 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             group['write'] |= write
             group['uses'].append((j, disp, pos, width))
         changed = {REG.get(i.reg_name(r)) for r in i.regs_access()[1]}
+        if op == 'lock cmpxchg':
+            changed.add(0)  # Capstone omits the implicit RAX write on mismatch.
         changed.update(REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG)
         if stack:
             # POP RSP is rejected by the lowerer. Exclude dual accesses
@@ -311,11 +315,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 raise ValueError('unvalidated region entry')
         yield from native_region.emit(path, blocks, bind, lower, fuse, compiled_services=compiled_services,
                                       dispatch_stats=dispatch_stats)
+    import native_graph_emit
     graphs = tuple(graphs)
     graph_roots = set()
     for ordinal, graph in enumerate(graphs, 1):
         import native_graph
-        import native_graph_emit
         native_graph.validate(graph, blocks, spans, starts, shortcuts)
         for k in graph.roots:
             pc = graph.nodes[k].pc
@@ -330,7 +334,9 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                                           flag_flow=flag_flow, frame_offsets=frame_offsets,
                                           data_offsets=data_offsets, state_transfer=state_transfer)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
-    yield '#ifdef PS5_ARM_FIXED_PAGES'
+    if arm_runtime:
+        pages = native_graph_emit.ordinary_pages(pages, graphs, blocks, offsets or {})
+    yield '#if defined(PS5_ARM_FIXED_PAGES) || (defined(PS5_ARM_MEMORY_STATS) && !defined(PS5_ARM_NATIVE_REGISTRY))'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'
     addresses = ', '.join(map(literal, pages))
     yield f'static constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
@@ -412,6 +418,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 continue
             if j in operands:
                 body, _, _ = lower(i, operands[j])
+            elif arm_runtime and (fixed := native_graph_emit.fixed_read(i)) is not None and (fixed & ~4095) in pages:
+                body, _, _ = lower(i, f'm.fixed_read<{literal(fixed)}, true>()')
             for line in body:
                 # Materialize PC and remaining budget only at an edge or a
                 # guard failure. A resume path includes only its own prefix.
@@ -638,6 +646,9 @@ def main():
         words = native_region.trace_words(args.graph_trace)
         graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
+        if args.arm_runtime:
+            import graph_offsets
+            print('ARM_GRAPH_OBJECTS', json.dumps(graph_offsets.object_inventory(graphs, blocks, fuse)))
         if args.graph_prefix_study is not None:
             import graph_prefix
             paths = graph_prefix.select(graphs, words, args.graph_prefix_study)

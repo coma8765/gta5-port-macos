@@ -261,13 +261,26 @@ public:
         return false;
     }
 
-    void record(uint64_t address, uint64_t size, unsigned flags) {
+    void record(uint64_t address, uint64_t size, unsigned flags, auto install) {
+        // Allocate bookkeeping before handing a pointer to Unicorn. Nothing
+        // after a successful install may throw and strand a backend mapping.
+        auto [entry, added] = mappings.emplace(address + size, Mapping{address, flags});
+        if (!added) throw std::runtime_error("overlapping_guest_mapping");
+        try {
+            install();
+        } catch (...) {
+            mappings.erase(entry);
+            throw;
+        }
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         clear_grants();
 #endif
         if ((flags & 3) == 1) immutable_end = std::max(immutable_end, address + size);
         invalidate_text();
-        mappings.emplace(address + size, Mapping{address, flags});
+    }
+
+    void record(uint64_t address, uint64_t size, unsigned flags) {
+        record(address, size, flags, [] {});
     }
 
     auto next_prt(uint64_t address) const {
@@ -541,7 +554,12 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 protected:
     bool checked_gpu_pages{};
 #ifdef PS5_ARM_NATIVE_HEADER
-    bool use_hosts{}, worker_fences{}, admitted{}, preparation_started{};
+    bool use_hosts{}, admitted{}, preparation_started{};
+#ifdef PS5_ARM_NATIVE_FIXTURE
+    bool worker_fences{};
+#else
+    static constexpr bool worker_fences = true;
+#endif
     arm_native::Worker* fence_host{};
 #ifdef PS5_ARM_WORKER_SHADOW
     bool shadow_enabled{};
@@ -873,6 +891,7 @@ private:
             }
         case 2:
             switch (opcode) {
+            case 0xf5: return (op[2] & 0x83) == 0x80 && op[4] >= 0xc0; // BZHI r64
             case 0x28: return (op[2] & 3) == 1; // VPMULDQ
             case 0x2c: case 0x2d: case 0x2e: case 0x2f: // VMASKMOVPS/PD
             case 0x8c: case 0x8e: return (op[2] & 3) == 1; // VPMASKMOVD/Q
@@ -1350,21 +1369,21 @@ public:
         if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
             throw std::invalid_argument("invalid_mapping");
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
+        checked.record(address, size, flags, [&] {
 #ifdef PS5_FEXCORE
-        if (shared_memory) {
-            if (executor) executor->invalidate_jump_pages();
-            auto* bytes = shared_memory->map(address, size, flags);
-            auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
-            if (result != UC_ERR_OK) {
-                shared_memory->discard_unpublished(address, size);
-                check(result);
+            if (shared_memory) {
+                if (executor) executor->invalidate_jump_pages();
+                auto* bytes = shared_memory->map(address, size, flags);
+                auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
+                if (result != UC_ERR_OK) {
+                    shared_memory->discard_unpublished(address, size);
+                    check(result);
+                }
+                return;
             }
-        } else
 #endif
-        {
             check(uc_mem_map(engine.get(), address, size, prot));
-        }
-        checked.record(address, size, flags);
+        });
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
@@ -2625,11 +2644,16 @@ public:
 
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
     bool prepare_arm_session(Clock::time_point limit) {
-        const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
-        if (!use_hosts || began_execution() || (fences && !worker_fences)) return false;
+        if (!use_hosts || began_execution()) return false;
+#ifdef PS5_ARM_NATIVE_FIXTURE
+        if (std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES") && !worker_fences) return false;
+#endif
         preparation_started = true;
         if (!executor->prepare_arm_session(cancelled, limit)) return false;
-        worker_fences = admitted = true;
+#ifdef PS5_ARM_NATIVE_FIXTURE
+        worker_fences = true;
+#endif
+        admitted = true;
         return true;
     }
     bool arm_session_active() const {
@@ -2640,10 +2664,17 @@ public:
 protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
     void enable_host_spans() {
-        const auto* option = use_hosts ? std::getenv("PS5_EXPERIMENT_ARM_HOST_SPANS") : nullptr;
+        if (!use_hosts) return;
+#ifdef PS5_ARM_NATIVE_FIXTURE
+        const auto* option = std::getenv("PS5_EXPERIMENT_ARM_HOST_SPANS");
         const std::string_view mode = option ? option : "";
-        if (mode == "pages") checked.span_pages = std::make_unique<CheckedMemory::GrantPages>();
-        checked.host_spans = mode == "1" || checked.span_pages ? this : nullptr;
+        if (mode != "pages") {
+            if (mode == "1") checked.host_spans = this;
+            return;
+        }
+#endif
+        checked.span_pages = std::make_unique<CheckedMemory::GrantPages>();
+        checked.host_spans = this;
     }
 #ifdef PS5_ARM_HOST_SPAN_STATS
     void report_host_spans(uint64_t sequence) {
@@ -2891,7 +2922,7 @@ class FexEngine final : private Backing, public CheckedEngine
 {
     FexExecutor native;
 #ifdef PS5_ARM_NATIVE_HEADER
-    bool paused_at_service{}, compiled_services{};
+    bool paused_at_service{};
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
     arm_native::Stats stats{};
@@ -2968,22 +2999,28 @@ public:
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
 #ifdef PS5_ARM_NATIVE_HEADER
-        const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
-        use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
+        use_hosts = native.primary_execution();
         enable_host_spans();
-#ifdef PS5_NATIVE_COMPILED_SERVICES
-        const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
-        compiled_services = use_hosts && runtime && std::string_view(runtime) == "1";
-#endif
 #ifdef PS5_ARM_WORKER_SHADOW
         const auto* shadow = std::getenv("PS5_EXPERIMENT_ARM_WORKER_SHADOW");
         shadow_enabled = use_hosts && shadow && std::string_view(shadow) == "1";
 #endif
+#ifdef PS5_ARM_NATIVE_FIXTURE
         const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
         worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
+#endif
+#if defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_ARM_NATIVE_FIXTURE)
+        checked_gpu_pages = true;
+#else
         const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
         checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
+#endif
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+            use_hosts && checked_gpu_pages && direct && std::string_view(direct) == "1")
+            pages.reserve_arena();
+#endif
         time_fallback = native.detailed_timing();
         single_fallback = native.primary_execution() || native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
@@ -3026,8 +3063,8 @@ public:
     }
     Exit run_with_scalar(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop,
                          NativeScalarService& calls) override {
-#if defined(PS5_ARM_SERVICE_RESUME) && defined(PS5_NATIVE_CHECKED_RET)
-        if (compiled_services && admitted && thread < first_child && lazy &&
+#ifdef PS5_NATIVE_COMPILED_SERVICES
+        if (admitted && thread < first_child && lazy &&
             (!worker_gpu_pending() || pages.has_gpu_fences()) &&
             limit == Clock::time_point::max() && calls.admit && calls.max_calls &&
             !calls.completed && !calls.pending_ret) {
@@ -3338,6 +3375,14 @@ bool arm_native_active(const Engine& engine) {
     (void)engine;
 #endif
     return false;
+}
+
+bool arm_program_present() {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool arm_runtime_available() {

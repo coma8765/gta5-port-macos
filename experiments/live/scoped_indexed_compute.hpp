@@ -2,6 +2,7 @@
 
 #include "gpu/buffer_view.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_delayed_grid.hpp"
 #include "scoped_resources.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -74,14 +75,28 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                         p[4] && p[4] <= 0x3fff && p[4] <= remaining);
                 remaining -= p[4];
                 auto table = table_at(base,p[4]);
+                // A delayed launch must carry its own compute program,
+                // resource controls and workgroup shape. A graphics restore
+                // cannot reuse stale compute state across an acquire.
+                const auto delayed = delayed_grid(p);
+                constexpr std::array<Word,6> required{0x207,0x208,0x209,0x20c,0x212,0x213};
+                std::array<bool,required.size()> found{};
                 apply(p[4], [&](size_t i) {
                     std::array<Word, 2> record;
                     std::memcpy(record.data(), table.data() + i * 8, 8);
                     // Copy submissions publish the direct user bank only.
                     // Their tables cannot silently mutate another user bank.
                     if (compute_tables_only) require(record[0] >= 0x200 && record[0] < 0x240);
+                    if (delayed)
+                        for (size_t j = 0; j < required.size(); ++j)
+                            if (record[0] == required[j]) found[j] = true;
                     return record;
                 });
+                if (delayed) {
+                    const auto count = (p[5] >> 16) & 0x3fff;
+                    if (std::ranges::find(found,false) != found.end() || ((state.resource2 >> 1) & 31) != count)
+                        throw gpu::Error{"invalid_delayed_compute_state",at+delayed,0,0,"packet",p[delayed]};
+                }
             }
         }
         at += n;

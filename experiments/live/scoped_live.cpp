@@ -186,7 +186,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              Window* host) {
     using scoped_detail::check;
     std::optional<ScopedCpuTiming> timing;
-    if (ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
+    if (options.skip_draw_flips || ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
     auto complete_service = [&] {
         ++progress.calls;
         if (timing) timing->completed();
@@ -377,6 +377,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         services::Batch4::on_flip(queues, argument, ticks);
         session.waits.notify_queues(queues);
     };
+    uint64_t skipped{};
     uint32_t window_sequence{};
     auto surface_flip = [&](const ScopedGraphicsResult& flip, uint64_t ticks) {
         batch_flip(flip.argument, ticks);
@@ -536,7 +537,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     while (!interrupted && !cancelled) {
         if (validation) validation->boundary();
         if (parked) resume_graphics();
-        if (menu.complete()) return;
+        if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
         if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
@@ -553,7 +554,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
-        if (menu.complete()) return;
+        if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
         pending.reset();
         if (!options.nid.empty() && event.exit.reason == cpu::Reason::service) {
             auto it = startup.targets.find(event.exit.trap_pc);
@@ -826,6 +827,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     auto ticket = completions.reserve();
                     completions.publish(ticket, work_item);
                 };
+                if (options.skip_draw_flips && (work == Work::chain || work == Work::indexed ||
+                                                work == Work::initial))
+                    throw std::runtime_error("unsupported_skip_draw_submission");
                 switch (work) {
                 case Work::releases:
                     complete_offscreen([&] {
@@ -868,8 +872,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (menu.enabled()) ++menu.automatic_dispatches;
                     const auto completed = execute_scoped_automatic(engine, mappings, shaders, video,
                         capture, descriptor, owned, flip_ticks, completions, suspended_serial, options.render,
-                        options.varied ? &varied_flip : nullptr);
+                        options.varied ? &varied_flip : nullptr, options.skip_draw_flips != 0);
                     result = completed.sync;
+                    if (options.skip_draw_flips) {
+                        batch_flip(completed.argument, video.last_flip_ticks());
+                        session.begin_scoped_flip_interval();
+                        ++skipped;
+                        timing->skipped_flip();
+                        break;
+                    }
                     if (menu.enabled()) ++menu.automatic_flips;
                     surface_flip(completed, video.last_flip_ticks());
                     break;
@@ -1639,7 +1650,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
         progress.executed = engine->began_execution();
         if (options.observe) progress.report_trace();
-        progress.print(progress.menu.complete() ? "menu_probe_complete" : options.until_submission ? "submission_ready" : "checkpoint_saved");
+        if (options.skip_draw_flips) engine->profile_frame(options.skip_draw_flips);
+        progress.print(options.skip_draw_flips ? "skip_draw_complete" :
+                       progress.menu.complete() ? "menu_probe_complete" : options.until_submission ? "submission_ready" : "checkpoint_saved");
         return 0;
     } catch (const gpu::Error& error) {
         progress.executed = engine && engine->began_execution();

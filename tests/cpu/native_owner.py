@@ -53,17 +53,17 @@ def generate(header, include):
         subprocess.run([sys.executable, '-B', tools/'arm_native.py',
                         '--profile', root, '--warm-sites', root/'sites', '--include-startup',
                         '--startup-text', str(BASE), root/'rx', '--graph-trace', root/'trace',
-                        '--arm-runtime', '--output', root/'combined.hpp'], check=True)
+                        '--output', root/'combined.hpp'], check=True)
         header.write_bytes((root/'combined.hpp').read_bytes())
     include.write_text(f'constexpr uint64_t code = {BASE}, rounds = {ROUNDS};\n'
                        'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
 
 
-def run(exe, enabled, benchmark=False, split=False):
+def run(exe, benchmark=False, split=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
-               PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1', PS5_EXPERIMENT_ARM_NATIVE='1',
-               PS5_FEX_TIMING=str(int(not benchmark)), PS5_EXPERIMENT_ARM_RUNTIME=str(enabled))
+               PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
+               PS5_FEX_TIMING=str(int(not benchmark)))
     cmd = [exe, '--benchmark'] if benchmark else [exe]
     if split:
         cmd.append('--split')
@@ -71,6 +71,9 @@ def run(exe, enabled, benchmark=False, split=False):
     if proc.returncode:
         sys.stderr.write(proc.stderr)
         proc.check_returncode()
+    warm, = [line for line in proc.stderr.splitlines() if line.startswith('ARM_WARM ')]
+    if int(dict(item.split('=') for item in warm.split()[1:])['wall_ns']) <= 0:
+        raise RuntimeError('missing ARM preparation time')
     if benchmark:
         return
 
@@ -94,21 +97,18 @@ def run(exe, enabled, benchmark=False, split=False):
         return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
 
     arm, fex = deltas('ARM_NATIVE'), deltas('FEX_FRAME')
-    if enabled:
-        owner = deltas('ARM_OWNER')
-        require(owner[0][1:] == [1, 0, 0], 'checked adapter in native-only loop')
-        require(owner[1][1:] == [1, 0, ROUNDS], 'mixed ownership')
-        require(owner[6][1] == 0 and owner[6][2] > 0 and owner[7][1:3] == [2, 1],
-                'stale generation failed to recover after bounded refresh')
-        require(owner[8][1:] == [1, 0, ROUNDS] and arm[8][3] == 3*ROUNDS and arm[8][7] == ROUNDS,
-                'finite quantum did not return to native after each checked instruction')
-        for tag in ('ARM_DEADLINE', 'ARM_DUE'):
-            # Both finite runs poll on quantum entry. Only the two-charge
-            # refresh reaches its last-instruction adapter poll.
-            expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE')]
-            require([r[:2] for r in rows(tag)] == [[n, v] for n, v in enumerate(expected, 1)], tag)
-    else:
-        require(not rows('ARM_OWNER'), 'unexpected opt-in diagnostics')
+    owner = deltas('ARM_OWNER')
+    require(owner[0][1:] == [1, 0, 0], 'checked adapter in native-only loop')
+    require(owner[1][1:] == [1, 0, ROUNDS], 'mixed ownership')
+    require(owner[6][1] == 0 and owner[6][2] > 0 and owner[7][1:3] == [2, 1],
+            'stale generation failed to recover after bounded refresh')
+    require(owner[8][1:] == [1, 0, ROUNDS] and arm[8][3] == 3*ROUNDS and arm[8][7] == ROUNDS,
+            'finite quantum did not return to native after each checked instruction')
+    for tag in ('ARM_DEADLINE', 'ARM_DUE'):
+        # Both finite runs poll on quantum entry. Only the two-charge
+        # refresh reaches its last-instruction adapter poll.
+        expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE')]
+        require([r[:2] for r in rows(tag)] == [[n, v] for n, v in enumerate(expected, 1)], tag)
 
     # A gap splits productive entries, never internal edges. The last
     # SUB/JNZ must return to generated code before the service.
@@ -134,9 +134,7 @@ if __name__ == '__main__':
     if sys.argv[1] == '--generate':
         generate(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[2:] == ['--benchmark']:
-        for enabled in (0, 1, 1, 0):
-            run(sys.argv[1], enabled, benchmark=True)
+        run(sys.argv[1], benchmark=True)
     else:
-        run(sys.argv[1], 0)
-        run(sys.argv[1], 1)
-        run(sys.argv[1], 1, split=True)
+        run(sys.argv[1])
+        run(sys.argv[1], split=True)

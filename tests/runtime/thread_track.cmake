@@ -8,7 +8,7 @@ if(TARGET scoped_workers_test)
     if(PS5_FEXCORE AND frontend)
         add_test(NAME runtime.scoped_recycle_fex COMMAND scoped_recycle_test fex)
         set_tests_properties(runtime.scoped_recycle_fex PROPERTIES TIMEOUT 90
-            ENVIRONMENT "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_EXPERIMENT_ARM_NATIVE=0")
+            ENVIRONMENT "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
     endif()
 endif()
 

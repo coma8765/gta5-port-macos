@@ -235,7 +235,7 @@ if(BUILD_TESTING)
             ps5_sign_cpu(native_scalar_calls_test)
             add_test(NAME runtime.native_scalar_calls COMMAND native_scalar_calls_test)
             set_tests_properties(runtime.native_scalar_calls PROPERTIES TIMEOUT 30 ENVIRONMENT
-                "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_LAZY_STATE=1;PS5_FEX_GPU_PAGES=1;PS5_EXPERIMENT_ARM_NATIVE=1;PS5_EXPERIMENT_ARM_RUNTIME=1;PS5_EXPERIMENT_ARM_SERVICE_RESUME=1")
+                "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_LAZY_STATE=1;PS5_FEX_GPU_PAGES=1;PS5_EXPERIMENT_ARM_SERVICE_RESUME=1")
         endif()
 
         if(PS5_ARM_SERVICE_PROBE)

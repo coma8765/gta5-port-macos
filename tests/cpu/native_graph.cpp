@@ -205,7 +205,10 @@ Stats combined_graph(State& state, Run cfg) {
 
 void compare(Runner run, const State& initial, Run cfg) {
     auto a = initial, b = initial;
-    if (run == data_graph) compare(combined_graph, initial, cfg);
+    if (run == data_graph) {
+        cfg.object_study = true;
+        compare(combined_graph, initial, cfg);
+    }
     (run == data_graph || run == combined_graph ? checked : ordinary)(a,cfg);
     run(b,cfg);
     if (!(a == b)) {
@@ -1155,24 +1158,67 @@ void data_paths() {
     }
 }
 
-void benchmark_data() {
+State objects(unsigned loops, bool alternate) {
+    auto s = seed(object_slot);
+    s.r[1] = loops;
+    s.r[7] = alternate ? data+8192-8 : s.r[6];
+    return s;
+}
+
+void object_paths() {
+    for (bool alternate : {false,true}) {
+        auto initial = objects(5,alternate);
+        Run cfg{.extra_permissions=6};
+        auto control = initial, direct = initial;
+        [[maybe_unused]] auto a = combined_graph(control,cfg);
+        cfg.object_study = true;
+        [[maybe_unused]] auto b = combined_graph(direct,cfg);
+        require(control == direct && direct.retired == 80 && direct.blocks == 30, "object chain mismatch");
+#ifdef PS5_ARM_MEMORY_STATS
+        require(a.ordinary_validations == 30 && b.proven_accesses == 30 &&
+                b.validations == 5 && !b.ordinary_validations && !b.denials, "object revalidation");
+#endif
+        for (unsigned budget = 0; budget <= 80; ++budget) {
+            cfg.budget = budget;
+            compare(combined_graph,initial,cfg);
+        }
+    }
+    for (auto base : std::array<uint64_t,6>{data+4080,data+4083,data+8176,data+8184,code,UINT64_MAX}) {
+        auto s = objects(2,false);
+        s.r[6] = s.r[7] = base;
+        compare(combined_graph,s,{.object_study=true});
+        compare(combined_graph,s,{.protect=true,.object_study=true});
+        compare(combined_graph,s,{.fence=data+4100,.object_study=true});
+        for (unsigned rights : {6u,4u,0u,6u})
+            compare(combined_graph,s,{.extra_permissions=rights,.object_study=true});
+    }
+    auto s = objects(1,false);
+    s.r[6] = data+4080;
+    combined_graph(s,{.protect=true,.object_study=true});
+    require(s.retired == 2 && s.pc == code+256*object_slot+32 && word(s,data+4088) == 3,
+            "denied second write lost committed prefix");
+}
+
+void benchmark_data(bool object) {
     constexpr unsigned loops = 200003;
     constexpr Runner runners[]{accounted_frame_flow_offset,accounted_frame_flow_data_offset};
     constexpr unsigned orders[][2]{{0,1},{1,0}};
     for (bool alternate : {false,true}) {
-        const auto initial = chain(loops,alternate);
+        const auto initial = object ? objects(loops,alternate) : chain(loops,alternate);
         Run cfg{.budget=UINT64_MAX,.extra_permissions=6,.extra_value=initial.r[6],.trace_links=false};
         auto expected = initial;
         checked(expected,cfg);
-        require(expected.retired == 17*loops && expected.blocks == 4*loops, "incomplete reference chain");
+        require(expected.retired == (object ? 16 : 17)*loops && expected.blocks == (object ? 6 : 4)*loops,
+                "incomplete reference chain");
         std::array<double,24> times[2]{};
         for (int round = -4; round < 24; ++round) {
             for (unsigned mode : orders[(round+4)%2]) {
                 auto state = initial;
                 cfg.data_offsets = mode != 0;
+                cfg.object_study = object && mode;
                 using Clock = std::chrono::steady_clock;
                 const auto start = Clock::now();
-                runners[mode](state,cfg);
+                (object ? combined_graph : runners[mode])(state,cfg);
                 const auto elapsed = std::chrono::duration<double,std::nano>(Clock::now()-start);
                 require(state == expected, "data timing state mismatch");
                 if (round >= 0) times[mode][round] = elapsed.count() / (6*loops);
@@ -1185,8 +1231,9 @@ void benchmark_data() {
         auto differences = times[0];
         for (size_t i = 0; i < differences.size(); ++i) differences[i] -= times[1][i];
         const auto wins = std::count_if(differences.begin(),differences.end(),[](double x) { return x > 0; });
-        std::printf("%s ns/load, graph %.3f, spans %.3f, paired savings %.3f, wins %zu/24\n",
-                    alternate ? "alternating" : "repeated", median(times[0]), median(times[1]),
+        std::printf("%s ns/%s, graph %.3f, spans %.3f, paired savings %.3f, wins %zu/24\n",
+                    alternate ? "alternating" : "repeated", object ? "access" : "load",
+                    median(times[0]), median(times[1]),
                     median(differences),size_t(wins));
     }
 }
@@ -1236,14 +1283,16 @@ void offset_paths() {
 }
 
 int main(int argc, char** argv) try {
-    if (argc == 2 && std::string_view(argv[1]) == "--benchmark-data") {
+    if (argc == 2 && (std::string_view(argv[1]) == "--benchmark-data" ||
+                      std::string_view(argv[1]) == "--benchmark-objects")) {
 #if defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_MEMORY_SAMPLE) || !defined(NDEBUG)
         throw std::runtime_error("benchmark requires Release without memory diagnostics");
 #else
-        benchmark_data();
+        benchmark_data(std::string_view(argv[1]) == "--benchmark-objects");
         return 0;
 #endif
     }
+    object_paths();
     data_paths();
     exercise(data_graph);
     exercise(accounted_frame_flow_data_offset);

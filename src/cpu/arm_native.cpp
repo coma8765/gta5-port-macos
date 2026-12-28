@@ -39,6 +39,7 @@ struct Machine {
     uint8_t& cancel;
     bool scoped_ss;
     bool data_offsets{};
+    bool direct_memory{};
     uint16_t modified{};
     uint64_t blocks{};
 
@@ -228,23 +229,31 @@ struct Machine {
         explicit operator uint64_t() const { return address; }
     };
     static FixedRead fixed_read(uint64_t addr) { return {addr}; }
-#ifdef PS5_ARM_FIXED_PAGES
+#if defined(PS5_ARM_FIXED_PAGES) || defined(PS5_ARM_MEMORY_STATS)
     // A Machine exists for one owner dispatch. Mutation of permissions,
     // mappings and GPU fences requires a paused engine. Only successful
     // whole-page read grants live here, never a value or a write grant.
     mutable std::array<const uint8_t*, 8> page_grants{};
-    template<uint64_t Address>
+    template<uint64_t Address, bool Ordinary>
     struct PageRead {
         explicit operator uint64_t() const { return Address; }
     };
-    template<uint64_t Address>
-    static PageRead<Address> fixed_read() { return {}; }
-    template<bool Write, uint64_t Address>
-    const uint8_t* ram(PageRead<Address>, unsigned size) const;
-#else
-    template<uint64_t Address>
-    static FixedRead fixed_read() { return {Address}; }
+    template<bool Write, uint64_t Address, bool Ordinary>
+    const uint8_t* ram(PageRead<Address, Ordinary>, unsigned size) const;
 #endif
+    template<uint64_t Address, bool Ordinary = false>
+    static auto fixed_read() {
+#ifdef PS5_ARM_FIXED_PAGES
+        return PageRead<Address, Ordinary>{};
+#else
+        if constexpr (!Ordinary) return FixedRead{Address};
+#ifdef PS5_ARM_MEMORY_STATS
+        else return PageRead<Address, true>{};
+#else
+        else return Address;
+#endif
+#endif
+    }
     template<bool Write>
     const uint8_t* ram(FixedRead access, unsigned size) const {
         static_assert(!Write);
@@ -289,7 +298,7 @@ struct Machine {
         if (!scalar || !left || pc == stop || service ||
             scalar->calls.completed >= scalar->calls.max_calls) return;
         stack[0] = stack[1] = {};
-#ifdef PS5_ARM_FIXED_PAGES
+#if defined(PS5_ARM_FIXED_PAGES) || defined(PS5_ARM_MEMORY_STATS)
         page_grants.fill(nullptr);
 #endif
         depth = 0;
@@ -561,34 +570,56 @@ static_assert([] {
 
 #if defined(PS5_ARM_FIXED_PAGES) && !defined(PS5_ARM_FIXED_READ_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --graph-offsets before using fixed pages"
-#elif defined(PS5_ARM_FIXED_PAGES)
+#elif defined(PS5_ARM_FIXED_PAGES) || defined(PS5_ARM_MEMORY_STATS)
 // The generated table is shared by all graphs in this program. Resolve
 // the slot from the literal at compile time so a guest cannot select it.
-template<bool Write, uint64_t Address>
-const uint8_t* Machine::ram(PageRead<Address>, unsigned size) const {
+template<bool Write, uint64_t Address, bool Ordinary>
+const uint8_t* Machine::ram(PageRead<Address, Ordinary>, unsigned size) const {
     static_assert(!Write);
+#ifdef PS5_ARM_FIXED_READ_PLAN
     constexpr uint64_t offset = Address % 4096, base = Address - offset;
     constexpr size_t slot = std::find(fixed_read_pages.begin(), fixed_read_pages.end(), base)
                           - fixed_read_pages.begin();
     static_assert(fixed_read_pages.size() <= std::tuple_size_v<decltype(page_grants)>);
     if constexpr (slot < fixed_read_pages.size() && Address < (uint64_t{1} << 47)) {
-        if ((size == 4 || size == 8) && size <= 4096 - offset) {
+        if ((!Ordinary || direct_memory) && (size == 4 || size == 8) && size <= 4096 - offset) {
             auto& page = page_grants[slot];
+#ifdef PS5_ARM_MEMORY_STATS
+            auto& s = *memory.native_stats;
+            if (!page) {
+                ++s.pages.validations;
+                page = checked(s.fixed, 0, [&] { return memory.ordinary_read(base, 4096); });
+                s.pages.denials += !page;
+            }
+            if (page) {
+                s.pages.payload(size);
+                s.fixed.payload(size);
+                ++s.direct_hits;
+                site = {};
+            }
+#else
             if (!page) page = memory.ordinary_read(base, 4096);
-            return page ? page + offset : nullptr;
+#endif
+            if (page) {
+                assert(memory.check_direct(Address, size, false) == page + offset);
+                return page + offset;
+            }
+            if constexpr (!Ordinary) return nullptr;
         }
     }
-    return ram<false>(fixed_read(Address), size);
+#endif
+    if constexpr (Ordinary) return ram<false>(Address, size);
+    else return ram<false>(fixed_read(Address), size);
 }
 #endif
 
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 Dispatcher::Dispatcher() {
-    const auto* preset = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
-    data_offsets = preset && std::string_view(preset) == "1" &&
-                   (!option || std::string_view(option) == "1");
+    data_offsets = only_owner_programs() || !option || std::string_view(option) == "1";
+    const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+    direct_memory = data_offsets && direct && std::string_view(direct) == "1";
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
@@ -648,6 +679,9 @@ void Dispatcher::report_memory(uint64_t frame) {
         report("fixed", s.fixed);
         report("affine", s.affine);
         report("arbitrary", s.arbitrary);
+        if (direct_memory)
+            std::fprintf(stderr, "ARM_FIXED %llu %llu %llu %llu %llu\n", frame,
+                         s.pages.validations, s.pages.denials, s.pages.accesses, s.pages.bytes);
         constexpr const char* kinds[]{"indexed", "replacing", "fixed", "stack",
                                       "object", "changing", "first", "other"};
         static_assert(std::size(kinds) == static_cast<size_t>(Machine::Kind::count));
@@ -732,10 +766,6 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
 bool Dispatcher::only_owner_programs() {
     // The launcher chooses defaults before it knows which image will match.
     return std::ranges::all_of(programs, [](const auto& p) { return p.data == Program::Data::owner; });
-}
-
-bool Dispatcher::has_warm_sites() {
-    return std::ranges::any_of(programs, [](const auto& p) { return !p.hints.empty(); });
 }
 
 std::span<const uint64_t> Dispatcher::warm_sites() const {
@@ -898,6 +928,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     m.scalar = scalar;
     m.owned = owned;
     m.data_offsets = use_offsets;
+    m.direct_memory = direct_memory && use_offsets && owned && selected->data == Program::Data::owner;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued

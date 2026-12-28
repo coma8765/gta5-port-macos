@@ -84,14 +84,14 @@ struct Result {
     uint64_t churn_hits{};
 };
 
-Result trial(bool native, bool gpu_pages, const char* setting) {
+Result trial(bool gpu_pages, const char* setting) {
     using enum CopyResult;
     constexpr auto option = "PS5_EXPERIMENT_ARM_HOST_SPANS";
     const bool spans = setting != nullptr;
     check((spans ? setenv(option,setting,1) : unsetenv(option))==0,"span setting");
     auto e = fexcore();
     enable_native_instruction_guard(*e);
-    check(arm_native_active(*e) == native,"native setting");
+    check(arm_native_active(*e),"native setting");
     auto& mem = e->memory();
     Result result;
     auto& observed = result.observed;
@@ -119,19 +119,19 @@ Result trial(bool native, bool gpu_pages, const char* setting) {
     auto store = [&](bool eligible, auto op) {
         const auto before = writes();
         op();
-        check(writes()==before+unsigned(eligible && native && spans),"wrong direct store route");
+        check(writes()==before+unsigned(eligible && spans),"wrong direct store route");
     };
     auto repeat = [&](auto op) {
         op();
         auto count = hits();
         op();
-        check((hits() > count) == (native && spans),"wrong permission cache activation");
+        check((hits() > count) == (spans),"wrong permission cache activation");
     };
     // Only pages can reuse a warm mapping to answer a negative GPU query.
     auto cached_denial = [&](auto probe) {
         const auto before = hits();
         check(!probe(),"unexpected GPU permission");
-        const bool cached = native && spans && std::string_view(setting)=="pages";
+        const bool cached = spans && std::string_view(setting)=="pages";
         check(hits()==before+unsigned(cached),"wrong GPU denial route");
     };
 
@@ -364,7 +364,7 @@ Result trial(bool native, bool gpu_pages, const char* setting) {
         snapshot(at-8,24);
     }
 
-    if (native && spans) {
+    if (spans) {
         // A previously writable packet can lose its grant during a join.
         // The guest must never fall through to the privileged store, even
         // when only the final four bytes have become read-only.
@@ -415,7 +415,7 @@ Result trial(bool native, bool gpu_pages, const char* setting) {
     fails([&] { put(end,0); });
     fails([&] { (void)get(mid); });
     fails([&] { e->finish_gpu_writes(); });
-    check(joins==5 && (hits()!=0)==(native && spans) && (writes()!=0)==(native && spans),
+    check(joins==5 && (hits()!=0)==(spans) && (writes()!=0)==(spans),
           "sticky failure or disabled hits");
     return result;
 }
@@ -424,18 +424,16 @@ Result trial(bool native, bool gpu_pages, const char* setting) {
 int main(int argc, char** argv) try {
     check(argc==2,"missing mode");
     const std::string_view mode = argv[1];
-    check(mode=="native" || mode=="no_native" || mode=="no_pages","invalid mode");
-    const bool native = mode!="no_native";
-    check(!setenv("PS5_EXPERIMENT_ARM_NATIVE",native ? "1" : "0",1) &&
-          !setenv("PS5_FEX_GPU_PAGES",mode=="no_pages" ? "0" : "1",1),"environment");
+    check(mode=="native" || mode=="no_pages","invalid mode");
+    check(!setenv("PS5_FEX_GPU_PAGES",mode=="no_pages" ? "0" : "1",1),"environment");
     const bool gpu_pages = mode!="no_pages";
-    const auto reference = trial(native,gpu_pages,nullptr);
-    const auto spans = trial(native,gpu_pages,"1");
-    const auto pages = trial(native,gpu_pages,"pages");
+    const auto reference = trial(gpu_pages,nullptr);
+    const auto spans = trial(gpu_pages,"1");
+    const auto pages = trial(gpu_pages,"pages");
     check(reference.observed==spans.observed && reference.observed==pages.observed,
           "host span byte mismatch");
-    check(reference.churn_hits==0 && (native ? pages.churn_hits>spans.churn_hits :
-          !pages.churn_hits && !spans.churn_hits),"missing extra page cache hits under churn");
+    check(reference.churn_hits==0 && pages.churn_hits>spans.churn_hits,
+          "missing extra page cache hits under churn");
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_host_spans: %s\n",e.what());
     return 1;

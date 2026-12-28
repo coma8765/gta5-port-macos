@@ -149,3 +149,20 @@ screens without specialization.
 `runtime.session_graphics` launches a separate generated ELF with an extra
 data segment. It registers compute and pixel programs and verifies their
 relocated addresses through a release packet. It does not execute a draw.
+
+### Guest timing with drawing disabled
+
+Run `python3 tools/skip_draw.py BUILD/ps5_live IMAGE --flips 181` on a trusted
+machine with the private image. The diagnostic uses `--execute-session
+--skip-draw-flips N` (2–10000). It preserves automatic frame input validation,
+completion labels and flip notifications. It omits draw execution, render target
+writes, readback and presentation. Indexed, initial and chained graphics paths
+stop the run. A guest that reads graphics results may behave differently.
+This mode cannot be used with a window, shaders, captures, menu probes or
+checkpoints.
+
+The first flip establishes the baseline. Each remaining row of `flips.csv`
+contains the ending flip number, elapsed time inside guest engine runs and
+total elapsed time since the previous flip in milliseconds. Scheduling can
+affect both. These measurements do not establish rendered FPS or gameplay
+correctness. Keep the image, generated programs and raw logs out of PR jobs.

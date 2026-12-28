@@ -152,12 +152,14 @@ else:
         for selector in ("--experimental-fexcore", "--experimental-fexcore-aot"):
             if selector.encode() + b" |" not in usage.stderr:
                 raise ValueError("FEXCore selector missing from usage")
-            # Disabled builds must reject the selector before qualification. Enabled
-            # builds must consume it and reach the deliberate invalid frame limit.
+            # Generated builds reject AOT before parsing the frame limit.
+            # Checked JIT must still reach the invalid limit when available.
             probe = subprocess.run([sys.argv[1], path, "--execute-launch", selector,
                                     "--experimental-realtime", scratch, "--experimental-frame-lag=0",
                                     "--realtime-frames", "0"], stderr=subprocess.PIPE, timeout=5)
             expected = {b"reason=fexcore_unavailable", b"reason=invalid_realtime_frame_limit"}
+            if selector == "--experimental-fexcore-aot":
+                expected.add(b"reason=arm_runtime_requires_native")
             if probe.returncode != 2 or expected.isdisjoint(probe.stderr.splitlines()):
                 raise ValueError("FEXCore selector was not handled before execution")
         # Trigger the post-parse gameplay check without starting the GPU or guest.

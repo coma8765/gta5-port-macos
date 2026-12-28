@@ -14,6 +14,26 @@ frames. Count actual presentations independently of packets and offscreen
 renders. If either revision lacks a usable menu, report the comparison
 as unavailable and describe candidate compatibility separately.
 
+## First-submission diagnostic without rendering
+
+For a regular Release build with checked FEXCore and Unicorn, run this locally
+with an application source. The CI job uses an original generated guest only.
+
+```sh
+python3 -B tools/first_submission.py build/ps5_live "$ANIMAL_WELL"
+```
+
+The diagnostic requests FEXCore and stops at the first graphics packet before
+dispatch. It rejects missing backend evidence, retired submissions or frames.
+No shader library or window is requested. Keep the application on a trusted
+local host. Do not pass private content to pull request jobs.
+
+The JSON reports three nested elapsed intervals in milliseconds. `wall_ms`
+covers process launch through exit, including CPU qualification. `session_ms`
+covers the scoped execution loop. `engine_ms` sums completed guest engine runs,
+including any fallback inside them. These are instrumented elapsed times.
+Use the matched benchmark below for native coverage and revision comparisons.
+
 **Check native mode before scheduling a comparison.** The default baseline
 `44fa9ca8` uses legacy graphs. The separately pinned `5fbc7622` uses owner
 graphs v1. The single-graph generator from #1066 uses owner graphs v2.
@@ -41,6 +61,13 @@ settings remain part of the comparison. The archive contains one header
 digest, one program identity and a null registry digest. A registry build
 remains valid with `--single`. Paired controls still require the registry.
 
+Use Python 3.10 or later for the shared [ARM coverage checker](arm-native.md).
+Generate the combined header with the final checkout before rebuilding.
+For generators that emit `PS5_ARM_IMAGE_RANGE`, the range must be present
+and valid. For generators supporting `--fallback-log`, freshness includes
+`native_warm.py`. Record any checked-miss log digest and generation options
+in the private recipe. Regenerate and rebuild if the generator changes.
+
 ```sh
 python3 -B tools/session_bench.py --wait 5400 \
   --single --native-recipe "$PRIVATE/native-recipe.txt" \
@@ -52,6 +79,21 @@ python3 -B tools/session_bench.py --wait 5400 \
 
 The collector excludes one warmup (`a-0`) and measures three startup
 samples by default (`a-1` through `a-3`). Keep the complete archive.
+
+Each candidate run, including warmup, must have one consistent sequence-zero
+`ARM_NATIVE`, `ARM_OWNER` and `FEX_FRAME` sample from the final checked
+engine. Earlier qualification engines do not contribute. At least 98% of
+**all guest instruction charges** must be precompiled in every run. Require
+positive owner runs and zero rejected validations. Adapter runs may coexist
+with owner runs. The pinned baseline and paired controls retain their prior
+admission checks.
+
+The offline report rechecks the raw counters and includes the precompiled,
+checked, other and total charges, precompiled percentage, rejection count
+and owner and adapter runs for each measured sample. Report them alongside
+the startup spread. The charge share does not measure presentation rate.
+Older candidate archives missing these counters cannot pass the audit.
+
 Report errors and interruptions from `progress.json` separately. Failed
 series cannot produce a valid report. Add the optional `menu.json` described
 below from the owner's separate common-session evidence. Use only slot

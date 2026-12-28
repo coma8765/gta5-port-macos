@@ -19,13 +19,7 @@ class Plan:
     slots: dict[tuple[int, int], str]
 
 
-def data_spans(seq, fuse):
-    """Return first-use probes and direct operands for stable data bases.
-
-    A read of a base can split ordinary fusion without changing the pointer.
-    Merge only complete groups. No proof is live on any incoming edge, even
-    a backedge. An instruction can overwrite its own base after its last use.
-    """
+def _data_groups(seq, fuse):
     before, last = [], [-1] * 16
     for j, (i, body, *_) in enumerate(seq):
         before.append(tuple(last))
@@ -46,6 +40,21 @@ def data_spans(seq, fuse):
         uses = [(j, d, w, g['write']) for j, d, _, w in g['uses']]
         candidates.setdefault((reg, definition), []).append((g['start'], g['end'], uses))
 
+    return candidates, last
+
+
+def data_spans(seq, fuse):
+    """Return first-use probes and direct operands for stable data bases.
+
+    A read of a base can split ordinary fusion without changing the pointer.
+    Merge only complete groups. No proof is live on any incoming edge, even
+    a backedge. An instruction can overwrite its own base after its last use.
+    """
+    candidates, _ = _data_groups(seq, fuse)
+    return _local_spans(candidates)
+
+
+def _local_spans(candidates):
     # Clone at most one suffix per node. All selected bases must already
     # have their final value when that suffix begins.
     groups = [(reg, definition, _compact(items))
@@ -70,6 +79,93 @@ def data_spans(seq, fuse):
             addr = f'regs[{reg}] + {literal(disp)}'
             slots[j] = f'm.operand<false, true>({addr}, {name}, {disp-lo}, {width}, {write})'
     return probes, slots
+
+
+def object_inventory(graphs, blocks, fuse):
+    """Count potential reuse before applying span, permission or stack limits.
+
+    This is a may analysis, never a grant. Any predecessor can make a
+    target interesting, even when another path or external entry cannot.
+    """
+    definitions = incoming = reusable = 0
+    for graph in graphs:
+        facts = [_data_groups(blocks[node.pc], fuse) for node in graph.nodes]
+        seen = set()
+        todo = []
+        for k, (groups, last) in enumerate(facts):
+            definitions += len(groups)
+            for reg, definition in groups:
+                incoming += definition == -1
+                if definition == last[reg]:
+                    todo.extend((v, reg) for v in graph.nodes[k].successors)
+        while todo:
+            k, reg = todo.pop()
+            if (k, reg) in seen:
+                continue
+            seen.add((k, reg))
+            groups, last = facts[k]
+            reusable += (reg, -1) in groups
+            if last[reg] == -1:
+                todo.extend((v, reg) for v in graph.nodes[k].successors)
+    return dict(definitions=definitions, incoming=incoming, reusable=reusable)
+
+
+def object_spans(graph, blocks, fuse, hits, stack):
+    """One live host pointer per specialized label. No root inherits it.
+
+    Each node must actually read the incoming register before any write.
+    A final load can replace the register, but then no outgoing edge can
+    carry its proof. Keep the original local paths for every other entry.
+    """
+    uses, unchanged = {}, set()
+    for k, node in enumerate(graph.nodes):
+        seq = blocks[node.pc]
+        groups, last = _data_groups(seq, fuse)
+        _, local = _local_spans(groups)
+        for (reg, definition), items in groups.items():
+            if definition != -1:
+                continue
+            chosen = [use for _, _, group in _compact(items) for use in group]
+            # Never lose a profitable local span for an unrelated base.
+            if local.keys() - {j for j, *_ in chosen}:
+                continue
+            uses[k, reg] = chosen
+            if last[reg] == -1:
+                unchanged.add((k, reg))
+
+    # Grow disjoint components in training order. Only compatible edges
+    # enter a specialized label. A stack refresh goes to the ordinary label.
+    edges = [(u, v, r) for u, r in sorted(unchanged) for v in graph.nodes[u].successors
+             if (v, r) in uses and (v not in stack.ranges or (u, v) in stack.carry)]
+    groups, base = {}, {}
+    def weight(edge):
+        u, v, _ = edge
+        return hits.get((graph.nodes[u].pc, graph.nodes[v].pc), 0)
+
+    for u, v, r in sorted(edges, key=weight, reverse=True):
+        nodes = groups.get(u, {u}) | groups.get(v, {v})
+        if base.get(u, r) != r or base.get(v, r) != r:
+            continue
+        bounds = [(d, d+w) for k in nodes for _, d, w, _ in uses[k, r]]
+        if max(hi for _, hi in bounds) - min(lo for lo, _ in bounds) > 1024:
+            continue
+        for k in nodes:
+            groups[k] = nodes
+            base[k] = r
+
+    carry = {(u, v) for u, v, r in edges if u in groups and groups[u] == groups.get(v) and base[u] == r}
+    probes, slots = {}, {}
+    for k, nodes in groups.items():
+        r = base[k]
+        all_uses = [use for n in nodes for use in uses[n, r]]
+        lo = min(d for _, d, _, _ in all_uses)
+        hi = max(d+w for _, d, w, _ in all_uses)
+        write = int(any(store for _, _, _, store in all_uses))
+        if any(u == k for u, _ in carry):
+            probes[k] = f'm.proven_ram<{write}>(regs[{r}], {lo}LL, {hi-lo})'
+        slots[k] = {j: f'm.operand<false, true>(regs[{r}] + {literal(d)}, object, {d-lo}, {w}, {write})'
+                    for j, d, w, _ in uses[k, r]}
+    return probes, carry, slots
 
 
 def _block(seq, fuse, root=4):

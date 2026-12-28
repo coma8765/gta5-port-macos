@@ -37,7 +37,7 @@ if compiled.returncode != 77:  # A single-program build has no compiled scalar f
 
 for mode, lazy in [('0',1), ('1',0), ('verify',1), ('1',1)]:
     env = clean.copy()
-    env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_EXPERIMENT_ARM_NATIVE='1',
+    env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1',
                PS5_FEX_LAZY_STATE=str(lazy), PS5_EXPERIMENT_ARM_SERVICE_RESUME=mode,
                PS5_FEX_TIMING='0' if mode == '1' else '1')
     p = subprocess.run([sys.argv[1]], env=env, input=IMAGE, capture_output=True)

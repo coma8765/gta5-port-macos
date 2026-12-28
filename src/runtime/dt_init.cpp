@@ -827,7 +827,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
 #ifdef PS5_ARM_NATIVE_SERVICES
     std::optional<NativeScalarCalls> native_scalars;
     if (dynamic_agc && fast_service_ret && main.continuation && on_dcb && cpu::arm_session_active(engine) &&
-        service_option("PS5_EXPERIMENT_ARM_RUNTIME") && service_option("PS5_EXPERIMENT_ARM_SERVICE_RESUME") &&
+        service_option("PS5_EXPERIMENT_ARM_SERVICE_RESUME") &&
         !scalar_trace && trace_counts.empty() &&
         !draw_timeline && !service_option("PS5_SERVICE_PROFILE") &&
         !service_option("PS5_EXPERIMENT_ARM_SERVICE_PROBE")) {

@@ -4,7 +4,9 @@ Build a signed Release runner with source SMEM, an ARM program and
 `PS5_ARM_OUTER_CLOCK=ON`. Run the checked lag-one comparison with host timing,
 `PS5_EXPERIMENT_ARM_OUTER_UPPER=1` and `PS5_FEX_TIMING=1`. Compare the same
 binary with `PS5_UMA_TRACE` unset and set to `1`. Keep stderr private.
-Use a separate process per session. The trace retains two submissions of
+For the original staged control, set `PS5_UMA_DIRECT=0` and leave shared
+inputs and residency unset. Use a separate process per session.
+The trace retains two submissions of
 diagnostic snapshots on the owner thread and emits per-resource records.
 Use an untraced run for performance decisions.
 
@@ -184,21 +186,24 @@ Return 1940 published 1939 and 1940. Movement took 2.195 ms within 3.022 ms of p
 
 ## Rollout
 
-Keep diagnostics opt-in and registration limited to the probe. Its first
+Diagnostics remain opt-in. In the original probe, the first
 registration took 39.6 µs on one run. The next 10,000 lookups averaged 17 ns
 and created no additional buffers. These are lookup costs, not frame savings.
 
-The first destination to evaluate after ownership is proven is the 3840×2160
-flip. Its tiled extent is 33,423,360 bytes including padding. All 120 outputs
+The initial measurements identified the 3840×2160
+flip as the first writeback candidate. Its tiled extent is 33,423,360 bytes including padding. All 120 outputs
 already used GPU tiling. The first input candidate is sampled linear storage,
 where all traced bytes matched the previous submission. Even unchanged data
 requires a lease or immutable snapshot. The historical replay above predates the watch and has no coverage of guest
 instruction reads after publication. It cannot justify deferred materialization.
+
 ### Direct tiled flip
 
-`PS5_UMA_DIRECT=1` opts into conservative owner serialization for an eligible
-RGBA8 flip of at least 16 MiB. It requires complete tile columns, a canonical
-layout, an exact final draw writer, validated padding and an aligned, pinned
+Optimized realtime replay uses direct writeback by default for eligible
+RGBA8 flips of at least 16 MiB. Set `PS5_UMA_DIRECT=0` to bypass pinning
+and restore staged writeback. Explicit `1` selects the default. Other
+explicit values use staging. Direct writeback requires complete tile columns,
+a canonical layout, an exact final draw writer, validated padding and an aligned, pinned
 Metal subrange. A declined pin, registration, pipeline or backup uses staging.
 The GPU always completes before the owner validates the version. A failed
 transaction restores the old slice. The owner invalidates metadata and
@@ -208,7 +213,7 @@ The `direct_tile` transfer path charges the full guest extent, zero CPU
 publication bytes and a separate GPU backup. Backup time includes submission
 and waiting. The backup and serialization may cost more than the saved copy.
 The local swizzle test checks subrange guards, padding and byte identity.
-Keep this disabled by default pending application measurements.
+Lag zero still completes each submission before the guest resumes.
 
 ### Resident attachments
 
@@ -253,11 +258,11 @@ owner can lose overlap, so this remains off by default.
 
 ### Conflict-based waits
 
-With frame lag enabled, `PS5_UMA_CONFLICTS=1` lets shared inputs and
-direct flips use the existing single outstanding submission. Leave it unset
-to serialize those experiments. With all three switches unset the renderer
-uses owned inputs and staged output. Resident attachment transitions stay
-serialized. A fill checks its full extent before changing the first byte.
+With frame lag enabled, direct flips use the existing single outstanding
+submission and its write fence by default. Set `PS5_UMA_CONFLICTS=0` to
+serialize pinned flips. Shared inputs still require `PS5_UMA_CONFLICTS=1`
+to overlap guest execution. Resident attachment transitions stay serialized.
+A fill checks its full extent before changing the first byte.
 
 * CPU and GPU reads of the same pinned allocation can overlap. Any CPU
   write to a GPU input waits. A GPU writer excludes CPU reads and writes.
@@ -281,5 +286,4 @@ the wait. Never add the interval to total host time. Mixed returns keep
 unassigned residual time. Terminal waits after the last return are reported
 separately. Compare the existing CPU and host percentiles and joint budget
 counts with the same window and lag setting. The local tests do not establish
-gameplay timing, memory pressure or frame parity. Keep all experiments off
-by default.
+gameplay timing, memory pressure or frame parity. Shared inputs and residency remain opt-in.

@@ -458,6 +458,19 @@ int main() try {
     storage(60, 0xa1b00fac, 2, 131072);
     storage(60, 0xa0000fac, 16, 4096);
 
+    // A declared but unrecognized ABI cannot authorize a stale image read.
+    {
+        auto input = make({0xc0017600,0x213,0xa0,0xc0031500,2,1,1,0x41});
+        ScopedResourceState fresh;
+        bool rejected = false;
+        try {
+            resource_detail::Snapshotter(*engine,mappings,input,shaders,fresh,nullptr).indexed_dependencies();
+        } catch (const gpu::Error& e) {
+            rejected = std::string_view(e.reason) == "unsupported_indexed_compute_layout" &&
+                       e.offset == 3 && e.operation == 0xc0031500;
+        }
+        check(rejected && input.resources.empty());
+    }
     // Indexed image stores read a single float4. The output is checked
     // by the write journal and must not consume the PS5S input budget.
     auto store = [&](uint32_t input) {
