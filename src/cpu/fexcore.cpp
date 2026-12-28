@@ -25,6 +25,11 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#if defined(PS5_FEX_CHECKED_IR) && defined(FEXCORE_CHECKED_VEX_V1) && defined(FEXCORE_CHECKED_FRONTEND_V1) && \
+    !defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_FEX_STATIC_HEADER)
+#define PS5_HAS_COLD_COMPILER
+#include "cold_compiler.hpp"
+#endif
 #ifdef FEXCORE_N0_TRACE
 #include "fex_n0.hpp"
 #endif
@@ -723,6 +728,9 @@ struct FexExecutor::Impl {
     }();
     bool dirty_gprs{};
     std::unique_ptr<invert::Bridge> inversion;
+#ifdef PS5_HAS_COLD_COMPILER
+    std::unique_ptr<cold::Compiler> cold_owner;
+#endif
 #ifdef PS5_FEX_STATIC_HEADER
     std::unique_ptr<ps5::cpu::aot::Bridge> regions;
 #endif
@@ -738,6 +746,9 @@ struct FexExecutor::Impl {
     // Only the active native dispatcher accepts a clock-free request.
     // Keep the 500x summary restricted to real wide-cadence clock reads.
     bool deadline_expired(std::chrono::steady_clock::time_point limit, bool wide_poll = false) {
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner && limit == std::chrono::steady_clock::time_point::max()) return false;
+#endif
 #ifdef PS5_ARM_NATIVE_HEADER
         if (primary_execution) {
             if (limit == std::chrono::steady_clock::time_point::max()) {
@@ -1320,6 +1331,9 @@ struct FexExecutor::Impl {
             // publication. Absent that proof, retain the global handoff.
             if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
+#ifdef PS5_HAS_COLD_COMPILER
+                if (cold_owner) cold_owner->first_guest();
+#endif
 #if defined(PS5_ARM_SERVICE_PROBE) && defined(FEXCORE_CHECKED_VEX_V1)
                 // Compact flags are abandoned before any mixed execution.
                 native_service = imported && resume_native && compact && fp_enabled;
@@ -1381,6 +1395,42 @@ struct FexExecutor::Impl {
                 imported = true;
             }
             uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
+#ifdef PS5_HAS_COLD_COMPILER
+            if (cold_owner && cold_owner->active() && !(flags & 0x40100)) {
+                // Borrow the existing GPRs. This tier neither reads nor
+                // modifies SIMD, FP controls or TLS. The checked engine
+                // retains its existing import and dirty-lane policy.
+                const auto available = r.deadline == std::chrono::steady_clock::time_point::max()
+                    ? r.remaining : limit;
+                arm_native::Bank bank{cpu.gregs, nullptr, nullptr, r.pc, available, 0,
+                    ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0), 0, false};
+                const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled);
+                if (bank.left != available) {
+                    ctx->SetFlagsFromCompactedEFLAGS(thread, bank.flags);
+                    r.pc = bank.pc;
+                    native += available - bank.left;
+                    r.remaining -= available - bank.left;
+                    if (!bridge) continue;
+                }
+                // Lend exactly one instruction. A successful refill is
+                // permission to retry that same PC, never a retirement.
+                const auto remaining = r.remaining;
+                do {
+                    const auto live = run.VectorLive;
+                    const auto prior = retries;
+                    if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
+                        return leave(Boundary::cancelled);
+                    if (auto why = checked_attempt(uc, r, attempt, 1, false)) return decline(*why);
+                    if (r.remaining != remaining) break;
+                    if (live == run.VectorLive && prior == retries) {
+                        if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
+                            return leave(Boundary::cancelled);
+                        return decline(Decline::unsupported);
+                    }
+                } while (true);
+                continue;
+            }
+#endif
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
             // Try linked host code before the JIT. Dynamic returns remain in
             // native dispatch. Leave the original clock and budget contract
@@ -1572,6 +1622,9 @@ struct FexExecutor::Impl {
 #ifdef PS5_ARM_DISPATCH_STATS
         const bool retry = attempt.refill_budget == r.remaining;
         if (primary_execution && detailed_timing) arm->dispatch.retries += retry;
+#endif
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner) cold_owner->checked_attempt();
 #endif
         ctx->ExecuteThread(thread);
         const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
@@ -1906,6 +1959,11 @@ struct FexExecutor::Impl {
 #endif
                 inversion = std::make_unique<invert::Bridge>(mode);
             }
+#ifdef PS5_HAS_COLD_COMPILER
+            if (const auto* option = std::getenv("PS5_EXPERIMENT_ARM_COLD");
+                primary_execution && option && std::string_view(option) == "1" && !inversion)
+                cold_owner = std::make_unique<cold::Compiler>();
+#endif
 #ifdef PS5_FEX_STATIC_HEADER
             if (regions && (!primary_execution || inversion ||
                 (training && std::string_view(training) == "1")))
@@ -2185,6 +2243,9 @@ void FexExecutor::invalidate_jump_pages() {
 }
 
 void FexExecutor::invalidate() {
+#ifdef PS5_HAS_COLD_COMPILER
+    if (impl->cold_owner) impl->memory.bump_text_epoch();
+#endif
 #ifdef PS5_ARM_NATIVE_HEADER
     if (impl->primary_execution) impl->memory.bump_text_epoch();
 #endif
@@ -2384,6 +2445,9 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 }
 
 void FexExecutor::frame(uint64_t sequence) {
+#ifdef PS5_HAS_COLD_COMPILER
+    if (impl->cold_owner) impl->cold_owner->report(sequence);
+#endif
 #ifdef PS5_FEX_BUILD_BLOCK_PROFILE
     static const bool profile_blocks = [] {
         const auto* path = std::getenv("PS5_FEX_BLOCK_MAP");
