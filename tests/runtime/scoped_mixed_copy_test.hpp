@@ -71,6 +71,90 @@ void mixed_copy_test() {
         engine->read(address,b);
         return b.front();
     };
+    // Fill the bounded diagnostic projection with unrelated UC tables.
+    // Both dispatches then depend entirely on immutable overflow inputs.
+    {
+        constexpr Word stream = base+0xb0000, lists = base+0x1100;
+        constexpr Word store_header = base+0xb000, store_code = base+0xc000, rgba = base+0xd000;
+        const std::array<Word,15> store{
+            0xd7460004,12|(131<<9)|(256<<18),0xf4280404,125u<<25,
+            0xd7460005,13|(131<<9)|(257<<18),0x7e0c020e,0xbf8cc07f,
+            0x7e000210,0x7e020211,0x7e040212,0x7e060213,0xf0200f28,4,0xbf810000};
+        meta[17] = sizeof(store);
+        write(store_header,meta);
+        write(store_code,store);
+        write(rgba,std::array<Word,4>{0x3f800000,0,0,0x3f800000});
+        check(!shaders.create(engine->memory(),slot+16,store_header,store_code,owned));
+        gpu::SubmissionCapture root{gpu::Origin::live,1,2,0x100,{stream,{}}};
+        auto& words = root.commands.words;
+        for (Word i=0; i<gpu::max_submission_resources; ++i)
+            words.insert(words.end(),{0xc0036400,lists+8*i,0,0x80000000,1});
+        const auto first = words.size()+19;
+        words.insert(words.end(),input.commands.words.begin(),input.commands.words.begin()+24);
+        words.insert(words.end(),{0xc0027600,0x20c,store_code>>8,0,0xc0017600,0x213,0xb98,
+            0xc00c7600,0x240,display>>8,0xc3800000,(127u<<14)|31,0xd1b00f2e,
+            0,0,0,0,rgba,16<<16,1,0x4dfac});
+        const std::array offsets{first,words.size()};
+        words.insert(words.end(),{0xc0031500,16,16,1,0x41});
+        write(stream,words);
+        write(desc,std::array<Word,4>{stream,0,Word(words.size()),0});
+        services::ScopedVm vm;
+        const auto inventory = IndexedLiveInventory::capture(*engine,mappings,shaders,root,desc,vm,true);
+        const auto& frame = inventory.diagnostic();
+        check(frame.resources.size()==gpu::max_submission_resources && frame.resources.back().address<header);
+        auto verify = [&](auto pair) { return shaders.verified_program(engine->memory(),pair,owned); };
+        auto denied = [&](std::string_view reason, auto action) {
+            try { action(); }
+            catch (const gpu::Error& e) { check(reason==e.reason); return; }
+            catch (const std::runtime_error& e) { check(reason==e.what()); return; }
+            check(false);
+        };
+        denied("missing_range",[&] { capture_indexed_work(frame,offsets,verify); });
+        denied("invalid_indexed_table",[&] { inventory.table(table,8); });
+        denied("invalid_indexed_compute_state",[&] {
+            capture_indexed_compute(inventory,offsets,prefix,true);
+        });
+        denied("missing_indexed_compute_operand",[&] {
+            capture_indexed_work(inventory,offsets,[&](auto pair) {
+                auto result = verify(pair);
+                check(bool(result));
+                result->sizes.code -= 4;
+                return result;
+            });
+        });
+        denied("unverified_scoped_copy_shader",[&] {
+            capture_indexed_work(inventory,offsets,[](auto) { return std::optional<services::Shader::Program>{}; });
+        });
+        write(store_header,std::array<Word,1>{0});
+        denied("unverified_indexed_compute",[&] { capture_indexed_work(inventory,offsets,verify); });
+        write(store_header,std::array<Word,1>{meta.front()});
+        auto work = capture_indexed_work(inventory,offsets,verify);
+        check(work.launches.size()==2 && work.launches[0].copy && !work.launches[1].copy);
+        ScopedWriteSet journal(*engine,mappings,inventory,desc,&vm,owned);
+        denied("mismatched_indexed_inventory",[&] {
+            work.stage(*engine,mappings,root,journal,first);
+        });
+        for (auto offset : offsets) work.stage(*engine,mappings,frame,journal,offset);
+        std::vector<uint8_t> color(4*tile), pixels(tile);
+        journal.read_ordered_image(target,color);
+        journal.read_ordered_image(display,pixels);
+        check(color.back()==0x37 && pixels[2]==255 && pixels.back()==255);
+        check(read(target)==0x99 && read(display)==0);
+        // The original descriptor is an interior operand of a merged
+        // snapshot. Any late change must abort both private outputs.
+        write(constants+44,std::array<Word,1>{0});
+        denied("stale_indexed_dependency",[&] { journal.commit(); });
+        write(constants,args);
+        check(read(target)==0x99 && read(target+4*tile-1)==0x99 && read(display+2)==0);
+        auto fresh = capture_indexed_work(inventory,offsets,verify);
+        ScopedWriteSet publish(*engine,mappings,inventory,desc,&vm,owned);
+        for (auto offset : offsets) fresh.stage(*engine,mappings,frame,publish,offset);
+        publish.commit();
+        check(read(target+4*tile-1)==0x37 && read(out_keys)==0xff && read(display+2)==255);
+        engine->write(target,std::vector<uint8_t>(4*tile,0x99));
+        engine->write(out_keys,std::vector<uint8_t>(1024));
+        engine->write(display,std::vector<uint8_t>(tile));
+    }
     auto run = [&](bool fail_draw, size_t budget = 8u << 20) {
         auto capture = input;
         check(scoped_queue_work(capture,false) == ScopedQueueWork::indexed);
