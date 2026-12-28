@@ -6,6 +6,7 @@
 #include "guest_integer.hpp"
 #include "arm_fp.hpp"
 #include <algorithm>
+#include <mach/mach_time.h>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -297,6 +298,8 @@ struct Program {
     std::span<const Span> text;
     std::span<const Entry> code;
     std::span<const uint64_t> hints{};
+    std::span<const Span> bridge_text{};
+    std::span<const Entry> bridges{};
 };
 #include PS5_ARM_NATIVE_HEADER
 #if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
@@ -305,7 +308,12 @@ struct Program {
 #ifndef PS5_ARM_NATIVE_REGISTRY
 static constexpr Program programs[] = {{spans, entries,
 #ifdef PS5_ARM_WARM_SITES
-    warm_sites
+    warm_sites,
+#else
+    {},
+#endif
+#ifdef PS5_ARM_PAGE_BRIDGES
+    bridge_spans, bridge_entries
 #endif
 }};
 #endif
@@ -464,8 +472,8 @@ std::span<const uint64_t> Dispatcher::warm_sites() const {
     return selected ? selected->hints : std::span<const uint64_t>{};
 }
 
-static bool matches(const Program& program, FexMemory& memory) {
-    for (auto [pc, code] : program.text) {
+static bool matches(std::span<const Span> text, FexMemory& memory) {
+    for (auto [pc, code] : text) {
         if (code.empty()) return false;
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
@@ -480,10 +488,12 @@ static bool matches(const Program& program, FexMemory& memory) {
 
 bool Dispatcher::validate_generation(FexMemory& memory) {
     if (generation != memory.text_epoch()) {
+        owner_generation = 0;
+        windows = {};
         ++validations;
         const Program* match = nullptr;
         for (const auto& program : programs) {
-            if (!matches(program, memory)) continue;
+            if (!matches(program.text, memory)) continue;
             if (match) {
                 match = nullptr; // Never resolve overlapping identities by list order.
                 break;
@@ -501,16 +511,76 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
     return selected != nullptr;
 }
 
+bool Dispatcher::admit(FexMemory& memory) {
+    if (owner_generation == memory.text_epoch()) return true;
+    // A changed registry selection needs its own bounded startup. Only
+    // the originally admitted image may resume after a mapping change.
+    if (!validate_generation(memory) || (admitted && selected != admitted) ||
+        !matches(selected->bridge_text, memory)) return false;
+    admitted = selected;
+    owner_generation = generation;
+    return true;
+}
+
+Block Dispatcher::owned_lookup(uint64_t pc) const {
+    auto block = lookup(pc);
+    // The generator bounds each straight-line prefix to 64 instructions. The
+    // extra table is never consulted before independent image validation.
+    if (block || (pc & 4095) <= 4096 - 64 * 15 || !owner_generation) return block;
+    const auto entries = selected->bridges;
+    const auto it = std::ranges::lower_bound(entries, pc, {}, &Entry::pc);
+    return it != entries.end() && it->pc == pc ? it->run : nullptr;
+}
+
+Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t service,
+                     uint8_t& cancel, bool gpu_pending, bool scoped_ss, void* opaque, Step step) {
+    for (;;) {
+        if (owner_generation != memory.text_epoch()) return Exit::invalidated;
+        const auto* code = bank.pc ? memory.text(bank.pc) : nullptr;
+        if (!code) return Exit::fetch;
+        if (bank.pc == stop || bank.pc == service) return Exit::stop;
+        if (!bank.left) return Exit::yield;
+        if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
+        if (gpu_pending && !memory.has_gpu_fences()) return Exit::fence;
+        if (*code == 0xcc) {
+            ++bank.pc;
+            --bank.left;
+            return Exit::service;
+        }
+        const auto start = trace_links ? mach_absolute_time() : 0;
+        ++probes;
+        uint64_t retired{};
+        if (auto b = owned_lookup(bank.pc)) {
+            uint16_t modified{};
+            uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
+            retired = execute(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
+                              bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true);
+            if (bank.fp_enabled) bank.mxcsr = status;
+            bank.dirty |= modified;
+            bank.left -= retired;
+        }
+        if (trace_links) ticks += mach_absolute_time() - start;
+#ifdef PS5_ARM_DISPATCH_STATS
+        if (retired && trace_links) dispatch.record('A');
+#endif
+        if (retired) continue;
+        // A cancelled block can refuse without progress. Do not charge
+        // that instruction or treat cancellation as unsupported execution.
+        if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
+        if (!step(opaque, bank)) return Exit::unsupported;
+    }
+}
+
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                             uint64_t service, uint8_t& cancel, bool scoped_ss) {
+                             uint64_t service, uint8_t& cancel, bool scoped_ss, bool owned) {
 #ifdef PS5_ARM_DISPATCH_STATS
     if (trace_links) exit = b ? "generation" : "unknown";
 #endif
     if (!b || !validate_generation(memory)) return 0;
 #ifdef PS5_ARM_NATIVE_REGISTRY
-    if (b != lookup(pc)) return 0; // Caller may hold a block from a previous generation.
+    if (b != (owned ? owned_lookup(pc) : lookup(pc))) return 0; // Caller may hold a block from a previous generation.
 #endif
 #ifdef PS5_ARM_MEMORY_STATS
     struct Restore {
@@ -541,7 +611,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
         if (before == m.left || !m.left || m.refused) break;
         // Dynamic returns are resolved inside native dispatch. Direct edges
         // are compulsory tail calls, including backward branches.
-        b = lookup(m.pc);
+        b = owned ? owned_lookup(m.pc) : lookup(m.pc);
 #ifdef PS5_ARM_DISPATCH_STATS
         if (m.links) ++(b ? links.lookup_hits : links.lookup_misses);
 #endif

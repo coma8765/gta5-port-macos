@@ -9,7 +9,7 @@ if not __debug__:
     raise RuntimeError('native dispatch checks require Python assertions')
 
 
-def check(mode, timed):
+def check(mode, timed, runtime=None):
     env = {k:v for k,v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_MULTIBLOCK='1', PS5_FEX_CONTINUOUS='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_EXPERIMENT_ARM_NATIVE=mode,
@@ -17,13 +17,29 @@ def check(mode, timed):
     if mode == 'auto':
         for key in ('PS5_EXPERIMENT_ARM_NATIVE', 'PS5_FEX_PRIMARY', 'PS5_FEX_CONTINUOUS'):
             del env[key]
+    if runtime is not None:
+        env['PS5_EXPERIMENT_ARM_RUNTIME'] = runtime
     p = subprocess.run([sys.argv[1]], env=env, input=IMAGE, stderr=subprocess.PIPE)
     if p.returncode:
         sys.stderr.buffer.write(p.stderr)
         p.check_returncode()
-    records = [list(map(int, line.split()[1:])) for line in p.stderr.splitlines()
+    lines = p.stderr.splitlines()
+    records = [list(map(int, line.split()[1:])) for line in lines
                if line.startswith(b'ARM_NATIVE ')]
-    sites = [list(map(int, line.split()[1:])) for line in p.stderr.splitlines()
+    # No embedded hints or external plan. Time the first live validation once,
+    # even when nothing can be precompiled and text changes on later frames.
+    warm = [line for line in lines if line.startswith(b'ARM_WARM ')]
+    if runtime == '1' and mode != '0':
+        row, = warm
+        fields = dict(item.split(b'=') for item in row.split()[1:])
+        if (int(fields.pop(b'wall_ns')) <= 0 or
+                fields != {b'regions': b'0', b'compile_ns': b'0', b'bytes': b'0'} or
+                lines.index(row) >= next(i for i, line in enumerate(lines) if line.startswith(b'ARM_NATIVE ')) or
+                records[0][5:7] != [1, 0]):
+            raise RuntimeError('invalid ARM preparation evidence')
+    elif warm:
+        raise RuntimeError('unexpected ARM preparation')
+    sites = [list(map(int, line.split()[1:])) for line in lines
              if line.startswith(b'ARM_CALLSITE ')]
     check_dispatch(p.stderr.splitlines(), records, mode == '1' and timed)
     if mode == '1' and timed:
@@ -99,5 +115,25 @@ def check_dispatch(lines, records, detailed):
 
 
 if __name__ == '__main__':
+    for test in ['match', 'disabled', 'optout', 'mismatch', 'cancelled']:
+        env = {k:v for k,v in os.environ.items() if not k.startswith('PS5_')}
+        env['PS5_EXPERIMENT_ARM_RUNTIME'] = '0' if test == 'disabled' else '1'
+        if test == 'optout':
+            env['PS5_EXPERIMENT_ARM_NATIVE'] = '0'
+        proc = subprocess.run([sys.argv[1], test], env=env, input=IMAGE, check=True, stderr=subprocess.PIPE)
+        admissions = [dict(x.split(b'=') for x in line.split()[1:])
+                      for line in proc.stderr.splitlines() if line.startswith(b'ARM_PREPARE_DUE ')]
+        if test in ('match', 'mismatch'):
+            if (len(admissions) != 2 or int(admissions[0][b'matched']) or
+                    int(admissions[1][b'matched']) != int(test == 'match') or
+                    int(admissions[1][b'reads']) < 2):
+                raise RuntimeError('bounded preparation accounting')
+        elif any(int(item[b'matched']) for item in admissions):
+            raise RuntimeError('unexpected session admission')
     check('0', 0)
-    assert check('1', 1) == check('1', 0) == check('auto', 0)
+    check('0', 0, '1')
+    baseline = check('1', 1)
+    for mode, timed, runtime in [('1', 0, None), ('auto', 0, None), ('auto', 0, '0'),
+                                 ('1', 1, '1'), ('auto', 0, '1')]:
+        if check(mode, timed, runtime) != baseline:
+            raise RuntimeError('ARM preparation changed dispatch')

@@ -48,8 +48,8 @@ def trace_counts(seq, events):
     if events == '-':
         events = ''
     d, a, f, z, r, e, u = (events.count(key) for key in 'DAFZREU')
-    require((not events or events.startswith('D')) and d+a+f+z+r+e+u == len(events) and
-            not any(pair in events for pair in ('DR', 'DE', 'AR', 'AE', 'UR', 'UE')),
+    require((not events or events.startswith(('D', 'O'))) and events.count('O')+d+a+f+z+r+e+u == len(events) and
+            not any(pair in events for pair in ('OR', 'OE', 'DR', 'DE', 'AR', 'AE', 'UR', 'UE')),
             'invalid ARM_DISPATCH_TRACE events')
     return uint(seq), d, a, f+z+r+e, r+e, z+e, u
 

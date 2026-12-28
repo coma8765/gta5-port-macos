@@ -5,6 +5,16 @@ from pathlib import Path
 from fex_regions_aot import COND, LIMIT, decoder, Unsupported
 
 
+def _straight(insn, lower):
+    if insn.mnemonic in ('call', 'ret', 'jmp') or insn.mnemonic in COND:
+        return False
+    try:
+        _, edges, cond = lower(insn)
+    except Unsupported:
+        return False
+    return cond is None and edges == [insn.address + insn.size]
+
+
 class StartupText:
     """A separate raw, file-backed RX region at its runtime base."""
     def __init__(self, base, path):
@@ -20,6 +30,8 @@ class StartupText:
         self.occupied = set()
         self.complete_ends = set()
         self.complete_starts = set()
+        self.short_ends = set()
+        self.short_prefixes = {}
         self.publications = []
 
     def match(self, pc, data):
@@ -47,15 +59,45 @@ class StartupText:
         index = bisect_left(self.publications, (end,))
         if index and self.publications[index - 1][1] > pc:
             return None
-        if insn.mnemonic in ('call', 'ret', 'jmp') or insn.mnemonic in COND:
-            return None
-        try:
-            _, edges, cond = lower(insn)
-        except Unsupported:
-            return None
-        if cond is not None or edges != [end]:
+        if not _straight(insn, lower):
             return None
         return dict(pc=pc, hex=insn.bytes.hex(), insns=1, retired=0)
+
+    def page_bridges(self, blocks, lower):
+        # N0 may leave out a whole instruction that straddles a text page.
+        # The published prefix can be in a compiled gameplay block or absent
+        # from that cut. In the latter case, recover only a complete, isolated
+        # prefix following an already compiled and count-matched publication.
+        rows = []
+        total = 0
+        for seq in blocks.values():
+            last, _, edges, cc = seq[-1]
+            pc = last.address + last.size
+            if cc is not None or edges != [pc] or last.mnemonic in ('jmp', 'call', 'ret'):
+                continue
+            if pc in self.short_ends:
+                gap, count = pc, 1
+            elif pc in self.complete_ends and pc in self.short_prefixes:
+                gap, count = self.short_prefixes[pc]
+            else:
+                continue
+            left = 4096 - gap % 4096
+            if left >= 15:
+                continue
+            final = self._bridge(gap, blocks, lower)
+            if not final or len(final['hex']) <= 2 * left:
+                continue
+            data = self.data[pc - self.base:gap - self.base]
+            if data:
+                prefix = list(decoder.disasm(data, pc))
+                if (len(prefix) != count - 1 or sum(i.size for i in prefix) != len(data) or
+                        not all(_straight(i, lower) for i in prefix)):
+                    continue
+            rows.append(dict(pc=pc, hex=data.hex() + final['hex'], insns=count, retired=0))
+            total += count
+            if total > 1024:
+                raise ValueError('excessive page bridges')
+        return rows
 
     def fallthroughs(self, blocks, lower):
         # A matching publication bounds the byte interval but supplies no
@@ -106,11 +148,16 @@ def _startup(shapes, rows, text=None):
     # rejected as incomplete. Sorted by start, the furthest-reaching prior
     # interval covers the entire overlap with already checked bytes.
     anchor, prior = 0, b''
-    for pc, _, data in sorted(shapes):
+    ordered = sorted(shapes)
+    isolated = set()
+    for index, (pc, _, data) in enumerate(ordered):
         if text:
             # Block all evidence bytes and every published start, even if
             # decoding fails. Merge ranges in start order for bounded lookup.
             end = pc + max(1, len(data))
+            if ((not text.publications or text.publications[-1][1] <= pc) and
+                    (index + 1 == len(ordered) or ordered[index + 1][0] >= end)):
+                isolated.add(pc)
             if text.publications and text.publications[-1][1] >= pc:
                 begin, previous = text.publications[-1]
                 text.publications[-1] = (begin, max(previous, end))
@@ -142,6 +189,10 @@ def _startup(shapes, rows, text=None):
             if complete and count == n:
                 text.complete_starts.add(pc)
                 text.complete_ends.add(end)
+            if complete and count + 1 == n:
+                text.short_ends.add(end)
+                if n <= 64 and pc in isolated and (pc, n, data) not in known:
+                    text.short_prefixes[pc] = (end, n)
             # Never replace a reduced row, even one below the gameplay cut.
             if (pc, n, data) in known or (complete and count == n):
                 text.occupied.update(a for a, *_ in decoder.disasm_lite(data, pc))

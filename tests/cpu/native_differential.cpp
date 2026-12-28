@@ -169,7 +169,7 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
 int main() try {
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
-    check(uc_mem_map(u,code,32768,5));
+    check(uc_mem_map(u,code,32768+6*4096,5));
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u};
     unsigned accepted = 0, declined = 0;
@@ -182,7 +182,10 @@ int main() try {
     for (auto seed_value : {0x2024u,0xfef01u}) {
         std::mt19937_64 rng(seed_value);
         for (unsigned i = 0; i < std::size(ops); ++i) {
-            const auto pc = code+i*32;
+            // The first three register-only forms each straddle a pair of
+            // RX pages. Compare all lanes, controls, flags, PC and GPRs
+            // against the checked correction path at the actual split.
+            const auto pc = i < 3 ? code+32768+i*8192+4095 : code+i*32;
             const auto& op = ops[i];
             check(uc_mem_write(u,pc,op.bytes,op.length));
             if (std::strncmp(op.name,"vdivss ",7) == 0) {

@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include "native_session.hpp"
 #include "prt_detach.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "arm_capture_refresh.hpp"
@@ -524,7 +525,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 protected:
     bool checked_gpu_pages{};
 #ifdef PS5_ARM_NATIVE_HEADER
-    bool use_hosts{}, worker_fences{};
+    bool use_hosts{}, worker_fences{}, admitted{}, preparation_started{};
     arm_native::Worker* fence_host{};
 #ifdef PS5_ARM_WORKER_SHADOW
     bool shadow_enabled{};
@@ -1602,8 +1603,14 @@ private:
     void write_synchronized(uint64_t address, std::span<const uint8_t> bytes) {
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
-        if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size())) {
-            check(uc_ctl_flush_tb(engine.get()));
+        bool may_have_code = !threads.empty();
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // Bounded preparation can warm checked code and match an image
+        // before create(). A later host patch must revoke both decisions.
+        may_have_code |= preparation_started;
+#endif
+        if (may_have_code && checked.overlaps_immutable_code(address, bytes.size())) {
+            if (!threads.empty()) check(uc_ctl_flush_tb(engine.get()));
 #ifdef PS5_FEXCORE
             if (executor) executor->invalidate();
 #endif
@@ -2045,11 +2052,20 @@ public:
             } else if constexpr (PrimaryFex) {
                 FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline,
                                      bool(retire), exits_seen == 0};
+                FexExecutor::Boundary boundary;
+#ifdef PS5_ARM_NATIVE_HEADER
+                if (admitted && deadline == Clock::time_point::max()) {
+#ifndef PS5_ARM_SERVICE_RESUME
+                    FexExecutor::Controls continuation{};
+#endif
+                    boundary = executor->run_native(engine.get(), run, continuation);
+                } else
+#endif
 #ifdef PS5_ARM_SERVICE_RESUME
-                auto boundary = executor->dispatch(engine.get(), run, continuation);
+                    boundary = executor->dispatch(engine.get(), run, continuation);
                 if (boundary == FexExecutor::Boundary::service) offered_controls = continuation;
 #else
-                auto boundary = executor->dispatch(engine.get(), run);
+                    boundary = executor->dispatch(engine.get(), run);
 #endif
                 if (exits_seen && reenter && boundary == FexExecutor::Boundary::fallback)
                     executor->observe_reentry(reentry_pc, remaining - run.remaining);
@@ -2361,6 +2377,20 @@ public:
         return started;
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
+
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    bool prepare_arm_session(Clock::time_point limit) {
+        const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
+        if (!use_hosts || began_execution() || (fences && !worker_fences)) return false;
+        preparation_started = true;
+        if (!executor->prepare_arm_session(cancelled, limit)) return false;
+        worker_fences = admitted = true;
+        return true;
+    }
+    bool arm_session_active() const {
+        return admitted;
+    }
+#endif
 
 protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
@@ -2712,6 +2742,10 @@ public:
         return id;
     }
     arm_native::Stats thread_stats() const { return stats; }
+    std::thread::id host_id(unsigned thread) const {
+        auto it = hosts.find(thread);
+        return it != hosts.end() && it->second ? it->second->id() : std::thread::id{};
+    }
 #ifdef PS5_ARM_WORKER_SHADOW
     arm_native::WorkerShadowStats worker_shadow_stats() const { return shadow_stats; }
 #endif
@@ -2860,7 +2894,7 @@ public:
         // RIP and RSP. C3 preserves EFLAGS and MXCSR. A decline must never
         // offer the old controls to the ordinary fallback.
         if (matching && result)
-            checked_controls = {result->state.rip, candidate.flags, candidate.mxcsr};
+            checked_controls = {result->state.rip, candidate.flags, candidate.mxcsr, result->state.fs};
 #endif
 #ifdef PS5_ARM_SERVICE_PROBE
         if (observed && result && budget && unspent() == budget - 1 && o.same_return(*result))
@@ -2972,6 +3006,25 @@ bool arm_native_active(const Engine& engine) {
     return false;
 }
 
+bool arm_session_active(const Engine& engine) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->arm_session_active();
+#else
+    (void)engine;
+#endif
+    return false;
+}
+
+bool prepare_arm_session(Engine& engine, Clock::time_point limit) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->prepare_arm_session(limit);
+#else
+    (void)engine;
+    (void)limit;
+#endif
+    return false;
+}
+
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
@@ -3017,6 +3070,9 @@ arm_native::WorkerShadowStats arm_native::worker_shadow_stats(Engine& engine) {
 #endif
 arm_native::Stats arm_native::thread_stats(Engine& engine) {
     return dynamic_cast<FexEngine&>(engine).thread_stats();
+}
+std::thread::id arm_native::host_id(const Engine& engine, unsigned thread) {
+    return dynamic_cast<const FexEngine&>(engine).host_id(thread);
 }
 #endif
 

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from bisect import bisect_right
+from itertools import chain
 from pathlib import Path
 
 from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
@@ -224,7 +225,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=False, stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False):
+         flag_flow=False, frame_offsets=False, bridges=()):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     if dispatch_stats:
@@ -304,7 +305,10 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=Fal
     addresses = ', '.join(map(literal, pages))
     yield f'static constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
     yield '#endif'
-    for pc, seq in blocks.items():
+    # Compile bridges with the ordinary guard, precise refusal and charge.
+    # Keep them out of every original table, shortcut and direct edge. Only
+    # separately validated native owners may resolve a miss to a bridge.
+    for pc, seq in chain(blocks.items(), bridges):
         last = seq[-1][0]
         end = last.address + last.size
         split = pc in split_blocks
@@ -399,6 +403,19 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=Fal
     for pc, target in entrypoints.items():
         yield f'  {{{literal(pc)}, {target}}},'
     yield '};'
+    if bridges:
+        yield '#define PS5_ARM_PAGE_BRIDGES 1'
+        for pc, seq in bridges:
+            data = b''.join(i.bytes for i, *_ in seq)
+            yield f'static constexpr uint8_t bridge_{pc}[] = {{' + ','.join(map(str, data)) + '};'
+        yield 'static constexpr Span bridge_spans[] = {'
+        for pc, _ in bridges:
+            yield f'  {{{literal(pc)}, bridge_{pc}}},'
+        yield '};'
+        yield 'static constexpr Entry bridge_entries[] = {'
+        for pc, _ in bridges:
+            yield f'  {{{literal(pc)}, b{pc}}},'
+        yield '};'
 
 
 def main():
@@ -418,6 +435,8 @@ def main():
                      help='append verified N0 shapes after the selected gameplay rows')
     cli.add_argument('--startup-text', nargs=2, metavar=('BASE', 'FILE'),
                      help='decode bounded conditional fallthroughs and direct call continuations from raw RX text')
+    cli.add_argument('--page-bridges', action='store_true',
+                     help='compile verified straight-line gaps across RX pages for admitted native owners')
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
@@ -447,6 +466,8 @@ def main():
         cli.error('--include-startup requires --profile and --warm-sites')
     if args.startup_text and not args.include_startup:
         cli.error('--startup-text requires --include-startup')
+    if args.page_bridges and not args.startup_text:
+        cli.error('--page-bridges requires --startup-text')
     if args.graph_lazy_flags and not args.graph_trace:
         cli.error('--graph-lazy-flags requires --graph-trace')
     if args.graph_flag_flow and not args.graph_trace:
@@ -497,10 +518,20 @@ def main():
         selected = sorted(rows, key=lambda r: -r['retired'])[:args.blocks] + startup
         blocks, spans, observed = inventory(selected, len(selected))
         observed.update(retained)
-    if text:
-        added = text.fallthroughs(blocks, lower)
-        if not added:
-            cli.error('no verified startup fallthroughs')
+    bridges, bridge_spans = (), []
+    if args.page_bridges:
+        gaps = text.page_bridges(blocks, lower)
+        if not gaps:
+            cli.error('no verified page bridges')
+        extra, bridge_spans, _ = inventory(gaps, len(gaps))
+        if len(extra) != len(gaps) or any(len(extra.get(r['pc'], ())) != r['insns'] for r in gaps):
+            raise ValueError('invalid page bridges')
+        bridges = sorted(extra.items())
+        print('page bridges', len(bridges))
+    added = text.fallthroughs(blocks, lower) if text else []
+    if text and not added and not bridges:
+        cli.error('no verified startup fallthroughs')
+    if added:
         print('static fallthrough instructions', len(added))
         # New isolated spans cannot move any existing block cut. Give every
         # instruction its own observed entry for cold resumes and short budgets.
@@ -509,9 +540,11 @@ def main():
             raise ValueError('overlapping startup entry')
         blocks.update(extra)
         spans = sorted(spans + ranges)
-        if any(a + len(data) > b for (a, data), (b, _) in zip(spans, spans[1:])):
-            raise ValueError('overlapping startup span')
         observed.update(starts)
+    if text:
+        checked = sorted(spans + bridge_spans) if bridges else spans
+        if any(a + len(data) > b for (a, data), (b, _) in zip(checked, checked[1:])):
+            raise ValueError('overlapping startup span')
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
@@ -543,7 +576,8 @@ def main():
                          dispatch_stats=args.dispatch_stats,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
-                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):
+                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
+                         bridges=bridges):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

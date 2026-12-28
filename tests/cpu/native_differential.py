@@ -108,6 +108,8 @@ def packed_lane_forms():
 
 
 def forms():
+    # Also execute these exact register-only forms at RX page boundaries.
+    yield from ('c5fa2cc1', 'ffc8', '01d0')
     # VEX2/VEX3, destination alias, register and unaligned memory sources.
     for op in ('58', '5c', '59', '5e', '51'):
         for prefix in ('c5f2', 'c5fa', 'c4e172'):

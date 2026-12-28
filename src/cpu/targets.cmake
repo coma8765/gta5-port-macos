@@ -527,6 +527,24 @@ if(PS5_FEXCORE)
             target_link_libraries(native_differential_test PRIVATE ps5_cpu)
             ps5_sign_cpu(native_differential_test)
             add_test(NAME cpu.native_differential COMMAND native_differential_test)
+            # Substitute only the fixture's compiled program. Exercise the
+            # real checked adapter and engine from the production CPU archive.
+            set(owner_header "${CMAKE_CURRENT_BINARY_DIR}/native_owner.hpp")
+            set(owner_image "${CMAKE_CURRENT_BINARY_DIR}/native_owner.inc")
+            add_custom_command(OUTPUT "${owner_header}" "${owner_image}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
+                        --generate "${owner_header}" "${owner_image}"
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py
+                    tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_owner.py VERBATIM)
+            add_executable(native_owner_test tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
+                "${owner_header}" "${owner_image}")
+            target_compile_definitions(native_owner_test PRIVATE PS5_ARM_NATIVE_HEADER="${owner_header}")
+            target_include_directories(native_owner_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+            target_link_libraries(native_owner_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(native_owner_test)
+            add_test(NAME cpu.native_owner COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:native_owner_test>")
+            set_tests_properties(cpu.native_owner PROPERTIES TIMEOUT 30)
             add_executable(arm_warm_test tests/cpu/arm_warm.cpp)
             target_link_libraries(arm_warm_test PRIVATE ps5_cpu)
             ps5_sign_cpu(arm_warm_test)

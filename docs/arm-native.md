@@ -58,6 +58,32 @@ The extra instruction counts toward both the 16-instruction sequence limit and t
 
 The runtime checks immutable text as usual. Fallback handles the end of the new sequence and any declined instruction. Check charge counts and the live replay separately. A candidate entry in the header does not guarantee a successful execution.
 
+### Compile an instruction that crosses two executable pages
+
+Add `--page-bridges` to the `--startup-text` invocation for the native runtime
+experiment. An N0 publication can count a final instruction while omitting
+its bytes when it crosses a 4 KiB page boundary. The compiler requires
+a fully decoded prefix exactly one instruction short, an existing compiled
+fallthrough, and a complete, count-matched publication at the next compiled
+block. It decodes one supported straight-line instruction from the separate
+image. Any overlapping publication, even an empty record, excludes the gap.
+Generation requires at least one qualifying gap.
+
+If the gameplay selection omitted the entire prefix, the compiler can add
+it to the same entry after an existing compiled fallthrough. The preceding
+publication must be complete and count-matched. The prefix must be isolated
+from other publications and decode fully to supported straight-line code.
+Including the page crossing must reproduce the declared count. Each entry
+is limited to 64 instructions and the table to 1,024 instructions in total.
+
+The compiler emits a separate table and keeps the original entries, direct
+edges, warm hints and validation spans intact. With
+`PS5_EXPERIMENT_ARM_RUNTIME=1`, admission also checks the full bytes across
+both immutable pages. Only the admitted dispatcher uses this table on a
+lookup miss. Each instruction uses its ordinary guards and costs one charge
+on retirement. Continuing across the gap within a productive ARM entry
+does not add another entry. Refused operations retain checked recovery.
+
 ### Train the CPU compiler on a private replay
 
 Choose a training interval before the scored frames. Set `AFTER` and `END` to positive decimal frame numbers with `AFTER < END`. The training build resets LLVM counters after `AFTER` and dumps them after `END`. Keep the program header, build options and replay inputs identical between training and evaluation. Use two new build directories and an absolute private output path.

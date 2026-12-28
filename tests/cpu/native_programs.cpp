@@ -16,6 +16,7 @@ struct Session {
     arm_native::Dispatcher dispatcher;
     uint8_t* code;
     uint8_t* extra = memory.map(other, 4096, 5);
+    uint8_t* tail = memory.map(other + 4096, 4096, 5); // A separate allocation.
 
     explicit Session(unsigned permissions = 5)
         : code(memory.map(shared - 4095, 8192, permissions) + 4095) {}
@@ -25,6 +26,13 @@ struct Session {
         code[1] = value;
         extra[0] = third ? 0xb8 : 0;
         extra[1] = 33;
+        extra[4094] = 0x90;
+        extra[4095] = 0xc5;
+        tail[0] = 0xfa;
+        tail[1] = 0x2c;
+        tail[2] = 0xc1;
+        tail[3] = 0xff;
+        tail[4] = 0xc8;
         memory.bump_text_epoch();
     }
 
@@ -56,6 +64,56 @@ struct Session {
         check(!dispatcher.lookup(shared) && !dispatcher.lookup(other), "fallback retained entry");
         check(dispatcher.warm_sites().empty(), "fallback retained warm hints");
     }
+
+    void page_bridge() {
+        using namespace arm_native;
+        constexpr auto gap = other + 4095, end = gap + 6;
+        check(!dispatcher.lookup(gap) && dispatcher.admit(memory), "bridge admission");
+        uint64_t regs[16]{77};
+        uint32_t low[64]{}, high[64]{};
+        low[4] = 0x3fe00000; // 1.75f in XMM1.
+        high[4] = 123;
+        uint8_t cancel{};
+        uint16_t dirty{};
+        uint64_t pc = gap - 1;
+        uint32_t flags = 3, mxcsr = 0x1f80;
+        check(dispatcher.execute(dispatcher.lookup(pc), memory, regs, low, high, mxcsr,
+                                 dirty, flags, pc, 3, end, 0, cancel) == 1 && pc == gap,
+              "ordinary dispatch used a bridge");
+        unsigned calls{};
+        Bank bank{regs, low, high, gap - 1, 3, 999, flags, mxcsr, true, 2};
+        auto execute = [&] {
+            return dispatcher.run(bank, memory, end, 0, cancel, false, false, &calls,
+                                  [](void* opaque, Bank&) {
+                                      ++*static_cast<unsigned*>(opaque);
+                                      return false;
+                                  });
+        };
+        const auto entries = dispatcher.entries;
+        check(execute() == arm_native::Exit::stop && bank.pc == end && !bank.left && !calls &&
+              dispatcher.entries == entries + 1 && regs[0] == 0 && bank.flags == 0x47 &&
+              bank.dirty == 2 && bank.mxcsr == mxcsr && bank.tls == 999 &&
+              low[4] == 0x3fe00000 && high[4] == 123, "bridged state or accounting");
+        regs[0] = 77;
+        bank.pc = gap;
+        bank.left = 1;
+        bank.fp_enabled = false;
+        check(execute() == arm_native::Exit::unsupported && bank.pc == gap && bank.left == 1 &&
+              calls == 1 && regs[0] == 77 && bank.dirty == 2, "declined bridge made progress");
+        bank.fp_enabled = true;
+        check(execute() == arm_native::Exit::yield && bank.pc == gap + 4 && !bank.left &&
+              calls == 1 && regs[0] == 1, "bridge exceeded budget");
+        for (auto* byte : {extra + 4095, tail + 2}) {
+            *byte ^= 1;
+            memory.bump_text_epoch();
+            check(execute() == arm_native::Exit::invalidated && dispatcher.validate_generation(memory) &&
+                  !dispatcher.admit(memory) && execute() == arm_native::Exit::invalidated,
+                  "stale bridge on changed text");
+            *byte ^= 1;
+            memory.bump_text_epoch();
+            check(dispatcher.admit(memory), "restored bridge rejected");
+        }
+    }
 };
 }
 
@@ -84,6 +142,7 @@ int main() {
     first.run(a, shared, 0);
     first.load(44, true);
     first.select(other, 33, true);
+    first.page_bridge();
     first.load(11);
     first.select(shared, 11, true);
     Session fresh;
