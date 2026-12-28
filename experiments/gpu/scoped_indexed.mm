@@ -79,6 +79,29 @@ void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw
     }
 }
 
+// An unknown destination is unobservable only with exact source alpha
+// one under the verified source-over equations. Reject mask shaders and
+// near-opaque values even when UNORM rounding would produce alpha 255.
+void require_opaque_source(const ScopedIndexedDraw& draw) {
+    // These two shaders use indexed_source_over, full RGBA writes and
+    // one immutable 1x1 texel. The others can compute per-pixel coverage.
+    require((draw.variant == IndexedVariant::modulation || draw.variant == IndexedVariant::interpolated) &&
+            draw.rgba[3] == 255, "nonopaque_indexed_first_draw");
+    if (draw.variant == IndexedVariant::modulation) {
+        float adjustment;
+        std::memcpy(&adjustment, draw.controls.data() + 8, sizeof(adjustment));
+        require(adjustment == 0, "nonopaque_indexed_first_draw");
+    }
+    if (!draw.clip_space)
+        for (auto index : draw.indices)
+            require(draw.vertices[size_t(index)*40 + 35] == 255, "nonopaque_indexed_first_draw");
+}
+
+void require_full_coverage(std::span<const uint8_t> pixels) {
+    for (size_t a = 3; a < pixels.size(); a += 4)
+        require(pixels[a] == 255, "incomplete_indexed_coverage");
+}
+
 // Source-over modulation with a 2D affine transform and optional contrast
 // and transfer. Preserve the checked profile's binary32 rounding at each step.
 constexpr char source[] = R"msl(
@@ -220,8 +243,8 @@ struct Pipeline : metal::ColorQueue {
             require(result != nil, "indexed_pipeline_unavailable");
             return result;
         };
-        state = pipeline(@"transform_vertex", @"modulate", 0x65010504);
-        clipState = pipeline(@"clip_vertex", @"modulate", 0x65010504);
+        state = pipeline(@"transform_vertex", @"modulate", indexed_source_over);
+        clipState = pipeline(@"clip_vertex", @"modulate", indexed_source_over);
         maskState = pipeline(@"transform_vertex", @"coverage_mask", 0x61070504);
         clipMaskState = pipeline(@"clip_vertex", @"coverage_mask", 0x61070504);
         auto sampler = [MTLSamplerDescriptor new];
@@ -269,13 +292,19 @@ struct Pipeline : metal::ColorQueue {
 
 std::unique_ptr<metal::OrderedRuns> prepare_indexed_runs(uint32_t width, uint32_t height,
                                                         std::span<const ScopedIndexedDraw> draws,
-                                                        metal::InitialColor8 initial) {
+                                                        metal::InitialColor8 initial, bool require_overwrite) {
     validate(width, height, draws);
+    if (require_overwrite) {
+        // Clear alpha is a coverage sentinel, never a guest clear value.
+        require(!initial, "invalid_indexed_overwrite");
+        require_opaque_source(draws.front());
+    }
     @autoreleasepool {
         @try {
             static const Pipeline pipeline;
             return metal::prepare_color_runs(pipeline.queue, MTLPixelFormatBGRA8Unorm,
-                width, height, draws, std::cref(pipeline), initial);
+                width, height, draws, std::cref(pipeline), initial,
+                require_overwrite ? require_full_coverage : nullptr);
         } @catch (NSException*) {
             throw std::runtime_error("indexed_metal_exception");
         }

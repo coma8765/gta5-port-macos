@@ -101,18 +101,21 @@ public:
 
 // A single attachment can span multiple synchronous runs separated by
 // compute or synchronization. Never resume a failed or retired submission.
+using FirstColorCheck = void (*)(std::span<const uint8_t>);
+
 class OrderedColorLayers {
     id<MTLCommandQueue> queue;
     id<MTLTexture> target;
     ColorStreams streams;
     MTLLoadAction initial;
+    FirstColorCheck check_first;
     enum { empty, ready, closed } state = empty;
 
 public:
     OrderedColorLayers(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned width, unsigned height,
-                       InitialColor8 image)
+                       InitialColor8 image, FirstColorCheck check = nullptr)
         : queue(q), target(color_texture(q.device, format, width, height, MTLTextureUsageRenderTarget)),
-          initial(image ? MTLLoadActionLoad : MTLLoadActionClear) {
+          initial(image ? MTLLoadActionLoad : MTLLoadActionClear), check_first(check) {
         if (!target) throw std::runtime_error("batch_texture");
         if (image && (image->size() != size_t(width) * height * 4 ||
                       !upload_color8(target, 0, *image, size_t(width) * 4)))
@@ -140,6 +143,9 @@ public:
         };
         if (first) {
             submit(draws.first(1), initial);
+            // Validate the completed first draw before another draw can
+            // obscure holes. A failure leaves the layers permanently closed.
+            if (check_first) check_first(read_color8(target));
             draws = draws.subspan(1);
         }
         while (!draws.empty()) {
@@ -161,15 +167,16 @@ public:
 // supply only validated bindings, an encoder and the initial attachment state.
 template<class Draw, class Encode>
 std::unique_ptr<OrderedRuns> prepare_color_runs(id<MTLCommandQueue> queue, MTLPixelFormat format,
-        unsigned width, unsigned height, std::span<const Draw> draws, Encode encode, InitialColor8 image) {
+        unsigned width, unsigned height, std::span<const Draw> draws, Encode encode, InitialColor8 image,
+        FirstColorCheck check = nullptr) {
     struct Runs final : OrderedRuns {
         OrderedColorLayers layers;
         std::span<const Draw> remaining;
         Encode encode;
 
         Runs(id<MTLCommandQueue> q, MTLPixelFormat format, unsigned w, unsigned h,
-             std::span<const Draw> draws, Encode encode, InitialColor8 image)
-            : OrderedRuns(OrderedRuns::Route::shared), layers(q, format, w, h, image),
+             std::span<const Draw> draws, Encode encode, InitialColor8 image, FirstColorCheck check)
+            : OrderedRuns(OrderedRuns::Route::shared), layers(q, format, w, h, image, check),
               remaining(draws), encode(encode) {}
 
         void append(size_t count) override {
@@ -195,6 +202,6 @@ std::unique_ptr<OrderedRuns> prepare_color_runs(id<MTLCommandQueue> queue, MTLPi
             }
         }
     };
-    return std::make_unique<Runs>(queue, format, width, height, draws, encode, image);
+    return std::make_unique<Runs>(queue, format, width, height, draws, encode, image, check);
 }
 }

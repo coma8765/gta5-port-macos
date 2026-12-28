@@ -16,7 +16,7 @@ inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface s
     if (surface != gpu::rgba_tiles(surface.address, surface.width, surface.height) ||
         original.size() != surface.size)
         throw std::runtime_error("invalid_indexed_display_surface");
-    const auto load = journal.stage_color_mask(mask, mask_size);
+    const auto load = journal.stage_color_mask(mask, mask_size, surface.address);
     std::vector<uint8_t> rows;
     gpu::metal::InitialColor8 initial;
     if (load == ScopedWriteSet::ColorLoad::preserve) {
@@ -24,7 +24,8 @@ inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface s
         gpu::realtime_detail::unpack_attachment(surface, original, rows);
         initial = rows;
     }
-    return gpu::prepare_indexed_runs(surface.width, surface.height, inputs, initial);
+    return gpu::prepare_indexed_runs(surface.width, surface.height, inputs, initial,
+                                     load == ScopedWriteSet::ColorLoad::require_overwrite);
 }
 
 // All passes share one journal. Take the original display image once, before

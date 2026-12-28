@@ -1,5 +1,5 @@
 #pragma once
-#include "../gpu/scoped_mip.hpp"
+#include "../gpu/scoped_indexed.hpp"
 #include "../gpu/shader_preparation.hpp"
 #include "scoped_scissors.hpp"
 #include "scoped_feedback_layout.hpp"
@@ -258,7 +258,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             // The blend state selects the supported binding layout. Shader
             // preparation verifies the matching variant before submission.
             const bool coverage = c(0x1e0) == 0x61070504;
-            require((coverage || c(0x1e0) == 0x65010504) && c(0x8e) == 15 && c(0x8f) == 15 && c(0x1c5) == 4 &&
+            require((coverage || c(0x1e0) == gpu::indexed_source_over) && c(0x8e) == 15 && c(0x8f) == 15 && c(0x1c5) == 4 &&
                     !c(0x200) && !c(0x201) && c(0x203) == 0x10 && c(0x204) == 0x1080000 &&
                     c(0x205) == 0x240 && c(0x292) == 2);
             require(c(0x191) == 0 && c(0x192) == 3 && c(0x1b6) == 2 &&

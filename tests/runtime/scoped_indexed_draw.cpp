@@ -519,6 +519,8 @@ int main() try {
     reject([](Fixture& x) { x.change(cx,0x31f,matrix>>8); });
     reject([](Fixture& x) { x.change(cx,0x31c,0x8028); });
     reject([](Fixture& x) { x.change(cx,0x200,1); });
+    reject([](Fixture& x) { x.change(cx,0x1e0,0x65010104); }); // additive RGB
+    reject([](Fixture& x) { x.change(cx,0x1e0,0x61010504); }); // additive alpha
     reject([](Fixture& x) { x.change(cx,0x8e,7); }); // no alpha write
     reject([](Fixture& x) { x.change(cx,0x8f,7); }); // no alpha export
     reject([](Fixture& x) { x.change(cx,0x323,1); }); // unsupported clear color

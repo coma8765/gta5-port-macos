@@ -105,6 +105,9 @@ void exercise(id<MTLDevice> device, bool stale) {
             order += 'C';
         }
     };
+    // No known CMASK interpretation. The ordered producer supplies the
+    // opaque sample before the first draw, so the prior color is unobservable.
+    engine->write(base+4096,std::array<uint8_t,1>{0xa7});
     const auto surface = gpu::rgba_tiles(display,2,1);
     IndexedDispatchAudit audit;
     const auto linear = stage_ordered_color(plan,journal,surface,[&] {
@@ -134,6 +137,9 @@ void exercise(id<MTLDevice> device, bool stale) {
     } catch (const std::runtime_error& e) {
         if (!stale || std::string_view(e.what()) != "stale_scoped_write_target") throw;
         hidden();
+        std::array<uint8_t,1> mask{};
+        engine->read(base+4096,mask);
+        check(mask.front() == 0xa7);
         check(order == "DCDL" && !completions.reserve({},1).wait_ticket);
         return;
     }
@@ -142,6 +148,9 @@ void exercise(id<MTLDevice> device, bool stale) {
     std::vector<uint8_t> actual(8);
     engine->read(display,actual);
     check(actual == expected);
+    std::vector<uint8_t> mask(4096);
+    engine->read(base+4096,mask);
+    check(std::ranges::all_of(mask, [](auto b) { return b == 0xff; }));
     engine->read(label,actual);
     check(std::ranges::equal(actual,bytes(uint64_t{77})));
 
@@ -153,6 +162,30 @@ void exercise(id<MTLDevice> device, bool stale) {
     const auto touched = gpu::guest_surface_offset(partial,6,2);
     const std::array<uint8_t,4> prior{99,42,27,63};
     const ScopedIndexedPlan next{.handle=1,.draws={24}};
+    // A second full draw cannot establish coverage for the first. Even
+    // a uniform unknown byte cannot be interpreted as clear or preserve.
+    {
+        const std::vector<uint8_t> unknown(4096,0x31);
+        engine->write(base+4096,unknown);
+        ScopedWriteSet rejected(*engine,mappings,capture,base+512);
+        const std::array reversed{draws.back(),draws.front()};
+        const ScopedIndexedPlan pair{.handle=1,.draws={24,30}};
+        try {
+            (void)stage_ordered_color(pair,rejected,partial,[] { return uint64_t{}; },
+                [](size_t) { check(false); }, [&](auto original) {
+                    return prepare_indexed_display(rejected,partial,original,base+4096,4096,reversed);
+                }, &audit);
+            check(false);
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "incomplete_indexed_coverage");
+        }
+        try { rejected.commit(); check(false); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "incomplete_scoped_attachment");
+        }
+        engine->read(base+4096,mask);
+        check(mask == unknown);
+    }
     for (int mode : {0,1,2}) {
         const bool load = mode != 0;
         const bool changed = mode == 2;

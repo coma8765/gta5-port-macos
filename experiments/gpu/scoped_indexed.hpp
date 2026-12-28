@@ -11,6 +11,10 @@
 #include <vector>
 
 namespace ps5::gpu {
+// CB_BLEND0_CONTROL: RGB = src * src.a + dst * (1-src.a),
+// A = src.a + dst.a * (1-src.a). Both destination terms vanish at A=1.
+inline constexpr uint32_t indexed_source_over = 0x65010504;
+
 // Borrowed, immutable inputs to the verified indexed shader profile. Indices
 // are relative to the first supplied 40-byte vertex, not the guest V# base.
 struct ScopedIndexedDraw {
@@ -59,5 +63,5 @@ inline bool indexed_rgb_varies(std::span<const uint8_t> pixels) {
 // Construct after any ordered feedback has updated borrowed samples.
 std::unique_ptr<metal::OrderedRuns> prepare_indexed_runs(uint32_t width, uint32_t height,
                                                         std::span<const ScopedIndexedDraw> draws,
-                                                        metal::InitialColor8 initial);
+                                                        metal::InitialColor8 initial, bool require_overwrite = false);
 }

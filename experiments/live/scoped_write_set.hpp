@@ -311,8 +311,8 @@ public:
     // The single-sample display is written back fully expanded. Resolve
     // its initial CMASK from the most recent exact store (e.g. a compute
     // clear) or the same rollback snapshot commit will revalidate.
-    enum class ColorLoad { preserve, clear_zero };
-    ColorLoad stage_color_mask(uint64_t address, size_t n) {
+    enum class ColorLoad { preserve, clear_zero, require_overwrite };
+    [[nodiscard]] ColorLoad stage_color_mask(uint64_t address, size_t n, uint64_t display) {
         begin();
         if (!n || n > (2u << 20) || n % 4096 || address % 4096)
             throw std::runtime_error("invalid_scoped_color_mask");
@@ -324,11 +324,30 @@ public:
         // append has already rejected partial overlaps. Reserve the range
         // against later stores until the display and its mask retire together.
         immutable.push_back({address, n});
-        if (!std::ranges::all_of(mask, [&](uint8_t b) { return b == mask.front(); }) ||
-            (mask.front() != 0 && mask.front() != 0xff))
-            throw std::runtime_error("unsupported_scoped_color_mask");
+        ColorLoad load = ColorLoad::require_overwrite;
+        if (std::ranges::all_of(mask, [&](uint8_t b) { return b == mask.front(); })) {
+            if (mask.front() == 0) load = ColorLoad::clear_zero;
+            if (mask.front() == 0xff) load = ColorLoad::preserve;
+        }
+        // An unresolved mask cannot independently authorize a store. The
+        // pending display capture blocks commit until its renderer succeeds.
+        if (load == ColorLoad::require_overwrite) {
+            const auto capture = captured.find(display);
+            if (capture == captured.end()) throw std::runtime_error("unsupported_scoped_color_mask");
+            const auto size = capture->second.bytes;
+            // Prove isolation before rendering. The eventual dense stage
+            // repeats these checks against any intervening operations.
+            if (overlaps(display, size, commands.address, command_bytes()))
+                throw std::runtime_error("scoped_write_command_alias");
+            for (const auto& r : immutable)
+                if (overlaps(display, size, r.address, r.bytes))
+                    throw std::runtime_error("scoped_write_input_alias");
+            for (const auto& w : prior)
+                if (overlaps(display, size, w.address, w.size))
+                    throw std::runtime_error("partial_scoped_write_overlap");
+        }
         closed = false;
-        return mask.front() ? ColorLoad::preserve : ColorLoad::clear_zero;
+        return load;
     }
     // Preserve the untouched bytes of each structured record. Reuse the
     // large-store budget and exclusive overlap rules for whole tile ranges.
