@@ -98,7 +98,7 @@ if(TARGET ps5_cpu)
     elseif(PS5_SOURCE_SMEM_COLLECTOR)
         target_compile_definitions(ps5_runtime PRIVATE PS5_SOURCE_SMEM_COLLECTOR)
         target_sources(ps5_runtime PRIVATE src/runtime/smem_source.cpp
-            src/runtime/smem_ranges.cpp)
+            src/runtime/smem_ranges.cpp src/runtime/smem_overlap.cpp)
     elseif(PS5_PRIVATE_SMEM_COLLECTOR)
         foreach(artifact smem_live_wrapper.hpp build-review/libsmem_live_wrapper.a build-review/libsmem_live_collector.a)
             if(NOT EXISTS "${PS5_PRIVATE_SMEM_COLLECTOR}/${artifact}")

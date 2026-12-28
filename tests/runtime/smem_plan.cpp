@@ -214,6 +214,66 @@ void multiple_draws() {
     reject([&] { reduced(c, true); }, "missing_fragment_end");
 }
 
+void direct_candidates(Word loads) {
+    constexpr Address entry = 0x500000000;
+    auto capture = mixed_sequence::fixture(false, 1);
+    std::vector<Word> shader;
+    for (Word i = loads; i; --i)
+        shader.insert(shader.end(), {0xf4080800, null_offset | (i - 1) * 16, 0xbf8cc07f});
+    shader.push_back(endpgm);
+    mixed_sequence::program(capture, entry, shader);
+    auto& words = capture.commands.words;
+    words.resize(8); // reset and flip
+    words.insert(words.end(), {0xc0067600, 8, Word(entry >> 8), Word(entry >> 40), 0, 4, 0x90000, 0,
+                               0xc0012d00, 6, 2, 0xc0017600, 0xc, 0x80000, 0xc0012d00, 6, 2});
+    const auto frame = CommandReducer{}.reduce_frame({words, {}}, capture.commands.address, FramePolicy::generic);
+    struct Candidates final : DirectCandidates {
+        std::array<DirectPlan, 2> plans;
+        std::size_t calls{};
+        const DirectPlan* find(std::size_t offset, const Resource& code, uint64_t pc,
+                               std::span<const Word> users, std::size_t work, std::size_t reads) override {
+            check(calls < 2 && offset == 16 + 6 * calls && code.address == entry && pc == entry &&
+                  users.size() == 2 && users[0] == 0x90000 - calls * 0x10000 && !users[1],
+                  "candidate order or bindings changed");
+            check(work == (1u << 20) - calls * plans[0].work && reads == 4096 - calls * plans[0].reads.size(),
+                  "candidate escaped frame budgets");
+            return &plans[calls++]; // Offer even an over-budget result to exercise the fallback.
+        }
+    } candidates;
+    DirectInput input{mixed_sequence::resource(capture, entry), entry, {0x90000, 0}, 2};
+    candidates.plans[0] = plan_direct(input);
+    input.users[0] = 0x80000;
+    candidates.plans[1] = plan_direct(input);
+    check(candidates.plans[0].work == 2 * loads + 1, "direct walk work");
+    ProgramCopies copies;
+    auto run = [&](bool direct) { return plan_borrowed(capture, frame, direct, copies, true, &candidates); };
+    if (loads == 2) {
+        const auto expected = roots(capture, frame);
+        check(expected == Plan{{0x90010,16,0x90000}, {0x90000,16,0x90000},
+                               {0x80010,16,0x80000}, {0x80000,16,0x80000}}, "root order fixture");
+        check(run(true) == expected && run(false) == plan(capture, frame), "candidate changed ordered reads");
+    } else {
+        auto failing_pc = [&](auto operation) {
+            try { (void)operation(); }
+            catch (const Error& e) {
+                if (std::string_view(e.reason) != "planner_budget") throw;
+                return e.offset;
+            }
+            throw std::runtime_error("candidate exceeded frame read limit");
+        };
+        check(failing_pc([&] { return roots(capture, frame); }) == failing_pc([&] { return run(true); }),
+              "candidate changed first over-budget PC");
+    }
+    check(candidates.calls == 2, "missing candidate or consulted on dependent pass");
+    ++input.entry;
+    reject([&] { plan_direct(input); }, "unaligned_code");
+    input.entry = entry - 4;
+    reject([&] { plan_direct(input); }, "fragment_entry_outside_code");
+    input.entry = entry;
+    input.count = 33;
+    reject([&] { plan_direct(input); }, "stage_user_count_overflow");
+}
+
 void dependent_loads() {
     auto capture = mixed_sequence::fixture(false, 1, false, true);
     // Replace the s[16:17] input with a raw pointer to a descriptor table.
@@ -284,6 +344,8 @@ int main() try {
     assembled_shaders();
     draw();
     multiple_draws();
+    direct_candidates(2);
+    direct_candidates(2049);
     dependent_loads();
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';

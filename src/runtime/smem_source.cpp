@@ -1,5 +1,5 @@
 #include "cpu/arm_capture_refresh.hpp"
-#include "runtime/smem_plan.hpp"
+#include "runtime/smem_overlap.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #ifdef PS5_ARM_CAPTURE_COSTS
 #include "runtime/arm_capture_costs.hpp"
@@ -12,7 +12,7 @@ namespace ps5::runtime::smem {
 
 Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
                    const gpu::SubmissionCapture& capture, const DynamicAgcState& state,
-                   const DynamicVertexAuthority& authority, std::size_t prefix) {
+                   const DynamicVertexAuthority& authority, std::size_t prefix, DrawPlanner* planner) {
 #ifdef PS5_ARM_CAPTURE_COSTS
     const auto* costs = cpu::arm_native_service_timing(engine)
         ? std::getenv("PS5_EXPERIMENT_ARM_CAPTURE_COSTS") : nullptr;
@@ -63,7 +63,10 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::registration);
 #endif
-    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse) : roots(registered, frame);
+    if (planner) planner->validate(state, registered, frame);
+    const auto direct_reads = borrow || planner
+        ? plan_borrowed(registered, frame, true, copies, reuse, planner)
+        : roots(registered, frame);
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::roots);
 #endif
@@ -117,6 +120,7 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     if (borrow && cpu::arm_native_service_timing(engine))
         std::fprintf(stderr, "ARM_CAPTURE frame=%u program_copies_avoided=%zu bytes_avoided=%zu\n",
                      unsigned(capture.sequence), copies.avoided, copies.bytes);
+    if (planner) planner->accepted();
     return {std::move(staged), ranges.size()};
 }
 }

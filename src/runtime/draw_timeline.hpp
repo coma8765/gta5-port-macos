@@ -12,6 +12,11 @@
 
 namespace ps5::runtime {
 
+struct PlanningStats {
+    size_t prefixes{}, mutations{}, consumed{}, rejected{}, canceled{}, dropped{}, full{}, late{};
+    uint64_t snapshot_ns{}, worker_ns{}, queue_ns{}, overlap_ns{}, overlapping{};
+};
+
 // Packet agreement measures coverage only. Resources can still change after a draw.
 class DrawTimeline {
     struct Entry {
@@ -19,13 +24,33 @@ class DrawTimeline {
         uint32_t count;
     };
     std::vector<Entry> entries;
+    struct Interval { uint64_t start, end; };
+    std::vector<Interval> execution;
     std::string line;
     uint64_t generation{}, dcb{}, bottom{}, top{}, cursor{};
     uint64_t activation{}, handoff{};
     bool invalid{}, truncated{};
 
 public:
+    PlanningStats planning;
     static constexpr size_t limit = 4096;
+    void ran(std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end) {
+        if (entries.empty() || handoff || execution.size() == gpu::max_submission_words) return;
+        auto ns = [](auto t) -> uint64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+        };
+        execution.push_back({ns(start), ns(end)});
+    }
+    // Count only the intersection with observed guest engine calls. Queue
+    // delay, other services and the wait for the preceding frame earn no credit.
+    void overlap(uint64_t start, uint64_t end) {
+        if (!handoff || end > handoff || start >= end) return;
+        auto it = std::ranges::upper_bound(execution, start, {}, &Interval::end);
+        const auto before = planning.overlap_ns;
+        for (; it != execution.end() && it->start < end; ++it)
+            planning.overlap_ns += std::min(end, it->end) - std::max(start, it->start);
+        planning.overlapping += before != planning.overlap_ns;
+    }
     static bool requested(const char* value) { return value && std::string_view(value) == "1"; }
     static uint64_t now() {
         using namespace std::chrono;
@@ -33,10 +58,13 @@ public:
     }
     DrawTimeline() {
         entries.reserve(limit);
+        execution.reserve(gpu::max_submission_words);
         line.reserve(512 + 42 * limit);
     }
     void reset() {
         entries.clear();
+        execution.clear();
+        planning = {};
         activation = handoff = 0;
         invalid = truncated = false;
     }
@@ -67,9 +95,9 @@ public:
         }
         entries.push_back({packet, production, end, draw.draw_count});
     }
-    void submit() {
+    void submit(uint64_t cutoff = now()) {
         if (handoff) invalid = true;
-        handoff = now();
+        handoff = cutoff;
     }
 
     struct Coverage {
@@ -146,6 +174,25 @@ public:
         line += ",\"total_draws\":"; number(coverage.total);
         line += ",\"matched_draws\":"; number(coverage.matched);
         line += ",\"preexisting_draws\":"; number(coverage.preexisting);
+        auto field = [&](const char* name, uint64_t value) {
+            line += ",\""; line += name; line += "\":"; number(value);
+        };
+        const auto lead = [&](uint64_t start) { return start && start <= handoff ? handoff - start : 0; };
+        field("production_to_submit_ns", entries.empty() ? 0 : lead(entries.front().production));
+        field("eligible_ns", entries.empty() ? 0 : lead(entries.front().commit));
+        field("complete_prefixes", planning.prefixes);
+        field("mutations", planning.mutations);
+        field("snapshot_ns", planning.snapshot_ns);
+        field("worker_ns", planning.worker_ns);
+        field("queue_ns", planning.queue_ns);
+        field("overlap_ns", planning.overlap_ns);
+        field("overlapping", planning.overlapping);
+        field("consumed", planning.consumed);
+        field("rejected", planning.rejected);
+        field("canceled", planning.canceled);
+        field("dropped", planning.dropped);
+        field("full", planning.full);
+        field("late", planning.late);
         if (coverage.failure) {
             line += ",\"failure\":\"";
             line += coverage.failure;

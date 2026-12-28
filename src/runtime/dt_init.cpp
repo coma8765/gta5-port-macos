@@ -7,6 +7,9 @@
 #include "runtime/arm_service_shadow.hpp"
 #endif
 #include "runtime/session.hpp"
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+#include "runtime/smem_overlap.hpp"
+#endif
 #include "services/static_guard.hpp"
 #include "runtime/service_registry.hpp"
 #include "runtime/kernel_wait.hpp"
@@ -88,6 +91,14 @@
 #include <unordered_map>
 
 namespace ps5::runtime {
+void Session::reset_dynamic_draws() {
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+    if (draw_planner) draw_planner->reset();
+#endif
+    dynamic_agc_state.reset();
+    if (draw_timeline) draw_timeline->reset();
+}
+
 namespace {
 uint64_t stack_word(cpu::Engine& engine, uint64_t address) {
     return service_guard::stack_word(engine.memory(), address);
@@ -1063,6 +1074,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (ok) {
                 dynamic_agc_state.commit_draw(engine, dcb, draw_packet, draw_count);
                 if (draw_timeline) draw_timeline->commit(*dynamic_agc_state.last_draw(), production);
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+                if (draw_planner) draw_planner->commit(engine, shaders, dynamic_agc_state);
+#endif
             }
             return ok;
         }
@@ -1643,7 +1657,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return event;
                 }
                 const auto started = std::chrono::steady_clock::now();
-                if (draw_timeline) draw_timeline->submit();
+                const auto cutoff = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    started.time_since_epoch()).count();
+                if (draw_timeline) draw_timeline->submit(cutoff);
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+                if (draw_planner) draw_planner->submit(cutoff);
+#endif
                 submitted_counter = counter.read(services::GuestClock::steady_at(started));
                 profile.frame(returned_dcbs + 1);
 #ifdef PS5_ARM_SERVICE_PROBE
@@ -1693,8 +1712,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 copied_pad_history = false;
                 pending_save_lookup.reset();
                 ++platform_calls;
-                dynamic_agc_state.reset();
-                if (draw_timeline) draw_timeline->reset();
+                reset_dynamic_draws();
                 dynamic_agc_active = false;
                 dynamic_scratch.reset();
                 frame_site = main.frame_calls.begin();
@@ -1983,8 +2001,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     }, &call)) return event;
                     command_buffer = call.output;
                     command_base = event.exit.state.rax;
-                    dynamic_agc_state.reset();
-                    if (draw_timeline) draw_timeline->reset();
+                    reset_dynamic_draws();
                     dynamic_scratch.reset();
                     break;
                 case Service::set_flip:
@@ -5514,8 +5531,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             command_buffer = call.output;
             command_base = event.exit.state.rax;
             ++queue_generation;
-            dynamic_agc_state.reset();
-            if (draw_timeline) draw_timeline->reset();
+            reset_dynamic_draws();
             dynamic_agc_active = false;
             dynamic_scratch.reset();
             stream_surface = {};

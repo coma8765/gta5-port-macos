@@ -7,6 +7,7 @@
 #include <vector>
 
 namespace ps5::runtime::smem {
+class DrawPlanner;
 
 // A plan describes reads, never permission to read. Keep it within the
 // paused submission that supplied the registered programs and commands.
@@ -34,5 +35,6 @@ struct Collection {
 // at the end of dynamic provenance, before geometry or scalar enrichment.
 [[nodiscard]] Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
                                  const gpu::SubmissionCapture& capture, const DynamicAgcState& state,
-                                 const DynamicVertexAuthority& authority, std::size_t prefix);
+                                 const DynamicVertexAuthority& authority, std::size_t prefix,
+                                 DrawPlanner* planner = nullptr);
 }

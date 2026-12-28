@@ -301,8 +301,23 @@ Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const
     return out;
 }
 
+DirectPlan plan_direct(const DirectInput& input) {
+    if (input.count > input.users.size()) throw Error{"stage_user_count_overflow", 0};
+    const auto start = input.entry - input.code.address;
+    if (input.entry < input.code.address || start >= input.code.bytes.size())
+        throw Error{"fragment_entry_outside_code", 0};
+    if ((start | input.code.bytes.size()) % 4) throw Error{"unaligned_code", 0};
+    Budget budget;
+    DirectPlan result;
+    Planner<RegisteredWords>{{input.code}, std::span(input.users).first(input.count),
+                             budget, result.reads, true, true}.walk(start/4);
+    result.work = Budget{}.work - budget.work;
+    return result;
+}
+
 static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr) {
+                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr,
+                       DirectCandidates* candidates = nullptr) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
     std::vector<gpu::Snapshot> snapshots;
@@ -331,8 +346,19 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
         const auto words = resource.bytes.size() / 4;
         if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
         if (copies) {
-            Planner<RegisteredWords>{{resource}, std::span(users).first(count), budget, out,
-                                     true, direct_only, snapshots}.walk(start/4, scratch);
+            const auto values = std::span(users).first(count);
+            const auto* hit = direct_only && candidates
+                ? candidates->find(draw->offset, resource, program.binding.entry(), values,
+                                   budget.work, max_reads - out.size()) : nullptr;
+            if (hit && hit->work <= budget.work && hit->reads.size() <= max_reads - out.size()) {
+                budget.words -= words;
+                budget.work -= hit->work;
+                out.insert(out.end(), hit->reads.begin(), hit->reads.end());
+            } else {
+                // A walk crossing either limit must report the original failing PC.
+                Planner<RegisteredWords>{{resource}, values, budget, out,
+                                         true, direct_only, snapshots}.walk(start/4, scratch);
+            }
             ++copies->avoided;
             copies->bytes += resource.bytes.size();
         } else {
@@ -346,9 +372,10 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
 }
 
 Plan plan_borrowed(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                   bool direct_only, ProgramCopies& copies, bool reuse_scratch) {
+                   bool direct_only, ProgramCopies& copies, bool reuse_scratch,
+                   DirectCandidates* candidates) {
     Scratch scratch;
-    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr);
+    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr, candidates);
 }
 
 Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {

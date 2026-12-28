@@ -34,7 +34,7 @@ extern "C" int __llvm_profile_dump();
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
 #include "smem_live_wrapper.hpp"
 #elif defined(PS5_SOURCE_SMEM_COLLECTOR)
-#include "runtime/smem_contract.hpp"
+#include "runtime/smem_overlap.hpp"
 #endif
 
 namespace ps5::runtime {
@@ -193,7 +193,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
         DrawInputRecording* recording, bool after_suspend,
         std::optional<LinearTextureUpload> linear_upload, LiveCpuTiming* timing, bool optimize_capture,
-        DynamicFrameCache* frame_cache) {
+        DynamicFrameCache* frame_cache, [[maybe_unused]] smem::DrawPlanner* planner) {
     DynamicCaptureStatus status{};
     // Reduction owns immutable register values from the captured DCB and
     // indirect tables. Later stages validate disjoint additions to that
@@ -290,7 +290,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         try {
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
             auto collected = smem::collect(engine, direct_memory, capture, dynamic_agc_state,
-                                           authority, provenance_resources);
+                                           authority, provenance_resources, planner);
             status.frame_descriptor_ranges = collected.range_count;
 #else
             auto collected = paused_frame
@@ -422,7 +422,7 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
         return capture_dynamic_draw_resources(engine, direct_memory, shaders, capture,
                                               dynamic_agc_state, recording,
                                               capture.sequence > 1 && prior_suspend() == capture.sequence - 1,
-                                              linear_upload, timing, optimize_capture, &dynamic_frame_cache);
+                                              linear_upload, timing, optimize_capture, &dynamic_frame_cache, draw_planner);
     const bool registered = PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
     return {.verified = registered, .authority_reason = "missing_registered_resources"};
@@ -556,7 +556,12 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             if (agc) validate_agc_submission(engine, staged, descriptor);
             result.submission.emplace(std::move(staged));
             if (inputs) result.draw_inputs.emplace() = std::move(*inputs);
-            if (session.draw_timeline) session.report_draw_timeline(*result.submission, begin);
+            if (session.draw_timeline) {
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+                if (session.draw_planner) session.draw_planner->report(*session.draw_timeline);
+#endif
+                session.report_draw_timeline(*result.submission, begin);
+            }
             if (dynamic_status.attempted) {
                 CaptureTimer timer(timing, &LiveCpuTiming::metadata_us);
                 publish_dynamic_frame_metadata(
@@ -644,6 +649,19 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         std::optional<Clock::time_point> prior_completion;
         unsigned prior_ticks{};
         unsigned prior_fast_service_returns{};
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+        std::optional<smem::DrawPlanner> planner;
+        if (live_progression && limits.record_draw_inputs && limits.optimize_live_capture &&
+            DrawTimeline::requested(std::getenv("PS5_EXPERIMENT_ARM_RUNTIME")) &&
+            !DrawTimeline::requested(std::getenv("PS5_DISABLE_ARM_DRAW_PLANNING")) &&
+            cpu::arm_native_active(engine)) {
+            try {
+                session.draw_planner = &planner.emplace();
+            } catch (const std::system_error&) {
+                // Host thread unavailable. Keep ordinary synchronous capture.
+            } catch (const std::bad_alloc&) {}
+        }
+#endif
         if (live_progression) {
             if (limits.fast_live_service_ret) session.enable_fast_service_ret();
             if (limits.profile_live_cpu && !upper_only) session.measure_engine_time(engine_time);

@@ -27,6 +27,23 @@ int main() {
     check(!match().complete);
     trace.submit();
     check(match().complete && match().matched == 2 && match().total == 2);
+    // Late work, queue delay and time spent outside the guest engine are excluded.
+    using namespace std::chrono;
+    DrawTimeline timed;
+    timed.activate(*baseline);
+    timed.commit({1, 2, base, top, base+28, base+16, base+28, 6}, DrawTimeline::now());
+    const auto start = steady_clock::now();
+    const auto origin = duration_cast<nanoseconds>(start.time_since_epoch()).count();
+    timed.ran(start+10ns, start+20ns);
+    timed.ran(start+30ns, start+40ns);
+    timed.submit(origin+50);
+    timed.overlap(origin+15, origin+33);
+    timed.overlap(origin+36, origin+51);
+    check(timed.planning.overlap_ns == 8 && timed.planning.overlapping == 1);
+    timed.reset();
+    timed.submit(origin+50);
+    timed.overlap(origin, origin+50);
+    check(!timed.planning.overlap_ns && !timed.planning.overlapping);
     ps5::gpu::SubmissionCapture capture{};
     capture.sequence = 1;
     capture.commands = commands;

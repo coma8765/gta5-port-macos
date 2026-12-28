@@ -1,4 +1,6 @@
-#include "runtime/smem_contract.hpp"
+#include "runtime/smem_overlap.hpp"
+#include <semaphore>
+#include <thread>
 
 #include <array>
 #include <bit>
@@ -141,6 +143,93 @@ void draw_ranges() {
           "complete rooted proof changed covered bytes");
 }
 
+void speculative_ranges() {
+    using namespace std::chrono_literals;
+    Fixture f(true);
+    auto& engine = *f.engine;
+    constexpr uint64_t header = 0x300000, code = 0x400000, table = top - 256;
+    for (auto address : {header, code}) {
+        engine.map(address, page, 6);
+        engine.protect_data(address, page, 6);
+    }
+    f.put(header, std::array<uint32_t,2>{0x34333231, 0x18});
+    f.put(header+8, uint64_t{88});
+    f.put(header+32, uint64_t{120});
+    f.put(header+64, std::array<uint32_t,2>{368,400});
+    f.put(header+90, std::array<uint8_t,3>{1,0,2});
+    f.put(header+152, services::Shader::ProgramPair{8,0,9,0});
+    f.put(code, std::array<uint32_t,3>{0xf4080800, 0xfa000000, 0xbf810000});
+    services::Shader shaders;
+    shaders.create(engine.memory(), scratch+64, header, code,
+                   [&](auto addr, auto bytes) { return engine.gpu_readable(addr, bytes); });
+    f.state.reset();
+    f.put(base, std::array<uint32_t,6>{0xc004105c, 1, 0, 1, 0, 0});
+    f.put(dcb+16, base+24);
+    f.state.activate_capture(engine, dcb);
+    f.put(table, std::array<uint32_t,10>{8, code>>8, 9, 0, 11, 4, 12, uint32_t(input), 13, uint32_t(input>>32)});
+    f.state.indirect(engine, {.rdi=dcb, .rsi=top-128, .rdx=8}, indirect::cx);
+    f.state.indirect(engine, {.rdi=dcb, .rsi=table, .rdx=5}, indirect::sh);
+    auto draw = [&] {
+        auto packet = f.state.draw(engine, {.rdi=dcb, .rsi=6, .rdx=0x40000000});
+        f.state.commit_draw(engine, dcb, packet, 6);
+        f.authority = {dcb, f.state.generation(), base, top, packet+12, tail};
+    };
+    draw();
+    auto collect = [&](smem::DrawPlanner* planner) {
+        auto c = f.capture;
+        c.commands.words.resize((f.authority.up - base) / 4);
+        engine.read(base, {reinterpret_cast<uint8_t*>(c.commands.words.data()), f.authority.up - base});
+        check(capture_dynamic_submission(engine, f.direct, shaders, c, f.state, &f.authority), "provenance");
+        return smem::collect(engine, f.direct, c, f.state, f.authority, c.resources.size(), planner);
+    };
+    smem::DrawPlanner planner;
+    auto prepare = [&] {
+        planner.reset();
+        planner.commit(engine, shaders, f.state);
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!planner.ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        check(planner.ready(), "direct plan unavailable");
+        planner.submit();
+    };
+    for (bool change : {false, true}) {
+        prepare();
+        const auto current = input + (change ? 32 : 0);
+        f.put(table + 7*4, uint32_t(current)); // Same PM4 words, different indirect SGPR.
+        const auto sync = collect(nullptr), candidate = collect(&planner);
+        check(sync.capture == candidate.capture && candidate.range_count == 1 &&
+              candidate.capture.resources.back().address == current &&
+              planner.stats().consumed == !change && planner.stats().rejected == change &&
+              planner.stats().mutations == change, "stale direct range");
+    }
+    prepare();
+    f.put(table + 7*4, uint32_t(target));
+    for (auto* source : std::array<smem::DrawPlanner*,2>{nullptr, &planner}) {
+        try { (void)collect(source); throw std::runtime_error("accepted overlapping output"); }
+        catch (const gpu::Error& error) {
+            check(std::string_view(error.reason) == "smem_protected_overlap" && error.address == target,
+                  "changed output alias error");
+        }
+    }
+    f.put(table + 7*4, uint32_t(input));
+    static std::binary_semaphore entered(0), release(0);
+    smem::DrawPlanner blocked([](const smem::DirectInput& job) {
+        entered.release();
+        if (!release.try_acquire_for(2s)) throw std::runtime_error("worker timeout");
+        return smem::plan_direct(job);
+    });
+    blocked.commit(engine, shaders, f.state);
+    check(entered.try_acquire_for(2s), "worker never started");
+    for (size_t i = 0; i <= smem::DrawPlanner::capacity; ++i) {
+        draw();
+        blocked.commit(engine, shaders, f.state);
+    }
+    blocked.reset();
+    release.release();
+    check(blocked.stats().full == 1 && blocked.stats().dropped == 1 &&
+          blocked.stats().canceled == 1 + smem::DrawPlanner::capacity && !blocked.ready(),
+          "queue saturation or cancellation");
+}
+
 void exercise() {
     Fixture f;
     const auto original = f.capture;
@@ -236,6 +325,7 @@ void exercise() {
 int main() try {
     exercise();
     draw_ranges();
+    speculative_ranges();
 } catch (const ps5::gpu::Error& e) {
     std::fprintf(stderr, "%s at %zu\n", e.reason, e.offset);
     return 1;

@@ -74,13 +74,14 @@ using Flip = std::function<int(unsigned)>;
 // Only supply this callback when a confirmed drawable presentation is available.
 using PresentFrame = std::function<int(unsigned)>;
 
+namespace smem { class DrawPlanner; }
 struct PreparedStartup;
 struct DrawInputRecording;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
         const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*,
         bool after_suspend = false, std::optional<LinearTextureUpload> linear_upload = {},
         LiveCpuTiming* timing = nullptr, bool optimize_capture = false,
-        DynamicFrameCache* frame_cache = nullptr);
+        DynamicFrameCache* frame_cache = nullptr, smem::DrawPlanner* planner = nullptr);
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.
@@ -266,6 +267,8 @@ public:
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
     std::optional<DrawTimeline> draw_timeline;
+    smem::DrawPlanner* draw_planner{};
+    void reset_dynamic_draws();
     void report_draw_timeline(const gpu::SubmissionCapture& capture, uint64_t begin) {
         draw_timeline->emit(capture, begin, dynamic_agc_state.generation(), dynamic_agc_state.baseline());
     }
