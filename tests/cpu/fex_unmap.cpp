@@ -23,6 +23,49 @@ void reject(auto op) {
     throw std::runtime_error("invalid unmap accepted");
 }
 
+void shared_registration() {
+    FexMemory memory;
+    constexpr auto length = 3 * page;
+    const auto host = uint64_t(getpagesize());
+    auto* ptr = memory.map(base, length, 6);
+    memory.map(base + length, page, 5);
+    memory.map_gpu_only(base + length + page, page);
+    auto span = memory.shared_span(base + page - 1, 2, true);
+    check(span && span->base == ptr && span->offset == page - 1 && span->size == 2 &&
+          span->guest_length == length && span->host_length == (length + host - 1) / host * host &&
+          uintptr_t(span->base) % host == 0 && span->permissions == 6, "shared host extent");
+    auto tail = memory.shared_span(base + length - 1, 1, false);
+    check(tail && tail->owner == span->owner && tail->generation == span->generation &&
+          tail->offset == length - 1, "shared tail");
+    check(!memory.shared_span(base, 0, false) && !memory.shared_span(base - 1, 1, false) &&
+          !memory.shared_span(base + length - 1, 2, false) &&
+          !memory.shared_span(base, UINT64_MAX, false) &&
+          !memory.shared_span(UINT64_MAX, 2, false) &&
+          !memory.shared_span(base + length, 1, false) &&
+          !memory.shared_span(base + length + page, 1, false), "invalid shared span");
+    const GpuWriteRange fence{base, 1};
+    memory.fence_gpu_pages({&fence, 1});
+    check(!memory.shared_span(base, 1, false), "fenced allocation");
+    memory.release_gpu_pages();
+    memory.protect(base + page, page, 4);
+    check(!memory.shared_span(base, 1, true), "mixed allocation");
+    memory.protect(base, length, 4);
+    auto ro = memory.shared_span(base, length, false);
+    check(ro && ro->permissions == 4 && ro->generation != span->generation &&
+          !memory.shared_span(base, 1, true), "read-only generation");
+    memory.unmap_data(base + page, page, [] {});
+    memory.map(base + page, page, 6);
+    auto fresh = memory.shared_span(base + page, page, true);
+    check(fresh && fresh->owner != span->owner && fresh->generation != ro->generation &&
+          !memory.shared_span(base, 1, false) && !memory.shared_span(base + 2 * page, 1, false),
+          "sliced reservation or reused address");
+    std::weak_ptr<const void> retained = fresh->owner;
+    memory.unmap_data(base + page, page, [] {});
+    check(!retained.expired(), "reservation lost");
+    fresh.reset();
+    check(retained.expired(), "reservation leaked");
+}
+
 void budget_and_residency() {
     // Exceed 32-bit offsets without writing a dense guest image.
     constexpr auto span = 5ull << 30;
@@ -263,6 +306,7 @@ void guest(Engine& cpu) {
 }
 
 int main() try {
+    shared_registration();
     budget_and_residency();
     shared_views();
     device_storage(*unicorn());

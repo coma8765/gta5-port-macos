@@ -1,4 +1,5 @@
 #include "runtime/bounded.hpp"
+#include "runtime/uma_capture.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "cpu/arm_capture_refresh.hpp"
 #endif
@@ -213,6 +214,13 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         return capture_dynamic_submission(engine, direct_memory, shaders, capture,
                                           dynamic_agc_state, &authority, optimize_capture);
     }();
+    if (has_provenance && uma::tracing()) {
+        uma::read(direct_memory, capture, "commands", capture.commands.address,
+                  {reinterpret_cast<const uint8_t*>(capture.commands.words.data()),
+                   capture.commands.words.size() * sizeof(gpu::Word)});
+        for (const auto& r : capture.resources)
+            uma::read(direct_memory, capture, "provenance", r.address, r.bytes);
+    }
     if (!has_provenance) {
         if (recording) recording->reason = "unverified_dynamic_provenance";
         status.authority_reason = "unverified_dynamic_provenance";
@@ -364,6 +372,12 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             recording->reason = error.reason;
             recording->backing_error = error;
             return status;
+        }
+        if (uma::tracing()) {
+            for (const auto& b : recording->sampled_backings)
+                uma::read(direct_memory, capture, "sampled_linear", b.resource.address, b.resource.bytes);
+            for (const auto& b : recording->initial_attachments)
+                uma::read(direct_memory, capture, "attachment_tiled", b.surface.address, b.bytes);
         }
         if (status.first_draw_scalar_reason &&
             std::string_view(status.first_draw_scalar_reason) == "unsupported_tiled_image" &&

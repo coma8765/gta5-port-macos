@@ -116,6 +116,7 @@ inline void capture_phase_prefix(cpu::Engine& engine, const services::DirectMemo
             if (engine.memory().read(address, live) != cpu::CopyResult::ok ||
                 !std::ranges::equal(expected, live))
                 throw gpu::Error{"stale_fragment_phase_prefix", plan.draw_offset, address, bytes, "resource"};
+            uma::read(direct, staged, "scalar", address, live);
             return;
         }
         if (it->address != phase->address || it->bytes.size() != phase->bytes ||
@@ -132,6 +133,7 @@ inline void capture_phase_prefix(cpu::Engine& engine, const services::DirectMemo
         !std::ranges::equal(scalar->bytes, std::span(expanded.bytes).subspan(
             scalar->address - address, scalar->bytes.size())))
         throw error();
+    uma::read(direct, staged, "scalar", address, expanded.bytes);
     const auto index = scalar - staged.resources.begin();
     auto candidate = staged;
     candidate.resources[index] = std::move(expanded);
@@ -238,6 +240,7 @@ inline gpu::SubmissionCapture capture_impl(
             gpu::Resource resource{address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(bytes))};
             if (engine.memory().read(address, resource.bytes) != cpu::CopyResult::ok)
                 throw gpu::Error{"unreadable_draw_input", 0, address, bytes, "resource"};
+            uma::read(direct, capture, "scalar", address, resource.bytes);
             return resource;
         },
         [&](const gpu::BufferExtent& output, std::size_t offset) {
@@ -253,6 +256,7 @@ inline gpu::SubmissionCapture capture_impl(
             !std::ranges::equal(expected, live))
             throw gpu::Error{"stale_draw_input", 0, dependency.address, dependency.bytes,
                              "resource"};
+        uma::read(direct, capture, "scalar", dependency.address, live);
     }
     try {
         capture_phase_prefix(engine, direct, staged, plan, protected_ranges, fill_writes);

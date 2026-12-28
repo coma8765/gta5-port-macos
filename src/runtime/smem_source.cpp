@@ -1,5 +1,6 @@
 #include "cpu/arm_capture_refresh.hpp"
 #include "runtime/smem_plan.hpp"
+#include "runtime/uma_capture.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #ifdef PS5_ARM_CAPTURE_COSTS
 #include "runtime/arm_capture_costs.hpp"
@@ -31,6 +32,7 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
         PS5_CAPTURE_STORAGE(live.resize(r.bytes.size()));
         if (engine.memory().read(r.address, live) != cpu::CopyResult::ok || live != r.bytes)
             throw gpu::Error{"smem_stale_provenance", 0, r.address, r.bytes.size(), "resource"};
+        uma::read(direct, capture, "smem_verify", r.address, live);
     }
 
     // Reconstruct every event from this paused submission. The reduced
@@ -71,7 +73,7 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::descriptors);
 #endif
-    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse) : plan(descriptors, frame);
+    auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse) : plan(descriptors, frame);
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.through(CaptureCosts::plan);
 #endif
@@ -114,9 +116,25 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
 #ifdef PS5_ARM_CAPTURE_COSTS
     timer.report(unsigned(capture.sequence));
 #endif
+    const auto range_count = ranges.size();
+    if (uma::tracing()) {
+        // Compare the full ordered plan, including pointer provenance. This
+        // measures planner repetition only, independently of payload changes.
+        thread_local Plan prior;
+        thread_local gpu::Word queue{}, sequence{};
+        const bool repeat = queue == capture.queue_id && capture.sequence > 1 &&
+                            sequence == capture.sequence - 1 && prior == ranges;
+        size_t bytes = 0;
+        for (const auto& r : ranges) bytes += r.bytes;
+        std::fprintf(stderr, "UMA_PLAN\t%u\t%zu\t%zu\t%s\n", unsigned(capture.sequence),
+                     ranges.size(), bytes, ranges.empty() ? "empty" : repeat ? "repeat" : "new");
+        queue = capture.queue_id;
+        sequence = capture.sequence;
+        prior = std::move(ranges);
+    }
     if (borrow && cpu::arm_native_service_timing(engine))
         std::fprintf(stderr, "ARM_CAPTURE frame=%u program_copies_avoided=%zu bytes_avoided=%zu\n",
                      unsigned(capture.sequence), copies.avoided, copies.bytes);
-    return {std::move(staged), ranges.size()};
+    return {std::move(staged), range_count};
 }
 }

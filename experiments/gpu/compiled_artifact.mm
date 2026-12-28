@@ -32,6 +32,8 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -1880,6 +1882,40 @@ std::vector<LightAction> plan_legacy_lighting(const OrderedFrameReplay& plan,
     return actions;
 }
 
+// Account only successful completion transfers. Publication is a separate
+// consumer, so a leased buffer incurs no host copy here, even when the guest
+// will subsequently receive a copy. The blit and swizzle are distinct passes.
+void trace_metal_transfers(const OrderedReplayCompletion& result, const OrderedFrameReplay& plan,
+                           bool gpu_flip, bool leased_clears, uint64_t tile_begin, uint64_t tile_end,
+                           uint64_t fill_copy_ns) {
+    for (const auto& resource : result.resources) {
+        const bool draw = resource.writer.writer == SurfaceWriter::draw;
+        const bool flip = resource.address == result.surface.address;
+        const bool gpu_tile = draw && flip && gpu_flip;
+        const bool lease = leased_clears && resource.writer.writer == SurfaceWriter::clear;
+        const auto surface = draw ? plan.textures.at(resource.address) : TiledSurface{};
+        const size_t extent = resource.bytes.size();
+        const size_t blit = size_t(surface.row_bytes()) * surface.height;
+        size_t host = lease ? 0 : extent;
+        if (draw) {
+            // tile_rows pre-copies each partial 64 KiB tile in full before
+            // overwriting its active pixels. Complete tiles need no pre-copy.
+            const auto tile_height = surface.pixel_bytes() == 8 ? 64u : 128u;
+            const size_t full_tiles = size_t(surface.width / 128) * (surface.height / tile_height);
+            host = gpu_tile ? 0 : blit + extent - full_tiles * 65536;
+        }
+        std::fprintf(stderr, "uma_metal\t%u\t%u\t%" PRIu64 "\t%s\t%s\t%zu\t%zu\t%zu\t%zu\t%u\t%u\t%u\t%d\n",
+                     result.queue, result.sequence, resource.address, draw ? (flip ? "flip" : "target") : "fill",
+                     draw ? (gpu_tile ? "gpu_tile" : "cpu_tile") : (lease ? "fill_lease" : "fill_copy"),
+                     extent, host, blit, gpu_tile ? extent : size_t{0}, surface.width, surface.height,
+                     surface.row_bytes(), draw ? int(surface.format) : -1);
+    }
+    std::fprintf(stderr, "uma_metal_time\t%u\t%u\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64
+                         "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\n",
+                 result.queue, result.sequence, result.gpu_commit_ns, result.gpu_complete_ns, result.gpu_us,
+                 tile_begin, tile_end, fill_copy_ns);
+}
+
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
@@ -2235,6 +2271,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         completion->resources.reserve(payloads.size());
         std::vector<RealtimeSurfaceWrite> tiled_writes;
         tiled_writes.reserve(payloads.size());
+        static const bool trace = ReplayCache::enabled("PS5_UMA_TRACE");
+        uint64_t fill_copy_ns = 0;
         for (size_t i = 0; i < encoder.destinations().size(); ++i) {
             const auto& destination = encoder.destinations()[i];
             const auto extent = plan.fills.extent(i);
@@ -2259,7 +2297,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                 const auto& surface = plan.textures.at(extent.address);
                 tiled_writes.push_back({surface, readback.pixels(surface), payload, {bytes, extent.size}});
             } else {
+                const auto before = trace ? steady_ns() : 0;
                 std::memcpy(payload.data(), bytes, extent.size);
+                if (trace) fill_copy_ns += steady_ns() - before;
             }
             completion->resources.push_back({extent.address, payload, writer});
         }
@@ -2270,10 +2310,15 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             tiled_writes.push_back({surface, readback.pixels(surface), payload, backing->bytes});
             completion->resources.push_back({surface.address, payload, plan.final_writers.at(surface.address)});
         }
+        const auto tile_begin = trace ? steady_ns() : 0;
         write_realtime_guest_surfaces(tiled_writes, tiled_flip != nil);
+        const auto tile_end = trace ? steady_ns() : 0;
         completion->byte_storage = cache.completion_bytes;
         completion->labels = std::move(labels);
         completion->readback_us = elapsed_us(readback_start);
+        if (trace)
+            trace_metal_transfers(*completion, plan, tiled_flip != nil, cache.optimized,
+                                  tile_begin, tile_end, fill_copy_ns);
     }
     if (rgba) {
         rgba->resize(size_t(output.width) * output.height * 4);

@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/uma_capture.hpp"
 #include "cpu/arm_capture_refresh.hpp"
 #include "gpu/capture_draw_inputs.hpp"
 #include "services/direct_memory.hpp"
@@ -103,6 +104,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
         Resource result{address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(size))};
         if (engine.memory().read(address, result.bytes) != cpu::CopyResult::ok)
             throw Error{"unreadable_draw_input", index, address, size, "resource"};
+        uma::read(direct, capture, "scalar", address, result.bytes);
         return result;
     };
     auto validate_write = [&](const gpu::BufferExtent& output, std::size_t offset) {
@@ -162,6 +164,8 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
             if (engine.memory().read(descriptor_address,
                     {reinterpret_cast<uint8_t*>(words.data()), sizeof(words)}) != cpu::CopyResult::ok)
                 throw Error{"unreadable_vertex_descriptors", draw.offset, descriptor_address, 32, "resource"};
+            uma::read(direct, capture, "vertex_descriptor", descriptor_address,
+                      {reinterpret_cast<const uint8_t*>(words.data()), sizeof(words)});
             const auto range = gpu::plan_vertex_range(words, draw.vertex->count, draw.vertex->first,
                                                       gpu::FramePolicy::generic, descriptor_address);
             check_fill_alias(range.selected_address, range.selected_bytes);
@@ -232,6 +236,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
             if (engine.memory().read(read_range.address, read_range.data) != cpu::CopyResult::ok)
                 throw Error{"unreadable_vertex_data", 0, read_range.address,
                             read_range.bytes, "resource"};
+            uma::read(direct, capture, "vertex", read_range.address, read_range.data);
             if (read_range.existing) {
                 const auto existing = gpu::resource_range(read_range.address, read_range.bytes, staged_snapshots);
                 if (!std::ranges::equal(existing, read_range.data))

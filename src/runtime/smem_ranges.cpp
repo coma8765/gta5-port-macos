@@ -1,5 +1,6 @@
 #include "cpu/arm_capture_refresh.hpp"
 #include "runtime/smem_contract.hpp"
+#include "runtime/uma_capture.hpp"
 
 #include "gpu/metal/replay_writes.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
@@ -226,6 +227,7 @@ gpu::SubmissionCapture materialize(cpu::Engine& engine, const services::DirectMe
         gpu::Resource live{g.span.address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(g.span.bytes))};
         if (engine.memory().read(live.address, live.bytes) != cpu::CopyResult::ok)
             fail("smem_range_unreadable", g.span);
+        uma::read(direct, capture, g.span.root ? "smem_root" : "smem_buffer", live.address, live.bytes);
         for (const auto index : g.snapshots) {
             const auto& old = capture.resources[index];
             const auto view = std::span(live.bytes).subspan(old.address - live.address, old.bytes.size());

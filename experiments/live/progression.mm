@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <zlib.h>
 #include <chrono>
+#include <cstdlib>
+#include <cinttypes>
 #include <charconv>
 #include <condition_variable>
 #include <iomanip>
@@ -209,8 +211,16 @@ auto reserve_frame(QueueCompletion& completions, const FrameCommands& frame) {
     return completions.reserve(frame.flip.buffer, wait ? std::optional<uint32_t>{wait->index} : std::nullopt);
 }
 
+struct PublicationTrace {
+    uint64_t checked{}, copied{}, released{};
+    static uint64_t now() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+};
+
 void write_effects(cpu::Engine& engine, const auto& resources, std::span<const RealtimeLabel> labels,
-                   std::stop_token cancel) {
+                   std::stop_token cancel, PublicationTrace* trace = nullptr) {
     // Deferred work may have waited on the renderer. Check the entire set
     // again on the engine owner before making the first guest write.
     for (const auto& resource : resources)
@@ -218,15 +228,18 @@ void write_effects(cpu::Engine& engine, const auto& resources, std::span<const R
     for (const auto& label : labels)
         require(engine.gpu_writable(label.address, label.bytes), "completion_label_unwritable");
     require(!cancel.stop_requested(), "cancelled");
+    if (trace) trace->checked = PublicationTrace::now();
     const auto write = [&](Address address, std::span<const uint8_t> bytes) {
         require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
     };
     for (const auto& resource : resources) write(resource.address, resource.bytes);
+    if (trace) trace->copied = PublicationTrace::now();
     // Release labels publish the completed resource writes to the guest.
     for (const auto& label : labels) {
         const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(uint64_t)>>(label.value);
         write(label.address, std::span(bytes).first(label.bytes));
     }
+    if (trace) trace->released = PublicationTrace::now();
 }
 
 bool apply(NSDictionary* document, const Path& completed, const Result& result, cpu::Engine& engine,
@@ -696,9 +709,14 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         validate_completion(work.completion, submission, expected);
         require(!cancel.stop_requested(), "cancelled");
 
+        static const bool trace = [] {
+            const char* value = std::getenv("PS5_UMA_TRACE");
+            return value && std::string_view(value) == "1";
+        }();
+        PublicationTrace times;
         const auto writes_start = Clock::now();
         s.completions.publish(ticket, [&] {
-            write_effects(engine, work.completion.resources, work.completion.labels, cancel);
+            write_effects(engine, work.completion.resources, work.completion.labels, cancel, trace ? &times : nullptr);
         });
         s.last_sequence = capture.sequence;
         s.queue = capture.queue_id;
@@ -714,6 +732,20 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
                        completed.split, ns(join), completed.terminal_draws,
                        completed.inline_draws, completed.zero_draws, completed.display, work.prepare_us, completed.shader_wait_us,
                        completed.host_timing}, completed.rgba, submission.result);
+        }
+        if (trace) {
+            const auto observed = PublicationTrace::now();
+            unsigned frame_number = 0;
+#ifdef PS5_ARM_OUTER_CLOCK
+            frame_number = OuterClock::current_return();
+#endif
+            size_t bytes = 0, labels = 0;
+            for (const auto& resource : work.completion.resources) bytes += resource.bytes.size();
+            for (const auto& label : work.completion.labels) labels += label.bytes;
+            std::fprintf(stderr, "uma_publish\t%u\t%u\t%u\t%zu\t%zu\t%" PRIu64 "\t%" PRIu64
+                         "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\n",
+                         capture.queue_id, capture.sequence, frame_number, bytes, labels, ns(join),
+                         ns(writes_start), times.checked, times.copied, times.released, ns(retired), observed);
         }
     };
     s.enqueue(request);
