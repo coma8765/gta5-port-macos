@@ -203,6 +203,7 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
     gpu::DrawState index_state{.instances = 0}; // Unknown until NUM_INSTANCES.
     size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
     bool waited = false, flipped = false, child = false;
+    size_t delayed = SIZE_MAX;
     for (size_t i = empty_context_prefix(words); i < words.size();) {
         const W op = words[i];
         size_t n = 2 + ((op >> 16) & 0x3fff);
@@ -218,6 +219,8 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
         case 0xc0039f00: case 0xc0036300: case 0xc0036400: {
             require(!flipped && !child && p[3] == 0x80000000 && p[4] && p[4] <= pairs_left);
             pairs_left -= p[4];
+            if (const auto grid = scoped_detail::delayed_grid(words.subspan(i)))
+                delayed = i + grid;
             auto& bank = op == 0xc0039f00 ? cx : op == 0xc0036300 ? sh : uc;
             const auto base = A(p[1]) | (A(p[2]) << 32);
             require(base && !(base % 4));
@@ -242,7 +245,14 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             n += 5;
             break;
         case 0xc0031500:
-            require(offscreen && offscreen->index.address && i == offscreen->dispatch && !waited);
+            require(!waited && !child && !flipped && p[1] && p[2] && p[3] && p[4] == 0x41);
+            if (offscreen) {
+                require(offscreen->index.address && i == offscreen->dispatch);
+            } else {
+                require(i == delayed && !dispatches.empty() && dispatches.front() == i);
+                dispatches = dispatches.subspan(1);
+            }
+            delayed = SIZE_MAX;
             break;
         case 0xc0107600:
             require(!flipped && !child && p[1] == 0x240);

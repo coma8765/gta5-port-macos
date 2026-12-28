@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_context.hpp"
+#include "scoped_delayed_grid.hpp"
 
 #include "gpu/buffer_view.hpp"
 #include "gpu/draw_packet.hpp"
@@ -85,14 +86,29 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         require(rest.size() >= 55 && rest[j] == 0xc0081000, relative + j);
     };
+    size_t rebind = SIZE_MAX;
     bool awaiting_flush = false, awaiting_draw = false;
     size_t expected_wait = SIZE_MAX;
     // Match the live indexed renderer. Resource and compiler limits are
     // separate from the number of packets that can reuse the same inputs.
     constexpr size_t max_draws = 4096;
+    // A lone feedback pair keeps its existing attachment proof. With more
+    // independent work both packets must participate in ordinary ordered
+    // execution, including program and resource verification at each launch.
+    size_t delayed = SIZE_MAX;
+    auto order_pair = [&] {
+        if (!plan.offscreen_draw) return;
+        require(!plan.handle && at > plan.offscreen_dispatch &&
+                plan.draws.size() < max_draws && plan.dispatches.size() < gpu::max_submission_resources);
+        plan.draws.insert(plan.draws.begin(), plan.offscreen_draw);
+        plan.dispatches.insert(plan.dispatches.begin(), plan.offscreen_dispatch);
+        ++plan.pre_wait_count;
+        plan.offscreen_draw = plan.offscreen_dispatch = 0;
+    };
     const auto start = empty_context_prefix(words);
     for (at = start; at < words.size();) {
         const auto p = words.subspan(at);
+        if (at == rebind) { awaiting_draw = true; rebind = SIZE_MAX; }
         const bool after_sh = fresh_sh;
         fresh_sh = p[0] == 0xc0036300;
         // A direct grid can overlap graphics state setup only. Fall through
@@ -189,9 +205,19 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             }
             break;
         }
-        case 0xc00e7600: // Restore the previous compute user bank without launching.
-            require(!plan.handle && p[1] == 0x240);
+        case 0xc0107600:
+        case 0xc00e7600: {
+            // Only a fresh SH table and a complete barrier can bind a
+            // delayed grid. A bank restore alone grants no launch authority.
+            require((!plan.handle || p[0] == 0xc0107600) && p[1] == 0x240);
+            if (after_sh) {
+                if (const auto grid = delayed_grid(words.subspan(at-5))) {
+                    barrier(n);
+                    delayed = at - 5 + grid;
+                }
+            }
             break;
+        }
         case 0xc0087600: {
             // A previous buffer launch leaves an eight-word restore at
             // the head of the next stream. It cannot authorize a launch.
@@ -200,7 +226,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             // flush and global acquire. Each launch has fresh SH state.
             require(after_sh && !plan.handle && p[1] == 0x240);
             require(p.size() >= 15 && p[10] == 0xc0031500 && p[11] && p[12] == 1 && p[13] == 1 &&
-                    p[14] == 0x41 && plan.dispatches.size() < gpu::max_submission_resources, 10);
+                    p[14] == 0x41, 10);
             const auto tail = p.subspan(15);
             require(!tail.empty(), 15);
             if (tail[0] == 0xc0036300) {
@@ -214,6 +240,8 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 partial_flush(15 + cx);
                 buffer_acquire = at + 15 + cx + 2;
             }
+            order_pair();
+            require(plan.dispatches.size() < gpu::max_submission_resources, 10);
             plan.dispatches.push_back(at + 10);
             at += 15;
             continue;
@@ -236,7 +264,8 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 plan.draws.push_back(at);
                 break;
             }
-            require(at && !plan.offscreen_draw);
+            order_pair();
+            require(at && plan.draws.size() < max_draws);
             const auto q = p.subspan(n);
             if (!q.empty() && (q.front() & 0xc000ffffu) == 0xc0007600) {
                 const size_t length = 2 + ((q.front() >> 16) & 0x3fff);
@@ -246,9 +275,24 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 const bool restore = q.front() == 0xc0039f00;
                 if (restore) table(n, 0xc0039f00);
                 const size_t end = n + (restore ? 5 : 0);
+                // A complete indirect graphics rebind can begin a new run.
+                // Consume the tables normally, including UC index-type checks.
+                if (restore && p.size() > end + 10 && p[end] == 0xc0036300 &&
+                    p[end+5] == 0xc0036400) {
+                    table(end, 0xc0036300);
+                    table(end+5, 0xc0036400);
+                    const auto bank = p.subspan(end+10);
+                    const size_t len = 2 + ((bank.front() >> 16) & 0x3fff);
+                    require(len <= bank.size() && scoped_graphics_user_write(bank.first(len)),end+10);
+                    rebind = at + end + 10 + len;
+                    if (bank.size() > len && bank[len] == 0xc0039f00) {
+                        table(end+10+len, 0xc0039f00);
+                        rebind += 5;
+                    }
+                }
                 // A restored pass may hand off to display between two
                 // timestamp releases. Preserve both for the sync decoder.
-                if (restore && p.size() > end && p[end] == 0xc0064900) {
+                else if (restore && p.size() > end && p[end] == 0xc0064900) {
                     for (auto pos : {end, end + 12})
                         require(p.size() >= pos + 8 && p[pos] == 0xc0064900 &&
                                 p[pos+2] == 0x60000000 && (p[pos+3] || p[pos+4]), pos);
@@ -260,33 +304,46 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 }
             } else {
                 // The paired feedback pass has distinct ownership rules.
-                require(plan.draws.empty());
                 table(n, 0xc0036300);
-                require(q.size() >= 21 && q[5] == 0xc00e7600 && q[6] == 0x240, n + 5);
-                barrier(n + 21);
-                require(q.size() >= 21 + 55 + 5, n + 21 + 55);
-                plan.offscreen_draw = at;
-                at += n + 21; // Leave all sync effects to the shared decoder.
-                plan.offscreen_dispatch = at + 55;
-                continue;
+                if (plan.draws.empty() && plan.dispatches.empty() && q.size() > 5 &&
+                    q[5] == 0xc00e7600) {
+                    require(q.size() >= 21 && q[6] == 0x240, n + 5);
+                    barrier(n + 21);
+                    require(q.size() >= 21 + 55 + 5, n + 21 + 55);
+                    plan.offscreen_draw = at;
+                    at += n + 21; // Leave all sync effects to the shared decoder.
+                    plan.offscreen_dispatch = at + 55;
+                    continue;
+                }
+                // Parse the table and bank in the normal loop. Both the
+                // envelope and the grid still need independent validation.
+                require(delayed_grid(q) != 0, n + 5);
             }
             plan.draws.push_back(at);
             ++plan.pre_wait_count;
             break;
         }
         case 0xc0031500:
+            if (at == delayed) {
+                order_pair();
+                require(!plan.handle && p[1] && p[2] && p[3] && p[4] == 0x41 &&
+                        plan.dispatches.size() < gpu::max_submission_resources);
+                plan.dispatches.push_back(at);
+                delayed = SIZE_MAX;
+                break;
+            }
             require(at == plan.offscreen_dispatch && plan.offscreen_draw && !plan.handle &&
                     feedback_grid(p[1], p[2], p[3]) && p[4] == 0x41);
             break;
-        case 0xc0107600: require(p[1] == 0x240); break;
         case 0xc00c7600: {
             // A fresh compute user bank, direct grid, partial flush and
             // global acquire. Leave both sync packets for the usual decoder.
             require(!plan.handle && p[1] == 0x240);
             // A queue can restore its user bank without launching work.
             if (p.size() == n || p[n] != 0xc0031500) break;
-            require(p.size() >= 19 && p[15] && p[16] && p[17] && p[18] == 0x41 &&
-                    plan.dispatches.size() < gpu::max_submission_resources, 14);
+            require(p.size() >= 19 && p[15] && p[16] && p[17] && p[18] == 0x41, 14);
+            order_pair();
+            require(plan.dispatches.size() < gpu::max_submission_resources, 14);
             awaiting_flush = true;
             plan.dispatches.push_back(at + 14);
             at += 19;
@@ -314,7 +371,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         at += n;
     }
-    require(!awaiting_flush && !awaiting_draw);
+    require(!awaiting_flush && !awaiting_draw && rebind == SIZE_MAX && delayed == SIZE_MAX);
     if (plan.offscreen_draw && !plan.dispatches.empty())
         throw gpu::Error{"unsupported_scoped_indexed_submission",
                          std::max(plan.offscreen_draw, plan.dispatches.front())};

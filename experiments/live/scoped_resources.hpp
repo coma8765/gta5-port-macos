@@ -880,7 +880,20 @@ class Snapshotter {
             if (state.dispatch_base && state.dispatch_base <= UINT64_MAX - p[1])
                 fetch(state.dispatch_base + p[1], 12);
             [[fallthrough]];
-        case 0x15: bindings(state, true); break;
+        case 0x15: {
+            // Do not chase a float4 pointer in an unsupported compute ABI.
+            // Missing controls in a partial snapshot are checked at bind time.
+            if (indexed_inputs && !copy_inputs && active_buffers.empty()) {
+                const auto control = at<1>(state.sh, 0x213);
+                if (control && control->front() != copy_resource2 && control->front() != 0x90 &&
+                    control->front() != 0xb98) {
+                    const auto offset = size_t(p.data() - submission.commands.words.data());
+                    throw gpu::Error{"unsupported_indexed_compute_layout",offset,0,0,"packet",p.front()};
+                }
+            }
+            bindings(state, true);
+            break;
+        }
         case 0x3c: case 0x93:
             if (n >= 4 && (p[1] & 16)) fetch(addr(2), op == 0x93 ? 8 : 4);
             break;
