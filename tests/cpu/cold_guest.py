@@ -30,6 +30,12 @@ def run(exe, *args, enabled=True):
                  for row in lines if row.startswith('ARM_COLD_LINKS ')]
         require(len(rows) == len(links), 'missing link accounting')
         if '--exercise' in args:
+            hot = [dict((k, int(v)) for k, v in (x.split('=') for x in row.split()[1:]))
+                   for row in lines if row.startswith('ARM_COLD_HOT ')]
+            require(len(hot) == len(rows) and hot[1]['queued'] == 1 and
+                    rows[1]['publish_ns'] - rows[0]['publish_ns'] ==
+                    hot[1]['publish_ns'] - hot[0]['publish_ns'],
+                    'missing or unaccounted warm promotion')
             first, warm = links[:2]
             require(warm['invocations']-first['invocations'] == 31 and
                     warm['direct_hits']-first['direct_hits'] == 31*8191,
@@ -51,7 +57,7 @@ if __name__ == '__main__':
             first['setup_ns'] and first['compile_ns'] and first['publish_ns'] and
             fex[0][1] == 20 and fex[0][19] == 1, 'LAHF or service handoff')
     require(warm['charges'] - first['charges'] == 31*8192*3 and
-            all(warm[k] == first[k] for k in ('misses', 'compiled', 'checked', 'publish_ns')) and
+            all(warm[k] == first[k] for k in ('misses', 'compiled', 'checked')) and
             fex[1][19] == fex[0][19], 'warm branch re-entered checked execution')
     require(faults['memory'] == 2 and rewritten['invalidations'] > faults['invalidations'],
             'missing fault or stale second page')

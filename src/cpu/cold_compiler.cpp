@@ -6,6 +6,7 @@
 #include "guest_integer.hpp"
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -13,6 +14,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 
 namespace ps5::cpu::cold {
@@ -30,6 +34,7 @@ struct Result { uint64_t value, rhs; };
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*);
 enum class Flags { none, add, sub, logic, dec };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, service };
+enum class Tier { baseline, queued, optimized, declined };
 struct Block {
     Entry entry{};
     uint64_t generation{};
@@ -39,6 +44,8 @@ struct Block {
     Flags flags{};
     Edge edge{};
     bool backedge{};
+    Tier tier{};
+    unsigned taken{};
     // Direct edges use fixed taken/fallthrough slots. An indirect site
     // uses the same space as a two-entry polymorphic cache.
     struct Link { uint64_t pc{}; Block* block{}; };
@@ -67,15 +74,35 @@ struct Fetch {
 
 // x0 = GPRs, x1 = operand, x2 = result, x3 = extra iterations,
 // x4 = cancellation byte. x8-x11 are scratch. A call is always isolated.
+struct Registers {
+    // Never allocate platform X18, callee-saved registers or the scratch
+    // registers of the original emitter. Over-capacity leaves stay baseline.
+    static constexpr unsigned pool[]{5,6,7,12,13,14,15};
+    unsigned host[16]{}, count{}, dirty{};
+    bool overflow{};
+    unsigned map(unsigned reg) {
+        if (host[reg]) return host[reg];
+        if (count==std::size(pool)) { overflow=true; return pool[0]; }
+        return host[reg]=pool[count++];
+    }
+};
+using Words=std::array<uint32_t,8*max_insns+24>;
 struct Builder {
-    std::array<uint32_t,8*max_insns+8> code;
+    Words code;
+    Registers* resident{};
     unsigned used{};
     const char* why{"opcode"};
     void word(uint32_t value) { code.at(used++) = value; }
     void load(unsigned reg, unsigned dst, bool wide) {
-        word((wide ? 0xf9400000 : 0xb9400000) | (reg << (wide?10:11)) | dst);
+        if (resident) word((wide?0xaa0003e0:0x2a0003e0) | (resident->map(reg)<<16) | dst);
+        else word((wide ? 0xf9400000 : 0xb9400000) | (reg << (wide?10:11)) | dst);
     }
-    void store(unsigned reg, unsigned src) { word(0xf9000000 | (reg<<10) | src); }
+    void store(unsigned reg, unsigned src) {
+        if (resident) {
+            resident->dirty |= 1u<<reg;
+            word(0xaa0003e0 | (src<<16) | resident->map(reg));
+        } else word(0xf9000000 | (reg<<10) | src);
+    }
     void literal(unsigned dst, uint64_t value) {
         word(0xd2800000 | ((value & 0xffff)<<5) | dst); // MOVZ
         for (unsigned i=1; (value>>=16)!=0; ++i)
@@ -175,7 +202,7 @@ struct Builder {
             literal(9,1);
             word(wide?0xcb09010a:0x4b09010a); // SUB X10/W10,X8/W8,X9/W9
             store(rm,10);
-            word(0xa900244a);
+            if (!resident) word(0xa900244a);
             b.flags=Flags::dec;
             b.bits=bits;
             return i;
@@ -208,7 +235,7 @@ struct Builder {
         else load(reverse?rm:reg,9,wide);
         word(alu[kind] | (wide?0x80000000:0)); // ALU X10/W10,X8/W8,X9/W9
         if (!test && kind!=7) store(dst,10);
-        word(0xa900244a); // STP X10,X9,[X2] for the last arithmetic flags
+        if (!resident) word(0xa900244a); // STP X10,X9,[X2] for the last arithmetic flags
         b.flags=kind==0 ? Flags::add : kind==5 || kind==7 ? Flags::sub : Flags::logic;
         b.bits=bits;
         return i;
@@ -223,7 +250,20 @@ struct Builder {
             b.end+=length;
             ++b.count;
         } while (!single && b.count<max_insns && b.edge==Edge::fallthrough && !b.operand.length);
+        finish(b,pc);
+    }
+
+    void finish(Block& b, uint64_t pc) {
         if (!b.count) return;
+        // A promoted loop imports the bank once and spills on every exit,
+        // including cancellation and a partial remaining budget.
+        unsigned head{};
+        if (resident) {
+            std::move_backward(code.begin(),code.begin()+used,code.begin()+used+resident->count);
+            for (unsigned i=0; i<16; ++i)
+                if (resident->host[i]) code[head++]=0xf9400000 | (i<<10) | resident->host[i];
+            used+=head;
+        }
         // A register-only loop can consume its own ZF from the final
         // arithmetic result in X10. Never cross a stop or a budget cut.
         if (b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
@@ -235,10 +275,102 @@ struct Builder {
             word(0x08dffc8b); // LDARB W11,[X4]
             word(0x3500006b); // CBNZ W11,done
             word(0xd1000463); // SUB X3,X3,#1
-            word(0x14000000 | (-used & 0x03ffffff)); // B entry
+            word(0x14000000 | ((head-used) & 0x03ffffff)); // B loop body
+        }
+        if (resident) {
+            word(0xa900244a); // STP X10,X9,[X2]
+            for (unsigned i=0; i<16; ++i)
+                if ((resident->dirty>>i)&1) word(0xf9000000 | (i<<10) | resident->host[i]);
         }
         word(0xaa0303e0); // done: MOV X0,X3
         word(0xd65f03c0);
+    }
+};
+
+// The worker never sees a live engine, host pointer, grant or executable
+// address. The owner snapshots at most one validated register-only loop.
+struct Job {
+    uint64_t pc{}, generation{}, submitted{};
+    unsigned length{};
+    uint8_t bytes[15*max_insns]{};
+};
+struct Product {
+    Words words{};
+    unsigned used{};
+    uint64_t queue_ns{}, cpu_ns{};
+    void build(const Job& job) {
+        Registers regs;
+        Builder out;
+        out.resident=&regs;
+        Block b;
+        b.end=job.pc;
+        auto input=std::span(job.bytes,job.length);
+        while (!input.empty() && b.count<max_insns && b.edge==Edge::fallthrough) {
+            auto length=out.instruction(b,input.first(std::min<size_t>(15,input.size())));
+            if (!length || b.operand.length || regs.overflow) return;
+            input=input.subspan(length);
+            b.end+=length;
+            ++b.count;
+        }
+        if (!input.empty() || b.edge!=Edge::branch || b.target!=job.pc ||
+            !regs.dirty || b.flags==Flags::none) return;
+        out.finish(b,job.pc);
+        if (!b.backedge) return;
+        used=out.used;
+        std::copy_n(out.code.begin(),used,words.begin());
+    }
+};
+
+// One bounded producer/consumer ring. Only the serialized engine owner
+// submits and drains. The worker sleeps when idle and yields CPU priority
+// under contention. The owner never waits for an optional compilation.
+class Optimizer {
+    struct Slot { Job job; Product output; };
+    std::array<Slot,8> slots;
+    std::atomic<uint64_t> submitted{}, ready{};
+    uint64_t consumed{};
+    static constexpr uint64_t stop=UINT64_MAX;
+    std::thread worker;
+    void loop() {
+        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND,0);
+        uint64_t cursor{};
+        for (;;) {
+            auto tail=submitted.load(std::memory_order_acquire);
+            if (tail==stop) return;
+            if (cursor==tail) {
+                submitted.wait(tail);
+                continue;
+            }
+            auto& [job,out]=slots[cursor%slots.size()];
+            out.used=0;
+            out.queue_ns=now()-job.submitted;
+            const auto start=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            if (job.generation==generation.load(std::memory_order_acquire)) out.build(job);
+            out.cpu_ns=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
+            ready.store(++cursor,std::memory_order_release);
+        }
+    }
+public:
+    std::atomic<uint64_t> generation;
+    explicit Optimizer(uint64_t epoch) : generation(epoch) { worker=std::thread([this]{loop();}); }
+    ~Optimizer() {
+        submitted.store(stop,std::memory_order_release);
+        submitted.notify_one();
+        worker.join();
+    }
+    bool enqueue(const Job& input) {
+        auto tail=submitted.load(std::memory_order_relaxed);
+        if (tail-consumed>=slots.size()) return false;
+        slots[tail%slots.size()].job=input;
+        submitted.store(tail+1,std::memory_order_release);
+        submitted.notify_one();
+        return true;
+    }
+    void consume(auto accept) {
+        if (consumed==ready.load(std::memory_order_acquire)) return;
+        auto& slot=slots[consumed%slots.size()];
+        accept(slot.job,slot.output);
+        ++consumed;
     }
 };
 }
@@ -254,10 +386,17 @@ struct Compiler::Impl {
     const bool linking;
     bool prune{};
     Links links;
+    bool optimize;
+    std::optional<Optimizer> optimizer;
+    Promotions hot;
+    static constexpr unsigned threshold=64;
+    size_t promoted_bytes{};
+    struct Hint { uint32_t size; uint64_t generation; };
+    std::unordered_map<uint64_t,Hint> hints;
     uint64_t probes{}, entries{}, charges{}, misses{}, compiled{}, bytes{}, setup_ns{},
              compile_ns{}, publish_ns{}, unsupported{}, denied{}, invalidations{}, full{};
 
-    explicit Impl(bool enable) : linking(enable) {
+    explicit Impl(bool enable, bool promote) : linking(enable), optimize(enable && promote) {
         auto begin=now();
         if (pthread_jit_write_protect_supported_np()) {
             auto* p=mmap(nullptr,capacity,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE|MAP_JIT,-1,0);
@@ -268,7 +407,89 @@ struct Compiler::Impl {
         trace_interval("lookup",begin,end);
         if (!slab) std::fprintf(stderr,"ARM_COLD_UNAVAILABLE jit_allocation\n");
     }
-    ~Impl() { if (slab) munmap(slab,capacity); }
+    ~Impl() {
+        optimizer.reset();
+        if (slab) munmap(slab,capacity);
+    }
+
+    Entry publish(const uint32_t* words, size_t size) {
+        auto* address=slab+used;
+        pthread_jit_write_protect_np(0);
+        std::memcpy(address,words,size);
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(address,size);
+        used+=size;
+        bytes+=size;
+        return reinterpret_cast<Entry>(address);
+    }
+
+    void observe(Block& b, FexMemory& mem, uint64_t pc, uint64_t taken) {
+        if (b.tier==Tier::optimized) { ++hot.invocations; return; }
+        if (b.tier==Tier::queued) { ++hot.coalesced; return; }
+        if (b.tier==Tier::declined || b.flags==Flags::none) return;
+        b.taken+=std::min<uint64_t>(threshold,taken);
+        if (b.taken<threshold) return;
+        const auto begin=now();
+        Job job{pc,epoch,0,static_cast<unsigned>(b.end-pc)};
+        Fetch fetch;
+        for (unsigned offset=0;offset<job.length;) {
+            auto s=fetch.at(mem,pc+offset);
+            if (s.empty()) return;
+            const auto n=std::min<size_t>(s.size(),job.length-offset);
+            std::memcpy(job.bytes+offset,s.data(),n);
+            offset+=n;
+        }
+        if (!optimizer) {
+            try { optimizer.emplace(epoch); }
+            catch (const std::system_error&) { optimize=false; ++hot.declined; return; }
+        }
+        job.submitted=now();
+        if (optimizer->enqueue(job)) {
+            b.tier=Tier::queued;
+            ++hot.queued;
+        } else {
+            b.taken=0;
+            ++hot.deferred;
+        }
+        const auto end=now();
+        hot.peak_schedule_ns=std::max(hot.peak_schedule_ns,end-begin);
+        trace_interval("queue",begin,end);
+    }
+
+    void install(FexMemory& mem) {
+        // At most one result per safe owner boundary. Until the release
+        // store, all links still name the untouched baseline entry.
+        optimizer->consume([&](const Job& job,const Product& out) {
+            hot.queue_ns+=out.queue_ns;
+            hot.cpu_ns+=out.cpu_ns;
+            auto it=index.find(job.pc);
+            if (epoch!=job.generation || epoch!=mem.text_epoch() || it==index.end() ||
+                it->second.generation!=epoch || it->second.tier!=Tier::queued ||
+                it->second.end-job.pc!=job.length) {
+                ++hot.stale;
+                return;
+            }
+            auto& b=it->second;
+            const size_t size=out.used*sizeof(uint32_t);
+            if (!size || size>capacity-used || promoted_bytes+size>256*1024) {
+                b.tier=Tier::declined;
+                ++hot.declined;
+                return;
+            }
+            const auto begin=now();
+            auto replacement=publish(out.words.data(),size);
+            std::atomic_ref(b.entry).store(replacement,std::memory_order_release);
+            b.tier=Tier::optimized;
+            ++hot.published;
+            hot.bytes+=size;
+            promoted_bytes+=size;
+            const auto end=now();
+            publish_ns+=end-begin;
+            hot.publish_ns+=end-begin;
+            hot.peak_publish_ns=std::max(hot.peak_publish_ns,end-begin);
+            trace_interval("publish",begin,end);
+        });
+    }
 
     Block* get(FexMemory& mem, uint64_t pc, bool single=false) {
         const auto key=pc | (uint64_t(single)<<63);
@@ -309,15 +530,16 @@ struct Compiler::Impl {
         // All entries in this slab are produced by this emitter. A guest
         // never supplies ARM bytes, pointer values or a writable code alias.
         const auto before=now();
-        pthread_jit_write_protect_np(0);
-        std::memcpy(slab+used,out.code.data(),size);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(slab+used,size);
-        b.entry=reinterpret_cast<Entry>(slab+used);
-        used+=size;
+        b.entry=publish(out.code.data(),size);
+        if (optimize && b.backedge && b.flags!=Flags::none && !single) {
+            auto hint=hints.find(pc);
+            if (hint!=hints.end() && hint->second.generation==epoch && hint->second.size==b.end-pc) {
+                b.taken=threshold;
+                ++hot.hinted;
+            }
+        }
         ++compiled;
         links.recompiled+=rebuilding;
-        bytes+=size;
         const auto end=now();
         publish_ns+=end-before;
         trace_interval("publish",before,end);
@@ -355,10 +577,23 @@ struct Compiler::Impl {
     }
 };
 
-Compiler::Compiler(bool linking) : impl(std::make_unique<Impl>(linking)) {}
+Compiler::Compiler(bool linking, bool optimize) : impl(std::make_unique<Impl>(linking,optimize)) {}
 Compiler::~Compiler() = default;
 bool Compiler::active() const { return impl->slab; }
 const Links& Compiler::links() const { return impl->links; }
+const Promotions& Compiler::promotions() const { return impl->hot; }
+void Compiler::hint_register_loop(uint64_t pc, uint32_t size, uint64_t epoch) {
+    if (pc && pc<limit && size && size<=15*max_insns && impl->hints.size()<4096)
+        impl->hints[pc]={size,epoch};
+}
+std::vector<std::pair<uint64_t,uint32_t>> Compiler::completed_register_loops(uint64_t epoch) const {
+    std::vector<std::pair<uint64_t,uint32_t>> out;
+    if (impl->epoch==epoch && impl->hot.published)
+        for (const auto& [pc,b] : impl->index)
+            if (b.generation==epoch && b.tier==Tier::optimized)
+                out.emplace_back(pc,static_cast<uint32_t>(b.end-pc));
+    return out;
+}
 void Compiler::first_guest() {
     if (!started) { started=true; trace_guest(); }
 }
@@ -378,7 +613,10 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         s.prune=true;
         s.used=0;
         s.epoch=mem.text_epoch();
+        s.promoted_bytes=0;
+        if (s.optimizer) s.optimizer->generation.store(s.epoch,std::memory_order_release);
     }
+    if (s.optimizer && !std::atomic_ref(cancel).load(std::memory_order_relaxed)) s.install(mem);
     Block* previous=nullptr;
     Access access(mem, s.windows, s.access);
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
@@ -459,6 +697,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         s.entries+=repeated+1;
         s.probes+=repeated;
         s.links.direct_hits+=repeated;
+        if (b->backedge && s.optimize && !std::atomic_ref(cancel).load(std::memory_order_relaxed))
+            s.observe(*b,mem,pc,repeated+uint64_t(bank.pc==pc));
         previous=b;
     }
     return false;
@@ -466,6 +706,12 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
 
 void Compiler::report(uint64_t sequence) const {
     const auto& s=*impl;
+    const auto& h=s.hot;
+    std::fprintf(stderr,"ARM_COLD_HOT frame=%llu hinted=%llu queued=%llu coalesced=%llu deferred=%llu stale=%llu "
+                 "declined=%llu published=%llu invocations=%llu queue_ns=%llu cpu_ns=%llu "
+                 "publish_ns=%llu peak_publish_ns=%llu peak_schedule_ns=%llu bytes=%llu\n",
+                 sequence,h.hinted,h.queued,h.coalesced,h.deferred,h.stale,h.declined,h.published,h.invocations,
+                 h.queue_ns,h.cpu_ns,h.publish_ns,h.peak_publish_ns,h.peak_schedule_ns,h.bytes);
     const auto& a = s.access;
     std::fprintf(stderr,"ARM_COLD_SERVICES frame=%llu calls=%llu declined=%llu pending=%llu\n",
                  sequence, a.calls, a.declined, a.pending);
