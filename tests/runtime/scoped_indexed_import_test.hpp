@@ -38,7 +38,7 @@ struct GeneratedPairs {
     }
 
     void write(const gpu::SubmissionCapture& capture, const std::vector<IndexedPassBindings>& passes,
-               std::string_view fault) {
+               std::string_view fault, bool sample_later = true) {
         pins.clear();
         const auto identity = hex(gpu::encode_submission(capture));
         for (size_t i = 0; i < passes.size(); ++i) {
@@ -75,7 +75,7 @@ struct GeneratedPairs {
                      << R"(,"index_count":3,"index_width":2,"instance_count":1,"base_vertex":0,"minimum_vertex":0,"maximum_vertex":)"
                      << (bad=="bounds" ? 3 : 2)
                      << R"(},"specialization":[],"bindings":[)";
-                const bool sampled = !vertex && i;
+                const bool sampled = !vertex && i && sample_later;
                 std::ostringstream abi;
                 abi << R"({"entry_point":")" << name << R"(_main","buffer_size_table_index":null,"push_constant":null,"resources":[)";
                 std::string msl = "#include <metal_stdlib>\nusing namespace metal;\n";
