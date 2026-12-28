@@ -71,6 +71,7 @@ public:
 
 #include "scoped_indexed_import_test.hpp"
 #include "scoped_ordered_indexed_test.hpp"
+#include "scoped_split_compute_test.hpp"
 
 int main() try {
     for (bool shifted : {false, true}) {
@@ -720,6 +721,7 @@ int main() try {
         });
         engine->write(input.commands.address, {reinterpret_cast<const uint8_t*>(stream.data()), stream.size()*4});
         ordered_indexed_test(*engine,mappings,input,descriptor,ordered,bindings,states.at(0));
+        split_compute_test(input,descriptor,label,states.at(0));
         ScopedWriteSet journal(*engine,mappings,input,descriptor);
         std::vector<size_t> trace;
         std::optional<ScopedWriteSet::DenseProducer> producer;

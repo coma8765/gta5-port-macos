@@ -19,6 +19,8 @@
 #include <vector>
 
 namespace ps5::runtime::live_profile {
+struct ScopedDispatchState;
+
 // One paused submission, one publication attempt. CPU copies only. No guest
 // code may run between decoding, snapshot collection and publication.
 class ScopedWriteSet {
@@ -26,7 +28,6 @@ class ScopedWriteSet {
         uint64_t address;
         size_t offset, size;
         bool owned{}; // offset indexes surfaces instead of the packed byte arrays
-        bool dense_image{}; // complete packed image, never a tile of a split write
     };
     struct Surface {
         std::unique_ptr<uint8_t[]> original;
@@ -40,6 +41,14 @@ class ScopedWriteSet {
     std::vector<gpu::WordBuffer> parents;
     std::vector<gpu::BufferRange> immutable;
     std::vector<Write> writes;
+    // One verified dispatch, one contiguous pending image, possibly several
+    // independently checked snapshot and rollback entries.
+    struct ComputeImage {
+        gpu::BufferRange range;
+        size_t first, end;
+        bool replaced{};
+    };
+    std::vector<ComputeImage> compute_images;
     // A split store is still one logical image for forwarding. Keep DCC
     // reservations separate: they must never authorize a standard copy.
     struct SplitCopy { gpu::BufferRange slice; size_t pending_offset; };
@@ -103,6 +112,19 @@ class ScopedWriteSet {
         if (!address || !n || address > UINT64_MAX - n || !engine.gpu_readable(address, n) ||
             !mappings.gpu_writable(engine, address, n))
             throw std::runtime_error("invalid_scoped_write_target");
+    }
+
+    void check_compute_part(uint64_t address, size_t n) const {
+        const auto view = mappings.direct_view(address,n);
+        if (!view) throw std::runtime_error("scoped_dense_missing_owner");
+        if (!(view->protection & 0x10)) throw std::runtime_error("scoped_dense_map_read_denied");
+        if (!(view->protection & 0x20)) throw std::runtime_error("scoped_dense_map_write_denied");
+        if (!engine.gpu_readable(address,n)) throw std::runtime_error("scoped_dense_engine_read_denied");
+        if (!engine.gpu_writable(address,n)) throw std::runtime_error("scoped_dense_engine_write_denied");
+    }
+    void check_compute_image(const ComputeImage& image) const {
+        for (size_t i = image.first; i < image.end; ++i)
+            check_compute_part(writes[i].address,writes[i].size);
     }
 
     // Only an explicitly GPU-only, fully owned target may use synchronized
@@ -299,7 +321,6 @@ public:
         constexpr size_t tile = 65536;
         if (mappings.owns_virtual(address,data.size())) {
             stage_dense_image(address,data);
-            writes.back().dense_image = false;
             return;
         }
         begin();
@@ -323,6 +344,10 @@ public:
 
 private:
     void verify_reservations() const {
+        for (const auto& image : compute_images)
+            if (image.end - image.first > 1 &&
+                (!reservations || !reservations->contains(image.range.address,image.range.bytes)))
+                throw std::runtime_error("stale_scoped_dense_reservation");
         for (auto r : split_views)
             if (!reservations || !reservations->contains(r.address,r.bytes))
                 throw std::runtime_error("stale_scoped_copy_reservation");
@@ -339,6 +364,13 @@ private:
     // mapping. A set of independent partial writes is never a producer.
     std::span<const uint8_t> ordered_source(uint64_t address, size_t n, bool checked_dcc = false) const {
         verify_owners();
+        for (const auto& image : compute_images) {
+            const auto [at,bytes] = image.range;
+            if (!overlaps(address,n,at,bytes)) continue;
+            if (at != address || bytes != n) throw std::runtime_error("partial_scoped_image_dependency");
+            check_compute_image(image);
+            return std::span(pending).subspan(writes[image.first].offset,n);
+        }
         for (const auto& copy : split_copies) {
             if (!overlaps(address,n,copy.slice.address,copy.slice.bytes)) continue;
             if (address != copy.slice.address || n != copy.slice.bytes)
@@ -615,8 +647,56 @@ public:
             throw std::runtime_error("invalid_scoped_dense_image");
         dense_bytes += data.size();
         append(address, data, false, true);
-        writes.back().dense_image = true;
     }
+private:
+    friend void stage_scoped_compute(const gpu::SubmissionCapture&, const ScopedDispatchState&, ScopedWriteSet&);
+
+    // Called only after encode_dense_image verifies a complete dispatch.
+    // Unlike tiled copies, this packed byte stream can be divided at VM
+    // page boundaries. No intersection authorizes any other operation.
+    void stage_compute_image(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        verify_owners();
+        const auto n = data.size();
+        if (!address || !n || n > (4u<<20) || n > (8u<<20) - dense_bytes ||
+            address % 65536 || n % 65536 || address > UINT64_MAX-n)
+            throw std::runtime_error("invalid_scoped_dense_image");
+        std::vector<gpu::BufferRange> parts;
+        if (mappings.owns_virtual(address,n)) {
+            parts.push_back({address,n});
+        } else {
+            constexpr auto page = services::ScopedVm::page;
+            for (const auto& m : mappings.query_mappings()) {
+                const auto lo = std::max(address,m.address), hi = std::min(address+n,m.address+m.size);
+                if (lo >= hi) continue;
+                if (lo % page || hi % page || parts.size() >= n/page)
+                    throw std::runtime_error("scoped_dense_invalid_intersection");
+                parts.push_back({lo,hi-lo});
+            }
+            if (parts.empty()) throw std::runtime_error("scoped_dense_missing_owner");
+            std::ranges::sort(parts,{},&gpu::BufferRange::address);
+            auto cursor = address;
+            for (auto [at,len] : parts) {
+                if (cursor > at) throw std::runtime_error("scoped_dense_owner_overlap");
+                if (cursor < at) throw std::runtime_error("scoped_dense_owner_gap");
+                cursor += len;
+            }
+            if (cursor != address+n) throw std::runtime_error("scoped_dense_owner_gap");
+            if (!reservations) throw std::runtime_error("scoped_dense_missing_vm");
+            if (!reservations->contains(address,n))
+                throw std::runtime_error("scoped_dense_split_reservation");
+        }
+        for (auto [at,len] : parts) check_compute_part(at,len);
+        const auto first = writes.size();
+        dense_bytes += n;
+        for (auto [at,len] : parts) {
+            append(at,data.subspan(at-address,len),false,true);
+            begin();
+        }
+        compute_images.push_back({{address,n},first,writes.size()});
+        closed = false;
+    }
+public:
     // Only the queue owner wrapping one verified dense compute dispatch
     // obtains a producer. Ordinary feedback, copy and attachment stores
     // do not grant permission to replace their output.
@@ -628,11 +708,12 @@ public:
     };
     [[nodiscard]] DenseProducer stage_dense_compute(auto&& execute) {
         if (closed) throw std::runtime_error("closed_scoped_write_set");
-        const auto index = writes.size();
+        const auto index = compute_images.size(), first = writes.size();
         try { execute(); }
         catch (...) { closed = true; throw; }
         begin();
-        if (writes.size() != index + 1 || !writes.back().dense_image)
+        if (compute_images.size() != index + 1 || compute_images.back().first != first ||
+            compute_images.back().end != writes.size())
             throw std::runtime_error("invalid_scoped_image_producer");
         closed = false;
         return {this, index};
@@ -643,20 +724,22 @@ public:
     void replace_dense_image(DenseProducer producer, uint64_t address,
                              std::span<const uint8_t> consumed, std::span<const uint8_t> result) {
         begin();
-        if (producer.journal != this || producer.index >= writes.size())
+        if (producer.journal != this || producer.index >= compute_images.size())
             throw std::runtime_error("invalid_scoped_image_producer");
-        auto& write = writes[producer.index];
-        if (!write.dense_image || write.address != address || write.size != result.size() ||
-            consumed.size() != write.size)
+        auto& image = compute_images[producer.index];
+        const auto n = image.range.bytes;
+        if (image.replaced || image.range.address != address || n != result.size() || consumed.size() != n)
             throw std::runtime_error("invalid_scoped_image_producer");
-        if (!std::ranges::equal(output(write), consumed))
+        verify_owners();
+        check_compute_image(image);
+        auto bytes = std::span(pending).subspan(writes[image.first].offset,n);
+        if (!std::ranges::equal(bytes, consumed))
             throw std::runtime_error("stale_scoped_image_version");
-        check_target(address, write.size);
         for (const auto& [base, surface] : captured)
-            if (overlaps(address, write.size, base, surface.bytes))
+            if (overlaps(address, n, base, surface.bytes))
                 throw std::runtime_error("scoped_write_input_alias");
-        std::memcpy(pending.data() + write.offset, result.data(), write.size);
-        write.dense_image = false;
+        std::memcpy(bytes.data(), result.data(), n);
+        image.replaced = true;
         closed = false;
     }
     // Permit one checked display attachment in addition to the ordinary
@@ -740,11 +823,12 @@ public:
     void discard() { closed = true; }
     void commit() {
         begin();
-        // Check DCC ownership before reading any retained plane again.
+        // Recheck DCC and compute ownership before reading retained planes.
         // Ordinary journals still diagnose a missing target before a
         // replacement mapping with otherwise identical permissions.
-        if (!dcc_inputs.empty() || !dcc_reservations.empty()) verify_owners();
+        if (!dcc_inputs.empty() || !dcc_reservations.empty() || !compute_images.empty()) verify_owners();
         else verify_reservations();
+        for (const auto& image : compute_images) check_compute_image(image);
         if (!captured.empty()) throw std::runtime_error("incomplete_scoped_attachment");
         auto& memory = engine.memory();
         std::vector<uint8_t> live;
