@@ -222,7 +222,8 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=False, stack=False, offsets=None,
+def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
+         stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
@@ -282,7 +283,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=Fal
             j = bisect_right(starts, target) - 1
             if j < 0 or target - starts[j] >= len(spans[j][1]):
                 raise ValueError('unvalidated region entry')
-        yield from native_region.emit(path, blocks, bind, lower, fuse, dispatch_stats=dispatch_stats)
+        yield from native_region.emit(path, blocks, bind, lower, fuse, compiled_services=compiled_services,
+                                      dispatch_stats=dispatch_stats)
     graphs = tuple(graphs)
     graph_roots = set()
     for graph in graphs:
@@ -294,7 +296,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=Fal
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, dispatch_stats=dispatch_stats,
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
+                                          dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
                                           flag_flow=flag_flow, frame_offsets=frame_offsets)
@@ -381,6 +384,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=Fal
                 yield '    '+line.replace('m.r[', 'regs[').replace('return;', exit_at)
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
+                if compiled_services and (call := native_region.service_call(i)):
+                    yield '    '+call
                 yield '    return;'
             elif cc is not None:
                 yield f'    if (m.cond({cc})) {{ m.commit({literal(edges[0])}, budget - {j+1}); {go(edges[0])} }}'
@@ -408,6 +413,8 @@ def main():
     source.add_argument('--raw', type=Path)
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, default=1000)
+    cli.add_argument('--compiled-services', action='store_true',
+                     help='emit guarded service calls at indirect PLT exits (requires the ARM runtime preset)')
     cli.add_argument('--dispatch-stats', action='store_true',
                      help='instrument internal guest transfers for PS5_ARM_DISPATCH_STATS')
     cli.add_argument('--warm-sites', type=Path,
@@ -539,8 +546,8 @@ def main():
               sum(len(blocks[pc]) for path in regions.values() for pc in path))
     os.umask(0o077)
     with args.output.open('x') as f:
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
-                         dispatch_stats=args.dispatch_stats,
+        for line in emit(blocks, spans, observed, regions, graphs, compiled_services=args.compiled_services,
+                         dispatch_stats=args.dispatch_stats, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):

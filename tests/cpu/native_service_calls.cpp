@@ -1,4 +1,7 @@
 #include "runtime/direct_service_calls.hpp"
+#ifdef PS5_ARM_SERVICE_RESUME
+#include "native_service_compiled.hpp"
+#endif
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -333,6 +336,12 @@ int main() try {
     test(true);
     guards(false);
     guards(true);
+#ifdef PS5_ARM_SERVICE_RESUME
+    using cpu::compiled_service::Case;
+    for (auto test : {Case::bad_slot, Case::bad_stub, Case::bad_text, Case::miss,
+                      Case::slot_fence, Case::stack_fence, Case::unrelated_fence})
+        cpu::compiled_service::compare(test);
+#endif
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_service_calls %s\n",e.what());
     return 1;

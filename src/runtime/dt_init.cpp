@@ -1,4 +1,7 @@
 #include "runtime/service_index.hpp"
+#ifdef PS5_ARM_NATIVE_SERVICES
+#include "runtime/native_scalar_calls.hpp"
+#endif
 #ifdef PS5_ARM_OUTER_CLOCK
 #include "runtime/outer_clock.hpp"
 #endif
@@ -663,18 +666,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto invoke_registered = [&](const cpu::Registers& args) {
         return registry.invoke(event.exit.trap_pc, engine.memory(), args);
     };
-    auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
-                                    const char* bad_return) {
-        // Launch suspends the caller at its trap. Only _Release can
-        // enable that caller's RET after the worker owns its arguments.
-        if (waits.owns_parent(event.thread)) return true;
-        profile.set_rax(event.thread, status);
-        last_state.rax = status;
-        // Only a verified ordinary service may request this shortcut. The
-        // separate submission path continues to execute its guest RET.
+    auto finish_platform_return = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
+                                      const char* bad_return, const Event* checked_return) {
         {
             auto timer = profile.time_return();
-            event = dispatch({}, ret, returned_dcbs ? &event : nullptr);
+            event = dispatch({}, ret, checked_return);
         }
         if (event.exit.reason != cpu::Reason::stopped) return false;
         const auto& after = event.exit.state;
@@ -684,6 +680,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         registry.commit();
         ++main_services;
         return true;
+    };
+    auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
+                                    const char* bad_return) {
+        // Launch suspends the caller at its trap. Only _Release can
+        // enable that caller's RET after the worker owns its arguments.
+        if (waits.owns_parent(event.thread)) return true;
+        profile.set_rax(event.thread, status);
+        last_state.rax = status;
+        // Only a verified ordinary service may request this shortcut. The
+        // separate submission path continues to execute its guest RET.
+        return finish_platform_return(ret, before, status, bad_return, returned_dcbs ? &event : nullptr);
     };
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
@@ -816,6 +823,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     }
     auto service_index = configured_service_index(dynamic_agc, fast_service_ret, traps, dynamic_imports);
     bool trace_index = service_index && service_option("PS5_SERVICE_PROFILE");
+#ifdef PS5_ARM_NATIVE_SERVICES
+    std::optional<NativeScalarCalls> native_scalars;
+    if (dynamic_agc && fast_service_ret && main.continuation && on_dcb &&
+        service_option("PS5_EXPERIMENT_ARM_RUNTIME") && service_option("PS5_EXPERIMENT_ARM_SERVICE_RESUME") &&
+        !scalar_trace && trace_counts.empty() &&
+        !draw_timeline && !service_option("PS5_SERVICE_PROFILE") &&
+        !service_option("PS5_EXPERIMENT_ARM_SERVICE_PROBE")) {
+        if (auto* native = cpu::native_service_text(engine)) {
+            native_scalars.emplace(*native, direct_calls, *main.continuation, regs, cancel, traps, dynamic_imports);
+            if (native_scalars->empty()) native_scalars.reset();
+        }
+    }
+#endif
     services::OfflineUdsEvents offline_events;
     AdditionalServices additional;
     services::ExtraSave extra_save;
@@ -1646,6 +1666,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (draw_timeline) draw_timeline->submit();
                 submitted_counter = counter.read(services::GuestClock::steady_at(started));
                 profile.frame(returned_dcbs + 1);
+#ifdef PS5_ARM_NATIVE_SERVICES
+                if (native_scalars && measured_engine_time && cpu::arm_native_service_timing(engine)) {
+                    std::fprintf(stderr, "ARM_COMPILED_SCALAR frame=%u calls=%u pending=%u\n",
+                                 returned_dcbs + 1, native_scalars->completed, native_scalars->pending);
+                    native_scalars->completed = native_scalars->pending = 0;
+                }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
                 service_probe.frame(returned_dcbs + 1);
                 service_shadow.frame(returned_dcbs + 1);
@@ -2020,10 +2047,29 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         const auto advance = [&] {
                             uc_pair.begin(cancel);
                             if (cancel.stop_requested()) engine.cancel();
-                            if (service_index) return dispatch({}, main.return_pc, nullptr, &*service_index);
-                            return dispatch(traps, main.return_pc);
+                            NativeScalarCalls* scalar = nullptr;
+#ifdef PS5_ARM_NATIVE_SERVICES
+                            if (native_scalars && dynamic_agc_active && !joined_worker && active_fs == regs.fs &&
+                                runnable.size() == 1 && runnable.front() == main_thread && waits.waiting.empty())
+                                scalar = &*native_scalars;
+#endif
+                            if (service_index) return dispatch({}, main.return_pc, nullptr, &*service_index, scalar);
+                            return dispatch(traps, main.return_pc, nullptr, nullptr, scalar);
                         };
                         const auto ordinary = [&]() -> std::optional<bool> {
+#ifdef PS5_ARM_NATIVE_SERVICES
+                            if (native_scalars && native_scalars->request.pending_ret) {
+                                // The scalar result is already live at C3. Resume only
+                                // the guest RET, with the ordinary checked stop.
+                                const auto ret = std::exchange(native_scalars->request.pending_ret, 0);
+                                if (event.exit.reason != cpu::Reason::stopped) return false;
+                                const auto before = event.exit.state;
+                                if (!finish_platform_return(ret, before, before.rax,
+                                                            "invalid_live_scalar_return", nullptr)) return false;
+                                ++continued_calls;
+                                return true;
+                            }
+#endif
                             if (event.exit.reason != cpu::Reason::service || event.thread != main_thread ||
                                 event.exit.state.fs != active_fs || event.exit.state.rsp >= regs.rsp)
                                 return std::nullopt;

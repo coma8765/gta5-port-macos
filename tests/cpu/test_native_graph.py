@@ -111,6 +111,32 @@ class GraphTest(unittest.TestCase):
             subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
             self.assertIn('uint64_t credit = m.left, visits = 0;', header.read_text())
 
+    def test_compiled_services(self):
+        # A pending XMM0 crosses two jumps and a direct CALL. The PLT
+        # loads its slot with a negative displacement and validates it.
+        blocks, spans = inventory([(0, 'c5fa1006 c5fa1107 eb00 eb00 e803000000 ffc0 c3 ff25 e6feffff')])
+        path = [0, 10, 12, 20]
+        graph, = choose(blocks, spans, (path + [None])*3)
+        call = 'm.try_service(0x100014ULL, 0xfff00ULL);'
+        args = blocks, spans, set()
+        opts = dict(graphs=[replace(graph, roots=(0,))], offsets={}, flag_flow=True, edge_accounting=True)
+        self.assertNotIn('m.try_service', '\n'.join(arm.emit(*args, **opts)))
+        text = '\n'.join(arm.emit(*args, **opts, compiled_services=True))
+        self.assertEqual(text.count(call), 2)  # Graph and ordinary fallback.
+        self.assertIn('return save(0x100014ULL, credit - 5, visits + 4, true);', text)
+        self.assertIn('m.publish_scalar(0, scalar); { save(target, credit - 6, visits + 4); ' + call, text)
+        self.assertIn('m.commit(target, budget - 1);\n    ' + call + '\n    return;', text)
+        regions = {BASE: [BASE+p for p in path]}
+        text = '\n'.join(arm.emit(*args, regions=regions, compiled_services=True))
+        self.assertIn('publish(target, 6, 4, 16, 0); ' + call + ' return;', text)
+
+    def test_compiled_services_exclusions(self):
+        # Indirect CALL, register and indexed JMP, noncanonical slot, RET.
+        for raw in ('ff1500000000', 'ffe0', 'ff24c5a0000000', 'ff2500000080', 'c3'):
+            blocks, spans = inventory([(0, raw)])
+            args = blocks, spans, set()
+            self.assertEqual(list(arm.emit(*args)), list(arm.emit(*args, compiled_services=True)))
+
     def test_calls(self):
         # CALL +8, INC / RET, INC / RET. Neither the continuation nor an
         # observed unrelated return is an authorized direct CALL edge.

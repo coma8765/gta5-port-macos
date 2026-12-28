@@ -8,6 +8,7 @@
 
 namespace ps5::cpu::arm_native {
 struct Machine;
+struct ScalarRun;
 struct Program;
 // Internal register convention for generated blocks only. Every direct
 // edge, resume wrapper and indirect function pointer must agree.
@@ -89,6 +90,7 @@ public:
     uint64_t execute(Block, FexMemory&, uint64_t* regs, void* xmm, void* high,
                      uint32_t& mxcsr, uint16_t& modified,
                      uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                     uint64_t service, uint8_t& cancel, bool scoped_ss = false);
+                     uint64_t service, uint8_t& cancel, bool scoped_ss = false,
+                     ScalarRun* scalar = nullptr);
 };
 }

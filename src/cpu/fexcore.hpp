@@ -8,6 +8,7 @@
 #include <unicorn/unicorn.h>
 
 namespace ps5::cpu {
+namespace arm_native { struct ScalarRun; }
 struct Registers;
 class FexMemory;
 class FexExecutor {
@@ -31,6 +32,7 @@ public:
         bool gpu_pending, primary;
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
+        arm_native::ScalarRun* scalar{};
     };
     void enable_scoped_ss();
     bool enable_lazy_state();

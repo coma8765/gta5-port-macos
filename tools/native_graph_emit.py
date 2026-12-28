@@ -2,7 +2,7 @@
 from collections import Counter
 
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
-from native_region import local, tail
+from native_region import indirect_exit, local, tail
 
 
 def fixed_read(i):
@@ -36,7 +36,8 @@ def fixed_pages(graphs, blocks, hits):
     return sorted(score, key=lambda page: (-score[page], page))[:8]
 
 
-def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
+def emit(graph, blocks, bind, lower, fuse, *, compiled_services=False, dispatch_stats=False,
+         stack=False, offsets=None, lazy_flags=False,
          edge_accounting=False, flag_flow=False, frame_offsets=False):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
@@ -349,7 +350,7 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
-                    unknown = finish('return ' + save('target', len(seq)))
+                    unknown = finish(indirect_exit(i, save('target', len(seq)), compiled_services))
                     yield '    ' + (flow.edge(k, None, unknown) if flow else unknown)
                 elif cc is not None:
                     test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'

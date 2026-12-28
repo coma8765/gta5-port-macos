@@ -76,6 +76,7 @@ using PresentFrame = std::function<int(unsigned)>;
 
 struct PreparedStartup;
 struct DrawInputRecording;
+class NativeScalarCalls;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
         const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*,
         bool after_suspend = false, std::optional<LinearTextureUpload> linear_upload = {},
@@ -250,7 +251,8 @@ public:
     Session& operator=(const Session&) = delete;
 
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0,
-                   const Event* checked_return = nullptr, class ServiceIndex* index = nullptr);
+                   const Event* checked_return = nullptr, class ServiceIndex* index = nullptr,
+                   NativeScalarCalls* scalar = nullptr);
     // Optional per-session counters for validated service entries.
     std::unordered_map<uint64_t, uint64_t> trace_counts;
     void enable_fast_service_ret() { fast_service_ret = true; }

@@ -1,4 +1,5 @@
 #include "arm_native.hpp"
+#include "native_service_text.hpp"
 #ifdef PS5_ARM_WINDOW_REPLAY
 #include "arm_window_replay.hpp"
 #endif
@@ -32,6 +33,8 @@ struct Machine {
     uint64_t blocks{};
 
     bool refused{};
+    ScalarRun* scalar{};
+    uint64_t replenished{};
     Dispatcher::Links* links{};
 #ifdef PS5_ARM_WINDOW_REPLAY
     WindowReplay* replay{};
@@ -158,6 +161,33 @@ struct Machine {
         uint64_t start{}, size{};
         uint8_t* host{};
     } stack[2]{};
+    // The emitted PLT exit has already published the jump and all registers.
+    // Nothing below can consume a trap on a refused admission.
+    [[gnu::noinline]] void try_service(uint64_t plt, uint64_t slot) {
+        if (!scalar || !left || pc == stop || service ||
+            scalar->calls.completed >= scalar->calls.max_calls) return;
+        stack[0] = stack[1] = {};
+#ifdef PS5_ARM_FIXED_PAGES
+        page_grants.fill(nullptr);
+#endif
+        depth = 0;
+        const auto rsp = r[4];
+        if (!scalar->invoke(*scalar, plt, slot, pc, rsp, xmm)) return;
+        modified |= 1;
+        // The helper has run. Publish the exact pending C3 if the live
+        // return check failed. Never fall back to the INT3 in that case.
+        if (scalar->calls.pending_ret) {
+            refuse(pc + 1, left);
+            return;
+        }
+        r[4] += 8;
+        pc = scalar->target;
+        ++scalar->calls.completed;
+        replenished += scalar->quantum - left;
+        scalar->closed += scalar->quantum - left + 1;
+        left = scalar->quantum;
+    }
+
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
 #ifdef PS5_ARM_WINDOW_REPLAY
@@ -504,7 +534,7 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                             uint64_t service, uint8_t& cancel, bool scoped_ss) {
+                             uint64_t service, uint8_t& cancel, bool scoped_ss, ScalarRun* scalar) {
 #ifdef PS5_ARM_DISPATCH_STATS
     if (trace_links) exit = b ? "generation" : "unknown";
 #endif
@@ -522,6 +552,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
 #endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
+    m.scalar = scalar;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued
@@ -536,9 +567,9 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     if (trace_links && trace && trace->active()) m.trace = trace.get();
 #endif
     do {
-        const auto before = m.left;
+        const auto before = m.left - m.replenished;
         b(m);
-        if (before == m.left || !m.left || m.refused) break;
+        if (before == m.left - m.replenished || !m.left || m.refused) break;
         // Dynamic returns are resolved inside native dispatch. Direct edges
         // are compulsory tail calls, including backward branches.
         b = lookup(m.pc);
@@ -546,10 +577,12 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
         if (m.links) ++(b ? links.lookup_hits : links.lookup_misses);
 #endif
     } while (b);
+    const auto retired = limit + m.replenished - m.left;
 #ifdef PS5_ARM_DISPATCH_STATS
     if (m.links) {
-        dispatch.entries += limit != m.left;
-        if (m.refused) exit = "refused";
+        dispatch.entries += retired != 0;
+        if (scalar && scalar->calls.pending_ret) exit = "stop";
+        else if (m.refused) exit = "refused";
         else if (m.pc == stop) exit = "stop";
         else if (m.pc == service) exit = "service";
         else if (!m.left) exit = "budget";
@@ -569,10 +602,10 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     modified = m.modified;
     mxcsr = m.mxcsr;
 #ifdef PS5_ARM_MEMORY_STATS
-    memory_stats.charges += limit - m.left;
+    memory_stats.charges += retired;
 #endif
-    charges += limit - m.left;
-    entries += limit != m.left;
-    return limit - m.left;
+    charges += retired;
+    entries += retired != 0;
+    return retired;
 }
 }

@@ -1,4 +1,7 @@
 #include "runtime/service_index.hpp"
+#ifdef PS5_ARM_NATIVE_SERVICES
+#include "runtime/native_scalar_calls.hpp"
+#endif
 #include "runtime/callback_stack.hpp"
 #ifdef PS5_ARM_OUTER_CLOCK
 #include "runtime/outer_clock.hpp"
@@ -294,7 +297,7 @@ void ThreadWaits::sleep_on_queue(const Event& e, uint64_t caller) {
 }
 
 Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
-                        ServiceIndex* index) {
+                        ServiceIndex* index, [[maybe_unused]] NativeScalarCalls* scalar) {
 #ifdef PS5_ARM_OUTER_CLOCK
     OuterClock::Scope dispatch_scope(OuterClock::dispatch, checked_return
         ? OuterClock::Kind::checked : OuterClock::Kind::regular);
@@ -302,6 +305,11 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
     if (index && !allowed.empty()) throw std::invalid_argument("multiple_service_allowlists");
     using cpu::Reason;
     if (runnable.empty()) throw std::logic_error("no_runnable_threads");
+#ifdef PS5_ARM_NATIVE_SERVICES
+    if (scalar && (checked_return || !fast_service_ret || runnable.size() != 1 ||
+                   !trace_counts.empty() || scalar_trace || scoped_slice_sequence))
+        scalar = nullptr;
+#endif
     for (;;) {
         auto thread = runnable[next];
         const bool stopped = cancelled();
@@ -325,7 +333,21 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
             checked_return->thread == thread)
             fast = engine.try_checked_service_ret(thread, quantum, deadline, stop, checked_return->exit);
         checked_return = nullptr;
-        auto exit = fast ? std::move(*fast) : engine.run(thread, quantum, deadline, stop);
+        auto exit = [&] {
+            if (fast) return std::move(*fast);
+#ifdef PS5_ARM_NATIVE_SERVICES
+            if (scalar) {
+                auto& request = scalar->request;
+                // Each trap ends its quantum. Reserve both the checked RET and
+                // a fresh caller quantum before allowing any helper effect.
+                request.max_calls = (max_ticks - elapsed) / 2;
+                request.completed = request.pending_ret = 0;
+                if (request.max_calls)
+                    return scalar->native.run_with_scalar(thread, quantum, deadline, stop, request);
+            }
+#endif
+            return engine.run(thread, quantum, deadline, stop);
+        }();
         if (measured_engine_time) {
             const auto finished = Clock::now();
             *measured_engine_time += finished - started;
@@ -335,6 +357,26 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
         }
         last_state = exit.state;
         if (fast) ++fast_service_returns;
+#ifdef PS5_ARM_NATIVE_SERVICES
+        if (scalar && (scalar->request.completed || scalar->request.pending_ret)) {
+            const auto& request = scalar->request;
+            if (request.completed > request.max_calls ||
+                (request.pending_ret && request.completed == request.max_calls))
+                throw std::logic_error("invalid_scalar_budget");
+            const auto calls = unsigned(request.completed);
+            elapsed += 2 * calls;
+            fast_service_returns += calls;
+            main_services += calls;
+            continued_calls += calls;
+            if (measured_engine_time) {
+                scalar->completed += calls;
+                scalar->pending += bool(request.pending_ret);
+            }
+#ifdef PS5_ARM_OUTER_CLOCK
+            OuterClock::compiled_returns(calls);
+#endif
+        }
+#endif
         if (exit.reason == Reason::budget) {
             if (scoped_slice_sequence) {
                 // The engine exposes a budget, not an instruction retirement

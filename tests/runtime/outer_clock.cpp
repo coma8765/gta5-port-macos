@@ -91,7 +91,25 @@ static void upper_only() {
     check(row.valid && row.elapsed[Timer::other] == 4 && !row.boundaries.checked);
 }
 
+static void compiled_scalar(bool upper) {
+    Timer clock(true, 100, !upper, upper);
+    Timer::Scope call(Timer::dispatch, 102);
+    Timer::Scope engine(Timer::engine, 104);
+    Timer::Scope scalar(Timer::handler, 109, Timer::Kind::scalar);
+    scalar.finish(114);
+    engine.finish(120);
+    Timer::compiled_returns(1);
+    call.finish(123);
+    const auto row = clock.close(1, 100, 125);
+    check(row.valid && row.boundaries.checked == 1 && row.boundaries.fast == 1);
+    check(row.visits == decltype(row.visits){0, 3, 3, 1, 0, 0, 0});
+    check(row.elapsed[Timer::handler] == 5 && row.elapsed[Timer::engine] == (upper ? 0 : 11));
+    check(row.elapsed[Timer::dispatch] == (upper ? 0 : 5) && row.elapsed[Timer::other] == (upper ? 20 : 4));
+}
+
 int main() {
+    compiled_scalar(false);
+    compiled_scalar(true);
     boundaries();
     upper_only();
     Timer clock(true, 100);

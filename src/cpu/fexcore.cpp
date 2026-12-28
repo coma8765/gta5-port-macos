@@ -13,6 +13,7 @@
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
 #include "arm_native.hpp"
+#include "native_service_text.hpp"
 #endif
 #include "fex_checked_plan.hpp"
 #include "fex_goal30.hpp"
@@ -1174,7 +1175,7 @@ struct FexExecutor::Impl {
         auto& run = hooks.run;
         auto& frame = *thread->CurrentFrame;
         auto& cpu = frame.State;
-        const auto initial = r.remaining;
+        auto initial = r.remaining;
         const auto entry = r.pc;
         bool train = false;
         const auto start = detailed_timing ? now() : 0;
@@ -1394,9 +1395,17 @@ struct FexExecutor::Impl {
                         fp_enabled = !fpcr && (fp.mxcsr & ~63u) == 0x1f80;
                     }
                     uint32_t status = fp_enabled ? fp.mxcsr : 0;
+                    arm_native::ScalarRun* scalar = nullptr;
+#ifdef PS5_ARM_SERVICE_RESUME
+                    if (r.scalar && compact && fp_enabled && lazy_state && resume_services &&
+                        !verify_services && !profit && r.primary && !(current & 0x30000))
+                        scalar = r.scalar;
+#endif
+                    const auto before = scalar ? scalar->calls.completed : 0;
+                    const auto closed = scalar ? scalar->closed : 0;
                     n = arm->execute(b, memory, cpu.gregs, cpu.xmm.sse.data, cpu.avx_high,
                                      status, modified, current,
-                                     r.pc, available, r.stop, r.service, r.cancelled, scoped_ss);
+                                     r.pc, available, r.stop, r.service, r.cancelled, scoped_ss, scalar);
                     if (n) {
                         if (compact) compact_flags = current;
                         else ctx->SetFlagsFromCompactedEFLAGS(thread, current);
@@ -1406,7 +1415,22 @@ struct FexExecutor::Impl {
                         }
                         run.VectorDirty |= modified;
                         native += n;
-                        r.remaining -= n;
+                        if (scalar) {
+                            // FEX_FRAME charges INT3 as a service, never as a
+                            // generated instruction. As with the paused fast
+                            // path, the session accounts for checked C3 itself.
+                            const auto hits = scalar->calls.completed - before;
+                            services += hits;
+                            initial += scalar->closed - closed;
+                            r.remaining += scalar->closed - closed;
+                            r.remaining -= n + hits;
+                            if (scalar->calls.pending_ret) {
+                                ++services;
+                                --r.remaining;
+                                if (detailed_timing) arm->ticks += mach_absolute_time() - start_ticks;
+                                return leave(Boundary::stop);
+                            }
+                        } else r.remaining -= n;
                     }
                 }
                 if (detailed_timing) arm->ticks += mach_absolute_time() - start_ticks;
