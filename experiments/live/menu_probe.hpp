@@ -3,6 +3,7 @@
 #include <array>
 #include <charconv>
 #include <cstdint>
+#include <ostream>
 #include <stdexcept>
 #include <string_view>
 
@@ -10,8 +11,15 @@ namespace ps5::runtime::live_profile {
 // One sample per successful connected read. Retired surface IDs, including
 // gaps for blank flips, match the existing flip-N.ppm readback convention.
 struct MenuProbe {
+    struct Button {
+        uint32_t mask;
+        std::string_view name;
+    };
+    static constexpr std::array<Button, 2> script{{{0x40, "down"}, {0x4000, "cross"}}};
+
     std::array<uint64_t, 3> targets{};
     uint64_t sequence{};
+    std::array<uint64_t, 2 * script.size()> delivery_surfaces{};
     uint64_t automatic_dispatches{}, automatic_flips{}, chain_dispatches{};
     unsigned captures{}, deliveries{};
 
@@ -43,14 +51,28 @@ struct MenuProbe {
         return true;
     }
 
+    bool pending() const {
+        return captures <= script.size() && deliveries < captures * 2;
+    }
+
     uint32_t buttons() const {
-        if (deliveries == 0 && captures == 1) return 0x40;   // Down
-        if (deliveries == 2 && captures == 2) return 0x4000; // Cross
-        return 0;
+        return pending() && deliveries % 2 == 0 ? script[deliveries / 2].mask : 0;
     }
 
     void delivered() {
-        if (captures <= 2 && deliveries < captures * 2) ++deliveries;
+        // Sampling precedes the guest write. Only a successful read reaches here.
+        if (pending()) delivery_surfaces[deliveries++] = sequence;
+    }
+
+    void print_input(std::ostream& out) const {
+        out << R"("menu_deliveries":)" << deliveries << R"(,"menu_events":[)";
+        for (unsigned i = 0; i < deliveries; ++i) {
+            if (i) out << ',';
+            out << R"({"event":")" << (i % 2 ? "release" : "press")
+                << R"(","button":")" << script[i / 2].name
+                << R"(","surface":)" << delivery_surfaces[i] << '}';
+        }
+        out << ']';
     }
 };
 }

@@ -7,7 +7,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from session_matrix import evidence, launch, main, references, session_seconds
+from session_matrix import check_menu_input, evidence, launch, main, references, session_seconds
+
+
+def menu_events(down=10, down_release=10, cross=20, cross_release=29):
+    return [dict(button="down", event="press", surface=down),
+            dict(button="down", event="release", surface=down_release),
+            dict(button="cross", event="press", surface=cross),
+            dict(button="cross", event="release", surface=cross_release)]
 
 
 def report(warm=False, blocks=5, charges=17, sequence=30):
@@ -28,6 +35,24 @@ class MatrixTests(unittest.TestCase):
                 evidence(log, False, 30)
         with self.assertRaises(RuntimeError):
             evidence(report(), True, 30)
+
+    def test_menu_input(self):
+        targets = (1, 3, 5)
+        events = menu_events(1, 2, 3, 4)
+        check_menu_input(dict(menu_deliveries=4, menu_events=events), targets)
+        check_menu_input(dict(menu_deliveries=4, menu_events=menu_events(2, 2, 3, 3)), targets)
+        with self.assertRaises(RuntimeError):
+            check_menu_input(dict(menu_deliveries=4.0, menu_events=events), targets)
+        for bad in (None, {}, events[:-1], events + events[:1], [None, *events[1:]],
+                    [dict(button="down", event="press"), *events[1:]],
+                    [dict(events[0], extra=0), *events[1:]],
+                    [dict(events[0], button="cross"), *events[1:]],
+                    [dict(events[0], event="release"), *events[1:]],
+                    menu_events(True, 2, 3, 4), menu_events(1, 2.0, 3, 4), menu_events(1, 2, "3", 4),
+                    menu_events(0, 2, 3, 4), menu_events(2, 1, 3, 4), menu_events(1, 3, 3, 4),
+                    menu_events(1, 2, 2, 4), menu_events(1, 2, 4, 3), menu_events(1, 2, 3, 5)):
+            with self.subTest(events=bad), self.assertRaises(RuntimeError):
+                check_menu_input(dict(menu_deliveries=4, menu_events=bad), targets)
 
     def test_exact_menu_readbacks(self):
         # Two tiny selection positions with identical color histograms, plus
@@ -66,6 +91,9 @@ class MatrixTests(unittest.TestCase):
                     launch(root, root, root, (10, 20, 30), expected, root / name, False,
                            required_flips="shared_indexed_flips")
 
+            with self.assertRaisesRegex(RuntimeError, "missing or invalid menu events"):
+                probe("missing_events", samples)
+            result["menu_events"] = menu_events()
             probe("exact", samples)
             # Keep the reference set fixed. Neither input delivery nor a
             # visually plausible near-match can substitute for exact pixels.
@@ -156,7 +184,7 @@ class MatrixTests(unittest.TestCase):
             requests = set()
             runs = []
 
-            result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4,
+            result = dict(executed=True, reason="menu_probe_complete", menu_deliveries=4, menu_events=menu_events(),
                           specialized_attempts=0, worker_create_errors=0, cpu_feedback_draws=0,
                           feedback_dispatches=7, shared_feedback_draws=7)
 

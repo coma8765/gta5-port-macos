@@ -83,10 +83,18 @@ counts need independent alignment to the session’s retired surface IDs.
 
 Each launch uses a new process with `--execute-session --menu-probe-flips A,B,C`.
 The probe starts neutral. After each of the first two captures the next two
-successful guest pad reads deliver the press and release. Missing reads, skipped
-surfaces and specialized renderer attempts stop the probe. Indexed commands
-are eligible after shader and binding validation. The probe checks the selected
-renderer before its first append and counts shared flips after retirement.
+successful guest pad reads deliver the press and release. The private probe
+report keeps `menu_deliveries` and records each successful transition in
+`menu_events` with its `event`, `button` and most recently retired `surface` ID.
+The matrix requires both Down events in `[A, B)` and both Cross events in
+`[B, C)`, with each press followed by its release on the same or a later
+surface. These IDs locate the reads in the session. They cannot establish
+which draw, if any, used the input.
+
+Missing reads, skipped surfaces and specialized renderer attempts stop the
+probe. Indexed commands are eligible after shader and binding validation. The
+probe checks the selected renderer before its first append and counts shared
+flips after retirement.
 The driver requires every indexed flip to be accounted for. Each Animal Well
 launch must retire an ordered automatic flip. Each launch of The Pathless
 must retire a shared indexed Metal flip. The driver reports chain submissions
