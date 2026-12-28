@@ -21,6 +21,12 @@ fragment float4 ps(constant uint *push [[buffer(0)]], device const float4 *color
     if (sizes[1] != 32 || push[2] != 2) return float4(0);
     return colors[1]*image.sample(s,float2(0.5f,2.0f));
 }
+fragment float4 ps_bgra(constant uint *push [[buffer(0)]], device const float4 *uv [[buffer(1)]],
+                       device const float4 *params [[buffer(2)]], constant uint *sizes [[buffer(25)]],
+                       texture2d<float> image [[texture(0)]], sampler s [[sampler(0)]]) {
+    if (sizes[1] != 16 || sizes[2] != 32 || push[10] != 2) return float4(0);
+    return image.sample(s,uv[0].xy,bias(params[1].x));
+}
 )msl";
 
 using Words = std::vector<Word>;
@@ -34,11 +40,15 @@ struct Fixture {
     struct Memory {
         const SubmissionCapture& capture;
         bool stale{};
+        Address stale_padding{};
+        mutable std::vector<Address> reads;
         void read_ordered_image(Address a, std::span<uint8_t> data) const {
             for (const auto& r : capture.resources)
                 if (a >= r.address && a+data.size() <= r.address+r.bytes.size()) {
                     std::memcpy(data.data(),r.bytes.data()+(a-r.address),data.size());
+                    reads.push_back(a);
                     if (stale) data.front() ^= 1;
+                    if (a == stale_padding) data.back() ^= 1;
                     return;
                 }
             throw std::runtime_error("out of range");
@@ -49,7 +59,7 @@ struct Fixture {
         auto& r = capture.resources.emplace_back(address,std::vector<uint8_t>(words.size()*4));
         std::memcpy(r.bytes.data(),words.data(),r.bytes.size());
     }
-    void stage(Word header, Word code, bool vertex, const Words& users) {
+    void stage(Word header, Word code, bool vertex, const Words& users, bool ordinary = false) {
         const Word slot = vertex ? 0xc8 : 8, first = vertex ? 0x8c : 12;
         Words h(56);
         h[0]=0x34333231; h[1]=0x18; h[2]=header+128; h[4]=code; h[8]=header+96;
@@ -58,6 +68,9 @@ struct Fixture {
         std::fill_n(h.begin()+46,6,UINT32_MAX);
         if (vertex) {
             h[50]=0xffff0000; h[51]=2; h[12]=header+208; h[20]=2; h[52]=0x00020902; h[53]=0x00020b03;
+        } else if (ordinary) {
+            h[34]=header+208; h[38]=header+216;
+            h[43]|=3<<16; h[44]=1<<16; h[52]=0x80080000; h[53]=0x8010; h[54]=12;
         } else {
             h[34]=header+208; h[38]=header+212;
             h[43]|=2<<16; h[44]=1<<16; h[52]=0x48000; h[53]=12;
@@ -101,6 +114,30 @@ struct Fixture {
             return IndexedSampleView{rgb10a2_dcc_layout(0x10000,0x20000,2,1),tiles};
         };
     }
+    void bgra(bool srgb = false) {
+        bind_dcc_sample = {};
+        std::erase_if(capture.resources,[](const auto& r) { return r.address==0x4000 || r.address==0x5000; });
+        const Words users{0x100,0xc0000000u | ((srgb ? 130u : 56u)<<20),0x20001,0x90900f2e,0,0x700000,0,0,
+                          0xa000,16<<16,2,0x4dfac,0x612,0xfff000,0x06f00000,0,0xb000,16<<16,1,0x4dfac};
+        stage(0x4000,0x5000,false,users,true);
+        add(0xb000,{0x3f000000,0x3fc00000,0,0}); // (0.5,1.5) clamps to the last row.
+        Words pixels(65536/4);
+        // Standard64KB, 8x9. Texels (3,8) and (4,8) straddle two microtiles.
+        pixels[67]=0x40ff0080;
+        pixels[96]=0x40ffff80;
+        add(0x10000,pixels);
+        auto& ps = draw.fragment;
+        // The shader uses UV then bias, in reverse order of the direct V#s.
+        ps.bindings[0]={0,65,CompiledBindingKind::storage_buffer,CompiledBindingRole::guest_buffers,2,false,
+                        {0xb000,16<<16,1,0,0xa000,16<<16,2,0},{16,32},{16,32},{false,false},{false,false}};
+        ps.bindings[1].guest_descriptor.assign(users.begin(),users.begin()+8);
+        ps.bindings[2].guest_descriptor.assign(users.begin()+12,users.begin()+16);
+        ps.memory_offset_dword=20;
+        ps.shader_data_dwords=21;
+        ps.push_constants.resize(84);
+        std::memcpy(ps.push_constants.data(),users.data(),80);
+        for (Word i=16;i<20;++i) ps.shader_data_user_words.push_back(i);
+    }
 };
 
 void reject(std::string_view reason, auto run) {
@@ -108,19 +145,88 @@ void reject(std::string_view reason, auto run) {
     catch (const Error& error) { if (reason == error.reason) return; throw; }
     throw std::runtime_error("accepted invalid binding");
 }
+void check_resources() {
+    Fixture f;
+    f.bgra();
+    auto resolve = [&] {
+        return indexed_resources::Resolver(indexed_binding_inputs(f,f.draw)).resolve();
+    };
+    const auto resources = resolve();
+    const auto& sample = std::get<IndexedBgraSample>(resources.sample);
+    const auto& view = sample.layout;
+    if (f.memory.reads.size() < 3 || view.width != 8 || view.height != 9 || view.srgb || sample.tiles.size() != 65536 ||
+        !std::ranges::equal(std::span(f.memory.reads).last(3),std::array<Address,3>{0xb000,0xa000,0x10000}) ||
+        resources.fragment.size() != 2 || resources.fragment[0].size() != 16 || resources.fragment[1].size() != 32)
+        throw std::runtime_error("wrong indexed resources");
+    const auto pixels = unpack_indexed_bgra(view,sample.tiles);
+    if (pixels.size() != 8*9*4 || pixels[67*4] != 128 || pixels[68*4+1] != 255 ||
+        pixels[67*4+2] != 255 || pixels[68*4+3] != 64)
+        throw std::runtime_error("wrong standard microtiles");
+
+    reject("indexed_sample_mismatch",[&] { unpack_indexed_bgra(view,std::span(sample.tiles).first(65535)); });
+    f.memory.stale_padding = 0x10000;
+    reject("changed_indexed_binding",resolve);
+    f.memory.stale_padding = 0;
+    f.capture.resources.back().bytes.pop_back();
+    reject("missing_range",resolve);
+    f.capture.resources.back().bytes.push_back(0);
+    f.add(0x1fffc,{0});
+    reject("overlapping_snapshot",resolve);
+    f.capture.resources.pop_back();
+    auto inputs = indexed_binding_inputs(f,f.draw);
+    inputs.fragment.layout.direct_samplers.set(24);
+    reject("invalid_indexed_sample",[&] { indexed_resources::Resolver(inputs).resolve(); });
+    // Change reflection, live SH and push data together. The descriptor
+    // decoder must reject unsupported controls even when all three agree.
+    auto change = [&](Word slot, Word value) {
+        auto& ps = f.draw.fragment;
+        ps.bindings[slot<8 ? 1 : 2].guest_descriptor[slot<8 ? slot : slot-12] = value;
+        f.bindings.sh[12+slot] = value;
+        std::memcpy(ps.push_constants.data()+4*slot,&value,4);
+    };
+    constexpr Word invalid_bits[]{1,0x100,0x1000,0x10000,1,1,1,1,0,0,0,0,1,1,1,1};
+    for (Word slot = 0; slot < std::size(invalid_bits); ++slot) {
+        if (!invalid_bits[slot]) continue;
+        const auto saved = f.bindings.sh.at(12+slot);
+        change(slot,saved ^ invalid_bits[slot]);
+        reject(slot<8 ? "invalid_indexed_bgra" : "invalid_indexed_sampler",resolve);
+        change(slot,saved);
+    }
+    change(2,0x0fffcfff); // Full padded image exceeds the shared read budget.
+    reject("invalid_indexed_read",resolve);
+
+    // The last row and column each extend one texel into another tile.
+    change(1,56u<<20);
+    change(2,(128u<<14)|32);
+    auto& tiles = f.capture.resources.back().bytes;
+    tiles.resize(4*65536);
+    for (unsigned i=1;i<=3;++i) tiles[i*65536] = i;
+    const auto padded = std::get<IndexedBgraSample>(resolve().sample);
+    const auto rows = unpack_indexed_bgra(padded.layout,padded.tiles);
+    if (padded.tiles.size()!=tiles.size() || rows.size()!=129*129*4 ||
+        rows[128*4]!=1 || rows[128*129*4]!=2 || rows.back()!=0 || rows[rows.size()-4]!=3)
+        throw std::runtime_error("wrong padded BGRA block pitch");
+    change(0,0xffffff00);
+    change(1,(56u<<20)|255);
+    reject("invalid_indexed_bgra",resolve);
+}
+
 void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     Fixture f;
     auto vs = @{@"entry_point":@"vs",@"inputs":@[
         @{@"location":@2,@"scalar":@"float",@"width":@32,@"components":@4},
         @{@"location":@3,@"scalar":@"float",@"width":@32,@"components":@4}],
         @"resources":@[],@"push_constant":NSNull.null,@"buffer_size_table_index":NSNull.null};
+    auto resources = [](NSNumber* buffers, NSNumber* texture, NSNumber* sampler) {
+        return @[
+          @{@"set":@0,@"binding":@65,@"count":buffers,@"metal_index":@1,@"type":@"storage_buffer",@"needs_byte_size":@YES},
+          @{@"set":@0,@"binding":@68,@"count":@1,@"metal_index":texture,@"type":@"sampled_image",@"needs_byte_size":@NO,
+            @"shape":@"2d",@"sample_scalar":@"float"},
+          @{@"set":@0,@"binding":@122,@"count":@1,@"metal_index":sampler,@"type":@"sampler",@"needs_byte_size":@NO}];
+    };
     NSMutableDictionary* ps = [@{@"entry_point":@"ps",@"buffer_size_table_index":@25,
         @"push_constant":@{@"metal_index":@0,@"declared_bytes":@128,@"dwords":@32,@"active_member_ranges":@1},
-        @"resources":@[
-          @{@"set":@0,@"binding":@65,@"count":@1,@"metal_index":@1,@"type":@"storage_buffer",@"needs_byte_size":@YES},
-          @{@"set":@0,@"binding":@68,@"count":@1,@"metal_index":@3,@"type":@"sampled_image",@"needs_byte_size":@NO,
-            @"shape":@"2d",@"sample_scalar":@"float"},
-          @{@"set":@0,@"binding":@122,@"count":@1,@"metal_index":@2,@"type":@"sampler",@"needs_byte_size":@NO}],
+        @"resources":resources(@1,@3,@2),
         @"outputs":@[@{@"location":@0,@"scalar":@"float",@"width":@32,@"components":@4}]} mutableCopy];
     IndexedBatchItem item{[library newFunctionWithName:@"vs"],[library newFunctionWithName:@"ps"],nil,
         ps,15,15,4,0,{0,0,64,4,0,0,64,4}};
@@ -177,9 +283,30 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     f.tiles.push_back(0);
     ps[@"buffer_size_table_index"]=@9;
     reject("invalid_indexed_size_table",run);
+
+    item.fragment = [library newFunctionWithName:@"ps_bgra"];
+    ps[@"entry_point"]=@"ps_bgra";
+    ps[@"buffer_size_table_index"]=@25;
+    ps[@"resources"]=resources(@2,@0,@0);
+    for (bool srgb : {false,true}) {
+        Fixture ordinary;
+        ordinary.bgra(srgb);
+        const auto pixels = replay_bound_indexed_batch(queue,target,initial,item,vs,
+            indexed_binding_inputs(ordinary,ordinary.draw));
+        // Green averages black and white in linear space. Only blue changes between views.
+        if (pixels.size()!=initial.size()) throw std::runtime_error("short BGRA output");
+        for (size_t i=0;i<pixels.size();i+=4)
+            if (std::abs(int(pixels[i])-(srgb ? 55 : 128))>1 || (pixels[i+1]!=127 && pixels[i+1]!=128) ||
+                pixels[i+2]!=255 || pixels[i+3]!=64)
+                throw std::runtime_error("wrong indexed BGRA sample or buffer order");
+    }
 }
 }
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--resources") {
+        check_resources();
+        return 0;
+    }
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory) return 77;

@@ -2,6 +2,7 @@
 #include "scoped_indexed_compiler.hpp"
 #include "scoped_indexed_raster_queue.hpp"
 #include "scoped_ordered_indexed.hpp"
+#include "runtime/agc_submission.hpp"
 
 namespace ps5::runtime::live_profile {
 std::optional<IndexedCompilerTools> indexed_live_tools();
@@ -64,6 +65,10 @@ public:
             throw std::runtime_error("incomplete_indexed_passes");
         if (!tools) reject_unbound_indexed_pass(capture,passes.front());
         raster.inherited(capture);
+        // Indexed dependency capture adds resources after the initial AGC
+        // check. Keep descriptor padding out of the compiler input too.
+        for (const auto& r : capture.resources)
+            exclude_agc_descriptor(descriptor,r.address,r.bytes.size());
         IndexedCompilerJob job(*tools,capture,plan.draws,stop);
         const auto provider = live_indexed_provider(job,raster);
         if (!provider.draw()) throw std::runtime_error("indexed_metal_unavailable");

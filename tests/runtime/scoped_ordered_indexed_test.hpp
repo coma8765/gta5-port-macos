@@ -160,7 +160,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
     conditional.retired_other(child,true);
     blocked(conditional,second);
 
-    for (std::string_view mode : {"unbound","stale","rollback","commit"}) {
+    for (std::string_view mode : {"unbound","descriptor","stale","rollback","commit"}) {
         tools.spirv_val = mode=="stale" ? "/fixture/stale" : "/fixture/valid";
         IndexedLiveQueue queue(mode=="unbound" ? std::nullopt : std::optional{tools},false,{});
         auto successor = queue.pending(input,true);
@@ -168,9 +168,11 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         work.launches.push_back({state,{}});
         InterruptedCommit interrupted(engine);
         auto& host = mode=="rollback" ? static_cast<cpu::Engine&>(interrupted) : engine;
-        ScopedWriteSet journal(host,mappings,input,descriptor);
+        // The last eight bytes of the AGC descriptor overlap a dependency.
+        const auto packet = mode=="descriptor" ? bindings.front().index.base-8 : descriptor;
+        ScopedWriteSet journal(host,mappings,input,packet);
         try {
-            queue.stage(host,mappings,input,descriptor,plan,journal,[]{return 0ull;},work,bindings);
+            queue.stage(host,mappings,input,packet,plan,journal,[]{return 0ull;},work,bindings);
             pristine();
             journal.commit();
             queue.publish(std::move(successor));
@@ -187,6 +189,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
             engine.write(input.commands.address,commands);
         } catch (const gpu::Error& e) {
             if (mode=="unbound") check(std::string_view(e.reason)=="unsupported_indexed_offscreen_draw" && !work.next);
+            else if (mode=="descriptor") check(std::string_view(e.reason)=="agc_descriptor_alias" && !work.next);
             else if (mode=="stale") check(std::string_view(e.reason)=="indexed_pair_manifest_mismatch" && work.next==1);
             else throw;
         } catch (const std::runtime_error& e) {

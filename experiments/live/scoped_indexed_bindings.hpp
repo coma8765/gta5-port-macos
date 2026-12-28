@@ -4,7 +4,8 @@
 
 namespace ps5::runtime::live_profile {
 // Borrows the authenticated draw and pass request until synchronous replay.
-// Only the separately guarded sampled plane can be outside the capture.
+// Standard tiles use the same ordered, snapshot-checked read as buffers.
+// Only the separately guarded DCC planes can be outside the capture.
 inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, const gpu::CompiledDraw& draw) {
     const auto& capture = request.capture;
     const auto& pass = request.bindings;

@@ -9,6 +9,7 @@
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_bgra.hpp"
 #include <string_view>
 #include "gpu/tiled.hpp"
 #include "gpu/vertex_range.hpp"
@@ -485,19 +486,11 @@ class Snapshotter {
                 }
                 if (declared && declared->direct_images[i] && d[3] == 0x90900f2e) {
                     if (auto image = image_words()) {
-                        const auto& t = *image;
-                        const auto base = (Address(t[0]) << 8) | (Address(t[1] & 255) << 40);
-                        const auto format = t[1] & ~0xc00000ffu;
-                        if (!base || base % 65536 || (format != (56u<<20) && format != (130u<<20)) ||
-                            (t[2] & ~0x0fffcfffu) || t[4] || t[5] != 0x700000 || t[6] || t[7])
-                            missing(base,4);
-                        else {
-                            const Word width = 1 + (t[1] >> 30) + ((t[2] & 4095) << 2);
-                            const Word height = 1 + (t[2] >> 14);
-                            const auto bytes = Address((width+127)/128)*((height+127)/128)*65536;
+                        if (const auto layout = gpu::indexed_bgra_layout(*image)) {
+                            const auto [base,bytes] = layout->color;
                             if (mappings.gpu_readable(engine,base,bytes)) fetch(base,bytes);
                             else missing(base,bytes);
-                        }
+                        } else missing((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),4);
                     }
                     continue;
                 }
