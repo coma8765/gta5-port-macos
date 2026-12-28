@@ -14,6 +14,13 @@ frames. Count actual presentations independently of packets and offscreen
 renders. If either revision lacks a usable menu, report the comparison
 as unavailable and describe candidate compatibility separately.
 
+**Check native mode before scheduling a comparison.** The default baseline
+`44fa9ca8` uses legacy graphs. The separately pinned `5fbc7622` uses owner
+graphs v1. The single-graph generator from #1066 uses owner graphs v2.
+Neither historical pin supports a matched comparison against v2. Record
+startup and menu deltas as unavailable across these modes. Keep production
+execution enabled. The examples below apply only to compatible pairs.
+
 Use the same quiet Apple silicon Mac on AC power without rebooting. Keep
 both inputs and all logs private. Build each revision in its own directory
 with matching Release options, selected Unicorn and FEX archives and the
@@ -55,7 +62,12 @@ digests and rechecks them before each run. Supplying the environment cannot
 establish that the pinned baseline implements indexed compilation. Startup
 stops before compiler use. Omit all three only for startup-only controls.
 
-Without a recipe, comparison requires byte-identical headers and paths.
+Both modes of collection check the registry and every generated header
+against the checkout's owner graph version. Regenerate after changes to
+`arm_native.py`, `native_fp.py` or `native_graph_emit.py`, then rebuild.
+Both archives must record the same graph emitter digest and execution
+mode. Old archives without that evidence cannot establish comparability.
+Without a recipe, comparison also requires byte-identical headers and paths.
 With a recipe, each archive retains its exact header hashes, paths, registry
 and scalar generator hashes. Cross-revision comparison matches recipe,
 ordered immutable guest spans and entries instead of generated block bodies.
@@ -98,8 +110,16 @@ private archives only. It does not start a session or collect measurements.
 python3 -B tools/session_report.py "$PRIVATE/base" "$PRIVATE/trial"
 ```
 
+For the separate owner-v1 control, supply the following full revision as
+the baseline driver's revision and pass it explicitly to the checker.
+
+```sh
+pin=5fbc7622cf16c2318e57d0fa988e0ae838f3aeeeb581daf6034c7a37f9d6bd73
+python3 -B tools/session_report.py "$PRIVATE/base" "$PRIVATE/trial" --baseline-revision "$pin"
+```
+
 Keep each original `results.json` beside its `a-0`, `b-0`, … directories with
-`stdout` and `stderr`. The checker requires the pinned baseline above, distinct
+`stdout` and `stderr`. The checker requires the selected baseline, distinct
 binaries, matching Release environments and ordered inputs, checked FEX,
 and repeated samples. It rechecks packet and native counters against the
 logs and requires one qualification cache hit per measured run. Startup
@@ -135,7 +155,8 @@ the following fields.
   or null throughout, and `host_present_ns` as strictly increasing integer
   host timestamps for actual presentations within the window.
 
-Only host presentations contribute to FPS. N timestamps span N−1 intervals.
+Guest, runtime and GPU durations from frame telemetry cannot replace
+presentation timestamps. Only host presentations contribute to FPS. N timestamps span N−1 intervals.
 The checker reports median and range across runs, counts per sample, and
 candidate minus baseline FPS only for matched measured menus. A missing
 baseline menu leaves that delta null. Compatibility remains a separate

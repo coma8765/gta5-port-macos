@@ -64,12 +64,15 @@ class SessionBenchTests(unittest.TestCase):
     def test_compare_matches_each_input_and_requires_completed_runs(self):
         row = dict(score(REPORT, LOG, 0), exit_code=0, peers=0, reason="submission_ready")
         rows = [dict(row, elapsed_ms=t) for t in (10, 20)]
-        base = dict(context={"cpu": "same"}, a=rows, b=rows, revision="a" * 64, warmup=rows,
+        native = dict(mode="owner-v2", graph="1"*64, generator="2"*64, emitter="3"*64,
+                      registry="4"*64, programs=["5"*64], recipe=None)
+        ctx = dict(cpu="same", generated=native, headers=["6"*64], settings={"PS5_ARM_NATIVE_HEADERS":"one"})
+        base = dict(context=ctx, a=rows, b=rows, revision="a" * 64, warmup=rows,
                     summary={k: summary(rows) for k in "ab"})
         new = dict(base, revision="b" * 40, b=[dict(r, elapsed_ms=12) for r in rows])
         new["summary"] = {k: summary(new[k]) for k in "ab"}
         self.assertEqual([r["delta_ms"] for r in compare(base, new)], [0, -3])
-        for bad in (base, dict(new, context={"cpu": "other"}), dict(new, b=rows * 2),
+        for bad in (base, dict(new, context=dict(ctx, cpu="other")), dict(new, b=rows * 2),
                     dict(new, warmup=[]), dict(new, a=[dict(r, presentation_fps=1) for r in rows]), dict(new, a=[dict(r, peers=1) for r in rows]),
                     dict(new, a=[dict(r, command_words=24) for r in rows])):
             with self.subTest(trial=bad), self.assertRaises(ValueError):

@@ -19,6 +19,11 @@ else:
     import ssh_bench as bench
 
 
+BASE = "44fa9ca8c2d27cf79fcab759d5c33bac4a44f2069515a97ecf1f8b1dc89ad1b0"
+OWNER_BASE = "5fbc7622cf16c2318e57d0fa988e0ae838f3aeeeb581daf6034c7a37f9d6bd73"
+BASE_MODES = {BASE: "legacy", OWNER_BASE: "owner-v1"}
+
+
 OPTIONS = ["--execute-session", "--extended-mappings", "--validate-runtime",
            "--stop-after-first-submission", "--scoped-seconds", "1200"]
 
@@ -88,14 +93,19 @@ def launch_env(indexed):
     return env
 
 
-def native_program(header, scoped_sources):
+def native_program(header, scoped_sources, version=0):
     # Code generation may change. Match the immutable guest bytes, their
     # addresses, and the ordered entry table independently of block bodies.
     identity = hashlib.sha256()
     table = None
     populated = set()
+    markers = []
     with header.open("rb") as lines:
         for line in lines:
+            if b"PS5_ARM_OWNER_GRAPHS" in line or b"PS5_ARM_DATA_OFFSETS" in line:
+                markers.append(line.strip())
+            if version == 2 and b"control_graph" in line:
+                raise ValueError("stale control graph")
             if scoped_sources and b"fp::select_ss<" in line and not re.search(
                     rb"fp::select_ss<[^>]+>\(m, \d+, .+\), \d+\)", line):
                 raise ValueError("regenerate stale scalar source operands")
@@ -112,44 +122,75 @@ def native_program(header, scoped_sources):
                 table = None
     if table or not {b"bytes", b"spans[]", b"entries[]"} <= populated:
         raise ValueError("missing generated program tables")
+    expected = [f"#define PS5_ARM_OWNER_GRAPHS {version}".encode(),
+                b"#define PS5_ARM_DATA_OFFSETS 1"] if version else []
+    if markers != expected:
+        raise ValueError("native graph mode differs from generator")
     return identity.hexdigest()
 
 
 def generated(build, source, headers, recipe):
     registry = build / "native_registry.hpp"
-    if re.findall(r'^#include "([^"]+)"', registry.read_text(), re.M) != headers:
+    body = registry.read_text()
+    if re.findall(r'^#include "([^"]+)"', body, re.M) != headers:
         raise ValueError("native registry differs from configured headers")
     emitter = source / "tools/arm_native.py"
+    graph = source / "tools/native_graph_emit.py"
+    versions = re.findall(r"#define PS5_ARM_OWNER_GRAPHS (\d+)", emitter.read_text())
+    if versions not in ([], ["1"], ["2"]):
+        raise ValueError("unknown owner graph generator")
+    version = int(versions[0]) if versions else 0
+    if (version == 1) != ("control_{name}" in graph.read_text()):
+        raise ValueError("inconsistent graph emitters")
+    if (body.count("#ifdef PS5_ARM_OWNER_GRAPHS") != (len(headers) if version else 0) or
+            body.count("PS5_ARM_OWNER_GRAPHS != 2") != (len(headers) if version == 2 else 0)):
+        raise ValueError("stale native graph registry")
     generator = source / "tools/native_fp.py"
     calls = [line for line in generator.read_text().splitlines() if "fp::select_ss<" in line]
     if len(calls) != 1:
         raise ValueError("unknown scalar generator")
     scoped_sources = "{lhs}" in calls[0]
     paths = list(map(Path, headers))
-    modified = max(p.stat().st_mtime_ns for p in (emitter, generator))
+    modified = max(p.stat().st_mtime_ns for p in (emitter, generator, graph))
     built = (build / "ps5_live").stat().st_mtime_ns
-    if (not recipe.stat().st_size or registry.stat().st_mtime_ns > built or
+    if ((recipe and not recipe.stat().st_size) or registry.stat().st_mtime_ns > built or
             any(not modified <= p.stat().st_mtime_ns <= built for p in paths)):
         raise ValueError("regenerate programs and rebuild ps5_live")
-    return dict(recipe=bench.digest(recipe), generator=bench.digest(generator), emitter=bench.digest(emitter),
-                registry=bench.digest(registry), programs=[native_program(p, scoped_sources) for p in paths])
+    return dict(recipe=bench.digest(recipe) if recipe else None,
+                mode=f"owner-v{version}" if version else "legacy", graph=bench.digest(graph),
+                generator=bench.digest(generator), emitter=bench.digest(emitter),
+                registry=bench.digest(registry), programs=[native_program(p, scoped_sources, version) for p in paths])
 
 
-def comparable(ctx):
-    if "generated" not in ctx:
-        return ctx
-    native = ctx["generated"]
-    if (native.keys() != {"recipe", "generator", "emitter", "registry", "programs"} or
+def comparable(ctx, revision):
+    native = ctx.get("generated")
+    if not isinstance(native, dict) or native.get("mode") not in ("legacy", "owner-v1", "owner-v2"):
+        raise ValueError("comparison unavailable: missing native execution mode")
+    if revision in BASE_MODES and native["mode"] != BASE_MODES[revision]:
+        raise ValueError("native mode inconsistent with pinned revision")
+    if (native.keys() != {"recipe", "mode", "graph", "generator", "emitter", "registry", "programs"} or
+            (native["recipe"] is not None and not re.fullmatch("[a-f0-9]{64}", native["recipe"])) or
             not isinstance(native["programs"], list) or not native["programs"] or
             len(native["programs"]) != len(ctx["headers"]) or
             len(ctx["headers"]) != len(ctx["settings"]["PS5_ARM_NATIVE_HEADERS"].split(";")) or
             not all(re.fullmatch("[a-f0-9]{64}", x) for x in
-                    [native["recipe"], native["generator"], native["emitter"], native["registry"],
+                    [native["graph"], native["generator"], native["emitter"], native["registry"],
                      *native["programs"], *ctx["headers"]])):
         raise ValueError("invalid generated program identity")
+    if native["recipe"] is None:
+        return ctx
     settings = dict(ctx["settings"])
     del settings["PS5_ARM_NATIVE_HEADERS"]
-    return dict(ctx, settings=settings, headers=native["programs"], generated=native["recipe"])
+    return dict(ctx, settings=settings, headers=native["programs"],
+                generated=(native["recipe"], native["mode"], native["graph"]))
+
+
+def check_match(left, right, before, after):
+    a, b = comparable(left, before), comparable(right, after)
+    if left["generated"]["mode"] != right["generated"]["mode"]:
+        raise ValueError("comparison unavailable: different native execution modes")
+    if a != b or before == after:
+        raise ValueError("different conditions or identical revisions")
 
 
 def measure(binary, source, folder, lease, *, warmup, indexed=None):
@@ -213,12 +254,12 @@ def context(build, sources, paths=(), recipe=None):
     if settings.get("CMAKE_BUILD_TYPE") != "Release" or not all(
             settings.get(k) == "ON" for k in ("PS5_CPU", "PS5_FEXCORE", "PS5_FEX_CHECKED_IR")):
         raise ValueError("Release with checked FEX required")
-    if recipe and not source:
+    if not source:
         raise ValueError("missing build source")
     headers = settings["PS5_ARM_NATIVE_HEADERS"].split(";")
     boot = bench.output("sysctl", "-n", "kern.bootsessionuuid")
-    extra = {"generated": generated(build, source, headers, recipe)} if recipe else {}
-    return dict(**extra, indexed=indexed_config(paths), boot=hashlib.sha256(boot.encode()).hexdigest(),
+    native = generated(build, source, headers, recipe)
+    return dict(generated=native, indexed=indexed_config(paths), boot=hashlib.sha256(boot.encode()).hexdigest(),
                 cpu=bench.output("sysctl", "-n", "machdep.cpu.brand_string"),
                 os=bench.output("sw_vers", "-buildVersion"), args=OPTIONS,
                 compiler=bench.output(settings["CMAKE_CXX_COMPILER"], "--version"),
@@ -256,8 +297,7 @@ def validate_series(series):
 def compare(base, trial):
     validate_series(base)
     validate_series(trial)
-    if comparable(base["context"]) != comparable(trial["context"]) or base["revision"] == trial["revision"]:
-        raise ValueError("different conditions or identical revisions")
+    check_match(base["context"], trial["context"], base["revision"], trial["revision"])
     changes = []
     for key in ("a", "b"):
         before, after = base[key], trial[key]
@@ -301,13 +341,14 @@ def main():
     with bench.host_lock(wait=args.wait) as lease:
         args.output.mkdir(mode=0o700)
         conditions = context(build, sources, paths, args.native_recipe)
+        comparable(conditions, args.revision)
         if conditions["inputs"][0] == conditions["inputs"][1]:
             raise ValueError("two different inputs required")
         if args.baseline:
             base = json.loads(args.baseline.read_bytes())
             validate_series(base)
-            if (comparable(conditions) != comparable(base["context"]) or
-                    base["revision"] == args.revision or len(base["a"]) != args.runs):
+            check_match(base["context"], conditions, base["revision"], args.revision)
+            if len(base["a"]) != args.runs:
                 raise ValueError("baseline conditions differ")
         result = dict(context=conditions, revision=args.revision, binary=bench.digest(binary),
                       a=[], b=[], warmup=[])
