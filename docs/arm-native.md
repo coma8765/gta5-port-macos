@@ -481,6 +481,28 @@ A saved frame pointer can be overwritten through an alias. POP and memory loads 
 
 With `PS5_ARM_OFFSET_STATS`, both frame and stack probes, refreshes, misses and covered groups contribute to the existing counters. Reuses count individual proofs, including a frame derived from an RSP interval. One edge can reuse both. Run the synthetic `cpu.native_graph` and `cpu.native_graph_offsets` tests before measuring. For timing, use matching training and replay inputs and omit diagnostic counters from both builds.
 
+### Comparing a restored frame with the live stack range
+
+Build the optional `native_pop_cost_bench` target in an arm64 Release
+build with FEX and tests enabled. Run it only under the exclusive
+benchmark lease. It uses synthetic data and has no effect on the
+runtime. Neither the default build nor CTest runs this timing.
+
+The fixture reads a saved RBP word and checks a 48-byte frame. The
+control calls the existing cached writable lookup out of line, as seen
+on selected compiled graph edges. The candidate first checks the whole
+frame against a live 424-byte RSP grant. It keeps the runtime switch
+and uses the same checked lookup on any mismatch. Both paths consume
+the payload to select the next saved word. A mismatch is still mapped
+in the warmed RBP allocation.
+
+After four warmups, each mix runs 24 paired samples in balanced order
+with an independent checksum. Positive paired savings favor containment.
+The 0%, 1% and 100% mismatch cases isolate the cost of this call shape.
+The result includes dependent loads and loop overhead. It cannot predict
+the cost of an inlined lookup or changes in register pressure elsewhere
+in a full graph.
+
 ### Proving ordinary data ranges
 
 Add `--graph-data-offsets` to `--graph-trace` and `--graph-offsets` during
