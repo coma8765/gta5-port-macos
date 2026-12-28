@@ -1,5 +1,6 @@
 // Exercise the real generated entry tables without a JIT or guest assets.
 #include "cpu/arm_native.hpp"
+#include <cstring>
 #include <stdexcept>
 
 using namespace ps5::cpu;
@@ -17,6 +18,7 @@ struct Session {
     uint8_t* code;
     uint8_t* extra = memory.map(other, 4096, 5);
     uint8_t* tail = memory.map(other + 4096, 4096, 5); // A separate allocation.
+    uint8_t* last = memory.map(other + 8192, 4096, 5);
 
     explicit Session(unsigned permissions = 5)
         : code(memory.map(shared - 4095, 8192, permissions) + 4095) {}
@@ -33,6 +35,11 @@ struct Session {
         tail[2] = 0xc1;
         tail[3] = 0xff;
         tail[4] = 0xc8;
+        tail[4093] = tail[4094] = 0x90;
+        tail[4095] = 0xe8;
+        last[0] = 4;
+        last[4] = 0x90;
+        last[8] = 0xc3;
         memory.bump_text_epoch();
     }
 
@@ -114,6 +121,54 @@ struct Session {
             check(dispatcher.admit(memory), "restored bridge rejected");
         }
     }
+
+    void call_bridge() {
+        using arm_native::Exit;
+        constexpr auto prefix = other + 8190, resume = prefix + 6, callee = resume + 4;
+        constexpr uint64_t slot = 0x300000;
+        auto* stack = memory.map(slot, 4096, 6);
+        auto saved = [&] {
+            uint64_t value;
+            std::memcpy(&value, stack, sizeof(value));
+            return value;
+        };
+        uint64_t regs[16]{};
+        regs[4] = slot + 8;
+        uint8_t low[256]{}, high[256]{}, cancel{};
+        unsigned calls{};
+        arm_native::Bank bank{regs, low, high, prefix - 1, 5, 0, 3, 0x1f80, true};
+        auto run = [&](uint64_t stop, uint64_t charges) {
+            const auto before = dispatcher.charges;
+            const auto result = dispatcher.run(bank, memory, stop, 0, cancel, false, false, &calls,
+                                               [](void* opaque, arm_native::Bank&) {
+                                                   ++*static_cast<unsigned*>(opaque);
+                                                   return false;
+                                               });
+            check(dispatcher.charges == before + charges, "cross-page CALL charges");
+            return result;
+        };
+        const auto entries = dispatcher.entries;
+        check(run(resume + 1, 5) == Exit::stop && !bank.left && bank.pc == resume + 1 &&
+              regs[4] == slot + 8 && saved() == resume && !calls && dispatcher.entries == entries + 1,
+              "cross-page CALL and RET");
+        bank.pc = prefix;
+        bank.left = 1;
+        check(run(0, 0) == Exit::unsupported && calls == 1 && bank.pc == prefix &&
+              bank.left == 1 && regs[4] == slot + 8, "short budget entered recovered prefix");
+        bank.left = 2;
+        check(run(0, 2) == Exit::yield && bank.pc == callee && !bank.left &&
+              regs[4] == slot && saved() == resume, "CALL did not stop before RET");
+        std::memcpy(stack, &other, sizeof(other));
+        bank.left = 2;
+        check(run(other + 5, 2) == Exit::stop && !bank.left && regs[0] == 33 &&
+              regs[4] == slot + 8 && calls == 1, "RET ignored changed live slot");
+        memory.protect(slot, 4096, 4);
+        check(dispatcher.current(memory), "text after stack protection");
+        bank.pc = prefix;
+        bank.left = 2;
+        check(run(0, 1) == Exit::unsupported && calls == 2 && bank.pc == prefix + 1 &&
+              bank.left == 1 && regs[4] == slot + 8 && saved() == other, "CALL wrote protected stack");
+    }
 };
 }
 
@@ -143,8 +198,13 @@ int main() {
     first.load(44, true);
     first.select(other, 33, true);
     first.page_bridge();
+    first.call_bridge();
     first.load(11);
+    check(!first.dispatcher.current(first.memory), "owner switched to a different image");
     first.select(shared, 11, true);
+    check(!first.dispatcher.current(first.memory), "ordinary lookup readmitted a different image");
+    first.load(44, true);
+    check(first.dispatcher.current(first.memory), "original image failed to revalidate");
     Session fresh;
     fresh.load(22);
     fresh.select(shared, 22, false);

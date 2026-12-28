@@ -171,16 +171,20 @@ def reconcile(rows, frames):
 def ownership(rows, frames):
     previous = (0, 0, 0)
     for owner, frame in zip(rows['ARM_OWNER'], frames, strict=True):
-        seq, _, calls, *_ = frame
+        seq, _, calls, _, retired, _ = frame
         runs, adapter, requests = (a-b for a, b in zip(owner[1:], previous, strict=True))
         require(runs >= 0 and adapter >= 0 and runs + adapter > 0 and
                 0 <= requests <= calls and (runs or not requests) and
-                (adapter or bool(requests) == bool(calls)),
+                (adapter or (bool(requests) == bool(calls) and retired <= requests)),
                 f'inconsistent ARM_OWNER counters at frame {seq}')
         if rows['ARM_DISPATCH_TRACE']:
             trace = rows['ARM_DISPATCH_TRACE'][seq-1]
             require((runs, adapter, requests) == (trace[7], trace[1], trace[8]),
                     f'owner trace mismatch at frame {seq}')
+            # With no adapter slice, every productive checked attempt
+            # must return to the owner after exactly one instruction.
+            require(adapter or retired == calls - trace[5],
+                    f'owner fallback exceeded one instruction at frame {seq}')
         previous = owner[1:]
     return dict(runs=previous[0], adapter=previous[1], requests=previous[2])
 

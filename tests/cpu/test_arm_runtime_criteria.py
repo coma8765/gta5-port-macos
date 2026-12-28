@@ -180,6 +180,19 @@ class CriteriaTests(unittest.TestCase):
                     rows[:-1]+[rows[-1].replace('DFO', 'DFOE').replace('ZER', 'ZR')]):
             self.assertEqual(criteria.assess(bad, 2, 3)['status'], 'unverified')
 
+    def test_owner_returns_after_one_checked_instruction(self):
+        rows = replace(owned(), 'ARM_OWNER 3 ', 'ARM_OWNER 3 2 1 4')
+        rows = replace(rows, 'ARM_DISPATCH 3 ', 'ARM_DISPATCH 3 0 0 0 0 0 400 4 1 2 0')
+        rows = replace(rows, 'ARM_DISPATCH_TRACE 3 ', 'ARM_DISPATCH_TRACE 3 OF' + 'A'*400 + 'ZZR')
+        self.assertEqual(criteria.assess(rows, 2, 3)['status'], 'pass')
+        # Three requests, but only F and R retired. Three retirements would
+        # fit the counter bound while violating the independent event trace.
+        extra = replace(rows, 'ARM_NATIVE 3 ', 'ARM_NATIVE 3 700 700 700 700 1 0 4 0')
+        self.assertEqual(criteria.assess(extra, 2, 3)['status'], 'unverified')
+        self.assertEqual(criteria.assess(without(extra, 'ARM_DISPATCH'), 2, 3)['status'], 'pass')
+        excess = replace(extra, 'ARM_NATIVE 3 ', 'ARM_NATIVE 3 700 700 700 700 1 0 5 0')
+        self.assertEqual(criteria.assess(without(excess, 'ARM_DISPATCH'), 2, 3)['status'], 'unverified')
+
     def test_incomplete_or_inconsistent_dispatch(self):
         rows = diagnostic()
         self.assertEqual(criteria.assess(log(), 2, 3, require_dispatch=True)['status'], 'unverified')

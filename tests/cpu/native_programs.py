@@ -16,8 +16,12 @@ def generate(path, pc, value, hints, *, bridge=False):
     if bridge:
         # NOP, VCVTTSS2SI eax,xmm1 spanning two pages, DEC eax.
         rows += [dict(pc=pc+4094, hex='90', retired=1), dict(pc=pc+4099, hex='ffc8', retired=1)]
+        # Compiled NOP, isolated NOP prefix, crossing CALL, NOP continuation and RET callee.
+        rows += [dict(pc=pc+8189, hex='90', retired=1), dict(pc=pc+8196, hex='90', retired=1),
+                 dict(pc=pc+8200, hex='c3', retired=1)]
         blocks, spans, observed = inventory(rows, len(rows))
-        extra, _, _ = inventory([dict(pc=pc+4095, hex='c5fa2cc1', retired=0)], 1)
+        extra, _, _ = inventory([dict(pc=pc+4095, hex='c5fa2cc1', retired=0),
+                                 dict(pc=pc+8190, hex='90e804000000', retired=0)], 2)
         bridges = sorted(extra.items())
     path.write_text('\n'.join(emit(blocks, spans, observed, warm=hints, bridges=bridges)) + '\n')
 
