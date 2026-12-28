@@ -1,5 +1,7 @@
 #pragma once
 
+#include "scoped_dcc_sample.hpp"
+
 namespace {
 void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, auto make, auto write,
                          uint32_t slot, uint32_t base, uint32_t boundary) {
@@ -169,7 +171,29 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
         words[40] |= 0x10000000;
         observe(sample,meta+4096,page,&vm);
         map(meta+page,page);
-        check(observe(sample,0,0,&vm) == expected);
+        // Feed the classifier's captured resources and the same T# to
+        // the ordered owner. Leave the gap between planes unmapped.
+        auto classified = sample;
+        classified.resources = observe(sample,0,0,&vm);
+        check(classified.resources == expected);
+        engine.write(sample.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        engine.write(meta+4096,std::vector<uint8_t>(page,0x10));
+        write(start+tile,0x12345678u);
+        const std::span<const W,8> descriptor(words.data()+34,8);
+        ScopedWriteSet journal(engine,mappings,classified,slot,&vm);
+        ScopedDccSamples samples;
+        const auto pixels = samples.load(descriptor,journal);
+        check(pixels.size()==size && pixels[tile+252]==0x78 && pixels[tile+255]==0x12);
+        journal.commit();
+        auto rejected = sample;
+        ScopedResourceState state;
+        const auto missing = resource_detail::Snapshotter(engine,mappings,rejected,registry,state,nullptr)
+                                 .indexed_dependencies(0,0,&separate).missing;
+        check(missing.size()==2 && missing[0].address==start && missing[0].bytes==size &&
+              missing[1].address==meta+4096 && missing[1].bytes==page);
+        ScopedWriteSet disjoint(engine,mappings,classified,slot,&separate);
+        try { samples.load(descriptor,disjoint); check(false); }
+        catch (const std::runtime_error& e) { check(std::string_view(e.what())=="invalid_scoped_image_input"); }
         map(meta+2*page,page,2); // CPU-only tail.
         words[40] += 0x40000000;
         observe(sample,meta+page+4096,page,&vm);

@@ -322,15 +322,18 @@ public:
     }
 
 private:
-    void verify_owners() const {
-        if (mapping_generation != mappings.generation())
-            throw std::runtime_error("stale_scoped_mapping");
+    void verify_reservations() const {
         for (auto r : split_views)
             if (!reservations || !reservations->contains(r.address,r.bytes))
                 throw std::runtime_error("stale_scoped_copy_reservation");
         for (auto r : dcc_reservations)
             if (!reservations || !reservations->contains(r.address,r.bytes))
                 throw std::runtime_error("stale_scoped_dcc_reservation");
+    }
+    void verify_owners() const {
+        if (mapping_generation != mappings.generation())
+            throw std::runtime_error("stale_scoped_mapping");
+        verify_reservations();
     }
     // Resolve the complete logical plane before looking at any one
     // mapping. A set of independent partial writes is never a producer.
@@ -737,7 +740,11 @@ public:
     void discard() { closed = true; }
     void commit() {
         begin();
-        verify_owners();
+        // Check DCC ownership before reading any retained plane again.
+        // Ordinary journals still diagnose a missing target before a
+        // replacement mapping with otherwise identical permissions.
+        if (!dcc_inputs.empty() || !dcc_reservations.empty()) verify_owners();
+        else verify_reservations();
         if (!captured.empty()) throw std::runtime_error("incomplete_scoped_attachment");
         auto& memory = engine.memory();
         std::vector<uint8_t> live;
