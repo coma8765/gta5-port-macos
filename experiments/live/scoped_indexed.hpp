@@ -21,7 +21,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     bool independent_inputs = false;
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture, &independent_inputs);
     ScopedResourceState fresh;
-    resource_detail::Snapshotter inputs_snapshot(engine,mappings,capture,shaders,fresh,nullptr);
+    resource_detail::Snapshotter inputs_snapshot(engine,mappings,capture,shaders,fresh,nullptr,std::ref(owned));
     auto extra = independent_inputs ? inputs_snapshot.indexed_dependencies(draw_offset,copy_offset,&vm)
                                     : inputs_snapshot.display_dependencies(vm,draw_offset,copy_offset);
     if (!extra.missing.empty()) {
