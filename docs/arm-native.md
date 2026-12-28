@@ -853,7 +853,7 @@ establish the cost of removing checks from a normal build.
 
 ### Fixed RIP-relative reads
 
-With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads, stores and ordinary blocks retain their existing checks.
+With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads and stores retain their existing checks.
 
 For an experimental alternative, regenerate the private header with
 `--graph-offsets` and configure a separate build with
@@ -876,6 +876,25 @@ This mode needs memory statistics and window replay disabled. With
 `ctest -R '^cpu\.native_(fixed_pages|graph|graph_plan)$'`.
 Compare independently trained releases and include page setup and
 transition costs in gameplay measurements. Short dispatches may regress.
+
+For #1097, regenerate with `--arm-runtime`. The graph table keeps its
+original slots. Fill spare slots, up to eight pages total, by training
+edge frequency outside graphs. With `PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1`
+the admitted owner also uses these slots for ordinary RIP-relative
+`MOV`, `VMOVSS` and `VMOVSD` reads of four or eight bytes. An unsuccessful
+admission retries the original checked operand. The slot grants read
+access only. A writable allocation can be borrowed because every load
+rereads its backing and the owner cannot change mappings or publish
+GPU writes during a dispatch. No host addresses are generated offline.
+
+Use a separate `PS5_ARM_MEMORY_STATS=ON` build with
+`PS5_ARM_FIXED_PAGES=OFF` to count the new ordinary accesses. Graph
+reads retain their diagnostic translation path, so this measures
+ordinary admissions without borrowing preexisting graph grants.
+`ARM_FIXED sequence validations denials accesses bytes` is a subset of
+the fixed row. Successful accesses also contribute to direct hits.
+Include its validations in the translation denominator alongside
+ordinary4 and ordinary8. The checked retry appears in arbitrary.
 
 ### Loading vector operands
 

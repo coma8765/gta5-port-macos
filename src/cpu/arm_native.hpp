@@ -99,6 +99,7 @@ public:
 #endif
     bool trace_links{};
     bool data_offsets{};
+    bool direct_memory{};
     Dispatcher();
     static bool only_owner_programs();
     std::span<const uint64_t> warm_sites() const;
