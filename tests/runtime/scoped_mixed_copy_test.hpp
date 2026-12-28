@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_copy_program_test.hpp"
+#include "scoped_copy_plan.hpp"
 #include "scoped_indexed_work.hpp"
 #include "scoped_queue.hpp"
 #include "ordered_color.hpp"
@@ -154,5 +155,49 @@ void mixed_copy_test() {
     run(false);
     check(read(target) == 0 && read(target+3*tile) == 0x37 && read(out_keys) == 0xff && read(label) == 42 &&
           read(display) == 0x45);
+
+    // Run the same registered kernel through the standalone queue. Here
+    // all fourteen user words are inline and only program state is indirect.
+    auto& w = input.commands.words;
+    w = {0xc0064900,0x6000528,0x60000000,label+8,0,0,0,0,
+         0xc0036300,table,0,0x80000000,7,
+         0xc00e7600,0x240,source>>8,0xc2200000,0x1fc01f,0x91b003ac,0,0x700070,
+         0x6b0000,in_keys>>16,constants,0x100000,3,0x4dfac,constants+44,0};
+    append_copy_barrier(w,dcb,0);
+    w.insert(w.end(),{0xc0031500,16,16,1,0x41});
+    append_copy_barrier(w,dcb,0);
+    w.insert(w.end(),{0xc0064900,0x6000528,0x60000000,label+16,0,0,0,0,
+                      0xc0064900,0x6000528,0x40000000,label+24,0,9,0,0});
+    write(dcb,w);
+    check(scoped_queue_work(input,false) == ScopedQueueWork::copy);
+    ScopedQueueRegisters registers;
+    services::ScopedVm vm;
+    auto standalone = [&] {
+        auto capture = input;
+        write(constants,args);
+        return execute_scoped_copy(*engine,mappings,shaders,registers,capture,desc,
+                                   []{return 7ull;},owned,vm);
+    };
+    // Both failures occur after staging the first timestamp. The second
+    // has valid group counts and coordinates but an unsupported mip layout.
+    auto aborted = [&](std::string_view reason) {
+        try { standalone(); check(false); }
+        catch (const std::runtime_error& e) { check(reason == e.what()); }
+        check(read(label+8) == 0 && read(label+16) == 0 && read(label+24) == 0 &&
+              !registers.present[0] && read(source) == 0x37 && read(target+tile) == 0 &&
+              read(target+3*tile) == 0x37 && read(out_keys) == 0xff);
+    };
+    args[2] = 0;
+    args[11] = source>>8;
+    aborted("invalid_scoped_copy_overlap");
+    args[11] = target>>8;
+    args[16] ^= 0x10;
+    aborted("unsupported_scoped_copy_dcc_layout");
+    args[16] ^= 0x10;
+    const auto result = standalone();
+    check(result.waits == 2 && result.acquires == 2 && result.releases == 5);
+    check(read(label+8) == 7 && read(label+16) == 7 && read(label+24) == 9 &&
+          read(target) == 0 && read(target+tile) == 0x37 && read(target+3*tile) == 0x37 &&
+          read(out_keys) == 0xff && registers.present[12] && registers.words[12] == constants+44);
 }
 }

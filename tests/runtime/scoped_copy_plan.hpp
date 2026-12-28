@@ -2,6 +2,19 @@
 #include "../../experiments/live/scoped_queue.hpp"
 
 namespace ps5::runtime::live_profile {
+inline void append_copy_barrier(std::vector<uint32_t>& w, uint32_t base, uint32_t high) {
+    const auto scratch = base + uint32_t(w.size() + 9) * 4;
+    w.insert(w.end(), {
+        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c,
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0055000, 0xc0000000, 0, 0, scratch, high, 4,
+        0xc0064900, 0x6000514, 0x20000000, scratch, high, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000 | high, scratch,
+        0xc0053c00, 0x6000013, scratch, high, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103c0});
+}
+
 inline void test_scoped_copy_plan() {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("scoped_copy_plan_test_failed");
@@ -20,26 +33,14 @@ inline void test_scoped_copy_plan() {
     registers(0x240, 12);
     registers(0xc, 16);
     registers(0x8c, 8);
-    auto barrier = [&] {
-        const auto scratch = base + uint32_t(w.size() + 9) * 4;
-        w.insert(w.end(), {
-            0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c,
-            0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0xc0055000, 0xc0000000, 0, 0, scratch, high, 4,
-            0xc0064900, 0x6000514, 0x20000000, scratch, high, 1, 0, 0,
-            0xc0027904, 0x342, 0xc8010000 | high, scratch,
-            0xc0053c00, 0x6000013, scratch, high, 1, UINT32_MAX, 0x19,
-            0xc0017904, 0x342, 0xc8000000,
-            0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103c0});
-    };
     w.insert(w.end(), {0xc0064900, 0x6000528, 0x60000000, label, high, 0, 0, 0});
     for (auto groups : {4u, 7u, 8u, 64u}) {
         w.insert(w.end(), {0xc0036300, 0x160000, high, 0x80000000, 2});
         registers(0x240, 14);
-        barrier();
+        append_copy_barrier(w,base,high);
         w.insert(w.end(), {0xc0031500, groups, groups, 1, 0x41});
     }
-    barrier();
+    append_copy_barrier(w,base,high);
     w.insert(w.end(), {0xc0064900, 0x6000528, 0x60000000, label + 8, high, 0, 0, 0,
                        0xc0064900, 0x6000528, 0x40000000, label + 16, high, 9, 0, 0});
     require(w.size() == 445 && matches_scoped_copy(capture));
