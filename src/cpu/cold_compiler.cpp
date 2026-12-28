@@ -1,5 +1,6 @@
 #include "cold_compiler.hpp"
 #include "cold_trace.hpp"
+#include "cold_access.hpp"
 #include "fex_memory.hpp"
 #include "fex_operand.hpp"
 #include "guest_integer.hpp"
@@ -246,6 +247,8 @@ struct Compiler::Impl {
     static constexpr size_t capacity=16u<<20, max_entries=131072;
     uint8_t* slab{};
     size_t used{};
+    arm_native::WindowCache windows;
+    AccessStats access;
     uint64_t epoch{};
     std::unordered_map<uint64_t,Block> index;
     const bool linking;
@@ -361,7 +364,8 @@ void Compiler::first_guest() {
 }
 void Compiler::checked_attempt() { ++impl->links.checked; first_guest(); }
 
-bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64_t service, uint8_t& cancel) {
+bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64_t service,
+                   uint8_t& cancel, arm_native::ScalarRun* scalar) {
     auto& s=*impl;
     ++s.links.owner_runs;
     if (!s.slab) return true;
@@ -376,9 +380,16 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         s.epoch=mem.text_epoch();
     }
     Block* previous=nullptr;
+    Access access(mem, s.windows, s.access);
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
         const auto pc=bank.pc;
+        if (scalar && !service && access.service(bank, *scalar, stop, [this] { first_guest(); })) {
+            previous = nullptr;
+            s.charges += 2;
+            if (scalar->calls.pending_ret || s.epoch != mem.text_epoch()) break;
+            continue;
+        }
         auto* b=s.resolve(mem,previous,pc);
         if (b && b->edge==Edge::service) break;
         ++s.probes;
@@ -398,7 +409,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         if (push || b->edge==Edge::ret) {
             const auto addr=bank.gpr[4]-(push?8:0);
             if (addr<limit && !(addr&7))
-                operand=reinterpret_cast<uintptr_t>(push ? mem.lookup(addr,8,6) : mem.ordinary_read(addr,8));
+                operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
             if (!operand) { ++s.denied; return true; }
         }
         const auto& m=b->operand;
@@ -406,10 +417,19 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             const auto addr=m.address(bank.gpr,pc);
             if (m.lea) operand=addr;
             else {
-                if (addr<limit && !(addr&(m.width-1)))
-                    operand=reinterpret_cast<uintptr_t>(m.store ? mem.lookup(addr,m.width,6)
-                                                               : mem.ordinary_read(addr,m.width));
-                if (!operand) { ++s.denied; return true; }
+                auto* p = access.resolve(addr, m.width, m.store);
+                if (!p) { ++s.denied; return true; }
+                if (addr & (m.width-1)) {
+                    first_guest();
+                    access.unaligned(p, bank.gpr[m.reg], m.width, m.store);
+                    bank.pc = b->end;
+                    --bank.left;
+                    ++s.charges;
+                    ++s.entries;
+                    previous = b;
+                    continue;
+                }
+                operand = reinterpret_cast<uintptr_t>(p);
             }
         }
         Result result{};
@@ -446,6 +466,13 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
 
 void Compiler::report(uint64_t sequence) const {
     const auto& s=*impl;
+    const auto& a = s.access;
+    std::fprintf(stderr,"ARM_COLD_SERVICES frame=%llu calls=%llu declined=%llu pending=%llu\n",
+                 sequence, a.calls, a.declined, a.pending);
+#ifdef PS5_ARM_MEMORY_STATS
+    std::fprintf(stderr,"ARM_COLD_MEMORY frame=%llu proofs=%llu reuse=%llu slow=%llu unaligned=%llu mapping_ns=%llu\n",
+                 sequence, a.proofs, a.reuse, a.slow, a.unaligned, a.mapping_ns);
+#endif
     std::fprintf(stderr,"ARM_COLD frame=%llu probes=%llu entries=%llu charges=%llu misses=%llu "
                  "compiled=%llu bytes=%llu setup_ns=%llu compile_ns=%llu publish_ns=%llu "
                  "checked=%llu unsupported=%llu memory=%llu invalidations=%llu full=%llu\n",

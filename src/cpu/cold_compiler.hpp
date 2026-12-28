@@ -5,6 +5,7 @@
 
 namespace ps5::cpu {
 class FexMemory;
+namespace arm_native { struct ScalarRun; }
 namespace cold {
 
 struct Links {
@@ -26,7 +27,8 @@ public:
     void checked_attempt();
     // True only for a checked handoff at bank.pc. A normal stop, service,
     // yield, invalid fetch or cancellation stays with the caller.
-    bool run(FexMemory&, arm_native::Bank&, uint64_t stop, uint64_t service, uint8_t& cancel);
+    bool run(FexMemory&, arm_native::Bank&, uint64_t stop, uint64_t service, uint8_t& cancel,
+             arm_native::ScalarRun* scalar = nullptr);
     void report(uint64_t sequence) const;
     const Links& links() const;
 };

@@ -76,6 +76,7 @@ public:
     void invalidate();
     void frame(uint64_t);
     bool primary_execution() const;
+    bool cold_active() const;
     bool detailed_timing() const;
     bool enable_coverage(uint64_t sequence);
     bool prepare(uint8_t&, std::chrono::steady_clock::time_point, uint64_t* startup_reads = nullptr);
