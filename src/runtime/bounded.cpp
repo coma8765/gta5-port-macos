@@ -569,6 +569,10 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             }
             if (agc) validate_agc_submission(engine, staged, descriptor);
             result.submission.emplace(std::move(staged));
+            if (inputs && uma::tracing())
+                session.submission_mappings().visit_mappings([&](auto base, auto size, auto generation) {
+                    inputs->output_mappings.push_back({base, size, generation});
+                });
             if (inputs) result.draw_inputs.emplace() = std::move(*inputs);
             if (session.draw_timeline) session.report_draw_timeline(*result.submission, begin);
             if (dynamic_status.attempted) {

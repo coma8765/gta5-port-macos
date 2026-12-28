@@ -3,6 +3,8 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "progression.hpp"
+#include "cpu/uma_reads.hpp"
+#include "runtime/uma_capture.hpp"
 #include "realtime.hpp"
 #include "gpu/completion_label.hpp"
 #include "gpu/fill_dispatch.hpp"
@@ -709,10 +711,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         validate_completion(work.completion, submission, expected);
         require(!cancel.stop_requested(), "cancelled");
 
-        static const bool trace = [] {
-            const char* value = std::getenv("PS5_UMA_TRACE");
-            return value && std::string_view(value) == "1";
-        }();
+        const bool trace = uma::tracing();
         PublicationTrace times;
         const auto writes_start = Clock::now();
         s.completions.publish(ticket, [&] {
@@ -740,7 +739,30 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
             frame_number = OuterClock::current_return();
 #endif
             size_t bytes = 0, labels = 0;
-            for (const auto& resource : work.completion.resources) bytes += resource.bytes.size();
+            static const bool watch = [] {
+                const auto* value = std::getenv("PS5_UMA_WATCH");
+                return value && std::string_view(value) == "1";
+            }();
+            std::vector<cpu::GpuWriteRange> outputs;
+            for (const auto& resource : work.completion.resources) {
+                const auto size = resource.bytes.size();
+                bytes += size;
+                uint64_t generation = 0, base = 0;
+                for (const auto& m : submission.result.draw_inputs->output_mappings) {
+                    if (resource.address >= m.base && size <= m.size && resource.address - m.base <= m.size - size) {
+                        generation = m.generation;
+                        base = m.base;
+                        break;
+                    }
+                }
+                std::fprintf(stderr, "uma_output\t%u\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%zu\n",
+                             capture.sequence, resource.address, generation, base, size);
+                if (watch) outputs.push_back({resource.address, size});
+            }
+            if (watch) {
+                cpu::watch_uma_outputs(engine, capture.sequence, outputs);
+                std::fprintf(stderr, "uma_watch\t%u\n", capture.sequence);
+            }
             for (const auto& label : work.completion.labels) labels += label.bytes;
             std::fprintf(stderr, "uma_publish\t%u\t%u\t%u\t%zu\t%zu\t%" PRIu64 "\t%" PRIu64
                          "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\n",

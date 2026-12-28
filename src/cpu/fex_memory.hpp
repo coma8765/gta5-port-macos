@@ -95,12 +95,16 @@ private:
     };
     mutable std::array<Translation, 256> tlb{};
     // Sorted, disjoint byte ranges copied at a paused-engine boundary.
-    std::vector<GpuWriteRange> gpu_ranges;
+    std::vector<GpuWriteRange> gpu_ranges, watched_reads;
+    static bool covers_page(std::span<const GpuWriteRange>, uint64_t address);
+    bool watched_page(uint64_t address) const {
+        return !watched_reads.empty() && covers_page(watched_reads, address);
+    }
     static constexpr uint64_t read_only = uint64_t{1} << 63;
     static uint64_t next_epoch();
     uint64_t data_epoch{next_epoch()};
     uint64_t code_epoch{data_epoch};
-    uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
+    template<bool Host = false> uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
     uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
         if (!size || !required || required > 7) return nullptr;
         const auto offset = address % page;
@@ -204,6 +208,9 @@ public:
     // bits, but unlike a guard page this data remains mutable by its owner.
     static constexpr unsigned gpu_only = 8;
     void protect(uint64_t address, uint64_t size, unsigned elf);
+    // Paused owner only. Replace the sorted, disjoint observation ranges.
+    // Guest accesses fall back to byte-range hooks even after retirement.
+    void watch_gpu_reads(std::span<const GpuWriteRange> sorted_union);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
     void release_gpu_pages() {
         if (gpu_ranges.empty()) return;
@@ -226,7 +233,8 @@ public:
         const auto offset = address - r.start;
         for (auto i = offset / page; i <= (offset + size - 1) / page; ++i) {
             const auto bits = r.permissions[i];
-            if ((bits != 6 && (write || bits != 4)) || gpu_page(r.start + i * page))
+            if ((bits != 6 && (write || bits != 4)) || gpu_page(r.start + i * page) ||
+                watched_page(r.start + i * page))
                 return nullptr;
         }
         return r.bytes + offset;
@@ -235,6 +243,12 @@ public:
         // Executable writes must take the invalidating backend path.
         if ((elf & 3) == 3) return nullptr;
         return resolve(address, size, elf, elf & 2 ? 1 : 0);
+    }
+    // Host validation and transfers never publish watched guest grants.
+    [[nodiscard]] uint8_t* host_lookup(uint64_t address, uint64_t size, unsigned elf) const {
+        if (watched_reads.empty()) return lookup(address, size, elf);
+        if (!size || !elf || elf > 7 || (elf & 3) == 3) return nullptr;
+        return fill<true>(address, size, elf, elf & 2 ? 1 : 0);
     }
     // Aligned pointer chasing must exclude all executable storage, including
     // readable text. Partial, hooked tails have no published backing here.

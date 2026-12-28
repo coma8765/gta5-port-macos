@@ -31,6 +31,16 @@ def trace():
         yield f'uma_publish\t1\t{seq}\t{min(3, seq+1)}\t256\t8\t' + '\t'.join(map(str, stamps))
 
 
+def outputs(watch=True):
+    for line in trace():
+        if line.startswith('uma_publish'):
+            seq = int(line.split('\t')[2])
+            yield f'uma_output\t{seq}\t4096\t5\t3072\t256'
+            if watch:
+                yield f'uma_watch\t{seq}'
+        yield line
+
+
 class Transfers(unittest.TestCase):
     def test_double_drain(self):
         report = uma.measure(trace(), 3, 3)
@@ -42,6 +52,74 @@ class Transfers(unittest.TestCase):
         self.assertEqual(row['movement_ns'], 6000)
         self.assertEqual(row['unclassified_ns'], 10800)
         self.assertEqual(uma.measure(trace(), 1, 3)['plans'], dict(new=1, repeat=1, empty=1))
+
+    def test_no_watch_vs_zero(self):
+        for data, identity, watching in [(trace(), False, False), (outputs(False), True, False),
+                                          (outputs(), True, True)]:
+            report = uma.measure(data, 1, 3)
+            self.assertEqual(report['output_identities'], identity)
+            self.assertEqual(report['guest_watch'], watching)
+            counts = report['metal']['flip/gpu_tile']
+            self.assertEqual(counts.get('guest_read_bytes'), 0 if watching else None)
+            self.assertNotIn('output_allocations', report)
+
+    def test_traffic_and_coverage(self):
+        data = []
+        for line in outputs():
+            data.append(line)
+            if line.startswith('uma_watch'):
+                seq = line.split('\t')[1]
+                for offset in (16, 0, 8, 0, 4, 248):
+                    data.append(f'uma_guest_read\t{seq}\t4096\t{offset}\t8')
+        report = uma.measure(data, 3, 3, allocations=True)
+        counts = report['metal']['flip/gpu_tile']
+        self.assertEqual(counts['guest_read_events'], 12)
+        self.assertEqual(counts['guest_read_bytes'], 96)
+        self.assertEqual(counts['guest_unique_read_bytes'], 64)
+        output, = report['output_allocations']
+        self.assertEqual(output, dict(kind='flip/gpu_tile', generation=5, allocation_base=3072,
+                                      offset=1024, size=256, **counts))
+        capture, = report['capture_allocations']
+        self.assertEqual(capture['reads'], 1)
+        self.assertEqual(capture['offset'], 16)
+
+    def test_address_reuse_and_partial_overwrite(self):
+        data = [s.replace('3\t4096\t5\t3072', '3\t4224\t6\t4096').replace(
+            '3\t4096\tflip', '3\t4224\tflip') for s in outputs()]
+        data.append('uma_guest_read\t2\t4096\t124\t4')
+        report = uma.measure(data, 1, 3, allocations=True)
+        self.assertEqual([r['guest_read_bytes'] for r in report['output_allocations']], [4, 0])
+        with self.assertRaisesRegex(ValueError, 'overwritten'):
+            uma.measure(data + ['uma_guest_read\t2\t4096\t124\t5'], 1, 3)
+
+    def test_separate_classes_and_unknown_mapping(self):
+        data = []
+        for line in outputs():
+            if line.startswith('uma_publish'):
+                seq = line.split('\t')[2]
+                data.append(f'uma_metal\t1\t{seq}\t8192\tfill\tfill_lease\t32\t0\t0\t0\t0\t0\t0\t-1')
+                data.append(f'uma_output\t{seq}\t8192\t0\t0\t32')
+                data.append(f'uma_guest_read\t{seq}\t8192\t1\t4')
+                line = line.replace('\t256\t8\t', '\t288\t8\t')
+            data.append(line)
+        report = uma.measure(data, 1, 3)
+        self.assertEqual(report['metal']['fill/fill_lease']['unknown_mapping_bytes'], 96)
+        self.assertEqual(report['metal']['fill/fill_lease']['guest_unique_read_bytes'], 12)
+        self.assertEqual(report['metal']['flip/gpu_tile']['guest_unique_read_bytes'], 0)
+
+    def test_bad_observations(self):
+        data = list(outputs())
+        watch = 'uma_watch\t3'
+        output = 'uma_output\t3\t4096\t5\t3072\t256'
+        for row in (watch, output, 'uma_guest_read\t1\t4096\t0\t1',
+                    'uma_guest_read\t3\t4096\t255\t2', 'uma_guest_read\t3\t4096\t0\t0',
+                    'uma_guest_read\t3\t4097\t0\t1', 'uma_guest_read\t4\t4096\t0\t1'):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                uma.measure(data + [row], 1, 3)
+        for old, new in [(watch, ''), (output, ''), (output, output.replace('256', '255')),
+                         (output, output.replace('3072', '3073')), (output, output.replace('3072', '4097'))]:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                uma.measure([s.replace(old, new) for s in data], 1, 3)
 
     def test_reject_invalid(self):
         data = list(trace())
