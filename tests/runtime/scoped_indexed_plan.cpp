@@ -676,6 +676,9 @@ int main() try {
             for (auto j : {14,20,28,31}) v[start+j] = input.commands.address + 4*(start+1);
             return input;
         };
+        const auto split = plan_scoped_indexed(mixed_run(482));
+        check(split.pre_wait_count == 482 && split.draws.size() == 484 &&
+              split.draws[481] < split.render_wait && split.draws[482] > split.render_wait);
         auto input = mixed_run(4094);
         check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
         check(!independent_inputs);
@@ -1549,6 +1552,67 @@ int main() try {
     std::memcpy(expected.data() + (label - base), values.data(), sizeof(values));
     expected[scratch - base] = 1;
     check(snapshot() == expected && !engine->began_execution());
+    {
+        // Command-only live input. Distinct UC lists put the last index
+        // type and the jump predicate outside the diagnostic projection.
+        constexpr uint32_t lists = base + 0x200000, indices = lists + 0x2000;
+        constexpr uint32_t guard = lists + 0x3000, child = guard + 16;
+        constexpr uint32_t count = 482, last = lists + 8*(count-1);
+        auto root = capture;
+        root.resources.clear();
+        root.commands.address = base + 0x100000;
+        auto& v = root.commands.words;
+        v = {0xc0021018,4,1,0, 0xc0002f00,2, 0xc0012600,indices,0, 0xc0001300,12};
+        for (uint32_t j = 0; j < count; ++j) {
+            engine->write(lists+8*j, std::bit_cast<std::array<uint8_t,8>>(std::array{0x243u,0x400u}));
+            v.insert(v.end(), {0xc0017600,0x8c,j, 0xc0036400,lists+8*j,0,0x80000000,1,
+                               0xc0033500,6,0,6,0});
+        }
+        const auto suffix = v.size();
+        for (uint32_t first : {0u,6u})
+            v.insert(v.end(), {0xc0017a00,0x20000243,0x401, 0xc0033500,6,first,6,0});
+        const auto jump = v.size();
+        v.insert(v.end(), w.begin()+call, w.end());
+        v[jump+2] = guard;
+        v[jump+5] = child;
+        services::ScopedShader shaders;
+        services::ScopedVm vm;
+        auto observe = [&] {
+            engine->write(root.commands.address,{reinterpret_cast<const uint8_t*>(v.data()),v.size()*4});
+            return IndexedLiveInventory::capture(*engine,mappings,shaders,root,descriptor,vm,false);
+        };
+        engine->write(guard,std::array<uint8_t,32>{});
+        const auto inventory = observe();
+        inventory.validate(*engine);
+        const auto& projection = inventory.diagnostic();
+        const auto encoded = gpu::encode_submission(projection);
+        check(projection.resources.size() == gpu::max_submission_resources &&
+              gpu::find_resource_range(last,8,inventory.memory()).size() == 8 &&
+              std::ranges::none_of(projection.resources,[&](const auto& r) { return r.address >= last; }));
+        diagnostic(projection,false,11+13*gpu::max_submission_resources+3,"missing_range","resource");
+        const auto ordered = plan_scoped_indexed(inventory);
+        check(ordered.pre_wait_count == 0 && ordered.draws.size() == count+2 &&
+              ordered.render_wait == 0 && ordered.draws[count] == suffix+3 &&
+              ordered.draws.back() == suffix+11 && ordered.sync.interrupt &&
+              gpu::encode_submission(projection) == encoded);
+        auto refused = [&](size_t offset) {
+            const auto changed = observe();
+            try { (void)plan_scoped_indexed(changed); }
+            catch (const gpu::Error& e) {
+                check(e.offset == offset && e.operation == v[offset]);
+                return;
+            }
+            check(false);
+        };
+        engine->write(last,std::bit_cast<std::array<uint8_t,8>>(std::array{0x243u,0x440u}));
+        refused(ordered.draws[count-1]);
+        engine->write(last,inventory.table(last,1));
+        engine->write(guard,std::array<uint8_t,8>{1});
+        refused(jump);
+        engine->write(guard,std::array<uint8_t,8>{});
+        v[jump+5] = guard; // a larger zero allocation cannot prove an exact predicate
+        refused(jump);
+    }
     return 0;
 } catch (const gpu::Error& e) {
     std::cerr << e.reason << " " << e.offset << '\n';

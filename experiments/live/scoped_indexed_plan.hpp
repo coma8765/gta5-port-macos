@@ -8,6 +8,7 @@
 #include "scoped_feedback_layout.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
+#include "scoped_resources.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_write_set.hpp"
 
@@ -30,7 +31,8 @@ struct ScopedIndexedPlan {
 // Structural planning only. The caller must prove the register bindings,
 // attachment, resource ownership and successful draws before publication.
 namespace scoped_detail {
-inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capture, bool preliminary) {
+inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capture, bool preliminary,
+                                               const IndexedLiveInventory* inventory) {
     size_t at = 0;
     auto require = [&](bool ok, size_t relative = 0) {
         if (!ok) throw gpu::Error{"unsupported_scoped_indexed_submission", at + relative};
@@ -50,9 +52,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             words.size() <= (UINT64_MAX - base) / 4);
     ScopedIndexedPlan plan;
     gpu::DrawState index{.instances = 0}; // Unknown until NUM_INSTANCES.
-    std::vector<gpu::Snapshot> memory;
-    if (!preliminary)
-        for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+    std::vector<gpu::Snapshot> snapshots;
+    if (!preliminary && !inventory)
+        for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
+    const auto memory = inventory ? inventory->memory() : std::span<const gpu::Snapshot>(snapshots);
     size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
     uint64_t predicate = 0;
     size_t buffer_acquire = SIZE_MAX;
@@ -172,7 +175,9 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             pairs_left -= p[4];
             std::span<const uint8_t> bytes;
             try {
-                bytes = gpu::resource_range(p[1] | (uint64_t(p[2]) << 32), 8ull * p[4], memory);
+                const auto address = p[1] | (uint64_t(p[2]) << 32);
+                bytes = inventory ? inventory->table(address, p[4])
+                                  : gpu::resource_range(address, 8ull * p[4], memory);
             } catch (gpu::Error& e) {
                 e.offset = at; // The resource resolver has no command offset.
                 throw;
@@ -293,9 +298,9 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             predicate = jump.predicate;
             if (!preliminary) {
                 // The journal treats these eight predicate bytes as immutable.
-                const auto it = std::ranges::find(capture.resources, predicate, &gpu::Resource::address);
-                require(it != capture.resources.end() && it->bytes.size() == 8 &&
-                        std::ranges::all_of(it->bytes, [](auto b) { return b == 0; }));
+                const auto it = std::ranges::find(memory, predicate, &gpu::Snapshot::address);
+                require(it != memory.end() && it->data.size() == 8 &&
+                        std::ranges::all_of(it->data, [](auto b) { return b == 0; }));
             }
             at += 12;
             continue;
@@ -327,11 +332,14 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
     return plan;
 }
 
-inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, bool preliminary) {
+inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, bool preliminary,
+                                      const IndexedLiveInventory* inventory = nullptr) {
+    if (inventory && (preliminary || &inventory->diagnostic() != &capture))
+        throw gpu::Error{"invalid_indexed_inventory",0};
     // Submission validation reports resource or sequence offsets, not packets.
     gpu::validate_submission(capture);
     try {
-        return scan_indexed_packets(capture, preliminary);
+        return scan_indexed_packets(capture, preliminary, inventory);
     } catch (gpu::Error& e) {
         const auto& words = capture.commands.words;
         if (!e.stage) e.at_word("packet", words);
@@ -354,6 +362,12 @@ inline std::pair<size_t,size_t> scoped_feedback_offsets(const gpu::SubmissionCap
 
 inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& capture) {
     return scoped_detail::scan_indexed(capture, false);
+}
+
+// Always pair the immutable views with their own command stream. The
+// caller still owns freshness checks before execution and publication.
+inline ScopedIndexedPlan plan_scoped_indexed(const IndexedLiveInventory& inventory) {
+    return scoped_detail::scan_indexed(inventory.diagnostic(), false, &inventory);
 }
 
 // Merge work and synchronization by packet offset, including batches
