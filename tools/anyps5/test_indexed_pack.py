@@ -76,6 +76,32 @@ class IndexedPack(unittest.TestCase):
             self.frame.write_bytes(changed)
             self.compile_pair(0, "invalid", reason)
 
+    def test_vertex_launch(self):
+        # Replace the constant position prologue while keeping the same export.
+        offset = self.data.index(struct.pack("<III", 0x7e120280, 0x7e140280, 0x7e040280))
+
+        def vertex(name, words, error=None):
+            changed = bytearray(self.data)
+            struct.pack_into("<" + "I"*len(words), changed, offset, *words)
+            struct.pack_into("<I", changed, len(changed)-4, zlib.crc32(changed[:-4]))
+            self.frame.write_bytes(changed)
+            self.compile_pair(0, name, error)
+
+        error = "unsupported_indexed_vertex_launch_state"
+        # s_lshr_b32 s4,s3,6 / s_and_b32 s4,s4,1 / v_cvt_f32_u32 v2,s4
+        # Position Z would change from 0 to 1 without a single ballot.
+        vertex("bit6", [0x90048603, 0x87048104, 0x7e040c04, 0x7e0602f2, 0xf80008cf, 0x03020202], error)
+        vertex("s2", [0x7e120202], error)
+        vertex("s3", [0x7e120203], error)
+        # An unconditional write kills the incoming definition.
+        vertex("overwrite", [0xbe830380, 0x7e140203, 0x7e120280])
+        # Extract either byte into s4, set EXEC to ~0ull >> (64 - s4),
+        # then export v5. An off-by-one mask must fail the proof.
+        for name, extract in (("low", [0x8704ff03, 255]), ("high", [0x9384ff03, 0x80008])):
+            tail = [0x90fe04c1, 0xf80008cf, 0x05050505]
+            vertex(name, extract + [0x818404c0] + tail)
+            vertex(name + "_short", extract + [0x818404bf] + tail, error)
+
     def test_receipt_pipe(self):
         if not translator:
             self.skipTest("set INDEXED_TRANSLATE_STAGE and INDEXED_SPIRV_VAL to test Metal export")

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "masked_vertex_selection.hpp"
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -31,8 +32,11 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
     bool ballot = false;
     Id lane{};
     walk([&](Op op, Inst a) {
-        require((op < OpGroupAsyncCopy || op > OpGroupSMax) &&
+        require(op != OpControlBarrier && op != OpMemoryBarrier &&
+                (op < OpGroupAsyncCopy || op > OpGroupSMax) &&
                 (op < OpGroupNonUniformElect || op == OpGroupNonUniformBallot));
+        if (op == OpExtInstImport)
+            require(a.size() == 6 && !std::memcmp(a.data()+2, "GLSL.std.450", 13));
         ballot |= op == OpGroupNonUniformBallot;
         if (op != OpDecorate && op != OpMemberDecorate) return;
         const unsigned k = op == OpDecorate ? 2 : 3;

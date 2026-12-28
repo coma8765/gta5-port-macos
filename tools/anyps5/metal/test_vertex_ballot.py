@@ -136,6 +136,11 @@ def main(translator, assembler):
     direct = module("%result = OpSelect %u %selfP %one %zero")
     gated = module(GATE)
     check("ordinary_vertex", direct, mode="vertex")
+    check("extended_vote", direct.replace("OpMemoryModel", 'OpExtension "SPV_AMD_shader_ballot"\n'
+                                         '%amd = OpExtInstImport "SPV_AMD_shader_ballot"\nOpMemoryModel'))
+    for barrier in ("OpControlBarrier %scope %scope %zero", "OpMemoryBarrier %scope %semantics"):
+        source = direct.replace("%main = OpFunction", "%semantics = OpConstant %u 72\n%main = OpFunction")
+        check(barrier.split()[0], source.replace("%vote =", barrier + "\n%vote ="))
     # A shuffle from the upper half can have no explicit lane input.
     shuffle = (direct[:direct.index("%vote =")] + "%value = OpGroupNonUniformShuffle %u %scope %idx %threshold\n"
                + direct[direct.index("%x ="):])
