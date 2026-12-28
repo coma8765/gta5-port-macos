@@ -2,6 +2,45 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
+## Native execution ownership
+
+Use `PS5_EXPERIMENT_ARM_RUNTIME=1` on a compatible, cancellable live launch.
+The preset fills missing component settings and respects explicit opt-outs.
+Leave it unset for the original checked adapter. The image must match under
+the finite preparation limit, including any separately generated text across
+page boundaries. Finite execution limits, unavailable worker fences and
+unmatched images retain checked dispatch. Services and guest timers keep
+their normal scheduling and external cancellation.
+
+The native loop owns the resident guest's integer registers, split vector
+lanes, compact flags, PC, TLS, FP controls and remaining charges. The guest
+stack stays in checked guest memory. A service publishes the controls and
+stack pointer. A validated RET can forward controls to the same context.
+A switch spills dirty state before restoring the other guest. Host code
+writes invalidate prepared text even before the first guest is created.
+
+On a missing entry or a refused operation, the checked frontend gets one
+instruction. A refill retries that instruction with the same remaining work.
+After retirement, the native loop checks the resulting PC again. A genuine
+refusal leaves the reference engine at the exact original instruction.
+A blocked child releases engine ownership while parked on its existing host.
+The scheduler rechecks the actual wakeup and service result before dispatch.
+Only retirement releases that host for slot reuse.
+
+Detailed runs emit cumulative `ARM_OWNER` rows with frame number, native loop
+entries, checked adapter entries and fallback requests. Dispatch diagnostics
+record `O` for native ownership and `D` for checked adapter selection. Neither
+counts as a productive ARM entry. A request may require multiple FEX calls.
+Use `tools/arm_runtime_criteria.py --require-dispatch` on the detailed trace.
+Compare physical entries and calls to a separate matched control for the
+legacy counts. Keep both traces private.
+
+Run `cpu.native_owner` with the generated fixture for exact routing checks.
+For the paired microbenchmark, run
+`python3 -B tests/cpu/native_owner.py BUILD/native_owner_test --benchmark`
+under the exclusive host lock on an idle machine. It alternates the control
+and preset in both orders with the same work and no dispatch tracing.
+
 ## Build and run
 
 Use only authorized input and a trusted compiler. The generated header is C++ source. It contains private instruction bytes, as do the resulting objects and executable. Keep the profile, header, build directory, plans and logs outside the repository. Never use a header supplied by an untrusted source.

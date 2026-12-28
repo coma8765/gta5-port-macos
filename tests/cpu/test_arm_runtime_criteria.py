@@ -62,6 +62,26 @@ def diagnostic(last_entries=298):
     return rows
 
 
+def owned(last_entries=400):
+    # One owner fallback in frame 1. Frame 2 used only the adapter.
+    # In frame 3, the adapter's first call and both owner retries are
+    # checked attempts, but only the owner's Z starts a fallback request.
+    rows = log(((100, 1), (200, 0), (last_entries, 4)))
+    n = 300 + last_entries
+    rows = replace(rows, 'ARM_NATIVE 3 ', f'ARM_NATIVE 3 {n} {n} {n} {n} 1 0 3 0')
+    return rows + [
+        'ARM_OWNER 1 1 0 1',
+        'ARM_OWNER 2 1 1 1',
+        'ARM_OWNER 3 2 2 2',
+        'ARM_DISPATCH 1 0 0 0 0 0 100 1 0 0 0',
+        'ARM_DISPATCH_TRACE 1 O' + 'A'*100 + 'F',
+        'ARM_DISPATCH 2 0 0 0 0 1 200 0 0 0 0',
+        'ARM_DISPATCH_TRACE 2 D' + 'A'*200,
+        f'ARM_DISPATCH 3 0 0 0 0 1 {last_entries} 4 2 2 0',
+        'ARM_DISPATCH_TRACE 3 DFO' + 'A'*last_entries + 'ZER',
+    ]
+
+
 class CriteriaTests(unittest.TestCase):
     def test_all_and_inclusive_window(self):
         for width in (29, 33, 37):
@@ -120,6 +140,45 @@ class CriteriaTests(unittest.TestCase):
         self.assertEqual(boundary['status'], 'fail')
         self.assertEqual(boundary['all_frames']['worst_pct'], 1)
         self.assertEqual(boundary['all_frames']['worst_frame'], 3)
+
+    def test_owner_and_adapter_are_not_productive_entries(self):
+        report = criteria.assess(owned(), 2, 3, require_dispatch=True)
+        self.assertEqual(report['status'], 'pass')
+        self.assertEqual(report['ownership'], dict(runs=2, adapter=2, requests=2))
+        self.assertEqual(report['dispatch']['outer'], 2)
+        self.assertEqual(report['dispatch']['checked'], 5)
+        self.assertEqual(report['dispatch']['retries'], 2)
+        self.assertEqual(report['window']['worst_dispatches'], 404)
+        boundary = criteria.assess(owned(396), 2, 3, require_dispatch=True)
+        self.assertEqual(boundary['status'], 'fail')
+        self.assertEqual(boundary['window']['worst_pct'], 1)
+        self.assertEqual(criteria.trace_counts('1', 'DAZER'), (1, 1, 1, 3, 2, 2, 0))
+
+    def test_normal_owner_build_without_dispatch_events(self):
+        rows = without(owned(), 'ARM_DISPATCH')
+        report = criteria.assess(rows, 2, 3)
+        self.assertEqual(report['status'], 'pass')
+        self.assertEqual(report['ownership'], dict(runs=2, adapter=2, requests=2))
+        self.assertNotIn('dispatch', report)
+        self.assertEqual(criteria.assess(rows, 2, 3, require_dispatch=True)['status'], 'unverified')
+        for bad in (without(rows, 'ARM_OWNER 2 '), rows+['ARM_OWNER 3 2 2 2'],
+                    replace(rows, 'ARM_OWNER 2 ', 'ARM_OWNER 2 0 1 1'),
+                    replace(rows, 'ARM_OWNER 3 ', 'ARM_OWNER 3 2 0 2'),
+                    replace(rows, 'ARM_OWNER 3 ', 'ARM_OWNER 3 2 2 0'),
+                    replace(rows, 'ARM_OWNER 1 ', 'ARM_OWNER 1 1 0 2')):
+            self.assertEqual(criteria.assess(bad, 2, 3)['status'], 'unverified')
+
+    def test_owner_trace_must_match_each_counter_per_frame(self):
+        rows = owned()
+        for bad in (without(rows, 'ARM_OWNER'), without(rows, 'ARM_OWNER 1 '),
+                    replace(rows, 'ARM_OWNER 2 ', 'ARM_OWNER 2 2 1 1'),
+                    replace(rows, 'ARM_OWNER 3 ', 'ARM_OWNER 3 2 3 2'),
+                    replace(rows, 'ARM_OWNER 3 ', 'ARM_OWNER 3 2 2 3'),
+                    replace(rows, 'ARM_DISPATCH 3 ', 'ARM_DISPATCH 3 0 0 0 0 2 400 4 2 2 0'),
+                    rows[:-1]+[rows[-1].replace('DFO', 'DOF')],
+                    rows[:-1]+[rows[-1].replace('DFO', 'DFOO')],
+                    rows[:-1]+[rows[-1].replace('DFO', 'DFOE').replace('ZER', 'ZR')]):
+            self.assertEqual(criteria.assess(bad, 2, 3)['status'], 'unverified')
 
     def test_incomplete_or_inconsistent_dispatch(self):
         rows = diagnostic()
