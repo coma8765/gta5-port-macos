@@ -58,6 +58,9 @@ public:
     struct ArenaActivity {
         uint64_t maps{}, unmaps{}, rollbacks{}, protects{}, fences{}, releases{}, watches{};
         uint64_t write_ranges{}, read_ranges{};
+        bool requested{}, reserved{};
+        uint64_t reserve_ns{}, admitted{}, admitted_bytes{}, failures{};
+        int64_t rss_before{-1}, rss_reserved{-1};
         void report(uint64_t sequence) const;
     } arena_activity;
     struct ArenaProbe {
@@ -74,6 +77,8 @@ public:
 private:
 #endif
     static constexpr uint64_t page = 4096;
+    struct Arena;
+    std::shared_ptr<Arena> arena;
     // Unicorn borrows direct pointers into a demand-paged anonymous mapping.
     // Slices of it can share a 16 KiB host page even after a 4 KiB unmap.
     struct Allocation {
@@ -83,7 +88,8 @@ private:
         uint64_t generation{};
         std::vector<uint8_t> flags;
         uint8_t* base;
-        Allocation(uint64_t size, unsigned elf);
+        std::shared_ptr<Arena> reservation;
+        Allocation(uint64_t address, uint64_t size, unsigned elf, const std::shared_ptr<Arena>&);
         ~Allocation();
         Allocation(const Allocation&) = delete;
         Allocation& operator=(const Allocation&) = delete;
@@ -94,7 +100,7 @@ private:
         std::span<uint8_t> permissions;
         uint8_t* bytes;
         bool uniform{true};
-        Region(uint64_t address, uint64_t size, unsigned elf);
+        Region(uint64_t address, uint64_t size, unsigned elf, const std::shared_ptr<Arena>&);
         Region(const Region& source, uint64_t address, uint64_t end);
         Region(const Region&) = delete;
         Region& operator=(const Region&) = delete;
@@ -198,6 +204,8 @@ public:
                 visit(region.start, std::span<const uint8_t>(region.bytes, end - region.start));
     }
     explicit FexMemory(uint64_t byte_limit = 1ull << 47) : mapping_budget(byte_limit) {}
+    // Before publishing any mappings. Failure leaves ordinary backing enabled.
+    bool reserve_arena();
     uint64_t mapped_bytes() const { return live_bytes; }
     FexMemory(const FexMemory&) = delete;
     FexMemory& operator=(const FexMemory&) = delete;

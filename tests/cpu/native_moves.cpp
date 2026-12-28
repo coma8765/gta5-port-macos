@@ -1,4 +1,6 @@
 #include "cpu/arm_native.hpp"
+#include "cpu/gpu_lease.hpp"
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -39,6 +41,18 @@ int main() try {
         cpu->map(inputs, 16384, 6);
         cpu->map(data, 16384, 6);
         cpu->protect_data(data, 16384, 6);
+    }
+    const bool arena = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY") != nullptr;
+    if (arena) {
+        native->protect_data(inputs, 16384, 6);
+        const auto a = pin_gpu(*native, inputs, 1, false).value();
+        const auto b = pin_gpu(*native, data, 1, true).value();
+        require(reinterpret_cast<uintptr_t>(a.data()) + (data - inputs) ==
+                reinterpret_cast<uintptr_t>(b.data()), "missing arena backing");
+        *b.data() = 67;
+        std::array<uint8_t, 1> byte{};
+        native->read(data, byte);
+        require(byte.front() == 67, "GPU lease not visible to service");
     }
     unsigned seq = 0, index, width, length;
     char kind, mode;
@@ -147,6 +161,10 @@ int main() try {
             require(got == expected, "YMM or canary mismatch");
             cpu->read(data, got);
             require(got == changed, "memory or canary mismatch");
+            if (arena && cpu == native.get()) {
+                const auto lease = pin_gpu(*cpu, data, got.size(), false).value();
+                require(std::equal(got.begin(), got.end(), lease.data()), "stale GPU lease");
+            }
         }
     }
     require(seq, "missing cases");

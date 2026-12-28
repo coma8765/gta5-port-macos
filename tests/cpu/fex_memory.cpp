@@ -450,6 +450,26 @@ void extended_moves() {
     }
 }
 
+void failed_arena_install() {
+    FexMemory memory;
+    check(memory.reserve_arena(), "missing arena");
+    auto cpu = shared_unicorn(memory);
+    constexpr uint64_t at = 0x40000;
+    // Tail pages exist only in Unicorn. The overlapping install must
+    // fail after FEX has claimed an arena slot and staged the layout.
+    cpu->map_tail(at, 37);
+    bool failed = false;
+    try {
+        cpu->map(at, 4 * page, 6);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    check(failed && !memory.mapped_bytes() && !memory.lookup(at, 1, 4), "rollback left arena grant");
+    cpu->map(at + page, 3 * page, 6); // same exclusive end
+    cpu->write(at + page, std::array<uint8_t, 1>{17});
+    check(*memory.lookup(at + page, 1, 6) == 17, "staged record survived rollback");
+}
+
 void guest_store() {
     FexMemory m;
     auto cpu = shared_unicorn(m);
@@ -477,6 +497,7 @@ int main() try {
     private_code();
     translations();
     backing();
+    failed_arena_install();
     guest_store();
     word_moves();
     dynamic_accesses();

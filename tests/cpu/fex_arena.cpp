@@ -1,6 +1,9 @@
 #include "../../src/cpu/fex_memory.hpp"
+#include "../../src/cpu/gpu_lease.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <unistd.h>
 
 using namespace ps5::cpu;
@@ -10,6 +13,79 @@ constexpr uint64_t page = 4096, span = 4 * page, high = 1ull << 40;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void activation_failure() {
+    FexMemory memory(span);
+    check(memory.reserve_arena(), "fault fixture reservation");
+    auto* slot = memory.map(0, span, 6);
+    memory.discard_unpublished(0, span);
+    // Cap only this retired private slot. The next activation has to
+    // refuse even though it passes alignment and ownership checks.
+    check(mach_vm_protect(mach_task_self(), reinterpret_cast<mach_vm_address_t>(slot),
+                          span, true, VM_PROT_NONE) == KERN_SUCCESS, "cannot limit slot");
+    auto* fallback = memory.map(0, span, 6);
+    check(fallback != slot && memory.arena_activity.failures == 1 &&
+          memory.lookup(0, span, 6) == fallback, "failed activation exposed reservation");
+    bool refused = false;
+    try {
+        memory.map(span, span, 6);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    check(refused && !memory.lookup(span, 1, 4) && memory.mapped_bytes() == span, "budget leaked mapping");
+    memory.unmap_data(0, span, [] {});
+    check(reinterpret_cast<uintptr_t>(memory.map(span, span, 6)) ==
+          reinterpret_cast<uintptr_t>(slot) + span, "neighbor reservation lost");
+}
+
+void shared_backing() {
+    GpuLease lease;
+    {
+        FexMemory memory(8 * span);
+        check(memory.reserve_arena() && !memory.reserve_arena(), "arena reservation");
+        auto* base = memory.map(0, span, 6);
+        auto* other = memory.map(3 * span, span, 4);
+        check(reinterpret_cast<uintptr_t>(base) + 3 * span == reinterpret_cast<uintptr_t>(other),
+              "missing guest-relative placement");
+        memory.map(high, span, 6);
+        memory.map(5 * span, span, 5);
+        memory.map_gpu_only(6 * span, span);
+        if (uint64_t(getpagesize()) > page) memory.map(7 * span, page, 6);
+        const auto& stats = memory.arena_activity;
+        check(stats.reserved && stats.admitted == 2 && stats.admitted_bytes == 2 * span &&
+              !stats.failures, "unsupported admission");
+        FexMemory::Window window;
+        auto* pinned = window.access<true>(memory, 0, 1);
+        check(pinned == base, "missing grant");
+        pinned[0] = 83;
+        try {
+            memory.unmap_data(0, span, [] { throw std::bad_alloc(); });
+            check(false, "accepted failed detach");
+        } catch (const std::bad_alloc&) {}
+        check(memory.lookup(0, 1, 6) == pinned && *pinned == 83, "lost failed detach");
+        auto pin = [&] {
+            const auto s = memory.shared_span(0, span, true).value();
+            return GpuLease{s.owner, s.generation, 0, s.host_length, s.guest_length,
+                            s.offset, s.size, s.base};
+        };
+        lease = pin();
+        memory.unmap_data(0, span, [] {});
+        auto* replacement = memory.map(0, span, 6);
+        check(replacement != pinned && !*replacement && *lease.data() == 83 &&
+              !memory.current_span(lease, true) && stats.failures == 1 &&
+              window.access<true>(memory, 0, 1) == replacement, "lease reused before retirement");
+        lease = {};
+        memory.unmap_data(0, span, [] {});
+        check(memory.map(0, span, 6) == base && !*base, "retired slot not zeroed");
+        base[span - 1] = 91;
+        memory.discard_unpublished(0, span);
+        check(!window.access<true>(memory, 0, 1) && memory.map(0, span, 6) == base &&
+              !base[span - 1], "rollback left dirty pages");
+        *base = 58;
+        lease = pin();
+    }
+    check(*lease.data() == 58, "arena freed with a live GPU lease");
 }
 
 void exercise(FexMemory& memory, uint64_t base, uint8_t* backing) {
@@ -58,6 +134,8 @@ void exercise(FexMemory& memory, uint64_t base, uint8_t* backing) {
 }
 
 int main() {
+    activation_failure();
+    shared_backing();
     FexMemory memory;
     auto* low = memory.map(0, span, 6);
     auto* upper = memory.map(high, span, 6);

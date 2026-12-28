@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <cstring>
+#include <mutex>
 #include <sys/mman.h>
 #include <unistd.h>
 #ifdef PS5_ARM_MEMORY_STATS
@@ -15,18 +17,19 @@
 
 namespace ps5::cpu {
 #ifdef PS5_ARM_MEMORY_STATS
+static int64_t resident() {
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return -1;
+    return info.resident_size;
+}
+
 FexMemory::ArenaProbe FexMemory::probe_arena() const {
     ArenaProbe result;
     if (regions.empty()) return result;
     result.extent = regions.rbegin()->first;
     result.mapped = live_bytes;
-    auto resident = []() -> int64_t {
-        mach_task_basic_info_data_t info{};
-        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
-                      reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return -1;
-        return info.resident_size;
-    };
     // Only test simultaneous VA availability. Never replace, alias or
     // copy the storage already borrowed by the CPU, services and GPU.
     using Reservation = std::pair<void*, size_t>;
@@ -123,6 +126,11 @@ void FexMemory::ArenaActivity::report(uint64_t sequence) const {
                  "protects=%llu fences=%llu releases=%llu watches=%llu write_ranges=%llu read_ranges=%llu\n",
                  sequence, maps, unmaps, rollbacks, protects, fences, releases, watches,
                  write_ranges, read_ranges);
+    if (sequence == 1 && requested)
+        std::fprintf(stderr, "ARM_BACKING reserved=%d reserve_ns=%llu rss_before=%lld rss_reserved=%lld "
+                     "rss_frame=%lld admitted=%llu admitted_bytes=%llu failures=%llu fallback=%llu\n",
+                     reserved, reserve_ns, rss_before, rss_reserved, resident(), admitted,
+                     admitted_bytes, failures, maps - admitted);
 }
 #endif
 
@@ -167,8 +175,88 @@ static uint64_t host_extent(uint64_t size) {
     return (size + mask) & ~mask;
 }
 
-FexMemory::Allocation::Allocation(uint64_t size, unsigned elf)
+// One low domain per engine. A GPU lease can outlive both the guest
+// mapping and the engine. Synchronize final release with new admissions,
+// never with individual memory accesses.
+struct FexMemory::Arena {
+    static constexpr uint64_t extent = 1ull << 31;
+    const size_t granule = getpagesize();
+    enum State : uint8_t { fresh, busy, dirty };
+    std::vector<State> pages = std::vector<State>(extent / granule, fresh);
+    std::mutex lock;
+    uint8_t* base = static_cast<uint8_t*>(
+        mmap(nullptr, extent, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0));
+
+    ~Arena() {
+        if (base != MAP_FAILED) munmap(base, extent);
+    }
+
+    bool eligible(uint64_t address, uint64_t size, unsigned elf) const {
+        return (elf == 4 || elf == 6) && !((address | size) % granule) &&
+               address < extent && size <= extent - address;
+    }
+
+    uint8_t* claim(uint64_t address, uint64_t size) {
+        std::lock_guard guard(lock);
+        auto slots = std::span(pages).subspan(address / granule, size / granule);
+        if (std::ranges::find(slots, busy) != slots.end()) return nullptr;
+        auto* start = base + address;
+        if (mprotect(start, size, PROT_READ | PROT_WRITE)) {
+            // A failure may have changed a prefix. Keep the range out of
+            // circulation if the OS cannot restore its original protection.
+            if (mprotect(start, size, PROT_NONE)) std::ranges::fill(slots, busy);
+            return nullptr;
+        }
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i] == dirty) std::memset(start + i * granule, 0, granule);
+            slots[i] = busy;
+        }
+        return start;
+    }
+
+    void release(uint8_t* start, uint64_t size) {
+        std::lock_guard guard(lock);
+        // Reclaim is only a hint. Reuse explicitly zeros retired pages.
+        madvise(start, size, MADV_FREE);
+        if (!mprotect(start, size, PROT_NONE)) {
+            auto slots = std::span(pages).subspan((start - base) / granule, size / granule);
+            std::ranges::fill(slots, dirty);
+        }
+    }
+};
+
+bool FexMemory::reserve_arena() {
+    if (arena || !regions.empty()) return false;
+#ifdef PS5_ARM_MEMORY_STATS
+    auto& stats = arena_activity;
+    stats.requested = true;
+    stats.rss_before = resident();
+    const auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
+    try {
+        auto candidate = std::make_shared<Arena>();
+        if (candidate->base != MAP_FAILED) arena = std::move(candidate);
+    } catch (const std::bad_alloc&) {
+        // Metadata allocation is optional too.
+    }
+#ifdef PS5_ARM_MEMORY_STATS
+    stats.reserve_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    stats.rss_reserved = resident();
+    stats.reserved = bool(arena);
+#endif
+    return bool(arena);
+}
+
+FexMemory::Allocation::Allocation(uint64_t address, uint64_t size, unsigned elf,
+                                 const std::shared_ptr<Arena>& arena)
     : host_length(host_extent(size)), flags(size / page, static_cast<uint8_t>(elf)) {
+    if (arena && arena->eligible(address, size, elf)) {
+        if (auto* p = arena->claim(address, size)) {
+            reservation = arena;
+            base = p;
+            return;
+        }
+    }
     // macOS may round this up to 16 KiB. Only the requested 4 KiB guest
     // pages are visible, and guest code bytes are never host executable.
     auto* p = mmap(nullptr, host_length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -177,11 +265,13 @@ FexMemory::Allocation::Allocation(uint64_t size, unsigned elf)
 }
 
 FexMemory::Allocation::~Allocation() {
-    munmap(base, host_length);
+    if (reservation) reservation->release(base, host_length);
+    else munmap(base, host_length);
 }
 
-FexMemory::Region::Region(uint64_t address, uint64_t size, unsigned elf)
-    : start(address), owner(std::make_shared<Allocation>(size, elf)),
+FexMemory::Region::Region(uint64_t address, uint64_t size, unsigned elf,
+                         const std::shared_ptr<Arena>& arena)
+    : start(address), owner(std::make_shared<Allocation>(address, size, elf, arena)),
       permissions(owner->flags), bytes(owner->base) {}
 
 FexMemory::Region::Region(const Region& source, uint64_t address, uint64_t end)
@@ -238,13 +328,19 @@ uint8_t* FexMemory::map_region(uint64_t address, uint64_t size, unsigned elf) {
     if (next != regions.end() && next->second.start < address + size)
         throw std::runtime_error("overlapping_guest_mapping");
     if (size > mapping_budget - live_bytes) throw std::runtime_error("fex_mapping_limit");
-    auto* bytes = regions.try_emplace(next, address + size, address, size, elf)->second.bytes;
+    auto& region = regions.try_emplace(next, address + size, address, size, elf, arena)->second;
     live_bytes += size;
 #ifdef PS5_ARM_MEMORY_STATS
     ++arena_activity.maps;
+    if (region.owner->reservation) {
+        ++arena_activity.admitted;
+        arena_activity.admitted_bytes += size;
+    } else if (arena && arena->eligible(address, size, elf)) {
+        ++arena_activity.failures;
+    }
 #endif
     if (elf & 1) bump_text_epoch();
-    return bytes;
+    return region.bytes;
 }
 
 void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
