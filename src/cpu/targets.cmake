@@ -456,6 +456,8 @@ if(PS5_FEXCORE)
             add_custom_command(OUTPUT ${program_headers}
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_programs.py" ${program_headers}
                 DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py
+                        tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
+                        tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_programs.py VERBATIM)
             add_executable(native_programs_test tests/cpu/native_programs.cpp src/cpu/arm_native.cpp
                            src/cpu/fex_memory.cpp ${program_headers})
