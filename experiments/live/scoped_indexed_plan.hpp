@@ -1,4 +1,5 @@
 #pragma once
+#include "scoped_context.hpp"
 
 #include "gpu/buffer_view.hpp"
 #include "gpu/draw_packet.hpp"
@@ -50,7 +51,8 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
         require(address && !(address % 4) && t[3] == 0x80000000 && t[4] && t[4] <= 0x3fff &&
                 address <= (uint64_t{1} << 48) - 8ull * t[4]);
     };
-    for (size_t at = 0; at < words.size();) {
+    const auto start = empty_context_prefix(words);
+    for (size_t at = start; at < words.size();) {
         const auto p = words.subspan(at);
         const bool after_sh = fresh_sh;
         fresh_sh = p[0] == 0xc0036300;
@@ -126,16 +128,23 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
         case 0xc0087600: {
             // A previous buffer launch leaves an eight-word restore at
             // the head of the next stream. It cannot authorize a launch.
-            if (!at && p[1] == 0x240 && p.size() > n && p[n] != 0xc0031500) break;
+            if (at == start && p[1] == 0x240 && p.size() > n && p[n] != 0xc0031500) break;
             // Independent one-dimensional stores share a final partial
             // flush and global acquire. Each launch has fresh SH state.
             require(after_sh && !plan.handle && p[1] == 0x240 && p.size() >= 25 &&
                     p[10] == 0xc0031500 && p[11] && p[12] == 1 && p[13] == 1 &&
                     p[14] == 0x41 && plan.dispatches.size() < gpu::max_submission_resources);
             const auto tail = p.subspan(15);
-            require((tail[0] == 0xc0036300 && tail[5] == 0xc0087600 && tail[6] == 0x240) ||
-                    (tail[0] == 0xc0004600 && tail[1] == 0x407 && tail[2] == 0xc0065800 && !tail[3]));
-            if (tail[0] == 0xc0004600) buffer_acquire = at + 17;
+            if (tail[0] == 0xc0036300) {
+                require(tail[5] == 0xc0087600 && tail[6] == 0x240);
+            } else {
+                // One CX restore may precede the flush without changing SH.
+                // Leave the table and both sync packets for normal validation.
+                const size_t cx = tail[0] == 0xc0039f00 ? 5 : 0;
+                require(tail.size() >= cx + 10 && tail[cx] == 0xc0004600 && tail[cx+1] == 0x407 &&
+                        tail[cx+2] == 0xc0065800 && !tail[cx+3]);
+                buffer_acquire = at + 15 + cx + 2;
+            }
             plan.dispatches.push_back(at + 10);
             at += 15;
             continue;

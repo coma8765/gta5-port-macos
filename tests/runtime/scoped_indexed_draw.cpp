@@ -473,6 +473,22 @@ int main() try {
               bank.at(0x24b) == 0x20);
         reject([&](Fixture& x) { x.capture = mixed.capture; });
     }
+    {
+        Fixture mixed;
+        Words prefix{0xc0039f00, 0, 0, 0x80000000, 0,
+                     0xc0036300, sh, 0, 0x80000000, 1, 0xc0087600, 0x240};
+        prefix.resize(20, 0x20);
+        prefix.insert(prefix.end(), {0xc0031500, 4, 1, 1, 0x41,
+                                     0xc0039f00, cx, 0, 0x80000000, 1,
+                                     0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103e0});
+        auto& stream = mixed.capture.commands.words;
+        stream.insert(stream.begin(), prefix.begin(), prefix.end());
+        indexed_detail::Bank bank;
+        const auto bound = scoped_indexed_draws(mixed.capture, handle, slot, target,
+                                                width, height, &bank, std::array<size_t,1>{20});
+        check(bound.size() == 2 && bound.front().offset == mixed.first + prefix.size() &&
+              bank.at(0x247) == 0x20);
+    }
     Fixture f;
     const auto before = f.capture;
     indexed_detail::Bank final_sh;

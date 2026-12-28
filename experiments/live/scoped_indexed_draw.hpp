@@ -1,4 +1,5 @@
 #pragma once
+#include "scoped_context.hpp"
 #include "../gpu/scoped_indexed.hpp"
 #include "../gpu/shader_preparation.hpp"
 #include "scoped_scissors.hpp"
@@ -151,7 +152,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     gpu::DrawState index_state{.instances = 0}; // Unknown until NUM_INSTANCES.
     size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
     bool waited = false, flipped = false, child = false;
-    for (size_t i = 0; i < words.size();) {
+    for (size_t i = empty_context_prefix(words); i < words.size();) {
         const W op = words[i];
         size_t n = 2 + ((op >> 16) & 0x3fff);
         require(n <= words.size() - i);
