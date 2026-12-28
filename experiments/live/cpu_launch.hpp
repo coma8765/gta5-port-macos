@@ -20,7 +20,7 @@ inline std::optional<CpuRequest> cpu_selector(std::string_view flag) {
 
 struct CpuCapabilities {
     bool fex{}, checked{}, automatic{}, primary_compatible{true};
-    bool generated_arm{};
+    bool generated_arm{}, arm_runtime_default{};
 };
 
 struct CpuRequirements {

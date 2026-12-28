@@ -14,6 +14,7 @@
 #endif
 #include "fexcore.hpp"
 #ifdef PS5_ARM_NATIVE_HEADER
+#include "arm_native.hpp"
 #include "native_threads.hpp"
 #include "native_service_text.hpp"
 #include "arm_host_spans.hpp"
@@ -36,6 +37,10 @@
 #if __has_include(<unicorn/x86-checked-ret.h>)
 #include <unicorn/x86-checked-ret.h>
 #define PS5_NATIVE_CHECKED_RET 1
+#endif
+
+#if defined(PS5_ARM_SERVICE_RESUME) && defined(PS5_NATIVE_CHECKED_RET) && !defined(PS5_FEX_REPLAY) && !defined(PS5_ARM_TRACE_FRAME) && !defined(PS5_ARM_WINDOW_REPLAY)
+#define PS5_NATIVE_COMPILED_SERVICES 1
 #endif
 
 #if __has_include(<unicorn/x86-resident-dispatch.h>)
@@ -2785,7 +2790,7 @@ public:
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
         enable_host_spans();
-#if defined(PS5_ARM_SERVICE_RESUME) && defined(PS5_NATIVE_CHECKED_RET) && !defined(PS5_FEX_REPLAY) && !defined(PS5_ARM_TRACE_FRAME) && !defined(PS5_ARM_WINDOW_REPLAY)
+#ifdef PS5_NATIVE_COMPILED_SERVICES
         const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
         compiled_services = use_hosts && runtime && std::string_view(runtime) == "1";
 #endif
@@ -3107,6 +3112,17 @@ bool arm_native_active(const Engine& engine) {
     (void)engine;
 #endif
     return false;
+}
+
+bool arm_runtime_default_available() {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE) && defined(PS5_NATIVE_COMPILED_SERVICES) && \
+    !defined(PS5_ARM_MEMORY_SAMPLE) && !defined(PS5_ARM_MEMORY_STATS) && !defined(PS5_ARM_DISPATCH_STATS) && \
+    !defined(PS5_ARM_SERVICE_PROBE) && !defined(PS5_ARM_WORKER_SHADOW) && !defined(PS5_ARM_HOST_SPAN_STATS)
+    // A checked plan and bounded owner preparation both require FEX metrics.
+    return generated_arm_available(true) && arm_native::Dispatcher::only_owner_programs();
+#else
+    return false;
+#endif
 }
 
 bool arm_session_active(const Engine& engine) {

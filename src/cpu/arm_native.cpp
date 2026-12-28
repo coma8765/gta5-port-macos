@@ -671,6 +671,11 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
 #endif
 }
 
+bool Dispatcher::only_owner_programs() {
+    // The launcher chooses defaults before it knows which image will match.
+    return std::ranges::all_of(programs, [](const auto& p) { return p.data == Program::Data::owner; });
+}
+
 bool Dispatcher::has_warm_sites() {
     return std::ranges::any_of(programs, [](const auto& p) { return !p.hints.empty(); });
 }

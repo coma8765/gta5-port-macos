@@ -313,6 +313,13 @@ class Startup(unittest.TestCase):
         self.assertIn('m.refuse(0x1006ULL, budget - 1)', after)
         self.assertIn('m.commit(0x1009ULL, budget - 2)', after)
         self.assertEqual(self.cli(*self.extended), before)
+        trace = self.root / 'trace'
+        trace.write_bytes((4096).to_bytes(8, 'little'))
+        args = [*self.extended, '--startup-text', 4096, raw, '--graph-trace', trace]
+        control = self.cli(*args, '--no-arm-runtime', '--graph-offsets')
+        self.assertNotIn('PS5_ARM_OWNER_GRAPHS', control)
+        self.assertNotIn('m.try_service(', control)
+        self.assertNotIn('PS5_ARM_OWNER_GRAPHS', self.cli(*args, '--graph-stack-ranges'))
 
     def test_static_call_bridge_instruction_limit(self):
         raw = self.root / 'text'
@@ -336,7 +343,9 @@ class Startup(unittest.TestCase):
         args = [*self.extended, '--startup-text', 4096, raw, '--graph-trace', trace]
         self.cli(*self.extended, '--arm-runtime', error=True)
         self.cli(*args, '--graph-stack-ranges', '--arm-runtime', error=True)
-        header = self.cli(*args, '--arm-runtime')
+        header = self.cli(*args)
+        self.assertTrue(header.startswith('#define PS5_ARM_OWNER_GRAPHS 1\n'))
+        self.assertEqual(header, self.cli(*args, '--arm-runtime'))
         self.assertIn('#define PS5_ARM_OWNER_GRAPHS 1', header)
         self.assertIn('#define PS5_ARM_DATA_OFFSETS 1', header)
         self.assertNotIn('#define PS5_ARM_PAGE_BRIDGES', header)
