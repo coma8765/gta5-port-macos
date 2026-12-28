@@ -44,13 +44,25 @@ def summary(lines):
                   negative_entries=count.most_common(), negative_compile_ns=cost.most_common())
     if cold:
         result['last_owner'] = cold[-1]
-    if not rows('ARM_COLD_SESSION') or not times:
+    reasons = {pc: why for pc, why, _, _ in rows('ARM_COLD_GAP')}
+    calls, durations = Counter(), Counter()
+    for pc, n, retired, elapsed in rows('ARM_CHECKED_SITE'):
+        reason = reasons.get(pc, 'other')
+        calls[reason] += int(n)
+        durations[reason] += int(elapsed)
+    result.update(checked_by_calls=calls.most_common(), checked_by_ns=durations.most_common())
+    if not rows('ARM_COLD_SESSION'):
         return dict(result, complete=False)
     session, = rows('ARM_COLD_SESSION')
     selected, first, drain, dropped = map(int, session)
     spans = [(int(a), int(b), k) for k, a, b in rows('ARM_COLD_SPAN')]
     image, = [a for a, b, k in spans if k == 'image']
-    require(not dropped and selected <= image <= first <= times[0], 'incomplete startup trace')
+    require(not dropped and selected <= image <= first <= drain, 'incomplete startup trace')
+    result.update(image_to_guest_ms=(first-image)/1e6, guest_to_drain_ms=(drain-first)/1e6)
+    if not times:
+        elapsed, = split_spans([(a, b) for a, b, _ in spans], [selected, drain])
+        return dict(result, complete=False, partial_native_compilation_ms=elapsed/1e6)
+    require(first <= times[0], 'invalid first retirement')
     blocked = list(split_spans([(a, b) for a, b, _ in spans], [selected, *times, drain]))
     early = {k for a, b, k in spans if image <= a < b <= first}
     sequence = list(range(1, len(times)+1))
@@ -59,6 +71,8 @@ def summary(lines):
         require([int(r[0]) for r in rows(key)] == sequence, 'invalid '+key)
     checked = [int(r[2]) for r in rows('FEX_COMPILE')]
     charges = [int(r[1]) for r in rows('FEX_FRAME')]
+    retired = rows('ARM_CHECKED_CHARGES')
+    require([int(r[0]) for r in retired] == sequence, 'missing checked retirement evidence')
     delta = [b-a for a, b in zip([0]+checked, checked)]
     require(min(delta) >= 0, 'decreasing checked compile time')
     result.update(complete=True, selection_to_guest_ms=(first-selected)/1e6,
@@ -77,9 +91,11 @@ def summary(lines):
         total = difference(charges)
         native = difference([r['charges'] for r in cold])
         attempts = difference([r['checked'] for r in cold])
-        require(total > 0 and 0 <= native <= total and attempts >= 0, 'invalid guest charges')
+        fex = difference([int(r[1]) for r in retired])
+        require(total > 0 and 0 <= native <= total and 0 <= fex <= total-native and attempts >= 0,
+                'invalid guest charges')
         result[name] = dict(guest=total, cold_native=native, checked_calls=attempts,
-                            outside_cold_pct=100*(total-native)/total)
+                            fex_retired=fex, fex_pct=100*fex/total, outside_cold_pct=100*(total-native)/total)
     return result
 
 

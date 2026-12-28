@@ -18,12 +18,16 @@ class ColdReport(unittest.TestCase):
             'ARM_COLD_GAP 42 opcode 1 3',
             'ARM_COLD frame=1 charges=4 checked=3',
             'FEX_FRAME 1 5',
+            'ARM_CHECKED_CHARGES 1 1',
+            'ARM_CHECKED_SITE 42 3 1 400',
             'FEX_COMPILE 1 1 7 16 1',
             'RT_FRAME {"retire_ns":18}',
         ]
         result = summary(rows)
         self.assertEqual(result['startup']['outside_cold_pct'], 20)
         self.assertEqual(result['startup']['checked_calls'], 3)
+        self.assertEqual(result['startup']['fex_retired'], 1)
+        self.assertEqual(result['checked_by_ns'], [('opcode', 400)])
         self.assertEqual(result['native_to_first_flip_ms'], 4e-6)
         self.assertTrue(result['compiled_before_guest'])
         self.assertFalse(summary(rows[:-1])['complete'])
