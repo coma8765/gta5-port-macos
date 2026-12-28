@@ -2,6 +2,7 @@
 
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/buffer_view.hpp"
+#include "gpu/indexed_vertex_fetch.hpp"
 #include <bitset>
 #include <cstring>
 
@@ -98,7 +99,6 @@ inline void observe_indexed_fetch_streams(const IndexedFetchLayout& layout, Addr
         const Word slot = attr & 31;
         const Word instance = (attr >> 26) & 1;
         if (seen[instance][slot]) continue;
-        seen[instance].set(slot);
         if (table+16*slot > limit-16) return;
         const auto descriptor = fetch(table+16*slot,16);
         if (descriptor.size() != 16) return;
@@ -112,9 +112,12 @@ inline void observe_indexed_fetch_streams(const IndexedFetchLayout& layout, Addr
         if (last >= d[2]) {
             // A zero-offset instance fetch with OOB_SELECT=0 can read
             // only the real prefix. Never acquire padding from the guest.
-            if (!instance || ((attr>>14)&4095) || ((d[3]>>28)&3)) continue;
+            if (!indexed_instance_prefix(attr,d[3])) continue;
             last = d[2]-1;
         }
+        // A skipped nonzero offset must not hide a later supported
+        // zero-offset attribute using the same instance slot.
+        seen[instance].set(slot);
         stream(address + first*stride, (Address(last)-first+1)*stride);
     }
 }
