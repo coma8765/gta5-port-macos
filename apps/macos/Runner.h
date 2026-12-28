@@ -16,6 +16,11 @@ namespace ps5::macos { class RuntimeChannel; }
    keyboard:(std::shared_ptr<ps5::macos::GuestKeyboard>)keyboard
     runtime:(void (^)(std::shared_ptr<ps5::macos::RuntimeChannel>))runtime
  completion:(void (^)(NSDictionary *report, NSString *error, BOOL stopRequested))completion;
+- (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
+   keyboard:(std::shared_ptr<ps5::macos::GuestKeyboard>)keyboard
+    runtime:(void (^)(std::shared_ptr<ps5::macos::RuntimeChannel>))runtime
+   selected:(NSString *)executableSHA256
+ completion:(void (^)(NSDictionary *report, NSString *error, BOOL stopRequested))completion;
 // Suspending a worker does not extend any wall-clock deadline.
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
 - (BOOL)pause;

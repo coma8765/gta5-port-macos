@@ -9,6 +9,7 @@
 #include "realtime_launch.hpp"
 #include "macos/runtime_worker.hpp"
 #include "runtime/submission_registration.hpp"
+#include "runtime/selected_executable.hpp"
 #include <fcntl.h>
 #ifdef PS5_SSH_BENCH
 #include <mach-o/dyld.h>
@@ -419,6 +420,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using ps5::runtime::LiveMode;
     namespace profile = ps5::runtime::live_profile;
     std::signal(SIGINT, interrupt);
+    const auto selected = ps5::runtime::take_selected_executable();
     const auto caps = profile::cpu_capabilities(std::getenv);
     auto prepare_cpu = [&](const profile::CpuPlan& plan, bool pad, bool correctness_only) {
         if (const auto* conflict = profile::arm_runtime_conflict(plan, std::getenv)) {
@@ -453,7 +455,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             if (argc != 3 || window) return 2;
             profile::Checkpoints options;
             options.prepare_only = options.extended_mappings = true;
-            return profile::run_live_session(argv[1], interrupted, options, ps5::runtime::Backend::unicorn, nullptr);
+            return profile::run_live_session(argv[1], interrupted, options, ps5::runtime::Backend::unicorn, nullptr, selected);
         }
         if (automatic || mode == "--execute-session" || mode == "--execute-scoped") {
             profile::Checkpoints options;
@@ -491,7 +493,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 shaders.window = window;
                 options.render = profile::session_renderer(std::move(shaders));
             }
-            return profile::run_live_session(argv[1], interrupted, options, plan.backend, window);
+            return profile::run_live_session(argv[1], interrupted, options, plan.backend, window, selected);
         }
         launch = profile::select_launch(argc, argv, LIVE_BUILD, caps);
         if (launch.realtime) realtime_config = realtime_options(argc, argv, launch, window != nullptr);
@@ -640,7 +642,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 .submit = [&](std::span<const int16_t> pcm) { audio->submit(pcm); }};
         } else limits.headless_audio = true;
     }
-    auto report = ps5::runtime::live(argv[1], mode, limits);
+    auto report = ps5::runtime::live(argv[1], mode, limits, selected);
     const char* file_status = "none";
     std::string receipt;
     if (capture && report.result.submission) {
