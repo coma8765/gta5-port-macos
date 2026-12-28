@@ -61,6 +61,8 @@ struct GpuWriteRange {
     // Exact guest polls and subsequent acknowledgements may run ahead.
     // Host copies, partial accesses and unpolled stores wait for retirement.
     std::optional<uint64_t> virtual_ticket{};
+    // A pinned GPU input permits concurrent reads. CPU writes still join.
+    bool read_only{};
 };
 struct Engine {
     virtual ~Engine() = default;
@@ -79,8 +81,8 @@ struct Engine {
     }
     [[nodiscard]] virtual bool gpu_readable(uint64_t, uint64_t) const { return false; }
     [[nodiscard]] virtual bool gpu_writable(uint64_t, uint64_t) const { return false; }
-    // A single pending GPU submission. A successful installation fences all
-    // data accesses except a virtual ticket poll. Only the engine owner
+    // A single pending GPU submission. Only conflicting accesses wait,
+    // except for a virtual ticket poll. Only the engine owner
     // retires it. A false return requires synchronous publication instead.
     virtual bool defer_gpu_writes(std::span<const GpuWriteRange>, std::function<void()>) { return false; }
     virtual void finish_gpu_writes() {}

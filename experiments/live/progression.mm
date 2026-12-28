@@ -711,11 +711,12 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
 
     auto expected = frame_effects(submission);
     validate_destinations(expected, submission, engine);
+    const auto* flag = std::getenv("PS5_UMA_CONFLICTS");
+    const bool conflicts = flag && std::string_view(flag) == "1";
     for (const auto& backing : submission.sampled_backings) {
         if (!backing.lease) continue;
         require(cpu::current_gpu(engine, *backing.lease, false), "realtime_stale_input");
-        // The owner stays paused through completion of every borrowed read.
-        defer = false;
+        if (!conflicts) defer = false;
     }
 
     const auto& surface = attachment.surface;
@@ -723,8 +724,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     if (direct && std::string_view(direct) == "1" && surface.format == TiledPixelFormat::rgba8_unorm &&
         surface.width % 128 == 0 && surface.size >= 16u * 1024 * 1024) {
         submission.direct_flip = cpu::pin_gpu(engine, surface.address, surface.size, true);
-        // Conservative control: no guest execution during speculative stores.
-        if (submission.direct_flip) defer = false;
+        if (submission.direct_flip && !conflicts) defer = false;
     }
 
     const auto* resident = std::getenv("PS5_UMA_RESIDENT");
@@ -753,6 +753,12 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     std::vector<cpu::GpuWriteRange> ranges;
     if (defer) {
         for (const auto& [address, resource] : expected.resources) ranges.push_back({address, resource.bytes});
+        // The single queue joins before the next capture. Each borrowed
+        // input stays pinned until this request has completed. Direct flips
+        // are already covered by the expected resource writers above.
+        for (const auto& backing : submission.sampled_backings)
+            if (const auto& l = backing.lease)
+                ranges.push_back({l->address, l->size, {}, true});
         // Even a full-width terminal label poll must join successful work.
         for (const auto& label : expected.labels) ranges.push_back({label.address, label.bytes});
     }
