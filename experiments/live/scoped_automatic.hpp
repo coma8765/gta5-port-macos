@@ -91,6 +91,6 @@ inline ScopedGraphicsResult execute_scoped_automatic(cpu::Engine& engine, const 
         video.retire_validated_flip(index, flip.argument, ticks);
     });
     if (varied) *varied = gpu::indexed_rgb_varies(completed.rgba);
-    return {sync, flip.handle, flip.buffer, flip.argument};
+    return {sync, flip.handle, flip.buffer, flip.argument, completed.gpu_us};
 }
 }

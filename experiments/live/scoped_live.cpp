@@ -5,6 +5,7 @@
 #include "scoped_validation.hpp"
 #include "scoped_compare_progress.hpp"
 #include "scoped_cpu_timing.hpp"
+#include "scoped_frame_timing.hpp"
 #include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
 #include "scoped_submit.hpp"
@@ -350,7 +351,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         std::optional<ScopedCpuTiming>& timing;
         ~FinishTiming() { timing.reset(); }
     } finish_timing{timing};
-    if (timing) session.measure_engine_time(timing->engine);
+    ScopedFrameTiming frames;
+    auto& engine_time = timing ? timing->engine : frames.engine;
+    if (host || timing) session.measure_engine_time(engine_time);
     const auto& image = plan.modules.front();
     ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
                             initial, scoped_errno_address);
@@ -380,7 +383,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (menu.enabled() && !menu.select(video.retired_surface_sequence(flip.index))) return;
         output_scoped_flip(engine, video, flip.handle, flip.index, readback,
             host && !host->closed && !interrupted, [&](uint32_t width, uint32_t height, auto&& rgba) {
-                host->present(make_window_frame(width, height, rgba), ++window_sequence, 0, 0);
+                const auto sample = frames.flip(engine_time);
+                host->present(make_window_frame(width, height, rgba), ++window_sequence,
+                              sample.guest_us, flip.gpu_us, sample.runtime_us);
             });
     };
     const auto clock_ticks = [&] {
@@ -452,6 +457,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     auto resume_graphics = [&] {
         if (!parked || !scoped_rewind_ready(engine, mappings, parked->chain, parked->capture)) return;
+        ScopedFrameTiming::Graphics graphics_time(host ? &frames : nullptr);
         struct RewindTimer {
             uint64_t flips;
             uint64_t start = ServiceTimer::active() ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
@@ -746,6 +752,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const bool agr = nid == submit_agr_nid && b.required.module == "libSceAgcDriver.prx";
             if (agr) checked_fallback_offer(pc, b);
             if (b.required.module == "libSceAgcDriver.prx" && (nid == submit_dcb_nid || compute || agr)) {
+                ScopedFrameTiming::Graphics graphics_time(host ? &frames : nullptr);
                 if (parked) throw std::runtime_error("scoped_rewind_pending");
                 progress.submission = "rejected";
                 progress.guest_queue = compute ? uint32_t(regs.rdi) : 0;

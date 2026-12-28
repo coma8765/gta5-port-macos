@@ -4,6 +4,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace ps5::runtime::live_profile {
 // Mirror keyboard directions on the left stick, as in scripted gameplay.
@@ -47,7 +48,8 @@ struct Window {
             stall_us += (now - stall_start_ns.exchange(0)) / 1000;
         }
     }
-    virtual void present(DisplayFrame, uint32_t sequence, uint64_t guest_us, uint64_t gpu_us) = 0;
+    virtual void present(DisplayFrame, uint32_t sequence, uint64_t guest_us, uint64_t gpu_us,
+                         std::optional<uint64_t> runtime_us = std::nullopt) = 0;
     virtual ~Window() = default;
 };
 int run_window(std::function<int(Window&)> launch);

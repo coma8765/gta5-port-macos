@@ -69,7 +69,7 @@ void host_input() {
     };
 
     struct TestWindow final : runtime::live_profile::Window {
-        void present(runtime::live_profile::DisplayFrame, uint32_t, uint64_t, uint64_t) override {}
+        void present(runtime::live_profile::DisplayFrame, uint32_t, uint64_t, uint64_t, std::optional<uint64_t>) override {}
     } window;
     auto& channel = window.pad;
     start(window.pad_source());

@@ -48,6 +48,7 @@ class Renderer {
     gpu::RealtimeShaderCache shaders;
     gpu::PersistentOrderedReplay replay;
     bool async_gpu;
+    bool direct_display;
     bool host_timing{};
     std::shared_ptr<MenuTrace> menu_trace;
     gpu::FragmentObserver observer;
@@ -159,6 +160,11 @@ class Renderer {
     void resolve(const RealtimeSubmission& input, std::stop_token stop) {
         if (startup.valid()) {
             auto start = monotonic_ns();
+            if (window && startup.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                window->shader_stall(true);
+                startup.wait();
+                window->shader_stall(false);
+            }
             auto count = startup.get();
             std::clog << "RT_SHADER_STARTUP published=" << count << " join_us=" << (monotonic_ns()-start)/1000 << '\n';
         }
@@ -276,7 +282,7 @@ class Renderer {
 
 public:
     Renderer(const RealtimeOptions& options, const std::filesystem::path& requests,
-             const std::shared_ptr<MenuTrace>& trace, gpu::ColorWritePolicy color_writes)
+             const std::shared_ptr<MenuTrace>& trace, gpu::ColorWritePolicy color_writes, bool direct)
         : shaders(options.shader_library, requests.empty() ? gpu::RealtimeShaderCache::Bootstrap::require_index
                                                           : gpu::RealtimeShaderCache::Bootstrap::on_demand,
                   options.worker_optimizations, (options.window || !options.shader_exporter.empty()) ? gpu::RealtimeShaderCache::Capacity::extended
@@ -284,7 +290,8 @@ public:
                   options.window ? std::function<void(bool)>([ui = options.window](bool active) {
                       ui->shader_stall(active);
                   }) : std::function<void(bool)>{}, options.prepare_shaders),
-          replay(options.worker_optimizations, color_writes), async_gpu(options.async_gpu), window(options.window),
+          replay(options.worker_optimizations, color_writes), async_gpu(options.async_gpu),
+          direct_display(direct && options.window), window(options.window),
           shader_requests(requests),
           exporter(options.shader_exporter, options.prepare_shaders, options.shader_store),
           store(options.shader_store), preparing(options.prepare_shaders) {
@@ -333,7 +340,7 @@ public:
         auto spans = host_timing ? std::make_shared<gpu::HostTiming>() : nullptr;
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
-             initial, async_gpu, input.admitted, window != nullptr,
+             initial, async_gpu, input.admitted, direct_display,
              observer && menu_trace->detail(input.capture.sequence) ? &observer : nullptr, spans.get()},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 if (preparing) {
@@ -552,7 +559,7 @@ SessionRender session_renderer(RealtimeOptions options) {
         if (!renderer) {
             if (!options.shader_requests.empty()) gpu::create_shader_requests(options.shader_requests);
             renderer = std::make_shared<Renderer>(options, options.shader_requests, nullptr,
-                                                  gpu::ColorWritePolicy::guest);
+                                                  gpu::ColorWritePolicy::guest, false);
         }
         if (options.prepare_shaders) renderer->prepare(input, stop);
         auto completed = renderer->render(input, stop);
@@ -577,7 +584,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
             trace->math(seq, caller, sine, x, y);
         };
     }
-    auto renderer = std::make_shared<Renderer>(options, requests, trace, gpu::ColorWritePolicy::legacy_lighting);
+    auto renderer = std::make_shared<Renderer>(options, requests, trace, gpu::ColorWritePolicy::legacy_lighting, true);
     if (!options.sample_directory.empty() && mkdir(options.sample_directory.c_str(), 0700) != 0)
         throw std::runtime_error("realtime_sample_directory_create_failed");
 

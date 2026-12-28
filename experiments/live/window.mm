@@ -43,6 +43,7 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     static constexpr int capacity = 2;
     dispatch_semaphore_t slots = dispatch_semaphore_create(capacity);
     std::atomic<uint64_t> submitted{}, dropped{}, failed{}, completed{};
+    std::atomic<uint64_t> runtime_us{UINT64_MAX};
     std::atomic<uint64_t> cpu_us{}, gpu_us{}, enqueue_ns{}, encode_ns{}, wait_ns{}, blit_ns{}, hud_ns{};
     std::atomic<uint64_t> over_budget{}, sampled{}, gpu_samples{}, gpu_over{};
     std::atomic<bool> visible{true};
@@ -71,10 +72,12 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         return pipeline != nil;
     }
 
-    void present(DisplayFrame frame, uint32_t seq, uint64_t cpu, uint64_t gpu) override {
+    void present(DisplayFrame frame, uint32_t seq, uint64_t cpu, uint64_t gpu,
+                 std::optional<uint64_t> runtime) override {
         const auto begin = ns();
         if (!first_ns) first_ns = begin;
         submitted = seq;
+        runtime_us = runtime.value_or(UINT64_MAX);
         cpu_us = cpu;
         gpu_us = gpu;
         if (!visible || closed || dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
@@ -250,8 +253,11 @@ constexpr std::array<unsigned,128> keymap = [] {
         case Window::Audio::playing: audio = @"Stereo 48 kHz"; break;
         case Window::Audio::unavailable: audio = @"Audio unavailable"; break;
     }
-    hud.stringValue = [NSString stringWithFormat:@"%@   %.1f FPS    Guest CPU %@    GPU %@    Shader stalls %llu / %.2fs    Frame %llu    %@",
-        status, fps, ms(state->cpu_us), ms(state->gpu_us), state->stalls.load(),
+    const auto runtime = state->runtime_us.load();
+    NSString* extra = runtime == UINT64_MAX ? @"" :
+        [NSString stringWithFormat:@"   Runtime %.2f ms", runtime / 1000.];
+    hud.stringValue = [NSString stringWithFormat:@"%@   %.1f FPS   Guest CPU %@%@   GPU %@   Shader stalls %llu / %.2fs   Frame %llu   %@",
+        status, fps, ms(state->cpu_us), extra, ms(state->gpu_us), state->stalls.load(),
         state->stall_us/1e6, state->submitted.load(), audio];
     state->hud_ns += ns()-now;
 }
