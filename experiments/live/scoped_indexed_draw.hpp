@@ -13,12 +13,14 @@
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/tiled.hpp"
 #include "scoped_indirect.hpp"
+#include "scoped_indexed_plan.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -119,23 +121,61 @@ struct OffscreenBindings {
     }
 };
 
+// Each batch is a window into one plan. Its first ordinal plus the local
+// index selects plan.draws, including across register and index updates.
+struct IndexedBindingBatch {
+    size_t first_ordinal{};
+    std::vector<IndexedPassBindings> passes;
+};
+
+struct MixedIndexedBindings {
+    ScopedIndexedPlan plan;
+    std::vector<IndexedBindingBatch> prefix;
+    // ShaderAllocation borrows Resource objects. The inventory exposes
+    // overflow as spans, so retain the exact registered shader allocations
+    // separately. All remaining display spans borrow the live inventory.
+    std::unique_ptr<const gpu::SubmissionCapture> programs;
+    std::vector<ScopedIndexedDraw> display;
+};
+
+namespace indexed_detail {
+struct MixedReduction {
+    const IndexedLiveInventory& inventory;
+    MixedIndexedBindings& result;
+    size_t ordinal{};
+    size_t remaining = 1u << 20; // Aggregate register entries, like Snapshotter::fork_budget.
+
+    void append(size_t offset, const gpu::DrawPacket& index, const Bank& cx, const Bank& sh, const Bank& uc) {
+        const auto entries = cx.size() + sh.size() + uc.size();
+        if (entries > remaining) throw gpu::Error{"indexed_binding_limit",offset};
+        remaining -= entries;
+        auto& batches = result.prefix;
+        if (batches.empty() || batches.back().passes.size() == gpu::max_submission_resources)
+            batches.push_back({ordinal,{}});
+        batches.back().passes.push_back({offset,index,cx,sh,uc});
+        ++ordinal;
+    }
+};
+
 // Only resolves draw inputs. The caller must verify stage semantics, queue
 // effects (including prior writes to inputs or predicates), display ownership
 // and initial attachment contents before consuming the returned records.
-inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
+inline std::vector<ScopedIndexedDraw> reduce_draws(
     const gpu::SubmissionCapture& capture, uint32_t handle, uint32_t slot,
-    uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr,
-    std::span<const size_t> dispatches = {}, OffscreenBindings* offscreen = nullptr,
-    std::vector<IndexedPassBindings>* passes = nullptr) {
-    using namespace indexed_detail;
+    uint64_t target, uint32_t width, uint32_t height, Bank* final_sh,
+    std::span<const size_t> dispatches, OffscreenBindings* offscreen,
+    std::vector<IndexedPassBindings>* passes, MixedReduction* mixed) {
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_submission(capture, gpu::Layout::disjoint);
     require(!passes || (!handle && !offscreen && passes->empty()));
     require(capture.queue_id == 1 && slot < gpu::video_slot_count &&
             (handle || ((!dispatches.empty() || offscreen || passes) && !slot && !target && !width && !height)));
     const auto surface = handle ? gpu::rgba_tiles(target, width, height) : gpu::TiledSurface{};
-    std::vector<gpu::Snapshot> memory;
-    for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+    std::vector<gpu::Snapshot> snapshots;
+    if (!mixed)
+        for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
+    const auto memory = mixed ? mixed->inventory.memory() : std::span<const gpu::Snapshot>(snapshots);
+    const auto& programs = mixed ? *mixed->result.programs : capture;
     auto fetch = [&](A address, size_t bytes) {
         require(address && !(address % 4));
         return gpu::resource_range(address, bytes, memory);
@@ -145,7 +185,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         auto check = [&](A base, size_t size) {
             if (size) require(base >= address + bytes || (base < address && size <= address - base));
         };
-        for (auto& r : capture.resources) check(r.address, r.bytes.size());
+        for (const auto& [base,data] : memory) check(base,data.size());
         for (auto buf : {&capture.commands, &capture.vertex, &capture.fragment})
             check(buf->address, buf->words.size()*4);
     };
@@ -178,7 +218,9 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             require(!flipped && !child && p[3] == 0x80000000 && p[4] && p[4] <= pairs_left);
             pairs_left -= p[4];
             auto& bank = op == 0xc0039f00 ? cx : op == 0xc0036300 ? sh : uc;
-            auto table = fetch(A(p[1]) | (A(p[2]) << 32), 8ull*p[4]);
+            const auto base = A(p[1]) | (A(p[2]) << 32);
+            require(base && !(base % 4));
+            const auto table = mixed ? mixed->inventory.table(base,p[4]) : fetch(base,8ull*p[4]);
             for (size_t j = 0; j < table.size(); j += 8) {
                 const auto reg = load<W>(table,j);
                 require(reg < 0x400);
@@ -224,6 +266,8 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             break;
         case 0xc0021018:
             require(handle && !waited && draws.empty() && p[1] == handle && p[2] == slot && !p[3]);
+            if (mixed) require(mixed->ordinal == mixed->result.plan.pre_wait_count &&
+                               i == mixed->result.plan.render_wait);
             waited = true;
             break;
         case 0xc0022000: {
@@ -251,6 +295,19 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             const size_t total = size_t(packet.count) * packet.instances;
             indices_left -= total;
             const W vertex_offset = get(uc,0x24a);
+            if (mixed) {
+                const auto& plan = mixed->result.plan;
+                require(mixed->ordinal < plan.draws.size() && plan.draws[mixed->ordinal] == i &&
+                        waited == (mixed->ordinal >= plan.pre_wait_count));
+                if (!waited) {
+                    // Prove the selected interval, retaining original indices,
+                    // base vertex and instance count for the generic binder.
+                    gpu::resource_range(packet.address,packet.bytes,memory);
+                    mixed->append(i,packet,cx,sh,uc);
+                    break;
+                }
+                ++mixed->ordinal;
+            }
             if (passes) {
                 require(!waited && passes->size() < gpu::max_submission_resources);
                 passes->push_back({i, packet, cx, sh, uc});
@@ -293,8 +350,8 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             for (W j = 0; j < viewport.size(); ++j)
                 require(std::bit_cast<float>(c(0x10f+j)) == viewport[j]);
 
-            ScopedIndexedDraw draw{.vertex = program(capture, sh, true, i),
-                                   .fragment = program(capture, sh, false, i)};
+            ScopedIndexedDraw draw{.vertex = program(programs, sh, true, i),
+                                   .fragment = program(programs, sh, false, i)};
             draw.offset = i;
             draw.mask_address = address(0x31f,0x398);
             draw.mask_bytes = 4096ull * ((width+1023)/1024) * ((height+511)/512);
@@ -387,4 +444,45 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     if (final_sh) *final_sh = std::move(sh);
     return draws;
 }
+} // namespace indexed_detail
+
+inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
+    const gpu::SubmissionCapture& capture, uint32_t handle, uint32_t slot,
+    uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr,
+    std::span<const size_t> dispatches = {}, OffscreenBindings* offscreen = nullptr,
+    std::vector<IndexedPassBindings>* passes = nullptr) {
+    return indexed_detail::reduce_draws(capture,handle,slot,target,width,height,final_sh,dispatches,offscreen,passes,nullptr);
+}
+
+// One immutable source for both planning and reduction. No batch escapes
+// until the wait, display inputs, predicate, flip and restores all validate.
+// The caller still owns display registration and ordered memory validation.
+inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventory& inventory,
+        uint64_t target, uint32_t width, uint32_t height) {
+    MixedIndexedBindings result{plan_scoped_indexed(inventory)};
+    const auto& plan = result.plan;
+    indexed_detail::require(plan.handle && plan.pre_wait_count && plan.pre_wait_count < plan.draws.size() &&
+                            !plan.offscreen_draw && !plan.offscreen_dispatch);
+    auto programs = std::make_unique<gpu::SubmissionCapture>();
+    size_t available = gpu::max_submission_bytes;
+    using Source = IndexedOperand::Source;
+    for (const auto& [address,size,role] : inventory.operands()) {
+        if (role != Source::shader_header && role != Source::shader_code) continue;
+        if (size > available || programs->resources.size() == gpu::max_submission_resources)
+            throw gpu::Error{"indexed_binding_program_limit",0,address,size,"resource"};
+        available -= size;
+        const auto bytes = gpu::resource_range(address,size,inventory.memory());
+        programs->resources.push_back({address,{bytes.begin(),bytes.end()}});
+    }
+    result.programs = std::move(programs);
+    indexed_detail::MixedReduction mixed{inventory,result};
+    result.display = indexed_detail::reduce_draws(inventory.diagnostic(),plan.handle,plan.index,target,
+        width,height,nullptr,plan.dispatches,nullptr,nullptr,&mixed);
+    indexed_detail::require(mixed.ordinal == plan.draws.size() &&
+                            result.display.size() == plan.draws.size()-plan.pre_wait_count);
+    return result;
+}
+// The display spans must never outlive a temporary inventory.
+inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventory&&,
+        uint64_t, uint32_t, uint32_t) = delete;
 } // namespace ps5::runtime::live_profile

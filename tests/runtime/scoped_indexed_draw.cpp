@@ -7,6 +7,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -442,6 +443,152 @@ void test_mask_draw(Mask kind) {
         }, "missing_range");
 }
 
+void mixed_bindings() {
+    Fixture f;
+    auto backend = cpu::unicorn();
+    auto& engine = *backend;
+    services::ScopedMap mappings;
+    services::ScopedVm vm;
+    services::ScopedShader registry;
+    constexpr Word output = 0x40000, commands = 0x28000, lists = 0x8000, label = 0x38000;
+    constexpr Word count = 482;
+    engine.map(output,services::ScopedVm::page,6);
+    engine.write(output,std::bit_cast<std::array<uint8_t,8>>(uint64_t(lists)));
+    auto all = [](auto...){return true;};
+    check(!mappings.map(engine,{.rdi=output,.rsi=output-lists,.rdx=0x32,.rcx=0x10},all,all));
+    // Put the display headers, index data and restore table after the
+    // diagnostic cutoff. Register the original relative shader metadata.
+    for (auto address : {vs_header,ps_header}) {
+        f.put(address,4,0);
+        f.put(address,8,96-32);
+        f.put(address,25,address == vs_header ? 1 : 0);
+    }
+    for (const auto& r : f.capture.resources) engine.write(r.address,r.bytes);
+    check(!registry.create(engine.memory(),output,vs_header,vs_code,all));
+    check(!registry.create(engine.memory(),output,ps_header,ps_code,all));
+
+    auto& root = f.capture;
+    root.resources.clear();
+    root.origin = gpu::Origin::live;
+    root.commands.address = commands;
+    auto& w = root.commands.words;
+    const auto suffix = std::exchange(w,Words{});
+    constexpr Word narrow = 0x30000;
+    engine.write(narrow,std::array<uint8_t,16>{});
+    // Topology, base vertex and index base are set only before the wait.
+    engine.write(uc+12,std::bit_cast<std::array<uint8_t,4>>(7u));
+    engine.write(0xa000,std::bit_cast<std::array<uint8_t,8>>(std::array{0x24au,0u}));
+    f.emit({0xc0036400,uc,0,0x80000000,2, 0xc0012600,indices,0, 0xc0001300,10});
+    for (Word j = 0; j < count; ++j) {
+        f.emit({0xc0017600,0x8c,j});
+        if (j == gpu::max_submission_resources) f.emit({0xc0036400,0xa000,0,0x80000000,1});
+        const Word type = j == gpu::max_submission_resources ? 0x400u : 0x401u;
+        engine.write(lists+8*j,std::bit_cast<std::array<uint8_t,8>>(std::array{0x243u,type}));
+        f.emit({0xc0036400,lists+8*j,0,0x80000000,1, 0xc0002f00,2u<<(j%7)});
+        // A direct draw uses the new width without replacing INDEX_BASE.
+        if (type == 0x400) f.emit({0xc0042700,8,narrow,0,6,0});
+        else f.emit({0xc0033500,6,1,6,0});
+    }
+    f.emit({0xc0039f00,cx,0,0x80000000,suffix[8],
+            0xc0064900,0x528,0x60000000,label,0,0,0,0});
+    const auto wait = w.size();
+    f.emit({0xc0021018,handle,slot,0, 0xc0064900,0x528,0x60000000,label+8,0,0,0,0,
+            0xc0004600,0x407, 0xc0004600,0x410, 0xc0004600,0x2e, 0xc0004600,0x2c});
+    const size_t nop = w.size();
+    const Word scratch = commands + 4*(nop+1);
+    f.emit({0xc0081000,0,0,0,0,0,0,0,0,0,
+            0xc0055000,0x40000000,0,0,scratch,0,4,
+            0xc0064900,0x514,0x20000000,scratch,0,1,0,0,
+            0xc0027904,0x342,0xc8010000,scratch,
+            0xc0053c00,0x13,scratch,0,1,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000,
+            0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103e0});
+    // Reuse CX from the restore, change SH and NUM_INSTANCES for display.
+    f.emit({0xc0036300,sh,0,0x80000000,6});
+    w.insert(w.end(),suffix.begin()+f.pixel-10,suffix.begin()+f.pixel+18);
+    f.emit({0xc0002f00,1});
+    w.insert(w.end(),suffix.begin()+f.first,suffix.end());
+    f.emit({0xc0064900,0x528,0x42000000,label+16,0,42,0,0});
+    auto observe = [&] {
+        engine.write(commands,{reinterpret_cast<const uint8_t*>(w.data()),w.size()*4});
+        return IndexedLiveInventory::capture(engine,mappings,registry,root,output+16,vm,false);
+    };
+    const auto inventory = observe();
+    inventory.validate(engine);
+    check(inventory.diagnostic().resources.size() == gpu::max_submission_resources &&
+          inventory.memory().size() > count && inventory.diagnostic().resources.back().address < cx);
+    const auto result = scoped_mixed_indexed_draws(inventory,target,width,height);
+    check(result.plan.render_wait == wait && result.plan.pre_wait_count == count &&
+          result.plan.draws.size() == count+2 && result.prefix.size() == 2);
+    size_t ordinal = 0;
+    for (const auto& batch : result.prefix) {
+        check(batch.first_ordinal == ordinal && batch.passes.size() == std::min<size_t>(
+            gpu::max_submission_resources,count-ordinal));
+        for (const auto& pass : batch.passes) {
+            check(pass.draw == result.plan.draws[ordinal] && pass.sh.at(0x8c) == ordinal &&
+                  pass.uc.at(0x24a) == (ordinal < gpu::max_submission_resources ? 7 : 0) &&
+                  pass.index.instances == (2u<<(ordinal%7)) && pass.index.count == 6);
+            if (ordinal == gpu::max_submission_resources)
+                check(pass.uc.at(0x243) == 0x400 && pass.index.first == 0 && pass.index.width == 2 &&
+                      pass.index.capacity == 8 && pass.index.address == narrow && pass.index.bytes == 12);
+            else
+                check(pass.uc.at(0x243) == 0x401 && pass.index.first == 1 && pass.index.width == 4 &&
+                      pass.index.capacity == 10 && pass.index.address == indices+4 && pass.index.bytes == 24);
+            ++ordinal;
+        }
+    }
+    check(ordinal == count && result.display.size() == 2);
+    for (const auto& draw : result.display)
+        check(draw.offset == result.plan.draws[ordinal++] && draw.vertex.entry == vs_code+256 &&
+              draw.fragment.entry == ps_code && draw.matrix_address == matrix && draw.texture[0] == 1);
+    check(result.display[0].indices.size() == 6 && result.display[1].indices.size() == 3);
+    // The display must be disjoint even from inputs outside the projection.
+    auto set_target = [&](Word address) {
+        for (auto i : {0u,8u}) // CB_COLOR0_BASE and its mirror
+            engine.write(cx+8*i+4,std::bit_cast<std::array<uint8_t,4>>(address>>8));
+    };
+    set_target(narrow);
+    const auto aliased = observe();
+    try {
+        (void)scoped_mixed_indexed_draws(aliased,narrow,width,height);
+        check(false);
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "unsupported_scoped_indexed_draw");
+    }
+    set_target(target);
+    // Late failures cannot return an earlier batch.
+    auto reject_binding = [&] {
+        const auto bad = observe();
+        try { (void)scoped_mixed_indexed_draws(bad,target,width,height); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "unsupported_scoped_indexed_draw");
+            return;
+        }
+        check(false);
+    };
+    engine.write(uc+4,std::bit_cast<std::array<uint8_t,4>>(3u));
+    reject_binding();
+    engine.write(uc+4,std::bit_cast<std::array<uint8_t,4>>(4u));
+    engine.write(cx+4,std::bit_cast<std::array<uint8_t,4>>((target>>8)+1));
+    reject_binding();
+    engine.write(cx+4,std::bit_cast<std::array<uint8_t,4>>(target>>8));
+    // Bound the aggregate number of register nodes across all batches.
+    Words bank;
+    for (Word reg = 0; reg < 0x400; ++reg) bank.insert(bank.end(),{reg,0});
+    engine.write(0x20000,{reinterpret_cast<const uint8_t*>(bank.data()),bank.size()*4});
+    w.insert(w.begin(),{0xc0039f00,0x20000,0,0x80000000,1024,
+                        0xc0036300,0x20000,0,0x80000000,1024,
+                        0xc0036400,0x20000,0,0x80000000,1024});
+    for (auto j : {14,20,28,31}) w[15+nop+j] = scratch+15*4;
+    const auto large = observe();
+    try { (void)scoped_mixed_indexed_draws(large,target,width,height); }
+    catch (const gpu::Error& e) {
+        check(std::string_view(e.reason) == "indexed_binding_limit" && e.offset > result.plan.draws[256]);
+        return;
+    }
+    check(false);
+}
+
 void split_matrix(bool declared) {
     Fixture f;
     auto& direct = f.capture;
@@ -610,6 +757,7 @@ void split_matrix(bool declared) {
 }
 
 int main() try {
+    mixed_bindings();
     split_matrix(true);
     split_matrix(false);
     indexed_intervals();
