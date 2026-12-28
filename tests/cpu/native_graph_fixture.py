@@ -1,5 +1,6 @@
 """Build matching ordinary/graph dispatchers from synthetic x86 blocks only."""
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from unittest.mock import patch
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
 import arm_native as arm
+import native_graph_emit
 from native_graph import Graph, Block
 
 
@@ -219,6 +221,14 @@ PROGRAMS.append([(0, '88d0 c57a1006 c5f810e0 7214 6689d0 eb2f'), (32, '88d3 eb1c
                  (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
 
 
+# Six distinct checks, including a write observable through an alias.
+# Swap RSI and RDI after the final load to force fresh admission each lap.
+OBJECT_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, '48894608 eb1a'), (32, '48895e10 eb1a'),
+                 (64, '488b4608 eb1a'), (96, '488b5e10 eb1a'),
+                 (128, '488b5608 eb1a'), (160, '4c8b4610 4889f2 4889fe 4889d7 ffc9 0f854bffffff')])
+
+
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
     # can rewrite its live return word through RSI. The next slot stays
@@ -289,7 +299,7 @@ def generate(folder, memory_stats=False):
     instrument('struct Machine {', '''struct Machine {
     inline static uint64_t denied_address, exit_left;
     inline static unsigned denied_width;
-    inline static bool exit_refused;''')
+    inline static bool exit_refused, object_study;''')
     instrument('return windows.select(addr).access<Write>(memory, addr, size);', '''
         auto* p = windows.select(addr).access<Write>(memory, addr, size);
         if (Write && !p) { denied_address = addr; denied_width = size; }
@@ -320,7 +330,12 @@ def generate(folder, memory_stats=False):
         frame = 'frame' in name or name == 'transfer_data'
         offsets = {} if name.endswith('offset') or transfer else None
         header = f'native_graph_{name}.hpp'
-        with patch.object(arm, 'fuse', stack_only) if name == 'checked' else nullcontext():
+        context = nullcontext()
+        if name == 'checked':
+            context = patch.object(arm, 'fuse', stack_only)
+        elif name == 'transfer_data':
+            context = patch.object(native_graph_emit, 'emit', partial(native_graph_emit.emit, object_study=True))
+        with context:
             output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
                                         offsets=offsets, lazy_flags=lazy, state_transfer=transfer,
                                         edge_accounting=accounted, flag_flow=flow, frame_offsets=frame,
@@ -397,6 +412,7 @@ def generate(folder, memory_stats=False):
     (folder / 'native_graph_image.hpp').write_text(
         'constexpr uint8_t image[] = {'+payload+'};\n'
         f'constexpr unsigned frame_slot = {FRAME_SLOT};\n'
+        f'constexpr unsigned object_slot = {OBJECT_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
         f'constexpr unsigned transfer_slot = {TRANSFER_SLOT};\n'
         'constexpr uint8_t transfer_sites[] = {' + ','.join(map(str, sizes)) + '};\n')

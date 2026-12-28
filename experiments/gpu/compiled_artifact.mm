@@ -12,6 +12,7 @@
 #include "realtime_pipeline_archive.hpp"
 #include "realtime_tiled_readback.hpp"
 #include "resident_texture.hpp"
+#include "shared_linear.hpp"
 #include "realtime_upload.hpp"
 #include "realtime_zero.hpp"
 #include "gpu/completion_label.hpp"
@@ -822,6 +823,8 @@ struct LinearImageBacking {
     std::size_t size;
     std::vector<uint8_t> bytes;
     std::span<const uint8_t> borrowed;
+    const cpu::GpuLease* lease{};
+    id<MTLTexture> binding{};
     std::span<const uint8_t> payload() const {
         return borrowed.empty() ? std::span<const uint8_t>(bytes) : borrowed;
     }
@@ -1931,7 +1934,7 @@ void trace_metal_transfers(const OrderedReplayCompletion& result, const OrderedF
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
-                         NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
+                         NSString* receipt_hash, bool after_suspend, LinearImages& linear_images,
                          std::span<const OrderedReplayAttachment> initial_attachments = {},
                          ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false, bool display = false,
                          const FragmentObserver* observer = nullptr, HostTiming* timing = nullptr,
@@ -2048,14 +2051,25 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         });
     }
     size_t snapshot_budget = completion && cache.optimized ? max_linear_image_bytes : 0;
-    for (const auto& [address, image] : linear_images) {
+    for (auto& [address, image] : linear_images) {
         if (image.size > remaining) throw reject("ordered_texture_budget");
         remaining -= image.size;
-        auto texture = cache.texture(address, MTLPixelFormatRGBA8Unorm, image.width, image.height,
-                                     MTLTextureUsageShaderRead);
-        if (!texture) throw reject("compiled_metal_texture_allocation");
+        if (image.lease) {
+            // A buffer-backed view belongs to this submission only. Never
+            // install it in the mutable cache used by replaceRegion.
+            cache.sampled_bytes.erase(address);
+            image.binding = shared_linear(device, cache.registry, *image.lease,
+                                          image.width, image.height, image.row_bytes);
+            if (image.binding) {
+                textures.erase(address);
+                continue;
+            }
+        }
+        image.binding = cache.texture(address, MTLPixelFormatRGBA8Unorm, image.width, image.height,
+                                      MTLTextureUsageShaderRead);
+        if (!image.binding) throw reject("compiled_metal_texture_allocation");
         const auto bytes = image.payload();
-        const bool retain = image.size <= snapshot_budget && bytes.size() == image.size;
+        const bool retain = !image.lease && image.size <= snapshot_budget && bytes.size() == image.size;
         if (retain) {
             snapshot_budget -= image.size;
             auto prior = cache.sampled_bytes.find(address);
@@ -2064,7 +2078,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                 continue;
         }
         cache.sampled_bytes.erase(address);
-        [texture replaceRegion:MTLRegionMake2D(0, 0, image.width, image.height) mipmapLevel:0
+        [image.binding replaceRegion:MTLRegionMake2D(0, 0, image.width, image.height) mipmapLevel:0
                      withBytes:bytes.data() bytesPerRow:image.row_bytes];
         if (retain) cache.sampled_bytes.try_emplace(address, bytes.begin(), bytes.end());
     }
@@ -2184,8 +2198,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         std::array<id<MTLTexture>, metal::ordered_image_slots> samples;
         for (size_t slot = 0; slot < image.count; ++slot) {
             const auto& sample = draw.sampled[slot];
-            const auto address = sample ? sample->address : artifacts[i].linear[slot];
-            samples[slot] = address ? textures.at(address) : cache.zero_texture;
+            const auto address = artifacts[i].linear[slot];
+            samples[slot] = sample ? textures.at(sample->address) :
+                            address ? linear_images.at(address).binding : cache.zero_texture;
         }
         const auto target = textures.at(draw.target.address);
         // Consume a replacement clear exactly once, at the proven boundary.
@@ -2392,6 +2407,10 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         // the publisher only after every resource has been validated.
         completion->direct_flip = std::move(transaction);
         if (trace) {
+            for (const auto& [address, image] : linear_images)
+                if (image.lease)
+                    std::fprintf(stderr, "uma_input\t%u\t%" PRIu64 "\t%zu\t%s\n", capture.sequence,
+                                 address, image.size, image.binding.buffer ? "direct" : "upload");
             for (const auto& backing : initial_attachments)
                 if (backing.resident)
                     std::fprintf(stderr, "uma_reuse\t%u\t%u\t%" PRIu64 "\t%zu\n", capture.sequence,
@@ -2707,6 +2726,14 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
                 fail("linear_sampled_backing_extent_mismatch");
             remaining -= layout.size;
             layout.borrowed = backing.bytes;
+            if (const auto* lease = backing.lease) {
+                if (!lease->owner || !lease->base || !lease->generation || lease->address != layout.address ||
+                    lease->size != layout.size || lease->guest_length > lease->host_length ||
+                    lease->offset > lease->guest_length || lease->size > lease->guest_length - lease->offset ||
+                    lease->data() != backing.bytes.data())
+                    fail("linear_sampled_lease_mismatch");
+                layout.lease = lease;
+            }
             if (!linear.try_emplace(layout.address, std::move(layout)).second)
                 fail("duplicate_linear_sampled_backing");
         }

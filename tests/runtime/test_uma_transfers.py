@@ -59,7 +59,102 @@ def resident_trace():
             yield f'uma_materialize\t{seq}\t65536\t65536\t{seq*1000}'
 
 
+def input_trace():
+    for line in trace():
+        if line.startswith('RT_FRAME '):
+            line = line.replace('{', '{"sampled_backings_us":2,', 1)
+        if line.startswith('uma_metal\t'):
+            seq = int(line.split('\t')[2])
+            mode = 'upload' if seq == 3 else 'direct'
+            yield f'UMA_LEASE\t{seq}\tsampled_linear\t4\t8192\t256\t512'
+            yield f'uma_input\t{seq}\t8448\t512\t{mode}'
+        yield line
+
+
 class Transfers(unittest.TestCase):
+    def test_wait_attribution(self):
+        data = list(trace()) + ['uma_conflict\tguest_write\t1064900\t1100200',
+                                'uma_conflict\teviction\t1100400\t1100600',
+                                'uma_conflict\tsubmission\t1164900\t1200200',
+                                'uma_conflict\tdrain\t1310100\t1310500']
+        report = uma.measure(data, 1, 3)
+        control = uma.measure(trace(), 1, 3)
+        self.assertEqual(report['metrics'], control['metrics'])
+        self.assertEqual(report['joint_10_16'], control['joint_10_16'])
+        conflicts = report['conflicts']
+        causes = conflicts['by_trigger']
+        self.assertEqual(causes['guest_write']['wait_host_ns'], 13500)
+        self.assertEqual(causes['guest_write']['gpu_excluded_ns'], 12500)
+        self.assertEqual(causes['guest_write']['adjusted_conflict_ns'], 35300 - 12500)
+        self.assertEqual(causes['guest_write']['before_join_ns'], 100)
+        self.assertEqual(causes['guest_write']['uncredited_to_completion_ns'], 12500)
+        self.assertEqual(causes['guest_write']['ready_to_resume_ns'], 10200)
+        self.assertEqual(causes['eviction']['unmatched_ns'], 200)
+        self.assertEqual(conflicts['after_final_return']['drain']['duration_ns'], 400)
+        self.assertEqual(conflicts['publications_without_conflict'], 1)
+        self.assertEqual(conflicts['unassigned_wait_host_ns'], 48000)
+        self.assertNotIn('wait_host_ns', causes['submission'])
+        first, final = report['timeline'][-1]['events']
+        self.assertEqual(first['gpu_complete_ns'], 1190000)
+        self.assertEqual(first['trigger'], 'submission')
+        self.assertNotIn('trigger', final)
+        self.assertEqual(set(uma.measure(data, 3, 3)['conflicts']['by_trigger']), {'submission'})
+
+    def test_same_trigger_double_drain(self):
+        data = list(trace()) + ['uma_conflict\tdrain\t1164900\t1200200',
+                                'uma_conflict\tdrain\t1220900\t1300200']
+        counts = uma.measure(data, 3, 3)['conflicts']['by_trigger']['drain']
+        self.assertEqual(counts['matched'], 2)
+        self.assertEqual(counts['gpu_excluded_ns'], 48000)
+        self.assertEqual(counts['wait_host_ns'], 48000)
+
+    def test_bad_wait_attribution(self):
+        for row in ('guest_read\t1064900\t1090000', 'mapping\t1065010\t1100200',
+                    'host_read\t1100300\t1100200', 'drain\t1164900\t1300200',
+                    'host_write\t1310000\t-1', 'unknown\t1064900\t1100200'):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                uma.measure(list(trace()) + ['uma_conflict\t' + row], 1, 3)
+        with self.assertRaises(ValueError):
+            uma.measure(list(trace()) + ['uma_conflict\tdrain\t1064900\t1100200'] * 2, 1, 3)
+
+
+    def test_leased_inputs(self):
+        report = uma.measure(input_trace(), 2, 3, allocations=True)
+        counts = report['input_leases']
+        self.assertEqual(counts, dict(leases=2, capture_bytes_avoided=1024, direct_bindings=1,
+                                      direct_bytes=512, fallback_uploads=1, host_upload_bytes=512,
+                                      allocation_versions=1))
+        allocation, = report['input_allocations']
+        self.assertEqual(allocation['allocation_base'], 8192)
+        self.assertEqual(allocation['offset'], 256)
+        self.assertEqual(allocation['generation'], 4)
+        self.assertEqual(allocation['host_upload_bytes'], 512)
+        self.assertEqual(report['metrics']['sampled_backings']['mean_ms'], .002)
+        self.assertEqual(report['tracked_host_payload_bytes'], 2 * 64 + 3 * 256 + 512)
+        self.assertEqual(uma.measure(input_trace(), 3, 3)['input_leases']['direct_bytes'], 0)
+        self.assertNotIn('input_leases', uma.measure(trace(), 1, 3))
+
+    def test_lease_identity(self):
+        data = list(input_trace())
+        lease = 'UMA_LEASE\t3\tsampled_linear\t4\t8192\t256\t512'
+        binding = 'uma_input\t3\t8448\t512\tupload'
+        changed = [s.replace(lease, lease.replace('\t4\t', '\t5\t')) for s in data]
+        self.assertEqual(uma.measure(changed, 1, 3)['input_leases']['allocation_versions'], 2)
+        for bad in (data + [lease], data + [binding],
+                    data + ['UMA_CAPTURE\t3\tsampled_linear\t7\t8192\t512\t256\t0']):
+            with self.assertRaises(ValueError):
+                uma.measure(bad, 1, 3)
+        for old, new in [(binding, ''), (lease, ''), (binding, binding.replace('upload', 'cache')),
+                         (binding, binding.replace('512', '256')), (binding, binding.replace('8448', '8192')),
+                         (lease, lease.replace('8192', str(2**64 - 512))),
+                         (lease, lease.replace('sampled_linear', 'commands'))]:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                uma.measure([s.replace(old, new) for s in data], 1, 3)
+        aliases = [s.replace(lease, lease.replace('8192', '3840')).replace(
+            binding, binding.replace('8448', '4096')) for s in data]
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            uma.measure(aliases, 1, 3)
+
     def test_resident_chain(self):
         report = uma.measure(resident_trace(), 1, 3, allocations=True)
         targets = report['metal']['target/resident']

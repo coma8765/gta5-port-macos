@@ -329,7 +329,7 @@ public:
         std::vector<gpu::OrderedReplayBacking> backings;
         backings.reserve(input.sampled_backings.size());
         for (const auto& backing : input.sampled_backings)
-            backings.push_back({backing.descriptor, backing.resource.bytes});
+            backings.push_back({backing.descriptor, backing.payload(), backing.lease ? &*backing.lease : nullptr});
         std::vector<gpu::OrderedReplayAttachment> initial;
         for (const auto& backing : input.result.draw_inputs->initial_attachments)
             initial.push_back({backing.surface, backing.bytes, backing.resident});
@@ -640,6 +640,8 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     limits.fast_live_service_ret = true;
     limits.optimize_live_capture = true;
     limits.profile_live_cpu = true;
+    const auto* inputs = std::getenv("PS5_UMA_INPUTS");
+    limits.lease_linear_inputs = inputs && std::string_view(inputs) == "1";
     limits.continue_submission = [consumer, timing, cross = options.frame_lag, limit = options.frames,
                                   startup = options.prepare_shaders && !options.shader_exporter.empty()](const Result& result, auto& engine, auto stop) {
         timing->cpu = result.live_cpu_timing;

@@ -24,6 +24,70 @@ void reject(auto op) {
     throw std::runtime_error("invalid unmap accepted");
 }
 
+void input_dependencies() {
+    auto cpu = fexcore();
+    cpu->map(base, gpu, 6);
+    cpu->protect_data(base, gpu, 6);
+    cpu->map(code, page, 5);
+    // mov eax,[rdi]; int3; mov byte ptr [rdi],42; int3
+    cpu->write(code, std::array<uint8_t, 7>{0x8b,0x07,0xcc,0xc6,0x07,42,0xcc});
+    auto run = [&](uint64_t pc, uint64_t at) {
+        const auto thread = cpu->create({.rip=pc, .rdi=at});
+        const auto result = cpu->run(thread, 32, std::chrono::steady_clock::now() + 3s);
+        check(result.reason == Reason::service, "input dependency guest dispatch");
+        return result.state.rax;
+    };
+    constexpr auto at = base + page;
+    constexpr GpuWriteRange input{at, 8, {}, true};
+    const auto lease = pin_gpu(*cpu, at, 8, false).value();
+    unsigned joins = 0;
+    auto arm = [&](uint8_t expected) {
+        check(cpu->defer_gpu_writes(std::array{input}, [&, expected] {
+            ++joins;
+            check(current_gpu(*cpu, lease, false) && lease.data()[0] == expected,
+                  "input changed before join");
+        }), "input fence refused");
+    };
+    check(run(code, at) == 0, "warm input load");
+    arm(0);
+    cpu->write(at - 1, std::array<uint8_t, 2>{7, 11});
+    check(joins == 1 && lease.data()[0] == 11, "immediate crossing store");
+    arm(11);
+    Word bytes{};
+    cpu->read(at, bytes);
+    check(bytes[0] == 11 && run(code, at) == 11 && !cpu->defer_gpu_writes(std::array{input}, [] {}),
+          "read/read conflict");
+    run(code + 3, at + 8);
+    check(cpu->memory().fill(at + 8, 0, 8) == CopyResult::ok && joins == 1, "unrelated write waited");
+    run(code + 3, at);
+    check(joins == 2 && lease.data()[0] == 42, "guest input mutation");
+
+    auto joined = [&] { ++joins; };
+    check(cpu->defer_gpu_writes(std::array{GpuWriteRange{at + 8, 1}, input}, joined), "adjacent fence");
+    cpu->read(at, bytes);
+    check(joins == 2, "adjacent output blocked read");
+    cpu->read(at + 1, bytes);
+    check(joins == 3, "crossing read missed adjacent writer");
+    check(cpu->defer_gpu_writes(std::array{input, GpuWriteRange{at + 3, 1}, input}, joined), "alias fence");
+    cpu->read(at, bytes);
+    check(joins == 4, "overlapping writer treated as a reader");
+    check(!cpu->defer_gpu_writes(std::array{GpuWriteRange{at, 8, 3, true}}, joined) &&
+          !cpu->defer_gpu_writes(std::array{input, GpuWriteRange{base + gpu, 1, {}, true}}, joined),
+          "invalid reader admitted");
+    arm(42);
+    cpu->protect_gpu_readonly(base, gpu);
+    check(joins == 5 && !current_gpu(*cpu, lease, false), "input protection missed join");
+    check(cpu->defer_gpu_writes(std::array{input}, joined), "read-only input rejected");
+    cpu->unmap_data(base, gpu);
+    cpu->map(base, gpu, 6);
+    cpu->protect_data(base, gpu, 6);
+    check(joins == 6 && !current_gpu(*cpu, lease, false) && run(code, at) == 0, "input followed remap");
+    check(cpu->defer_gpu_writes(std::array{input}, joined), "final reader");
+    cpu->finish_gpu_writes();
+    cpu->finish_gpu_writes();
+    check(joins == 7, "reader drain count");
+}
+
 void retained_versions() {
     auto cpu = fexcore();
     cpu->map(base, gpu, 6);
@@ -95,6 +159,14 @@ void gpu_leases() {
     auto lease = pin_gpu(*cpu, at, 2, true).value();
     check(lease.data() == lease.base + page - 1 && lease.size == 2 &&
           !pin_gpu(*cpu, base + gpu - 1, 2, false), "lease bounds");
+    auto input = pin_gpu(*cpu, at, 2, false).value();
+    bool consumed = false;
+    check(cpu->defer_gpu_writes(std::array{GpuWriteRange{at, 2}}, [&] {
+        check(input.data()[1] == 0, "input mutated before completion");
+        consumed = true;
+    }), "conservative input fence");
+    cpu->write(at + 1, std::array<uint8_t, 1>{9});
+    check(consumed && input.data()[1] == 9, "partial input mutation not ordered");
     auto alias = lease;
     ++alias.offset;
     check(!current_gpu(*cpu, alias, true), "lease offset mismatch");
@@ -448,6 +520,7 @@ void guest(Engine& cpu) {
 }
 
 int main() try {
+    input_dependencies();
     retained_versions();
     gpu_leases();
     watched_pages();

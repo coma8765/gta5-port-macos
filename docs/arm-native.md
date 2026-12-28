@@ -43,6 +43,37 @@ exercise isolated programs with the same positive launch settings.
 The combined generator accepts images without qualifying page bridges.
 Only verified bridges enter the supplemental table.
 
+### Bounded sessions and checked fallback
+
+A fresh shared session admits the combined program after installing its
+executable mappings and before dispatch. The existing ARM owner runs a
+bounded quantum up to the next deadline poll. The adapter handles the last
+charge of a short quantum, including the poll. Longer slices and
+unadmitted images retain checked dispatch. The session scheduler still
+owns cancellation, actual waits and wakeups. A worker with an admitted
+context parks on a wait. Checkpoint operations retain the previous path.
+Compiled scalar helpers still require their original caller, stack, slot,
+stub and scheduling proofs. A finite session does not grant those proofs.
+
+A training trace can cover a different part of the executable from the
+current workload. To supplement a combined build, add
+`--fallback-log "$PRIVATE/session.log"` to the existing generation command.
+Use a private detailed log from the same image and layout. This takes
+in-image missing PCs from ARM_RESIDUAL and ARM_CALLSITE as compilation
+hints. All bytes come from the executable. Expansion follows statically
+decoded successors only and stops at unsupported instructions, indirect
+exits, publication overlaps or the image boundary. Rebuild the executable
+after generation. A compiled address count is not execution coverage.
+
+For one final CPU sample use
+`python3 -B tools/arm_runtime_criteria.py "$PRIVATE/session.log" --coverage`.
+This checks the last live engine, requires owner execution and zero image
+rejections, and compares precompiled ARM_NATIVE charges against **all**
+FEX_FRAME guest charges using a 98% threshold. FEX_STATS native work
+includes translated blocks. Fallback calls and guest instruction counts
+have different denominators. Sequence zero describes startup only. This
+check does not validate frames, timing or the separate dispatch criteria.
+
 ### Shared-session generation and acceptance
 
 Set `RX_BASE` to the loaded segment address (including load bias) and
@@ -744,6 +775,9 @@ ARM_PROVEN sequence attempts denials successful_payloads bytes
 ARM_CHECK_NS sequence validation_ns invalidation_ns
 ```
 
+See the [access inventory](arm-inventory.md) for the dynamic breakdown,
+graph subsets and a per-frame reconciliation command.
+
 Kinds reflect the generated access path. Stack includes RSP and frame
 grants, fixed covers specialized constant reads, affine covers grouped
 data and its checked retries, and arbitrary covers the remaining
@@ -789,13 +823,23 @@ Use a separate [owner CPU sample](../experiments/live/arm_pc_sample.md)
 on matching guest work. Neither diagnostic alone establishes an upper
 bound on all active guest threads. Keep both out of scored runs.
 
-`ARM_ARENA` reports a one-time snapshot at the first validated dispatch.
-The probe reserves an inaccessible extent beginning at guest offset zero
-or tries simultaneous bounded segments. It reports the mapped and
-reserved bytes, host page size, reservation time and resident bytes before
-and during reservation. It immediately releases its reservations. CPU,
-services and GPU continue to share the existing backing. A successful
-reservation establishes address space availability at that instant only.
+`ARM_ARENA` takes snapshots at first validated offset dispatch and after
+`ARM_ARENA_ACTIVITY 1` if active on the first frame. In each
+round (0 first, 1 repeat) it reserves an inaccessible contiguous extent
+from guest offset zero, releases it, then measures simultaneous bounded
+segments, one per region. `zero_based` identifies the strategy even on
+failure. Check `error` (errno), `released` against `reservations`, and
+`success` before comparing reservation latency and process RSS deltas.
+`holes` counts bytes within the extent. Of the occupied prospective host
+pages, `partial` have holes, `mixed` have differing mapped permissions and
+`split` span multiple regions. These overlap. `gpu_only_pages` uses guest
+page units. No trial replaces or copies existing backing.
+
+`ARM_ARENA_ACTIVITY` gives cumulative successful map, unmap, rollback,
+protection, write fence, nonempty release and read watch update counts
+for the memory owner at each reported frame. The range totals include
+repeat installations. Difference successive rows for deltas. See the
+[arena decision](arm-arena.md) before using these diagnostics.
 
 ### Sampling scalar transfers separately from checks
 

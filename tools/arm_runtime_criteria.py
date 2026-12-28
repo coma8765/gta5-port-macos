@@ -1,6 +1,10 @@
 """Check ARM runtime counters from a single run without launching the application.
 
     python3 tools/arm_runtime_criteria.py stderr.log --first 5 --last 30
+    python3 tools/arm_runtime_criteria.py session.log --coverage
+
+Coverage compares precompiled guest instruction charges against all charges
+in the last live engine. It is independent of the per-frame dispatch criteria.
 
 Use --require-dispatch for a dispatch diagnostic build. Every frame must
 have both counters and an event trace when either record is present.
@@ -250,18 +254,52 @@ def assess(lines, first, last, *, require_dispatch=False):
         return dict(status='unverified', reason=str(exc))
 
 
+def coverage(lines):
+    """Read one final session sample, excluding any qualification engines."""
+    rows = None
+    try:
+        for line in lines:
+            if line.startswith('CPU_BACKEND '):
+                rows = {} if line.strip() == 'CPU_BACKEND fexcore' else None
+            if rows is None or not line.startswith(('ARM_NATIVE ', 'ARM_OWNER ', 'FEX_FRAME ')):
+                continue
+            name, *fields = line.split()
+            require(name not in rows and len(fields) in WIDTHS[name], 'ambiguous or malformed ' + name)
+            rows[name] = tuple(map(uint, fields))
+        require(rows is not None and len(rows) == 3, 'missing live CPU counters')
+        arm, owner, fex = (rows[key] for key in ('ARM_NATIVE', 'ARM_OWNER', 'FEX_FRAME'))
+        require(arm[0] == owner[0] == fex[0], 'mismatched CPU samples')
+        (frame,) = dispatches({'ARM_NATIVE': [arm], 'FEX_FRAME': [fex]})
+        ownership({'ARM_OWNER': [owner], 'ARM_DISPATCH_TRACE': []}, [frame])
+        total, compiled, checked = fex[1], arm[3], arm[7]
+        require(total > 0 and arm[5] > 0, 'missing charges or image validation')
+        passed = owner[1] > 0 and not arm[6] and 100*compiled >= 98*total
+        return dict(status='pass' if passed else 'fail', sequence=arm[0], owner_runs=owner[1],
+                    adapter_runs=owner[2], rejected=arm[6], total=total, precompiled=compiled,
+                    fex=checked, other=total-compiled-checked, precompiled_pct=100*compiled/total)
+    except Invalid as exc:
+        return dict(status='unverified', reason=str(exc))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
     parser.add_argument('stderr_log', type=Path)
-    parser.add_argument('--first', type=int, required=True)
-    parser.add_argument('--last', type=int, required=True)
+    parser.add_argument('--coverage', action='store_true',
+                        help='check 98%% precompiled guest charges in a single final session sample')
+    parser.add_argument('--first', type=int)
+    parser.add_argument('--last', type=int)
     parser.add_argument('--require-dispatch', action='store_true',
                         help='require per-frame dispatch counters and matching event traces')
     args = parser.parse_args(argv)
+    if args.coverage:
+        if args.first is not None or args.last is not None or args.require_dispatch:
+            parser.error('--coverage cannot be combined with frame criteria')
+    elif args.first is None or args.last is None:
+        parser.error('--first and --last are required for frame criteria')
     try:
         with args.stderr_log.open(encoding='utf-8', errors='replace') as lines:
-            report = assess(lines, args.first, args.last, require_dispatch=args.require_dispatch)
+            report = coverage(lines) if args.coverage else assess(lines, args.first, args.last, require_dispatch=args.require_dispatch)
     except OSError:
         report = dict(status='unverified', reason='cannot read stderr log')
     print(json.dumps(report, sort_keys=True, allow_nan=False))

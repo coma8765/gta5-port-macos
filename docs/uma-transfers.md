@@ -234,3 +234,52 @@ in-flight consumer, its source and a temporary readback buffer. Materialization
 time is diagnostic and can overlap an existing owner interval. Synthetic
 chains cover RGBA8, RG16F and RGBA16F. The default remains staged pending
 application measurements of GPU reuse and first-read stalls.
+
+### Shared linear inputs
+
+The primary window captured 1,025,661,952 unchanged sampled bytes. Set
+`PS5_UMA_INPUTS=1` for realtime submissions to borrow validated linear
+RGBA8 inputs. The owner checks the generation and excludes mutation through
+completion. Missing or split mappings use the owned snapshot. A misaligned
+pitch, unsupported device or failed view uses an upload from the pinned span.
+No shared view enters the mutable texture cache.
+
+With tracing, compare `input_leases.capture_bytes_avoided` against
+`direct_bytes` and `host_upload_bytes`. An upload still costs a transfer.
+A direct binding may replace a control cache hit. Compare sampled backing
+time and waits separately. The synthetic Metal draw checks nearest and
+linear sampling over two updates with one registration. The conservative
+owner can lose overlap, so this remains off by default.
+
+### Conflict-based waits
+
+With frame lag enabled, `PS5_UMA_CONFLICTS=1` lets shared inputs and
+direct flips use the existing single outstanding submission. Leave it unset
+to serialize those experiments. With all three switches unset the renderer
+uses owned inputs and staged output. Resident attachment transitions stay
+serialized. A fill checks its full extent before changing the first byte.
+
+* CPU and GPU reads of the same pinned allocation can overlap. Any CPU
+  write to a GPU input waits. A GPU writer excludes CPU reads and writes.
+* The engine pins the complete physical allocation, validates its generation
+  and fences guest subranges before dispatch. Backings have a single guest
+  mapping. Protection changes and unmaps drain before reuse. A crossing load
+  checks every intersecting range. Overlapping writers dominate readers.
+* The next GPU submission waits for its predecessor. Release labels are
+  writers. Unknown ownership or failed admission keeps the owner paused.
+  There is no new version pool or per-instruction global lookup. Existing
+  page guards can still route unrelated accesses through a slower path.
+
+In a focused FEX test a CPU load, a guest load and a disjoint fill ran
+without retiring the reader. A guest store retired it once. A load crossing
+into an adjacent writer joined before access. The same suite checks mapping
+reuse and idempotent final drain. These are ordering results only.
+
+With `PS5_UMA_TRACE=1`, `conflicts.by_trigger` groups owner intervals from
+trigger to resume. Per-event completion and calibrated GPU exclusions split
+the wait. Never add the interval to total host time. Mixed returns keep
+unassigned residual time. Terminal waits after the last return are reported
+separately. Compare the existing CPU and host percentiles and joint budget
+counts with the same window and lag setting. The local tests do not establish
+gameplay timing, memory pressure or frame parity. Keep all experiments off
+by default.

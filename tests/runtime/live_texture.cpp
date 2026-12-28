@@ -373,6 +373,8 @@ void linear_sampled_capture() {
         throw std::runtime_error("invalid linear sampled capture accepted");
     };
     check(take(256).has_value(), "matching linear pitch rejected");
+    const auto fallback = capture_linear_upload(*engine, direct, capture, frame, {{atlas, size}, 256}, {}, true);
+    check(fallback && !fallback->lease && fallback->payload().size() == size, "unshared atlas fallback");
     reject(512, "invalid_linear_texture_descriptor");
     frame.events.emplace_back(SyncEvent{SyncOp::standalone_release, 1, atlas - 8, 0, 0, 4u << 29});
     check(take(256).has_value(), "disjoint qword release rejected");

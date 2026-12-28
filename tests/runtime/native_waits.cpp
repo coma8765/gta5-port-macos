@@ -30,7 +30,7 @@ struct ReadyQueue {
     bool can_resume(uint64_t handle) const { return handle == data+24; }
 };
 
-void run(std::span<const uint8_t> image, bool native, const char* option, bool match = true) {
+void run(std::span<const uint8_t> image, bool native, const char* option, bool match = true, bool bounded = false) {
     setenv("PS5_EXPERIMENT_ARM_NATIVE", native ? "1" : "0", 1);
     setenv("PS5_EXPERIMENT_ARM_RUNTIME", option, 1);
     const bool keep = match && native && std::string_view(option) == "1";
@@ -62,7 +62,7 @@ void run(std::span<const uint8_t> image, bool native, const char* option, bool m
     const auto limit = Clock::now() + std::chrono::seconds(10);
     check(!cpu::arm_session_active(*cpu) && cpu::prepare_arm_session(*cpu, limit) == keep &&
           cpu::arm_session_active(*cpu) == keep, "wrong worker admission");
-    runtime::Session session(*cpu, std::array{child}, 64, 1024, keep ? Clock::time_point::max() : limit);
+    runtime::Session session(*cpu, std::array{child}, 64, 1024, keep && !bounded ? Clock::time_point::max() : limit);
     std::atomic_bool cancelled{};
     session.bind_cancellation(cancelled);
     auto& waits = session.waits;
@@ -196,6 +196,6 @@ int main(int argc, char** argv) {
     run(image, true, "1", false);
     run(image, true, "0");
     run(image, true, "1");
-    run(image, true, "1");
+    run(image, true, "1", true, true);
     run(image, true, "0");
 }

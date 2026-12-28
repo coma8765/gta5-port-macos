@@ -7,7 +7,11 @@ import tempfile
 import unittest
 
 from tools import session_report as report
-from tools.test_session_bench import LOG, REPORT
+from tools.test_session_bench import LOG, NATIVE, REPORT
+
+
+LIVE = (LOG.replace(NATIVE, "ARM_NATIVE 0 120 20 98 65 8 0 1 9000\n") +
+        "ARM_OWNER 0 4 2 1\nFEX_FRAME 0 100 99 1" + " 0"*25 + "\n")
 
 
 def save(path, value):
@@ -24,14 +28,16 @@ def fixture(folder, rev, binary, slots="ab", mode="legacy"):
                args=report.startup.OPTIONS)
     ctx["generated"] = dict(mode=mode, graph="8"*64, recipe="a"*64, generator="b"*64, emitter="d"*64, registry="c"*64, programs=["1"*64, "2"*64])
     series = dict(revision=rev, binary=binary, context=ctx, warmup=[], summary={})
+    candidate = slots == "a" and rev != report.BASE
+    log = LIVE if candidate else LOG
     for slot in slots:
         series[slot] = []
         for n in range(3):
             run = folder / f"{slot}-{n}"
             run.mkdir()
             save(run / "stdout", REPORT)
-            (run / "stderr").write_text(LOG)
-            row = dict(report.startup.score(REPORT, LOG, 0), elapsed_ms=10+n,
+            (run / "stderr").write_text(log)
+            row = dict(report.startup.score(REPORT, log, 0, require_coverage=candidate), elapsed_ms=10+n,
                        peers=0, exit_code=0, reason="submission_ready")
             series[slot if n else "warmup"].append(row)
         series["summary"][slot] = report.startup.summary(series[slot])
@@ -295,13 +301,14 @@ class SingleReportTest(unittest.TestCase):
         (self.trial / "ps5_live").write_text("fixture")
         rows = report.load(self.trial / "results.json")
 
-        def generated(binary, source, folder, lease, *, warmup, indexed):
+        def generated(binary, source, folder, lease, *, warmup, indexed, require_coverage):
+            self.assertTrue(require_coverage)
             self.assertEqual(source, self.base.resolve())
             self.assertEqual(warmup, folder.name == "a-0")
             self.assertEqual(indexed, self.right["context"]["indexed"])
             folder.mkdir()
             save(folder / "stdout", REPORT)
-            (folder / "stderr").write_text(LOG)
+            (folder / "stderr").write_text(LIVE)
             return rows["warmup"][0] if warmup else rows["a"][int(folder.name[-1])-1]
 
         with patch("sys.argv", ["session_bench", "--single", "--runs", "2", *args]), \
@@ -314,6 +321,10 @@ class SingleReportTest(unittest.TestCase):
         result = json.loads(emit.call_args.args[0])
         self.assertEqual(result["candidate"], dict(median_ms=11.5, min_ms=11, max_ms=12))
         self.assertEqual(len(result["samples"]), 2)
+        for sample in result["samples"]:
+            self.assertEqual([sample[key] for key in ("precompiled_charges", "checked_charges",
+                              "other_charges", "total_charges", "precompiled_pct", "owner_runs",
+                              "adapter_runs", "rejected")], [98, 1, 1, 100, 98.0, 4, 2, 0])
         self.assertIsNone(result["candidate_menu"])
         self.assertEqual(result["startup_unavailable"], "no baseline archive")
         for bad in (args, ["--single", *args, "extra"]):
@@ -323,6 +334,36 @@ class SingleReportTest(unittest.TestCase):
             report.audit(self.base, output)
         with patch("sys.stderr"), self.assertRaises(SystemExit):
             report.main([str(output)])
+
+    def test_single_candidate_coverage(self):
+        score = report.startup.score
+        # Qualification engines cannot provide or dilute the final counters.
+        earlier = "CPU_BACKEND fexcore\n" + NATIVE
+        self.assertEqual(score(REPORT, earlier + LIVE, 0, require_coverage=True)["precompiled_pct"], 98)
+        for bad in (LOG, LIVE.replace(" 98 ", " 97 "), LIVE.replace(" 4 2 1", " 0 2 0"),
+                    LIVE.replace(" 8 0 1", " 8 1 1"), LIVE.replace(" 100 99", " 98 98"),
+                    LIVE.replace("ARM_OWNER 0", "ARM_OWNER 1"), LIVE + "ARM_OWNER 0 4 2 1\n",
+                    LIVE.replace(" 0 ", " 1 ", 1), LIVE + earlier):
+            with self.subTest(log=bad), self.assertRaisesRegex(ValueError, "coverage"):
+                score(REPORT, bad, 0, require_coverage=True)
+        for index in (0, 1, 2):
+            path = self.trial / f"a-{index}" / "stderr"
+            path.write_text(LIVE.replace(" 4 2 1", " 0 2 0"))
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                report.single_report(self.trial)
+            path.write_text(LIVE)
+
+    def test_offline_counter_tampering(self):
+        path = self.trial / "results.json"
+        for key in ("total_charges", "precompiled_charges", "other_charges", "checked_charges",
+                    "precompiled_pct", "owner_runs", "adapter_runs", "rejected"):
+            data = report.load(path)
+            data["a"][0][key] += 1
+            save(path, data)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "evidence"):
+                report.single_report(self.trial)
+            data["a"][0][key] -= 1
+            save(path, data)
 
     def test_absolute_cross_mode(self):
         self.right["context"]["generated"]["mode"] = "owner-v2"
@@ -387,8 +428,10 @@ class SingleReportTest(unittest.TestCase):
         build = self.trial
         tools = build / "tools"
         tools.mkdir()
-        marker = "#define PS5_ARM_OWNER_GRAPHS 2\n"
-        (tools / "arm_native.py").write_text(marker)
+        marker = "#define PS5_ARM_OWNER_GRAPHS 2\n#define PS5_ARM_IMAGE_RANGE 0x1000ULL, 1024ULL\n"
+        (tools / "arm_native.py").write_text(marker + "native_warm.fallback_paths(")
+        warm = tools / "native_warm.py"
+        warm.touch()
         (tools / "native_fp.py").write_text("fp::select_ss<{lhs}")
         graph = tools / "native_graph_emit.py"
         graph.write_text("ordinary(pc)")
@@ -446,6 +489,11 @@ class SingleReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "regenerate"):
             collect()
         recipe.write_text("fixture")
+        for bad in (body.replace("PS5_ARM_IMAGE_RANGE", "OLD"), body.replace("1024ULL", "0ULL")):
+            header.write_text(bad)
+            binary.touch()
+            with self.assertRaisesRegex(ValueError, "image range"):
+                collect()
         header.write_text(body.replace("GRAPHS 2", "GRAPHS 1"))
         binary.touch()
         with self.assertRaisesRegex(ValueError, "graph mode"):
@@ -453,7 +501,7 @@ class SingleReportTest(unittest.TestCase):
         header.write_text(body)
         binary.touch()
         future = binary.stat().st_mtime + 10
-        os.utime(graph, (future, future))
+        os.utime(warm, (future, future))
         with self.assertRaisesRegex(ValueError, "regenerate"):
             collect()
         (build / "native_registry.hpp").touch()

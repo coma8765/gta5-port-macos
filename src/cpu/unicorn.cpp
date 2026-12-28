@@ -55,6 +55,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cinttypes>
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
@@ -260,13 +261,26 @@ public:
         return false;
     }
 
-    void record(uint64_t address, uint64_t size, unsigned flags) {
+    void record(uint64_t address, uint64_t size, unsigned flags, auto install) {
+        // Allocate bookkeeping before handing a pointer to Unicorn. Nothing
+        // after a successful install may throw and strand a backend mapping.
+        auto [entry, added] = mappings.emplace(address + size, Mapping{address, flags});
+        if (!added) throw std::runtime_error("overlapping_guest_mapping");
+        try {
+            install();
+        } catch (...) {
+            mappings.erase(entry);
+            throw;
+        }
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         clear_grants();
 #endif
         if ((flags & 3) == 1) immutable_end = std::max(immutable_end, address + size);
         invalidate_text();
-        mappings.emplace(address + size, Mapping{address, flags});
+    }
+
+    void record(uint64_t address, uint64_t size, unsigned flags) {
+        record(address, size, flags, [] {});
     }
 
     auto next_prt(uint64_t address) const {
@@ -486,12 +500,13 @@ public:
     bool publish_masked_store(uint64_t address, size_t length, unsigned stride, auto enabled) const;
 #endif
 
+    void synchronize_fill(uint64_t address, size_t size);
+
     CopyResult fill(uint64_t address, uint8_t byte, size_t size) override {
         if (!size) return CopyResult::ok;
         if (const auto status = probe_write(address, size); status != CopyResult::ok) return status;
-        // The owner is paused. Complete any pending GPU publication before
-        // the first chunk, including a fence on the last page of the fill.
-        engine.finish_gpu_writes();
+        // Check the entire fill before changing even its first chunk.
+        synchronize_fill(address, size);
         if (const auto status = probe_write(address, size); status != CopyResult::ok) return status;
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         if (host_spans) {
@@ -613,7 +628,7 @@ private:
     bool ticket_rewritten{};
     unsigned retirement_depth{};
 
-    bool pending_access(uint64_t address, uint64_t size) const {
+    bool pending_access(uint64_t address, uint64_t size, bool write = false) const {
         if (!retire || !size) return false;
         // Coalesced half-open intervals have strictly increasing ends.
         // Find the first end beyond this access's start, without adding
@@ -622,11 +637,16 @@ private:
         auto it = std::partition_point(fenced.begin(), fenced.end(), [address](const auto& range) {
             return range.address + range.size <= address;
         });
-        return it->address <= address || it->address - address < size;
+        // A crossing load can reach a writer beyond the first reader.
+        for (; it != fenced.end() && (it->address <= address || it->address - address < size); ++it)
+            if (write || !it->read_only) return true;
+        return false;
     }
 
-    void synchronize(uint64_t address, uint64_t size) {
-        if (gpu_failure || pending_access(address, size)) finish_gpu_writes();
+    void synchronize(uint64_t address, uint64_t size, bool write, bool guest) {
+        while (gpu_failure || pending_access(address, size, write))
+            join_gpu(guest ? (write ? "guest_write" : "guest_read")
+                           : (write ? "host_write" : "host_read"));
     }
 
     Clock::time_point deadline;
@@ -1191,7 +1211,7 @@ private:
                     return;
                 }
             }
-            self.synchronize(address, width);
+            self.synchronize(address, width, kind == UC_MEM_WRITE, true);
             // Retirement can publish the very bytes this access consumes.
             if (self.uma_reads && width > 0)
                 self.uma_reads->access(address, width, kind == UC_MEM_WRITE);
@@ -1343,21 +1363,21 @@ public:
         if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
             throw std::invalid_argument("invalid_mapping");
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
+        checked.record(address, size, flags, [&] {
 #ifdef PS5_FEXCORE
-        if (shared_memory) {
-            if (executor) executor->invalidate_jump_pages();
-            auto* bytes = shared_memory->map(address, size, flags);
-            auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
-            if (result != UC_ERR_OK) {
-                shared_memory->discard_unpublished(address, size);
-                check(result);
+            if (shared_memory) {
+                if (executor) executor->invalidate_jump_pages();
+                auto* bytes = shared_memory->map(address, size, flags);
+                auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
+                if (result != UC_ERR_OK) {
+                    shared_memory->discard_unpublished(address, size);
+                    check(result);
+                }
+                return;
             }
-        } else
 #endif
-        {
             check(uc_mem_map(engine.get(), address, size, prot));
-        }
-        checked.record(address, size, flags);
+        });
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
@@ -1368,7 +1388,7 @@ public:
         if (shared_memory) {
             if (!size || (address | size) % 16384 || size > UINT64_MAX-address)
                 throw std::invalid_argument("invalid_mapping");
-            finish_gpu_writes();
+            join_gpu("mapping");
             auto& layout = checked.mappings;
             const auto end = address+size;
             const auto first = layout.upper_bound(address);
@@ -1473,7 +1493,7 @@ public:
                 return;
             }
         }
-        finish_gpu_writes();
+        join_gpu("eviction");
         if (!current_gpu(*this, lease, true)) throw std::invalid_argument("invalid_gpu_lease");
         auto publish = [this] {
             auto completed = std::move(retained);
@@ -1516,12 +1536,18 @@ public:
         if (retire || !callback || ranges.empty()) return false;
         fenced.clear();
         std::optional<GpuWriteRange> next_ticket;
+        std::vector<GpuLease> readers;
         for (const auto& range : ranges) {
             if (range.virtual_ticket) {
                 if (next_ticket || range.size != 8 || range.address % 8 || checked.device_page(range.address)) return false;
                 next_ticket = range;
             }
-            if (!gpu_writable(range.address, range.size)) return false;
+            if (range.read_only) {
+                if (range.virtual_ticket) return false;
+                auto lease = pin_gpu(*this, range.address, range.size, false);
+                if (!lease) return false;
+                readers.push_back(std::move(*lease));
+            } else if (!gpu_writable(range.address, range.size)) return false;
             fenced.push_back(range);
         }
         if (next_ticket) {
@@ -1531,18 +1557,32 @@ public:
                     return false;
         }
         std::sort(fenced.begin(), fenced.end(), [](auto a, auto b) { return a.address < b.address; });
-        // Keep ticket identity separately. Only the union of validated
-        // byte ranges matters for ordinary guest and host memory hazards.
+        // Overlapping aliases take the strongest access mode. Keep adjacent
+        // reads and writes distinct so a read ending at a label need not wait.
         size_t used = 0;
         for (const auto& range : fenced) {
-            if (used && range.address <= fenced[used - 1].address + fenced[used - 1].size) {
+            if (used) {
                 auto& last = fenced[used - 1];
-                last.size = std::max(last.size, range.address + range.size - last.address);
-            } else {
-                fenced[used++] = range;
+                const auto end = last.address + last.size;
+                if (range.address < end || (range.address == end && last.read_only == range.read_only)) {
+                    last.size = std::max(last.size, range.address + range.size - last.address);
+                    last.read_only &= range.read_only;
+                    continue;
+                }
             }
+            fenced[used++] = range;
         }
         fenced.resize(used);
+        if (!readers.empty()) {
+            // Pin physical backing through the join. Unmap and protection
+            // changes must drain the submission before changing generation.
+            callback = [this, pins = std::move(readers), join = std::move(callback)] {
+                for (const auto& lease : pins)
+                    if (!current_gpu(*this, lease, false))
+                        throw std::runtime_error("stale_gpu_input");
+                join();
+            };
+        }
         ensure_gpu_hook(fenced);
 #ifdef PS5_FEXCORE
         if (checked_gpu_pages) shared_memory->fence_gpu_pages(fenced);
@@ -1555,9 +1595,26 @@ public:
         return true;
     }
 
-    void finish_gpu_writes() override {
+    void finish_gpu_writes() override { join_gpu("drain"); }
+
+    void join_gpu(const char* trigger) {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (!retire) return;
+        static const bool tracing = [] {
+            const auto* value = std::getenv("PS5_UMA_TRACE");
+            return value && std::string_view(value) == "1";
+        }();
+        struct Wait {
+            const char* trigger;
+            static uint64_t now() {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+            }
+            uint64_t start{tracing ? now() : 0};
+            ~Wait() {
+                if (tracing) std::fprintf(stderr, "uma_conflict\t%s\t%" PRIu64 "\t%" PRIu64 "\n",
+                                          trigger, start, now());
+            }
+        } wait{trigger};
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         if (fence_host) return fence_host->on_owner([this] { retire_gpu_writes(); });
 #endif
@@ -1609,7 +1666,7 @@ private:
 
 private:
     void protect_pages(uint64_t address, uint64_t size, unsigned flags, CheckedMemory::GpuAccess gpu) {
-        finish_gpu_writes();
+        join_gpu("mapping");
         checked.protect_data(engine.get(), address, size, flags, gpu);
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
@@ -1724,7 +1781,7 @@ public:
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
-        synchronize(address, bytes.size());
+        synchronize(address, bytes.size(), true, checked.emulating);
         write_synchronized(address, bytes);
     }
 
@@ -1769,7 +1826,7 @@ private:
 
 public:
     void read(uint64_t address, std::span<uint8_t> bytes) override {
-        synchronize(address, bytes.size());
+        synchronize(address, bytes.size(), false, checked.emulating);
         if (bytes.empty() || checked.read_cached_text(address, bytes)) return;
         if (checked.read_prt(engine.get(), address, bytes)) return;
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
@@ -2243,9 +2300,10 @@ public:
                                      bool(retire), exits_seen == 0};
                 FexExecutor::Boundary boundary;
 #ifdef PS5_ARM_NATIVE_HEADER
-                if (admitted && deadline == Clock::time_point::max()) {
+                if (admitted) {
 #ifdef PS5_ARM_SERVICE_RESUME
-                    if (scalar && run.primary && !service_stop && resident_owner(thread) &&
+                    if (scalar && deadline == Clock::time_point::max() && run.primary &&
+                        !service_stop && resident_owner(thread) &&
                         uc_reg_read(engine.get(), UC_X86_REG_FS_BASE, &scalar->fs) == UC_ERR_OK)
                         run.scalar = scalar;
 #else
@@ -2656,7 +2714,7 @@ protected:
 public:
     void unmap_data(uint64_t address, uint64_t size) override {
         if (retirement_depth) throw std::logic_error("unmap_during_retirement");
-        finish_gpu_writes();
+        join_gpu("mapping");
         // Only ordinary data may be removed. GPU-visible fragments must
         // remain aligned for protect_data during checkpoint restoration.
         auto& layout = checked.mappings;
@@ -2711,8 +2769,8 @@ public:
 bool CheckedMemory::publish_masked_store(uint64_t address, size_t length, unsigned stride, auto enabled) const {
     if (!host_spans || !host_spans->retire) return false;
     for (unsigned offset = 0; offset < length; offset += stride) {
-        if (enabled(offset) && host_spans->pending_access(address + offset, stride)) {
-            engine.finish_gpu_writes();
+        if (enabled(offset) && host_spans->pending_access(address + offset, stride, true)) {
+            host_spans->join_gpu("guest_write");
             return true;
         }
     }
@@ -2723,8 +2781,8 @@ bool CheckedMemory::publish_masked_store(uint64_t address, size_t length, unsign
 // revoke any part of the span or install another overlapping publication.
 // Check the entire store again after each callback, before any byte changes.
 CopyResult CheckedMemory::prepare_guest_store(uint64_t address, size_t size) const {
-    while (host_spans->gpu_failure || host_spans->pending_access(address, size)) {
-        engine.finish_gpu_writes();
+    while (host_spans->gpu_failure || host_spans->pending_access(address, size, true)) {
+        host_spans->join_gpu(emulating ? "guest_write" : "host_write");
         const auto status = probe_write(address, size);
         if (status != CopyResult::ok) return status;
     }
@@ -2794,6 +2852,10 @@ std::optional<size_t> CheckedMemory::scan_zero(uint64_t address, size_t limit) {
     return limit;
 }
 #endif
+
+void CheckedMemory::synchronize_fill(uint64_t address, size_t size) {
+    static_cast<CheckedEngine&>(engine).synchronize(address, size, true, emulating);
+}
 
 void CheckedMemory::observe_operand(uint64_t address, uint64_t size) {
     auto& owner = static_cast<CheckedEngine&>(engine);
@@ -3263,7 +3325,9 @@ void retain_gpu(Engine& engine, std::shared_ptr<const GpuVersion> next) {
 }
 
 void finish_submission(Engine& engine) {
-    if (!gpu_version(engine)) engine.finish_gpu_writes();
+    if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) {
+        if (!backend->version()) backend->join_gpu("submission");
+    } else engine.finish_gpu_writes();
 }
 
 void watch_uma_outputs(Engine& engine, uint32_t sequence, std::span<const GpuWriteRange> ranges,

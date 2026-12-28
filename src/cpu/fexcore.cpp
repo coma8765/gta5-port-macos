@@ -1803,6 +1803,9 @@ struct FexExecutor::Impl {
             const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
             prepare_native = runtime && std::string_view(runtime) == "1";
             if (prepare_native || arm->has_warm_sites()) checked_plan.pending = true;
+            const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+            if (prepare_native && direct && std::string_view(direct) == "1")
+                memory.reserve_arena();
 #endif
 #else
             throw std::invalid_argument("arm_native_header_unavailable");
@@ -2405,6 +2408,9 @@ void FexExecutor::frame(uint64_t sequence) {
         }
 #ifdef PS5_ARM_MEMORY_STATS
         if (a.data_offsets && a.arena_probed) {
+            x.memory.arena_activity.report(sequence);
+            // Startup dispatch precedes most service allocations.
+            if (sequence == 1) x.memory.probe_arena().report();
             std::fprintf(stderr, "ARM_CHECK_NS %llu %llu %llu\n", sequence,
                          a.memory_stats.validation_ns, x.memory.invalidation_ns);
         }
@@ -2737,16 +2743,20 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
 FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& handoff) {
 #if defined(FEXCORE_CHECKED_FRONTEND_V1) && defined(FEXCORE_CHECKED_VEX_V1)
     auto& x = *impl;
-    // A host patch or mapping change can intervene between quanta. A
-    // mismatch returns ownership to the checked adapter until the image
-    // matches again, even after a finite-deadline call refreshed its index.
-    if (!x.arm->current(x.memory)) {
+    auto checked = [&] {
 #ifdef PS5_ARM_SERVICE_RESUME
         return dispatch(uc, r, handoff);
 #else
         return dispatch(uc, r);
 #endif
-    }
+    };
+    // A bounded quantum was polled at entry. Its next wide poll is
+    // immediately before the last charge when it fits one interval.
+    // Leave that charge (and larger or scalar slices) to the adapter.
+    const bool bounded = r.deadline != std::chrono::steady_clock::time_point::max();
+    if (bounded && (!x.deadline_500x || r.scalar || r.remaining <= 1 ||
+                    r.remaining > Impl::deadline_interval)) return checked();
+    if (!x.arm->current(x.memory)) return checked();
     auto& cpu = x.thread->CurrentFrame->State;
     const auto start = x.detailed_timing ? now() : 0;
     if (x.detailed_timing) ++x.owner_runs;
@@ -2804,7 +2814,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     fegetenv(&env);
     uint64_t fpcr{};
     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-    arm_native::Bank bank{cpu.gregs, cpu.xmm.sse.data, cpu.avx_high, controls.pc, r.remaining,
+    arm_native::Bank bank{cpu.gregs, cpu.xmm.sse.data, cpu.avx_high, controls.pc, r.remaining - bounded,
                           controls.tls, controls.flags, controls.mxcsr,
                           !fpcr && (controls.mxcsr & ~63u) == 0x1f80};
     const auto initial = bank.left;
@@ -2865,7 +2875,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
                                    r.gpu_pending, x.scoped_ss, &bridge, step, scalar);
     fesetenv(&env);
     r.pc = bank.pc;
-    r.remaining = bank.left;
+    r.remaining = bank.left + bounded;
     x.native += x.arm->charges - before;
     // Count every committed helper as a service. Neither a checked RET
     // nor an internal edge is a new physical ARM dispatch.
@@ -2917,6 +2927,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
         }
     }
     if (x.detailed_timing) x.native_ns += now() - start;
+    if (bounded && result == Boundary::budget) return checked();
     return result;
 #else
     throw std::logic_error("arm_native_unavailable");

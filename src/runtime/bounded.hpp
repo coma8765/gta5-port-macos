@@ -2,6 +2,7 @@
 #include "runtime/post_join.hpp"
 
 #include "ps5/cpu.hpp"
+#include "cpu/gpu_lease.hpp"
 #include "runtime/cpu_backend.hpp"
 #include "runtime/restore_checks.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
@@ -57,6 +58,7 @@ struct Limits {
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
     ContinueSubmission continue_submission{};
+    bool lease_linear_inputs{};
     // Invoked after the guest SubmitDcb RET is checked. Request a clean stop by returning true.
     std::function<bool(gpu::Word)> stop_after_submission_return{};
     std::function<void(const Result&)> record_submission_attempt{};
@@ -84,6 +86,12 @@ struct LinearTextureUpload {
 struct LinearSampledBacking {
     std::array<gpu::Word, 8> descriptor;
     gpu::Resource resource;
+    std::optional<cpu::GpuLease> lease{};
+
+    std::span<const uint8_t> payload() const {
+        if (lease) return {lease->data(), lease->size};
+        return resource.bytes;
+    }
 };
 
 struct TiledAttachmentBacking {
@@ -108,6 +116,7 @@ struct DrawInputRecording {
     // Diagnostic-only identities. No session pointer escapes to the worker.
     struct Mapping { uint64_t base, size, generation; };
     std::vector<Mapping> output_mappings;
+    bool lease_linear_inputs{};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,
                uint64_t dcb_top, bool registered) noexcept;
 };

@@ -1,4 +1,6 @@
 #include "gpu/metal/compiled_sampling.hpp"
+#include "../../experiments/gpu/shared_linear.hpp"
+#include <sys/mman.h>
 
 #include <cstdlib>
 #include <stdexcept>
@@ -84,6 +86,43 @@ std::array<Pixel,5> render(id<MTLDevice> device, id<MTLRenderPipelineState> pipe
     [output getBytes:result.data() bytesPerRow:sizeof(result) fromRegion:MTLRegionMake2D(0,0,5,1) mipmapLevel:0];
     return result;
 }
+
+void shared_sampling(id<MTLDevice> device, id<MTLRenderPipelineState> pipeline) {
+    if (!device.hasUnifiedMemory) return;
+    constexpr size_t width = 64, height = 4, pitch = width * 4, length = height * pitch;
+    const auto page = size_t(getpagesize());
+    auto* base = static_cast<uint8_t*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
+    check(base != MAP_FAILED, "guest mapping");
+    std::shared_ptr<const void> owner(base, [page](const void* p) { munmap(const_cast<void*>(p), page); });
+    ps5::cpu::GpuLease lease{owner, 1, 0x100100, page, page, 256, length, base};
+    ps5::live::SharedBufferRegistry registry(device);
+    check(!shared_linear(device, registry, lease, width, height, pitch + 4), "invalid pitch admitted");
+    auto bad = lease;
+    bad.offset = page - 256;
+    check(!shared_linear(device, registry, bad, width, height, pitch), "overrun admitted");
+    bad.offset = 1;
+    check(!shared_linear(device, registry, bad, width, height, pitch), "misaligned view admitted");
+
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                 width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    auto staged = [device newTextureWithDescriptor:desc];
+    check(staged, "staged texture");
+    // Mutate only after each synchronous draw retires. A fresh submission
+    // must see the new contents without re-registering the allocation.
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        for (size_t i = 0; i < length; ++i) lease.data()[i] = uint8_t(i + i / pitch + frame * 97);
+        [staged replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:lease.data() bytesPerRow:pitch];
+        auto direct = shared_linear(device, registry, lease, width, height, pitch);
+        check(direct.buffer.contents == base && direct.bufferOffset == lease.offset &&
+              direct.bufferBytesPerRow == pitch, "wrong shared texture binding");
+        for (auto mode : {CompiledSampler::nearest_clamp, CompiledSampler::linear_repeat})
+            check(render(device, pipeline, direct, mode) == render(device, pipeline, staged, mode),
+                  "staged and direct draws differ");
+    }
+    check(registry.registration_count() == 1, "duplicate shared texture registration");
+}
 }
 
 int main() {
@@ -113,6 +152,7 @@ fragment float4 fragment_main(float4 position [[position]], texture2d<float> ima
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
         auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
         check(pipeline, "sampling pipeline");
+        shared_sampling(device, pipeline);
         auto texture_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                          width:2 height:2 mipmapped:NO];
         texture_desc.storageMode = MTLStorageModeShared;

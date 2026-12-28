@@ -41,6 +41,13 @@ settings remain part of the comparison. The archive contains one header
 digest, one program identity and a null registry digest. A registry build
 remains valid with `--single`. Paired controls still require the registry.
 
+Use Python 3.10 or later for the shared [ARM coverage checker](arm-native.md).
+Generate the combined header with the final checkout before rebuilding.
+For generators that emit `PS5_ARM_IMAGE_RANGE`, the range must be present
+and valid. For generators supporting `--fallback-log`, freshness includes
+`native_warm.py`. Record any checked-miss log digest and generation options
+in the private recipe. Regenerate and rebuild if the generator changes.
+
 ```sh
 python3 -B tools/session_bench.py --wait 5400 \
   --single --native-recipe "$PRIVATE/native-recipe.txt" \
@@ -52,6 +59,21 @@ python3 -B tools/session_bench.py --wait 5400 \
 
 The collector excludes one warmup (`a-0`) and measures three startup
 samples by default (`a-1` through `a-3`). Keep the complete archive.
+
+Each candidate run, including warmup, must have one consistent sequence-zero
+`ARM_NATIVE`, `ARM_OWNER` and `FEX_FRAME` sample from the final checked
+engine. Earlier qualification engines do not contribute. At least 98% of
+**all guest instruction charges** must be precompiled in every run. Require
+positive owner runs and zero rejected validations. Adapter runs may coexist
+with owner runs. The pinned baseline and paired controls retain their prior
+admission checks.
+
+The offline report rechecks the raw counters and includes the precompiled,
+checked, other and total charges, precompiled percentage, rejection count
+and owner and adapter runs for each measured sample. Report them alongside
+the startup spread. The charge share does not measure presentation rate.
+Older candidate archives missing these counters cannot pass the audit.
+
 Report errors and interruptions from `progress.json` separately. Failed
 series cannot produce a valid report. Add the optional `menu.json` described
 below from the owner's separate common-session evidence. Use only slot

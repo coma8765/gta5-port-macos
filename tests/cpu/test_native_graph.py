@@ -32,6 +32,18 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_inventory_markers(self):
+        blocks, spans = inventory([(0, '488b4608 488b348e 488b36 488b0d00000000 ff36 488d06')])
+        def render(data):
+            return '\n'.join(arm.emit(blocks, spans, set(), offsets={}, data_offsets=data))
+        self.assertNotIn('m.inventory(', render(False))
+        text = render(True)
+        markers = [line for line in text.splitlines() if 'm.inventory(' in line]
+        self.assertEqual([line.split('Kind::')[1].split(',')[0] for line in markers],
+                         ['first', 'indexed', 'replacing', 'fixed', 'first'])
+        self.assertTrue(markers[-1].endswith(', true);'))
+        self.assertEqual(text.count('#ifdef PS5_ARM_MEMORY_STATS'), len(markers))
+
     def test_data_offsets(self):
         # A copy reads RSI without changing it. The final load can
         # overwrite RSI after using its old value to address the operand.
@@ -90,6 +102,41 @@ class GraphTest(unittest.TestCase):
                     '488b4608 4889f2 488b8690040000'):  # over 1 KiB
             with self.subTest(raw=raw):
                 self.assertEqual(plan(raw), ([], {}))
+
+    def test_object_edges(self):
+        def plan(nodes):
+            vertices, blocks = [], {}
+            for k, (code, edges) in enumerate(nodes):
+                pc = BASE + k*256
+                raw = bytes.fromhex(code)
+                seq = [(i, *arm.lower(i)) for i in arm.decoder.disasm(raw, pc)]
+                blocks[pc] = seq
+                vertices.append(native_graph.Block(pc, len(seq), len(raw), '', edges))
+            graph = native_graph.Graph((0, len(nodes)-1), tuple(vertices))
+            stats = graph_offsets.object_inventory([graph], blocks, arm.fuse)
+            stack = graph_offsets.plan(graph, blocks, arm.fuse)
+            return stats, *graph_offsets.object_spans(graph, blocks, arm.fuse, {}, stack)
+
+        load, store = '488b4608', '48895e10'
+        # One incoming arm overwrites SIL. Its target is also an external
+        # root. Only the proven edge may jump to the specialized label.
+        stats, probes, carry, slots = plan([(load, (1, 2)), (store, (3,)),
+                                           (load + '4088d6', (3,)), (load, (0,))])
+        self.assertEqual(stats, dict(definitions=4, incoming=4, reusable=4))
+        self.assertEqual(carry, {(0, 1), (0, 2), (1, 3), (3, 0)})
+        self.assertEqual(set(probes.values()), {'m.proven_ram<1>(regs[6], 8LL, 16)'})
+        self.assertIn('object, 8, 8, 1)', slots[1][0])
+        for first in (load + '4088d6', load + 'c5fa2cf1', '488b7608'):
+            stats, probes, carry, slots = plan([(first, (1,)), (store, ())])
+            self.assertEqual(stats['reusable'], 0)
+            self.assertFalse(probes or carry or slots)
+        self.assertFalse(plan([('488b38 41f7f1', (1,)), ('488b7008', ())])[2])
+        self.assertFalse(plan([(load, (1,)), ('488b8690040000', ())])[2])
+        # Count potential reuse through transparent nodes independently
+        # from the more conservative adjacent-node specialization.
+        stats, _, carry, _ = plan([(load, (1,)), ('4889fa', (2,)), (store, ())])
+        self.assertEqual(stats['reusable'], 1)
+        self.assertFalse(carry)
 
     def test_data_suffix_retry(self):
         # XMM8 is pending when a partial write establishes the new base.

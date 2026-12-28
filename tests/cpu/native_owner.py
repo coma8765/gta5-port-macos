@@ -90,7 +90,7 @@ def run(exe, enabled, benchmark=False, split=False):
 
     def deltas(tag):
         frames = rows(tag)
-        require([r[0] for r in frames] == list(range(1, 9)), tag)
+        require([r[0] for r in frames] == list(range(1, 10)), tag)
         return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
 
     arm, fex = deltas('ARM_NATIVE'), deltas('FEX_FRAME')
@@ -98,10 +98,15 @@ def run(exe, enabled, benchmark=False, split=False):
         owner = deltas('ARM_OWNER')
         require(owner[0][1:] == [1, 0, 0], 'checked adapter in native-only loop')
         require(owner[1][1:] == [1, 0, ROUNDS], 'mixed ownership')
-        require(owner[6][1] == 0 and owner[6][2] > 0 and owner[7][1:3] == [1, 1],
+        require(owner[6][1] == 0 and owner[6][2] > 0 and owner[7][1:3] == [2, 1],
                 'stale generation failed to recover after bounded refresh')
+        require(owner[8][1:] == [1, 0, ROUNDS] and arm[8][3] == 3*ROUNDS and arm[8][7] == ROUNDS,
+                'finite quantum did not return to native after each checked instruction')
         for tag in ('ARM_DEADLINE', 'ARM_DUE'):
-            require([r[:2] for r in rows(tag)[:-1]] == [[n, 0] for n in range(1, 8)], tag)
+            # Both finite runs poll on quantum entry. Only the two-charge
+            # refresh reaches its last-instruction adapter poll.
+            expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE')]
+            require([r[:2] for r in rows(tag)] == [[n, v] for n, v in enumerate(expected, 1)], tag)
     else:
         require(not rows('ARM_OWNER'), 'unexpected opt-in diagnostics')
 

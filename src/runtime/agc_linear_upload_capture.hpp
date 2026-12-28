@@ -15,7 +15,7 @@ inline constexpr size_t max_linear_capture_bytes = 32 * 1024 * 1024;
 inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& engine, const services::DirectMemory& direct,
                                   const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
                                   const LinearTextureUpload& completed,
-                                  std::optional<gpu::BufferRange> descriptor_dcb = {}) {
+                                  std::optional<gpu::BufferRange> descriptor_dcb = {}, bool borrow = false) {
     using namespace gpu;
     const auto& upload = completed.range;
     if (!upload.bytes || upload.bytes > max_linear_capture_bytes)
@@ -69,6 +69,10 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
         writable(words->address, words->words.size() * sizeof(Word), 0);
     for (const auto& existing : capture.resources)
         writable(existing.address, existing.bytes.size(), 0);
+    if (borrow) {
+        if (auto lease = cpu::pin_gpu(engine, upload.address, upload.bytes, false))
+            return LinearSampledBacking{*selected, {upload.address, {}}, std::move(lease)};
+    }
     Resource snapshot{upload.address, PS5_CAPTURE_STORAGE(std::vector<uint8_t>(upload.bytes))};
     if (engine.memory().read(upload.address, snapshot.bytes) != cpu::CopyResult::ok)
         throw Error{"unreadable_linear_texture_upload", 0, upload.address, upload.bytes, "resource"};
@@ -81,7 +85,7 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
 inline std::vector<LinearSampledBacking> capture_linear_sampled_backings(
         cpu::Engine& engine, const services::DirectMemory& direct, const gpu::SubmissionCapture& capture,
         const gpu::FrameCommands& frame, const std::optional<LinearTextureUpload>& startup_upload,
-        gpu::BufferRange dcb) {
+        gpu::BufferRange dcb, bool borrow = false) {
     using namespace gpu;
     constexpr size_t max_images = 8;
     std::vector<LinearSampledBacking> backings;
@@ -108,9 +112,9 @@ inline std::vector<LinearSampledBacking> capture_linear_sampled_backings(
         const LinearTextureUpload extent{{address, bytes}, width * 4};
         const bool recorded_upload = startup_upload && startup_upload->range.address == address;
         auto backing = capture_linear_upload(engine, direct, capture, frame, recorded_upload ? *startup_upload : extent,
-                                             recorded_upload ? std::nullopt : std::optional{dcb});
+                                             recorded_upload ? std::nullopt : std::optional{dcb}, borrow);
         if (!backing) throw Error{"missing_linear_sampled_backing", draw->offset, address, bytes, "resource"};
-        remaining -= backing->resource.bytes.size();
+        remaining -= backing->payload().size();
         backings.push_back(std::move(*backing));
     }
     return backings;

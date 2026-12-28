@@ -3,7 +3,7 @@ from collections import Counter
 from functools import partial
 
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
-from native_region import indirect_exit, local, tail
+from native_region import indirect_exit, inventory_marker, local, tail
 
 
 def fixed_read(i):
@@ -37,7 +37,7 @@ def fixed_pages(graphs, blocks, hits):
     return sorted(score, key=lambda page: (-score[page], page))[:8]
 
 
-def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
+def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
          edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False):
     if data_offsets:
         if offsets is None:
@@ -65,6 +65,7 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
     ranges, carry = {}, set()
     frame, derived = None, {}
     frame_misses = set()
+    object_probes, object_carry, object_slots = {}, set(), {}
     scalar = None
     if stack or offsets is not None:
         import graph_grants
@@ -76,6 +77,9 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
                 raise ValueError('select only one graph stack policy')
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
+            if object_study and data_offsets:
+                object_probes, object_carry, object_slots = graph_offsets.object_spans(
+                    graph, blocks, fuse, offsets, plan)
             if frame_offsets:
                 frame = graph_offsets.plan(graph, blocks, fuse, offsets, frame=True)
                 if slots.keys() & frame.slots.keys():
@@ -159,6 +163,11 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
     if frame and frame.ranges:
         yield '  uint64_t frame_anchor; uint8_t* frame_proof;'
 
+    if object_slots:
+        yield '  uint8_t* object;'
+    inherited = {v for _, v in object_carry}
+    specialized = False
+
     def event(field):
         return f'm.offset_event<&Dispatcher::Links::offset_{field}>();'
 
@@ -174,10 +183,11 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
         return '{ ' + publish() + ' ' + stmt + ' }' if pending else stmt
 
     def ingress(u, v):
+        label = 'X' if specialized and (u, v) in object_carry else 'L'
         if v not in ranges:
-            stmt = f'goto L{v};'
+            stmt = f'goto {label}{v};'
         elif (u, v) in carry:
-            stmt = f'{event("reuses")} goto L{v};'
+            stmt = f'{event("reuses")} goto {label}{v};'
         else:
             stmt = f'goto P{v};'
         if frame and v in frame.ranges:
@@ -232,10 +242,12 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
             checks, direct = (graph_offsets.data_spans(blocks[node.pc], fuse)
                               if data_offsets else ([], {}))
             if checks:
-                yield k, node, checks, direct, False
-            yield k, node, (), direct, bool(checks)
+                yield k, node, checks, direct, False, False
+            yield k, node, (), direct, bool(checks), False
+            if k in object_slots:
+                yield k, node, (), object_slots[k], False, True
 
-    for k, node, checks, direct, retry in variants():
+    for k, node, checks, direct, retry, specialized in variants():
         pc = literal(node.pc)
         seq = blocks[node.pc]
         edges = {nodes[z].pc: z for z in node.successors}
@@ -275,9 +287,9 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
         if overwrite >= 0:
             resume = plan_flags.exit(k, resume)
             cancel = plan_flags.exit(k, cancel)
-        if not retry and k in frame_misses:
+        if not retry and not specialized and k in frame_misses:
             yield f'F{k}: {{ {event("misses")} {resume} }}'
-        if not retry and k in refresh:
+        if not retry and not specialized and k in refresh:
             low, width = ranges[k]
             yield f'P{k}:'
             # Nonzero minimum depth proves a previous block on every ingress.
@@ -291,10 +303,21 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
             yield f'R{k}:'
             pending = prefix_pending
         else:
-            yield f'L{k}: {{'
-            balance = 'credit' if distances else 'left'
-            yield f'  if ({balance} < {steps + len(seq)}) {{ {resume} }}'
-            yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
+            # An admitted predecessor still owes the destination budget
+            # and cancellation checks. Only the proof itself is reused.
+            if not specialized or k in inherited:
+                label = 'X' if specialized else 'L'
+                yield f'{label}{k}: {{'
+                balance = 'credit' if distances else 'left'
+                yield f'  if ({balance} < {steps + len(seq)}) {{ {resume} }}'
+                yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
+            else:
+                yield '{'
+            if k in object_probes:
+                if specialized:
+                    yield f'D{k}:'
+                else:
+                    yield f'  if (Machine::object_study && (object = {object_probes[k]})) goto D{k};'
             yield f'  m.record_entry({pc});' + ('' if distances else ' ++count;')
         removed = set()
         if stack or offsets is not None:
@@ -306,7 +329,7 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
                         operands[j] = f'm.fixed_read<{literal(fixed)}>()'
         else:
             guards, operands = bind(seq, 'false')
-        if checks:
+        if checks or specialized:
             for j, expr in direct.items():
                 guards.pop(j, None)
                 operands[j] = expr
@@ -342,6 +365,8 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
                     expr = 'm.data_offsets ? nullptr : ' + expr
                 yield f'  auto* const {key} = {expr}; if (!{key}{refuse}) {fault}'
             yield '  {'
+            if data_offsets and j not in operands:
+                yield from inventory_marker(i, ordinal)
             access = None
             if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):
                 access = graph_scalar.move(i, body)

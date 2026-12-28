@@ -81,9 +81,9 @@ std::string progression_receipt(const Result& result, std::span<const uint8_t> b
             suffix << backing.descriptor[i];
         }
         suffix << R"(],"address":)" << backing.resource.address
-               << R"(,"bytes":)" << backing.resource.bytes.size()
+               << R"(,"bytes":)" << backing.payload().size()
                << R"(,"file":")" << sampled_filename(index)
-               << R"(","sha256":")" << sha256(backing.resource.bytes) << R"("})";
+               << R"(","sha256":")" << sha256(backing.payload()) << R"("})";
     }
     suffix << ']';
     if (!result.draw_inputs->initial_attachments.empty()) {
@@ -379,7 +379,7 @@ std::string record_live_submission(const Path& directory, const Result& result) 
     const auto receipt = progression_receipt(result, bytes);
     if (result.draw_inputs && receipt.starts_with(R"({"status":"matched")")) {
         for (size_t i = 0; i < result.draw_inputs->sampled_backings.size(); ++i)
-            save_capture((frame / sampled_filename(i)).c_str(), result.draw_inputs->sampled_backings[i].resource.bytes);
+            save_capture((frame / sampled_filename(i)).c_str(), result.draw_inputs->sampled_backings[i].payload());
         for (size_t i = 0; i < result.draw_inputs->initial_attachments.size(); ++i) {
             std::vector<uint8_t> scratch;
             save_capture((frame / attachment_filename(i)).c_str(), result.draw_inputs->initial_attachments[i].snapshot(scratch));
@@ -500,10 +500,14 @@ void validate_destinations(const ExpectedEffects& expected, const RealtimeSubmis
         for (const auto& resource : capture.resources)
             require(!aliases(resource.address, resource.bytes.size()), "realtime_resource_alias");
         for (const auto& backing : submission.sampled_backings)
-            require(!aliases(backing.resource.address, backing.resource.bytes.size()), "realtime_resource_alias");
+            require(!aliases(backing.resource.address, backing.payload().size()), "realtime_resource_alias");
     }
     for (const auto& label : expected.labels) {
         check_resource_range(label.address, label.bytes);
+        for (const auto& backing : submission.sampled_backings)
+            if (backing.lease)
+                require(!overlaps(label.address, label.bytes, backing.resource.address, backing.lease->size),
+                        "realtime_label_alias");
         require(label.address % label.bytes == 0 && engine.gpu_writable(label.address, label.bytes),
                 "realtime_label_extent");
         for (const auto& [address, effect] : expected.resources)
@@ -707,14 +711,20 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
 
     auto expected = frame_effects(submission);
     validate_destinations(expected, submission, engine);
+    const auto* flag = std::getenv("PS5_UMA_CONFLICTS");
+    const bool conflicts = flag && std::string_view(flag) == "1";
+    for (const auto& backing : submission.sampled_backings) {
+        if (!backing.lease) continue;
+        require(cpu::current_gpu(engine, *backing.lease, false), "realtime_stale_input");
+        if (!conflicts) defer = false;
+    }
 
     const auto& surface = attachment.surface;
     const auto* direct = std::getenv("PS5_UMA_DIRECT");
     if (direct && std::string_view(direct) == "1" && surface.format == TiledPixelFormat::rgba8_unorm &&
         surface.width % 128 == 0 && surface.size >= 16u * 1024 * 1024) {
         submission.direct_flip = cpu::pin_gpu(engine, surface.address, surface.size, true);
-        // Conservative control: no guest execution during speculative stores.
-        if (submission.direct_flip) defer = false;
+        if (submission.direct_flip && !conflicts) defer = false;
     }
 
     const auto* resident = std::getenv("PS5_UMA_RESIDENT");
@@ -743,6 +753,12 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     std::vector<cpu::GpuWriteRange> ranges;
     if (defer) {
         for (const auto& [address, resource] : expected.resources) ranges.push_back({address, resource.bytes});
+        // The single queue joins before the next capture. Each borrowed
+        // input stays pinned until this request has completed. Direct flips
+        // are already covered by the expected resource writers above.
+        for (const auto& backing : submission.sampled_backings)
+            if (const auto& l = backing.lease)
+                ranges.push_back({l->address, l->size, {}, true});
         // Even a full-width terminal label poll must join successful work.
         for (const auto& label : expected.labels) ranges.push_back({label.address, label.bytes});
     }
