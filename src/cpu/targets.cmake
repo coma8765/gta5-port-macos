@@ -677,6 +677,17 @@ if(PS5_FEXCORE)
         file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" frontend
             REGEX "^#define FEXCORE_CHECKED_FRONTEND_V1 ")
         if(frontend)
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" checked_metrics
+                REGEX "^#define FEXCORE_CHECKED_METRICS_V1 ")
+            if(checked_metrics AND PS5_FEX_CHECKED_IR AND NOT PS5_ARM_NATIVE_HEADER AND NOT PS5_FEX_STATIC_HEADER)
+                add_executable(cold_backend_test tests/cpu/cold_backend.cpp)
+                target_include_directories(cold_backend_test PRIVATE src "${CPU_INCLUDE}")
+                target_link_libraries(cold_backend_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_backend_test)
+                add_test(NAME cpu.cold_backend COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_backend.py" "$<TARGET_FILE:cold_backend_test>")
+                set_tests_properties(cpu.cold_backend PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+            endif()
             function(ps5_continuous_case case)
                 add_executable(${case}_test tests/cpu/${case}.cpp)
                 target_link_libraries(${case}_test PRIVATE ps5_cpu)
