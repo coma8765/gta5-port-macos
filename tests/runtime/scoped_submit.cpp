@@ -587,6 +587,47 @@ int main() try {
         auto capture_state = [&](gpu::SubmissionCapture& capture) {
             runtime::live_profile::capture_scoped_state(*engine, mappings, shaders, desc, capture, owned);
         };
+        auto packed_state = [&](gpu::SubmissionCapture& capture) {
+            runtime::live_profile::capture_scoped_state(*engine, mappings, shaders, desc, capture, owned,
+                nullptr, nullptr, runtime::live_profile::ScopedTableLayout::packed);
+        };
+        {
+            // More packet intervals than PS5S slots, submitted in reverse address order.
+            constexpr uint32_t count = gpu::max_submission_resources + 1;
+            constexpr uint64_t stream = base + 0x2800, first = base + 0x1300;
+            auto many = [&](uint32_t stride) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const auto at = first + i * stride;
+                    store(at, std::array<uint32_t, 2>{0x24a, i});
+                    store(stream + (count-1-i)*20, indirect(0xc0036400, at, 1));
+                }
+                store(desc, Packet{stream, count*5, 0});
+                return submit(mappings);
+            };
+            auto dense = many(8);
+            auto original = dense;
+            auto reject = [&](auto& candidate, auto& stage, std::string_view reason) {
+                const auto before = candidate;
+                try { stage(candidate); check(false); }
+                catch (const gpu::Error& error) { check(reason == error.reason); }
+                check(candidate == before);
+            };
+            reject(original, capture_state, "invalid_submission_resource_count");
+            packed_state(dense);
+            check(dense.resources.size() == 1 && dense.resources.front().bytes.size() == count * 8);
+            check(gpu::decode_submission(gpu::encode_submission(dense)) == dense);
+            const std::array snapshots{gpu::Snapshot{first, dense.resources.front().bytes}};
+            const auto packets = gpu::inspect({dense.commands.words, snapshots});
+            check(packets.size() == count);
+            for (size_t i = 0; i < count; ++i)
+                check(packets[i].pairs == std::vector<uint32_t>{0x24a, uint32_t(count-1-i)});
+            // A partial alias late in the stream must not be hidden by packing.
+            store(stream + (count-1)*20, indirect(0xc0036400, first+4, 1));
+            auto overlapping = submit(mappings);
+            reject(overlapping, packed_state, "overlapping_submission_buffers");
+            auto sparse = many(16);
+            reject(sparse, packed_state, "invalid_submission_resource_count");
+        }
         auto exact = [](const auto& capture, uint64_t at, const auto& value) {
             const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(value)>>(value);
             return std::ranges::count(capture.resources, gpu::Resource{at, {bytes.begin(), bytes.end()}}) == 1;
@@ -657,6 +698,9 @@ int main() try {
         check(registered.resources.size() == 5 && exact(registered, cx, context) &&
               exact(registered, uc, config) && exact(registered, sh, program) &&
               exact(registered, header, relocated) && exact(registered, code, image));
+        auto embedded = root(indirect(0xc0036300, header + 96, 2));
+        packed_state(embedded);
+        check(embedded.resources.size() == 4 && exact(embedded, header, relocated) && exact(embedded, code, image));
         auto direct = root(std::array<uint32_t, 5>{0xc0037600, 8, program[1], program[3], 0});
         capture_state(direct);
         check(direct.resources.size() == 4 && exact(direct, header, relocated) && exact(direct, code, image));
