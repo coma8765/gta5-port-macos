@@ -26,6 +26,14 @@ def run(exe, *args, enabled=True):
     fex = [list(map(int, row.split()[1:])) for row in lines if row.startswith('FEX_FRAME ')]
     if enabled:
         require(len(rows) == len(fex) > 0, 'missing cold owner')
+        links = [dict((k, int(v)) for k, v in (x.split('=') for x in row.split()[1:]))
+                 for row in lines if row.startswith('ARM_COLD_LINKS ')]
+        require(len(rows) == len(links), 'missing link accounting')
+        if '--exercise' in args:
+            first, warm = links[:2]
+            require(warm['invocations']-first['invocations'] == 31 and
+                    warm['direct_hits']-first['direct_hits'] == 31*8191,
+                    'self loop did not stay in generated code')
         for row, frame in zip(rows, fex):
             require(row['frame'] == frame[0] and row['checked'] == frame[3] and not row['full'],
                     'unattributed checked call or exhausted slab')

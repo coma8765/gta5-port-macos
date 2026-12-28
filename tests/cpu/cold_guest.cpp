@@ -63,6 +63,10 @@ void exercise(Engine& cpu) {
     constexpr uint8_t simd[]{0xf3,15,0x6f,7,0x83,0xc0,1,0xf3,15,0x7f,6,0xcc};
     constexpr uint8_t mixed[]{0x49,0x89,0xc0,0x49,0x31,0xc8,0x49,0x83,0xe8,0xff,0x4d,0x8d,0x48,8,
                               0x4d,0x39,0xc1,0x77,2,0x0f,0x0b,0xcc};
+    // CALL RDI and CALL rel32 share a callee at +8, returning to distinct sites.
+    constexpr uint8_t calls[]{0xff,0xd7,0x83,0xc0,3,0xcc,0xcc,0xcc,
+                              0x83,0xc0,1,0xc3,0xcc,0xcc,0xcc,0xcc,
+                              0xe8,0xf3,0xff,0xff,0xff,0xcc};
     auto ref=unicorn();
     verify(*ref);
     for (auto* engine : {ref.get(),&cpu}) {
@@ -74,6 +78,7 @@ void exercise(Engine& cpu) {
         engine->write(base+96,simd);
         engine->write(base+128,mixed);
         engine->write(base+192,std::array<uint8_t,2>{0xeb,0xfe});
+        engine->write(base+256,calls);
     }
     auto compare = [&](unsigned offset, Reason expected, uint64_t src=data, uint64_t dst=data+32) {
         auto run = [&](Engine& engine) {
@@ -97,6 +102,8 @@ void exercise(Engine& cpu) {
     compare(64,Reason::fault,data,data+page);
     compare(96,Reason::service);
     compare(128,Reason::service);
+    compare(256,Reason::service,base+264);
+    compare(272,Reason::service);
     cpu.profile_frame(3);
     // Rewrite only the second page of an already published instruction.
     for (auto* engine : {ref.get(),&cpu}) engine->write(base+page+1,std::array<uint8_t,1>{7});

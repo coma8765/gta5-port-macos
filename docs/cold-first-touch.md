@@ -13,8 +13,8 @@ Each block ends at a transfer, data operation, service, unsupported
 instruction or 16 instructions. Both halves of an instruction crossing
 a page require immutable executable access. Publication copies only
 compiler-generated words under JIT write protection and synchronizes
-the instruction cache. The owner clears all entries before reusing space
-on a text generation change. Exhaustion uses checked execution.
+the instruction cache. A text generation change revokes every entry before
+space is reused. Exhaustion uses checked execution.
 
 The supported subset includes 32/64-bit MOV, LEA, register and immediate
 arithmetic, direct and conditional jumps and register JMP. A single
@@ -38,7 +38,47 @@ The fixture checks the disabled control, LAHF handoff, service resume,
 direct loops, cancellation, SIMD continuity, invalid instructions, precise
 faults, prefix cuts and a second-page rewrite. The direct-loop sample
 covers 31 batches of 8,192 iterations. In a shared-host diagnostic the
-initial test emitted three blocks (80 bytes) and recorded one negative
+initial C5 test emitted three blocks (80 bytes) and recorded one negative
 lookup, one checked attempt and one reference charge. The warm loop
 retired 761,856 native instructions without further compilation or
 checked calls. Application startup and frame costs remain unqualified.
+
+## Native links (#1126)
+
+The same opt-in now includes relative CALL, register CALL and near RET.
+A call validates its full aligned stack write before pushing a return
+PC. RET reads the live stack slot, validates the target and commits RSP.
+Each indirect site caches two guest PCs and their verified entries.
+Overflow uses the bounded index. A direct edge retains the destination
+entry for each successor. Only unconditional and final-ZF register-only
+self-loops branch inside emitted code. Those loops poll the cancellation
+byte and honor the original charge limit. Other edges stay in the native
+owner and call an emitted leaf.
+
+Workers transfer ownership synchronously. No job retains an entry when
+the next job starts. Index keys encode normal or single-step mode, and
+every record carries the executable generation. Old records reset lazily
+before reuse. The table drops stale records under capacity pressure.
+`ARM_COLD_LINKS` counts generated invocations separately from logical
+block visits, including visits linked within one invocation. Use the
+invocation count for native calls when comparing against checked calls.
+
+Run `cpu.cold_links` and `cold_links_test --benchmark` from the same build.
+The unlinked control uses the same emitter with lookup caches disabled
+and a single iteration per leaf. These shared-host diagnostics used 31
+alternating pairs on an Apple M3 Pro. Times are microseconds per batch.
+
+| Case | Unlinked median / p95 | Linked median / p95 |
+|---|---:|---:|
+| Direct loop | 75.750 / 79.417 | 16.208 / 16.458 |
+| Register CALL, one target | 390.125 / 818.458 | 283.375 / 496.958 |
+| Alternating two targets | 371.459 / 848.542 | 292.250 / 516.542 |
+| Cycling 32 targets | 379.500 / 971.250 | 351.833 / 673.084 |
+| Two worker transfers with invalidation | 22.792 / 46.125 | 24.042 / 44.459 |
+
+The four branch rows measure thread CPU for 8,192 iterations including
+the loop work and final state checks. The worker row measures wall time
+for two handoffs and recompilation. It shows no median improvement.
+The engine fixture separately verified one emitted invocation per warm
+batch and zero further checked calls. These fixtures do not measure
+gameplay dispatcher share.
