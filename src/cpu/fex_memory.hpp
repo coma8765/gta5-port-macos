@@ -296,18 +296,19 @@ public:
     [[nodiscard, gnu::always_inline]] uint8_t* arena_access(uint64_t address, unsigned width) const {
         if (!rights || address >= Rights::extent || !width ||
             width > Rights::granule - address % Rights::granule) return nullptr;
-        const auto tag = rights->tags[address / Rights::granule];
-        if (tag != 6 && (Write || tag != 4)) {
-            if constexpr (!Write) {
-                const auto& segment = rights->segment;
-                if (address - address % page == segment.start && width <= page - address % page) {
-                    auto* p = segment.host + address % page;
-                    assert(check_direct(address, width, false) == p);
-                    return p;
-                }
+        // A validated one-page read needs only a single unsigned range
+        // comparison at constant widths. An empty grant starts at extent.
+        if constexpr (!Write) {
+            const auto& segment = rights->segment;
+            const auto offset = address - segment.start;
+            if (width <= page && offset <= page - width) {
+                auto* p = segment.host + offset;
+                assert(check_direct(address, width, false) == p);
+                return p;
             }
-            return nullptr;
         }
+        const auto tag = rights->tags[address / Rights::granule];
+        if (tag != 6 && (Write || tag != 4)) return nullptr;
         auto* p = rights->base + address;
         assert(check_direct(address, width, Write) == p);
         return p;

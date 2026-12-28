@@ -197,7 +197,7 @@ struct Machine {
         }
     };
     template<bool Write>
-    uint8_t* ram(uint64_t addr, unsigned size) const {
+    [[gnu::always_inline]] uint8_t* ram(uint64_t addr, unsigned size) const {
 #ifdef PS5_ARM_MEMORY_STATS
         if (data_offsets)
             return dynamic_ram<Write>(addr, size);
