@@ -29,11 +29,15 @@ def generate(path, pc, value, hints, *, bridge=False):
         graph = Graph((0,), (Block(pc+64, 3, 9, 'direct', (1,)),
                             Block(pc+73, 1, 2, 'indirect', ())))
         options = dict(graphs=[graph], offsets={}, frame_offsets=True, state_transfer=True,
-                       data_offsets=True, arm_runtime=True, compiled_services=True, image_range=(pc, 8201))
+                       data_offsets=True, arm_runtime=True, compiled_services=True)
         blocks, spans, observed = inventory(rows, len(rows))
-        extra, _, _ = inventory([dict(pc=pc+4095, hex='c5fa2cc1', retired=0),
-                                 dict(pc=pc+8190, hex='90e804000000', retired=0)], 2)
+        extra, bridge_spans, _ = inventory([dict(pc=pc+4095, hex='c5fa2cc1', retired=0),
+                                           dict(pc=pc+8190, hex='90e804000000', retired=0)], 2)
         bridges = sorted(extra.items())
+        image = bytearray(8201)
+        for start, data in spans + bridge_spans:
+            image[start-pc:start-pc+len(data)] = data
+        options['image'] = pc, image
     path.write_text('\n'.join(emit(blocks, spans, observed, warm=hints, bridges=bridges, **options)) + '\n')
 
 

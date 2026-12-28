@@ -84,7 +84,8 @@ Set `RX_BASE` to the loaded segment address (including load bias) and
 `RX_TEXT` to the exact file-backed executable bytes, without a dump
 header, page padding or synthesized service code. Keep the profile, N0
 inventory and trace from the same build. Regenerate every combined header
-in a registry. Older combined headers lack the required `PS5_ARM_IMAGE_RANGE`.
+in a registry. Combined headers now include the exact RX digest, program ABI
+and generator revision. The build rejects old headers missing these fields.
 
 The combined generator validates the full inventory before restricting the
 ranked cut, supplemental entries and warm hints to this segment. Partial
@@ -96,13 +97,60 @@ bindings. Leave them to the checked path. Never concatenate trap pages to
 the image or edit the emitted span table.
 
 On each text epoch the full range must fit one immutable executable
-mapping. The dispatcher compares every required instruction byte and
-checks supplemental bridges before owner execution. For final acceptance
+mapping. The dispatcher compares every required instruction byte, hashes
+the entire file-backed range including uncompiled gaps, and checks
+supplemental bridges before owner execution. For final acceptance
 use fresh cold and warm sessions with the same pinned binary and normal
 qualification. Check the final live `ARM_NATIVE` row in each log with
 `tools/session_matrix.py`. Both native charges and blocks must be positive.
 Also verify the requested flips, input and reference images. A completed
 frame sequence alone can come entirely from checked FEX.
+
+### Native program ABI v1
+
+`src/cpu/native_program.hpp` defines the versioned values used by the
+linked adapter in `src/cpu/arm_native.hpp`. Combined programs require
+ARM64 and NEON. The ABI and compiler revision must both match. Bump the
+ABI for a change to bank, exit, service or entry semantics, and the
+generator revision for changed lowering requirements. Keep the separate
+owner-graph format marker for graph compatibility.
+
+| Part | Contract |
+|---|---|
+| Image | Loaded base, exact byte length up to 64 MiB, and SHA-256 of that range. The digest identifies the image. Only trusted host code supplies executable bindings. |
+| Text and entries | Each table ordinal identifies a guest PC and its immutable byte span or linked block. Every PC must be covered. Duplicates fail admission. The bridge table is sorted, independently checked and owner-only. |
+| Ownership | Built-in fixtures can use checked or standalone partial programs. A supplied program requires a complete owner image. Multiple matching programs disable dispatch. |
+| State | One session lends a `Bank` with 16 GPRs in x86 order, both halves of 16 YMMs, compact EFLAGS, MXCSR and read-only TLS. Publish next PC, remaining charges and the dirty YMM mask on exit. |
+| Exits | Stop, service, yield, cancellation, invalidation, fetch failure, GPU fence and unsupported operation remain distinct. A refused instruction preserves the completed prefix. |
+| Services | The v1 scalar service borrows the session callback for one dispatch. Only the checked continuation can consume an INT3 and authorize RET. An interrupted helper publishes the pending C3. The helper cannot retain page grants. |
+| Relocations | A record identifies a code offset, target kind and entry or service ordinal. The linked adapter rejects any unresolved relocation. |
+
+`Dispatcher` filters immutable descriptors at construction and selects
+one program on a text-epoch change. Owner execution uses the existing
+indexed block directly. Internal direct edges still tail-call their
+targets and fixed reads still resolve slots at compile time. No descriptor
+lookup, hashing or shared ownership operation runs per guest instruction.
+Invalidation clears grants and requires fresh image admission. A different
+image needs a fresh session before owner execution.
+
+Linked tables have process lifetime. For a trusted in-process provider,
+pass an aliasing `shared_ptr<const Program>` whose owner also holds all
+code, table and byte storage immutable. The dispatcher pins it across worker
+handoffs. A worker synchronously returns before the next owner handoff.
+Drain outstanding callbacks, join the workers, then destroy the dispatcher.
+Its pin is released after the index and grants. A null pin fails closed.
+`Machine`, C++ spans and function pointers stay inside the host adapter.
+Dynamic loading and cache serialization remain separate work in #1124 and
+#1130.
+
+For an isolated call-cost check, build `native_fixed_pages_test` with
+`PS5_ARM_NATIVE_FIXTURE=ON` and `PS5_ARM_FIXED_PAGES=ON`, then run
+`native_fixed_pages_test --benchmark`. It alternates direct calls and
+calls through the once-resolved entry to the same synthetic ADD/JMP block.
+Both paths check the full charge count, accumulator and fixed-page grant.
+The timed samples exclude admission and measure CPU time for the entire
+batch. Use a second fixture build with fixed pages off and
+`PS5_ARM_SERVICE_RESUME=ON` for the multi-program compiled service tests.
 
 ### Dispatch
 

@@ -15,9 +15,11 @@ function(ps5_native_registry output)
             "static constexpr Program program{spans, entries,\n"
             "#ifdef PS5_ARM_WARM_SITES\n warm_sites,\n#undef PS5_ARM_WARM_SITES\n#else\n {},\n#endif\n"
             "#ifdef PS5_ARM_PAGE_BRIDGES\n bridge_spans, bridge_entries,\n#undef PS5_ARM_PAGE_BRIDGES\n#else\n {}, {},\n#endif\n"
-            "#ifdef PS5_ARM_OWNER_GRAPHS\n#ifndef PS5_ARM_IMAGE_RANGE\n"
+            "#ifdef PS5_ARM_OWNER_GRAPHS\n#if !defined(PS5_ARM_IMAGE_RANGE) || !defined(PS5_ARM_PROGRAM_ABI) || !defined(PS5_ARM_GENERATOR_VERSION) || !defined(PS5_ARM_IMAGE_SHA256)\n"
             "#error \"Regenerate the combined ARM program with tools/arm_native.py for image ownership\"\n#endif\n"
-            " Program::Data::owner, PS5_ARM_IMAGE_RANGE\n#undef PS5_ARM_IMAGE_RANGE\n#elif defined(PS5_ARM_DATA_OFFSETS)\n Program::Data::standalone\n#endif\n"
+            " owner_descriptor(PS5_ARM_PROGRAM_ABI, PS5_ARM_GENERATOR_VERSION, PS5_ARM_IMAGE_RANGE, PS5_ARM_IMAGE_SHA256)\n"
+            "#undef PS5_ARM_PROGRAM_ABI\n#undef PS5_ARM_GENERATOR_VERSION\n#undef PS5_ARM_IMAGE_SHA256\n#undef PS5_ARM_IMAGE_RANGE\n"
+            "#elif defined(PS5_ARM_DATA_OFFSETS)\n {.ownership=Ownership::standalone}\n#endif\n"
             "#undef PS5_ARM_OWNER_GRAPHS\n#undef PS5_ARM_DATA_OFFSETS\n};\n}\n")
         string(APPEND records "    program_${index}::program,\n")
         math(EXPR index "${index}+1")
