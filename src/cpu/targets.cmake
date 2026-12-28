@@ -487,6 +487,8 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_graph.py")
             add_test(NAME cpu.native_graph_prefix COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_prefix.py")
+            add_test(NAME cpu.native_path_study COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_path_study.py")
             add_test(NAME cpu.native_graph_grants COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_grants.py")
             add_test(NAME cpu.native_graph_offsets COMMAND "${Python3_EXECUTABLE}" -B

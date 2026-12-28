@@ -96,9 +96,55 @@ The second command assumes `PS5_EXPERIMENT_ARM_OUTER_UPPER=1`. For a separate sp
 
 Use elapsed return time less only calibrated device execution inside a blocked wait. Include capture, publication, CPU encoding, residual wait and services. CPU upper keeps every unclassified interval. Neither measure proves a mapping cost below 2%. At the CPU limit the mapping allowance is strictly below 200 microseconds per frame. Validate it separately using matched address traces and active-thread samples, including cache hits and misses.
 
+## Where the remaining time can go
+
+Count the same work on the two sides of each experiment. A return through the engine clock excludes part of scheduling. Use that clock to locate costs and use the inclusive outer CPU bound for acceptance. A frame that performs fewer services or retires less guest work is a different workload.
+
+### Find paths worth compiling
+
+Use the existing private block inventory, the graph training trace and separate later traces. This command performs an offline study and emits aggregate JSON only.
+
+```sh
+python3 -B tools/native_path_study.py --profile "$PROFILE" --warm-sites "$SITES" \
+  --graph-trace "$TRAIN" --replay "$HELD_OUT_1" "$HELD_OUT_2" --width 32 --top-k 64
+```
+
+The planner splits each graph invocation into nonoverlapping sequences of at most 32 basic blocks. It ranks those sequences by training visits times decoded steps and shares identical prefixes. At replay, only an observed next label can advance the prefix. A miss prevents re-entry until the next real graph invocation. `matched_steps` includes work before a side exit. `exact_steps` counts only complete matches. Both assume the entered blocks complete. Trace entries do not establish retirement, permissions or time. A path that occurs often may already be inexpensive.
+
+For the first implementation, select a small set from the profile and compare with the current graph emitter under identical entry and exit conditions. Use changes in emitted code size, new spills, side exits and elapsed time to decide whether to expand it.
+
+```mermaid
+flowchart LR
+    B[Graph entry] --> G{Program, budget and ranges valid?}
+    G -->|no| O[Ordinary generated graph]
+    G -->|yes| T[Selected call and continuation]
+    T --> P{Actual target and access match?}
+    P -->|yes| T
+    P -->|no| E[Publish precise registers, flags, PC and budget]
+    E --> O
+    T --> S[Service boundary]
+    S --> R[Drop all borrowed memory ranges]
+    R --> H[Validate and run handler once]
+    H --> J{Checked return still valid?}
+    J -->|yes| B
+    J -->|no| W[Resume at the completed service return]
+```
+
+The second diagram is a proposal. The current compiler already carries local registers and some stack proofs. The change would specialize joins by predecessor, keep guest lanes and deferred flags in native values, and materialize only live state on the exit taken. Retain exact cancellation and exception semantics, the real stack word and the actual guest stores. A checked helper for a rare instruction should resume in the selected path when its contract permits. Alias uncertainty must take a path that preserves every access in order.
+
+### Decide by budget, then by experiment
+
+* Measure active CPU shares first. If a fraction p of total CPU runs s times faster, the best reduction from that work alone is p × (1 − 1/s) before new costs. A 17 ms budget needs a reduction of 41.2% to reach 10 ms. A local 2× change therefore needs 82.4% coverage of **time**. Trace step counts measure a different quantity.
+* Test the first continuation with pure scalar services. Keep logical dispatch, import results, floating-point effects and a unique post-effect resume point. Compare both successful and failed returns, writes, cancellation and nested callbacks against the checked service path. Extend to mutable handlers only after ordered effects match. At 10,000 calls per frame 100 ns net per call buys 1 ms.
+* Publish validated packet descriptions for CPU planning as they become complete. Retain versioned input lifetimes through GPU retirement. Recheck binding versions, hazards and backing at submission. Dirty inputs must use ordinary capture. Preserve labels, join order and the final drain. Credit only overlap visible on the same return.
+* Keep a single execution owner until worker overlap actually appears in the target window. Independent engines need private guest state, translation invalidation, atomics, memory ordering and service synchronization. A worker microbenchmark cannot demonstrate a gameplay gain on a route without handoffs.
+* Measure cold installation separately. A prepared native program moves generation and training offline. A future background compiler should build immutable fragments away from the frame thread, validate the current text and publish at a safe point. Keep the existing path available until a complete fragment is ready. Count all publication stalls and compiler contention when checking the 16 ms limit.
+
 ## Engineering references
 
 * [QEMU translator internals](https://www.qemu.org/docs/master/devel/tcg.html) describes direct chaining and reconstruction of guest state on exits.
 * [QEMU multi-threaded translation](https://www.qemu.org/docs/master/devel/multi-thread-tcg.html) and [FEX memory model emulation](https://github.com/FEX-Emu/FEX/blob/main/FEXCore/docs/MemoryModelEmulation.md) explain the synchronization and ordering work needed before parallel execution.
 * [Apple's architecture guide](https://developer.apple.com/documentation/apple-silicon/addressing-architectural-differences-in-your-macos-code) explains why page size must be queried. A host allocation can contain several differently protected guest pages.
 * [Metal buffering guidance](https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/TripleBuffering.html) explains the lifetime requirement for CPU updates overlapping GPU reads.
+* [DynamoRIO traces and state restoration](https://dynamorio.org/API_BT.html) discusses hot block sequences and state at exits.
+* [LLVM runtime pointer checks](https://llvm.org/docs/Vectorizers.html#runtime-checks-of-pointers) gives an example of selecting a fast path only when ranges permit it.
