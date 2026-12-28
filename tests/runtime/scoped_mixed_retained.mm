@@ -1,0 +1,120 @@
+#include "scoped_mixed_retained.hpp"
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::runtime_error("retained assertion " + std::to_string(line));
+}
+
+void reject(std::string_view reason, auto action) {
+    try { action(); }
+    catch (const gpu::Error& e) { if (reason == e.reason) return; throw; }
+    catch (const std::runtime_error& e) { if (reason == e.what()) return; throw; }
+    throw std::runtime_error("accepted invalid retained pass");
+}
+}
+#include "scoped_indexed_import_test.hpp"
+
+void check_mixed_retained(const MixedIndexedRun& run) {
+    @autoreleasepool {
+        const auto& passes = run.bindings.prefix.at(0).passes;
+        const auto target = resolve_indexed_attachment(passes.at(0));
+        check(passes.size()==2 && target.width==128 && target.height==128);
+        // Exercise the global ordinal split without creating hundreds of
+        // shader artifacts or treating window-local pins as global receipts.
+        MixedIndexedBindings large;
+        auto& plan = large.plan;
+        plan.handle = 1;
+        plan.pre_wait_count = 482;
+        plan.render_wait = 6000;
+        for (size_t i=0; i<482; ++i) {
+            if (i%256==0) large.prefix.push_back({i,{}});
+            auto& pass = large.prefix.back().passes.emplace_back(passes.front());
+            pass.draw = 10+10*i;
+            pass.index.instances = 2u<<(i%7);
+            plan.draws.push_back(pass.draw);
+        }
+        plan.draws.push_back(6010);
+        auto inspect = [&] {
+            return retained_detail::preflight(large,std::span(plan.draws).first(482),run.inherited,target,{});
+        };
+        check(inspect().size()==482);
+        auto& batch = large.prefix.back();
+        batch.first_ordinal = 0;
+        reject("invalid_retained_batch",inspect);
+        batch.first_ordinal = 256;
+        auto& last = batch.passes.back();
+        last.cx[0x318]++;
+        reject("indexed_attachment_change",inspect);
+        last.cx[0x318]--;
+        last.cx[0x205] = 0;
+        reject("unsupported_indexed_raster",inspect);
+        last.cx[0x205] = 0x240;
+        plan.effects.push_back({SyncStep::event,plan.draws[256]-1,1});
+        reject("interrupted_retained_pass",inspect);
+        plan.effects.clear();
+        plan.dispatches.push_back(plan.draws[255]+1);
+        reject("interrupted_retained_pass",inspect);
+        plan.dispatches.clear();
+        last.index.instances = gpu::generic_vertex_budget/3;
+        reject("invalid_retained_draw",inspect);
+
+        const auto queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+        check(queue.device.hasUnifiedMemory);
+        std::vector<uint8_t> initial(target.color.bytes,0x5a);
+        const auto window = run.project(0,0);
+        check(window.capture == run.project(0,1).capture);
+        GeneratedPairs generated;
+        generated.write(window.capture,passes,{},false);
+        for (std::string_view mode : {"cancel","history","ordinal","index","register","segment",
+                                      "stale","pending","pin","stage","late_cancel","success"}) {
+            std::stop_source source;
+            auto attempt = run;
+            attempt.stop = source.get_token();
+            if (mode=="cancel") source.request_stop();
+            attempt.project = [&](size_t first, size_t local) {
+                auto w = run.project(first,local);
+                if (local) {
+                    if (mode=="ordinal") w.ordinal = 0;
+                    if (mode=="index") ++w.pass.index.instances;
+                    if (mode=="register") ++w.pass.sh.at(12);
+                    if (mode=="segment") w.capture.commands.address += 4;
+                    if (mode=="pending") w.pending_fragment.direct_images.set(0);
+                    if (mode=="stale") w.capture.resources.back().bytes.back() ^= 1;
+                }
+                return w;
+            };
+            size_t imported = 0;
+            auto verify = [&](const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) {
+                check(request.ordinal==imported && request.offset==run.offsets[imported]);
+                ++imported;
+                auto pin = generated.pins.at(request.ordinal);
+                if (mode=="pin" && request.ordinal) pin[0] ^= 1;
+                auto pair = gpu::import_indexed_pair(w.capture,request,generated.root,pin);
+                if (mode=="stage" && request.ordinal) pair.draw.fragment.stage = gpu::CompiledStage::vertex;
+                if (mode=="late_cancel" && request.ordinal) source.request_stop();
+                return pair;
+            };
+            auto render = [&] { return replay_mixed_retained(queue,attempt,target,initial,verify); };
+            if (mode=="history") {
+                reject("missing_indexed_raster_register",[&] {
+                    retained_detail::preflight(run.bindings,run.offsets,{},target,{});
+                });
+            } else if (mode=="success") {
+                const auto pixels = render();
+                check(imported==2 && pixels.size()==initial.size());
+                for (size_t i=0; i<pixels.size(); i+=4)
+                    check(!pixels[i] && pixels[i+1]==255 && !pixels[i+2] && pixels[i+3]==255);
+            } else {
+                reject(mode=="cancel" || mode=="late_cancel" ? "cancelled" :
+                       mode=="pending" ? "unverified_retained_descriptor" :
+                       mode=="pin" ? "indexed_pair_manifest_mismatch" :
+                       mode=="stale" ? "changed_indexed_binding" :
+                       mode=="stage" ? "mismatched_retained_pair" : "mismatched_retained_window",render);
+                if (mode=="cancel") check(!imported);
+            }
+            check(std::ranges::all_of(initial,[](auto byte) { return byte==0x5a; }));
+        }
+    }
+}

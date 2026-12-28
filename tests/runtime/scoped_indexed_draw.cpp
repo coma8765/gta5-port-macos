@@ -1,3 +1,4 @@
+#include "scoped_indexed_compiler_window.hpp"
 #include "scoped_indexed.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_indexed_plan.hpp"
@@ -11,6 +12,8 @@
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
+
+void check_mixed_retained(const MixedIndexedRun&);
 
 namespace {
 using Word = uint32_t;
@@ -450,7 +453,7 @@ void test_mask_draw(Mask kind) {
 
 #include "scoped_mixed_live_test.hpp"
 
-void mixed_bindings() {
+void mixed_bindings(bool compiler = false, bool retained = false) {
     Fixture f;
     install_programs(f);
     auto backend = cpu::unicorn();
@@ -459,7 +462,7 @@ void mixed_bindings() {
     services::ScopedVm vm;
     services::ScopedShader registry;
     constexpr Word output = 0x40000, commands = 0x28000, lists = 0x8000, label = 0x38000;
-    constexpr Word count = 482;
+    const Word count = retained ? 2 : 482;
     engine.map(output,services::ScopedVm::page,6);
     engine.write(output,std::bit_cast<std::array<uint8_t,8>>(uint64_t(lists)));
     auto all = [](auto...){return true;};
@@ -484,11 +487,82 @@ void mixed_bindings() {
     constexpr Word narrow = 0x30000;
     engine.write(narrow,std::array<uint8_t,16>{});
     // Topology, base vertex and index base are set only before the wait.
-    engine.write(uc+12,std::bit_cast<std::array<uint8_t,4>>(7u));
+    engine.write(uc+12,std::bit_cast<std::array<uint8_t,4>>(retained ? 0u : 7u));
     engine.write(0xa000,std::bit_cast<std::array<uint8_t,8>>(std::array{0x24au,0u}));
     f.emit({0xc0036400,uc,0,0x80000000,2, 0xc0012600,indices,0, 0xc0001300,10});
+    constexpr Word vertex_header = 0x20000, pixel_header = 0x21000;
+    constexpr Word vertex_code = 0x22000, pixel_code = 0x23000, buffers = 0x24000, stream = 0x25000;
+    if (compiler) {
+        // Separate registered prefix programs. The vertex header declares
+        // one direct constant buffer and one dynamic semantic at slot 0.
+        for (bool vertex : {true,false}) {
+            const auto header = vertex ? vertex_header : pixel_header;
+            const auto code = vertex ? vertex_code : pixel_code;
+            const Word slot = vertex ? 0xc8 : 8;
+            std::array<Word,56> h{};
+            h[0] = 0x34333231;
+            h[1] = 0x18;
+            h[2] = 112-8;
+            h[8] = 96-32;
+            h[16] = sizeof(h);
+            h[17] = 16;
+            h[22] = (vertex ? 2u : 1u)<<16;
+            h[23] = 2;
+            h[24] = slot;
+            h[26] = slot+1;
+            h[28] = 168-112;
+            h[39] = 11;
+            std::fill_n(h.begin()+42,6,UINT32_MAX);
+            if (vertex) {
+                h[12] = 208-48;
+                h[20] = 1;
+                h[36] = 192-144;
+                h[41] = 1;
+                h[46] = 0xffff0004;
+                h[47] = 6;
+                h[48] = 0x8000;
+                h[52] = 0x00020900;
+            }
+            if (retained && vertex) {
+                h[36] = h[41] = h[48] = 0;
+                h[46] = 0xffff0000;
+                h[47] = 2;
+            }
+            engine.write(header,std::bit_cast<std::array<uint8_t,sizeof(h)>>(h));
+            engine.write(code,std::array<uint8_t,16>{});
+            check(!registry.create(engine.memory(),output,header,code,all));
+        }
+        const std::array<Word,12> regs{0xc8,vertex_code>>8,0xc9,0,8,pixel_code>>8,9,0,0x8b,retained ? 8u : 16u,0xb,2};
+        engine.write(0x26000,std::bit_cast<std::array<uint8_t,sizeof(regs)>>(regs));
+        engine.write(buffers+16,std::bit_cast<std::array<uint8_t,16>>(
+            std::array<Word,4>{stream,16<<16,16,0x5204}));
+        f.emit({0xc0036300,0x26000,0,0x80000000,6});
+        if (retained) {
+            const auto write = [&](Word address, auto data) {
+                engine.write(address,std::bit_cast<std::array<uint8_t,sizeof(data)>>(data));
+            };
+            write(buffers,std::array<Word,4>{buffers+0x200,8<<16,3,0x4022c});
+            write(buffers+0x100,0u);
+            write(buffers+0x200,std::array<float,6>{-1,-1,3,-1,-1,3});
+            write(narrow,std::array<uint16_t,3>{0,1,2});
+            constexpr Word attachment = 0x27000;
+            const Words context{0x8e,15,0x8f,15,0x1c5,4,0x318,0x500,0x390,0,
+                0x31b,0,0x31c,0x8828,0x31d,0,0x31e,0x48,0x31f,0,0x398,0,0x321,0,0x3a0,0,
+                0x325,0,0x3a8,0,0x3b0,(127u<<14)|127,0x3b8,0x4dc00000,
+                0x203,0x10,0x204,0x01080000,0x205,0x240,0x2d5,0x02002000,0x292,2,0x1e0,0x20010001,
+                0x10f,0x42800000,0x110,0x42800000,0x111,0xc2800000,0x112,0x42800000,
+                0xc,0,0xd,0x800080,0x94,0,0x95,0x800080};
+            engine.write(attachment,{reinterpret_cast<const uint8_t*>(context.data()),context.size()*4});
+            f.emit({0xc0039f00,attachment,0,0x80000000,Word(context.size()/2),
+                    0xc0047600,0x8c,buffers,0,buffers+0x100,0});
+        } else f.emit({0xc0087600,0x8c,matrix,16<<16,4,0x5204,buffers,0,metadata,0});
+    }
     for (Word j = 0; j < count; ++j) {
-        f.emit({0xc0017600,0x8c,j});
+        f.emit({0xc0017600,compiler ? 0xcu : 0x8cu,j});
+        if (retained) {
+            f.emit({0xc0017a00,0x20000243,0x400,0xc0002f00,1,0xc0042700,3,narrow,0,3,0});
+            continue;
+        }
         if (j == gpu::max_submission_resources) f.emit({0xc0036400,0xa000,0,0x80000000,1});
         const Word type = j == gpu::max_submission_resources ? 0x400u : 0x401u;
         engine.write(lists+8*j,std::bit_cast<std::array<uint8_t,8>>(std::array{0x243u,type}));
@@ -515,6 +589,7 @@ void mixed_bindings() {
     f.emit({0xc0036300,sh,0,0x80000000,6});
     w.insert(w.end(),suffix.begin()+f.pixel-10,suffix.begin()+f.pixel+18);
     f.emit({0xc0002f00,1});
+    if (retained) f.emit({0xc0017a00,0x20000243,0x401});
     w.insert(w.end(),suffix.begin()+f.first,suffix.end());
     f.emit({0xc0064900,0x528,0x42000000,label+16,0,42,0,0});
     auto observe = [&] {
@@ -523,8 +598,79 @@ void mixed_bindings() {
     };
     const auto inventory = observe();
     inventory.validate(engine);
-    check(inventory.diagnostic().resources.size() == gpu::max_submission_resources &&
+    if (!retained) check(inventory.diagnostic().resources.size() == gpu::max_submission_resources &&
           inventory.memory().size() > count && inventory.diagnostic().resources.back().address < cx);
+    if (compiler) {
+        const IndexedCompilerWindows windows(inventory,target,width,height);
+        const auto& bindings = windows.bindings();
+        const auto owned = [&](uint64_t a, size_t n, bool) { return mappings.owns_virtual(a,n); };
+        auto project = [&](size_t first, size_t local) {
+            return windows.project(first,local,engine.memory(),registry,owned);
+        };
+        if (retained) {
+            const auto raster = IndexedRasterQueue::initial();
+            engine.write(output+16,std::bit_cast<std::array<uint8_t,16>>(
+                std::array<Word,4>{commands,0,Word(w.size()),0}));
+            ScopedWriteSet journal(engine,mappings,inventory,output+16,&vm,owned);
+            ScopedIndexedWork work;
+            work.frame = &inventory.diagnostic();
+            MixedDenseHandoff handoff(journal,work,bindings.plan);
+            check_mixed_retained({inventory,bindings,raster.inherited(inventory.diagnostic()),
+                std::span(bindings.plan.draws).first(count),work,journal,{},handoff,project});
+            check(journal.size()==0);
+            return;
+        }
+        for (size_t ordinal : {255,256,257,481}) {
+            const auto first = ordinal < 256 ? 0 : 256;
+            const auto window = project(first,ordinal-first);
+            const auto& frame = window.capture;
+            check(window.ordinal == ordinal && window.pass.draw == bindings.plan.draws[ordinal] &&
+                  window.pass.sh.at(12) == ordinal && window.pass.uc.at(0x24a) == (ordinal < 256 ? 7 : 0));
+            check(frame.commands == root.commands && frame.origin == root.origin &&
+                  frame.queue_id == root.queue_id && frame.sequence == root.sequence &&
+                  frame.submit_pc == root.submit_pc && frame.resources.size() == 8);
+            check(gpu::decode_submission(gpu::encode_submission(frame)) == frame);
+            check(window.pending_vertex.direct_buffers[0] && !window.pending_fragment.direct_images.any());
+            const auto extent = [&](Word address) {
+                const auto it = std::ranges::find(frame.resources,address,&gpu::Resource::address);
+                return it == frame.resources.end() ? size_t{} : it->bytes.size();
+            };
+            check(!extent(matrix) && !extent(texture) && !extent(cx) && !extent(lists));
+            check(extent(vertex_header) == 224 && extent(pixel_header) == 224 &&
+                  extent(vertex_code) == 16 && extent(pixel_code) == 16);
+            check(extent(metadata) == 4 && extent(buffers+16) == 16);
+            check(extent(ordinal == 256 ? narrow : indices+4) == (ordinal == 256 ? 12 : 24));
+            check(extent(stream + (ordinal == 255 ? 144 : ordinal == 256 ? 0 : 32)) ==
+                  (ordinal == 256 ? 16 : 64));
+        }
+        const auto reject_window = [&](std::string_view reason, auto&& operation) {
+            try { operation(); }
+            catch (const gpu::Error& e) { check(e.reason == reason); return; }
+            check(false);
+        };
+        for (auto [first,local] : {std::pair{0,256}, {1,0}, {256,226}, {482,0}})
+            reject_window("invalid_indexed_compiler_window",[&] { project(first,local); });
+        reject_window("unowned_shader_code",[&] {
+            windows.project(256,0,engine.memory(),registry,[](auto,auto,bool code) { return !code; });
+        });
+        indexed_detail::CompilerRanges ranges(inventory,0);
+        reject_window("missing_indexed_compiler_operand",[&] {
+            ranges.select(metadata,3,IndexedOperand::Source::mapping);
+        });
+        reject_window("missing_indexed_compiler_operand",[&] {
+            ranges.select(metadata,4,IndexedOperand::Source::vertex_input);
+        });
+        for (size_t i = 0; i < gpu::max_submission_resources; ++i)
+            ranges.select(lists+i*8,8,IndexedOperand::Source::register_table);
+        reject_window("indexed_compiler_range_limit",[&] {
+            ranges.select(lists+256*8,8,IndexedOperand::Source::register_table);
+        });
+        engine.write(pixel_code,std::array<uint8_t,1>{1});
+        reject_window("changed_indexed_shader_code",[&] { project(256,0); });
+        engine.write(vertex_header,std::array<uint8_t,1>{0});
+        reject_window("changed_shader_header",[&] { project(0,0); });
+        return;
+    }
     const auto result = scoped_mixed_indexed_draws(inventory,target,width,height);
     check(result.plan.render_wait == wait && result.plan.pre_wait_count == count &&
           result.plan.draws.size() == count+2 && result.prefix.size() == 2);
@@ -765,7 +911,12 @@ void split_matrix(bool declared) {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--retained") {
+        mixed_bindings(true,true);
+        return 0;
+    }
+    mixed_bindings(true);
     mixed_bindings();
     split_matrix(true);
     split_matrix(false);
