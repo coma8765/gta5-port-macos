@@ -1,0 +1,95 @@
+#pragma once
+
+// Generated register tables and scratch packets. No executable shader or
+// attachment is implied by structural planning and register capture.
+static void delayed_grid_tests(std::span<const uint32_t> scratch) {
+    using W = uint32_t;
+    gpu::SubmissionCapture c{gpu::Origin::live,1,1,0x400000,{0x100000,{}},{},{},{}};
+    auto& words = c.commands.words;
+    auto resource = [&](W address, std::initializer_list<W> pairs) {
+        auto& r = c.resources.emplace_back();
+        r.address = address;
+        r.bytes.resize(pairs.size()*4);
+        std::memcpy(r.bytes.data(),pairs.begin(),r.bytes.size());
+    };
+    constexpr W narrow = 0x200000, wide = 0x201000, uc = 0x202000, cx = 0x203000;
+    resource(narrow,{0x20c,11,0x20d,0,0x212,1,0x213,0xb9c,0x207,8,0x208,8,0x209,1});
+    resource(wide,{0x20c,22,0x20d,0,0x212,1,0x213,0xa0,0x207,64,0x208,1,0x209,1});
+    resource(uc,{0x242,4,0x24a,0});
+    resource(cx,{0x100,7});
+    auto add = [&](std::initializer_list<W> data) { words.insert(words.end(),data); };
+    auto barrier = [&] {
+        add({0xc0004600,0x407,0xc0004600,0x410,0xc0004600,0x2e,0xc0004600,0x2c});
+        const auto at = words.size();
+        words.insert(words.end(),scratch.begin(),scratch.end());
+        for (auto pos : {14,20,28,31}) words[at+pos] = W(c.commands.address+(at+1)*4);
+    };
+    std::vector<size_t> draws, launches;
+    auto draw = [&] {
+        add({0xc0036400,uc,0,0x80000000,2,0xc0002f00,1,0xc0012600,0x800000,0,
+             0xc0001300,6,0xc0017a00,0x20000243,0x400});
+        draws.push_back(words.size());
+        add({0xc0033500,6,0,6,0});
+    };
+    auto grid = [&](bool extended) {
+        add({0xc0036300,extended ? wide : narrow,0,0x80000000,7,
+             extended ? 0xc0107600u : 0xc00e7600u,0x240});
+        words.resize(words.size()+(extended ? 16 : 14),W(launches.size()+1));
+        barrier();
+        launches.push_back(words.size());
+        add({0xc0031500,2,extended ? 1u : 2u,1,0x41});
+    };
+    draw();
+    grid(false);
+    barrier();
+    grid(true);
+    barrier();
+    draw();
+    // A validated graphics rebind, then another draw in the same run.
+    add({0xc0039f00,cx,0,0x80000000,1,0xc0036300,narrow,0,0x80000000,7,
+         0xc0036400,uc,0,0x80000000,2,0xc0017600,0x8c,123,
+         0xc0039f00,cx,0,0x80000000,1,0xc0017600,0xc,456});
+    draw();
+    while (launches.size() < 64) {
+        grid(false);
+        barrier();
+        if (draws.size() < 11) draw();
+    }
+    add({0xc0064900,0x528,0x42000000,0x300000,0,42,0,0});
+    auto pre = c;
+    pre.resources.clear();
+    const auto first = scoped_detail::scan_indexed(pre,true);
+    const auto plan = plan_scoped_indexed(c);
+    for (auto p : {&first,&plan})
+        check(!p->handle && !p->offscreen_draw && !p->offscreen_dispatch &&
+              p->draws == draws && p->dispatches == launches && p->pre_wait_count == draws.size());
+    auto fold = [&] {
+        return capture_indexed_compute(c,launches,[](auto pair) {
+            std::array<W,scoped_extra_words> prefix{};
+            prefix[0] = pair[1];
+            return prefix;
+        });
+    };
+    const auto states = fold();
+    check(states.size() == launches.size());
+    for (size_t i=0; i<states.size(); ++i)
+        check(states[i].offset == launches[i] && states[i].user[13] == i+1 &&
+              states[i].code[0] == (i == 1 ? 22 : 11) && states[i].threads[0] == (i == 1 ? 64 : 8));
+    std::vector<IndexedPassBindings> passes;
+    check(scoped_indexed_draws(c,0,0,0,0,0,nullptr,launches,nullptr,&passes).empty());
+    check(passes.size() == draws.size() && passes[2].sh.at(0x8c) == 123 && passes[2].sh.at(0xc) == 456);
+    // Missing shape evidence must not inherit the preceding grid's state.
+    c.resources[1].bytes[48] = 0x0a;
+    try { (void)fold(); check(false); }
+    catch (const gpu::Error& e) {
+        check(std::string_view(e.reason) == "invalid_delayed_compute_state" && e.offset == launches[1]);
+    }
+    for (auto at : {launches[1]-54, launches[1]+1, launches[1]+4}) {
+        auto bad = c;
+        bad.commands.words[at] = 0;
+        for (bool preliminary : {true,false}) {
+            try { (void)scoped_detail::scan_indexed(bad,preliminary); check(false); }
+            catch (const gpu::Error& e) { check(e.offset == (at < launches[1] ? at-1 : launches[1])); }
+        }
+    }
+}

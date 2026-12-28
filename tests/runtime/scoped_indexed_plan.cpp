@@ -73,6 +73,7 @@ public:
 #include "scoped_ordered_indexed_test.hpp"
 #include "scoped_split_compute_test.hpp"
 #include "scoped_tiled_store_test.hpp"
+#include "scoped_delayed_grid_test.hpp"
 
 int main() try {
     for (bool shifted : {false, true}) {
@@ -227,6 +228,7 @@ int main() try {
         0xc0053c00, 0x13, scratch, 0, 1, UINT32_MAX, 0x19,
         0xc0017904, 0x342, 0xc8000000,
         0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103e0});
+    delayed_grid_tests(std::span(w).subspan(nop,47));
     std::vector<size_t> offsets;
     for (auto first : {0u, 6u}) {
         w.insert(w.end(), {0xc0036300, 0x900000, 0, 0x80000000, 2, 0xc0087600, 0x8c});
