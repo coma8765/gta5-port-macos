@@ -1,4 +1,5 @@
 #pragma once
+#include "scoped_context.hpp"
 
 #include "scoped_submit.hpp"
 #include "runtime/agc_release.hpp"
@@ -158,14 +159,15 @@ struct ScopedQueueRegisters {
     static size_t register_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters& pending) {
         const auto& commands = capture.commands.words;
         if (capture.queue_id != 1 || commands.size() > gpu::max_submission_words) return 0;
-        size_t i = 0;
+        const auto start = empty_context_prefix(commands);
+        size_t i = start;
         while (i < commands.size() && (commands[i] & 0xc000ffffu) == 0xc0007600u) {
             const size_t count = (commands[i] >> 16) & 0x3fffu;
             if (!count || count + 2 > commands.size() - i) return 0;
             if (!pending.update(commands[i + 1], std::span(commands).subspan(i + 2, count))) return 0;
             i += count + 2;
         }
-        return i;
+        return i == start ? 0 : i;
     }
 };
 }

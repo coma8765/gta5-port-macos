@@ -177,6 +177,20 @@ int main() try {
     expected[scratch - base] = 1;
     check(snapshot() == expected);
 
+    // A null CX prefix preserves the original command-relative scratch offsets.
+    w.insert(w.begin(), {0xc0039f00, 0, 0, 0x80000000, 0});
+    for (auto& word : w) if (word == scratch) word += 20;
+    check(matches_scoped_register_sync(capture) && !ScopedQueueRegisters::matches(capture));
+    for (size_t i = 0; i < 5; ++i) {
+        w[i] ^= 1;
+        check(!matches_scoped_register_sync(capture));
+        w[i] ^= 1;
+    }
+    upload();
+    const auto prefixed = run();
+    check(prefixed.interrupt && prefixed.releases == 4 && prefixed.waits == 1 &&
+          snapshot()[scratch+20-base] == 1 && regs.words[15] == 77);
+
     restore(28, 24);
     check(ScopedQueueRegisters::matches(capture) && !matches_scoped_register_sync(capture));
     const auto initial = regs;

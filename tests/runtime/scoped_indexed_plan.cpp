@@ -340,6 +340,51 @@ int main() try {
         auto bad = mixed;
         bad.commands.words[16] = 0xc0039f00; // missing first SH table
         reject(bad);
+
+        // Only one complete CX restore may separate the grid from its flush.
+        auto restored = mixed;
+        auto& commands = restored.commands.words;
+        commands.insert(commands.begin() + flush, {0xc0039f00, 0x920000, 0, 0x80000000, 2});
+        restored.commands.address -= 20;
+        check(plan_scoped_indexed(restored).dispatches == launches);
+        for (auto op : {0xc0036300u, 0xc0036400u}) {
+            bad = restored;
+            bad.commands.words[flush] = op;
+            reject(bad);
+        }
+        bad = restored;
+        bad.commands.words[flush+4] = 0;
+        reject(bad);
+        bad = restored;
+        bad.commands.words.resize(flush + 14);
+        reject(bad);
+        bad = restored;
+        bad.commands.words.insert(bad.commands.words.begin()+flush+5,
+                                  {0xc0039f00, 0x920000, 0, 0x80000000, 2});
+        bad.commands.address -= 20;
+        reject(bad);
+        // The stronger acquire is authorized exactly once at the next packet.
+        bad = restored;
+        bad.commands.words.insert(bad.commands.words.begin()+flush+7,
+                                  {0xc0039f00, 0x920000, 0, 0x80000000, 2});
+        bad.commands.address -= 20;
+        reject(bad);
+        bad = restored;
+        bad.commands.words.insert(bad.commands.words.begin()+flush+15,
+                                  commands.begin()+flush+7, commands.begin()+flush+15);
+        bad.commands.address -= 32;
+        reject(bad);
+        commands.insert(commands.begin(), {0xc0039f00, 0, 0, 0x80000000, 0});
+        restored.commands.address -= 20;
+        for (auto& offset : launches) offset += 5;
+        const auto shifted = plan_scoped_indexed(restored);
+        check(shifted.dispatches == launches && shifted.draws.front() == checked.draws.front()+10 &&
+              shifted.sync.acquires == 2 && shifted.sync.interrupt);
+        for (size_t i = 0; i < 5; ++i) {
+            bad = restored;
+            bad.commands.words[i] ^= 1;
+            reject(bad);
+        }
     }
     gpu::SubmissionCapture feedback;
     {
