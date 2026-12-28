@@ -208,7 +208,7 @@ void compare(Runner run, const State& initial, Run cfg) {
 void accounting_paths() {
     auto check = [](const State& s, Run cfg) {
         struct Pair { Runner control, run; };
-        constexpr Pair pairs[]{{selected, accounted}, {granted, accounted_granted},
+        constexpr Pair pairs[]{{accounted_lazy_offset, accounted_hot_lazy_offset}, {selected, accounted}, {granted, accounted_granted},
                                {lazy_offset, accounted_lazy_offset}, {selected, flow},
                                {accounted_lazy_offset, accounted_flow_offset},
                                {accounted_frame_lazy_offset, accounted_frame_flow_offset}};
@@ -677,6 +677,22 @@ void flag_flow_paths() {
     }
 }
 
+void hot_equality() {
+    for (uint64_t x : {0u, 1u, 0x80000000u, 0xffffffffu}) {
+        for (unsigned miss : {0, 1}) {
+            auto s = seed(hot_slot);
+            s.r[0] = x;
+            s.r[2] = (1ull << 32) | (x ^ miss);
+            for (Runner run : {accounted_lazy_offset, accounted_hot_lazy_offset}) {
+                for (unsigned n = 0; n <= 8; ++n) compare(run,s,{.budget=n});
+                compare(run,s,{.cancel_at=1});
+                compare(run,s,{.mutate=true});
+                compare(run,s,{.fence=s.r[6]});
+            }
+        }
+    }
+}
+
 void flag_paths() {
     constexpr uint64_t values[]{0,1,15,127,128,255,32767,32768,0xffff,0x7fffffff,
                                 0x80000000,0xffffffff,INT64_MAX,1ull<<63,UINT64_MAX};
@@ -692,7 +708,7 @@ void flag_paths() {
             const bool taken = flag_branch(edge,op);
             arms |= 1u << taken;
             auto verify = [&](Run cfg, const State& expected) {
-                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
+                for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,accounted_hot_lazy_offset,flow,accounted_flow_offset}) {
                     auto actual = s;
                     const auto stats = run(actual,cfg);
                     require(actual == expected,"flag edge differs from arithmetic oracle");
@@ -718,7 +734,7 @@ void flag_paths() {
             }
             // Compare whole paths against independent, non-graph blocks,
             // including a stale text epoch, side exit and every short cut.
-            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
+            for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,accounted_hot_lazy_offset,flow,accounted_flow_offset}) {
                 compare(run,s,{});
                 compare(run,s,{.cancel_at=3});
                 if (b == 1 || a == b) {
@@ -730,7 +746,7 @@ void flag_paths() {
             }
             if (!taken) {
                 put(s,s.r[6],s.r[3]+1);
-                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
+                for (Runner run : {lazy,lazy_offset,accounted_lazy_offset,accounted_hot_lazy_offset,flow,accounted_flow_offset}) {
                     compare(run,s,{});
                     auto side = s;
                     run(side,{});
@@ -754,7 +770,7 @@ void flag_paths() {
         expected.retired = 2*(path+1);
         expected.r[1] += path == 2;
         expected.flags = join_flags[path];
-        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,flow,accounted_flow_offset}) {
+        for (Runner run : {ordinary,selected,offset,lazy,lazy_offset,accounted_lazy_offset,accounted_hot_lazy_offset,flow,accounted_flow_offset}) {
             auto result = s;
             const auto stats = run(result,{.fence=s.r[6]});
             require(result == expected && (run == ordinary || stats.blocks == expected.blocks),
@@ -900,6 +916,7 @@ int main() try {
     exercise(accounted);
     exercise(accounted_granted);
     exercise(accounted_lazy_offset);
+    exercise(accounted_hot_lazy_offset);
     exercise(flow);
     exercise(accounted_flow_offset);
     flag_flow_paths();
@@ -910,6 +927,7 @@ int main() try {
     mixed_frame_flags();
     dispatch_paths();
     accounting_paths();
+    hot_equality();
     flag_paths();
     offset_paths();
     scalar_paths();

@@ -108,7 +108,8 @@ class Recovery:
 
 
 class Plan(Recovery):
-    def __init__(self, sources, targets, incoming):
+    def __init__(self, sources, targets, incoming, zero):
+        self.zero = zero
         super().__init__(sources.values(), incoming)
         self.sources = sources
         self.targets = targets
@@ -125,10 +126,12 @@ class Plan(Recovery):
         return stmt
 
     def exit(self, v, stmt):
+        if v in self.zero:
+            return '{ flags = (flags & ~0x8d5u) | 0x44u; ' + stmt + ' }'
         return self.recover(self.incoming.get(v, ()), stmt)
 
 
-def plan(graph, blocks):
+def plan(graph, blocks, hot=None):
     seqs = [blocks[node.pc] for node in graph.nodes]
     kills = [overwrite(seq) for seq in seqs]
     sources, targets = {}, {}
@@ -143,9 +146,17 @@ def plan(graph, blocks):
                 if kills[v] is not None:
                     sources[u] = recipe
                     targets[v] = kills[v]
+    # Keep the normal recipe unless every possible ingress proves the
+    # same result. A trace selects candidates, never proves a flag value.
+    zero = set(targets).difference(graph.roots) if hot else set()
+    if zero:
+        from native_integer import zero_flag_edge
     incoming = {v: [None] if v in graph.roots else [] for v in targets}
     for u, node in enumerate(graph.nodes):
         for v in node.successors:
+            if v in zero and (u not in sources or hot.get(node.pc) != graph.nodes[v].pc or
+                              not zero_flag_edge(seqs[u], graph.nodes[v].pc)):
+                zero.remove(v)
             if v in targets and sources.get(u) not in incoming[v]:
                 incoming[v].append(sources.get(u))
-    return Plan(sources, targets, incoming)
+    return Plan(sources, targets, incoming, zero)

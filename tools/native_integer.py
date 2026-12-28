@@ -3,6 +3,15 @@ from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
 from fex_regions_aot import COND, REG, Unsupported, literal, lower as base_lower, require
 
 
+def zero_flag_edge(seq, target):
+    """Does this edge imply ZF and PF alone among the arithmetic flags?"""
+    _, _, out, cc = seq[-1]
+    # A zero subtraction has equal operands. ADD can wrap to zero with
+    # carry, and INC/DEC preserve carry. Neither admits this shortcut.
+    return (cc in (4, 5) and out[0] != out[1] and out[cc & 1] == target and
+            seq[-2][0].mnemonic in ('cmp', 'sub', 'test', 'and', 'or', 'xor'))
+
+
 def lower(i, operand=None):
     """Emit one instruction. Every dynamic refusal precedes any guest update."""
     try:

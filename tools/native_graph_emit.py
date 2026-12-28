@@ -37,7 +37,7 @@ def fixed_pages(graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False):
+         edge_accounting=False, flag_flow=False, frame_offsets=False, hot=None):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     nodes = graph.nodes
@@ -106,7 +106,7 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
             yield from flow.declarations()
     elif lazy_flags:
         import graph_flags
-        plan_flags = graph_flags.plan(graph, blocks)
+        plan_flags = graph_flags.plan(graph, blocks, hot)
         if plan_flags.sources:
             yield from plan_flags.declarations()
     yield '  uint16_t loaded = 0;'
@@ -210,6 +210,9 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
         pc = literal(node.pc)
         seq = blocks[node.pc]
         edges = {nodes[z].pc: z for z in node.successors}
+        preferred = hot.get(node.pc) if hot else None
+        if preferred in edges:
+            edges = {preferred: edges[preferred], **edges}
         pending = scalar is not None and k in scalar.incoming
         steps, depth = distances[k] if distances else (0, 0)
 
@@ -348,13 +351,21 @@ def emit(graph, blocks, bind, lower, fuse, *, dispatch_stats=False, stack=False,
                         dest = ingress(k, z)
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
-                        yield f'    if (target == {literal(t)}) {dest}'
+                        hint = ' [[likely]]' if t == preferred else ''
+                        yield f'    if (target == {literal(t)}){hint} {dest}'
                     unknown = finish('return ' + save('target', len(seq)))
                     yield '    ' + (flow.edge(k, None, unknown) if flow else unknown)
                 elif cc is not None:
                     test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'
-                    yield f'    if ({test}) {{ {jump(out[0])} }}'
-                    yield '    '+jump(out[1])
+                    # Keep one shared label per node. A prediction never
+                    # bypasses ingress accounting or exit recovery.
+                    first, second = out
+                    if preferred == first:
+                        test = f'!({test})'
+                        first, second = second, first
+                    hint = ' [[unlikely]]' if preferred == second else ''
+                    yield f'    if ({test}){hint} {{ {jump(first)} }}'
+                    yield '    '+jump(second)
                 else:
                     yield '    '+jump(out[0])
             yield '  }'

@@ -172,6 +172,13 @@ PROGRAMS.append([(0, '85c9 741c 29d0 eb38'), (32, '31c0 eb1c'),
                  (64, '488b2e eb1b'), (96, '8945f8 01d0 eb19')])
 
 
+# CMP equality has a constant flag word even on a failed load before
+# the overwrite. Both arms have identical budgets and memory operations.
+HOT_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, '39d0 741c 8b1e 01d0 eb36'), (32, '8b1e 01d0 eb1a'),
+                 (64, '01d0 eb1c')])
+
+
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
     # can rewrite its live return word through RSI. The next slot stays
@@ -234,7 +241,7 @@ def generate(folder):
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
     for name in ('ordinary', 'selected', 'granted', 'offset', 'lazy', 'lazy_offset',
-                 'accounted', 'accounted_granted', 'accounted_lazy_offset', 'flow', 'accounted_flow_offset',
+                 'accounted', 'accounted_granted', 'accounted_lazy_offset', 'accounted_hot_lazy_offset', 'flow', 'accounted_flow_offset',
                  'accounted_frame_lazy_offset', 'accounted_frame_flow_offset'):
         plans = () if name == 'ordinary' else graphs
         lazy = 'lazy' in name
@@ -243,9 +250,19 @@ def generate(folder):
         accounted = name.startswith('accounted')
         diagnostic = name in ('ordinary', 'selected', 'accounted')
         header = f'native_graph_{name}.hpp'
-        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=granted, dispatch_stats=diagnostic,
+        hot = None
+        if 'hot' in name:
+            # Exercise both directions of layout independent of the input data.
+            hot = {node.pc: out[node.pc // 256 % len(out)] if out else None
+                   for graph in graphs for node in graph.nodes
+                   for out in [blocks[node.pc][-1][2]]}
+        output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, hot=hot, stack=granted, dispatch_stats=diagnostic,
                                     offsets={} if name.endswith('offset') else None, lazy_flags=lazy,
                                     edge_accounting=accounted, flag_flow=flow, frame_offsets='frame' in name))
+        if ('flags = (flags & ~0x8d5u) | 0x44u;' in output) != bool(hot):
+            raise ValueError('incorrect constant flag recovery')
+        if ('[[unlikely]]' in output) != bool(hot):
+            raise ValueError('incorrect branch hints')
         if ('frame_proof = proof +' in output) != ('frame' in name):
             raise ValueError('incorrect frame derivation mode')
         if output.count('uint64_t credit = m.left, visits = 0;') != len(graphs) * accounted:
@@ -296,6 +313,7 @@ def generate(folder):
             + source + '\n#include "native_graph_state.hpp"\n')
     payload = ','.join(map(str, image))
     (folder / 'native_graph_image.hpp').write_text(
+        f'constexpr unsigned hot_slot = {HOT_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
         'constexpr uint8_t image[] = {'+payload+'};\n')
 

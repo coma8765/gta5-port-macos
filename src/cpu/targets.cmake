@@ -456,6 +456,7 @@ if(PS5_FEXCORE)
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_granted.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_lazy_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_hot_lazy_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_flow.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.cpp"
@@ -470,6 +471,7 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_lazy_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_hot_lazy_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_flow.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_flow_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_lazy_offset.hpp"
@@ -478,7 +480,7 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
                         "${CMAKE_CURRENT_BINARY_DIR}"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
-                        tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
+                        tools/native_graph.py tools/native_graph_emit.py tools/graph_hot.py tools/graph_prefix.py tools/graph_grants.py tools/graph_offsets.py
                         tools/graph_scalar.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
@@ -499,6 +501,8 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_graph.py")
             add_test(NAME cpu.native_graph_prefix COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_prefix.py")
+            add_test(NAME cpu.native_graph_hot COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_hot.py")
             add_test(NAME cpu.native_graph_grants COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_grants.py")
             add_test(NAME cpu.native_graph_offsets COMMAND "${Python3_EXECUTABLE}" -B

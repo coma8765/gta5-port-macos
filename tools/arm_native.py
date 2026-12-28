@@ -224,7 +224,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=False, stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
-         flag_flow=False, frame_offsets=False):
+         flag_flow=False, frame_offsets=False, hot=None):
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
     if dispatch_stats:
@@ -297,7 +297,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, dispatch_stats=Fal
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
-                                          flag_flow=flag_flow, frame_offsets=frame_offsets)
+                                          flag_flow=flag_flow, frame_offsets=frame_offsets, hot=hot)
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     yield '#ifdef PS5_ARM_FIXED_PAGES'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'
@@ -429,6 +429,9 @@ def main():
                      help='experimentally defer flags within and across verified graph paths')
     cli.add_argument('--graph-edge-accounting', action='store_true',
                      help='use static graph distances for instruction and block accounting')
+    cli.add_argument('--graph-hot-paths', type=int, choices=(16, 32, 64),
+                     help='prefer trained branches in N sequences (requires --graph-offsets). '
+                          'Specialize zero recovery with --graph-lazy-flags unless --graph-flag-flow is set')
     cli.add_argument('--graph-prefix-study', type=int, metavar='N',
                      help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
     cli.add_argument('--graph-prefix-replay', type=Path, action='append', default=[], metavar='TRACE',
@@ -453,6 +456,8 @@ def main():
         cli.error('--graph-flag-flow requires --graph-trace')
     if args.graph_edge_accounting and not args.graph_trace:
         cli.error('--graph-edge-accounting requires --graph-trace')
+    if args.graph_hot_paths and not args.graph_offsets:
+        cli.error('--graph-hot-paths requires --graph-offsets')
     if args.graph_frame_offsets and not args.graph_offsets:
         cli.error('--graph-frame-offsets requires --graph-offsets')
     if args.graph_offsets and not args.graph_trace:
@@ -514,6 +519,7 @@ def main():
         observed.update(starts)
     regions = {}
     graphs = []
+    hot = None
     weights = {} if args.graph_offsets else None
     if args.graph_trace:
         import native_graph
@@ -528,6 +534,10 @@ def main():
             # Additional traces may score the frozen plan but cannot select edges.
             study['replays'] = [graph_prefix.replay(graphs, native_region.trace_words(p), paths)
                                 for p in args.graph_prefix_replay]
+        if args.graph_hot_paths:
+            import graph_hot
+            hot = graph_hot.select(graphs, blocks, weights, args.graph_hot_paths, words)
+            print('hot graph labels', len(hot))
         del words
     if args.region_trace:
         if not 1 <= args.regions <= 512:
@@ -543,7 +553,7 @@ def main():
                          dispatch_stats=args.dispatch_stats,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
-                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets):
+                         flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets, hot=hot):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
