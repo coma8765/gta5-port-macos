@@ -34,7 +34,7 @@ using ps5::gpu::Resource;
 using ps5::gpu::SubmissionCapture;
 using ps5::gpu::Word;
 
-SpirvTarget Target() {
+SpirvTarget Target(bool native_fragment = false) {
     static constexpr std::array<std::uint32_t, 5> capabilities{
         spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses,
         spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance,
@@ -52,6 +52,20 @@ SpirvTarget Target() {
     target.maxWorkgroupSize = {1024u, 1024u, 64u};
     target.maxWorkgroupInvocations = 1024u;
     target.maxWorkgroupSharedMemoryBytes = 32768u;
+    if (native_fragment) {
+        static constexpr std::array<std::uint32_t, 6> pixel_caps{
+            capabilities[0], capabilities[1], capabilities[2], capabilities[3], capabilities[4],
+            spv::CapabilityFragmentBarycentricKHR};
+        static constexpr std::array<std::string_view, 3> pixel_ext{
+            extensions[0], extensions[1], "SPV_KHR_fragment_shader_barycentric"};
+        // AnyPS5 7251c7a8 HostInterpolationChecker::Lower preserves ordinary
+        // interpolants and emits native weights for remaining smooth reads.
+        // fragmentShaderBarycentricEnabled would request PerVertexKHR inputs,
+        // which the pinned Metal backend cannot link.
+        target.fragmentBarycentricBuiltins = true;
+        target.supportedCapabilities = pixel_caps;
+        target.supportedExtensions = pixel_ext;
+    }
     return target;
 }
 
@@ -117,7 +131,7 @@ ProgramObservation observe_program(const SubmissionCapture& capture, const Comma
     return {registered.binding.entry(), code, code_bytes, header_resource->address, header_resource->bytes.size(), header_resource, &code_resource};
 }
 
-std::uint32_t require_context(const CommandEvent& draw, std::uint32_t offset) {
+std::uint32_t require_context(const auto& draw, std::uint32_t offset) {
     const auto value = draw.get(0xa000u + offset);
     if (!value) throw std::runtime_error("missing_pixel_context_register_0x" + [&] {
         char text[16];
@@ -126,7 +140,7 @@ std::uint32_t require_context(const CommandEvent& draw, std::uint32_t offset) {
     }());
     return *value;
 }
-std::uint32_t require_user_count(const CommandEvent& draw, std::uint32_t register_offset) {
+std::uint32_t require_user_count(const auto& draw, std::uint32_t register_offset) {
     const auto value = draw.get(0x2c00u + register_offset);
     if (!value) throw std::runtime_error("missing_fragment_user_count");
     const auto count = ((*value >> 1u) & 0x1fu) | (((*value >> 27u) & 1u) << 5u);
@@ -135,7 +149,7 @@ std::uint32_t require_user_count(const CommandEvent& draw, std::uint32_t registe
     return count;
 }
 
-std::vector<std::uint32_t> user_words(const CommandEvent& draw, std::uint32_t base, std::uint32_t count) {
+std::vector<std::uint32_t> user_words(const auto& draw, std::uint32_t base, std::uint32_t count) {
     std::vector<std::uint32_t> words;
     words.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -154,11 +168,11 @@ std::vector<std::uint32_t> words_from(const Resource& resource) {
     return words;
 }
 
-std::uint32_t optional_context(const CommandEvent& draw, std::uint32_t offset) {
+std::uint32_t optional_context(const auto& draw, std::uint32_t offset) {
     return draw.get(0xa000u + offset).value_or(0u);
 }
 
-bool stencil_operation_value_replaces(const CommandEvent& draw) {
+bool stencil_operation_value_replaces(const auto& draw) {
     const auto value = [&](std::uint32_t offset) { return optional_context(draw, offset); };
     if ((value(0x203u) & 6u) != 4u) return false;
     const auto depth_control = value(0x200u);
@@ -171,7 +185,7 @@ bool stencil_operation_value_replaces(const CommandEvent& draw) {
     const auto ops = value(0x10bu);
     return replaces(ops, value(0x10cu)) || ((depth_control & 0x80u) != 0u && replaces(ops >> 12u, value(0x10du)));
 }
-ShaderPixelStageInfo decode_pixel_context(const CommandEvent& draw, std::size_t header_input_count) {
+ShaderPixelStageInfo decode_pixel_context(const auto& draw, std::size_t header_input_count) {
     constexpr std::uint32_t input_control = 0x1b6u;
     constexpr std::uint32_t input_enable = 0x1b3u;
     constexpr std::uint32_t input_address = 0x1b4u;
@@ -267,7 +281,7 @@ std::size_t header_input_count(const Resource& header) {
     return value;
 }
 
-std::array<std::uint8_t, 8> export_mappings(const CommandEvent& draw) {
+std::array<std::uint8_t, 8> export_mappings(const auto& draw, bool indexed = false) {
     std::array<std::uint8_t, 8> mappings{};
     mappings.fill(0xe4u);
     const auto shader_mask = require_context(draw, 0x08fu);
@@ -293,12 +307,27 @@ std::array<std::uint8_t, 8> export_mappings(const CommandEvent& draw) {
         const auto number = (info >> 8u) & 7u;
         const auto swap = (info >> 11u) & 3u;
         // These are the supported observed render-target formats from the
-        // pinned DecodeColorFormat contract. All three use the default e4
+        // pinned DecodeColorFormat contract. These use the default e4
         // component mapping when CB_COLOR_INFO.SWAP is zero.
-        const bool known = (format == 10u && number == 0u) ||
+        // State.cpp DecodeColorFormatRaw case 6: native packed
+        // B10G11R11 float, with red in the low eleven bits.
+        // Case 1: single R8_UNORM maps red to red only for SWAP zero.
+        const bool known = (indexed && format == 1u && number == 0u) ||
+                           (indexed && format == 6u && number == 7u) ||
+                           // State.cpp DecodeColorFormatRaw case 14, RGBA32_FLOAT.
+                           (indexed && format == 14u && number == 7u && slot_export == 9u) ||
+                           (format == 10u && number == 0u) ||
                            (format == 5u && number == 7u) ||
+                           // State.cpp DecodeColorFormatRaw case 5, native RG16 UNORM.
+                           (indexed && format == 5u && number == 0u && slot_export == 5u) ||
                            (format == 12u && number == 7u);
-        if (!known || swap != 0u) throw std::runtime_error("unsupported_color_export_mapping");
+        // DecodeColorFormatRaw: the UNORM 10:10:10:2 and alternate
+        // BGRA8 formats carry their channel order in the attachment.
+        const bool indexed_identity = indexed && number == 0 &&
+            ((format == 9 && swap <= 1) || (format == 10 && swap == 1));
+        // Alternate sRGB maps to BGRA8Unorm_sRGB on the attachment.
+        const bool bgra_srgb = indexed && format == 10u && number == 6u && swap == 1u && slot_export == 4u;
+        if (!bgra_srgb && !indexed_identity && (!known || swap != 0u)) throw std::runtime_error("unsupported_color_export_mapping");
         mappings[index] = 0xe4u;
     }
     return mappings;
@@ -327,7 +356,7 @@ std::optional<ShaderFloatMode> fragment_float_mode(const Resource& header) {
     return std::nullopt;
 }
 
-void validate_vertex_route(const CommandEvent& draw) {
+void validate_vertex_route(const auto& draw) {
     const auto stages = require_context(draw, 0x2d5u);
     const auto primitive = draw.get(0xc000u + 0x242u);
     if (!primitive) throw std::runtime_error("missing_vertex_primitive_register");
