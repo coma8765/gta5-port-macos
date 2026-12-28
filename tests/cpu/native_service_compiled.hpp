@@ -130,7 +130,13 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
     auto dispatch = [&](unsigned quantum) {
         NativeScalarService request{&p, Probe::admit, p.cancel.get_token(), test == Case::exhausted ? 0u : rounds};
         if (!native || !compiled) return cpu.run(id, quantum, deadline, stop);
+        // Snapshot before resuming a pending C3. Missing continuations
+        // return directly after replenishing the whole execution budget.
+        const bool profile = rounds == 1 && (test == Case::normal || test == Case::missing ||
+                                             test == Case::after_cancel);
+        if (profile) cpu.profile_frame(1);
         auto e = native->run_with_scalar(id, quantum, deadline, stop, request);
+        if (profile) cpu.profile_frame(2);
         hits += request.completed;
         if (pending) {
             check(request.pending_ret == ret && !request.completed && p.invoked == 1 &&
@@ -141,10 +147,7 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
         check(!request.pending_ret, "unexpected pending C3");
         return e;
     };
-    const bool profile = hit && rounds == 1 && test == Case::normal;
-    if (profile) cpu.profile_frame(1);
     auto e = dispatch(budget);
-    if (profile) cpu.profile_frame(2);
     if (test == Case::short_budget) {
         check(e.reason == Reason::budget && e.state.rip == stub && e.state.rsp == sp-8 && !p.invoked,
               "spent budget at service");
@@ -208,6 +211,10 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
 inline void compare(Case test, uint32_t lane = 0x3fa00000) {
     std::fprintf(stderr, "compiled service case=%d lane=%08x\n", int(test), lane);
     configure(test != Case::disabled);
+#ifdef PS5_ARM_DISPATCH_STATS
+    if (test == Case::normal || test == Case::missing || test == Case::after_cancel)
+        setenv("PS5_FEX_TIMING", "1", 1);
+#endif
     if (test == Case::resume_disabled) setenv("PS5_EXPERIMENT_ARM_SERVICE_RESUME", "0", 1);
     const auto reference = run(*unicorn(), test, lane);
     auto trial = fexcore();

@@ -250,6 +250,9 @@ if(PS5_FEXCORE)
            AND NOT PS5_ARM_WINDOW_REPLAY AND NOT PS5_FEX_REPLAY)
             set(native_scalar_fixture ON)
             set(service_header "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.hpp")
+            if(PS5_ARM_DISPATCH_STATS)
+                set(service_header "${CMAKE_CURRENT_BINARY_DIR}/service_fixture_dispatch.hpp")
+            endif()
             set(service_image "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.bin")
             set(service_include "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.inc")
             add_custom_command(OUTPUT "${service_header}" "${service_include}"
@@ -257,7 +260,8 @@ if(PS5_FEXCORE)
                         --service-fixture "${service_image}" --include "${service_include}"
                 COMMAND "${CMAKE_COMMAND}" -E rm -f "${service_header}.tmp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py"
-                        --raw "${service_image}" --base 0x1800000 --compiled-services --output "${service_header}.tmp"
+                        --raw "${service_image}" --base 0x1800000 --compiled-services ${dispatch_args}
+                        --output "${service_header}.tmp"
                 COMMAND "${CMAKE_COMMAND}" -E rename "${service_header}.tmp" "${service_header}"
                 DEPENDS tools/arm_native.py tools/native_graph_emit.py tools/native_region.py tools/native_frame.py
                     tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
@@ -390,7 +394,7 @@ if(PS5_FEXCORE)
                 target_link_libraries(native_service_resume_test PRIVATE ps5_cpu)
                 ps5_sign_cpu(native_service_resume_test)
                 add_test(NAME cpu.native_service_resume COMMAND "${Python3_EXECUTABLE}" -B
-                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_service_resume.py" "$<TARGET_FILE:native_service_resume_test>")
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_service_resume.py" "$<TARGET_FILE:native_service_resume_test>" ${dispatch_args})
                 set_tests_properties(cpu.native_service_resume PROPERTIES TIMEOUT 60)
             endif()
             add_executable(native_service_calls_test tests/cpu/native_service_calls.cpp)

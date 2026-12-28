@@ -1408,6 +1408,9 @@ struct FexExecutor::Impl {
                                      status, modified, current,
                                      r.pc, available, r.stop, r.service, r.cancelled, scoped_ss, scalar);
                     if (n) {
+#ifdef PS5_ARM_DISPATCH_STATS
+                        if (detailed_timing) arm->dispatch.record('A');
+#endif
                         if (compact) compact_flags = current;
                         else ctx->SetFlagsFromCompactedEFLAGS(thread, current);
                         if (fp_enabled && status != fp.mxcsr) {
@@ -1436,9 +1439,6 @@ struct FexExecutor::Impl {
                 }
                 if (detailed_timing) arm->ticks += mach_absolute_time() - start_ticks;
                 if (n) {
-#ifdef PS5_ARM_DISPATCH_STATS
-                    if (detailed_timing) arm->dispatch.record('A');
-#endif
                     resume_native = true;
                     continue;
                 }

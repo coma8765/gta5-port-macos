@@ -12,17 +12,27 @@ if compiled.returncode != 77:  # A single-program build has no compiled scalar f
         sys.stderr.buffer.write(compiled.stderr)
     compiled.check_returncode()
 
-    def delta(prefix):
-        start, end = [list(map(int, line.split()[1:])) for line in compiled.stderr.splitlines()
-                      if line.startswith(prefix)]
+    def rows(prefix):
+        return [line.split()[1:] for line in compiled.stderr.splitlines() if line.startswith(prefix)]
+
+    def delta(prefix, index):
+        start, end = [list(map(int, row)) for row in rows(prefix)[index:index+2]]
         return [b-a for a, b in zip(start, end, strict=True)]
 
-    # Exclude the vector setup and dump. CALL, PLT, store and JMP share one
-    # productive entry. The import and final stop each consume an INT3 charge.
-    arm, fex = delta(b'ARM_NATIVE '), delta(b'FEX_FRAME ')
-    if (arm[2:4] != [1, 4] or arm[7] or fex[1:4] != [6, 4, 0] or
-            fex[7] != 1 or fex[19] or fex[22] != 2):
-        raise RuntimeError(f'unexpected compiled service work {arm=} {fex=}')
+    # Snapshot each fixture before and after generated execution. A missing
+    # continuation refills to the starting budget. Post-helper cancellation
+    # leaves C3 pending and only the import INT3 charged. Both still record
+    # one productive entry for CALL and PLT.
+    for index, charges, traps in ((0, 4, 2), (2, 2, 2), (4, 2, 1)):
+        arm, fex = delta(b'ARM_NATIVE ', index), delta(b'FEX_FRAME ', index)
+        if (arm[2:4] != [1, charges] or arm[7] or fex[1:4] != [charges+traps, charges, 0] or
+                fex[7] != 1 or fex[19] or fex[22] != traps):
+            raise RuntimeError(f'unexpected compiled service work {index=} {arm=} {fex=}')
+        if '--dispatch-stats' in sys.argv:
+            stats = list(map(int, rows(b'ARM_DISPATCH ')[index+1]))
+            trace = rows(b'ARM_DISPATCH_TRACE ')[index+1]
+            if stats[5:] != [1, 1, 0, 0, 0, 0] or trace != [b'2', b'DA']:
+                raise RuntimeError(f'unexpected compiled service dispatch {index=} {stats=} {trace=}')
 
 for mode, lazy in [('0',1), ('1',0), ('verify',1), ('1',1)]:
     env = clean.copy()
