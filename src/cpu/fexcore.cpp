@@ -2391,17 +2391,32 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_ARM_NATIVE_HEADER
 bool FexExecutor::prepare_arm_session(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     using Clock = std::chrono::steady_clock;
-    const auto live = [&] { return !std::atomic_ref(cancelled).load() && Clock::now() < limit; };
+    if (!impl->arm || !impl->prepare_native || limit == Clock::time_point::max()) return false;
+    uint64_t reads{};
+    const auto live = [&] {
+        if (std::atomic_ref(cancelled).load()) return false;
+        ++reads;
+        return Clock::now() < limit;
+    };
     // The dispatcher can be active without a matching program. Consume the
     // existing one-shot preparation and check the validated generation.
-    return impl->arm && impl->prepare_native && limit != Clock::time_point::max() && live() &&
-           prepare(cancelled, limit) && live() && impl->arm->validate_generation(impl->memory);
+    const bool matched = live() && prepare(cancelled, limit, &reads) && live() &&
+                         impl->arm->validate_generation(impl->memory) && live();
+    if (impl->detailed_timing)
+        std::fprintf(stderr, "ARM_PREPARE_DUE reads=%llu matched=%d\n",
+                     static_cast<unsigned long long>(reads), int(matched));
+    return matched;
 }
 #endif
 
-bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
+bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit,
+                          uint64_t* startup_reads) {
     auto stop = [&] {
-        return std::atomic_ref(cancelled).load() || impl->deadline_expired(limit);
+        if (std::atomic_ref(cancelled).load()) return true;
+        // Paused, bounded preparation is outside the first guest frame.
+        if (!startup_reads) return impl->deadline_expired(limit);
+        ++*startup_reads;
+        return std::chrono::steady_clock::now() >= limit;
     };
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     auto& x = *impl;

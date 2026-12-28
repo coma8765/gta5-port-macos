@@ -34,6 +34,7 @@ def uint(token):
 WIDTHS = {'ARM_NATIVE': (9,), 'FEX_FRAME': (29, 33, 37), 'FEX_COMPILE': (5,),
           'ARM_DEADLINE': (3,), 'ARM_DUE': (3,)}
 FIELDS = {'ARM_WARM': {'regions', 'compile_ns', 'bytes', 'wall_ns'},
+          'ARM_PREPARE_DUE': {'reads', 'matched'},
           'FEX_DEADLINE_500X': {'interval', 'polls', 'skipped'}}
 
 
@@ -157,6 +158,14 @@ def assess(lines, first, last):
         all_frames = share(frames)
         compile_report = compile_cost(rows['FEX_COMPILE'], markers['ARM_WARM'])
         evidence = deadlines(rows, markers.get('FEX_DEADLINE_500X'), last)
+        preparation = markers.get('ARM_PREPARE_DUE')
+        if preparation is not None:
+            require(preparation['matched'] <= 1 and
+                    (not preparation['matched'] or preparation['reads'] >= 3),
+                    'invalid ARM_PREPARE_DUE')
+            evidence['preparation'] = preparation
+            if not preparation['matched']:
+                evidence['status'] = 'fail'
         status = 'pass' if evidence['status'] == 'pass' else 'unverified'
         if not all_frames['passed'] or not compile_report['passed'] or evidence['status'] == 'fail':
             status = 'fail'

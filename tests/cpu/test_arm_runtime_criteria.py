@@ -36,6 +36,17 @@ def without(rows, *prefixes):
 
 
 class CriteriaTests(unittest.TestCase):
+    def test_preparation_is_outside_execution(self):
+        def check(reads, matched):
+            return criteria.assess([f'ARM_PREPARE_DUE reads={reads} matched={matched}', *log()], 1, 3)
+        result = check(7, 1)
+        self.assertEqual(result['status'], 'pass')
+        self.assertEqual(result['deadlines']['preparation']['reads'], 7)
+        self.assertEqual(result['deadlines']['arm_due']['reads'], 0)
+        self.assertEqual(check(3, 0)['status'], 'fail')
+        self.assertEqual(check(0, 1)['status'], 'unverified')
+        self.assertEqual(check(9, 2)['status'], 'unverified')
+
     def test_retirement_bound_is_per_frame(self):
         rows = log(((1000, 2), (1000, 1), (1000, 4)))
         # The second frame retires five instructions in one FEX call.

@@ -17,7 +17,7 @@ The live launcher expands the preset after qualification. It requires a compatib
 
 The flag does not enable timing, change frame lag or install a generated program. The direct CPU API does not run the launcher's preset expansion. In a native metrics build the flag times the first live text check even with an empty hint inventory. Cancellation and timeout are checked again after preparation. A warm record alone cannot establish a matching executable. Require accepted, productive native entries as well.
 
-On `--execute-session`, omission of the implicit time limit also requires a matching immutable program, successful preparation inside the original limit and a live cancellation watcher. A successful admission reports `ARM_SESSION_CLOCKLESS 1`. An explicit `--scoped-seconds` value, validation, checkpoints and legacy `--execute-scoped` keep finite limits. Guest requests for timed waits still use the guest clock.
+Under this preset, both eligible full launches and `--execute-session` require a matching immutable program, successful preparation inside the original limit and live cancellation before dropping the implicit limit. Detailed timing reports the paused preparation checks separately as `ARM_PREPARE_DUE`. Check the match bit as well as the frame counters. A successful scoped admission reports `ARM_SESSION_CLOCKLESS 1`. An explicit `--scoped-seconds` value, validation, checkpoints and legacy `--execute-scoped` keep finite limits. Guest requests for timed waits still use the guest clock.
 
 ## Control flow
 

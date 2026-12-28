@@ -74,7 +74,16 @@ if __name__ == '__main__':
         env['PS5_EXPERIMENT_ARM_RUNTIME'] = '0' if test == 'disabled' else '1'
         if test == 'optout':
             env['PS5_EXPERIMENT_ARM_NATIVE'] = '0'
-        subprocess.run([sys.argv[1], test], env=env, input=IMAGE, check=True)
+        proc = subprocess.run([sys.argv[1], test], env=env, input=IMAGE, check=True, stderr=subprocess.PIPE)
+        admissions = [dict(x.split(b'=') for x in line.split()[1:])
+                      for line in proc.stderr.splitlines() if line.startswith(b'ARM_PREPARE_DUE ')]
+        if test in ('match', 'mismatch'):
+            if (len(admissions) != 2 or int(admissions[0][b'matched']) or
+                    int(admissions[1][b'matched']) != int(test == 'match') or
+                    int(admissions[1][b'reads']) < 2):
+                raise RuntimeError('bounded preparation accounting')
+        elif any(int(item[b'matched']) for item in admissions):
+            raise RuntimeError('unexpected session admission')
     check('0', 0)
     check('0', 0, '1')
     baseline = check('1', 1)
