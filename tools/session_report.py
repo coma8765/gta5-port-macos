@@ -11,7 +11,7 @@ if __package__:
 else:
     import session_bench as startup
 
-BASE = "44fa9ca8c2d27cf79fcab759d5c33bac4a44f2069515a97ecf1f8b1dc89ad1b0"
+BASE = startup.BASE
 
 
 def require(ok, reason):
@@ -92,13 +92,13 @@ def menu(report, series, slot):
                                         "--unicorn", "--large-mappings", "--stop-after-first-submission"))
                         for arg in options), "expected automatic common session")
     require(data.keys() == {"compatible", "samples", "workload", "cache", "options", "indexed"} and
-            "generated" in series["context"] and data["indexed"] and
+            series["context"]["generated"]["recipe"] and data["indexed"] and
             data["indexed"] == series["context"].get("indexed") and
             data["compatible"] and len(rows) >= 2 and digest(data["workload"]) and
             data["cache"] in ("cold", "warm"), "invalid menu conditions")
     rates, gpu = [], []
     for row in rows:
-        times = row["host_present_ns"]
+        times = row.get("host_present_ns")
         require(row.keys() == {"host_present_ns", "submitted", "rendered", "gpu_ms", "error"} and
                 row["error"] is None and type(row["submitted"]) is int and row["submitted"] > 0 and
                 type(row["rendered"]) is int and isinstance(times, list) and
@@ -115,14 +115,16 @@ def menu(report, series, slot):
                              presented=len(r["host_present_ns"])) for r in rows])
 
 
-def audit(baseline, candidate):
+def audit(baseline, candidate, baseline_revision=BASE):
     base, trial = archive(baseline), archive(candidate)
-    require(base["revision"] == BASE and base["binary"] != trial["binary"], "invalid build pair")
+    require(baseline_revision in startup.BASE_MODES and base["revision"] == baseline_revision and
+            base["binary"] != trial["binary"], "invalid build pair")
     changes = startup.compare(base, trial)
     menus = [load(p) if p.exists() else None for p in (baseline / "menu.json", candidate / "menu.json")]
     for change in changes:
         slot = change["slot"]
         left, right = [menu(m, s, slot) for m, s in zip(menus, (base, trial))]
+        change.update(baseline_revision=baseline_revision, native_mode=base["context"]["generated"]["mode"])
         change.update(samples=len(base[slot]), baseline_menu=left, candidate_menu=right,
                       delta_presentation_fps=None)
         if all(item and item["presentation_fps"] for item in (left, right)):
@@ -138,8 +140,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--baseline-revision", choices=startup.BASE_MODES, default=BASE)
     args = parser.parse_args()
     try:
-        print(json.dumps(audit(args.baseline, args.candidate), allow_nan=False, indent=2))
+        print(json.dumps(audit(args.baseline, args.candidate, args.baseline_revision), allow_nan=False, indent=2))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError) as exc:
         parser.error(str(exc))

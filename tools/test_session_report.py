@@ -22,7 +22,7 @@ def fixture(folder, rev, binary):
     ctx = dict(indexed=indexed, boot="a"*64, cpu="cpu", compiler="compiler", os="os", settings=settings,
                inputs=["1"*64, "2"*64], headers=["3"*64, "4"*64], fex="5"*64, unicorn="6"*64,
                args=report.startup.OPTIONS)
-    ctx["generated"] = dict(recipe="a"*64, generator="b"*64, emitter="d"*64, registry="c"*64, programs=["1"*64, "2"*64])
+    ctx["generated"] = dict(mode="legacy", graph="8"*64, recipe="a"*64, generator="b"*64, emitter="d"*64, registry="c"*64, programs=["1"*64, "2"*64])
     series = dict(revision=rev, binary=binary, context=ctx, warmup=[], summary={})
     for slot in "ab":
         series[slot] = []
@@ -84,6 +84,7 @@ class ReportTest(unittest.TestCase):
         for folder, current in ((self.base, False), (self.trial, True)):
             (folder / "tools").mkdir()
             (folder / "tools/arm_native.py").write_text("fixture")
+            (folder / "tools/native_graph_emit.py").write_text("fixture")
             (folder / "tools/native_fp.py").write_text("fp::select_ss<" + ("{lhs}" if current else "old"))
             recipe = folder / "recipe"
             recipe.write_text("same generation inputs and options")
@@ -117,6 +118,87 @@ class ReportTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.audit()
             save(path, series)
+
+    def test_graph_generator_and_header_must_agree(self):
+        runner = report.startup
+        folder = self.base
+        tools = folder / "tools"
+        tools.mkdir()
+        (tools / "native_fp.py").write_text("fp::select_ss<{lhs}")
+        graph = tools / "native_graph_emit.py"
+        header = folder / "program.hpp"
+        (folder / "native_registry.hpp").write_text(f'#include "{header}"\n')
+        binary = folder / "ps5_live"
+        body = ("static constexpr uint8_t bytes_0[] = {1};\n"
+                "static constexpr Span spans[] = {\n  {1, bytes_0},\n};\n"
+                "static constexpr Entry entries[] = {\n  {1, b1},\n};\n")
+
+        def inspect(prefix):
+            header.write_text(prefix + body)
+            binary.touch()
+            return runner.generated(folder, folder, [str(header)], None)
+
+        for version in (1, 2):
+            marker = f"#define PS5_ARM_OWNER_GRAPHS {version}\n"
+            (tools / "arm_native.py").write_text(marker)
+            graph.write_text("control_{name}" if version == 1 else "ordinary(pc)")
+            prefix = marker + "#define PS5_ARM_DATA_OFFSETS 1\n"
+            with self.assertRaisesRegex(ValueError, "registry"):
+                inspect(prefix)
+            guard = "#if defined(PS5_ARM_OWNER_GRAPHS) && PS5_ARM_OWNER_GRAPHS != 2\n#endif\n"
+            (folder / "native_registry.hpp").write_text(
+                f'#include "{header}"\n' + (guard if version == 2 else "") +
+                "#ifdef PS5_ARM_OWNER_GRAPHS\n Program::Data::owner\n#endif\n")
+            result = inspect(prefix)
+            self.assertEqual(result["mode"], f"owner-v{version}")
+            self.assertEqual(result["graph"], runner.bench.digest(graph))
+            for bad in ("", marker, marker + prefix, prefix.replace(str(version), "3")):
+                with self.assertRaisesRegex(ValueError, "graph mode"):
+                    inspect(bad)
+        for bad in (prefix.replace("GRAPHS 2", "GRAPHS 1"), prefix + "control_graph1(m);\n"):
+            with self.assertRaisesRegex(ValueError, "graph"):
+                inspect(bad)
+        inspect(prefix)
+        future = binary.stat().st_mtime + 10
+        os.utime(graph, (future, future))
+        with self.assertRaisesRegex(ValueError, "regenerate"):
+            runner.generated(folder, folder, [str(header)], None)
+
+    def test_explicit_pins_and_incompatible_graphs(self):
+        pin = report.startup.OWNER_BASE
+        base = report.load(self.base / "results.json")
+        trial = report.load(self.trial / "results.json")
+        base["revision"] = pin
+        for folder, data in ((self.base, base), (self.trial, trial)):
+            data["context"]["generated"]["mode"] = "owner-v1"
+            save(folder / "results.json", data)
+        with self.assertRaisesRegex(ValueError, "build pair"):
+            self.audit()
+        self.assertEqual(report.audit(self.base, self.trial, pin)[0]["native_mode"], "owner-v1")
+        native = trial["context"]["generated"]
+        native["mode"] = "owner-v2"
+        save(self.trial / "results.json", trial)
+        with self.assertRaisesRegex(ValueError, "different native"):
+            report.audit(self.base, self.trial, pin)
+        native["mode"] = "owner-v1"
+        native["graph"] = "9"*64
+        with self.assertRaisesRegex(ValueError, "different conditions"):
+            report.startup.compare(base, trial)
+        del native["graph"]
+        with self.assertRaisesRegex(ValueError, "identity"):
+            report.startup.compare(base, trial)
+        base["context"]["generated"]["mode"] = "owner-v2"
+        with self.assertRaisesRegex(ValueError, "pinned revision"):
+            report.startup.compare(base, trial)
+
+    def test_frame_durations_are_not_presentations(self):
+        for key in ("guest_ms", "runtime_ms", "gpu_ms"):
+            data = json.loads(json.dumps(self.left))
+            row = data["a"]["samples"][0]
+            row[key] = row.pop("host_present_ns")
+            save(self.base / "menu.json", data)
+            with self.assertRaisesRegex(ValueError, "presentation"):
+                self.audit()
 
     def test_identical_wrong_menu_mode_or_tools(self):
         for key, value in (("options", ["--execute-scoped"]), ("indexed", {})):
