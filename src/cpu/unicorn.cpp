@@ -2980,13 +2980,19 @@ public:
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
+        const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
+        checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
 #ifdef PS5_ARM_NATIVE_HEADER
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
         enable_host_spans();
-#ifdef PS5_NATIVE_COMPILED_SERVICES
         const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
-        compiled_services = use_hosts && runtime && std::string_view(runtime) == "1";
+        const bool native_runtime = use_hosts && runtime && std::string_view(runtime) == "1";
+        const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
+        if (native_runtime && checked_gpu_pages && direct && std::string_view(direct) == "1")
+            pages.reserve_arena();
+#ifdef PS5_NATIVE_COMPILED_SERVICES
+        compiled_services = native_runtime;
 #endif
 #ifdef PS5_ARM_WORKER_SHADOW
         const auto* shadow = std::getenv("PS5_EXPERIMENT_ARM_WORKER_SHADOW");
@@ -2995,8 +3001,6 @@ public:
         const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
         worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
-        const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
-        checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
         time_fallback = native.detailed_timing();
         single_fallback = native.primary_execution() || native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
