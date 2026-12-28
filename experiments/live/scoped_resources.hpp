@@ -4,6 +4,8 @@
 #include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/buffer_view.hpp"
+#include "runtime/agc_submission.hpp"
 #include "scoped_extra_inputs.hpp"
 #include "scoped_copy_extent.hpp"
 #include "gpu/dcc_sample.hpp"
@@ -55,7 +57,13 @@ inline Address pointer(Words w) {
     return Address(w[0]) | (Address(w[1]) << 32);
 }
 
+struct IndexedTables {
+    Address descriptor;
+    std::set<std::pair<Address, size_t>> ranges;
+};
+
 class Snapshotter {
+    IndexedTables* live{};
     cpu::Engine& engine;
     const services::ScopedMap& mappings;
     gpu::SubmissionCapture& submission;
@@ -108,6 +116,7 @@ class Snapshotter {
             missing(base, n);
             return {};
         }
+        if (live) exclude_agc_descriptor(live->descriptor, base, n);
         auto first = data.upper_bound(base);
         if (first != data.begin()) {
             auto prev = std::prev(first);
@@ -135,7 +144,7 @@ class Snapshotter {
             return size && lo < a + size && a < hi;
         };
         for (const auto* buf : {&submission.commands, &submission.vertex, &submission.fragment}) {
-            if (lo >= buf->address && hi - buf->address <= buf->words.size() * 4)
+            if (!live && lo >= buf->address && hi - buf->address <= buf->words.size() * 4)
                 return {reinterpret_cast<const uint8_t*>(buf->words.data()) + (base - buf->address), n};
             if (aliases(buf->address, buf->words.size() * 4)) {
                 missing(base, n);
@@ -923,6 +932,7 @@ class Snapshotter {
                     if (bytes > table_budget) throw gpu::Error{"capture_table_limit", 0, base, bytes};
                     table_budget -= bytes;
                     table = fetch(base, bytes, Source::register_table);
+                    if (live && !table.empty()) live->ranges.emplace(base, bytes);
                 }
                 for (auto& state : paths) packet(p, state, table);
             }
@@ -932,8 +942,9 @@ class Snapshotter {
 
 public:
     Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
-                const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration)
-        : engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
+                const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration,
+                IndexedTables* tables = nullptr)
+        : live(tables), engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
 
     CapturedResources copy_dependencies() {
         copy_inputs = true;
@@ -979,6 +990,83 @@ public:
     }
 };
 }
+
+// A paused, command-only AGC submission owns one snapshot of each input.
+// PS5S remains a bounded diagnostic projection. Neither the projection nor
+// the complete inventory establishes executable state or write authority.
+class IndexedLiveInventory {
+    gpu::SubmissionCapture frame;
+    resource_detail::IndexedTables tables;
+    std::vector<gpu::Resource> overflow;
+    std::vector<gpu::Snapshot> views;
+
+    IndexedLiveInventory(cpu::Engine& engine, const services::ScopedMap& mappings,
+            const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
+            uint64_t descriptor, const services::ScopedVm& vm, bool independent,
+            size_t draw, size_t dispatch) : frame(root), tables{descriptor,{}} {
+        ScopedResourceState fresh;
+        resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&tables);
+        auto extra = independent ? scan.indexed_dependencies(0,0,&vm)
+                                 : scan.display_dependencies(vm,draw,dispatch);
+        if (!extra.missing.empty()) {
+            const auto& range = extra.missing.front();
+            throw gpu::Error{extra.first_failure,draw,range.address,range.bytes,"resource"};
+        }
+        overflow = std::move(extra.overflow);
+        gpu::validate_submission(frame);
+        // Snapshotter already charged every read and checked ownership
+        // before splitting its disjoint map. Never join adjacent allocations.
+        views.reserve(frame.resources.size() + overflow.size());
+        for (const auto* part : {&frame.resources, &overflow})
+            for (const auto& r : *part) views.push_back({r.address,r.bytes});
+    }
+public:
+    // Views point into both owners. Keep their lifetimes and identity fixed.
+    IndexedLiveInventory(const IndexedLiveInventory&) = delete;
+    IndexedLiveInventory& operator=(const IndexedLiveInventory&) = delete;
+
+    static IndexedLiveInventory capture(cpu::Engine& engine, const services::ScopedMap& mappings,
+            const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
+            uint64_t descriptor, const services::ScopedVm& vm, bool independent,
+            size_t draw = 0, size_t dispatch = 0) {
+        if (root.origin != gpu::Origin::live || root.queue_id != 1 || !root.commands.address ||
+            !root.resources.empty() || !root.vertex.words.empty() || !root.fragment.words.empty() ||
+            (independent && (draw || dispatch)))
+            throw gpu::Error{"invalid_indexed_inventory",0};
+        // Validate size and freshness before copying or following any pointers.
+        validate_agc_submission(engine,root,descriptor);
+        return IndexedLiveInventory(engine,mappings,shaders,root,descriptor,vm,independent,draw,dispatch);
+    }
+
+    const gpu::SubmissionCapture& diagnostic() const & { return frame; }
+    std::span<const gpu::Snapshot> memory() const & { return views; }
+
+    std::span<const uint8_t> table(uint64_t address, size_t pairs) const & {
+        if (!pairs || pairs > 0x3fff || !tables.ranges.contains({address,8*pairs}))
+            throw gpu::Error{"invalid_indexed_table",0,address,0,"resource"};
+        return gpu::resource_range(address,8*pairs,views);
+    }
+
+    const gpu::SubmissionCapture& diagnostic() const && = delete;
+    std::span<const gpu::Snapshot> memory() const && = delete;
+    std::span<const uint8_t> table(uint64_t, size_t) const && = delete;
+
+    // Recheck the same submission while paused, before consuming its inputs.
+    // This does not replace shader verification or journal commit checks.
+    void validate(cpu::Engine& engine) const {
+        validate_agc_submission(engine,frame,tables.descriptor);
+        std::array<uint8_t,4096> scratch;
+        for (const auto& [address,data] : views) {
+            for (size_t at = 0; at < data.size();) {
+                auto chunk = std::span(scratch).first(std::min(scratch.size(),data.size()-at));
+                if (engine.memory().read(address+at,chunk) != cpu::CopyResult::ok ||
+                    !std::ranges::equal(chunk,data.subspan(at,chunk.size())))
+                    throw gpu::Error{"stale_indexed_dependency",0,address,data.size(),"resource"};
+                at += chunk.size();
+            }
+        }
+    }
+};
 
 inline CapturedResources capture_resources(cpu::Engine& engine, const services::ScopedMap& mappings,
                                           gpu::SubmissionCapture& capture, const services::ScopedShader& shaders,
