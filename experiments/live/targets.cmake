@@ -119,6 +119,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tools/test_arm_startup.py")
     add_test(NAME runtime.arm_cold_report COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tools/test_arm_cold_report.py")
+    add_test(NAME runtime.arm_cold_gates COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tools/test_arm_cold_gates.py")
     add_test(NAME runtime.arm_preflight COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/arm_preflight.py" "$<TARGET_FILE:ps5_live>")
     add_test(NAME runtime.session_matrix COMMAND "${Python3_EXECUTABLE}" -B

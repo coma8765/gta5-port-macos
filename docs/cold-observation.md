@@ -32,3 +32,26 @@ FEX. Calls, retirements and reference fallbacks differ. Counts and clocks
 are diagnostic. Neither a partial sample nor a shared-host mean qualifies
 the production latency gates. The report checks post-run inventories.
 Archive the initial inventory separately to document the empty starting state.
+
+## Evaluate available gates (#1131)
+
+Save the aggregate C8 JSON privately. Optionally supply a separate C10
+warm log containing one ARM_RECIPE load and one ARM_RECIPE_SESSION row.
+
+    python3 -B tools/arm_cold_gates.py REPORT.json --warm-log WARM_STDERR
+
+Exit 1 reports failed or incomplete qualification. Exit 2 rejects invalid
+input. A pass applies only to the named diagnostic. For the #1099 replay
+the tool expects 1,940 returns, 15 capture files and 119 lag-one gameplay
+frames including the final drain. It reports checked call share separately
+from retired charges for first return, gameplay and the session. One frame
+at or above 1% misses the strict check. Throughput counts guest returns
+per wall second. CPU and adjusted host latency are per return.
+
+The native and checked compilation windows can independently show a
+threshold miss. Neither series establishes the full union of blocking
+work. Missing timing never substitutes for zero time. C10 recipe hits
+reuse optimizer hints and require fresh native code. They cannot meet
+machine-code reuse. A matched warm replay, release validation and mapping
+CPU denominators, initial input inventory, host-thread and wait checks,
+and switched-session evidence still require independent verification.

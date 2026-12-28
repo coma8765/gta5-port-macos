@@ -140,13 +140,15 @@ def compare(run, reference, build):
     require(candidate[0] == control[0], 'changed inputs')
     require(len(control[2]) == len(candidate[2]) == 1940, 'missing frames')
     mismatch = next((i for i, (a, b) in enumerate(zip(candidate[2], control[2]), 1) if a != b), None)
-    result.update(parity=candidate == control, first_frame_difference=mismatch,
+    result.update(parity=candidate == control, captures=len(candidate[3]), first_frame_difference=mismatch,
                   matching_guest=candidate[1] == control[1], matching_files=candidate[3] == control[3])
     try:
         timing = measure(lines, 1822, 1940, rows=True)
     except ValueError as error:
         return dict(result, timing_verified=False, timing_error=str(error))
-    result['timing_verified'] = True
+    result.update(timing_verified=True, frame_lag=timing['frame_lag'], gameplay_frames=timing['count'],
+                  returns_per_second=timing['count']*1e9/sum(r['return_wall_ns'] for r in timing['rows']),
+                  wait_host_ms=sum(r['wait_host_ns'] for r in timing['rows'])/1e6)
     for key, limit in [('cpu_upper_ns', 10_000_000), ('host_ns', 16_000_000)]:
         ns = [row[key] for row in timing['rows']]
         result[key.removesuffix("_ns")] = dict(stats(ns), median_ms=statistics.median(ns)/1e6,
