@@ -27,9 +27,9 @@ void invalid_extents(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     auto output = buffer(device, surface.size);
     auto short_buffer = buffer(device, surface.size - 16);
     auto reject = [&](const char* name, TiledSurface shape, size_t offset,
-                      id<MTLBuffer> fill, id<MTLBuffer> dst) {
+                      id<MTLBuffer> fill, id<MTLBuffer> dst, size_t out_offset = 0) {
         try {
-            (void)tiler.encode(device, [queue commandBuffer], shape, pixels, offset, fill, dst);
+            (void)tiler.encode(device, [queue commandBuffer], shape, pixels, offset, fill, dst, out_offset);
         } catch (const Error& e) {
             if (std::string_view(e.reason) == "realtime_swizzle_extent" &&
                 !tiler.pipeline && !tiler.coordinates) return;
@@ -44,6 +44,9 @@ void invalid_extents(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     reject("short linear span", surface, 272, padding, output);
     reject("short padding", surface, 256, short_buffer, output);
     reject("short output", surface, 256, padding, short_buffer);
+    reject("short output tail", surface, 256, padding, output, 16);
+    reject("overflowing output offset", surface, 256, padding, output, SIZE_MAX - 15);
+    reject("misaligned output", surface, 256, padding, buffer(device, surface.size + 16), 8);
     auto bad = surface;
     bad.size -= 16;
     reject("noncanonical size", bad, 256, short_buffer, short_buffer);
@@ -87,12 +90,13 @@ void optional_setup(RealtimeTiledReadback& tiler, id<MTLDevice> device, id<MTLCo
 }
 
 void compare(RealtimeTiledReadback& tiler, id<MTLDevice> device, id<MTLCommandQueue> queue,
-             Word width, Word height, size_t offset) {
+             Word width, Word height, size_t offset, size_t out_offset = 0) {
     const auto surface = rgba_tiles(base, width, height);
     const size_t active = size_t(surface.row_bytes()) * height;
     auto pixels = buffer(device, offset + active);
     auto padding = buffer(device, surface.size);
-    auto output = buffer(device, surface.size);
+    auto output = buffer(device, out_offset + surface.size + (out_offset ? 64 : 0));
+    std::memset(output.contents, 0xa5, output.length);
     auto* linear = static_cast<uint8_t*>(pixels.contents);
     std::memset(linear, 0x55, offset);
     for (size_t i = 0; i < active / 4; ++i) {
@@ -106,16 +110,20 @@ void compare(RealtimeTiledReadback& tiler, id<MTLDevice> device, id<MTLCommandQu
         expected[i] = uint8_t(i ^ (i >> 8) ^ (i >> 16) ^ (i >> 24));
     std::memcpy(padding.contents, expected.data(), expected.size());
     write_guest_surface(surface, {linear + offset, active}, expected);
-    auto* actual = static_cast<uint8_t*>(output.contents);
+    auto* begin = static_cast<uint8_t*>(output.contents);
+    auto* actual = begin + out_offset;
     std::transform(expected.begin(), expected.end(), actual, [](uint8_t x) { return uint8_t(~x); });
 
     auto commands = [queue commandBuffer];
-    if (!tiler.encode(device, commands, surface, pixels, offset, padding, output))
+    if (!tiler.encode(device, commands, surface, pixels, offset, padding, output, out_offset))
         throw std::runtime_error("swizzle unexpectedly unavailable");
     [commands commit];
     [commands waitUntilCompleted];
     if (commands.status != MTLCommandBufferStatusCompleted)
         throw std::runtime_error("swizzle command failed");
+    const auto guard = [](uint8_t byte) { return byte == 0xa5; };
+    if (!std::all_of(begin, actual, guard) || !std::all_of(actual + surface.size, begin + output.length, guard))
+        throw std::runtime_error("swizzle clobbered adjacent bytes");
     auto mismatch = std::mismatch(expected.begin(), expected.end(), actual);
     if (mismatch.first != expected.end()) {
         std::cerr << width << 'x' << height << " byte " << mismatch.first - expected.begin()
@@ -137,7 +145,8 @@ int main() {
             optional_setup(tiler, device, queue);
             compare(tiler, device, queue, 128, 128, 0);
             compare(tiler, device, queue, 256, 129, 256);
-            compare(tiler, device, queue, 3840, 2160, 512);
+            compare(tiler, device, queue, 256, 129, 256, 16);
+            compare(tiler, device, queue, 3840, 2160, 512, 65536);
             return 0;
         } catch (const Error& e) {
             std::cerr << e.reason << '\n';

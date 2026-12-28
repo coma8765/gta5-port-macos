@@ -8,6 +8,9 @@
 #include <map>
 #include <string>
 
+namespace ps5::cpu { struct GpuLease; }
+namespace ps5::live { class UmaTransaction; }
+
 namespace ps5::gpu {
 CompiledDraw read_compiled_draw(std::span<const uint8_t> capture, const char* const paths[4]);
 int replay_compiled_draw(const CompiledDraw&, const SubmissionCapture&, const char* const metal_paths[2],
@@ -96,6 +99,7 @@ struct OrderedReplayInput {
     bool display{};
     const FragmentObserver* observe_fragment{}; // borrowed during synchronous encoding
     HostTiming* host_timing{}; // borrowed for the same call
+    const cpu::GpuLease* direct_flip{}; // exclusive, fenced output candidate
 };
 
 struct OrderedReplayResource {
@@ -127,6 +131,7 @@ struct OrderedReplayCompletion {
     uint64_t prefix_encode_us{}, gpu_overlap_us{};
     bool split{};
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
+    std::shared_ptr<::ps5::live::UmaTransaction> direct_flip{};
 };
 
 // Only the compatibility launcher and historical offline captures need

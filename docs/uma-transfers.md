@@ -194,5 +194,18 @@ already used GPU tiling. The first input candidate is sampled linear storage,
 where all traced bytes matched the previous submission. Even unchanged data
 requires a lease or immutable snapshot. The historical replay above predates the watch and has no coverage of guest
 instruction reads after publication. It cannot justify deferred materialization.
-No direct writeback, input sharing, texture residency or narrower waits are
-enabled by this experiment.
+### Direct tiled flip
+
+`PS5_UMA_DIRECT=1` opts into conservative owner serialization for an eligible
+RGBA8 flip of at least 16 MiB. It requires complete tile columns, a canonical
+layout, an exact final draw writer, validated padding and an aligned, pinned
+Metal subrange. A declined pin, registration, pipeline or backup uses staging.
+The GPU always completes before the owner validates the version. A failed
+transaction restores the old slice. The owner invalidates metadata and
+publishes labels only after validation. All other outputs retain their copies.
+
+The `direct_tile` transfer path charges the full guest extent, zero CPU
+publication bytes and a separate GPU backup. Backup time includes submission
+and waiting. The backup and serialization may cost more than the saved copy.
+The local swizzle test checks subrange guards, padding and byte identity.
+Keep this disabled by default pending application measurements.

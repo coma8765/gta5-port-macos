@@ -50,14 +50,23 @@ kernel void swizzle(device const uint4* pixels [[buffer(0)]],
         return true;
     }
 
-    // False leaves the command buffer untouched. The caller can still swizzle
-    // the packed readback on CPU. Invalid inputs and encoding failures are fatal.
-    [[nodiscard]] bool encode(id<MTLDevice> device, id<MTLCommandBuffer> commands, TiledSurface surface,
-                              id<MTLBuffer> pixels, size_t offset, id<MTLBuffer> padding, id<MTLBuffer> output) {
+    static void check_inputs(TiledSurface surface, id<MTLBuffer> pixels, size_t offset,
+                             id<MTLBuffer> padding) {
         if (surface.pixel_bytes() != 4 || surface.width % 128 || offset % 16 ||
             surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
             offset > pixels.length || size_t(surface.row_bytes()) * surface.height > pixels.length - offset ||
-            padding.length != surface.size || (output && output.length != surface.size))
+            padding.length != surface.size)
+            throw Error{"realtime_swizzle_extent", 0};
+    }
+
+    // False leaves the command buffer untouched. The caller can still swizzle
+    // the packed readback on CPU. Invalid inputs and encoding failures are fatal.
+    [[nodiscard]] bool encode(id<MTLDevice> device, id<MTLCommandBuffer> commands, TiledSurface surface,
+                              id<MTLBuffer> pixels, size_t offset, id<MTLBuffer> padding, id<MTLBuffer> output,
+                              size_t output_offset = 0) {
+        check_inputs(surface, pixels, offset, padding);
+        if (output_offset % 16 || output_offset > output.length ||
+            (output && surface.size > output.length - output_offset))
             throw Error{"realtime_swizzle_extent", 0};
         if (!output || !prepare(device)) return false;
         auto encoder = [commands computeCommandEncoder];
@@ -66,7 +75,7 @@ kernel void swizzle(device const uint4* pixels [[buffer(0)]],
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:pixels offset:offset atIndex:0];
         [encoder setBuffer:padding offset:0 atIndex:1];
-        [encoder setBuffer:output offset:0 atIndex:2];
+        [encoder setBuffer:output offset:output_offset atIndex:2];
         [encoder setBuffer:coordinates offset:0 atIndex:3];
         [encoder setBytes:shape length:sizeof(shape) atIndex:4];
         [encoder dispatchThreads:MTLSizeMake(surface.size / 16, 1, 1)

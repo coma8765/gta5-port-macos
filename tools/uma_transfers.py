@@ -40,6 +40,7 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
     capture, metal = defaultdict(Counter), defaultdict(Counter)
     commands, frames, plans, times, pubs = set(), [], {}, {}, {}
     resources = defaultdict(dict)
+    backups = {}
     queues = set()
     outputs, mappings = {}, {}
     watched = set()
@@ -125,18 +126,22 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                     address, kind, path, extent, host, blit, tile, w, h, stride, fmt = row
                     address, extent, host, blit, tile, w, h, stride = unsigned(
                         address, extent, host, blit, tile, w, h, stride)
+                    gpu_tile = path in ('gpu_tile', 'direct_tile')
                     if kind == 'fill':
                         require(path in ('fill_copy', 'fill_lease') and fmt == '-1' and not (w or h or stride)
                                 and host == (extent if path == 'fill_copy' else 0), 'bad fill')
                     else:
                         require(kind in ('flip', 'target') and fmt in ('0', '1', '2') and w and h and
                                 stride == w * (8 if fmt == '2' else 4) and
-                                (path == 'cpu_tile' or (kind == 'flip' and path == 'gpu_tile')), 'bad draw')
+                                (path == 'cpu_tile' or (kind == 'flip' and gpu_tile)), 'bad draw')
                         full = (w // 128) * (h // (64 if fmt == '2' else 128)) * 65536
                         require(host == (blit + extent - full if path == 'cpu_tile' else 0), 'bad tile copy')
                     require(address not in resources[seq] and extent and blit == h * stride and
-                            tile == (extent if path == 'gpu_tile' else 0), 'bad Metal transfer')
+                            tile == (extent if gpu_tile else 0), 'bad Metal transfer')
                     resources[seq][address] = (kind + '/' + path, extent, host, blit, tile)
+                elif tag == 'uma_direct_time':
+                    require(seq not in backups, 'duplicate direct backup')
+                    backups[seq] = unsigned(*row)
                 elif tag == 'uma_metal_time':
                     require(seq not in times, 'duplicate Metal clock')
                     times[seq] = unsigned(*row)
@@ -168,13 +173,23 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
         previous = observed
         require(resources[seq] and sum(r[1] for r in resources[seq].values()) == size,
                 'publication bytes disagree')
+        direct = [r[1] for r in resources[seq].values() if r[0] == 'flip/direct_tile']
+        backup_ns, backup_bytes = backups.get(seq, (0, 0))
+        require(direct == ([backup_bytes] if seq in backups else []) and
+                backup_ns <= start - f['submit_ns'], 'inconsistent direct backup')
         due[ret].append(dict(sequence=seq, resource_bytes=size, label_bytes=labels,
+                             host_publication_bytes=size-backup_bytes, gpu_backup_bytes=backup_bytes,
+                             backup_ns=backup_ns,
                              checks_ns=checked-start, movement_ns=copied-checked, labels_ns=released-copied,
                              observe_ns=observed-retired, join_ns=join, observed_ns=observed,
                              worker_tile_ns=end-begin, worker_fill_ns=fill))
         if ret >= first:
             for address, (kind, extent, host, blit, tile) in resources[seq].items():
+                shared = kind == 'flip/direct_tile'
                 counts = dict(outputs=1, guest_bytes=extent, host_staging_bytes=host,
+                              host_publication_bytes=0 if shared else extent,
+                              gpu_backup_bytes=backup_bytes if shared else 0,
+                              backup_ns=backup_ns if shared else 0,
                               gpu_blit_bytes=blit, gpu_tile_bytes=tile)
                 key = seq, address
                 if watched:
@@ -201,18 +216,22 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                 elapsed <= c['publication_ns'] + c['wait_ns'],
                 'publication exceeds outer clock')
         if seq >= first:
+            # The worker backup can overlap owner work. Report it separately.
             rows.append(dict(frame=seq, events=events, **split, publication_ns=c['publication_ns'],
+                             backup_ns=sum(e['backup_ns'] for e in events),
                              capture_ns=c['capture_ns'], wait_host_ns=c['wait_host_ns'],
                              cpu_upper_ns=c['cpu_upper_ns'], host_ns=c['host_ns'],
                              return_wall_ns=c['return_wall_ns']))
 
     payload = sum(v['host_bytes'] for v in capture.values()) + sum(
-        v['guest_bytes'] + v['host_staging_bytes'] for v in metal.values())
+        v['host_publication_bytes'] + v['host_staging_bytes'] for v in metal.values())
     detail = dict(capture_allocations=allocation_rows(capture_groups),
                   output_allocations=allocation_rows(output_groups)) if allocations else {}
     return dict(first=first, last=last, diagnostic_only=True, capture=capture, metal=metal,
                 guest_watch=bool(watched), output_identities=bool(outputs), **detail,
                 tracked_host_payload_bytes=payload,
+                host_publication_bytes=sum(v['host_publication_bytes'] for v in metal.values()),
+                gpu_backup_bytes=sum(v['gpu_backup_bytes'] for v in metal.values()),
                 plans=Counter(plans.get(r['frame'], 'missing') for r in rows),
                 labels_bytes=sum(e['label_bytes'] for r in rows for e in r['events']),
                 metrics={k[:-3]: stats(r[k] for r in rows) for k in rows[0] if k.endswith('_ns')},

@@ -222,7 +222,8 @@ struct PublicationTrace {
 };
 
 void write_effects(cpu::Engine& engine, const auto& resources, std::span<const RealtimeLabel> labels,
-                   std::stop_token cancel, PublicationTrace* trace = nullptr) {
+                   std::stop_token cancel, PublicationTrace* trace = nullptr,
+                   const cpu::GpuLease* direct = nullptr) {
     // Deferred work may have waited on the renderer. Check the entire set
     // again on the engine owner before making the first guest write.
     for (const auto& resource : resources)
@@ -234,7 +235,10 @@ void write_effects(cpu::Engine& engine, const auto& resources, std::span<const R
     const auto write = [&](Address address, std::span<const uint8_t> bytes) {
         require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
     };
-    for (const auto& resource : resources) write(resource.address, resource.bytes);
+    for (const auto& resource : resources) {
+        if (direct && resource.address == direct->address) cpu::commit_gpu(engine, *direct);
+        else write(resource.address, resource.bytes);
+    }
     if (trace) trace->copied = PublicationTrace::now();
     // Release labels publish the completed resource writes to the guest.
     for (const auto& label : labels) {
@@ -679,12 +683,21 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     require(!after_suspend || (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
             "live_frame_initial_state_unverified");
     request->admitted.reset(new gpu::metal::AdmittedFrame(capture, frame));
-    const auto& submission = request->submission.emplace(RealtimeSubmission{
+    auto& submission = request->submission.emplace(RealtimeSubmission{
         capture, registered, frame, attachment, result.draw_inputs->sampled_backings, after_suspend,
         result, request->admitted.get(), request->snapshot});
 
     auto expected = frame_effects(submission);
     validate_destinations(expected, submission, engine);
+
+    const auto& surface = attachment.surface;
+    const auto* direct = std::getenv("PS5_UMA_DIRECT");
+    if (direct && std::string_view(direct) == "1" && surface.format == TiledPixelFormat::rgba8_unorm &&
+        surface.width % 128 == 0 && surface.size >= 16u * 1024 * 1024) {
+        submission.direct_flip = cpu::pin_gpu(engine, surface.address, surface.size, true);
+        // Conservative control: no guest execution during speculative stores.
+        if (submission.direct_flip) defer = false;
+    }
 
     auto ticket = reserve_frame(s.completions, frame);
     std::vector<cpu::GpuWriteRange> ranges;
@@ -709,18 +722,36 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
         } catch (const gpu::Error& e) {
             throw std::runtime_error(e.reason);
         }
+        // A failed check destroys the transaction on this owner thread,
+        // after the worker has joined and before guest execution can resume.
+        auto transaction = std::move(work.completion.direct_flip);
         const auto& submission = *work.submission;
         const auto& capture = submission.capture;
         const auto& frame = submission.frame;
         require(!cancel.stop_requested(), "cancelled");
         validate_completion(work.completion, submission, expected);
+        const auto* direct = transaction ? &::ps5::live::flip_lease(*transaction) : nullptr;
+        if (direct) {
+            const auto& pinned = submission.direct_flip;
+            const auto& surface = submission.attachment.surface;
+            require(pinned && direct->owner == pinned->owner && direct->generation == pinned->generation &&
+                    direct->address == surface.address && direct->size == surface.size &&
+                    direct->offset == pinned->offset && cpu::current_gpu(engine, *direct, true),
+                    "stale_direct_flip");
+            require(std::ranges::any_of(work.completion.resources, [&](const auto& r) {
+                return r.address == direct->address && r.last_draw && r.bytes.data() == direct->data() &&
+                       r.bytes.size() == direct->size;
+            }), "invalid_direct_flip");
+        }
         require(!cancel.stop_requested(), "cancelled");
 
         const bool trace = uma::tracing();
         PublicationTrace times;
         const auto writes_start = Clock::now();
         s.completions.publish(ticket, [&] {
-            write_effects(engine, work.completion.resources, work.completion.labels, cancel, trace ? &times : nullptr);
+            write_effects(engine, work.completion.resources, work.completion.labels, cancel,
+                          trace ? &times : nullptr, direct);
+            if (transaction) ::ps5::live::commit_flip(*transaction);
         });
         s.last_sequence = capture.sequence;
         s.queue = capture.queue_id;
