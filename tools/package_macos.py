@@ -16,6 +16,10 @@ def main(build):
     cli = Path("ps5-cli")
     gui = Path("ps5-gui")
     bundle(build, cli)
+    # SSH staging normally substitutes the destination at install time.
+    # ZIPs can move on every launch, so let CTest resolve it per process.
+    tests = cli / "CTestTestfile.cmake"
+    tests.write_text(tests.read_text().replace("${CMAKE_CURRENT_LIST_DIR}", "$ENV{PS5_CONTROL_ROOT}"))
     shutil.copy2(build / "scoped_validation_fixture", cli)
     subprocess.run(["codesign", "--verify", cli / "ps5_live"], check=True)
     archive(cli)

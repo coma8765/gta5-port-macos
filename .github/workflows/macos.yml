@@ -79,7 +79,7 @@ jobs:
           curl -fsSL --retry 3 https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4 \
             -o build/deps/unicorn-2.1.4.tar.gz
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DPS5_PACKAGED_UI=ON -DPS5_SSH_BENCH=ON -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
+            -DPS5_PACKAGED_UI=ON -DPS5_SSH_BENCH=OFF -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
@@ -87,19 +87,22 @@ jobs:
         run: |
           cmake --build build --parallel 4
           "$RUNNER_TEMP/ccache" --show-stats
-          mkdir -p build/tests/cpu
-          cp tests/cpu/serialized.py build/tests/cpu/
-      - name: Package CLI and GUI
-        run: |
-          python3 -B tools/package_macos.py build
           # Keep the executable bits, symlinks and generated CTest metadata.
-          tar -cf checks.tar --exclude=CMakeFiles --exclude='*.a' --exclude=.cpu-qualification \
-            build fixture-tools
+          tar -cf - --exclude=CMakeFiles --exclude=.cpu-qualification \
+            build fixture-tools | zstd -T3 -1 --long=26 -o checks.tar.zst
       - uses: actions/upload-artifact@v7
         with:
           name: checks
-          path: checks.tar
+          path: checks.tar.zst
+          compression-level: 0
           retention-days: 1
+      - name: Package CLI and GUI
+        run: |
+          # Relink the launcher for relocatable controls. Keep the normal
+          # build and its qualification cache for repeated CTest launches.
+          cmake -S . -B build -DPS5_SSH_BENCH=ON
+          cmake --build build --target ps5_live --parallel 4
+          python3 -B tools/package_macos.py build
       - uses: actions/upload-artifact@v7
         with:
           archive: false
@@ -123,7 +126,7 @@ jobs:
           name: checks
       - name: Restore signed executables and test fixtures
         run: |
-          tar -xf checks.tar
+          zstd -dc checks.tar.zst | tar -xf -
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
       - name: Test benchmark analysis with synthetic inputs
         run: |
@@ -166,4 +169,7 @@ jobs:
           cli="$RUNNER_TEMP/ps5-cli"
           "$cli/scoped_validation_fixture" "$RUNNER_TEMP/graphics" 1 graphics
           echo '### Synthetic FEX startup (no game data)' >> "$GITHUB_STEP_SUMMARY"
-          python3 -B tools/first_submission.py "$cli/ps5_live" "$RUNNER_TEMP/graphics" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B tools/first_submission.py "$cli/ps5_live" "$RUNNER_TEMP/graphics" | tee -a "$GITHUB_STEP_SUMMARY" || {
+            tail -100 "$cli/Testing/Temporary/LastTest.log"
+            exit 1
+          }
