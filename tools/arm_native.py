@@ -638,6 +638,9 @@ def main():
         words = native_region.trace_words(args.graph_trace)
         graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
+        if args.arm_runtime:
+            import graph_offsets
+            print('ARM_GRAPH_OBJECTS', json.dumps(graph_offsets.object_inventory(graphs, blocks, fuse)))
         if args.graph_prefix_study is not None:
             import graph_prefix
             paths = graph_prefix.select(graphs, words, args.graph_prefix_study)
