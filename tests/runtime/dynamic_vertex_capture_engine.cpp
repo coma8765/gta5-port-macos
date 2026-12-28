@@ -7,6 +7,10 @@
 #include "runtime/session.hpp"
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
 #include "runtime/smem_contract.hpp"
+#include "runtime/smem_overlap.hpp"
+#include <chrono>
+#include <semaphore>
+#include <thread>
 #endif
 #include "gpu/primitive_views.hpp"
 #include "../gpu/alpha_fixture.hpp"
@@ -1262,6 +1266,107 @@ void test_cached_collector_uses_current_draw_words() {
 #endif
 
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
+void test_draw_planner_revalidates_submission() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    static std::binary_semaphore entered{0}, resume{0};
+    auto delayed = [](const smem::DirectInput& input) {
+        entered.release();
+        if (!resume.try_acquire_for(2s)) throw gpu::Error{"worker_timeout", 0};
+        return smem::plan_direct(input);
+    };
+    enum class Case { hit, rebound, shader, denied, alias, late, pending_shader };
+    for (auto test : {Case::hit, Case::rebound, Case::shader, Case::denied, Case::alias, Case::late,
+                      Case::pending_shader}) {
+        Fixture f(true, true, 0x6010, true);
+        const auto a = f.base + 0x10100, b = f.input_base + 4 * page;
+        auto& words = f.capture.commands.words;
+        const std::array<gpu::Word, 4> binding{0xc0027600, 0x20, gpu::Word(a), gpu::Word(a >> 32)};
+        const auto packet = std::ranges::search(words, binding);
+        require(!packet.empty(), "missing descriptor pointer");
+        auto bind = [&](uint64_t address) {
+            const auto low = packet.begin() + 2;
+            *low = gpu::Word(address);
+            low[1] = gpu::Word(address >> 32);
+            put(f.engine, f.base + (low - words.begin()) * sizeof(gpu::Word), address);
+        };
+        if (test == Case::denied) bind(b);
+        if (test == Case::alias) bind(f.target);
+
+        // The previous frame writes the new descriptor. Only the owner may
+        // retire it, even if a speculative read for that address is ready.
+        const bool shader_change = test == Case::shader || test == Case::pending_shader;
+        const auto current = test == Case::rebound ? b : shader_change ? a + 16 : a;
+        auto change_shader = [&] { put(f.engine, pixel_code + 4, (125u << 25) | 16u); };
+        const std::array<gpu::Word, 4> fresh{9, 8, 7, 6};
+        unsigned published{};
+        const auto owner = std::this_thread::get_id();
+        std::vector<cpu::GpuWriteRange> writes{{current, sizeof(fresh)}};
+        if (test == Case::pending_shader) writes.push_back({pixel_code + 4, 4});
+        require(f.engine.defer_gpu_writes(writes, [&] {
+            require(std::this_thread::get_id() == owner, "worker published guest bytes");
+            ++published;
+            if (test == Case::pending_shader) change_shader();
+            put(f.engine, current, fresh);
+        }), "could not defer descriptor write");
+        const bool gate = test == Case::rebound || test == Case::late;
+        smem::DrawPlanner planner(gate ? +delayed : smem::plan_direct);
+        planner.commit(f.engine, f.shaders, f.state);
+        if (gate) require(entered.try_acquire_for(2s), "planner did not start");
+        if (test == Case::rebound) {
+            bind(b); // The worker still owns A's register values.
+            resume.release();
+        }
+        if (test == Case::shader) change_shader();
+        if (test == Case::pending_shader) {
+            require(planner.stats().dropped == 1 && !published, "speculative shader read crossed a fence");
+        } else if (test != Case::late) {
+            const auto deadline = Clock::now() + 2s;
+            while (!planner.ready() && Clock::now() < deadline) std::this_thread::yield();
+            require(planner.ready(), "planner did not finish");
+        }
+        planner.submit();
+        if (test == Case::late) resume.release();
+        require(!published, "planning retired previous frame");
+        f.engine.finish_gpu_writes();
+        if (test == Case::denied) f.engine.protect_gpu_only(b, page);
+        DynamicVertexAuthority authority{};
+        require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+                "missing planner authority");
+        const auto prefix = f.capture.resources.size();
+        auto collect = [&](smem::DrawPlanner* candidate) {
+            return smem::collect(f.engine, f.direct, f.capture, f.state, authority, prefix, candidate);
+        };
+        if (test == Case::denied || test == Case::alias) {
+            const auto original = f.capture;
+            for (auto* candidate : std::array<smem::DrawPlanner*, 2>{nullptr, &planner}) {
+                try {
+                    (void)collect(candidate);
+                    throw std::runtime_error("planner bypassed scalar read checks");
+                } catch (const gpu::Error& e) {
+                    const bool denied = test == Case::denied;
+                    require(std::string_view(e.reason) == (denied ? "smem_range_unreadable" : "smem_protected_overlap") &&
+                            e.address == (denied ? b : f.target) && e.bytes == sizeof(fresh) && f.capture == original,
+                            "planner changed error or published partial capture");
+                }
+            }
+        } else {
+            const auto checked = collect(nullptr);
+            const auto actual = collect(&planner);
+            require(checked.range_count == 1 && actual.range_count == 1 && checked.capture == actual.capture &&
+                    actual.capture.resources.size() == prefix + 1 && actual.capture.resources.back().address == current &&
+                    std::ranges::equal(actual.capture.resources.back().bytes, std::bit_cast<std::array<uint8_t, 16>>(fresh)),
+                    "planner changed current descriptor bytes or duplicated reads");
+        }
+        f.engine.finish_gpu_writes();
+        require(published == 1, "descriptor write did not retire exactly once");
+        require(planner.stats().consumed == (test == Case::hit), "unexpected planned read consumption");
+        if (test == Case::rebound || test == Case::shader)
+            require(planner.stats().rejected == 1, "stale plan was not rejected");
+        if (test == Case::late) require(planner.stats().late == 1, "late plan was not discarded");
+    }
+}
+
 void test_source_collector_revalidates_each_submission() {
     Fixture f(true, true, 0x6010, true);
     DynamicFrameCache cache;
@@ -1466,6 +1571,7 @@ int main() {
         test_cached_collector_uses_current_draw_words();
 #endif
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
+        test_draw_planner_revalidates_submission();
         test_source_collector_revalidates_each_submission();
         test_source_collector_rejects_stale_authority();
         test_source_collector_dependent_buffer();
