@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arm_outer_clock as outer
-from arm_host_time import require, stats
+from arm_host_time import numbers, require, stats
 
 
 def unsigned(*values):
@@ -41,6 +41,7 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
     commands, frames, plans, times, pubs = set(), [], {}, {}, {}
     resources = defaultdict(dict)
     backups = {}
+    leases, bindings, sampled = {}, {}, defaultdict(list)
     # The renderer can still consume a retained snapshot after CPU materialization.
     # Only a subsequent overlapping publication supersedes that version.
     resident, materialized, reuse = {}, {}, defaultdict(dict)
@@ -89,6 +90,8 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                 seq, gen, base, offset, size, same = unsigned(seq, gen, base, offset, size, same)
                 require(1 <= seq <= last and size and same <= 1 and (gen or not same), 'bad capture')
                 mapping(gen, base, offset, size)
+                if kind == 'sampled_linear':
+                    sampled[seq].append((base + offset, size))
                 if kind == 'commands':
                     require(seq not in commands, 'duplicate capture')
                     commands.add(seq)
@@ -98,6 +101,24 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                     capture[kind].update(counts)
                     if allocations:
                         capture_groups[kind, gen, base, offset, size].update(counts)
+            elif tag == 'UMA_LEASE':
+                seq, kind, gen, base, offset, size = fields
+                seq, gen, base, offset, size = unsigned(seq, gen, base, offset, size)
+                # FEX epochs can cover many allocations. They are independent
+                # of DirectMemory generations used by UMA_CAPTURE.
+                address = base + offset
+                require(1 <= seq <= last and kind == 'sampled_linear' and 0 < gen < 1 << 64
+                        and base and address + size <= 1 << 64 and 0 < size <= 32 << 20
+                        and (seq, address) not in leases, 'invalid or duplicate input lease')
+                leases[seq, address] = kind, gen, base, offset, size
+                sampled[seq].append((address, size))
+            elif tag == 'uma_input':
+                seq, address, size, mode = fields
+                seq, address, size = unsigned(seq, address, size)
+                key = seq, address
+                require(key in leases and key not in bindings and leases[key][-1] == size
+                        and mode in ('direct', 'upload'), 'invalid input binding')
+                bindings[key] = mode
             elif tag == 'uma_output':
                 seq, address, gen, base, size = unsigned(*fields)
                 require(1 <= seq <= last and (seq, address) not in outputs and address >= base,
@@ -206,6 +227,27 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
         require(len(outputs) == sum(map(len, resources.values())) and all(
             address in resources[seq] and resources[seq][address][1] == size
             for (seq, address), (_, _, size) in outputs.items()), 'output identity mismatch')
+    require(len(leases) == len(bindings), 'missing input binding')
+    input_counts, input_groups = Counter(), defaultdict(Counter)
+    input_versions = set()
+    for (seq, address), allocation in leases.items():
+        _, gen, base, _, size = allocation
+        spans = sampled[seq]
+        require(len(spans) <= 8 and sum(n for _, n in spans) <= 32 << 20 and
+                sum(a < address + size and address < a + n for a, n in spans) == 1 and
+                all(a >= address + size or address >= a + r[1] for a, r in resources[seq].items()),
+                'invalid or overlapping sampled inputs')
+        if seq >= first:
+            # Count both stages by the input submission. A direct binding
+            # alone does not prove the control would miss its texture cache.
+            direct = bindings[seq, address] == 'direct'
+            counts = dict(leases=1, capture_bytes_avoided=size, direct_bindings=int(direct),
+                          direct_bytes=size if direct else 0, fallback_uploads=int(not direct),
+                          host_upload_bytes=0 if direct else size)
+            input_counts.update(counts)
+            input_versions.add((gen, base))
+            if allocations:
+                input_groups[allocation].update(counts)
     due = defaultdict(list)
     previous = 0
     for seq, f in enumerate(frames, 1):
@@ -282,6 +324,11 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
                              cpu_upper_ns=c['cpu_upper_ns'], host_ns=c['host_ns'],
                              return_wall_ns=c['return_wall_ns']))
 
+    if any('sampled_backings_us' in f for f in frames):
+        for r in rows:
+            us, = numbers(frames[r['frame'] - 1], 'sampled_backings_us')
+            r['sampled_backings_ns'] = us * 1000
+
     held_counts = metal.get('target/resident', Counter())
     if held_counts or any(pubs[s][0] >= first for s in reuse):
         stalls = [ns for (seq, _), ns in materialized.items() if pubs[seq][0] >= first]
@@ -291,7 +338,12 @@ def measure(lines, first=1822, last=1940, *, allocations=False):
             gpu_reuse_bytes=sum(e.get('gpu_reuse_bytes', 0) for r in rows for e in r['events'])))
     else:
         detail = {}
-    payload = held_counts['host_materialization_bytes'] + sum(v['host_bytes'] for v in capture.values()) + sum(
+    if input_counts:
+        detail['input_leases'] = dict(input_counts, allocation_versions=len(input_versions))
+        if allocations:
+            detail['input_allocations'] = allocation_rows(input_groups)
+    payload = input_counts['host_upload_bytes'] + held_counts['host_materialization_bytes']
+    payload += sum(v['host_bytes'] for v in capture.values()) + sum(
         v['host_publication_bytes'] + v['host_staging_bytes'] for v in metal.values())
     if allocations:
         detail.update(capture_allocations=allocation_rows(capture_groups),

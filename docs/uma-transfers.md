@@ -234,3 +234,19 @@ in-flight consumer, its source and a temporary readback buffer. Materialization
 time is diagnostic and can overlap an existing owner interval. Synthetic
 chains cover RGBA8, RG16F and RGBA16F. The default remains staged pending
 application measurements of GPU reuse and first-read stalls.
+
+### Shared linear inputs
+
+The primary window captured 1,025,661,952 unchanged sampled bytes. Set
+`PS5_UMA_INPUTS=1` for realtime submissions to borrow validated linear
+RGBA8 inputs. The owner checks the generation and excludes mutation through
+completion. Missing or split mappings use the owned snapshot. A misaligned
+pitch, unsupported device or failed view uses an upload from the pinned span.
+No shared view enters the mutable texture cache.
+
+With tracing, compare `input_leases.capture_bytes_avoided` against
+`direct_bytes` and `host_upload_bytes`. An upload still costs a transfer.
+A direct binding may replace a control cache hit. Compare sampled backing
+time and waits separately. The synthetic Metal draw checks nearest and
+linear sampling over two updates with one registration. The conservative
+owner can lose overlap, so this remains off by default.
