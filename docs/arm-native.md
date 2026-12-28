@@ -618,7 +618,10 @@ An explicit opt-out of primary defaults also disables the experiment.
 The owner copies the new packet prefix after each validated automatic
 draw. It tracks the pixel shader registers, checks the registration and
 copies the program. Any fenced read skips speculation. The worker has
-eight queue slots and sees only owned data. A full queue drops the job.
+eight queue slots and sees only owned data. The owner releases the first
+job immediately and later jobs in groups of four to reduce worker wakeups.
+A full queue or an incomplete group at submission falls back to ordinary
+planning and counts toward `dropped`.
 At the submit trap the owner stops accepting results, then drains required
 writes and reduces the current commands. It checks packet order, generation,
 registration, code and SGPRs before charging the original planner budgets.

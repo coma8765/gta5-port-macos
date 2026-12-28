@@ -162,13 +162,16 @@ void speculative_ranges(bool measure) {
     services::Shader shaders;
     shaders.create(engine.memory(), scratch+64, header, code,
                    [&](auto addr, auto bytes) { return engine.gpu_readable(addr, bytes); });
-    f.state.reset();
-    f.put(base, std::array<uint32_t,6>{0xc004105c, 1, 0, 1, 0, 0});
-    f.put(dcb+16, base+24);
-    f.state.activate_capture(engine, dcb);
-    f.put(table, std::array<uint32_t,10>{8, code>>8, 9, 0, 11, 4, 12, uint32_t(input), 13, uint32_t(input>>32)});
-    f.state.indirect(engine, {.rdi=dcb, .rsi=top-128, .rdx=8}, indirect::cx);
-    f.state.indirect(engine, {.rdi=dcb, .rsi=table, .rdx=5}, indirect::sh);
+    auto begin = [&] {
+        f.state.reset();
+        f.put(base, std::array<uint32_t,6>{0xc004105c, 1, 0, 1, 0, 0});
+        f.put(dcb+16, base+24);
+        f.state.activate_capture(engine, dcb);
+        f.put(table, std::array<uint32_t,10>{8, code>>8, 9, 0, 11, 4, 12, uint32_t(input), 13, uint32_t(input>>32)});
+        f.state.indirect(engine, {.rdi=dcb, .rsi=top-128, .rdx=8}, indirect::cx);
+        f.state.indirect(engine, {.rdi=dcb, .rsi=table, .rdx=5}, indirect::sh);
+    };
+    begin();
     auto draw = [&] {
         auto packet = f.state.draw(engine, {.rdi=dcb, .rsi=6, .rdx=0x40000000});
         f.state.commit_draw(engine, dcb, packet, 6);
@@ -183,12 +186,15 @@ void speculative_ranges(bool measure) {
         return smem::collect(engine, f.direct, c, f.state, f.authority, c.resources.size(), planner);
     };
     smem::DrawPlanner planner;
-    auto prepare = [&] {
-        planner.reset();
-        planner.commit(engine, shaders, f.state);
+    auto wait_ready = [&] {
         const auto deadline = std::chrono::steady_clock::now() + 2s;
         while (!planner.ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
         check(planner.ready(), "direct plan unavailable");
+    };
+    auto prepare = [&] {
+        planner.reset();
+        planner.commit(engine, shaders, f.state);
+        wait_ready();
         planner.submit();
     };
     // The fixture waits for a ready result outside the timed owner calls.
@@ -229,6 +235,29 @@ void speculative_ranges(bool measure) {
         }
     }
     f.put(table + 7*4, uint32_t(input));
+    // Reuse a wrapped ring with a partial batch on both reset and submit.
+    for (bool cancel : {true, false, false}) {
+        planner.reset();
+        begin();
+        for (unsigned i = 0; i < 5; ++i) {
+            draw();
+            planner.commit(engine, shaders, f.state);
+        }
+        wait_ready();
+        draw();
+        planner.commit(engine, shaders, f.state);
+        if (cancel) {
+            planner.reset();
+            check(planner.stats().canceled == 6, "partial batch survived reset");
+        } else {
+            planner.submit();
+            check(collect(&planner).capture == collect(nullptr).capture &&
+                  planner.stats().consumed == 5 && planner.stats().dropped == 1 &&
+                  !planner.stats().late, "partial batch changed ordered fallback");
+        }
+    }
+    begin();
+    draw();
     static std::binary_semaphore entered(0), release(0);
     smem::DrawPlanner blocked([](const smem::DirectInput& job) {
         entered.release();
@@ -237,6 +266,17 @@ void speculative_ranges(bool measure) {
     });
     blocked.commit(engine, shaders, f.state);
     check(entered.try_acquire_for(2s), "worker never started");
+    draw();
+    blocked.commit(engine, shaders, f.state);
+    blocked.submit();
+    check(blocked.stats().late == 1 && blocked.stats().dropped == 1 &&
+          collect(&blocked).capture == collect(nullptr).capture, "late job with staged suffix");
+    blocked.reset();
+    begin();
+    draw();
+    blocked.commit(engine, shaders, f.state);
+    release.release();
+    check(entered.try_acquire_for(2s), "rolled-back slot was not reusable");
     const size_t drops = measure ? 64 : 1;
     uint64_t start{};
     for (size_t i = 0; i < smem::DrawPlanner::capacity + drops; ++i) {

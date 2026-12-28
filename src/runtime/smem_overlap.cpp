@@ -33,7 +33,7 @@ struct DrawPlanner::State {
     bool invalid{}, active{};
 
     std::array<std::shared_ptr<Job>, capacity> slots;
-    std::size_t tail{};
+    std::size_t tail{}, staged{};
     std::atomic<std::size_t> head{};
     std::counting_semaphore<capacity + 1> pending{0};
     std::atomic<bool> stop{};
@@ -63,6 +63,16 @@ struct DrawPlanner::State {
         worker.join();
     }
 
+    // The worker has no permits for this suffix. Roll it back without
+    // touching the published prefix, even if earlier jobs finish late.
+    void discard_staged() {
+        while (staged) {
+            slots[--tail % capacity].reset();
+            jobs.pop_back();
+            --staged;
+        }
+    }
+
     bool enqueue(cpu::Engine& engine, const services::Shader& shaders, const DynamicAgcState& agc) {
         if (invalid || cutoff || jobs.size() == gpu::max_generic_audit_draws) return false;
         if (!prefix.append(engine, agc)) {
@@ -80,7 +90,11 @@ struct DrawPlanner::State {
         jobs.push_back(job);
         if (diagnostic) job->queued = DrawTimeline::now();
         slots[tail++ % capacity] = std::move(job);
-        pending.release();
+        ++staged;
+        if (jobs.size() == 1 || staged == capacity / 2) {
+            pending.release(staged);
+            staged = 0;
+        }
         return true;
     }
 };
@@ -115,6 +129,8 @@ void DrawPlanner::submit(uint64_t cutoff) {
     auto& s = *state;
     if (s.cutoff) { s.invalid = true; return; }
     s.cutoff = cutoff;
+    s.stats.dropped += s.staged;
+    s.discard_staged();
     s.stats.rejected = s.jobs.size();
     if (s.diagnostic && !s.jobs.empty() && s.jobs.front()->queued < cutoff)
         s.stats.eligible_ns = cutoff - s.jobs.front()->queued;
@@ -141,6 +157,7 @@ void DrawPlanner::reset() {
         if (s.diagnostic) std::fprintf(stderr, "DRAW_CANCEL canceled=%zu dropped=%zu\n",
                                        s.stats.canceled, s.stats.dropped);
     }
+    s.discard_staged();
     s.jobs.clear();
     s.prefix = {};
     s.next = s.cutoff = 0;
