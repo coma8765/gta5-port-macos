@@ -15,34 +15,73 @@ struct ScopedIndexedWork {
     std::vector<gpu::Snapshot> memory;
     size_t next{}, budget = 8u << 20;
 
+    // Like the journal, borrow only the same paused inventory. Scalar
+    // instructions use exact operand-sized inputs, even in a merged view.
+    const gpu::SubmissionCapture* frame{};
+    std::optional<gpu::SubmissionCapture> scalar_inputs;
+
     void stage(cpu::Engine& engine, const services::ScopedMap& mappings,
                const gpu::SubmissionCapture& capture, ScopedWriteSet& journal, size_t offset) {
+        if (frame && frame != &capture) throw std::runtime_error("mismatched_indexed_inventory");
         if (next >= launches.size() || launches[next].state.offset != offset)
             throw std::runtime_error("incomplete_indexed_work");
         const auto& launch = launches[next];
         if (launch.copy) stage_image_copy(engine, mappings, journal, *launch.copy, memory, budget);
-        else stage_scoped_compute(capture, launch.state, journal);
+        else stage_scoped_compute(scalar_inputs ? *scalar_inputs : capture, launch.state, journal);
         ++next;
     }
 };
 
-inline ScopedIndexedWork capture_indexed_work(const gpu::SubmissionCapture& capture,
-        std::span<const size_t> offsets, auto&& verify) {
+namespace scoped_detail {
+inline ScopedIndexedWork prepare_indexed_work(const gpu::SubmissionCapture& capture,
+        const IndexedLiveInventory* inventory, std::span<const size_t> offsets, auto&& verify) {
     std::vector<services::Shader::ProgramPair> programs;
-    auto states = capture_indexed_compute(capture, offsets, [&](auto pair) {
+    auto remember = [&](auto pair) {
         programs.push_back(pair);
         return std::array<uint32_t,scoped_extra_words>{};
-    });
+    };
+    auto states = inventory ? capture_indexed_compute(*inventory,offsets,remember)
+                            : capture_indexed_compute(capture,offsets,remember);
     ScopedIndexedWork work;
+    using Source = IndexedOperand::Source;
+    auto operand = [&](uint64_t address, size_t bytes, Source source) {
+        if (!inventory->operands().contains({address,bytes,source}))
+            throw gpu::Error{"missing_indexed_compute_operand",0,address,bytes,"resource"};
+        return gpu::resource_range(address,bytes,inventory->memory());
+    };
+    if (inventory) work.frame = &capture;
+    gpu::SubmissionCapture kernel;
     size_t copies = 0;
     for (size_t i = 0; i < states.size(); ++i) {
         auto& state = states[i];
         const auto& pair = programs[i];
         if (state.resource2 == copy_resource2) {
             if (++copies > 32) throw std::runtime_error("scoped_copy_work_limit");
-            if (copies == 1)
-                for (const auto& r : capture.resources) work.memory.push_back({r.address,r.bytes});
-            work.launches.push_back({state,bind_scoped_copy(capture, state, pair, verify)});
+            if (!inventory) {
+                if (copies == 1)
+                    for (const auto& r : capture.resources) work.memory.push_back({r.address,r.bytes});
+                work.launches.push_back({state,bind_scoped_copy(capture,state,pair,verify)});
+                continue;
+            }
+            const auto program = verify(pair);
+            if (!program) throw std::runtime_error("unverified_scoped_copy_shader");
+            operand(program->record.header,program->sizes.header,Source::shader_header);
+            const auto code = operand(program->record.code,program->sizes.code,Source::shader_code);
+            // The shared copy verifier expects one complete registered
+            // allocation. Do not treat diagnostic overflow as a short prefix.
+            if (copies == 1) {
+                const auto views = inventory->memory();
+                work.memory.assign(views.begin(),views.end());
+                kernel.commands = capture.commands;
+                kernel.resources.resize(1);
+            }
+            auto& allocation = kernel.resources.front();
+            allocation.address = program->record.code;
+            allocation.bytes.assign(code.begin(),code.end());
+            const auto copy = bind_scoped_copy(kernel,state,pair,[&](auto) { return program; });
+            operand(copy.constants,48,Source::mapping);
+            operand(copy.destination,32,Source::mapping);
+            work.launches.push_back({state,copy});
             continue;
         }
         const auto program = verify(pair);
@@ -50,7 +89,9 @@ inline ScopedIndexedWork capture_indexed_work(const gpu::SubmissionCapture& capt
             throw std::runtime_error("unverified_indexed_compute");
         const auto entry = (uint64_t(pair[3] & 255) << 40) | (uint64_t(pair[1]) << 8);
         const auto offset = entry - program->record.code;
-        const auto bytes = scoped_input(capture, program->record.code, program->sizes.code);
+        if (inventory) operand(program->record.header,program->sizes.header,Source::shader_header);
+        const auto bytes = inventory ? operand(program->record.code,program->sizes.code,Source::shader_code)
+                                     : scoped_input(capture,program->record.code,program->sizes.code);
         if (offset > bytes.size() || bytes.size() - offset < 15 * sizeof(uint32_t))
             throw std::runtime_error("invalid_indexed_compute_entry");
         std::array<uint32_t, scoped_extra_words> prefix{};
@@ -59,9 +100,32 @@ inline ScopedIndexedWork capture_indexed_work(const gpu::SubmissionCapture& capt
         if (kind != ScopedExtraKernel::buffer_x && kind != ScopedExtraKernel::buffer_xyzw &&
             !decode_scoped_image_store(prefix))
             throw std::runtime_error("unsupported_indexed_compute");
+        if (inventory) {
+            const auto range = decode_scoped_image_store(prefix) ? scoped_image_store_input(prefix,state.user)
+                                                                  : scoped_extra_input(prefix,state.user);
+            if (!range) throw std::runtime_error("unsupported_indexed_compute");
+            const auto data = operand(range->address,range->bytes,Source::mapping);
+            if (!work.scalar_inputs) work.scalar_inputs.emplace().commands = capture.commands;
+            work.scalar_inputs->resources.push_back({range->address,{data.begin(),data.end()}});
+        }
         state.code = prefix;
         work.launches.push_back({state,{}});
     }
     return work;
 }
+}
+
+inline ScopedIndexedWork capture_indexed_work(const gpu::SubmissionCapture& capture,
+        std::span<const size_t> offsets, auto&& verify) {
+    return scoped_detail::prepare_indexed_work(capture,nullptr,offsets,verify);
+}
+
+// Keep the inventory alive through the last stage and journal commit.
+// Pass inventory.diagnostic() to stage, and construct the journal from inventory.
+inline ScopedIndexedWork capture_indexed_work(const IndexedLiveInventory& inventory,
+        std::span<const size_t> offsets, auto&& verify) {
+    return scoped_detail::prepare_indexed_work(inventory.diagnostic(),&inventory,offsets,verify);
+}
+inline ScopedIndexedWork capture_indexed_work(const IndexedLiveInventory&&,
+        std::span<const size_t>, auto&&) = delete;
 }

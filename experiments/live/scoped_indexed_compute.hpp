@@ -2,23 +2,22 @@
 
 #include "gpu/buffer_view.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_resources.hpp"
 
 namespace ps5::runtime::live_profile {
+namespace scoped_detail {
 // Called after plan_scoped_indexed has proved the dispatch boundaries,
 // synchronization and absence of conditional control flow before the draws.
 // The caller authenticates each final program pair against live registration.
-inline std::vector<ScopedDispatchState> capture_indexed_compute(
+inline std::vector<ScopedDispatchState> fold_indexed_compute(
         const gpu::SubmissionCapture& capture, std::span<const size_t> offsets,
-        auto&& verified_prefix, bool compute_tables_only = false) {
+        auto&& verified_prefix, bool compute_tables_only, auto&& table_at) {
     using Word = uint32_t;
     using Pair = services::Shader::ProgramPair;
     auto require = [](bool valid) {
         if (!valid) throw std::runtime_error("invalid_indexed_compute_state");
     };
-    gpu::validate_submission(capture);
     require(offsets.size() <= gpu::max_submission_resources);
-    std::vector<gpu::Snapshot> memory;
-    for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     std::vector<ScopedDispatchState> states;
     ScopedDispatchState state{};
     std::optional<Pair> program;
@@ -74,7 +73,7 @@ inline std::vector<ScopedDispatchState> capture_indexed_compute(
                 require(base && !(base % 4) && p[3] == 0x80000000 &&
                         p[4] && p[4] <= 0x3fff && p[4] <= remaining);
                 remaining -= p[4];
-                auto table = gpu::resource_range(base, p[4] * 8, memory);
+                auto table = table_at(base,p[4]);
                 apply(p[4], [&](size_t i) {
                     std::array<Word, 2> record;
                     std::memcpy(record.data(), table.data() + i * 8, 8);
@@ -89,5 +88,23 @@ inline std::vector<ScopedDispatchState> capture_indexed_compute(
     }
     require(states.size() == offsets.size());
     return states;
+}
+}
+
+inline std::vector<ScopedDispatchState> capture_indexed_compute(
+        const gpu::SubmissionCapture& capture, std::span<const size_t> offsets,
+        auto&& verified_prefix, bool compute_tables_only = false) {
+    gpu::validate_submission(capture);
+    std::vector<gpu::Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+    return scoped_detail::fold_indexed_compute(capture,offsets,verified_prefix,compute_tables_only,
+        [&](uint64_t address, size_t pairs) { return gpu::resource_range(address,8*pairs,memory); });
+}
+
+inline std::vector<ScopedDispatchState> capture_indexed_compute(
+        const IndexedLiveInventory& inventory, std::span<const size_t> offsets,
+        auto&& verified_prefix, bool compute_tables_only = false) {
+    return scoped_detail::fold_indexed_compute(inventory.diagnostic(),offsets,verified_prefix,compute_tables_only,
+        [&](uint64_t address, size_t pairs) { return inventory.table(address,pairs); });
 }
 }
