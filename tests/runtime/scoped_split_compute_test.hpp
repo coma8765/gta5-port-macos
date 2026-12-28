@@ -149,11 +149,21 @@ void split_compute_test(gpu::SubmissionCapture input, uint64_t descriptor, uint6
     constexpr uint64_t second = base+2*size, display = second+size, mask = display+tile;
     reserve(vm,second,size);
     map(second,size-tile);
-    map(second+size-tile,tile);
+    constexpr auto device = second+size-tile;
+    map(device,tile,0x30);
+    auto cpu_denied = [&] {
+        auto bytes = std::span(data).first(tile);
+        check(engine->memory().read(device,bytes)==cpu::CopyResult::protected_access);
+        check(engine->memory().write(device,bytes)==cpu::CopyResult::protected_access);
+    };
+    cpu_denied();
     map(display,2*tile);
     engine->write(second,result);
     for (auto& r : input.resources)
         if (r.address == state.user[8]) std::ranges::fill(r.bytes,0);
+    // The first fixture uses linear BGRA8. Use the tiled variant for
+    // both zero broadcasts, including the mixed shared/device image.
+    words[state.offset-9] = state.user[3] = 0xd1b00f2e;
     auto other = state;
     other.user[0] = second>>8;
     const auto start = words.begin()+state.offset;
@@ -177,7 +187,7 @@ void split_compute_test(gpu::SubmissionCapture input, uint64_t descriptor, uint6
         check(live==expected);
     };
     for (std::string_view mode : {"budget","stale","rollback","commit"}) {
-        InterruptedCommit interrupted(*engine,0,6);
+        InterruptedCommit interrupted(*engine,device,6);
         auto& host = mode=="rollback" ? static_cast<cpu::Engine&>(interrupted) : *engine;
         ScopedWriteSet journal(host,mappings,input,descriptor,&vm);
         stage_ordered_color(plan,journal,surface,[] { return 0ull; },[&](size_t at) {
@@ -216,6 +226,7 @@ void split_compute_test(gpu::SubmissionCapture input, uint64_t descriptor, uint6
         matches(second,result);
         matches(display,std::vector<uint8_t>(2*tile));
     }
+    cpu_denied();
     engine->unmap_data(cut,size-page);
     denied(&vm,"scoped_dense_engine_read_denied");
 }
