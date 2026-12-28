@@ -1,0 +1,155 @@
+#pragma once
+
+#include "scoped_indexed_draw.hpp"
+#include "gpu/indexed_fetch.hpp"
+
+namespace ps5::runtime::live_profile {
+// This is one compiler input, not a replayable submission. The future
+// compiler receipt must bind the global ordinal, pass and inventory as
+// well as the projected PS5S. Its digest alone cannot authorize a draw.
+struct IndexedCompilerWindow {
+    size_t ordinal;
+    IndexedPassBindings pass;
+    gpu::SubmissionCapture capture;
+    // The direct V#, T# and sampler slots remain unverified. Their payloads
+    // are not compiler inputs here, even if a range aliases a stream.
+    gpu::IndexedFetchLayout pending_vertex, pending_fragment;
+};
+
+namespace indexed_detail {
+// Retain the requested operand, never its enclosing merged backing. An
+// exact duplicate may share a descriptor. validate_ranges rejects partial
+// aliases and accounts for the full PS5S framing before payload allocation.
+class CompilerRanges {
+    const IndexedLiveInventory& inventory;
+    size_t offset;
+    std::vector<gpu::BufferRange> ranges;
+public:
+    CompilerRanges(const IndexedLiveInventory& source, size_t draw) : inventory(source), offset(draw) {}
+
+    Bytes select(A address, size_t bytes, IndexedOperand::Source role) {
+        if (!inventory.operands().contains({address,bytes,role}))
+            throw gpu::Error{"missing_indexed_compiler_operand",offset,address,bytes,"resource"};
+        const auto data = gpu::resource_range(address,bytes,inventory.memory());
+        if (std::ranges::none_of(ranges,[&](auto r) { return r.address == address && r.bytes == bytes; })) {
+            if (ranges.size() >= gpu::max_submission_resources)
+                throw gpu::Error{"indexed_compiler_range_limit",offset,address,bytes,"resource"};
+            ranges.push_back({address,bytes});
+        }
+        return data;
+    }
+
+    gpu::SubmissionCapture snapshot() {
+        const auto& root = inventory.diagnostic();
+        const auto extent = [](const gpu::WordBuffer& b) {
+            return gpu::BufferRange{b.address,b.words.size()*sizeof(W)};
+        };
+        std::ranges::sort(ranges,{},&gpu::BufferRange::address);
+        gpu::validate_ranges(extent(root.commands),extent(root.vertex),extent(root.fragment),ranges);
+        gpu::SubmissionCapture frame{root.origin,root.queue_id,root.sequence,root.submit_pc,
+                                     root.commands,root.vertex,root.fragment,{}};
+        for (auto [address,n] : ranges) {
+            const auto bytes = gpu::resource_range(address,n,inventory.memory());
+            frame.resources.push_back({address,{bytes.begin(),bytes.end()}});
+        }
+        gpu::validate_submission(frame);
+        return frame;
+    }
+};
+}
+
+// Bind once to the same immutable inventory used by the mixed reducer.
+// Never accept caller-supplied registers or rediscover state at a batch
+// boundary. The display and register views borrow the original inventory.
+class IndexedCompilerWindows {
+    const IndexedLiveInventory& inventory;
+    MixedIndexedBindings reduced;
+public:
+    IndexedCompilerWindows(const IndexedLiveInventory& source, uint64_t target, uint32_t width, uint32_t height)
+        : inventory(source), reduced(scoped_mixed_indexed_draws(source,target,width,height)) {}
+    IndexedCompilerWindows(const IndexedLiveInventory&&, uint64_t, uint32_t, uint32_t) = delete;
+    const MixedIndexedBindings& bindings() const & { return reduced; }
+    const MixedIndexedBindings& bindings() const && = delete;
+
+    IndexedCompilerWindow project(size_t first_ordinal, size_t local, cpu::GuestMemory& memory,
+            const services::ScopedShader& registry, const resource_detail::ShaderOwner& owned) const {
+        using namespace indexed_detail;
+        using Source = IndexedOperand::Source;
+        const auto batch = std::ranges::find(reduced.prefix,first_ordinal,&IndexedBindingBatch::first_ordinal);
+        if (batch == reduced.prefix.end() || local >= batch->passes.size())
+            throw gpu::Error{"invalid_indexed_compiler_window",0};
+        const auto ordinal = first_ordinal + local;
+        const auto& pass = batch->passes[local];
+        if (ordinal >= reduced.plan.pre_wait_count || reduced.plan.draws.at(ordinal) != pass.draw)
+            throw gpu::Error{"mismatched_indexed_compiler_draw",pass.draw};
+        CompilerRanges ranges(inventory,pass.draw);
+        auto stage_inputs = [&](W slot) {
+            const auto stage = program(*reduced.programs,pass.sh,slot == 0xc8,pass.draw);
+            const W lo = get(pass.sh,slot), hi = get(pass.sh,slot+1);
+            const char* reason = nullptr;
+            std::vector<uint8_t> header;
+            if (!owned) throw gpu::Error{"missing_indexed_shader_owner",pass.draw};
+            const auto active = registry.verified_program(memory,{slot,lo,slot+1,hi},owned,&reason,&header);
+            if (!active) throw gpu::Error{reason,pass.draw};
+            if (active->record.header != stage.header.address || header != stage.header.bytes ||
+                active->record.code != stage.code.address || active->sizes.code != stage.code.bytes.size())
+                throw gpu::Error{"mismatched_indexed_shader_header",pass.draw};
+            std::vector<uint8_t> current(active->sizes.code);
+            if (memory.read(stage.code.address,current) != cpu::CopyResult::ok || current != stage.code.bytes)
+                throw gpu::Error{"changed_indexed_shader_code",pass.draw};
+            ranges.select(stage.header.address,stage.header.bytes.size(),Source::shader_header);
+            ranges.select(stage.code.address,stage.code.bytes.size(),Source::shader_code);
+            auto layout = gpu::indexed_fetch_layout(stage.header,slot,lo,hi);
+            if (!layout) throw gpu::Error{"unsupported_indexed_compiler_layout",pass.draw};
+            return *layout;
+        };
+        const auto vertex = stage_inputs(0xc8), fragment = stage_inputs(8);
+        const auto& p = pass.index;
+        const auto raw = ranges.select(p.address,p.bytes,Source::mapping);
+        if ((p.width != 2 && p.width != 4) || p.bytes != A(p.count)*p.width)
+            throw gpu::Error{"unsupported_indexed_compiler_fetch",pass.draw};
+        const W resource = get(pass.sh,0x8b);
+        const W users = ((resource >> 1)&31) | ((resource >> 22)&32);
+        const auto pointer = [&](W slot) {
+            if (resource >> 28 || users > 32 || slot+2 > users)
+                throw gpu::Error{"short_indexed_compiler_bank",pass.draw};
+            return A(get(pass.sh,0x8c+slot)) | (A(get(pass.sh,0x8d+slot)) << 32);
+        };
+        const auto base = get(pass.uc,0x24a);
+        std::vector<W> effective(p.count);
+        for (size_t i = 0; i < p.count; ++i) {
+            std::memcpy(&effective[i],raw.data()+i*p.width,p.width);
+            if (effective[i] > UINT32_MAX-base) throw gpu::Error{"indexed_vertex_overflow",pass.draw};
+            effective[i] += base;
+        }
+        // Replay the same sparse selector and V# walk as capture. The
+        // observer can stop early on unsupported descriptors. Require a
+        // stream for each distinct (slot, instance) before publishing.
+        const A table = pointer(vertex.buffers), attributes = pointer(vertex.attributes);
+        size_t descriptors = 0, streams = 0, selectors = 0;
+        std::bitset<64> required;
+        gpu::observe_indexed_fetch_streams(vertex,table,attributes,effective,p.instances,
+            [&](A a, size_t n) {
+                // The observer reads every selector before the first V#.
+                const auto data = ranges.select(a,n,Source::mapping);
+                if (selectors < vertex.semantics.size()) {
+                    for (size_t j=0; j<n; j+=4) {
+                        const auto attr = load<W>(data,j);
+                        required.set((attr&31) + 32*((attr>>26)&1));
+                    }
+                    selectors += n/4;
+                } else ++descriptors;
+                return data;
+            }, [&](A a, size_t n) {
+                ++streams;
+                return ranges.select(a,n,Source::vertex_input);
+            });
+        // A later selector may address a V# outside guest address space,
+        // ending observation before its fetch callback. Count it too.
+        if (!streams || selectors != vertex.semantics.size() ||
+            streams != descriptors || streams != required.count())
+            throw gpu::Error{"incomplete_indexed_compiler_fetch",pass.draw};
+        return {ordinal,pass,ranges.snapshot(),vertex,fragment};
+    }
+};
+}

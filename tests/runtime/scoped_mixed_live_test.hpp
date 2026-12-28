@@ -23,7 +23,7 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
         check(!mappings.map(engine,{.rdi=output,.rsi=size,.rdx=0x32,.rcx=0x10,.r8=physical},all,all));
         physical += size;
     };
-    map(image,tile);
+    map(image,2*tile);
     map(target,gpu::rgba_tiles(target,width,height).size);
     map(mask,tile);
     auto owned = [&](uint64_t at, size_t n, bool) { return mappings.owns_virtual(at,n); };
@@ -69,6 +69,52 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     engine.write(root.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),4*words.size()});
     const std::array<Word,4> packet{Word(root.commands.address),0,Word(words.size()),0};
     write(descriptor,packet);
+    // Exercise the handoff separately from the planner. All dispatches
+    // still use captured registers, real registration and journal staging.
+    for (std::string_view fault : {"missing","early","late","policy","ambiguous","superseded"}) {
+        auto input = root;
+        auto& stream = input.commands.words;
+        stream = launch;
+        MixedIndexedBindings bindings;
+        auto& plan = bindings.plan;
+        plan.dispatches.push_back(19);
+        if (fault=="ambiguous" || fault=="superseded") {
+            plan.dispatches.push_back(stream.size()+19);
+            stream.insert(stream.end(),launch.begin(),launch.end());
+            stream[launch.size()+7] = (image+tile)>>8;
+            if (fault=="superseded") stream[launch.size()+10] = 0xd0000f2e;
+        }
+        stream.insert(stream.end(),{0xc0002f00,1,0xc0017a00,0x20000243,0x401});
+        plan.draws.push_back(stream.size());
+        stream.insert(stream.end(),{0xc0042700,3,indices+4,0,3,0});
+        const auto dispatch = plan.dispatches.back();
+        if (fault!="missing")
+            plan.effects.push_back({SyncStep::acquire,
+                fault=="early" ? dispatch-8 : fault=="late" ? stream.size() : dispatch+7,
+                8,0,fault=="policy" ? 0u : 0x103c0u});
+        engine.write(input.commands.address,{reinterpret_cast<const uint8_t*>(stream.data()),4*stream.size()});
+        write(descriptor,std::array<Word,4>{Word(input.commands.address),0,Word(stream.size()),0});
+        const auto inventory = IndexedLiveInventory::capture(engine,mappings,registry,input,descriptor,vm,false);
+        auto work = capture_indexed_work(inventory,plan.dispatches,[&](auto pair) {
+            return registry.verified_program(engine.memory(),pair,owned);
+        });
+        ScopedWriteSet journal(engine,mappings,inventory,descriptor,&vm,owned);
+        MixedDenseHandoff handoff(journal,work,plan);
+        for (auto at : plan.dispatches) handoff.stage(engine,mappings,inventory.diagnostic(),at);
+        const indexed_detail::Bank inherited;
+        const MixedIndexedRun run{inventory,bindings,inherited,plan.draws,work,journal,{},handoff};
+        try {
+            run.dense_producer({fault=="ambiguous" ? image+tile : image,tile},128,128,0xd1b00f2e);
+            check(false);
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason)==(plan.dispatches.size()==2 ?
+                "invalid_mixed_dense_producer" : "missing_indexed_pass_acquire"));
+        }
+        journal.discard();
+        check(!load(image) && !load(image+tile));
+    }
+    engine.write(root.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),4*words.size()});
+    write(descriptor,packet);
     ScopedQueueRegisters registers;
     QueueCompletion completion(gpu::video_slot_count);
     IndexedDispatchAudit audit;
@@ -87,6 +133,19 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
         std::vector<uint8_t> pixels(tile);
         run.journal.read_ordered_image(image,pixels);
         check(pixels[2] == 255 && pixels.back() == 255);
+        auto producer = [&](Word address, size_t bytes, Word w, Word h, Word layout, std::string_view reason) {
+            try { run.dense_producer({address,bytes},w,h,layout); check(false); }
+            catch (const gpu::Error& e) { check(reason==e.reason); }
+        };
+        constexpr auto mismatch = "mismatched_mixed_dense_image";
+        producer(image+tile,tile,128,128,0xd1b00f2e,mismatch);
+        producer(image,tile-4,128,128,0xd1b00f2e,mismatch);
+        producer(image,tile,256,64,0xd1b00f2e,mismatch);
+        producer(image,tile,128,128,0xd0000f2e,mismatch);
+        producer(image,tile,128,128,0xd1b00fac,mismatch);
+        const auto token = run.dense_producer({image,tile},128,128,0xd1b00f2e);
+        producer(image,tile,128,128,0xd1b00f2e,"invalid_mixed_dense_producer");
+        run.journal.replace_tiled_image(token,gpu::rgba_tiles(image,128,128),pixels,std::vector<uint8_t>(tile,0x47));
         run.journal.stage(mode == "alias" ? predicate : marker,std::array<uint8_t,8>{7});
         if (mode == "descriptor") write(descriptor,uint64_t(root.commands.address+4));
         if (mode == "stale") write(controls,Word(0));
@@ -128,7 +187,7 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     check(registers.vertex_present[0] && registers.vertex[0] == matrix &&
           registers.pixel_present[0] && registers.pixel[0] == texture>>8 &&
           registers.present[0] && registers.words[0] == image>>8);
-    check(load(image) && load(marker) == 7 && load(label) == 23 && load(label+16) == 42 &&
+    check(load(image)==0x4747474747474747ull && load(marker) == 7 && load(label) == 23 && load(label+16) == 42 &&
           load(mask) == UINT64_MAX);
 
     // A fresh successor sees the restored display raster, never the

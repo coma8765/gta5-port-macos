@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_indexed_compiler.hpp"
+#include "scoped_indexed_compiler_window.hpp"
 #include "scoped_indexed_raster_queue.hpp"
 #include "scoped_ordered_indexed.hpp"
 #include "runtime/agc_submission.hpp"
@@ -9,6 +10,68 @@
 namespace ps5::runtime::live_profile {
 std::optional<IndexedCompilerTools> indexed_live_tools();
 IndexedMetalProvider live_indexed_provider(const IndexedCompilerJob&, const IndexedRasterQueue&);
+
+// Only the exact last dispatch can hand its private image to the prefix.
+// A second candidate makes this single-attachment route ambiguous. Other
+// compute work still stages normally, without granting replacement authority.
+class MixedDenseHandoff {
+    friend struct MixedIndexedRun;
+    ScopedWriteSet& journal;
+    ScopedIndexedWork& work;
+    const ScopedIndexedPlan& plan;
+    mutable std::optional<ScopedWriteSet::DenseProducer> token;
+    size_t candidates{}, index{};
+
+    ScopedWriteSet::DenseProducer take(size_t draw,
+            gpu::BufferRange color, uint32_t width, uint32_t height, uint32_t layout) const {
+        if (!token || candidates != 1 || index+1 != work.next || work.next != work.launches.size() ||
+            work.next != plan.dispatches.size() || plan.draws.empty() || draw != plan.draws.front())
+            throw gpu::Error{"invalid_mixed_dense_producer",draw};
+        const auto& state = work.launches[index].state;
+        const auto& user = state.user;
+        const uint64_t address = (uint64_t(user[0])<<8) | (uint64_t(user[1]&255)<<40);
+        if (state.offset != plan.dispatches[index] || color.address != address || layout != user[3] ||
+            width != 1+(user[1]>>30)+((user[2]&4095)<<2) || height != 1+(user[2]>>14) ||
+            color.bytes != size_t(width)*height*4)
+            throw gpu::Error{"mismatched_mixed_dense_image",draw};
+        // The parser checked the global acquire fields. Require the complete
+        // packet after DISPATCH_DIRECT and before the very first draw.
+        if (!std::ranges::any_of(plan.effects,[&](const auto& step) {
+                return step.kind == SyncStep::acquire && step.length == 8 &&
+                       (step.value == 0x103c0 || step.value == 0x103e0) &&
+                       step.offset >= state.offset+5 && step.offset < draw && draw-step.offset >= 8;
+            }))
+            throw gpu::Error{"missing_indexed_pass_acquire",draw};
+        return *std::exchange(token,std::nullopt);
+    }
+public:
+    MixedDenseHandoff(ScopedWriteSet& writes, ScopedIndexedWork& launches, const ScopedIndexedPlan& ordered)
+        : journal(writes), work(launches), plan(ordered) {}
+    MixedDenseHandoff(const MixedDenseHandoff&) = delete;
+
+    void stage(cpu::Engine& engine, const services::ScopedMap& mappings,
+               const gpu::SubmissionCapture& capture, size_t offset) {
+        auto execute = [&] { work.stage(engine,mappings,capture,journal,offset); };
+        if (work.frame != &capture || work.next >= work.launches.size())
+            throw std::runtime_error("invalid_mixed_dense_handoff");
+        const auto& launch = work.launches.at(work.next);
+        const auto at = launch.state.offset;
+        const auto& words = capture.commands.words;
+        if (launch.copy || launch.state.user[3] != 0xd1b00f2e ||
+            !decode_scoped_image_store(launch.state.code) || at >= words.size() ||
+            words.size()-at < 5 || (words[at+1] <= 1 && words[at+2] <= 1)) {
+            execute();
+            return;
+        }
+        // stage_scoped_compute verifies the full descriptor and grid.
+        index = work.next;
+        if (offset != at || !work.scalar_inputs)
+            throw std::runtime_error("invalid_mixed_dense_handoff");
+        token = journal.stage_tiled_compute(*work.scalar_inputs,launch.state);
+        ++work.next;
+        ++candidates;
+    }
+};
 
 // Borrowed only during a synchronous retained pass. The renderer must
 // verify the attachment, shader and binding identities, encode every
@@ -22,6 +85,19 @@ struct MixedIndexedRun {
     const ScopedIndexedWork& work;
     ScopedWriteSet& journal;
     std::stop_token stop;
+    const MixedDenseHandoff& handoff;
+    // Project from the queue-owned reducer and the same live registry.
+    std::function<IndexedCompilerWindow(size_t,size_t)> project;
+
+    // The renderer supplies its independently verified attachment and
+    // corresponding T# layout word. Reading bytes alone grants no token.
+    ScopedWriteSet::DenseProducer dense_producer(gpu::BufferRange color,
+            uint32_t width, uint32_t height, uint32_t layout) const {
+        if (&handoff.journal != &journal || &handoff.work != &work ||
+            &handoff.plan != &bindings.plan || offsets.empty())
+            throw std::runtime_error("invalid_mixed_dense_handoff");
+        return handoff.take(offsets.front(),color,width,height,layout);
+    }
 };
 using MixedIndexedRenderer = std::function<size_t(const MixedIndexedRun&)>;
 
@@ -66,7 +142,7 @@ public:
 
     void stage_mixed(const IndexedLiveInventory& inventory, const MixedIndexedBindings& bindings,
                      const ScopedIndexedWork& work, ScopedWriteSet& journal,
-                     std::span<const size_t> offsets) const {
+                     std::span<const size_t> offsets, MixedDenseHandoff& handoff, auto&& project) const {
         const auto& plan = bindings.plan;
         require_active();
         if (work.frame != &inventory.diagnostic() || !plan.handle || offsets.empty() ||
@@ -85,7 +161,7 @@ public:
         if (next != offsets.size()) throw std::runtime_error("incomplete_indexed_prefix");
         if (!retained) reject_unbound_indexed_pass(inventory.diagnostic(),bindings.prefix.front().passes.front());
         const auto& cx = raster.inherited(inventory.diagnostic());
-        if (retained({inventory,bindings,cx,offsets,work,journal,stop}) != offsets.size())
+        if (retained({inventory,bindings,cx,offsets,work,journal,stop,handoff,project}) != offsets.size())
             throw std::runtime_error("incomplete_indexed_prefix");
         require_active();
     }

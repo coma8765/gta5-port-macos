@@ -35,9 +35,11 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         if (attr[1] || attr[8] || surface.size > (64u << 20))
             throw std::runtime_error("unsupported_indexed_display");
     }
-    std::optional<MixedIndexedBindings> mixed;
+    std::optional<IndexedCompilerWindows> windows;
+    const MixedIndexedBindings* mixed = nullptr;
     if (inventory) {
-        mixed.emplace(scoped_mixed_indexed_draws(*inventory,target,width,height));
+        windows.emplace(*inventory,target,width,height);
+        mixed = &windows->bindings();
         if (&inventory->diagnostic() != &capture || selection.handle != mixed->plan.handle ||
             selection.index != mixed->plan.index || selection.render_wait != mixed->plan.render_wait ||
             selection.draws != mixed->plan.draws || selection.dispatches != mixed->plan.dispatches)
@@ -100,6 +102,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
                              : ScopedWriteSet(engine,mappings,capture,descriptor,&vm);
     for (const auto& draw : draws)
         journal.protect_vertex_matrix(draw.matrix_address,draw.vertex_uniform);
+    MixedDenseHandoff handoff(journal,work,plan);
     FeedbackCopy feedback{};
     auto execute = [&](size_t offset) {
         if (offset == plan.offscreen_draw && plan.offscreen_draw) {
@@ -113,6 +116,8 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
                 journal.read_ordered_image(feedback.sampled.address,
                                            std::span(pass.sampled).first(feedback.sampled.size));
             }
+        } else if (mixed) {
+            handoff.stage(engine,mappings,capture,offset);
         } else {
             work.stage(engine, mappings, capture, journal, offset);
         }
@@ -122,7 +127,10 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         bool staged = false;
         auto prefix = [&](std::span<const size_t> offsets) {
             if (staged) throw std::runtime_error("unexpected_indexed_prefix");
-            indexed_queue.stage_mixed(*inventory,*mixed,work,journal,offsets);
+            indexed_queue.stage_mixed(*inventory,*mixed,work,journal,offsets,handoff,
+                [&](size_t first, size_t local) {
+                    return windows->project(first,local,engine.memory(),shaders,std::ref(owned));
+                });
             staged = true;
         };
         auto prepare = [&](auto original, std::span<const size_t> suffix) {
