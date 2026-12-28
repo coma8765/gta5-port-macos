@@ -1,5 +1,6 @@
 #include "services/scoped_pad.hpp"
 #include "../../experiments/live/window.hpp"
+#include "../../experiments/live/menu_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -101,6 +102,31 @@ void host_input() {
     start({});
     sample(read, 0, 128, false);
     sample(state, 0, 128, false);
+
+    // Exercise the probe through both guest read ABIs. A successful copy
+    // acknowledges one sample even if no new surface has retired.
+    runtime::live_profile::MenuProbe probe;
+    check(probe.parse("2,5,8"));
+    start([&] { return window_pad_input(probe.buttons()); });
+    auto poll = [&](std::string_view nid, uint32_t buttons, uint8_t left_y) {
+        sample(nid, buttons, left_y, false);
+        probe.delivered();
+    };
+    poll(read, 0, 128);
+    check(probe.select(2));
+    check(pad.dispatch(state, memory, {.rdi = 2, .rsi = 8}) == 0x80920003);
+    memory.writable = false;
+    check(pad.dispatch(state, memory, {.rdi = 1, .rsi = 8}) == 0x80920001);
+    memory.writable = true;
+    poll(state, 0x40, 255);
+    poll(read, 0, 128);
+    poll(state, 0, 128);
+    check(probe.deliveries == 2 && probe.select(5));
+    rejects("pad_output_unwritable", [&] { pad.dispatch(read, memory, {.rdi = 1, .rsi = 0, .rdx = 1}); });
+    poll(read, 0x4000, 128);
+    check(!probe.select(7));
+    poll(state, 0, 128);
+    check(probe.select(8) && probe.complete() && probe.deliveries == 4);
 }
 
 void output_bounds(Memory& memory, size_t length, auto query) {
