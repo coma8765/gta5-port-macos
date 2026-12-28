@@ -64,10 +64,13 @@ renderer before its first append and counts shared flips after retirement.
 The driver requires every indexed flip to be accounted for. Each Animal Well
 launch must retire an ordered automatic flip. Each launch of The Pathless
 must retire a shared indexed Metal flip. The driver reports chain submissions
-and flips independently. Neither can satisfy these route checks. The probe checks the selected
-offscreen provider before append. `shared_feedback_draws` counts completed
-Metal feedback passes even if later work fails. The driver requires one completion per
-feedback dispatch and rejects a nonzero `cpu_feedback_draws` count. Offscreen passes cannot satisfy the flip check.
+and flips independently. Neither can satisfy these route checks.
+
+The probe checks the selected offscreen provider before append.
+`shared_feedback_draws` counts completed Metal feedback passes even if later
+work fails. The driver requires one completion per feedback dispatch and rejects
+a nonzero `cpu_feedback_draws` count. Offscreen passes cannot satisfy the flip check.
+
 The driver compares the three images exactly and requires generated ARM64 blocks and charges
 from the live engine. It reports checked FEX retirement separately. Normal
 window input and explicit checkpoint replay do not use this probe.
