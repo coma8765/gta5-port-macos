@@ -141,7 +141,10 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
         check(!request.pending_ret, "unexpected pending C3");
         return e;
     };
+    const bool profile = hit && rounds == 1 && test == Case::normal;
+    if (profile) cpu.profile_frame(1);
     auto e = dispatch(budget);
+    if (profile) cpu.profile_frame(2);
     if (test == Case::short_budget) {
         check(e.reason == Reason::budget && e.state.rip == stub && e.state.rsp == sp-8 && !p.invoked,
               "spent budget at service");

@@ -277,6 +277,43 @@ before reuse and fails on any mismatch. Require a positive `resumed`
 count equal to `verified` in this mode. Compare complete signed replays
 including scheduler transitions, outputs and final state in both orders.
 
+### Compiled scalar imports
+
+Generate with `tools/arm_native.py --compiled-services` in addition to the
+usual program options. Build with `-DPS5_ARM_SERVICE_RESUME=ON`. The
+generated hooks are inert unless `PS5_EXPERIMENT_ARM_RUNTIME=1` selects
+the runtime preset on a compatible primary launch. The preset supplies
+clockless execution, page spans, worker fences, shared inputs, SMEM scratch,
+lazy state and service resume where unset. Existing options take precedence.
+In particular, service resume set to `0` or `verify` disables compiled calls.
+The launch retains its preparation deadline until the loaded text matches.
+
+Only the ordinary single-runnable main-thread drain can lend the CPU a
+prepared `sinf` or `cosf` binding. The live generated PLT exit must match
+the immutable direct CALL, jump, slot, stub, TLS and stack word. The CPU
+drops borrowed ranges and checks cancellation and the remaining budgets.
+Tracing, finite deadlines, nonfinite inputs and overlapping GPU writes
+take the ordinary path. Disjoint pending writes require active page fences.
+The existing scalar helper replaces just the low float in XMM0.
+
+Before the helper, a decline leaves the import trap unconsumed. After it,
+a failed live return check leaves the guest RET pending. After a committed
+RET, dispatch continues at the actual target even when it lacks a generated
+block. A successful call charges the trap and preserves the separate logical
+return and caller quanta. Internal transfers add no ARM entries. Detailed
+logs emit `ARM_COMPILED_SCALAR` with completed and pending counts per frame.
+The outer clock charges the helper body once as service time.
+
+For the synthetic comparison use `-DPS5_ARM_NATIVE_FIXTURE=ON` with service
+resume enabled and the default page and tracing options. Run
+`cpu.native_service_xmm`, `cpu.native_service_calls`,
+`cpu.native_service_resume` and `runtime.native_scalar_calls`. On an idle
+host under the exclusive benchmark lock, run the signed Release
+`native_service_resume_test --bench checked` and `--bench compiled` in both
+orders, then repeat with `miss` appended to each. Each process measures
+100,000 complete synthetic calls, including the ordinary path on a miss.
+Use separate detailed and upper-only lag-one replays for application results.
+
 ### Worker-local register checks
 
 Build with `-DPS5_ARM_WORKER_SHADOW=ON` and a native program or fixture.
