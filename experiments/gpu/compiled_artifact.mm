@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "compiled_artifact.hpp"
+#include "indexed_batch.hpp"
 #include "host_timing.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
@@ -2727,6 +2728,115 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
                               storage, {}, reusable, basis});
         }
         if (result.size() != entries.count) fail("extra_ordered_draw_artifact");
+        return result;
+    }
+}
+}
+
+namespace ps5::gpu {
+namespace {
+void validate_indexed_outputs(const IndexedBatchItem& draw) {
+    // Only full RGBA MRT0 reaches memory. Require a dense declaration
+    // and matching float4 ABI even for the discarded MRTs.
+    if (draw.target_mask != 15 || (draw.export_formats & 15) != 4 ||
+        ![draw.fragment.name isEqual:draw.fragment_abi[@"entry_point"]])
+        fail("unsupported_indexed_outputs");
+    Word seen = 0;
+    for (id port in array(draw.fragment_abi[@"outputs"],8)) {
+        auto output = object(port);
+        const auto shift = 4 * integer(output[@"location"],7);
+        const auto format = (draw.export_formats >> shift) & 15;
+        if ((seen & (15u << shift)) || (format != 4 && format != 5) ||
+            ![@"float" isEqual:output[@"scalar"]] || word(output[@"components"]) != 4 ||
+            word(output[@"width"]) != 32)
+            fail("invalid_indexed_export");
+        seen |= 15u << shift;
+    }
+    if (!seen || (seen & (seen+1)) || seen != draw.shader_mask || (draw.export_formats & ~seen))
+        fail("mismatched_indexed_exports");
+}
+
+MTLPixelFormat validate_indexed_plane(const IndexedAttachment& a, size_t size) {
+    if (!size || size > (4u<<20) || size != a.color.bytes || !a.width || !a.height ||
+        a.width > 16384 || a.height > 16384 || a.row_bytes != 4*a.width)
+        fail("invalid_indexed_plane");
+    if (a.format == IndexedAttachmentFormat::rgb10a2_dcc) {
+        const auto layout = rgb10a2_dcc_layout(a.color.address,a.keys.address,a.width,a.height);
+        if (size != layout.color.bytes || a.keys.bytes != layout.keys.bytes)
+            fail("invalid_indexed_plane");
+        return MTLPixelFormatRGB10A2Unorm;
+    }
+    if (a.format != IndexedAttachmentFormat::bgra8_linear || !a.color.address ||
+        a.color.address%256 || a.row_bytes%256 || a.keys.address || a.keys.bytes ||
+        size != size_t(a.row_bytes)*a.height)
+        fail("invalid_indexed_plane");
+    check_resource_range(a.color.address,size);
+    return MTLPixelFormatBGRA8Unorm;
+}
+}
+
+std::vector<uint8_t> replay_indexed_batch(id<MTLCommandQueue> queue, const IndexedAttachment& target,
+        std::span<const uint8_t> initial, std::span<const IndexedBatchItem> items) {
+    @autoreleasepool {
+        if (items.size() != 1) fail("expected_single_indexed_draw");
+        const auto& d = items.front();
+        const auto format = validate_indexed_plane(target,initial.size());
+        validate_indexed_outputs(d);
+        const auto blend = decode_blend_equations(d.blend_control,0);
+        const auto& r = d.raster;
+        if (r.topology != PrimitiveTopology::triangle_list || r.first_vertex || !r.vertex_count ||
+            r.vertex_count%3 || !d.instances || r.vertex_count > generic_vertex_budget/d.instances ||
+            (d.index_width != 2 && d.index_width != 4) || d.indices.size() != size_t(r.vertex_count)*d.index_width ||
+            d.base_vertex > INT32_MAX || !d.bind || !std::isfinite(r.x) || !std::isfinite(r.y) ||
+            !(r.width > 0 && r.width <= 16384 && r.height > 0 && r.height <= 16384) ||
+            !r.scissor_width || !r.scissor_height || r.left >= target.width || r.top >= target.height ||
+            r.scissor_width > target.width-r.left || r.scissor_height > target.height-r.top)
+            fail("invalid_indexed_geometry");
+        auto device = queue.device;
+        if (!device.hasUnifiedMemory || d.vertex.device != device || d.fragment.device != device ||
+            d.vertex.functionType != MTLFunctionTypeVertex || d.fragment.functionType != MTLFunctionTypeFragment)
+            fail("invalid_indexed_device_or_stage");
+        auto desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = d.vertex;
+        desc.fragmentFunction = d.fragment;
+        desc.vertexDescriptor = d.layout;
+        desc.colorAttachments[0].pixelFormat = format;
+        configure_blend(desc.colorAttachments[0],blend);
+        auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        if (!pipeline) fail("indexed_pipeline_setup");
+
+        const auto w = target.width, h = target.height;
+        auto output = metal::color_texture(device,format,w,h,MTLTextureUsageRenderTarget);
+        std::optional<TiledSurface> tiles;
+        std::vector<uint8_t> linear;
+        if (target.format == IndexedAttachmentFormat::rgb10a2_dcc) {
+            tiles = rgba_tiles(target.color.address,w,h);
+            linear.resize(size_t(target.row_bytes)*h);
+            realtime_detail::unpack_attachment(*tiles,initial,linear);
+        }
+        if (!metal::upload_color8(output,0,tiles ? std::span<const uint8_t>(linear) : initial,target.row_bytes))
+            fail("indexed_attachment_upload");
+        auto index = [device newBufferWithBytes:d.indices.data() length:d.indices.size()
+                                       options:MTLResourceStorageModeShared];
+        auto commands = [queue commandBuffer];
+        metal::ColorStreams streams;
+        metal::OrderedPasses passes(commands,streams);
+        auto encoder = passes.begin(output,false);
+        if (!index || !encoder) fail("indexed_encoder_setup");
+        const auto primitive = metal::bind_raster(encoder,pipeline,r,nil);
+        [encoder setFrontFacingWinding:d.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
+        [encoder setCullMode:d.cull_back ? MTLCullModeBack : MTLCullModeNone];
+        d.bind(encoder);
+        [encoder drawIndexedPrimitives:primitive indexCount:r.vertex_count
+            indexType:d.index_width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+            indexBuffer:index indexBufferOffset:0 instanceCount:d.instances baseVertex:d.base_vertex baseInstance:0];
+        passes.close();
+        if (!metal::complete(commands)) fail("indexed_command_failed");
+        auto pixels = metal::read_color8(output);
+        if (!tiles) return pixels;
+        std::vector<uint8_t> result(initial.size());
+        const RealtimeSurfaceWrite write{*tiles,pixels,result,initial};
+        write_realtime_guest_surfaces({&write,1});
         return result;
     }
 }
