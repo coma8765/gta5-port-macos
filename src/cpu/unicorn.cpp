@@ -3017,8 +3017,7 @@ public:
         checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
-        if (const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
-            use_hosts && checked_gpu_pages && direct && std::string_view(direct) == "1")
+        if (use_hosts && checked_gpu_pages && native.arm_direct_memory())
             pages.reserve_arena();
 #endif
         time_fallback = native.detailed_timing();
