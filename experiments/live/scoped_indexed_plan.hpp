@@ -62,6 +62,13 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         require(address && !(address % 4) && t[3] == 0x80000000 && t[4] && t[4] <= 0x3fff &&
                 address <= (uint64_t{1} << 48) - 8ull * t[4], relative);
     };
+    // Check adjacency here. The main scan still decodes and journals both
+    // packets, including the launch-specific acquire cache policy.
+    auto partial_flush = [&](size_t relative) {
+        const auto rest = words.subspan(at + relative);
+        require(rest.size() >= 2 && rest[0] == 0xc0004600 && rest[1] == 0x407, relative);
+        require(rest.size() >= 10 && rest[2] == 0xc0065800 && !rest[3], relative + 2);
+    };
     // Verify the complete graphics barrier envelope. The sync decoder still
     // checks and journals every event, scratch operation and acquire in order.
     auto barrier = [&](size_t relative) {
@@ -73,16 +80,26 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         require(rest.size() >= 55 && rest[j] == 0xc0081000, relative + j);
     };
+    bool awaiting_flush = false;
     const auto start = empty_context_prefix(words);
     for (at = start; at < words.size();) {
         const auto p = words.subspan(at);
         const bool after_sh = fresh_sh;
         fresh_sh = p[0] == 0xc0036300;
-        if (const auto n = scoped_graphics_sync_words(p)) {
-            require(n <= p.size());
+        // A direct grid can overlap graphics state setup only. Fall through
+        // to the ordinary validators so UC updates and budgets stay ordered.
+        const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
+        const bool graphics_user = n <= p.size() && scoped_graphics_user_write(p.first(n));
+        if (awaiting_flush && !graphics_user &&
+            p[0] != 0xc0039f00 && p[0] != 0xc0036300 && p[0] != 0xc0036400) {
+            partial_flush(0);
+            awaiting_flush = false;
+        }
+        if (const auto sync_words = scoped_graphics_sync_words(p)) {
+            require(sync_words <= p.size());
             uint32_t label = 0;
             const auto steps = decode("unsupported_scoped_submission", [&] {
-                return decode_scoped_graphics_sync(p.first(n), base + at * 4, at == buffer_acquire);
+                return decode_scoped_graphics_sync(p.first(sync_words), base + at * 4, at == buffer_acquire);
             });
             for (auto step : steps) {
                 const auto relative = step.offset;
@@ -94,7 +111,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 case SyncStep::release:
                     if (step.mask == UINT32_MAX) label = uint32_t(step.value);
                     if (step.interrupt) {
-                        require((flipped || !plan.handle) && n == p.size(), relative);
+                        require((flipped || !plan.handle) && sync_words == p.size(), relative);
                         plan.sync.interrupt = true;
                     }
                     ++plan.sync.releases;
@@ -107,14 +124,13 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 }
                 plan.effects.push_back(step);
             }
-            at += n;
+            at += sync_words;
             continue;
         }
         require(!flipped && (!predicate || p[0] == 0xc004105c));
-        const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
         require(n <= p.size());
         if ((p[0] == 0xc0017a00 && p[1] == 0x10000242) ||
-            (p[0] == 0xc0017900 && p[1] == 0x24a) || scoped_graphics_user_write(p.first(n))) {
+            (p[0] == 0xc0017900 && p[1] == 0x24a) || graphics_user) {
             at += n;
             continue;
         }
@@ -176,8 +192,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 // Leave the table and both sync packets for normal validation.
                 const size_t cx = tail[0] == 0xc0039f00 ? 5 : 0;
                 require(tail.size() >= cx, 15);
-                require(tail.size() >= cx + 2 && tail[cx] == 0xc0004600 && tail[cx+1] == 0x407, 15 + cx);
-                require(tail.size() >= cx + 10 && tail[cx+2] == 0xc0065800 && !tail[cx+3], 17 + cx);
+                partial_flush(15 + cx);
                 buffer_acquire = at + 15 + cx + 2;
             }
             plan.dispatches.push_back(at + 10);
@@ -234,8 +249,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             if (p.size() == n || p[n] != 0xc0031500) break;
             require(p.size() >= 19 && p[15] && p[16] && p[17] && p[18] == 0x41 &&
                     plan.dispatches.size() < gpu::max_submission_resources, 14);
-            require(p.size() >= 21 && p[19] == 0xc0004600 && p[20] == 0x407, 19);
-            require(p.size() >= 29 && p[21] == 0xc0065800 && !p[22], 21);
+            awaiting_flush = true;
             plan.dispatches.push_back(at + 14);
             at += 19;
             continue;
@@ -262,6 +276,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         at += n;
     }
+    require(!awaiting_flush);
     if (plan.offscreen_draw && !plan.dispatches.empty())
         throw gpu::Error{"unsupported_scoped_indexed_submission",
                          std::max(plan.offscreen_draw, plan.dispatches.front())};
