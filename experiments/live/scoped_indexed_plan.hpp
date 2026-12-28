@@ -296,8 +296,11 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
 
 // Determine which inputs must be evaluated in order. This preliminary
 // scan returns no executable plan: predicate bytes are still unavailable.
-inline std::pair<size_t,size_t> scoped_feedback_offsets(const gpu::SubmissionCapture& capture) {
+inline std::pair<size_t,size_t> scoped_feedback_offsets(const gpu::SubmissionCapture& capture,
+                                                        bool* independent = nullptr) {
     const auto p = scoped_detail::scan_indexed(capture, true);
+    // Zero feedback offsets alone cannot distinguish display draws.
+    if (independent) *independent = !p.handle && !p.draws.empty();
     return {p.offscreen_draw, p.offscreen_dispatch};
 }
 

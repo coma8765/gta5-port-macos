@@ -37,7 +37,13 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
             put(192,std::array<uint16_t,3>{0x8000,0x8004,0x8008});
             h[208]=1;
             h[212]=0;
-        } else put(194,uint16_t{0x8008});
+        } else {
+            // One direct T# at 0, V# at 8 and S# at 12.
+            put(136,196u-136);
+            put(162,uint16_t{1});
+            put(194,uint16_t{0x8008});
+            put(196,uint16_t{12});
+        }
         const W header = vertex ? vh : ph, code = vertex ? vc : pc;
         write(header,h);
         write(code,0xbf810000u);
@@ -53,18 +59,21 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
                        0xc0107600,0x8c,buffers,16u<<16,3,0x5204,
                        buffers+64,4u<<16,4,0x1d22c,buffers+128,4u<<16,8,0x39fac,
                        metadata,0,table,0,
-                       0xc0027600,8,pc>>8,0,0xc0017600,0xb,12u<<1,
+                       0xc0027600,8,pc>>8,0,0xc0017600,0xb,16u<<1,
                        0xc0087600,0xc,image>>8,56u<<20,32,0x90900f2e,0,0x700000,0,0,
                        0xc0047600,0x14,buffers,16u<<16,3,0x5204,
+                       0xc0047600,0x18,0x92,0xfff000,0x06500000,0,
                        0xc0017a00,0x10000242,4,0xc0017900,0x24a,1,
                        0xc0012600,index,0,0xc0017a00,0x20000243,0x401,
                        0xc0033500,3,0,3,0});
-    auto observe = [&](auto capture, W missing = 0) {
+    auto observe = [&](auto capture, gpu::Address missing = 0, size_t bytes = 0,
+                       const services::ScopedVm* vm = nullptr) {
         ScopedResourceState state;
         auto extra = resource_detail::Snapshotter(engine,mappings,capture,registry,state,nullptr)
-                         .indexed_dependencies();
+                         .indexed_dependencies(0,0,vm);
         check(extra.overflow.empty() && extra.missing.size() == (missing ? 1 : 0));
         if (missing) check(extra.missing.front().address == missing);
+        if (bytes) check(extra.missing.front().bytes == bytes);
         return capture.resources;
     };
     auto has = [](const auto& resources, W at, size_t bytes) {
@@ -90,6 +99,81 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
     check(has(resources,buffers,48) && has(resources,buffers+64,16) && has(resources,buffers+128,32));
     check(has(resources,metadata,8) && has(resources,table+32,16) && has(resources,stream+16,48));
     check(has(resources,image,2*65536));
+    {
+        services::ScopedVm vm;
+        auto sample = input;
+        auto& words = sample.commands.words;
+        words[37] = 0x91b00fac;
+        check(has(observe(sample,0,0,&vm),image,2*65536)); // Ordinary tiled RGBA8.
+
+        const W color = boundary - (7u<<20), keys = color + (4u<<20);
+        const std::array<W,8> packed{color>>8,0xc3200000,0xffc0ff,0x91b00fac,
+                                     0,0x700000,0x6b0000,keys>>16};
+        std::ranges::copy(packed,words.begin()+34);
+        auto expected = resources;
+        std::erase_if(expected,[&](const auto& r) { return r.address == image; });
+        check(observe(sample,0,0,&vm) == expected); // Only the sampled planes stay outside PS5S.
+        observe(sample,color,4);
+        auto full = sample;
+        const auto ranges = capture_resources(engine,mappings,full,registry);
+        check(ranges.missing.size() == 1 && ranges.missing.front().address == color &&
+              ranges.missing.front().bytes == 4);
+
+        auto invalid = [&](size_t at, W value, W address, size_t bytes) {
+            auto changed = sample;
+            changed.commands.words[at] = value;
+            observe(changed,address,bytes,&vm);
+        };
+        invalid(34,unmapped>>8,unmapped,4u<<20);
+        invalid(41,unmapped>>16,unmapped,16384);
+        // The last mapping holds only the first tile or first key page.
+        invalid(34,boundary>>8,boundary,4u<<20);
+        auto partial = sample;
+        partial.commands.words[40] |= 0xf0000000;
+        partial.commands.words[41] = boundary>>16;
+        observe(partial,boundary+0xf000,16384,&vm);
+        invalid(40,0x6b0001,color,4); // Unsupported DCC control.
+        invalid(41,color>>16,color,4); // Metadata aliases color.
+        invalid(52,0x05000000,color,4); // Nearest sampler.
+        invalid(31,15u<<1,color,4); // Sampler exceeds the live user bank.
+        invalid(28,1u<<16,color,4); // Unverified pixel program.
+
+        // A split color plane requires whole GPU-readable tiles and one
+        // reservation covering both planes, even with an unused gap.
+        constexpr auto start = services::ScopedVm::base;
+        constexpr size_t size = 4u<<20, tile = 65536, page = services::ScopedVm::page;
+        constexpr auto meta = start+size+tile;
+        auto reserve = [&](services::ScopedVm& owner, uint64_t at, size_t n) {
+            write(slot,at);
+            check(!owner.reserve(engine.memory(),slot,n,0x10,page));
+        };
+        reserve(vm,start,size+2*tile);
+        auto map = [&](uint64_t at, size_t n, W protection = 0x32) {
+            write(slot,at);
+            check(!mappings.map(engine,{.rdi=slot,.rsi=n,.rdx=protection,.rcx=0x10,.r8=(32u<<20)+at-start},
+                                [&](auto a,auto bytes) { return vm.contains(a,bytes); },
+                                [](auto,auto) { return true; }));
+        };
+        words[34] = W(start>>8);
+        words[41] = W(meta>>16);
+        map(meta,page);
+        map(start+tile,size-tile);
+        observe(sample,start,size,&vm); // Missing first tile.
+        map(start,tile);
+        check(observe(sample,0,0,&vm) == expected);
+        services::ScopedVm separate;
+        reserve(separate,start,size);
+        reserve(separate,meta,tile);
+        observe(sample,start,size,&separate);
+        // The key plane ends 4 KiB into the next mapping.
+        words[40] |= 0x10000000;
+        observe(sample,meta+4096,page,&vm);
+        map(meta+page,page);
+        check(observe(sample,0,0,&vm) == expected);
+        map(meta+2*page,page,2); // CPU-only tail.
+        words[40] += 0x40000000;
+        observe(sample,meta+page+4096,page,&vm);
+    }
     auto scalar = input;
     scalar.commands.words[44] = buffers+256;
     scalar.commands.words[46] = 19;

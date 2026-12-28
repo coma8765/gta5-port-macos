@@ -5,6 +5,7 @@
 #include "gpu/submission.hpp"
 #include "scoped_extra_inputs.hpp"
 #include "scoped_copy_extent.hpp"
+#include "gpu/dcc_sample.hpp"
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include "gpu/indexed_fetch.hpp"
@@ -63,6 +64,7 @@ class Snapshotter {
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
     bool copy_inputs = false;
+    const services::ScopedVm* independent_vm{};
     size_t feedback_draw{}, feedback_copy{};
     gpu::TiledSurface feedback_texture{};
     CapturedResources result;
@@ -245,6 +247,45 @@ class Snapshotter {
         } catch (const gpu::Error&) {
             // The exact descriptor remains available for diagnostics.
         }
+    }
+
+    // Only the independent pass binder can supply a packed DCC sample.
+    // Check its entire declared pair before leaving either plane out of
+    // PS5S. The binder still authenticates the compiled descriptors and
+    // ScopedDccSamples reads both planes in order through the journal.
+    bool ordered_dcc_sample(const Registers& state, const gpu::IndexedFetchLayout& pixel,
+                            Word bound, std::span<const Word,8> image) {
+        if (pixel.direct_images.count() != 1 || pixel.direct_samplers.count() != 1) return false;
+        constexpr std::array<Word,4> linear_clamp{0x92,0xfff000,0x06500000,0};
+        Word slot = 0;
+        while (slot + 4 <= bound && !pixel.direct_samplers[slot]) slot += 4;
+        if (slot + 4 > bound || at<4>(state.sh,0xc+slot) != linear_clamp) return false;
+
+        gpu::DccSampleLayout layout;
+        try { layout = gpu::dcc_sampled_layout(image); }
+        catch (const gpu::Error&) { return false; }
+        const auto [color,keys,width,height] = layout;
+        const auto lo = std::min(color.address,keys.address);
+        const auto hi = std::max(color.address+color.bytes,keys.address+keys.bytes);
+        auto readable = [&](gpu::BufferRange plane, size_t alignment) {
+            const auto [base,n] = plane;
+            if (mappings.gpu_readable(engine,base,n)) return true;
+            // A split must stay in one reservation with the other plane.
+            // Count only disjoint, GPU-readable whole tiles of this plane.
+            if (!independent_vm->contains(lo,hi-lo)) return false;
+            size_t covered = 0;
+            for (const auto& m : mappings.query_mappings()) {
+                const auto start = std::max(base,m.address), end = std::min(base+n,m.address+m.size);
+                if (start >= end) continue;
+                if (start % alignment || end % alignment || !(m.protection & 0x10) ||
+                    !engine.gpu_readable(start,end-start)) return false;
+                covered += end-start;
+            }
+            return covered == n;
+        };
+        if (!readable(color,65536)) missing(color.address,color.bytes);
+        if (!readable(keys,4096)) missing(keys.address,keys.bytes);
+        return true;
     }
 
     // AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp:
@@ -501,6 +542,8 @@ class Snapshotter {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
+                    if (independent_vm && bank == 0xc && pixel && pixel->direct_images[i] &&
+                        (*image)[6] && ordered_dcc_sample(state,*pixel,bound,*image)) continue;
                     try {
                         auto t = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
                         fetch(t.address, t.size);
@@ -869,11 +912,13 @@ public:
         return indexed_dependencies();
     }
 
-    CapturedResources indexed_dependencies(size_t draw = 0, size_t dispatch = 0) {
+    CapturedResources indexed_dependencies(size_t draw = 0, size_t dispatch = 0,
+                                           const services::ScopedVm* independent = nullptr) {
         if (draw >= submission.commands.words.size() || dispatch >= submission.commands.words.size())
             throw std::runtime_error("invalid_feedback_offsets");
         feedback_draw = draw;
         feedback_copy = dispatch;
+        if (!draw && !dispatch && !copy_inputs) independent_vm = independent;
         // Preserve all reads, including an input that aliases a release label.
         // The write journal must reject such a label before publication.
         indexed_inputs = true;

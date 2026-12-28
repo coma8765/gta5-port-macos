@@ -238,6 +238,9 @@ int main() try {
                        0xc0064900, 0x528, 0x40000000, label + 8, 0, 31, 2, 0,
                        0xc0064900, 0x528, 0x42000000, label + 16, 0, 42, 0, 0});
     for (bool fresh : {false, true}) check(scoped_queue_work(capture, fresh) == ScopedQueueWork::indexed);
+    bool independent_inputs = true;
+    check(scoped_feedback_offsets(capture,&independent_inputs) == std::pair<size_t,size_t>{0,0});
+    check(!independent_inputs);
     const auto plan = plan_scoped_indexed(capture);
     check(plan.handle == 4 && plan.index == 1 && plan.argument == (9ull << 32 | 7) &&
           plan.draws == offsets && plan.sync.releases == 4 && plan.sync.acquires == 1 &&
@@ -459,7 +462,9 @@ int main() try {
         const auto checked = plan_scoped_indexed(mixed);
         auto raw = mixed;
         raw.resources.clear();
-        check(scoped_feedback_offsets(raw) == std::pair<size_t,size_t>{47,dispatch});
+        independent_inputs = true;
+        check(scoped_feedback_offsets(raw,&independent_inputs) == std::pair<size_t,size_t>{47,dispatch});
+        check(!independent_inputs);
         const auto missing = diagnostic(raw, false, 32, "missing_range", "resource");
         check(missing.address == 0x900000 && missing.bytes == 8);
         check(checked.offscreen_draw == 47 && checked.offscreen_dispatch == dispatch &&
@@ -678,7 +683,8 @@ int main() try {
         stream.insert(stream.end(), {0xc0033500,3,3,3,0});
         barrier();
         stream.insert(stream.end(), {0xc0064900,0x528,0x40000000,label,0,31,0,0});
-        check(scoped_feedback_offsets(input) == std::pair<size_t,size_t>{0,0});
+        check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
+        check(independent_inputs);
         const auto ordered = plan_scoped_indexed(input);
         check(!ordered.handle && !ordered.sync.interrupt && !ordered.offscreen_draw &&
               ordered.draws == std::vector<size_t>{first,second} &&
