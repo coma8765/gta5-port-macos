@@ -129,6 +129,10 @@ struct OrderedReplayCompletion {
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
 };
 
+// Only the compatibility launcher and historical offline captures need
+// compensation for a legacy CPU that could lose nonzero clear colors.
+enum class ColorWritePolicy { guest, legacy_lighting };
+
 // Serial, synchronous replay. Each call verifies and executes the current
 // submission and leases its bytes after successful Metal completion.
 class PersistentOrderedReplay {
@@ -137,7 +141,7 @@ class PersistentOrderedReplay {
 
 public:
     using ResolveDraw = std::function<OrderedReplayArtifact(const CommandEvent&, size_t)>;
-    explicit PersistentOrderedReplay(bool optimized = false);
+    explicit PersistentOrderedReplay(bool optimized = false, ColorWritePolicy = ColorWritePolicy::guest);
     ~PersistentOrderedReplay();
     OrderedReplayCompletion run(const SubmissionCapture&, const OrderedReplayInput&, const ResolveDraw&);
 };

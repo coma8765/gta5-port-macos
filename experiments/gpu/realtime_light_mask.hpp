@@ -1,6 +1,7 @@
 #pragma once
 
 #import <Metal/Metal.h>
+#include "compiled_artifact.hpp"
 #include "realtime_light_geometry.hpp"
 #include "gpu/shader/primitive.hpp"
 #include "gpu/surface_history.hpp"
@@ -44,6 +45,15 @@ struct LightMaskPass {
 };
 
 enum class LightAction { normal, preserve_rgb, cover_tiles };
+
+// The shared session follows the guest masks and blend state for every draw.
+// Skip even decoding legacy signatures when no overrides are permitted.
+inline auto color_actions(ColorWritePolicy policy, auto legacy_plan) {
+    auto actions = policy == ColorWritePolicy::legacy_lighting ? legacy_plan() : std::vector<LightAction>{};
+    return [actions = std::move(actions)](size_t i) {
+        return actions.empty() ? LightAction::normal : actions.at(i);
+    };
+}
 
 template<size_t N>
 std::array<Word, N> light_program_words(Address entry, std::span<const Snapshot> snapshots) {

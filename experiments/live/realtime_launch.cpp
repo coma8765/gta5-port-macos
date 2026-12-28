@@ -276,7 +276,7 @@ class Renderer {
 
 public:
     Renderer(const RealtimeOptions& options, const std::filesystem::path& requests,
-             const std::shared_ptr<MenuTrace>& trace)
+             const std::shared_ptr<MenuTrace>& trace, gpu::ColorWritePolicy color_writes)
         : shaders(options.shader_library, requests.empty() ? gpu::RealtimeShaderCache::Bootstrap::require_index
                                                           : gpu::RealtimeShaderCache::Bootstrap::on_demand,
                   options.worker_optimizations, (options.window || !options.shader_exporter.empty()) ? gpu::RealtimeShaderCache::Capacity::extended
@@ -284,7 +284,8 @@ public:
                   options.window ? std::function<void(bool)>([ui = options.window](bool active) {
                       ui->shader_stall(active);
                   }) : std::function<void(bool)>{}, options.prepare_shaders),
-          replay(options.worker_optimizations), async_gpu(options.async_gpu), window(options.window), shader_requests(requests),
+          replay(options.worker_optimizations, color_writes), async_gpu(options.async_gpu), window(options.window),
+          shader_requests(requests),
           exporter(options.shader_exporter, options.prepare_shaders, options.shader_store),
           store(options.shader_store), preparing(options.prepare_shaders) {
         if (const auto* flag = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING"))
@@ -550,7 +551,8 @@ SessionRender session_renderer(RealtimeOptions options) {
         const std::stop_token stop;
         if (!renderer) {
             if (!options.shader_requests.empty()) gpu::create_shader_requests(options.shader_requests);
-            renderer = std::make_shared<Renderer>(options, options.shader_requests, nullptr);
+            renderer = std::make_shared<Renderer>(options, options.shader_requests, nullptr,
+                                                  gpu::ColorWritePolicy::guest);
         }
         if (options.prepare_shaders) renderer->prepare(input, stop);
         auto completed = renderer->render(input, stop);
@@ -575,7 +577,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
             trace->math(seq, caller, sine, x, y);
         };
     }
-    auto renderer = std::make_shared<Renderer>(options, requests, trace);
+    auto renderer = std::make_shared<Renderer>(options, requests, trace, gpu::ColorWritePolicy::legacy_lighting);
     if (!options.sample_directory.empty() && mkdir(options.sample_directory.c_str(), 0700) != 0)
         throw std::runtime_error("realtime_sample_directory_create_failed");
 

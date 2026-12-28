@@ -468,11 +468,12 @@ struct ReplayCache {
     FillRenderer fills;
     DrawUploads uploads;
     id<MTLBuffer> initial_upload;
-    explicit ReplayCache(bool optimize = false) : optimized(optimize) {
+    ReplayCache(bool optimize, ColorWritePolicy policy) : optimized(optimize), color_writes(policy) {
         archive.configure(device, std::getenv("PS5_RT_PIPELINE_ARCHIVE"),
                           std::getenv("PS5_RT_CAPTURE_PIPELINES"));
     }
     const bool optimized;
+    const ColorWritePolicy color_writes;
     static bool enabled(const char* name) {
         const char* value = std::getenv(name);
         return value && std::string_view(value) == "1";
@@ -1828,9 +1829,9 @@ static_assert(gpu_busy_seconds(1, 6, 2, 3) == 5);
 
 // Plan before creating pipelines because coverage must run on the producer,
 // while the consumer establishes the zero-input behavior.
-std::vector<LightAction> plan_lighting(const OrderedFrameReplay& plan,
-                                       std::span<const OrderedArtifact> artifacts,
-                                       std::span<const Snapshot> snapshots, bool after_suspend) {
+std::vector<LightAction> plan_legacy_lighting(const OrderedFrameReplay& plan,
+                                              std::span<const OrderedArtifact> artifacts,
+                                              std::span<const Snapshot> snapshots, bool after_suspend) {
     std::vector<LightAction> actions(plan.draws.size(), LightAction::normal);
     const auto transparent = [&](SurfaceState state) {
         for (size_t j = 0; j < plan.fills.dispatches(); ++j) {
@@ -1903,7 +1904,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     // Pixel-only replay also publishes output and must validate all effects.
     auto labels = resolve_completion_labels(plan, capture);
     std::optional<ReplayCache> ephemeral;
-    if (!retained) retained = &ephemeral.emplace();
+    if (!retained) retained = &ephemeral.emplace(false, ColorWritePolicy::legacy_lighting);
     auto& cache = *retained;
     auto device = cache.device;
     if (!device) return 77;
@@ -1917,7 +1918,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     std::vector<PreparedDraw> prepared;
     prepared.reserve(plan.draws.size());
     const auto prepare_draws = [&] {
-        const auto lighting = plan_lighting(plan, artifacts, snapshots, after_suspend);
+        const auto lighting = color_actions(cache.color_writes, [&] {
+            return plan_legacy_lighting(plan, artifacts, snapshots, after_suspend);
+        });
         for (size_t i = 0; i < plan.draws.size(); ++i) {
             const auto& draw = plan.draws[i].packet;
             const auto& compiled = artifacts[i].modules();
@@ -1939,7 +1942,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                                                              proof ? &*proof : nullptr);
             auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                              views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library,
-                                             lighting[i] == LightAction::preserve_rgb ? PipelineVariant::alpha_only : PipelineVariant::normal,
+                                             lighting(i) == LightAction::preserve_rgb ? PipelineVariant::alpha_only : PipelineVariant::normal,
                                              completion && !ephemeral && cache.composition && i + 1 == plan.draws.size(),
                                              completion && !ephemeral && i + 1 < plan.draws.size(),
                                              artifacts[i].linear[0] && !plan.draws[i].sampled[0] &&
@@ -1948,7 +1951,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
             plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
             id<MTLRenderPipelineState> coverage = nil;
-            if (lighting[i] == LightAction::cover_tiles)
+            if (lighting(i) == LightAction::cover_tiles)
                 coverage = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                     views, snapshots, artifacts[i].library, after_suspend, &cache,
                     artifacts[i].stable_library, PipelineVariant::mask_coverage).pipeline;
@@ -2549,11 +2552,12 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
 
 namespace ps5::gpu {
 struct PersistentOrderedReplay::State {
-    explicit State(bool optimized) : cache(optimized) {}
+    State(bool optimized, ColorWritePolicy policy) : cache(optimized, policy) {}
     ReplayCache cache;
 };
 
-PersistentOrderedReplay::PersistentOrderedReplay(bool optimized) : state(std::make_unique<State>(optimized)) {}
+PersistentOrderedReplay::PersistentOrderedReplay(bool optimized, ColorWritePolicy policy)
+    : state(std::make_unique<State>(optimized, policy)) {}
 PersistentOrderedReplay::~PersistentOrderedReplay() = default;
 
 OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& capture,
