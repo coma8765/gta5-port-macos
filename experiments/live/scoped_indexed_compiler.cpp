@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 extern char** environ;
@@ -22,9 +23,11 @@ constexpr int receipt_fd = 3;
 
 struct CompilerProcess {
     int channel[2]{-1,-1};
+    int requests[2]{-1,-1};
     pid_t pid{-1};
 
     ~CompilerProcess() {
+        for (int fd : requests) if (fd != -1) ::close(fd);
         for (int fd : channel) if (fd != -1) ::close(fd);
         if (pid > 0) {
             ::kill(-pid,SIGKILL);
@@ -32,13 +35,18 @@ struct CompilerProcess {
         }
     }
 
-    void start(std::vector<std::string> arguments) {
+    void start(std::vector<std::string> arguments, bool streaming = false) {
         std::vector<char*> argv;
         for (auto& arg : arguments) argv.push_back(arg.data());
         argv.push_back(nullptr);
+        const int one = 1;
         posix_spawnattr_t attr;
         if (::pipe(channel) || ::fcntl(channel[0],F_SETFD,FD_CLOEXEC) ||
-            ::fcntl(channel[1],F_SETFD,FD_CLOEXEC) || posix_spawnattr_init(&attr))
+            ::fcntl(channel[1],F_SETFD,FD_CLOEXEC) ||
+            (streaming && (::socketpair(AF_UNIX,SOCK_STREAM,0,requests) ||
+             ::setsockopt(requests[0],SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one)) ||
+             ::fcntl(requests[0],F_SETFD,FD_CLOEXEC) || ::fcntl(requests[1],F_SETFD,FD_CLOEXEC))) ||
+            posix_spawnattr_init(&attr))
             throw std::runtime_error("indexed_compiler_pipe");
         posix_spawn_file_actions_t io;
         if (posix_spawn_file_actions_init(&io)) {
@@ -52,6 +60,7 @@ struct CompilerProcess {
             !posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT) &&
             !posix_spawnattr_setpgroup(&attr,0) &&
             !posix_spawn_file_actions_adddup2(&io,channel[1],receipt_fd) &&
+            (!streaming || !posix_spawn_file_actions_adddup2(&io,requests[1],4)) &&
             !posix_spawn_file_actions_addopen(&io,STDIN_FILENO,"/dev/null",O_RDONLY,0) &&
             !posix_spawn_file_actions_addopen(&io,STDOUT_FILENO,"/dev/null",O_WRONLY,0) &&
             !posix_spawn_file_actions_adddup2(&io,STDOUT_FILENO,STDERR_FILENO) &&
@@ -62,9 +71,22 @@ struct CompilerProcess {
         pid = child;
         ::close(channel[1]);
         channel[1] = -1;
+        if (streaming) {
+            ::close(requests[1]);
+            requests[1] = -1;
+        }
     }
 
-    std::vector<uint8_t> receive(size_t expected, std::stop_token stop) {
+    void advance(const gpu::IndexedManifestHash& capture, const gpu::IndexedManifestHash& context) {
+        // Only one fixed-size request can be outstanding. A broken
+        // exporter must not block the graphics queue or raise SIGPIPE.
+        const std::array record{capture,context};
+        ssize_t n;
+        do { n = ::send(requests[0],record.data(),64,MSG_DONTWAIT); } while (n<0 && errno==EINTR);
+        if (n!=64) throw std::runtime_error("indexed_compiler_request");
+    }
+
+    std::vector<uint8_t> receive(size_t expected, std::stop_token stop, bool more = false) {
         using namespace std::chrono_literals;
         const auto deadline = std::chrono::steady_clock::now() + 9min;
         std::vector<uint8_t> bytes(expected+1);
@@ -85,6 +107,10 @@ struct CompilerProcess {
                 if (n < 0) throw std::runtime_error("indexed_compiler_read");
                 used += n;
                 if (used > expected) throw std::runtime_error("invalid_indexed_receipt");
+                if (more && used == expected) {
+                    bytes.resize(used);
+                    return bytes;
+                }
                 if (n) continue;
                 io.fd = -1;
             }
@@ -98,7 +124,7 @@ struct CompilerProcess {
             pid = -1;
             if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
                 throw std::runtime_error("indexed_compiler_failed");
-            if (used != expected) throw std::runtime_error("invalid_indexed_receipt");
+            if (more || used != expected) throw std::runtime_error("invalid_indexed_receipt");
             bytes.resize(used);
             return bytes;
         }
@@ -189,14 +215,42 @@ namespace ps5::runtime::live_profile {
 gpu::IndexedPair IndexedCompilerJob::compile_window(const IndexedCompilerTools& tools,
         const gpu::SubmissionCapture& capture, const gpu::IndexedPairRequest& request,
         std::span<const uint8_t> context, std::stop_token stop) {
+    return IndexedWindowBatch(tools,request.ordinal,1,stop).compile(capture,request,context);
+}
+
+struct IndexedWindowBatch::State {
+    IndexedCompilerJob job;
+    CompilerProcess process;
+    IndexedCompilerTools tools;
+    size_t next, remaining;
+    std::stop_token stop;
+    State(const IndexedCompilerTools& config, size_t first, size_t count, std::stop_token cancel)
+        : tools(config), next(first), remaining(count), stop(cancel) {}
+};
+
+IndexedWindowBatch::IndexedWindowBatch(const IndexedCompilerTools& tools, size_t first, size_t count,
+                                       std::stop_token stop) {
     if (stop.stop_requested()) throw std::runtime_error("cancelled");
     for (const auto* path : {&tools.python,&tools.indexed_pack,&tools.first_draw,
                              &tools.spirv_val,&tools.translate_stage})
         if (!path->is_absolute()) throw std::runtime_error("invalid_indexed_compiler_path");
-    if (capture.origin!=gpu::Origin::live || capture.queue_id!=1 || request.ordinal>=4096 ||
+    if (!count || count>gpu::max_submission_resources || first>=4096 || count>4096-first)
+        throw std::runtime_error("invalid_indexed_window");
+    state = std::make_unique<State>(tools,first,count,stop);
+}
+
+IndexedWindowBatch::~IndexedWindowBatch() = default;
+
+gpu::IndexedPair IndexedWindowBatch::compile(const gpu::SubmissionCapture& capture,
+        const gpu::IndexedPairRequest& request, std::span<const uint8_t> context) {
+    // Poison the job on any exception. Never continue after an invalid receipt.
+    auto current = std::move(state);
+    if (!current || !current->remaining || request.ordinal!=current->next ||
+        capture.origin!=gpu::Origin::live || capture.queue_id!=1 ||
         request.offset>=capture.commands.words.size() || context.size()<56 || context.size()>56+4096*24)
         throw std::runtime_error("invalid_indexed_window");
-    IndexedCompilerJob job;
+    auto& [job,process,tools,next,remaining,stop] = *current;
+    if (stop.stop_requested()) throw std::runtime_error("cancelled");
     auto save = [&](const fs::path& path, std::span<const uint8_t> data) {
         std::ofstream out(path,std::ios::binary);
         out.write(reinterpret_cast<const char*>(data.data()),data.size());
@@ -207,24 +261,35 @@ gpu::IndexedPair IndexedCompilerJob::compile_window(const IndexedCompilerTools& 
         return hash;
     };
     const auto frame=fs::path(job.directory)/"frame.ps5s", wire=fs::path(job.directory)/"context";
-    const auto hash=save(frame,gpu::encode_submission(capture)), state=save(wire,context);
-    CompilerProcess process;
-    process.start({tools.python,"-E","-s","-B",tools.indexed_pack,frame,job.root(),"--sha256",hex(hash),
-                   "--first-draw",tools.first_draw,"--spirv-val",tools.spirv_val,
-                   "--translate-stage",tools.translate_stage,"--receipt-fd",std::to_string(receipt_fd),
-                   "--window",wire,"--window-sha256",hex(state)});
+    const auto hash=save(frame,gpu::encode_submission(capture)), context_hash=save(wire,context);
+    if (process.pid < 0) {
+        std::vector<std::string> args{tools.python,"-E","-s","-B",tools.indexed_pack,frame,job.root(),
+            "--sha256",hex(hash),"--first-draw",tools.first_draw,"--spirv-val",tools.spirv_val,
+            "--translate-stage",tools.translate_stage,"--receipt-fd",std::to_string(receipt_fd),
+            "--window",wire,"--window-sha256",hex(context_hash)};
+        if (remaining>1) args.insert(args.end(),{"--window-count",std::to_string(remaining)});
+        process.start(std::move(args),remaining>1);
+    } else {
+        process.advance(hash,context_hash);
+    }
     std::vector<uint8_t> expected{'I','P','W','1'};
     expected.insert(expected.end(),hash.begin(),hash.end());
-    expected.insert(expected.end(),state.begin(),state.end());
+    expected.insert(expected.end(),context_hash.begin(),context_hash.end());
     for (auto v : {request.ordinal,request.offset})
         for (int i=0;i<4;++i) expected.push_back(uint8_t(v>>(8*i)));
     gpu::IndexedManifestHash pin;
-    const auto reply=process.receive(expected.size()+pin.size(),stop);
+    const auto reply=process.receive(expected.size()+pin.size(),stop,remaining>1);
     if (!std::equal(expected.begin(),expected.end(),reply.begin()) ||
         !fs::is_directory(fs::symlink_status(job.root())))
         throw std::runtime_error("indexed_window_receipt_mismatch");
     std::copy_n(reply.begin()+expected.size(),pin.size(),pin.begin());
     if (stop.stop_requested()) throw std::runtime_error("cancelled");
-    return gpu::import_indexed_window(capture,request,job.root(),pin);
+    auto pair = gpu::import_indexed_window(capture,request,job.root(),pin);
+    if (--remaining) {
+        fs::remove_all(job.root());
+        ++next;
+        state = std::move(current);
+    }
+    return pair;
 }
 }

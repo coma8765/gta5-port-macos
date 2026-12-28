@@ -464,8 +464,8 @@ A mixed submission with a pre-wait indexed prefix requires a rebuilt
 `first_draw` supporting `--indexed-window` and an indexed-capable
 `translate_stage`. A verified tiled BGRA8 store and global acquire must
 precede the contiguous retained draws. Only uncompressed SW_64KB_R_X
-attachments without auxiliary planes are accepted. Each projected draw
-uses a private job and keeps its global ordinal across 256-draw batches.
+attachments without auxiliary planes are accepted. One private exporter handles up to
+256 consecutive projections. Each draw keeps its global ordinal across batches.
 The ICW1 context carries that ordinal, the packet offset, the inventory
 digest and the ordered CX, SH and UC register banks. The IPW1 pipe reply
 pins both the projected PS5S and ICW1 digests, ordinal, offset and manifest.
@@ -474,7 +474,17 @@ Independent packs continue to require IPN1.
 Only declared direct read-only buffers and verified Standard64KB BGRA
 samples with the checked sampler may accompany supported vertex fetches.
 The renderer shares identical Metal functions within one submission.
-The compiler still exports each selected pair separately. Rendering stages
+The exporter still invokes `first_draw` on each projected draw. Only exact
+matches of the stage and complete SPIR-V bytes can reuse validation and
+Metal translation inside that job. The 4 MiB cache holds binary, source
+and ABI bytes. A miss or full cache runs the tools normally. Each draw
+rechecks reflection against its own metadata and gets a new manifest.
+
+The exporter flushes each IPW1 receipt before waiting for the next pair
+of input digests on a private socket. The host imports that result before
+replacing either input. Final EOF and a successful exit are required before
+Metal replay. Cancellation or a failed receipt discards the entire submission.
+Rendering stages
 a single replacement in the ordered journal. The display suffix and final
 commit remain responsible for presentation and publication.
 
@@ -482,7 +492,7 @@ For a generated cross-build check with those variables set, run
 `indexed_stage_request_test --write-window FRAME CONTEXT` in a private
 scratch directory and pass both paths to
 `scoped_indexed_draw_test --compiled-window FRAME CONTEXT`. This exercises
-global ordinal 256 through the real compiler pipe and importer.
+global ordinals 255 and 256 through one real compiler job and importer.
 
 For final acceptance, rebuild the scoped runner and `first_draw` from the
 same revision and rebuild `translate_stage` from `tools/anyps5/metal`.

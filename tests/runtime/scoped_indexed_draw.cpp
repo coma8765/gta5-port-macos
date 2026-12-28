@@ -674,11 +674,17 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
                         output+16,[&] { unchanged(); return 23ull; },owned,[&] { unchanged(); return 29ull; },
                         nullptr,vm,completion,&audit,queue);
                 };
-                auto stale=tools;
-                stale.spirv_val="/inventory";
-                try { submit(stale); check(false); }
-                catch (const std::runtime_error& e) { check(std::string_view(e.what())=="indexed_window_receipt_mismatch"); }
-                unchanged();
+                auto reject_job = [&](const char* mode,std::string_view reason) {
+                    auto stale=tools;
+                    stale.spirv_val=mode;
+                    try { submit(stale); check(false); }
+                    catch (const std::runtime_error& e) { check(e.what()==reason); }
+                    unchanged();
+                };
+                reject_job("/inventory","indexed_window_receipt_mismatch");
+                reject_job("/late-state","indexed_window_receipt_mismatch");
+                reject_job("/late-exit","indexed_compiler_failed");
+                reject_job("/late-tail","invalid_indexed_receipt");
                 const auto result=submit(tools);
                 check(result.handle==1 && result.index==slot && audit.shared_flips==1 &&
                       !audit.specialized_attempts && retained_video.retired_surface_sequence(slot)==1 &&
@@ -1044,15 +1050,21 @@ int main(int argc, char** argv) try {
         };
         const auto capture=gpu::decode_submission(read(argv[2]));
         const auto context=read(argv[3]);
-        const auto pass=decode_indexed_context(capture,256,context);
-        const auto vs=indexed_detail::program(capture,pass.sh,true,pass.draw);
-        const auto ps=indexed_detail::program(capture,pass.sh,false,pass.draw);
-        const gpu::IndexedPairRequest request{256,pass.draw,pass.index,pass.uc.at(0x24a),
-            vs.entry,ps.entry,pass.cx.at(0x8e),pass.cx.at(0x8f),pass.cx.at(0x1c5)};
         const auto tools=indexed_live_tools();
         check(tools.has_value());
-        const auto pair=IndexedCompilerJob::compile_window(*tools,capture,request,context,{});
-        check(pair.draw.packet_word_offset==pass.draw && pair.draw.vertex_count==pass.index.count);
+        IndexedWindowBatch batch(*tools,255,2,{});
+        auto pass=decode_indexed_context(capture,256,context);
+        const auto vs=indexed_detail::program(capture,pass.sh,true,pass.draw);
+        const auto ps=indexed_detail::program(capture,pass.sh,false,pass.draw);
+        for (size_t ordinal : {255,256}) {
+            auto current=pass;
+            if (ordinal==255) current.draw-=5;
+            const auto wire=indexed_context_wire(ordinal,current,{});
+            const gpu::IndexedPairRequest request{ordinal,current.draw,current.index,current.uc.at(0x24a),
+                vs.entry,ps.entry,current.cx.at(0x8e),current.cx.at(0x8f),current.cx.at(0x1c5)};
+            const auto pair=batch.compile(capture,request,wire);
+            check(pair.draw.packet_word_offset==current.draw && pair.draw.vertex_count==current.index.count);
+        }
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--retained") {
