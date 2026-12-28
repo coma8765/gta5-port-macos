@@ -6,11 +6,15 @@ This is a research backend for the checked CPU runtime on Apple silicon. Automat
 
 [Frame, CPU, memory and service diagrams](arm-frame-flow.md)
 
-Generated primary launches require `PS5_EXPERIMENT_ARM_RUNTIME=1` and
-`PS5_EXPERIMENT_ARM_NATIVE=1`. Leave both unset for the same behavior.
-Remove old overrides from launch scripts. An incompatible value stops launch
-with `arm_runtime_configuration` and identifies the option. The diagnostic
-`PS5_EXPERIMENT_ARM_SERVICE_RESUME=verify` remains available.
+A generated build runs the optimized native path automatically. Use automatic
+selection or the checked FEX selector. Other execution selectors fail with
+`arm_runtime_requires_native`. A conflicting component setting fails with
+`arm_runtime_configuration`. Checkpoint diagnostics use their own state format.
+Use a separate no-header build for reference backends and training traces.
+The diagnostic `PS5_EXPERIMENT_ARM_SERVICE_RESUME=verify` remains available.
+
+Rebuild the FEX prefix with the updated code-buffer patch. It reserves the
+large JIT buffer at startup so prepared fallback blocks survive growth.
 
 Regenerate private headers before rebuilding. Version 2 emits one optimized
 graph per root. Startup text and a graph trace select combined generation.
@@ -144,10 +148,9 @@ Compare physical entries and calls to a separate matched control for the
 legacy counts. Keep both traces private.
 
 Run `cpu.native_owner` with the generated fixture for exact routing checks.
-For the paired microbenchmark, run
+For the native microbenchmark, run
 `python3 -B tests/cpu/native_owner.py BUILD/native_owner_test --benchmark`
-under the exclusive host lock on an idle machine. It alternates the control
-and preset in both orders with the same work and no dispatch tracing.
+under the exclusive host lock on an idle machine. Use separate builds for comparisons.
 
 ## Build and run
 
@@ -177,7 +180,7 @@ python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 \
   --graph-trace "$PRIVATE/path.bin" --graph-offsets --output "$PRIVATE/expanded.hpp"
 ```
 
-The existing `PS5_EXPERIMENT_ARM_NATIVE` switch controls execution. Omitting the new offline option keeps the original program. The full table records publications throughout the application, including startup. It has no per-site execution counts before the measured window. The compiler first selects the same gameplay inputs with `--blocks`, then appends distinct supplemental shapes with no assigned retirement weight. This does not change the fallback precompile hints.
+Omitting the new offline option keeps the original program. The full table records publications throughout the application, including startup. It has no per-site execution counts before the measured window. The compiler first selects the same gameplay inputs with `--blocks`, then appends distinct supplemental shapes with no assigned retirement weight. This does not change the fallback precompile hints.
 
 Every reduced record must agree with its full-table ID, start, instruction count and bytes. Conflicting bytes or overlapping decoded instructions reject the extension. Empty shapes, entries beginning with a service trap, incomplete decodes and incorrect counts cannot supply supplemental code. Existing instruction lowering determines the supported portions. Checked side exits still handle gaps. The compiler retains the original lookup entries when additional code changes block boundaries. Graph selection and executable validation can still change. Compare the full replay as well as the steady window.
 
@@ -219,8 +222,7 @@ Including the page crossing must reproduce the declared count. Each entry
 is limited to 64 instructions and the table to 1,024 instructions in total.
 
 The compiler emits a separate table and keeps the original entries, direct
-edges, warm hints and validation spans intact. With
-`PS5_EXPERIMENT_ARM_RUNTIME=1`, admission also checks the full bytes across
+edges, warm hints and validation spans intact. Admission also checks the full bytes across
 both immutable pages. Only the admitted dispatcher uses this table on a
 lookup miss. Each instruction uses its ordinary guards and costs one charge
 on retirement. Continuing across the gap within a productive ARM entry
@@ -238,7 +240,7 @@ cmake -S . -B "$TRAIN" "${BUILD_ARGS[@]}" -DPS5_FEXCORE=ON \
   -DPS5_CPU_AUTO_PGO=OFF -DPS5_CPU_PROFILE_GENERATE=ON \
   -DPS5_ARM_PROFILE_WINDOW="$AFTER:$END"
 cmake --build "$TRAIN" --target ps5_live
-PS5_EXPERIMENT_ARM_NATIVE=1 python3 -B tools/arm_profile.py \
+python3 -B tools/arm_profile.py \
   --window "$AFTER:$END" --reference "$REFERENCE/stderr.log" --output "$PROFILE" \
   -- "$TRAIN/ps5_live" "${LIVE_ARGS[@]}"
 cmake -S . -B "$EVAL" "${BUILD_ARGS[@]}" -DPS5_FEXCORE=ON \
@@ -269,21 +271,15 @@ time, engine transitions and final drain in the comparison.
 
 ## Live execution without a frame deadline
 
-Use `PS5_EXPERIMENT_ARM_NATIVE=1` with a prepared native build. Choose the scope with `PS5_EXPERIMENT_ARM_CLOCKLESS`. A guest running without a wall-clock deadline can take longer than the ordinary slice. Keep host cancellation available.
+Generated live builds use clockless execution after admission. A guest running without a wall-clock deadline can take longer than the ordinary slice. Keep host cancellation available.
 
-| Value | Startup execution | Continued execution after a verified submission |
-|---|---|---|
-| Unset or `0` | Normal deadline | Normal frame budget |
-| `1` | Normal deadline | Omit the deadline on eligible native frames |
-| `all` | Omit the deadline after successful preparation on an eligible full live launch | Continue the admitted policy |
+The launcher sets `PS5_EXPERIMENT_ARM_CLOCKLESS=all` automatically. The live launcher checks its finite preparation deadline first. Admission requires launch mode, an active ARM dispatcher, the normal upload timeout, a nonzero dispatch limit, dynamic graphics, submission continuation, upload slices, preserved join time and a cancellation token that can still stop the launch. Qualification and preparation-only runs keep their limits. Supplying `all` to a session with a finite deadline leaves that deadline intact.
 
-Only the exact lowercase value `all` can admit startup execution without a deadline. The live launcher checks its finite preparation deadline first. Admission requires launch mode, an active ARM dispatcher, the normal upload timeout, a nonzero dispatch limit, dynamic graphics, submission continuation, upload slices, preserved join time and a cancellation token that can still stop the launch. Qualification and preparation-only runs keep their limits. Supplying `all` to a session with a finite deadline leaves that deadline intact.
-
-Both options preserve cancellation, instruction and dispatch limits, service and stop addresses, faults, GPU dependencies, host timing measurements and guest-visible clocks. A later finite request restores deadline checks.
+Generated launches preserve cancellation, instruction and dispatch limits, service and stop addresses, faults, GPU dependencies, host timing measurements and guest-visible clocks. A later finite request restores deadline checks.
 
 ### Verify the selected scope
 
-Run the same input with the option unset and with the desired scope. Compare charged guest work, frame records, output hashes and terminal state. With detailed timing, `ARM_DEADLINE` and `ARM_DUE` report the frame number, actual deadline clock reads and bypassed reads. The former covers the checked adapter and the latter covers FEX preparation and polling. For an admitted `all` launch check for zero reads in both streams starting at frame one. With `1`, check continued frames. A native span can skip a polling location entirely, which also omits that location from the bypass count.
+Use matching inputs on the reference and generated builds. Compare charged guest work, frame records, output hashes and terminal state. With detailed timing, `ARM_DEADLINE` and `ARM_DUE` report the frame number, actual deadline clock reads and bypassed reads. The former covers the checked adapter and the latter covers FEX preparation and polling. For an admitted `all` launch check for zero reads in both streams starting at frame one. A native span can skip a polling location entirely, which also omits that location from the bypass count.
 
 Measure fallback independently. Subtract consecutive cumulative counts, using zero before frame one. Take native entries from the third number after `ARM_NATIVE` and fallback calls from the fourth number after `FEX_FRAME`. Divide fallback calls by the sum of both counts for each nonempty frame. Report the peak as well as the aggregate. A change to deadline handling can reduce native entries and raise the ratio even when fallback calls stay constant. This ratio does not measure time. Use separate counters-only launches for timings.
 
@@ -397,16 +393,14 @@ arithmetic accuracy and the safety of any future scheduling change open.
 
 ### Host affinity across GPU fences
 
-Set `PS5_EXPERIMENT_ARM_WORKER_FENCES=1` alongside the native experiment
-to keep a child on its host while GPU writes are pending. A disjoint access
+Generated builds keep a child on its host while GPU writes are pending. A disjoint access
 leaves the fence intact. When the engine must retire GPU writes, the worker
 parks while the session owner performs the existing synchronous retirement
 and callback. The worker resumes after publication or receives the original
 exception. Nested writeback on the owner is supported. Recursive guest
 dispatch and host release during the handoff are rejected.
 
-The default still schedules a pending child quantum on the owner. In
-`ARM_NATIVE_THREADS`, the experimental path counts the child handoff once.
+In `ARM_NATIVE_THREADS`, a child handoff counts once.
 `gpu_owner_runs` counts whole quanta redirected to the owner. Engine access
 remains serialized, including during GPU publication.
 
@@ -449,8 +443,7 @@ including scheduler transitions, outputs and final state in both orders.
 
 Combined generation includes compiled services. For a standalone build
 add `--compiled-services` to the usual program options. Build with `-DPS5_ARM_SERVICE_RESUME=ON`. The
-generated hooks are inert unless `PS5_EXPERIMENT_ARM_RUNTIME=1` selects
-the runtime preset on a compatible primary launch. The preset supplies
+generated hooks run after admission. The live launcher supplies
 clockless execution, page spans, worker fences, shared inputs, SMEM scratch,
 lazy state and service resume. The diagnostic `verify` mode disables compiled
 calls so that the continuation can be checked independently.
@@ -570,7 +563,7 @@ the fraction of a frame spent in mapping or validation. Time a separate
 build with statistics off.
 
 With `PS5_ARM_NATIVE_FIXTURE=ON`, run `cpu.native_host_spans` and its
-`_no_pages` and `_no_native` variants. Build `native_host_spans_bench`
+`_no_pages` variant. Build `native_host_spans_bench`
 explicitly to exercise synthetic list and scratch sequences. It checks
 contents and publication ordering and retains fixture-only counters.
 Use the same binary with the switch unset, set to `1` and set to
@@ -584,7 +577,7 @@ Use the same binary with the switch unset, set to `1` and set to
 
 ### Private block traces
 
-For a separate diagnostic build, set `-DPS5_ARM_TRACE_FRAME=N` with a positive frame sequence. The default is `OFF`. Frame 1 includes native execution before the first frame report. Use the normal native launch with `PS5_EXPERIMENT_ARM_NATIVE=1`, detailed timing (`PS5_FEX_TIMING=1`) and `PS5_ARM_PRIVATE_TRACE` pointing to a fresh file in a private directory. Keep the trace out of source control and avoid timing comparisons with this build.
+For a separate diagnostic build, set `-DPS5_ARM_TRACE_FRAME=N` with a positive frame sequence. The default is `OFF`. Frame 1 includes native execution before the first frame report. Use the normal native launch with detailed timing (`PS5_FEX_TIMING=1`) and `PS5_ARM_PRIVATE_TRACE` pointing to a fresh file in a private directory. Keep the trace out of source control and avoid timing comparisons with this build.
 
 The binary input to `--region-trace` contains little-endian 64-bit guest PCs. Each successful block entry contributes one PC, even if a later guard refuses. Zero ends each dispatch with at least one such entry. The limit is 8,000,000 words including delimiters. At the selected frame report, the recorder publishes a complete file with mode 0600 and never replaces an existing destination. Empty, oversized or failed recordings leave guest execution running and report a diagnostic without the path or PCs.
 
@@ -598,7 +591,7 @@ Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty re
 
 ### Connected graphs
 
-With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Keep `PS5_EXPERIMENT_ARM_NATIVE=1` for the replay. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
+With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
 
 Add `--graph-edge-accounting` to `--graph-trace` to experiment with moving
 instruction and block counter updates to graph edges. This offline option
@@ -653,9 +646,7 @@ Add `--graph-state-transfer` to `--graph-trace PATH --graph-offsets` for
 an experimental private header. This includes flag flow. The default
 generator and public entry signatures stay unchanged. For a matched
 comparison, use identical profile, trace, startup, fixed page and accounting
-settings. Omit only the transfer switch from the control. In a runtime
-build with the shared preset, use `PS5_EXPERIMENT_ARM_RUNTIME=1` in both
-arms. The compiler switch adds no environment variables.
+settings. Omit only the transfer switch from the control. The compiler switch adds no environment variables.
 
 The generator propagates uses backward through verified successors.
 Each entry also needs every register that a predecessor may have changed,
@@ -753,7 +744,7 @@ includes loop and dispatch work.
 
 ### Native data validation counts
 
-For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0`. Collect the `ARM_MEMORY` rows and the applicable diagnostics below from stderr. The option defaults to OFF. Leave it off for timing comparisons.
+For a separate diagnostic build, add `-DPS5_ARM_MEMORY_STATS=ON` to the evaluation configuration with the same generated native header. Rebuild the runner and repeat the same verified workload with `PS5_FEX_TIMING=0`. Collect the `ARM_MEMORY` rows and the applicable diagnostics below from stderr. The option defaults to OFF. Leave it off for timing comparisons.
 
 Each row covers one frame since the previous report, including startup in the first row. Columns after the marker are
 
@@ -1184,7 +1175,7 @@ ctest --test-dir "$build" -R '^cpu\.native_(window_replay|memory|memory_stats)$'
 ```
 
 Rebuild the signed runner and repeat the same verified workload twice with
-`PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0 PS5_ARM_WINDOW_REPLAY=1`.
+`PS5_FEX_TIMING=0 PS5_ARM_WINDOW_REPLAY=1`.
 Without the last switch the dispatcher allocates no replay buffer. Keep only
 the aggregate `ARM_WINDOW` lines for this analysis. Check frame counts,
 native charges, fallback and output hashes against the reference separately.

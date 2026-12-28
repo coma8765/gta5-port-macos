@@ -6,7 +6,7 @@ with `-DPS5_ARM_PC_SAMPLE=ON`. The default is OFF. Build `ps5_live` and
 in the build directory.
 
 Use a fresh private working directory for each local realtime launch. Set
-`PS5_EXPERIMENT_ARM_NATIVE=1` and `PS5_ARM_PC_SAMPLE=1821:1940` in the launch
+`PS5_ARM_PC_SAMPLE=1821:1940` in the launch
 environment for an inclusive interval of this length. Choose a first frame of
 at least 2 and at most 600 frames ending within the launch. Use zero frame lag
 when comparing the boundaries with the previous guest return. The launch

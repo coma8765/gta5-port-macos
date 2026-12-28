@@ -87,15 +87,14 @@ static void handoff() {
     std::printf("worker_with_owner_callback_ns %.2f checksum %llu\n", total.count() / count, value);
 }
 
-static void run(bool enabled, bool fences) {
+static void run(bool fences) {
     if (fences) setenv("PS5_EXPERIMENT_ARM_WORKER_FENCES", "1", 1);
     else unsetenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
-    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
     auto cpu = fexcore();
     const auto* timing = std::getenv("PS5_FEX_TIMING");
     const bool detailed = !timing || std::string_view(timing) != "0";
-    require(arm_native_active(*cpu) == enabled, "native execution gate");
-    require(arm_native_service_timing(*cpu) == (enabled && detailed), "native timing gate");
+    require(arm_native_active(*cpu), "native execution gate");
+    require(arm_native_service_timing(*cpu) == detailed, "native timing gate");
     enable_native_instruction_guard(*cpu);
     constexpr uint64_t code = 0x302000, data = 0x310000;
     cpu->map(code, 4096, 5);
@@ -133,15 +132,15 @@ static void run(bool enabled, bool fences) {
     require(cpu->run(ids[1], 1, limit).reason == Reason::budget, "budget");
     step(1);
     const auto before = arm_native::thread_stats(*cpu);
-    require(before.workers == (enabled ? 2 : 0) && before.handoffs == (enabled ? 45 : 0),
+    require(before.workers == 2 && before.handoffs == 45,
             "worker reuse");
     unsigned callbacks = 0;
     const auto owner = std::this_thread::get_id();
     const auto host = [&](unsigned id) { return arm_native::host_id(*cpu, id); };
     const auto first = host(ids[1]), second = host(ids[2]);
-    require(host(ids[0]) == std::thread::id{} && (!enabled ||
+    require(host(ids[0]) == std::thread::id{} &&
             (first != second && first != owner && second != owner &&
-             first != std::thread::id{} && second != std::thread::id{})), "wrong host assignment");
+             first != std::thread::id{} && second != std::thread::id{}), "wrong host assignment");
     constexpr uint64_t label = data+8, target = data+16;
     using Word = std::array<uint8_t, 8>;
     auto get = [&](uint64_t address) {
@@ -156,7 +155,7 @@ static void run(bool enabled, bool fences) {
     require(cpu->defer_gpu_writes(frame, [&] {
         require(owner == std::this_thread::get_id(), "retirement left owner");
         ++callbacks;
-        if (enabled && fences) {
+        if (fences) {
             auto rejected = [](auto attempt) {
                 try {
                     attempt();
@@ -183,7 +182,7 @@ static void run(bool enabled, bool fences) {
     step(2);
     require(!callbacks, "adjacent access drained");
     const auto after_gap = arm_native::thread_stats(*cpu);
-    require(after_gap.handoffs == before.handoffs + unsigned(enabled && fences) &&
+    require(after_gap.handoffs == before.handoffs + unsigned(fences) &&
             after_gap.workers == before.workers, "disjoint child route");
     const auto ack = cpu->run(poll, 64, limit);
     require(ack.reason == Reason::service && ack.state.rax == 11 && !callbacks, "ticket drained");
@@ -191,8 +190,8 @@ static void run(bool enabled, bool fences) {
     require(read.reason == Reason::service && read.state.rax == 42 && callbacks == 1 &&
             get(label) == 11 && get(target) == 42, "publication order");
     const auto after = arm_native::thread_stats(*cpu);
-    require(after.gpu_owner_runs == 3 * unsigned(enabled && !fences) &&
-            after.handoffs == before.handoffs + 3 * unsigned(enabled && fences), "GPU child route");
+    require(after.gpu_owner_runs == 3 * unsigned(!fences) &&
+            after.handoffs == before.handoffs + 3 * unsigned(fences), "GPU child route");
     require(first == host(ids[1]) && second == host(ids[2]), "worker replaced at GPU fence");
     release_guest_host(*cpu, poll);
     release_guest_host(*cpu, load);
@@ -201,7 +200,7 @@ static void run(bool enabled, bool fences) {
 #endif
     step(2);
 #ifdef PS5_ARM_WORKER_SHADOW
-    require(arm_native::worker_shadow_stats(*cpu).resumes == resumes + unsigned(enabled && fences),
+    require(arm_native::worker_shadow_stats(*cpu).resumes == resumes + unsigned(fences),
             "shadow followed owner reroute");
 #endif
     require(get(data) == expected, "shared memory publication");
@@ -210,8 +209,8 @@ static void run(bool enabled, bool fences) {
         const auto start = Clock::now();
         for (unsigned k = 0; k < count; ++k) step(i);
         auto duration = std::chrono::duration<double, std::nano>(Clock::now() - start);
-        std::printf("engine_ns experiment=%d fences=%d guest=%d %.2f\n",
-                    int(enabled), int(fences), i, duration.count() / count);
+        std::printf("engine_ns fences=%d guest=%d %.2f\n",
+                    int(fences), i, duration.count() / count);
     }
     const auto prior = arm_native::thread_stats(*cpu);
     auto callback = create_constructor(*cpu, {.rip=code, .rdi=data});
@@ -219,10 +218,10 @@ static void run(bool enabled, bool fences) {
             arm_native::thread_stats(*cpu).handoffs == prior.handoffs, "exit callback changed hosts");
     release_guest_host(*cpu, ids[1]);
     release_guest_host(*cpu, ids[1]);
-    require(arm_native::thread_stats(*cpu).active_workers == unsigned(enabled) &&
+    require(arm_native::thread_stats(*cpu).active_workers == 1 &&
             host(ids[1]) == std::thread::id{} && second == host(ids[2]), "joined host still parked");
     step(1);
-    require(arm_native::thread_stats(*cpu).active_workers == 2 * unsigned(enabled), "worker re-enqueue");
+    require(arm_native::thread_stats(*cpu).active_workers == 2, "worker re-enqueue");
     const auto tls = cpu->create({.rip=code+32, .fs=data});
     const auto readback = cpu->run(tls, 8, limit);
     require(readback.reason == Reason::service && readback.state.rax == expected, "TLS fallback");
@@ -239,7 +238,7 @@ static void run(bool enabled, bool fences) {
     const auto stats = arm_native::worker_shadow_stats(*cpu);
     require(!stats.unavailable && !stats.mismatches && stats.snapshots == arm_native::thread_stats(*cpu).handoffs,
             "worker capture accounting");
-    require(enabled ? stats.restores >= 40 && stats.resumes > 2000 : !stats.resumes,
+    require(stats.restores >= 40 && stats.resumes > 2000,
             "worker ownership and cross-context restore");
 #endif
 }
@@ -380,7 +379,6 @@ int main() try {
     setenv("PS5_FEX_PRIMARY", "1", 1);
     setenv("PS5_FEX_CONTINUOUS", "1", 1);
     handoff();
-    setenv("PS5_EXPERIMENT_ARM_NATIVE", "1", 1);
     require(!arm_native_active(*unicorn()), "non-native execution leakage");
     require(!arm_native_service_timing(*unicorn()), "non-native timing leakage");
 #ifdef PS5_ARM_WORKER_SHADOW
@@ -388,9 +386,8 @@ int main() try {
     shadow(false);
     shadow(true);
 #endif
-    run(false, true);
-    run(true, false);
-    run(true, true);
+    run(false);
+    run(true);
     retirement_exit(false);
     retirement_exit(true);
 } catch (const std::exception& e) {

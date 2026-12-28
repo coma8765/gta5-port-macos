@@ -30,12 +30,9 @@ struct ReadyQueue {
     bool can_resume(uint64_t handle) const { return handle == data+24; }
 };
 
-void run(std::span<const uint8_t> image, bool native, const char* option, bool match = true, bool bounded = false) {
-    setenv("PS5_EXPERIMENT_ARM_NATIVE", native ? "1" : "0", 1);
-    setenv("PS5_EXPERIMENT_ARM_RUNTIME", option, 1);
-    const bool keep = match && native && std::string_view(option) == "1";
+void run(std::span<const uint8_t> image, bool match, bool bounded = false) {
     auto cpu = cpu::fexcore();
-    check(cpu::arm_native_active(*cpu) == native, "wrong backend");
+    check(cpu::arm_native_active(*cpu), "wrong backend");
     cpu::enable_native_instruction_guard(*cpu);
     cpu->map(code, 4096, 5);
     constexpr auto bytes = 16384 + services::scoped_worker_limit * 4096;
@@ -60,9 +57,9 @@ void run(std::span<const uint8_t> image, bool native, const char* option, bool m
     const auto main = cpu->create({.rip=stub});
     const auto child = cpu->create(prepare(1));
     const auto limit = Clock::now() + std::chrono::seconds(10);
-    check(!cpu::arm_session_active(*cpu) && cpu::prepare_arm_session(*cpu, limit) == keep &&
-          cpu::arm_session_active(*cpu) == keep, "wrong worker admission");
-    runtime::Session session(*cpu, std::array{child}, 64, 1024, keep && !bounded ? Clock::time_point::max() : limit);
+    check(!cpu::arm_session_active(*cpu) && cpu::prepare_arm_session(*cpu, limit) == match &&
+          cpu::arm_session_active(*cpu) == match, "wrong worker admission");
+    runtime::Session session(*cpu, std::array{child}, 64, 1024, match && !bounded ? Clock::time_point::max() : limit);
     std::atomic_bool cancelled{};
     session.bind_cancellation(cancelled);
     auto& waits = session.waits;
@@ -81,7 +78,7 @@ void run(std::span<const uint8_t> image, bool native, const char* option, bool m
     };
     auto event = step(child, 1, 1);
     const auto first = host(child);
-    check(!native || (first != std::thread::id{} && first != owner), "missing child host");
+    check(first != std::thread::id{} && first != owner, "missing child host");
     unsigned published{};
     Clock::time_point start;
     for (unsigned n = 0; n < rounds + 3; ++n) {
@@ -93,7 +90,7 @@ void run(std::span<const uint8_t> image, bool native, const char* option, bool m
             waits.notify_sleepers([&](uint64_t fs) { return fs == initial(1).fs; });
         } else if (n == 2) {
             waits.sleep_on_queue(event, 7);
-            if (keep) {
+            if (match) {
                 // Force a real fence on the first load after the queue wake.
                 // The producer publishes on the calling host before the ADD.
                 cpu->write(initial(1).rsi, std::array<uint8_t,4>{});
@@ -107,28 +104,28 @@ void run(std::span<const uint8_t> image, bool native, const char* option, bool m
         } else {
             waits.park(event, 7);
         }
-        check(!session.has_runnable() && stats().active_workers == unsigned(keep) &&
-              host(child) == (keep ? first : std::thread::id{}), "park lifetime");
+        check(!session.has_runnable() && stats().active_workers == unsigned(match) &&
+              host(child) == (match ? first : std::thread::id{}), "park lifetime");
         waits.wake();
         auto saved = waits.next(traps);
         waits.validate(7);
         check(saved.thread == child && saved.exit.state.rax == n+1, "parked import changed");
         event = step(child, 1, n+2);
-        check(!keep || (host(child) == first && published == unsigned(n >= 2)), "wrong wake route");
+        check(!match || (host(child) == first && published == unsigned(n >= 2)), "wrong wake route");
     }
     auto elapsed = std::chrono::duration<double, std::nano>(Clock::now() - start);
     cpu->profile_frame(1);
     std::array<uint8_t,4> output;
     cpu->read(initial(1).rdi, output);
     check(std::bit_cast<uint32_t>(output) == rounds+4, "lost guest store");
-    check(stats().workers == (!native ? 0 : keep ? 1 : rounds+4) &&
-          stats().handoffs == (native ? rounds+4 : 0) && !stats().gpu_owner_runs && session.ticks() == rounds+4,
+    check(stats().workers == (match ? 1 : rounds+4) &&
+          stats().handoffs == rounds+4 && !stats().gpu_owner_runs && session.ticks() == rounds+4,
           "host creation or guest dispatch count");
-    std::printf("native=%d runtime=%s matched=%d park_resume_ns=%.2f workers=%u checksum=%llu\n",
-                native, option, match, elapsed.count()/rounds, stats().workers, event.exit.state.rax);
+    std::printf("matched=%d park_resume_ns=%.2f workers=%u checksum=%llu\n",
+                match, elapsed.count()/rounds, stats().workers, event.exit.state.rax);
     session.retire(child);
     check(!stats().active_workers && host(child) == std::thread::id{}, "retired worker retained");
-    if (!keep) return;
+    if (!match) return;
 
     // Exercise every scoped slot, including reuse of the retired context.
     std::array<unsigned, services::scoped_worker_limit> ids;
@@ -192,10 +189,7 @@ int main(int argc, char** argv) {
     std::array<uint8_t,43> image;
     check(argc == 2 && std::ifstream(argv[1], std::ios::binary).read(
               reinterpret_cast<char*>(image.data()), image.size()), "missing generated fixture");
-    run(image, false, "1");
-    run(image, true, "1", false);
-    run(image, true, "0");
-    run(image, true, "1");
-    run(image, true, "1", true, true);
-    run(image, true, "0");
+    run(image, false);
+    run(image, true);
+    run(image, true, true);
 }

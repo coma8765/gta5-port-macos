@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = json.loads((ROOT / "docs/plan/ps5-macos-platform/result.schema.json").read_text())
 
 
-def worker(command, timeout):
+def worker(command, timeout, **kwargs):
     if command[0].name == "cpu_test":
         return b'{"contexts_started":2,"cancellation_ms":0.2}'
     if command[1] in ("bench", "bench-pair"):
@@ -27,11 +27,6 @@ def worker(command, timeout):
 
 
 class SerializedReport(unittest.TestCase):
-    def setUp(self):
-        mode = patch.dict(os.environ, PS5_EXPERIMENT_ARM_NATIVE="0")
-        mode.start()
-        self.addCleanup(mode.stop)
-
     def result(self, side_effect, status, reason, stage):
         with patch("subprocess.check_output", side_effect=side_effect):
             report = serialized.measure(Path("build"))
@@ -62,7 +57,6 @@ class SerializedReport(unittest.TestCase):
                 return worker(command, timeout)
             self.assertEqual(timeout, 10)
             self.assertEqual(kwargs.keys(), {"stderr"})
-            self.assertEqual(os.environ["PS5_EXPERIMENT_ARM_NATIVE"], "1")
             os.write(kwargs["stderr"].fileno(),
                      b"ARM_NATIVE_THREADS workers=1 handoffs=0 gpu_owner_runs=0\r\nARM_WARM test\n")
             if failure:
@@ -75,7 +69,7 @@ class SerializedReport(unittest.TestCase):
                 (subprocess.CalledProcessError(77, "cpu_test"), "blocked", "host_unavailable"),
                 (subprocess.CalledProcessError(1, "cpu_test"), "fail", "worker_failed"),
                 (subprocess.TimeoutExpired("cpu_test", 10), "fail", "worker_timeout")):
-            with self.subTest(reason=reason), patch.dict(os.environ, PS5_EXPERIMENT_ARM_NATIVE="1"), \
+            with self.subTest(reason=reason), \
                     redirect_stderr(StringIO()) as log:
                 report = self.result(control, status, reason, "benchmark_complete" if status == "pass"
                                      else "cold_launches_complete")
@@ -88,7 +82,7 @@ class SerializedReport(unittest.TestCase):
                     self.assertEqual(report["cancellations"], 100)
 
     def reject_sample(self, mode, field, value):
-        def invalid(command, timeout):
+        def invalid(command, timeout, **kwargs):
             result = worker(command, timeout)
             if command[-1] != mode:
                 return result
@@ -186,7 +180,7 @@ class SerializedReport(unittest.TestCase):
     def test_timeout_and_failure(self):
         self.result(subprocess.TimeoutExpired("smoke", 10), "fail", "worker_timeout", "none")
 
-        def fail_seed(command, timeout):
+        def fail_seed(command, timeout, **kwargs):
             if command[-1] == "32":
                 raise subprocess.CalledProcessError(1, command)
             return worker(command, timeout)

@@ -22,7 +22,6 @@ using Clock = std::chrono::steady_clock;
 constexpr auto output = "arm-pc.tsv";
 constexpr auto selector = "PS5_ARM_PC_SAMPLE";
 constexpr auto seed = "PS5_ARM_PC_ACTIVE_SEED";
-constexpr auto native = "PS5_EXPERIMENT_ARM_NATIVE";
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -57,25 +56,22 @@ void private_file() {
 }
 
 void exercise() {
-    require(!unsetenv(seed) && !unsetenv(selector) && !setenv(native,"1",1), "test environment");
+    require(!unsetenv(seed) && !unsetenv(selector), "test environment");
     {
-        ArmPcSample off(5);
+        ArmPcSample off(5, true);
         for (unsigned i = 1; i <= 5; ++i) off.returned(i,now());
     }
     require(!fs::exists(output), "capture without opt-in");
     for (auto bad : {"1:2","3:2","02:3","2:6","2","2:3x","2:4294967296"}) {
         require(!setenv(selector,bad,1), "test selector");
-        rejected([] { ArmPcSample sample(5); });
+        rejected([] { ArmPcSample sample(5, true); });
     }
     require(!setenv(selector,"2:602",1), "oversized window");
-    rejected([] { ArmPcSample sample(602); });
-    require(!setenv(selector,"3:4",1) && !unsetenv(native), "test selector");
-    rejected([] { ArmPcSample sample(5); });
-    require(!setenv(native,"0",1), "disabled native");
-    rejected([] { ArmPcSample sample(5); });
-    require(!setenv(native,"1",1), "native opt-in");
+    rejected([] { ArmPcSample sample(602, true); });
+    require(!setenv(selector,"3:4",1), "test selector");
+    rejected([] { ArmPcSample sample(5, false); });
     {
-        ArmPcSample incomplete(5);
+        ArmPcSample incomplete(5, true);
         incomplete.returned(1,now());
         require(!fs::exists(output), "early output");
         incomplete.returned(2,now());
@@ -83,20 +79,20 @@ void exercise() {
     }
     require(!fs::exists(output), "abandoned output");
     rejected([] {
-        ArmPcSample skipped(5);
+        ArmPcSample skipped(5, true);
         skipped.returned(2,now());
         skipped.returned(4,now());
     });
     require(!fs::exists(output), "partial capture after missing boundary");
     rejected([] {
-        ArmPcSample stalled(5);
+        ArmPcSample stalled(5, true);
         const auto time = now();
         stalled.returned(2,time);
         stalled.returned(3,time);
     });
     require(!fs::exists(output), "partial capture after repeated timestamp");
     rejected([] {
-        ArmPcSample changed(5);
+        ArmPcSample changed(5, true);
         changed.returned(2,now());
         std::exception_ptr failure;
         std::thread other([&] {
@@ -109,14 +105,14 @@ void exercise() {
     require(!fs::exists(output), "partial capture after thread change");
     // Incomplete cleanup must leave a replacement at the same name alone.
     {
-        ArmPcSample replaced(5);
+        ArmPcSample replaced(5, true);
         replaced.returned(2,now());
         fs::rename(output,"original");
         std::ofstream(output) << "keep\n";
     }
     require(fs::exists(output), "replacement deleted");
     rejected([] {
-        ArmPcSample collision(5);
+        ArmPcSample collision(5, true);
         collision.returned(2,now());
     });
     std::string original;
@@ -126,7 +122,7 @@ void exercise() {
 
     std::array<uint64_t,6> times{};
     {
-        ArmPcSample sample(5);
+        ArmPcSample sample(5, true);
         for (unsigned i = 1; i <= 5; ++i) {
             if (i == 3 || i == 4) require(busy(i) != 0, "busy loop");
             times[i] = now();
@@ -180,18 +176,18 @@ void active() {
     require(!setenv(selector,"2:3",1), "window");
     for (auto bad : {"0", "123x", "4294967296"}) {
         require(!setenv(seed,bad,1), "seed");
-        rejected([] { ArmPcSample sample(3); });
+        rejected([] { ArmPcSample sample(3, true); });
     }
     require(!setenv(seed,"4711",1), "seed");
     rejected([] {
-        ArmPcSample sample(3);
+        ArmPcSample sample(3, true);
         sample.returned(1,now(),100,5);
         sample.returned(2,now(),200,6);
     });
     require(!fs::exists(output), "handoff during owner sampling");
     uint64_t cpu[4]{};
     {
-        ArmPcSample sample(3);
+        ArmPcSample sample(3, true);
         for (unsigned i = 1; i <= 3; ++i) {
             require(sample.active(i), "window lost");
             if (i == 2) require(busy(i) != 0, "busy");

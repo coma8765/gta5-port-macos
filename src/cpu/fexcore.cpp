@@ -75,10 +75,16 @@ uint64_t ticks_to_ns(uint64_t ticks) {
     }();
     return static_cast<unsigned __int128>(ticks) * scale.numer / scale.denom;
 }
+// A generated program owns primary execution by construction. Only the
+// fixture archive also serves tests of standalone checked execution.
+#if defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_ARM_NATIVE_FIXTURE)
+constexpr bool continuous_requested() { return true; }
+#else
 bool continuous_requested() {
     const char* v = std::getenv("PS5_FEX_CONTINUOUS");
     return v && std::string_view(v) == "1";
 }
+#endif
 struct ConfigLifetime {
     inline static bool multiblock{};
     ConfigLifetime() {
@@ -700,7 +706,13 @@ struct FexExecutor::Impl {
 #endif
     uint16_t live_vectors{}, dirty_vectors{};
     unsigned long long resumes{}, spills{};
-    bool primary_execution{}, banks{}, detailed_timing{true};
+#if defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_ARM_NATIVE_FIXTURE)
+    static constexpr bool primary_execution = true;
+    static constexpr bool banks = true;
+#else
+    bool primary_execution{}, banks{};
+#endif
+    bool detailed_timing{true};
     bool deadline_500x{};
     unsigned long long deadline_reads{}, deadline_skips{};
     static constexpr uint64_t dispatch_limit = 1024;
@@ -715,8 +727,9 @@ struct FexExecutor::Impl {
     std::unique_ptr<ps5::cpu::aot::Bridge> regions;
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
+    // Every primary instance creates this dispatcher. Only a reference
+    // instance in a fixture build can lack one.
     std::unique_ptr<arm_native::Dispatcher> arm;
-    bool prepare_native{};
     uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
     uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
@@ -726,7 +739,7 @@ struct FexExecutor::Impl {
     // Keep the 500x summary restricted to real wide-cadence clock reads.
     bool deadline_expired(std::chrono::steady_clock::time_point limit, bool wide_poll = false) {
 #ifdef PS5_ARM_NATIVE_HEADER
-        if (arm) {
+        if (primary_execution) {
             if (limit == std::chrono::steady_clock::time_point::max()) {
                 frame_deadline_bypasses += detailed_timing;
                 return false;
@@ -1209,7 +1222,7 @@ struct FexExecutor::Impl {
         bool fp_enabled = false;
         // Before the first JIT handoff only generated ARM code needs the
         // condition codes. No compact state survives this continuous call.
-        bool compact = WideDeadline && arm;
+        bool compact = WideDeadline && primary_execution;
         uint32_t compact_flags = flags;
 #endif
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
@@ -1372,7 +1385,7 @@ struct FexExecutor::Impl {
             // Try linked host code before the JIT. Dynamic returns remain in
             // native dispatch. Leave the original clock and budget contract
             // intact for callers with a finite deadline.
-            if (arm && !retries && !(flags & 0x40100)) {
+            if (primary_execution && !retries && !(flags & 0x40100)) {
                 const auto start_ticks = detailed_timing ? mach_absolute_time() : 0;
                 ++arm->probes;
                 uint64_t n = 0;
@@ -1558,7 +1571,7 @@ struct FexExecutor::Impl {
 #endif
 #ifdef PS5_ARM_DISPATCH_STATS
         const bool retry = attempt.refill_budget == r.remaining;
-        if (arm && detailed_timing) arm->dispatch.retries += retry;
+        if (primary_execution && detailed_timing) arm->dispatch.retries += retry;
 #endif
         ctx->ExecuteThread(thread);
         const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
@@ -1572,7 +1585,7 @@ struct FexExecutor::Impl {
         if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
         const auto retired = limit - run.Remaining;
 #ifdef PS5_ARM_DISPATCH_STATS
-        if (arm && detailed_timing)
+        if (primary_execution && detailed_timing)
             arm->dispatch.record(retry ? (retired ? 'R' : 'E') : (retired ? 'F' : 'Z'));
 #endif
 #ifdef FEXCORE_N0_TRACE
@@ -1580,7 +1593,7 @@ struct FexExecutor::Impl {
 #endif
         if (retired && checked_plan.recording) checked_plan.observe(r.pc);
 #ifdef PS5_ARM_NATIVE_HEADER
-        if (arm) {
+        if (primary_execution) {
             fex_retired += retired;
 #ifdef FEXCORE_CHECKED_VEX_V1
             if (retired) attempt.resume_native = false;
@@ -1702,7 +1715,7 @@ struct FexExecutor::Impl {
 #ifdef PS5_ARM_NATIVE_HEADER
                 // Generated FP may have set sticky precision since the
                 // last export. Keep the ordinary adapter's import policy.
-                if (arm && attempt.fp.changed) mxcsr = attempt.fp.mxcsr;
+                if (primary_execution && attempt.fp.changed) mxcsr = attempt.fp.mxcsr;
                 else
 #endif
                 if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
@@ -1785,29 +1798,13 @@ struct FexExecutor::Impl {
 #endif
     explicit Impl(FexMemory& m, bool ahead) : memory(m), aot(ahead) {
         static ConfigLifetime config;
-        const auto* arm_mode = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
-        if (arm_mode && *arm_mode && std::string_view(arm_mode) != "0") {
-#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
-            if (std::string_view(arm_mode) != "1" || !continuous_requested() || ahead)
-                throw std::invalid_argument("arm_native_requires_checked_jit");
-            arm = std::make_unique<arm_native::Dispatcher>();
-#ifdef PS5_ARM_SERVICE_RESUME
-            if (const auto* mode = std::getenv("PS5_EXPERIMENT_ARM_SERVICE_RESUME")) {
-                verify_services = std::string_view(mode) == "verify";
-                resume_services = verify_services || std::string_view(mode) == "1";
-            }
-#endif
-#ifdef FEXCORE_CHECKED_METRICS_V1
-            // An empty filtered hint list still needs a timed image check.
-            // Use the same one-shot preparation as an explicit checked plan.
-            const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
-            prepare_native = runtime && std::string_view(runtime) == "1";
-            if (prepare_native || arm->has_warm_sites()) checked_plan.pending = true;
-#endif
-#else
-            throw std::invalid_argument("arm_native_header_unavailable");
-#endif
+#if defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_ARM_NATIVE_FIXTURE)
+        if (ahead) throw std::invalid_argument("arm_native_requires_checked_jit");
+        for (const auto* name : {"PS5_FEX_CONTINUOUS", "PS5_FEX_PRIMARY"}) {
+            if (const auto* value = std::getenv(name); value && std::string_view(value) != "1")
+                throw std::invalid_argument("arm_native_requires_checked_primary");
         }
+#endif
         const auto* region_mode = std::getenv("PS5_FEX_EXPERIMENT_REGIONS");
         if (region_mode && *region_mode && std::string_view(region_mode) != "0") {
 #if defined(PS5_FEX_STATIC_HEADER) && defined(FEXCORE_CHECKED_FRONTEND_V1)
@@ -1888,8 +1885,10 @@ struct FexExecutor::Impl {
             hooks.run.RetainFlags = retain && std::string_view(retain) == "1";
             if (hooks.run.RetainFlags) std::fprintf(stderr, "FEX_RETAIN_FLAGS 1\n");
 #endif
+#if !defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_ARM_NATIVE_FIXTURE)
             const auto* primary = std::getenv("PS5_FEX_PRIMARY");
             primary_execution = primary && std::string_view(primary) == "1";
+#endif
 #ifdef FEXCORE_N0_TRACE
             if (const char* n = std::getenv("PS5_FEX_N0"); n && std::string_view(n) == "1" && primary_execution)
                 hooks.n0 = std::make_unique<FexN0>();
@@ -1916,15 +1915,32 @@ struct FexExecutor::Impl {
 #endif
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
-            if (arm && (!primary_execution || inversion ||
-                (training && std::string_view(training) == "1")))
-                throw std::invalid_argument("conflicting_arm_native_mode");
+            if (primary_execution) {
+                if (!generated_arm_available(true))
+                    throw std::invalid_argument("arm_native_requires_checked_metrics");
+                if (inversion || (training && std::string_view(training) == "1"))
+                    throw std::invalid_argument("conflicting_arm_native_mode");
 #ifdef FEXCORE_N0_TRACE
-            if (arm && hooks.n0) throw std::invalid_argument("conflicting_n0_arm_native_mode");
+                if (hooks.n0) throw std::invalid_argument("conflicting_n0_arm_native_mode");
+#endif
+                arm = std::make_unique<arm_native::Dispatcher>();
+                // Even an empty hint set needs a single timed image check.
+                checked_plan.pending = true;
+#ifdef PS5_ARM_SERVICE_RESUME
+                const auto* mode = std::getenv("PS5_EXPERIMENT_ARM_SERVICE_RESUME");
+                verify_services = mode && std::string_view(mode) == "verify";
+#ifdef PS5_ARM_NATIVE_FIXTURE
+                resume_services = verify_services || (mode && std::string_view(mode) == "1");
+#else
+                resume_services = true;
 #endif
 #endif
+            }
+#endif
+#if !defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_ARM_NATIVE_FIXTURE)
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
+#endif
             const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
             dirty_gprs = dirty && std::string_view(dirty) == "1";
 #ifdef FEXCORE_CHECKED_VEX_V1
@@ -1934,12 +1950,12 @@ struct FexExecutor::Impl {
             if (dirty_gprs || vector_hints)
                 std::fprintf(stderr, "FEX_BANK_REUSE vector_hints=%d dirty_gprs=%d\n", !!vector_hints, dirty_gprs);
             if (primary_execution) {
+#ifdef PS5_ARM_NATIVE_HEADER
+                // Only finite caller deadlines need the wide poll cadence.
+                deadline_500x = true;
+#else
                 const auto* wide = std::getenv("PS5_FEX_DEADLINE_500X");
                 deadline_500x = !aot && wide && std::string_view(wide) == "1";
-#ifdef PS5_ARM_NATIVE_HEADER
-                // Reuse the checked wide caller-timeout cadence. No internal
-                // timeslice or wall clock is embedded in native blocks.
-                if (arm) deadline_500x = true;
 #endif
 #if !defined(FEXCORE_CHECKED_RAM_LIVE_V1) || !defined(FEXCORE_CHECKED_RAM_INLINE_V1) || \
     !defined(FEXCORE_CHECKED_VECTOR_PROOFS_V1) || !defined(FEXCORE_CHECKED_DIVSS_V1)
@@ -1955,7 +1971,7 @@ struct FexExecutor::Impl {
                 const auto* timing = std::getenv("PS5_FEX_TIMING");
                 detailed_timing = !timing || std::string_view(timing) != "0";
 #ifdef PS5_ARM_NATIVE_HEADER
-                if (arm) arm->trace_links = detailed_timing;
+                arm->trace_links = detailed_timing;
 #endif
                 if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING counters_only\n");
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
@@ -2108,7 +2124,7 @@ struct FexExecutor::Impl {
             std::fprintf(stderr, "FEX_RAM_LIVE %llu\n", hooks.run.RAMLiveSites);
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
-        if (arm && lazy_state && detailed_timing)
+        if (primary_execution && lazy_state && detailed_timing)
             std::fprintf(stderr, "ARM_SERVICE_XMM reads=%llu writes=%llu missing=%llu\n",
                          xmm_reads, xmm_writes, xmm_misses);
 #endif
@@ -2170,7 +2186,7 @@ void FexExecutor::invalidate_jump_pages() {
 
 void FexExecutor::invalidate() {
 #ifdef PS5_ARM_NATIVE_HEADER
-    if (impl->arm) impl->memory.bump_text_epoch();
+    if (impl->primary_execution) impl->memory.bump_text_epoch();
 #endif
 #ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
     impl->hooks.edges.invalidate();
@@ -2254,8 +2270,12 @@ bool FexExecutor::worker_bank(uc_engine* uc, arm_native::WorkerBank& bank,
 #endif
 
 bool FexExecutor::enable_lazy_state() {
+#if defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_ARM_NATIVE_FIXTURE)
+    impl->lazy_state = true;
+#else
     const auto* mode = std::getenv("PS5_FEX_LAZY_STATE");
     impl->lazy_state = impl->primary_execution && mode && std::string_view(mode) == "1";
+#endif
     return impl->lazy_state;
 }
 
@@ -2297,7 +2317,7 @@ bool FexExecutor::write_pending(int reg, uint64_t value) {
 // context, a fallback or a checkpoint materializes its banks first.
 bool FexExecutor::read_pending_xmm(int reg, void* value) {
     auto& x = *impl;
-    if (!x.arm || !x.pending || (reg != UC_X86_REG_XMM0 && reg != UC_X86_REG_XMM1)) return false;
+    if (!x.primary_execution || !x.pending || (reg != UC_X86_REG_XMM0 && reg != UC_X86_REG_XMM1)) return false;
     const unsigned i = reg == UC_X86_REG_XMM1;
     if (!(x.live_vectors & (1u << i))) {
         if (x.detailed_timing) ++x.xmm_misses;
@@ -2313,7 +2333,7 @@ bool FexExecutor::read_pending_xmm(int reg, void* value) {
 bool FexExecutor::write_pending_xmm(int reg, const void* value) {
     auto& x = *impl;
     // A dirty bit exports both halves. Never publish a stale high half.
-    if (!x.arm || !x.pending || reg != UC_X86_REG_XMM0 || !(x.live_vectors & 1)) return false;
+    if (!x.primary_execution || !x.pending || reg != UC_X86_REG_XMM0 || !(x.live_vectors & 1)) return false;
     auto& lanes = x.thread->CurrentFrame->State.xmm.sse.data[0];
     static_assert(sizeof(lanes) == 16);
     std::memcpy(lanes, value, sizeof(lanes));
@@ -2386,7 +2406,7 @@ void FexExecutor::frame(uint64_t sequence) {
     if (x.regions) x.regions->report(sequence, ticks_to_ns(x.regions->ticks));
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
-    if (x.arm) {
+    if (x.primary_execution) {
 #ifdef FEXCORE_CHECKED_METRICS_V1
         if (x.hooks.collecting) {
             x.hooks.PreCompile(); // Include the last cold block before this frame.
@@ -2396,9 +2416,8 @@ void FexExecutor::frame(uint64_t sequence) {
         auto& a = *x.arm;
         if (x.detailed_timing) {
             a.report_fallbacks(sequence);
-            if (x.prepare_native)
-                std::fprintf(stderr, "ARM_OWNER %llu %llu %llu %llu\n",
-                             sequence, x.owner_runs, x.adapter_runs, x.fallback_requests);
+            std::fprintf(stderr, "ARM_OWNER %llu %llu %llu %llu\n",
+                         sequence, x.owner_runs, x.adapter_runs, x.fallback_requests);
             std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
                          sequence, x.frame_deadline_reads, x.frame_deadline_bypasses);
             x.frame_deadline_reads = x.frame_deadline_bypasses = 0;
@@ -2452,7 +2471,7 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_ARM_NATIVE_HEADER
 bool FexExecutor::prepare_arm_session(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     using Clock = std::chrono::steady_clock;
-    if (!impl->arm || !impl->prepare_native || limit == Clock::time_point::max()) return false;
+    if (!impl->primary_execution || limit == Clock::time_point::max()) return false;
     uint64_t reads{};
     const auto live = [&] {
         if (std::atomic_ref(cancelled).load()) return false;
@@ -2502,7 +2521,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
         if (x.regions) throw std::invalid_argument("static_plan_unsupported");
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
-        if (x.arm) {
+        if (x.primary_execution) {
 #ifdef FEXCORE_CHECKED_METRICS_V1
             settings |= uint64_t{1} << 50;
             x.checked_plan.enable_cold();
@@ -2568,7 +2587,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
         };
         bool prepared = x.checked_plan.prepare(x.memory, settings, stop, compile);
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_METRICS_V1)
-        if (x.arm) {
+        if (x.primary_execution) {
             if (!x.checked_plan.recording) x.hooks.collecting = nullptr;
             // The optional private N0 tail is only a compilation hint. Match
             // the current program first, then decode live immutable memory
@@ -2578,9 +2597,8 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
                 ? x.arm->warm_sites() : std::span<const uint64_t>{};
             // Recheck caller cancellation and timeout after validation even
             // when the program has no hints or the live image did not match.
-            prepared = prepared || x.prepare_native;
+            prepared = true;
             if (!hints.empty()) {
-                prepared = true;
                 size_t submitted = 0;
                 const auto before = x.hooks.run.CompiledBlocks;
                 if (!stop()) {
@@ -2698,7 +2716,7 @@ void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {
 #ifdef PS5_ARM_DISPATCH_STATS
-    if (impl->arm && impl->detailed_timing) impl->arm->dispatch.record('U');
+    if (impl->primary_execution && impl->detailed_timing) impl->arm->dispatch.record('U');
 #endif
     const auto bucket = why == Decline::profit ? impl->retained_bucket : size_t(why);
     impl->current = &impl->costs[size_t(policy)][bucket];
@@ -2732,7 +2750,7 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
     impl->fallback_ns += ns;
     ++impl->fallback_calls;
 #ifdef PS5_ARM_DISPATCH_STATS
-    if (impl->arm && impl->detailed_timing) ++impl->arm->dispatch.reference;
+    if (impl->primary_execution && impl->detailed_timing) ++impl->arm->dispatch.reference;
 #endif
 }
 
@@ -2944,10 +2962,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& han
 #endif
     auto& x = *impl;
 #ifdef PS5_ARM_NATIVE_HEADER
-    if (x.prepare_native && x.detailed_timing) ++x.adapter_runs;
+    if (x.primary_execution && x.detailed_timing) ++x.adapter_runs;
 #endif
 #ifdef PS5_ARM_DISPATCH_STATS
-    if (x.arm && x.detailed_timing) {
+    if (x.primary_execution && x.detailed_timing) {
         ++x.arm->dispatch.outer;
         x.arm->dispatch.record('D');
     }

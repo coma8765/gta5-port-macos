@@ -36,10 +36,15 @@ int main(int argc, char** argv) {
     using namespace ps5::runtime::live_profile;
     const auto caps = cpu_capabilities(std::getenv);
     const auto plan = select_cpu(CpuRequest::automatic, caps, scoped_requirements(false));
-    if (plan.backend != ps5::runtime::Backend::fex ||
+    if (plan.backend != ps5::runtime::Backend::fex || plan.arm_runtime != ArmRuntime::required ||
+        arm_runtime_conflict(plan, std::getenv) ||
+        !configure_arm_runtime(plan, std::getenv, [](const char* key, const char* value) {
+            return setenv(key, value, 0) == 0;
+        }) ||
         !configure_primary_fex(plan, std::getenv, [](const char* key) { return setenv(key, "1", 0) == 0; }))
         throw std::runtime_error("native launch configuration");
     auto ref = unicorn(), trial = ps5::runtime::make_engine(plan.backend);
+    if (!arm_native_active(*trial)) throw std::runtime_error("missing generated dispatcher");
 #else
     auto ref = unicorn(), trial = fexcore();
 #endif

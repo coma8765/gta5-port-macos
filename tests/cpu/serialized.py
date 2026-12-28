@@ -28,7 +28,7 @@ def measure(build, *, correctness_only=False):
 
     def run(target, *args, timeout=10):
         command = [build / target, *args]
-        if target != "cpu_test" or os.environ.get("PS5_EXPERIMENT_ARM_NATIVE") != "1":
+        if target != "cpu_test":
             return subprocess.check_output(command, timeout=timeout)
         # Each cancellation control also creates its own FEX engine. Keep its
         # teardown reports distinct from the live parent's telemetry. Relay

@@ -7,11 +7,10 @@ code to ARM64 and retains checked Unicorn fallback. The worker logs
 `CPU_BACKEND fexcore` when it constructs the engine. Prepare and diagnostic
 stops do not opt into automatic FEX.
 
-Use `--execute-launch --unicorn` or set `PS5_FEX_AUTO=0` in the launching
-process for the legacy backend. Builds without the checked frontend keep
-the previous default. An explicit selector always wins. Automatic selection
-supplies missing `PS5_FEX_CONTINUOUS=1` and `PS5_FEX_PRIMARY=1` settings,
-respects explicit overrides and avoids adding primary mode during coverage.
+Use a separate build without a generated header to request reference
+execution or collect coverage, N0 and edge-training traces. Generated
+builds reject backend overrides on normal launches. Checkpoint diagnostics
+retain the Unicorn state format.
 
 ## Prepare generated ARM64 blocks
 
@@ -19,12 +18,9 @@ With a trusted `PS5_ARM_NATIVE_HEADER`, normal and fresh scoped launches
 using checked primary FEX try generated ARM64 blocks first. FEX hosts the
 shared CPU state and continues at the current guest PC on a miss, declined
 guard or unsupported instruction. Generated primary launches use the
-[combined runtime](arm-native.md#default-combined-runtime) with both
-`PS5_EXPERIMENT_ARM_NATIVE=1` and `PS5_EXPERIMENT_ARM_RUNTIME=1` implied.
-Regenerate old headers with the matching startup text and graph trace.
-Coverage, N0 capture,
-edge training and inversion runs do not automatically enable it. Unicorn's `--experimental-native-blocks` uses
-a separate accelerator.
+[combined runtime](arm-native.md#default-combined-runtime) automatically.
+Regenerate old headers with matching startup text and graph trace and
+rebuild the FEX prefix with the current code-buffer patch.
 
 Use Python 3.10+ with Capstone 5, a checked FEX prefix and a [reduced N0
 profile](fex-n0.md) containing `blocks.jsonl` for the authorized guest build.

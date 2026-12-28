@@ -41,7 +41,7 @@ def verify(log, reference, after, end):
                 fex += line.startswith('FEX_FRAME ')
     require(markers == [(after, after, f'ARM_PROFILE_RESET {after}'),
                         (end, end, f'ARM_PROFILE_DUMP {end} 0')], 'invalid training markers')
-    arm = fex_bench.arm_report(records, after, end, '1')
+    arm = fex_bench.arm_report(records, after, end)
     require(not arm['rejected'], 'ARM program rejected during training')
     actual, expected = fex_bench.frames(log), fex_bench.frames(reference)
     require(len(actual) == end <= len(expected), 'incomplete frame prefix')
@@ -58,7 +58,6 @@ def collect(window, reference, output, command):
     require(re.fullmatch(r'[1-9][0-9]{0,9}:[1-9][0-9]{0,9}', window), 'expected AFTER:END')
     after, end = map(int, window.split(':'))
     require(after < end <= 0xffffffff, 'invalid profile bounds')
-    require(os.environ.get('PS5_EXPERIMENT_ARM_NATIVE') == '1', 'enable the ARM experiment')
     require(command and Path(command[0]).name == 'ps5_live', 'expected ps5_live after --')
     program = Path(command[0]).resolve(strict=True)
     require(program.name == 'ps5_live' and program.is_file() and os.access(program, os.X_OK),

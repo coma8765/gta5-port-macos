@@ -26,21 +26,15 @@ CpuCapabilities cpu_capabilities(Get get) {
         return !value || expected == value;
     };
     const bool checked = cpu::fexcore_primary_available();
-    const auto* plan = get("PS5_FEX_CHECKED_PLAN");
-    const auto* invert = get("PS5_FEX_EXPERIMENT_INVERT");
-    const bool generated = cpu::generated_arm_available(plan && *plan) &&
-        compatible("PS5_FEX_TRAIN_EDGES", "0") && compatible("PS5_FEX_N0", "0") &&
-        (!invert || !*invert || std::string_view(invert) == "0");
+    // Presence is a property of the linked program. Environment conflicts
+    // are reported on the selected plan, never used to change the backend.
+    if (cpu::arm_program_present())
+        return {cpu::fexcore_available(), checked, true, true,
+                generated_runtime(cpu::arm_runtime_available(),
+                                  cpu::arm_diagnostic_build() && cpu::generated_arm_available(true))};
     const bool primary = compatible("PS5_FEX_CONTINUOUS", "1") && compatible("PS5_FEX_PRIMARY", "1") &&
                          compatible("PS5_FEX_COVERAGE", "0");
-    const auto runtime = primary && generated
-        ? generated_runtime(cpu::arm_runtime_available(), cpu::arm_diagnostic_build())
-        : ArmRuntime::none;
-    // A bad override must reach validation even on scoped automatic launches,
-    // where an incompatible primary would otherwise select Unicorn.
-    const bool native_ok = runtime != ArmRuntime::none || compatible("PS5_EXPERIMENT_ARM_NATIVE", "0");
-    return {cpu::fexcore_available(), checked, automatic_fex_enabled(checked, get),
-            primary && native_ok, primary && generated && !get("PS5_EXPERIMENT_ARM_NATIVE"), runtime};
+    return {cpu::fexcore_available(), checked, automatic_fex_enabled(checked, get), primary};
 }
 
 struct ArmSetting {
@@ -51,12 +45,17 @@ struct ArmSetting {
 };
 
 inline constexpr ArmSetting arm_settings[]{
-    // Primary defaults supply NATIVE. PRIMARY_DEFAULTS and DATA_OFFSETS
-    // already default to enabled with the runtime.
-    {"PS5_EXPERIMENT_ARM_NATIVE", "1", false},
+    {"PS5_FEX_AUTO", "1", false},
+    {"PS5_FEX_PRIMARY", "1", false},
+    {"PS5_FEX_CONTINUOUS", "1", false},
+    {"PS5_FEX_BANKS", "1", false},
+    {"PS5_FEX_GPU_PAGES", "1", false},
+    {"PS5_FEX_COVERAGE", "0", false},
+    {"PS5_FEX_TRAIN_EDGES", "0", false},
+    {"PS5_FEX_N0", "0", false},
+    {"PS5_FEX_EXPERIMENT_INVERT", "0", false},
     {"PS5_FEX_PRIMARY_DEFAULTS", "1", false},
     {"PS5_EXPERIMENT_ARM_DATA_OFFSETS", "1", false},
-    {"PS5_EXPERIMENT_ARM_RUNTIME", "1"},
     {"PS5_EXPERIMENT_ARM_CLOCKLESS", "all"},
     {"PS5_EXPERIMENT_ARM_HOST_SPANS", "pages"},
     {"PS5_EXPERIMENT_ARM_WORKER_FENCES", "1"},
@@ -103,9 +102,6 @@ bool configure_primary_fex(const CpuPlan& launch, Get get, Enable enable) {
         !is("PS5_FEX_PRIMARY", "1") || is("PS5_FEX_COVERAGE", "1") ||
         is("PS5_FEX_PRIMARY_DEFAULTS", "0"))
         return true;
-
-    if (launch.native_first && !get("PS5_EXPERIMENT_ARM_NATIVE") &&
-        !enable("PS5_EXPERIMENT_ARM_NATIVE")) return false;
 
     if (is("PS5_FEX_GOAL30", "1")) {
         // Admission uses a different representation of the interior cut.

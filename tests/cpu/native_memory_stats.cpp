@@ -44,12 +44,6 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
 }
 
 int main() {
-    unsetenv("PS5_EXPERIMENT_ARM_RUNTIME");
-    setenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS", "1", 1);
-    check(!Dispatcher{}.data_offsets);
-    setenv("PS5_EXPERIMENT_ARM_RUNTIME", "1", 1);
-    setenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS", "0", 1);
-    check(!Dispatcher{}.data_offsets);
     unsetenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
     FexMemory memory;
     Dispatcher dispatcher;
