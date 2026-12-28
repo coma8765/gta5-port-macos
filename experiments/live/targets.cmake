@@ -145,6 +145,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(scoped_indexed_attachment_test PRIVATE ps5_runtime)
     add_test(NAME runtime.scoped_indexed_attachment COMMAND scoped_indexed_attachment_test)
 
+    add_executable(scoped_indexed_raster_queue_test tests/runtime/scoped_indexed_raster_queue.cpp)
+    target_include_directories(scoped_indexed_raster_queue_test PRIVATE experiments/live)
+    target_link_libraries(scoped_indexed_raster_queue_test PRIVATE ps5_runtime)
+    add_test(NAME runtime.scoped_indexed_raster_queue COMMAND scoped_indexed_raster_queue_test)
+
     add_executable(scoped_dcc_sample_test tests/runtime/scoped_dcc_sample.cpp)
     target_include_directories(scoped_dcc_sample_test PRIVATE experiments/live)
     target_link_libraries(scoped_dcc_sample_test PRIVATE ps5_runtime)

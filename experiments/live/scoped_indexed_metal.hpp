@@ -2,6 +2,7 @@
 #include "scoped_indexed_import.hpp"
 #include "scoped_indexed_bindings.hpp"
 #include "scoped_indexed_raster.hpp"
+#include "scoped_indexed_raster_queue.hpp"
 #include "../gpu/indexed_bindings.hpp"
 #include "../gpu/indexed_pair_metal.hpp"
 
@@ -11,12 +12,12 @@ namespace ps5::runtime::live_profile {
 struct IndexedMetalFactory {
     static IndexedMetalProvider make(id<MTLCommandQueue> queue,
         std::filesystem::path root, std::vector<gpu::IndexedManifestHash> pins,
-        indexed_detail::Bank inherited) {
+        IndexedRasterQueue raster) {
         if (!queue.device.hasUnifiedMemory || root.empty() || pins.empty()) return {};
         return IndexedMetalProvider(indexed_pack_provider(std::move(root),std::move(pins),
-            [queue,inherited=std::move(inherited)](const IndexedPassRequest& r, const gpu::IndexedPair& pair) {
+            [queue,raster=std::move(raster)](const IndexedPassRequest& r, const gpu::IndexedPair& pair) {
                 @autoreleasepool {
-                    const auto state = indexed_pass_raster(r.bindings,r.target,inherited);
+                    const auto state = indexed_pass_raster(r.bindings,r.target,raster.inherited(r.capture));
                     const auto inputs = indexed_binding_inputs(r,pair.draw);
                     const auto functions = gpu::indexed_pair_functions(queue.device,pair);
                     gpu::IndexedBatchItem item{functions.vertex,functions.fragment,nil,functions.fragment_abi,

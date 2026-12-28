@@ -1,12 +1,13 @@
 #pragma once
 #include "scoped_indexed_import.hpp"
 #include "scoped_indexed_raster.hpp"
+#include "scoped_indexed_raster_queue.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <fstream>
 #include <sstream>
 
 IndexedMetalProvider generated_metal_provider(std::filesystem::path,
-    std::vector<gpu::IndexedManifestHash>,indexed_detail::Bank);
+    std::vector<gpu::IndexedManifestHash>,IndexedRasterQueue);
 
 namespace {
 // Generated SPIR-V envelopes exercise structural import. Metal executes
