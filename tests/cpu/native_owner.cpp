@@ -96,6 +96,16 @@ void verify(Engine& cpu) {
     check(cpu.run(0,2,Clock::now()+std::chrono::seconds(2)).reason == Reason::budget,
           "bounded refresh");
     compare(0,rounds,Reason::service);
+
+    // Same finite quantum as the shared scheduler. Only the missing XOR
+    // may enter FEX. The compiled continuation must observe each result.
+    for (auto* engine : {ref.get(), &cpu}) engine->reset_thread(0,seed(code+32,rounds));
+    const auto deadline = Clock::now()+std::chrono::seconds(2);
+    const auto a = ref->run(0,100000,deadline);
+    const auto b = cpu.run(0,100000,deadline);
+    check(b.reason == Reason::service && observe(a) == observe(b) && banks(*ref) == banks(cpu),
+          "finite mixed continuation");
+    cpu.profile_frame(++frame);
 }
 
 void benchmark(Engine& cpu, bool enabled) {

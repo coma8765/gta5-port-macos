@@ -43,6 +43,37 @@ exercise isolated programs with the same positive launch settings.
 The combined generator accepts images without qualifying page bridges.
 Only verified bridges enter the supplemental table.
 
+### Bounded sessions and checked fallback
+
+A fresh shared session admits the combined program after installing its
+executable mappings and before dispatch. The existing ARM owner runs a
+bounded quantum up to the next deadline poll. The adapter handles the last
+charge of a short quantum, including the poll. Longer slices and
+unadmitted images retain checked dispatch. The session scheduler still
+owns cancellation, actual waits and wakeups. A worker with an admitted
+context parks on a wait. Checkpoint operations retain the previous path.
+Compiled scalar helpers still require their original caller, stack, slot,
+stub and scheduling proofs. A finite session does not grant those proofs.
+
+A training trace can cover a different part of the executable from the
+current workload. To supplement a combined build, add
+`--fallback-log "$PRIVATE/session.log"` to the existing generation command.
+Use a private detailed log from the same image and layout. This takes
+in-image missing PCs from ARM_RESIDUAL and ARM_CALLSITE as compilation
+hints. All bytes come from the executable. Expansion follows statically
+decoded successors only and stops at unsupported instructions, indirect
+exits, publication overlaps or the image boundary. Rebuild the executable
+after generation. A compiled address count is not execution coverage.
+
+For one final CPU sample use
+`python3 -B tools/arm_runtime_criteria.py "$PRIVATE/session.log" --coverage`.
+This checks the last live engine, requires owner execution and zero image
+rejections, and compares precompiled ARM_NATIVE charges against **all**
+FEX_FRAME guest charges using a 98% threshold. FEX_STATS native work
+includes translated blocks. Fallback calls and guest instruction counts
+have different denominators. Sequence zero describes startup only. This
+check does not validate frames, timing or the separate dispatch criteria.
+
 ### Shared-session generation and acceptance
 
 Set `RX_BASE` to the loaded segment address (including load bias) and

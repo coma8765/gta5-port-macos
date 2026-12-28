@@ -1,4 +1,5 @@
 #include "checkpoint/archive.hpp"
+#include "cpu/native_session.hpp"
 #include "scoped_live.hpp"
 #include "service_timer.hpp"
 #include "window_frame.hpp"
@@ -524,6 +525,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    // Admit only after all executable mappings and service bindings exist.
+    // Checkpoint replay retains its original scheduler and context lifetime.
+    if (!options.enabled() && cpu::arm_native_active(engine))
+        cpu::prepare_arm_session(engine, session.current_deadline());
     auto* const validation = progress.validation.get();
     auto comparisons = ScopedCompareProgress::open();
     bool varied_flip = false;
