@@ -446,6 +446,38 @@ void secondary_heap() {
     check(!heap.contains(services::Heap::base + services::Heap::capacity, 1), "heap claimed the gap");
 }
 
+void expanded_heap() {
+    using services::Heap;
+    constexpr uint64_t remaining = 746928;
+    constexpr uint64_t scratch = 8 * 1024 * 1024, decoded = scratch + 2048;
+    constexpr auto end = Heap::secondary_base + Heap::expanded_capacity;
+    static_assert(Heap::expanded_capacity == 64 * 1024 * 1024);
+    for (const auto capacity : {Heap::secondary_capacity, Heap::expanded_capacity}) {
+        Heap heap;
+        heap.enable_secondary_arena(capacity);
+        check(heap.malloc(Heap::capacity - remaining) == Heap::base, "unexpected resident allocation");
+        const auto image = heap.malloc(decoded);
+        check(image == Heap::secondary_base, "decoder did not spill to secondary heap");
+        const auto temp = heap.malloc(scratch);
+        if (capacity == Heap::secondary_capacity) {
+            check(!temp && heap.owns(image, decoded) && !heap.overlaps_arena(image + capacity, 1),
+                  "legacy secondary heap exceeded its limit");
+            continue;
+        }
+        check(temp == image + decoded && heap.owns(temp, scratch), "expanded heap lost scratch space");
+        check(heap.overlaps_arena(end - 1, 1) && !heap.overlaps_arena(end, 1) &&
+              !heap.overlaps_arena(end - 1, 0), "expanded heap range mismatch");
+        const auto tail = heap.malloc(capacity - decoded - scratch);
+        check(tail == temp + scratch && heap.malloc(remaining) == Heap::base + Heap::capacity - remaining &&
+              !heap.malloc(1), "expanded heap exhaustion");
+        heap.free(image);
+        heap.free(tail);
+        heap.free(temp);
+        check(!heap.malloc(capacity + 1) && heap.malloc(capacity) == image &&
+              heap.contains(end - 1, 1) && !heap.contains(end, 1), "expanded heap coalescing or limit");
+    }
+}
+
 void decoded_upload() {
     constexpr PlatformCall block{Service::sampler_block, 0x1000, 0x2000, frame - 232,
                                  frame - 184, 0, 0, frame - 80};
@@ -2275,6 +2307,7 @@ int main(int argc, char** argv) try {
     test_stream_copy();
     test_agc_copy_guard();
     secondary_heap();
+    expanded_heap();
     linear_sampled_capture();
     decoded_upload();
     layout();

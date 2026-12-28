@@ -1,6 +1,7 @@
 #include "scoped_entry_fixture.hpp"
 #include "scoped_entry.hpp"
 #include "scoped_live.hpp"
+#include "session_heap.hpp"
 #include "runtime/session.hpp"
 #include "services/defaults.hpp"
 #include "services/scoped_agc.hpp"
@@ -113,6 +114,69 @@ void guest_clock_options() {
     parse({flag, "2", "--checkpoint-observe-from", "1"}, 0);
     for (const char* bad : {"", "0", "01", "33", "-1", "+2", " 3", "3 ", "3.0", "18446744073709551616"})
         parse({flag, bad}, 0);
+}
+
+void heap_checkpoints() {
+    using services::Heap;
+    checkpoint::Hash hash;
+    hash.string("fixture");
+    const auto legacy = session_heap(false, nullptr, hash);
+    const auto expanded = session_heap(true, nullptr, hash);
+    auto original = hash;
+    check(legacy.arenas == StartupHeap::extended && legacy.identity == original.finish() &&
+          expanded.arenas == StartupHeap::expanded && expanded.identity != legacy.identity,
+          "heap checkpoint identity");
+    for (auto layout : {legacy, expanded}) {
+        char path[] = "heap-state-XXXXXX";
+        const int fd = mkstemp(path);
+        check(fd >= 0 && !close(fd) && !unlink(path), "temporary checkpoint");
+        Heap heap;
+        const auto bytes = secondary_bytes(layout.arenas);
+        heap.enable_secondary_arena(bytes);
+        check(heap.malloc(Heap::capacity) == Heap::base &&
+              heap.malloc(bytes - 16) == Heap::secondary_base, "checkpoint allocation");
+        auto engine = cpu::unicorn();
+        map_startup_heap(*engine, layout.arenas);
+        engine->create({});
+        const std::array<uint8_t, 4> marker{1, 2, 3, 4};
+        const auto at = Heap::secondary_base + (bytes == Heap::secondary_capacity
+            ? bytes - 32 : Heap::secondary_capacity - 2);
+        check(engine->memory().write(at, marker) == cpu::CopyResult::ok, "checkpoint marker");
+        checkpoint::Archive(true).save(path, layout.identity, [&](auto& ar) {
+            engine->checkpoint_state(ar);
+            ar(heap);
+        });
+        engine.reset();
+        const auto selected = session_heap(true, path, hash);
+        check(selected.identity == layout.identity && selected.arenas == layout.arenas,
+              "extended resume changed heap profile");
+        Heap restored;
+        restored.enable_secondary_arena(secondary_bytes(selected.arenas));
+        engine = cpu::unicorn();
+        map_startup_heap(*engine, selected.arenas);
+        checkpoint::Archive(true).load(path, selected.identity, [&](auto& ar) {
+            engine->checkpoint_state(ar);
+            ar(restored);
+        });
+        std::array<uint8_t, 4> result{};
+        check(restored.contains(at, result.size()) &&
+              engine->memory().read(at, result) == cpu::CopyResult::ok && result == marker,
+              "restored heap bytes");
+        check(restored.malloc(16) == Heap::secondary_base + bytes - 16 && !restored.malloc(1),
+              "restored heap boundary");
+        restored.free(Heap::secondary_base);
+        check(restored.malloc(bytes - 16) == Heap::secondary_base, "restored heap request limit");
+        if (layout.arenas == StartupHeap::expanded) {
+            try {
+                checkpoint::Archive{}.load(path, session_heap(false, path, hash).identity,
+                                           [](auto&) { throw std::logic_error("wrong heap restored"); });
+                throw std::logic_error("expanded checkpoint accepted without extended mappings");
+            } catch (const std::runtime_error& error) {
+                check(std::string_view(error.what()) == "checkpoint_incompatible", "wrong profile error");
+            }
+        }
+        check(!unlink(path), "remove temporary checkpoint");
+    }
 }
 
 void mapping_options() {
@@ -524,6 +588,7 @@ int main() try {
     menu_probe();
     guest_clock_options();
     mapping_options();
+    heap_checkpoints();
     varied_flip_options();
     scoped_flip_interval();
     scoped_defaults();
@@ -620,12 +685,12 @@ int main() try {
         run_entry(*guest, padded, prepared);
     }
     Application app(objects);
-    auto reject = [&](auto mutate, std::string_view reason) {
+    auto reject = [&](auto mutate, std::string_view reason, StartupHeap arenas = StartupHeap::extended) {
         auto bad = app;
         mutate(bad);
         auto engine = cpu::unicorn();
         try {
-            prepare_scoped_entry(*engine, bad.plan, bad.elf.bytes, objects);
+            prepare_scoped_entry(*engine, bad.plan, bad.elf.bytes, objects, arenas);
         } catch (const std::runtime_error& e) {
             if (reason != e.what()) throw;
             std::array<uint8_t, 1> byte{};
@@ -657,6 +722,40 @@ int main() try {
     for (auto address : {services::Heap::base, services::Heap::secondary_base, object_base, guard})
         reject([&](auto& a) { a.plan.modules[0].module.segments.push_back({0, address - bias, 0, page, 6}); },
                "scoped_mapping_overlap");
+    using services::Heap;
+    constexpr auto legacy_end = Heap::secondary_base + Heap::secondary_capacity;
+    constexpr auto expanded_end = Heap::secondary_base + Heap::expanded_capacity;
+    static_assert(Heap::capacity == (16u << 20) && Heap::secondary_capacity == (16u << 20) &&
+                  Heap::expanded_capacity == (64u << 20));
+    for (auto address : {legacy_end, expanded_end - page})
+        reject([&](auto& a) { a.plan.modules[0].module.segments.push_back({0, address - bias, 0, page, 6}); },
+               "scoped_mapping_overlap", StartupHeap::expanded);
+    // An adjacent application page must remain available in each layout.
+    // Omit the selector for the legacy case to exercise the public default.
+    for (auto arenas : {StartupHeap::extended, StartupHeap::expanded}) {
+        const auto end = arenas == StartupHeap::expanded ? expanded_end : legacy_end;
+        auto adjacent = app;
+        adjacent.plan.modules[0].module.segments.push_back({0, end - bias, 0, page, 6});
+        auto guest = cpu::unicorn();
+        if (arenas == StartupHeap::expanded)
+            prepare_scoped_entry(*guest, adjacent.plan, adjacent.elf.bytes, objects, arenas);
+        else
+            prepare_scoped_entry(*guest, adjacent.plan, adjacent.elf.bytes, objects);
+        std::array<uint8_t, 1> marker{0xa5}, byte{};
+        auto& memory = guest->memory();
+        check(memory.write(end, marker) == cpu::CopyResult::ok &&
+              memory.read(end - 1, byte) == cpu::CopyResult::unmapped, "heap reserved over adjacent image");
+        map_startup_heap(*guest, arenas);
+        for (auto address : {Heap::base, Heap::base + Heap::capacity - 1, Heap::secondary_base, end - 1})
+            check(memory.write(address, marker) == cpu::CopyResult::ok &&
+                  memory.read(address, byte) == cpu::CopyResult::ok && byte == marker, "missing heap mapping");
+        if (arenas == StartupHeap::expanded)
+            check(memory.write(legacy_end, marker) == cpu::CopyResult::ok, "gap in expanded heap");
+        check(memory.read(end, byte) == cpu::CopyResult::ok && byte == marker &&
+              memory.read(end + page, byte) == cpu::CopyResult::unmapped &&
+              memory.read(Heap::base + Heap::capacity, byte) == cpu::CopyResult::unmapped,
+              "heap mapping exceeded arena");
+    }
     // Even a qualified dependency cannot move a function to another HLE slot.
     reject([](auto& a) {
         auto& b = a.plan.bindings[2];

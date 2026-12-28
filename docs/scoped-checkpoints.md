@@ -128,7 +128,14 @@ before recycling any mapping. The generated `runtime.scoped_recycle_live`
 test saves during worker 80 and verifies the remaining guest joins against
 a cold launch. Only Unicorn supports restoring a snapshot.
 
-For larger workloads, pass `--extended-mappings` with `--execute-scoped`.
+For larger workloads, pass `--extended-mappings` with `--execute-session`
+or its `--execute-scoped` alias. On a fresh launch the secondary heap grows
+from 16 MiB to 64 MiB. The primary heap stays at 16 MiB. To restore a
+checkpoint from this larger heap, supply `--extended-mappings` again.
+Older compatible snapshots keep their original heap layout even when
+restored with the option. Start fresh to use the larger heap.
+
+The extended mapping profile also changes the direct memory budget.
 This raises the direct mapping allowance from 1.5 GiB to 3 GiB and allows
 4 GiB of guest mappings, 262144 mapping records and a 5 GiB archive. The
 host selects these limits on each launch. Earlier compatible checkpoints

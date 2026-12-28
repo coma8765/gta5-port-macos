@@ -53,6 +53,7 @@ public:
     static constexpr uint64_t alignment = 16;
     static constexpr uint64_t secondary_base = 0x5a000000;
     static constexpr uint64_t secondary_capacity = 16 * 1024 * 1024;
+    static constexpr uint64_t expanded_capacity = 64 * 1024 * 1024;
 
 private:
     // Free ranges hold aligned lengths for first fit. Live entries retain
@@ -63,6 +64,9 @@ private:
     std::map<uint64_t, Block> available_{{base, {capacity}}};
     std::map<uint64_t, Block> live_;
     bool secondary_enabled_{};
+    // Host-selected extent is part of the checkpoint identity. Preserve the
+    // legacy wire format and never take the capacity from a saved free list.
+    uint64_t secondary_size_ = secondary_capacity;
 
     static constexpr uint64_t extent(uint64_t size) {
         return size ? (size + alignment - 1) & ~(alignment - 1) : alignment;
@@ -71,12 +75,16 @@ private:
 public:
     // Install the second extent before serving any allocations. Keep it
     // separate from the primary heap and preserve first-fit ordering.
-    void enable_secondary_arena() {
-        if (!live_.empty() || available_.size() != 1 ||
-            !available_.emplace(secondary_base, Block{secondary_capacity}).second)
+    void enable_secondary_arena(uint64_t bytes = secondary_capacity) {
+        if ((bytes != secondary_capacity && bytes != expanded_capacity) || secondary_enabled_ ||
+            !live_.empty() || available_.size() != 1 ||
+            !available_.emplace(secondary_base, Block{bytes}).second)
             throw std::logic_error("invalid_secondary_heap");
+        secondary_size_ = bytes;
         secondary_enabled_ = true;
     }
+
+    uint64_t request_limit() const { return secondary_enabled_ ? secondary_size_ : capacity; }
 
     [[nodiscard]] bool overlaps_arena(uint64_t address, uint64_t size) const {
         if (!size) return false;
@@ -85,7 +93,7 @@ public:
             return address - start < length;
         };
         return overlaps(base, capacity) ||
-               (secondary_enabled_ && overlaps(secondary_base, secondary_capacity));
+               (secondary_enabled_ && overlaps(secondary_base, secondary_size_));
     }
 
     // Unlike a span check, ownership requires the original allocation base.
@@ -111,7 +119,7 @@ public:
 
     // Selection and publication are serialized by the guest return boundary.
     uint64_t candidate(uint64_t size, uint64_t aligned_to = 0) const {
-        if (size > capacity || (aligned_to && (!std::has_single_bit(aligned_to) || aligned_to > capacity)))
+        if (size > request_limit() || (aligned_to && (!std::has_single_bit(aligned_to) || aligned_to > capacity)))
             return 0;
         const auto mask = std::max(alignment, aligned_to) - 1;
         for (const auto& [start, space] : available_) {
@@ -123,7 +131,7 @@ public:
 
     void publish(uint64_t address, uint64_t size, uint64_t aligned_to = 0) {
         auto it = available_.upper_bound(address);
-        if (it == available_.begin() || size > capacity || address % alignment ||
+        if (it == available_.begin() || size > request_limit() || address % alignment ||
             (aligned_to && (!std::has_single_bit(aligned_to) || aligned_to > capacity || address % aligned_to)))
             throw std::logic_error("invalid_heap_reservation");
         --it;
