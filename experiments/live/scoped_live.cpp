@@ -161,7 +161,7 @@ struct Progress {
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
                   << (nid.find_first_not_of(safe) == nid.npos ? nid : "") << "\""
                   << ",\"graphics_submission\":\"" << submission << "\",\"command_words\":" << command_words
-                  << ",\"capture_file\":\"" << (saved ? "saved" : "none") << "\",\"frames\":0}\n";
+                  << ",\"capture_file\":\"" << (saved ? "saved" : "none") << "\",\"frames\":0}\n" << std::flush;
     }
 };
 
