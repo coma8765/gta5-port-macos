@@ -4,9 +4,26 @@
 #include "scoped_ordered_indexed.hpp"
 #include "runtime/agc_submission.hpp"
 
+#include <functional>
+
 namespace ps5::runtime::live_profile {
 std::optional<IndexedCompilerTools> indexed_live_tools();
 IndexedMetalProvider live_indexed_provider(const IndexedCompilerJob&, const IndexedRasterQueue&);
+
+// Borrowed only during a synchronous retained pass. The renderer must
+// verify the attachment, shader and binding identities, encode every
+// ordinal in order and stage its result before returning the draw count.
+// The queue alone commits and retires the display. No default renderer.
+struct MixedIndexedRun {
+    const IndexedLiveInventory& inventory;
+    const MixedIndexedBindings& bindings;
+    const indexed_detail::Bank& inherited;
+    std::span<const size_t> offsets;
+    const ScopedIndexedWork& work;
+    ScopedWriteSet& journal;
+    std::stop_token stop;
+};
+using MixedIndexedRenderer = std::function<size_t(const MixedIndexedRun&)>;
 
 // Owned by the graphics queue. A checkpoint without CX cannot establish
 // reset, even if the next command starts with an empty restore.
@@ -14,17 +31,20 @@ class IndexedLiveQueue {
     std::optional<IndexedCompilerTools> tools;
     std::stop_token stop;
     IndexedRasterQueue raster;
+    MixedIndexedRenderer retained;
 public:
-    IndexedLiveQueue(std::optional<IndexedCompilerTools> config, bool resumed, std::stop_token cancel)
+    IndexedLiveQueue(std::optional<IndexedCompilerTools> config, bool resumed, std::stop_token cancel,
+                     MixedIndexedRenderer renderer = {})
         : tools(std::move(config)), stop(cancel),
-          raster(tools && !resumed ? IndexedRasterQueue::initial() : IndexedRasterQueue{}) {}
+          raster(tools && !resumed ? IndexedRasterQueue::initial() : IndexedRasterQueue{}),
+          retained(std::move(renderer)) {}
 
     void suspend(uint32_t serial) {
         if (tools) raster = IndexedRasterQueue::after_suspend(serial);
     }
 
     // Ordinary work must continue when the optional context observer
-    // cannot prove the successor. Only an independent draw requires it.
+    // cannot prove the successor. Independent and mixed draws require it.
     IndexedRasterQueue pending(const gpu::SubmissionCapture& capture, bool independent) const {
         if (!tools) return {};
         try {
@@ -34,6 +54,42 @@ public:
             return {};
         }
     }
+    // Mixed rendering cannot silently drop inherited context or use the
+    // diagnostic resource projection to establish the successor.
+    IndexedRasterQueue pending(const IndexedLiveInventory& inventory) const {
+        return raster.pending(inventory);
+    }
+
+    void require_active() const {
+        if (stop.stop_requested()) throw std::runtime_error("cancelled");
+    }
+
+    void stage_mixed(const IndexedLiveInventory& inventory, const MixedIndexedBindings& bindings,
+                     const ScopedIndexedWork& work, ScopedWriteSet& journal,
+                     std::span<const size_t> offsets) const {
+        const auto& plan = bindings.plan;
+        require_active();
+        if (work.frame != &inventory.diagnostic() || !plan.handle || offsets.empty() ||
+            offsets.size() != plan.pre_wait_count || offsets.size() >= plan.draws.size() ||
+            !std::ranges::equal(offsets,std::span(plan.draws).first(offsets.size())))
+            throw std::runtime_error("incomplete_indexed_prefix");
+        size_t next = 0;
+        for (const auto& batch : bindings.prefix) {
+            if (batch.first_ordinal != next || batch.passes.empty() ||
+                batch.passes.size() > gpu::max_submission_resources || batch.passes.size() > offsets.size()-next ||
+                !std::ranges::equal(offsets.subspan(next,batch.passes.size()),batch.passes,
+                                    {},std::identity{},&IndexedPassBindings::draw))
+                throw std::runtime_error("mismatched_indexed_pass");
+            next += batch.passes.size();
+        }
+        if (next != offsets.size()) throw std::runtime_error("incomplete_indexed_prefix");
+        if (!retained) reject_unbound_indexed_pass(inventory.diagnostic(),bindings.prefix.front().passes.front());
+        const auto& cx = raster.inherited(inventory.diagnostic());
+        if (retained({inventory,bindings,cx,offsets,work,journal,stop}) != offsets.size())
+            throw std::runtime_error("incomplete_indexed_prefix");
+        require_active();
+    }
+
     // Only the fresh graphics executor can prove a taken child restored
     // its parent. History errors precede pinning. Journal protection and
     // commit errors must escape and abort the transaction.

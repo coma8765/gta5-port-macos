@@ -136,6 +136,7 @@ struct MixedIndexedBindings {
     // separately. All remaining display spans borrow the live inventory.
     std::unique_ptr<const gpu::SubmissionCapture> programs;
     std::vector<ScopedIndexedDraw> display;
+    indexed_detail::Bank final_sh;
 };
 
 namespace indexed_detail {
@@ -477,7 +478,7 @@ inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventor
     result.programs = std::move(programs);
     indexed_detail::MixedReduction mixed{inventory,result};
     result.display = indexed_detail::reduce_draws(inventory.diagnostic(),plan.handle,plan.index,target,
-        width,height,nullptr,plan.dispatches,nullptr,nullptr,&mixed);
+        width,height,&result.final_sh,plan.dispatches,nullptr,nullptr,&mixed);
     indexed_detail::require(mixed.ordinal == plan.draws.size() &&
                             result.display.size() == plan.draws.size()-plan.pre_wait_count);
     return result;
