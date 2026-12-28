@@ -722,6 +722,43 @@ int main() try {
         v.resize(55);
         invalid(input); // dangling graphics bank
     }
+    {
+        // No effect at the rendering wait. The wait itself must end the
+        // offscreen run. A dispatch and sync packets split other runs.
+        const ScopedIndexedPlan runs{.handle=1, .dispatches={16},
+            .draws={1,7,24,32,48,64,72,88}, .pre_wait_count=5, .render_wait=56,
+            .effects={{SyncStep::acquire,40,8}, {SyncStep::release,80,8,label,0,UINT64_MAX,true}}};
+        std::string trace;
+        auto stage = [&](const auto& input, ScopedWriteSet& journal) {
+            stage_scoped_runs(input,journal,
+                [&] { trace += "T"; return uint64_t{7}; },
+                [&](size_t at) { trace += "C" + std::to_string(at); },
+                [&](auto run) { trace += "O" + std::to_string(run.size()); },
+                [&](auto run) { trace += "D" + std::to_string(run.size()); });
+        };
+        ScopedWriteSet journal(*engine,mappings,capture,descriptor);
+        stage(runs,journal);
+        check(trace == "O2C16O2O1D2TD1" && journal.size() == 1 && snapshot() == expected);
+        auto invalid = [&](auto mutate) {
+            auto bad = runs;
+            mutate(bad);
+            ScopedWriteSet pending(*engine,mappings,capture,descriptor);
+            fails("invalid_scoped_operation_order",[&] { stage(bad,pending); });
+            fails("closed_scoped_write_set",[&] { pending.commit(); });
+        };
+        invalid([](auto& p) { p.handle = 0; });
+        invalid([](auto& p) { p.pre_wait_count = 0; });
+        invalid([](auto& p) { --p.pre_wait_count; });
+        invalid([](auto& p) { p.pre_wait_count = p.draws.size(); });
+        invalid([](auto& p) { p.render_wait = SIZE_MAX; });
+        invalid([](auto& p) { p.offscreen_draw = 3; p.offscreen_dispatch = 9; });
+        invalid([](auto& p) { p.draws[5] = p.render_wait+3; });
+        invalid([](auto& p) { p.dispatches.push_back(p.render_wait+4); });
+        invalid([](auto& p) { p.effects[0].offset = p.render_wait-4; });
+        invalid([](auto& p) { p.effects[0].offset = p.render_wait; });
+        invalid([](auto& p) { p.effects[0].offset = p.render_wait+1; });
+        invalid([](auto& p) { p.draws.back() = p.draws[5]; });
+    }
     // Independent draws bracket a full linear clear. Observe the private
     // result at the second draw without supplying a production renderer.
     {
@@ -1610,6 +1647,68 @@ int main() try {
               ordered.draws[count] == suffix+3 &&
               ordered.draws.back() == suffix+11 && ordered.sync.interrupt &&
               gpu::encode_submission(projection) == encoded);
+        if (mixed) {
+            const std::array<uint64_t,2> packet{root.commands.address,v.size()};
+            engine->write(descriptor,std::bit_cast<std::array<uint8_t,16>>(packet));
+            engine->write(label,std::array<uint8_t,40>{});
+            expected = snapshot();
+            const auto scratch_word = root.commands.address + 4*(wait+21);
+            auto scratch_value = [&] {
+                std::array<uint8_t,4> bytes;
+                engine->read(scratch_word,bytes);
+                return std::bit_cast<uint32_t>(bytes);
+            };
+            auto stage = [&](ScopedWriteSet& journal, bool fail) {
+                unsigned ticks = 0;
+                stage_scoped_runs(ordered,journal,
+                    [&] {
+                        check(journal.size() == 1+ticks);
+                        return uint64_t{100} + ticks++;
+                    },
+                    [](size_t) { check(false); },
+                    [&](auto run) {
+                        check(!ticks && !journal.size() && run.size() == count &&
+                              std::ranges::equal(run,std::span(ordered.draws).first(count)));
+                        journal.stage(label+24,std::array<uint8_t,8>{7});
+                    },
+                    [&](auto run) {
+                        // The two timestamps, scratch clear and scratch release
+                        // are already staged. The final releases are still pending.
+                        check(ticks == 2 && journal.size() == 5 && !scratch_value() &&
+                              std::ranges::equal(run,std::span(ordered.draws).last(2)));
+                        journal.stage(label+32,std::array<uint8_t,8>{9});
+                        if (fail) throw std::runtime_error("late_display_failure");
+                    });
+                check(journal.size() == 8 && snapshot() == expected && !scratch_value());
+            };
+            ScopedWriteSet aborted(*engine,mappings,inventory,descriptor,&vm,{});
+            fails("late_display_failure",[&] { stage(aborted,true); });
+            fails("closed_scoped_write_set",[&] { aborted.commit(); });
+            check(!scratch_value());
+            // A release cannot overwrite an input omitted from PS5S.
+            auto alias = ordered;
+            alias.effects.back().address = last;
+            ScopedWriteSet denied(*engine,mappings,inventory,descriptor,&vm,{});
+            fails("scoped_write_input_alias",[&] {
+                stage_scoped_runs(alias,denied,[] { return 1ull; },[](size_t) { check(false); },
+                                  [](auto) {},[](auto) {});
+            });
+            fails("closed_scoped_write_set",[&] { denied.commit(); });
+            check(!scratch_value());
+            // Partial failure on the final interrupt label restores both
+            // attachment outputs, the clock stores and the command scratch.
+            InterruptedCommit interrupted(*engine,0,8);
+            ScopedWriteSet rollback(interrupted,mappings,inventory,descriptor,&vm,{});
+            stage(rollback,false);
+            fails("scoped_write_failed",[&] { rollback.commit(); });
+            check(interrupted.failed_address() == label+16 && !scratch_value());
+            ScopedWriteSet publish(*engine,mappings,inventory,descriptor,&vm,{});
+            stage(publish,false);
+            publish.commit();
+            const std::array<uint64_t,5> result{100,2ull << 32 | 31,42,7,9};
+            std::memcpy(expected.data() + (label-base),result.data(),sizeof(result));
+            check(snapshot() == expected && scratch_value() == 1 && !engine->began_execution());
+        }
         auto refused = [&](size_t offset) {
             const auto changed = observe();
             try { (void)plan_scoped_indexed(changed); }

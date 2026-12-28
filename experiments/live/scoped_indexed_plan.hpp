@@ -372,14 +372,26 @@ inline ScopedIndexedPlan plan_scoped_indexed(const IndexedLiveInventory& invento
 
 // Merge work and synchronization by packet offset, including batches
 // without a flip. Callbacks stage private results. Only the caller commits.
-inline void stage_scoped_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
-                              auto&& clock_ticks, auto&& execute, auto&& render) {
+namespace scoped_detail {
+template<bool Mixed>
+inline void stage_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
+                       auto& clock_ticks, auto& execute, auto& prefix, auto& render) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("invalid_scoped_operation_order");
     };
-    // The current staging callbacks own one attachment mode only. Never
-    // render the pre-wait prefix into the display or publish its effects.
-    require(!plan.handle || !plan.pre_wait_count);
+    auto draws = std::span(plan.draws);
+    const auto wait = plan.render_wait;
+    constexpr size_t wait_words = 4;
+    if constexpr (Mixed) {
+        require(plan.handle && !plan.offscreen_draw && !plan.offscreen_dispatch &&
+                plan.pre_wait_count && plan.pre_wait_count < draws.size() &&
+                wait <= gpu::max_submission_words - wait_words);
+        require(std::ranges::all_of(draws.first(plan.pre_wait_count), [=](auto at) { return at < wait; }) &&
+                std::ranges::all_of(draws.subspan(plan.pre_wait_count), [=](auto at) { return at >= wait + wait_words; }) &&
+                std::ranges::all_of(plan.dispatches, [=](auto at) { return at < wait; }));
+    } else {
+        require(!plan.handle || !plan.pre_wait_count);
+    }
     size_t next = 0, nop = SIZE_MAX;
     auto effects = std::span(plan.effects);
     auto before = [&](size_t offset) {
@@ -424,10 +436,9 @@ inline void stage_scoped_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& wri
         work(plan.offscreen_draw);
         work(plan.offscreen_dispatch);
     }
-    auto draws = std::span(plan.draws);
     // Only coalesce consecutive draws with no intervening effect or launch.
     // Finish each run before evaluating the next timestamp or dependency.
-    auto render_before = [&](size_t limit) {
+    auto render_before = [&](size_t limit, auto& draw_run) {
         while (!draws.empty() && draws.front() < limit) {
             before(draws.front());
             const auto end = effects.empty() ? limit : std::min(limit, effects.front().offset);
@@ -436,19 +447,44 @@ inline void stage_scoped_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& wri
                 require(draws[count] >= next);
                 next = draws[count++] + 1;
             }
-            render(draws.first(count));
+            draw_run(draws.first(count));
             draws = draws.subspan(count);
         }
     };
     for (const auto dispatch : plan.dispatches) {
         require(dispatch < gpu::max_submission_words);
-        render_before(dispatch);
+        render_before(dispatch, prefix);
         work(dispatch);
     }
-    render_before(gpu::max_submission_words);
+    if constexpr (Mixed) {
+        // The rendering wait is a packet, distinct from scratch WAIT_REG_MEM.
+        // Drain earlier effects, then reserve its entire span before display.
+        render_before(wait, prefix);
+        before(wait);
+        next = wait + wait_words;
+        nop = SIZE_MAX; // Scratch authority never crosses the wait.
+    }
+    render_before(gpu::max_submission_words, render);
     require(draws.empty());
     before(gpu::max_submission_words);
     require(effects.empty());
+}
+
+} // namespace scoped_detail
+
+inline void stage_scoped_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
+                              auto&& clock_ticks, auto&& execute, auto&& render) {
+    scoped_detail::stage_runs<false>(plan, writes, clock_ticks, execute, render, render);
+}
+
+// Only the mixed caller supplies both attachment owners. Both callbacks
+// consume ordered spans of packet offsets and share the caller's journal.
+inline void stage_scoped_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
+                              auto&& clock_ticks, auto&& execute, auto&& offscreen, auto&& display) try {
+    scoped_detail::stage_runs<true>(plan, writes, clock_ticks, execute, offscreen, display);
+} catch (...) {
+    writes.discard();
+    throw;
 }
 
 inline void stage_scoped_ordered(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
