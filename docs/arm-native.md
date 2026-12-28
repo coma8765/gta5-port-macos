@@ -503,6 +503,35 @@ The result includes dependent loads and loop overhead. It cannot predict
 the cost of an inlined lookup or changes in register pressure elsewhere
 in a full graph.
 
+### Comparing stack address calculations
+
+Build the optional `native_stack_bias_bench` target with FEX and tests
+enabled on arm64. Run it without arguments for correctness checks in
+Debug or Release. Use `--benchmark` only in Release under the exclusive
+benchmark lease. The target is excluded from the default build and CTest.
+
+The control uses `Machine::Grant`. The candidate borrows the same
+writable window and stores the unsigned difference between its host
+address and guest start. Both paths check the entire operand against
+the grant before forming a pointer. Both use the same checked window on
+a miss. Each byte has a single backing. No guest address is dereferenced
+directly and no separate arena is mapped.
+
+The grant expires when the dispatch ends. A surviving window must pass
+the owner's epoch and access checks again. Tests retain that window
+across protection changes, GPU fence installation and release, partial
+unmap, replacement and rollback. They check boundary results against
+`check_direct` and verify that ordered recovery preserves a valid store
+before a denied one. Never round guest permissions to a host page or
+combine adjacent allocations.
+
+Timing follows a shuffled chain of dependent eight-byte reads in one
+warmed 32 KiB allocation or alternating between two. Each sample checks
+the final address. After four warmups each case prints 24 balanced pairs
+with case, order, cached ns/read and biased ns/read. This includes the
+load, loop and any checked misses. It excludes dispatch setup and mapping
+changes. Use it to evaluate address arithmetic in isolation.
+
 ### Proving ordinary data ranges
 
 Add `--graph-data-offsets` to `--graph-trace` and `--graph-offsets` during
