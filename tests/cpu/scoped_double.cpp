@@ -434,6 +434,37 @@ struct Cases {
               prior,source,scoped,std::bit_cast<Lanes>(forms[0].result),0);
     }
 
+    void unpack_qwords() {
+        // PD and QDQ copy raw qwords even with DAZ/FTZ and signaling NaNs.
+        const Lanes a{0x7ff0000000000042, sign | 2, sign | 1, 4};
+        const Lanes b{sign, 0x7ff0000000000001, 0xfff0000000001234, 8};
+        for (uint8_t op : {0x14, 0x15, 0x6c, 0x6d}) {
+            const unsigned half = op & 1;
+            for (bool wide : {true, false}) {
+                const unsigned width = wide ? 32 : 16;
+                const uint8_t vex = wide ? 0xfd : 0xf9;
+                Lanes expected{a[half], b[half]};
+                if (wide) {
+                    expected[2] = a[half + 2];
+                    expected[3] = b[half + 2];
+                }
+                // High first source and aliased second source. Read back all 256 bits.
+                probe({0xc5,0x7e,0x6f,0x27, // vmovdqu ymm12, [rdi]
+                       0xc5,uint8_t(vex ^ 0x60),op,0xc9,
+                       0xc5,0xfe,0x6f,0xc1}, a,b,scoped | 4,expected,0);
+                probe({0xc5,vex,op,0xc1}, a,b,0x1f80,expected,0);
+                // VEX3 with a high RHS and a distinct destination.
+                probe({0xc5,0x7e,0x6f,0x47,32, // vmovdqu ymm8, [rdi+32]
+                       0xc4,0xc1,uint8_t(vex & 0x7f),op,0xd0,
+                       0xc5,0xfe,0x6f,0xc2}, a,b,scoped,expected,0);
+                // WIG, indexed m128/m256 ending exactly at or across the page boundary.
+                const std::vector<uint8_t> mem{0xc4,0xe1,vex,op,0x44,0x0a,108};
+                probe(mem,a,b,scoped,expected,0,UINT64_MAX,3,{},width);
+                probe(mem,a,b,scoped,a,0,UINT64_MAX,3,"read_unmapped",width);
+            }
+        }
+    }
+
     void unpack_high() {
         using Words = std::array<uint32_t,8>;
         const auto a = std::bit_cast<Lanes>(Words{1,2,3,4,5,6,7,8});
@@ -545,6 +576,7 @@ int main(int argc, char** argv) try {
     cases.merge_memory_halves();
     cases.shuffle_double();
     cases.duplicate_lanes();
+    cases.unpack_qwords();
     cases.unpack_high();
     cases.reciprocal_sqrt();
 } catch (const std::runtime_error& error) {
