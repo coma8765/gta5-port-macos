@@ -2,6 +2,7 @@
 
 #include "cpu_launch.hpp"
 #include "../../src/cpu/fex_goal30.hpp"
+#include "../../src/cpu/native_session.hpp"
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
@@ -29,7 +30,9 @@ CpuCapabilities cpu_capabilities(Get get) {
     const bool native_ok = compatible("PS5_EXPERIMENT_ARM_NATIVE", "0") ||
                            (generated && compatible("PS5_EXPERIMENT_ARM_NATIVE", "1"));
     return {cpu::fexcore_available(), checked, automatic_fex_enabled(checked, get),
-            primary && native_ok, primary && generated && !get("PS5_EXPERIMENT_ARM_NATIVE")};
+            primary && native_ok, primary && generated && !get("PS5_EXPERIMENT_ARM_NATIVE"),
+            primary && generated && compatible("PS5_EXPERIMENT_ARM_NATIVE", "1") &&
+                cpu::arm_runtime_default_available()};
 }
 
 // Only expand the preset for a compatible checked launch with generated code.
@@ -40,10 +43,16 @@ bool configure_arm_runtime(CpuPlan& launch, CpuCapabilities caps, Get get, Set s
         const auto* current = get(name);
         return current && value == current;
     };
-    if (!is("PS5_EXPERIMENT_ARM_RUNTIME", "1") || launch.backend != Backend::fex ||
+    const auto* runtime = get("PS5_EXPERIMENT_ARM_RUNTIME");
+    if ((runtime ? std::string_view(runtime) != "1" : !caps.arm_runtime_default) ||
+        launch.backend != Backend::fex ||
         !caps.checked || !caps.primary_compatible || is("PS5_FEX_PRIMARY_DEFAULTS", "0") ||
-        (!caps.generated_arm && !is("PS5_EXPERIMENT_ARM_NATIVE", "1")))
+        (get("PS5_EXPERIMENT_ARM_NATIVE") ? !is("PS5_EXPERIMENT_ARM_NATIVE", "1") : !caps.generated_arm))
         return true;
+
+    // Leave explicit values alone, including an opt-out. The engine and
+    // runtime read the same setting at preparation and at execution.
+    if (!runtime && !set("PS5_EXPERIMENT_ARM_RUNTIME", "1")) return false;
 
     // Explicit --experimental-fexcore normally skips automatic selection.
     launch.primary_defaults = launch.native_first = true;

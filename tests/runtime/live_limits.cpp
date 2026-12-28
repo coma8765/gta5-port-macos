@@ -381,9 +381,33 @@ void arm_runtime_defaults() {
                      "PS5_FEX_LAZY_STATE", "PS5_EXPERIMENT_ARM_SHARE_INPUTS",
                      "PS5_EXPERIMENT_ARM_SMEM_SCRATCH"})
         if (active.at(key) != "1") throw std::logic_error("incomplete ARM runtime preset");
+    auto combined = native;
+    combined.arm_runtime_default = true;
+    const auto automatic = select_cpu(CpuRequest::automatic, combined, {});
+    if (run(automatic, combined, {}) != active || run(jit, combined, {}) != active ||
+        run(jit, combined, requested) != active)
+        throw std::logic_error("combined ARM default differs from explicit preset");
+    if (!run(jit, native, {}).empty() || run(automatic, native, {}).contains("PS5_EXPERIMENT_ARM_RUNTIME") ||
+        !run({}, combined, {}).empty() || !run({Backend::fex_aot}, combined, {}).empty())
+        throw std::logic_error("implicit ARM runtime on unsupported launch");
+    for (auto key : {"PS5_EXPERIMENT_ARM_NATIVE", "PS5_FEX_PRIMARY_DEFAULTS"}) {
+        Env off{{key, "0"}};
+        if (run(jit, combined, off) != off) throw std::logic_error("ARM default ignored opt-out");
+    }
+    for (auto key : {"PS5_EXPERIMENT_ARM_CLOCKLESS", "PS5_EXPERIMENT_ARM_HOST_SPANS",
+                     "PS5_EXPERIMENT_ARM_WORKER_FENCES", "PS5_EXPERIMENT_ARM_SERVICE_RESUME",
+                     "PS5_EXPERIMENT_ARM_DATA_OFFSETS", "PS5_FEX_LAZY_STATE",
+                     "PS5_EXPERIMENT_ARM_SHARE_INPUTS", "PS5_EXPERIMENT_ARM_SMEM_SCRATCH"}) {
+        auto expected = active;
+        expected[key] = "0";
+        if (run(automatic, combined, {{key, "0"}}) != expected)
+            throw std::logic_error("ARM default ignored component opt-out");
+    }
     for (auto value : {"0", "true", ""}) {
         Env off{{"PS5_EXPERIMENT_ARM_RUNTIME", value}};
-        if (run(jit, native, off) != off) throw std::logic_error("implicit ARM runtime");
+        if (run(jit, native, off) != off || run(jit, combined, off) != off ||
+            run(automatic, combined, off) != run(automatic, native, off))
+            throw std::logic_error("implicit ARM runtime");
     }
     auto absent = native, conflict = native;
     absent.generated_arm = false;
@@ -401,7 +425,14 @@ void arm_runtime_defaults() {
     expected["PS5_EXPERIMENT_ARM_CLOCKLESS"] = "0";
     expected["PS5_EXPERIMENT_ARM_SERVICE_RESUME"] = "verify";
     if (run(jit, absent, pinned) != expected) throw std::logic_error("ARM override ignored");
+    auto explicit_native = combined;
+    explicit_native.generated_arm = false;
+    pinned.erase("PS5_EXPERIMENT_ARM_RUNTIME");
+    if (run(jit, explicit_native, pinned) != expected) throw std::logic_error("implicit ARM override ignored");
     auto plan = jit;
+    if (configure_arm_runtime(plan, combined, [](const char*) -> const char* { return nullptr; },
+                              [](const char*, const char*) { return false; }))
+        throw std::logic_error("ignored ARM default setter failure");
     if (configure_arm_runtime(plan, native, [](std::string_view key) -> const char* {
             return key == "PS5_EXPERIMENT_ARM_RUNTIME" ? "1" : nullptr;
         }, [](const char*, const char*) { return false; }))
@@ -566,8 +597,14 @@ void backend_requirements() {
         auto caps = cpu_capabilities([&](std::string_view name) -> const char* {
             return name == key ? "1" : nullptr;
         });
-        if (caps.generated_arm)
+        if (caps.generated_arm || (std::string_view(key) != "PS5_EXPERIMENT_ARM_NATIVE" && caps.arm_runtime_default))
             throw std::logic_error("automatic native dispatch conflicts with explicit mode");
+    }
+    for (auto key : {"PS5_EXPERIMENT_ARM_NATIVE", "PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS"}) {
+        const auto caps = cpu_capabilities([&](std::string_view name) -> const char* {
+            return name == key ? "0" : nullptr;
+        });
+        if (caps.arm_runtime_default) throw std::logic_error("implicit ARM runtime conflicts with explicit mode");
     }
     auto conflict = full;
     conflict.primary_compatible = false;

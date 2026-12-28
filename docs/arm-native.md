@@ -2,32 +2,44 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
-## Combined runtime experiment
+## Default combined runtime
 
-The **one launch switch** is `PS5_EXPERIMENT_ARM_RUNTIME=1`. Leave it
-unset or set it to `0` to run the original adapter in the same binary.
-Use a fresh process for each setting. The following offline generation
-step prepares both graph bodies, the compiled import hooks and validated
-page bridges. An older private header does not contain the new code.
+[Frame, CPU, memory and service diagrams](arm-frame-flow.md)
+
+Supported live launches use the combined ARM runtime automatically. To compare
+against the original checked adapter in the same binary, run a fresh process
+with `PS5_EXPERIMENT_ARM_RUNTIME=0`. Explicit `1` still requests the preset.
+The separate `PS5_EXPERIMENT_ARM_NATIVE=0` disables generated ARM execution.
+
+A graph trace and startup text together select dual graph generation, compiled
+scalar imports, frame and data proofs, register forwarding and verified page
+bridges. Use `--no-arm-runtime` for standalone generator experiments.
+The alternate `--graph-stack-ranges` policy keeps its standalone behavior.
+`--arm-runtime` remains available to require the combined inputs explicitly.
 
 ```sh
 umask 077
 python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 \
   --warm-sites "$N0_RUN/n0-sites.tsv" --include-startup --warm-fallback-only \
   --startup-text "$RX_BASE" "$RX_TEXT" --graph-trace "$TRAIN_TRACE" \
-  --graph-lazy-flags --graph-edge-accounting --arm-runtime \
   --output "$PRIVATE/combined.hpp"
 cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_FEXCORE=ON \
   -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
-  -DPS5_ARM_SERVICE_RESUME=ON -DPS5_ARM_FIXED_PAGES=ON \
   -DPS5_ARM_NATIVE_HEADER="$PRIVATE/combined.hpp"
 cmake --build "$BUILD" --target ps5_live
-PS5_EXPERIMENT_ARM_RUNTIME=1 "$BUILD/ps5_live" "$@"
+"$BUILD/ps5_live" "$@"
 ```
 
 Pass your normal live arguments in `"$@"`. Use the same authorized image
-and training trace for both modes. The example uses the measured offline
-block limit and existing lazy flags and edge accounting in both arms.
+and training trace for both modes. Use a fresh build directory.
+A single combined header enables service resume and fixed read pages
+at first configuration. Existing CMake caches preserve previous settings.
+For such caches, set `-DPS5_ARM_SERVICE_RESUME=ON -DPS5_ARM_FIXED_PAGES=ON`
+when compatible. Multi-program registries still require explicit service
+resume and must keep fixed pages disabled. Automatic launch requires every
+program in a registry to support the owner path. Standalone programs,
+unsupported builds and diagnostic configurations with incompatible tracing
+retain their previous launch policy.
 The combined generator accepts images without qualifying page bridges.
 Only verified bridges enter the supplemental table.
 
@@ -42,14 +54,13 @@ trained branch layouts or speculative draw workers are enabled.
 Run `cpu.native_startup` for generator checks and `cpu.native_programs`
 for a same-image owner and control comparison across a failing store.
 Verify both runtime settings against a checked application replay before
-timing. Compare the control and experiment in both orders, including
-the final drain. Enabling this experiment makes no frame-time guarantee.
+timing. Compare the control and default in both orders, including the final drain.
 
 ## Native execution ownership
 
-Use `PS5_EXPERIMENT_ARM_RUNTIME=1` on a compatible, cancellable live launch.
+The live launcher selects the preset on compatible generated builds.
 The preset fills missing component settings and respects explicit opt-outs.
-Leave it unset for the original checked adapter. The image must match under
+Set `PS5_EXPERIMENT_ARM_RUNTIME=0` for the original checked adapter. The image must match under
 the finite preparation limit, including any separately generated text across
 page boundaries. Finite execution limits, unavailable worker fences and
 unmatched images retain checked dispatch. Services and guest timers keep
@@ -357,12 +368,12 @@ Host reads under the ARM experiment synchronize pending GPU writes before consul
 
 A direct service call can reuse its verified immutable CALL and PLT bytes for the current image epoch. The slot, stub, frame, binding and return checks remain live. While paused at a service trap, the ARM adapter can copy a two-byte stub or an eight-byte slot or return address from one readable shared page. It checks pending GPU writes and publication failures first. Every decline follows the original read path, including cross-page reads, hooked tails and GPU synchronization. No mutable service value or host pointer survives the read. The next guest quantum or checked return clears the pause state. The source SMEM planner may also borrow shader bytes for the duration of its synchronous walk. The first FEX fallback after a generated prefix receives a one-instruction budget so it can return to an available native successor quickly.
 
-With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
+With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Set the switch to `0` for ordinary per-draw allocation.
 
 ### Checked service continuations
 
 Build the private program or CPU fixture with
-`-DPS5_ARM_SERVICE_RESUME=ON` (default OFF). Enable native primary
+`-DPS5_ARM_SERVICE_RESUME=ON` (automatic for new single combined builds). Enable native primary
 execution and `PS5_FEX_LAZY_STATE=1`. In the same binary use
 `PS5_EXPERIMENT_ARM_SERVICE_RESUME=verify` for correctness, `1` for
 the experiment and `0` for the control. The signed fixture test is
@@ -390,8 +401,8 @@ including scheduler transitions, outputs and final state in both orders.
 
 ### Compiled scalar imports
 
-Generate with `tools/arm_native.py --compiled-services` in addition to the
-usual program options. Build with `-DPS5_ARM_SERVICE_RESUME=ON`. The
+Combined generation includes compiled services. For a standalone build
+add `--compiled-services` to the usual program options. Build with `-DPS5_ARM_SERVICE_RESUME=ON`. The
 generated hooks are inert unless `PS5_EXPERIMENT_ARM_RUNTIME=1` selects
 the runtime preset on a compatible primary launch. The preset supplies
 clockless execution, page spans, worker fences, shared inputs, SMEM scratch,
@@ -798,7 +809,7 @@ With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVS
 
 For an experimental alternative, regenerate the private header with
 `--graph-offsets` and configure a separate build with
-`-DPS5_ARM_FIXED_PAGES=ON`. This option defaults to OFF. The compiler
+`-DPS5_ARM_FIXED_PAGES=ON`. New single combined builds already enable this option. The compiler
 ranks up to eight pages across all graphs by estimated read frequency.
 The trace influences selection only. Check that the generated
 `fixed_read_pages` array is nonempty before comparing runs. An empty

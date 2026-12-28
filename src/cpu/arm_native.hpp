@@ -100,6 +100,7 @@ public:
     bool trace_links{};
     bool data_offsets{};
     Dispatcher();
+    static bool only_owner_programs();
     static bool has_warm_sites();
     std::span<const uint64_t> warm_sites() const;
     bool validate_generation(FexMemory&);

@@ -242,6 +242,9 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         raise ValueError('data offsets require graph offsets')
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
+    # Keep the capability in the preamble, before variable-length warm data.
+    if arm_runtime:
+        yield '#define PS5_ARM_OWNER_GRAPHS 1'
     if dispatch_stats:
         yield '#define PS5_ARM_DISPATCH_PLAN 1'
     # Plan the exact public entries once. A single observed interior PC
@@ -264,8 +267,6 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 yield f'  {literal(pc)},'
             yield '};'
     yield '// Generated private code. Do not commit.'
-    if arm_runtime:
-        yield '#define PS5_ARM_OWNER_GRAPHS 1'
     if data_offsets:
         yield '#define PS5_ARM_DATA_OFFSETS 1'
     for j, (_, data) in enumerate(spans):
@@ -457,9 +458,9 @@ def main():
     source.add_argument('--raw', type=Path)
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, default=1000)
-    cli.add_argument('--arm-runtime', action='store_true',
+    cli.add_argument('--arm-runtime', action=argparse.BooleanOptionalAction,
                      help='build ordinary and native-owner graphs with frame/data proofs, state transfer, '
-                          'compiled services and verified page bridges')
+                          'compiled services and verified page bridges (default with graph trace and startup text)')
     cli.add_argument('--compiled-services', action='store_true',
                      help='emit guarded service calls at indirect PLT exits (requires the ARM runtime preset)')
     cli.add_argument('--dispatch-stats', action='store_true',
@@ -501,6 +502,8 @@ def main():
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.arm_runtime is None:
+        args.arm_runtime = bool(args.graph_trace and args.startup_text and not args.graph_stack_ranges)
     if args.arm_runtime:
         if not args.graph_trace or not args.startup_text:
             cli.error('--arm-runtime requires --graph-trace and --startup-text')
