@@ -9,11 +9,10 @@
 #include <string_view>
 
 namespace ps5::services {
-// ps5rs data/stubs/by_library/libSceNpManager.txt. RegisterStateCallbackA
-// reports no callback slots in the offline provider. No guest call is queued.
-inline constexpr std::array<std::string_view, 11> scoped_np_manager_nids{
+// ps5rs data/stubs/by_library/libSceNpManager.txt
+inline constexpr std::array<std::string_view, 12> scoped_np_manager_nids{
     "3Zl8BePTh9Y", "GpLQDNKICac", "KfGZg2y73oM", "O80NrhUOPGY", "Oad3rvY-NJQ",
-    "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY"
+    "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY", "cRILAEvn+9M"
 };
 
 // AnyPS5 7251c7a8 libSceNpManager/Export.cpp, signed-out synchronous
@@ -45,14 +44,89 @@ class ScopedNpManager {
         return 0;
     }
 
+    // AnyPS5 b107efc6 libSceNpManager/Export.cpp. A poll claims state
+    // notifications in slot order before entering any guest code. Reachability
+    // is sampled afterwards, so a state callback can cancel or register it.
+    struct Slot {
+        uint64_t target{}, user{};
+        bool pending{};
+    };
+    std::array<Slot, 8> states{};
+    Slot reachability{};
+    static constexpr uint32_t duplicate = 0x80550008, absent = 0x80550009;
+
+    uint32_t register_state(uint64_t target, uint64_t user) {
+        if (!target) return invalid;
+        for (auto& slot : states)
+            if (slot.target == target) return duplicate;
+        for (unsigned i = 0; i < states.size(); ++i) {
+            if (states[i].target) continue;
+            states[i] = {target, user, true};
+            return i + 1;
+        }
+        return 0x8055001d;
+    }
+    uint32_t remove_state(uint32_t id) {
+        if (id - 1 >= states.size()) return 0x80550015;
+        if (!states[id - 1].target) return absent;
+        states[id - 1] = {};
+        return 0;
+    }
+    uint32_t register_reachability(uint64_t target, uint64_t user) {
+        if (!target) return invalid;
+        if (reachability.target) return duplicate;
+        reachability = {target, user, true};
+        return 0;
+    }
+
 public:
-    template<class A> void checkpoint(A& ar) { ar(live, async_live); }
+    struct Event {
+        uint64_t target{}, user{};
+        uint32_t state{};
+    };
+    struct Poll {
+        std::array<Event, 8> events{};
+        unsigned index{}, count{};
+        bool checked_reachability{};
+
+        Event next(ScopedNpManager& manager) {
+            if (index < count) return events[index++];
+            if (!checked_reachability) {
+                checked_reachability = true;
+                auto& slot = manager.reachability;
+                if (slot.pending) {
+                    slot.pending = false;
+                    return {slot.target, slot.user, 0}; // unavailable
+                }
+            }
+            return {};
+        }
+    };
+    Poll poll() {
+        Poll result;
+        for (auto& slot : states) {
+            if (!slot.pending) continue;
+            slot.pending = false;
+            result.events[result.count++] = {slot.target, slot.user, 1}; // signed out
+        }
+        return result;
+    }
+    template<class A> void checkpoint(A& ar) {
+        ar(live, async_live);
+        for (auto& slot : states) ar(slot.target, slot.user, slot.pending);
+        ar(reachability.target, reachability.user, reachability.pending);
+    }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [check_callback, create, reachable, check_premium, signed_up, notify,
-                     remove, user_by_account, online_id, account_id, register_callback] = scoped_np_manager_nids;
-        if (nid == register_callback) return r.rdi ? 0x8055001d : invalid;
-        if (nid == check_callback) return 0; // No callback producers in this scope.
+                     remove, user_by_account, online_id, account_id, register_callback, remove_reach] = scoped_np_manager_nids;
+        if (nid == register_callback) return register_state(r.rdi, r.rsi);
+        if (nid == remove_reach) {
+            if (!reachability.target) return absent;
+            reachability = {};
+            return 0;
+        }
+        if (nid == check_callback) return 0; // Guest delivery runs in the live dispatcher.
         if (nid == notify) return premium(memory, r.rdi, true);
         if (nid == signed_up) {
             const std::array<uint8_t, 1> no{};
