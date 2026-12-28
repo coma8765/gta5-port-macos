@@ -9,6 +9,8 @@ if(BUILD_TESTING AND PS5_CPU)
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_profile.py")
         add_test(NAME cpu.arm_runtime_criteria COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_runtime_criteria.py")
+        add_test(NAME cpu.arm_inventory COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_inventory.py")
     endif()
     add_test(NAME cpu_serialized_report COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/cpu/test_serialized.py")

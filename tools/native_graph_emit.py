@@ -3,7 +3,7 @@ from collections import Counter
 from functools import partial
 
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
-from native_region import indirect_exit, local, tail
+from native_region import indirect_exit, inventory_marker, local, tail
 
 
 def fixed_read(i):
@@ -37,7 +37,7 @@ def fixed_pages(graphs, blocks, hits):
     return sorted(score, key=lambda page: (-score[page], page))[:8]
 
 
-def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
+def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
          edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False):
     if data_offsets:
         if offsets is None:
@@ -342,6 +342,8 @@ def emit(graph, blocks, bind, lower, fuse, *, arm_runtime=False, compiled_servic
                     expr = 'm.data_offsets ? nullptr : ' + expr
                 yield f'  auto* const {key} = {expr}; if (!{key}{refuse}) {fault}'
             yield '  {'
+            if data_offsets and j not in operands:
+                yield from inventory_marker(i, ordinal)
             access = None
             if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):
                 access = graph_scalar.move(i, body)

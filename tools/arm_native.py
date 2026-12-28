@@ -313,7 +313,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                                       dispatch_stats=dispatch_stats)
     graphs = tuple(graphs)
     graph_roots = set()
-    for graph in graphs:
+    for ordinal, graph in enumerate(graphs, 1):
         import native_graph
         import native_graph_emit
         native_graph.validate(graph, blocks, spans, starts, shortcuts)
@@ -323,7 +323,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
-                                          arm_runtime=arm_runtime,
+                                          arm_runtime=arm_runtime, ordinal=ordinal,
                                           dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
@@ -401,6 +401,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 refuse = ' && !m.data_offsets' if probe.startswith('m.affine_ram<') else ''
                 yield f'      if (!{name}{refuse}) {exit_at}'
                 yield '    }'
+            if data_offsets and (j not in operands or split):
+                yield from native_region.inventory_marker(i, resume_only=j in operands)
             options = shortcuts.get(i.address)
             if options:
                 slot = operands.get(j, 'regs[4]')
