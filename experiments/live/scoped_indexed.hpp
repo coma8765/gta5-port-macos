@@ -170,14 +170,24 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         IndexedLiveQueue& indexed_queue) {
     // The preliminary scan only selects the capture mode. Re-plan with
     // all immutable inputs before accepting any pre-wait or display draw.
-    const auto selection = scoped_detail::scan_indexed(capture,true);
+    auto chain = IndexedCommandChain::capture(engine,mappings,capture,descriptor);
+    const auto selection = [&] {
+        if (!chain) return scoped_detail::scan_indexed(capture,true);
+        auto joined=capture;
+        joined.commands=chain->commands();
+        return scoped_detail::scan_indexed(joined,true,nullptr,&*chain);
+    }();
+    // Only the mixed inventory carries segment provenance through the
+    // compiler, raster reducer and final journal. Never publish a prefix.
+    if (chain && (!selection.handle || !selection.pre_wait_count))
+        throw gpu::Error{"unsupported_indexed_segment_route",chain->root().words.size()-14};
     auto execute = [&](const auto& frame, const IndexedLiveInventory* inventory, const auto& plan) {
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
             clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan);
     };
     if (selection.handle && selection.pre_wait_count) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
-                                                             false,0,0,std::ref(owned));
+                                                             false,0,0,std::ref(owned),std::move(chain));
         return execute(inventory.diagnostic(),&inventory,selection);
     }
     const bool independent_inputs = !selection.handle && !selection.draws.empty();

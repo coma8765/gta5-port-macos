@@ -3,6 +3,7 @@
 #include "scoped_empty_fetch.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_block_move.hpp"
+#include "scoped_indexed_segments.hpp"
 #include <functional>
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_feedback_layout.hpp"
@@ -78,6 +79,7 @@ struct IndexedProvenance {
     Address descriptor;
     uint64_t generation;
     std::set<IndexedOperand> operands;
+    const IndexedCommandChain* chain{};
 
     void record(IndexedOperand operand) {
         // Bound metadata independently of retained bytes. A large backing
@@ -152,6 +154,8 @@ class Snapshotter {
             return {};
         }
         if (live) exclude_agc_descriptor(live->descriptor, base, n);
+        if (live && live->chain && live->chain->overlaps(base,n))
+            throw gpu::Error{"indexed_segment_input_alias",0,base,n,"resource"};
         auto first = data.upper_bound(base);
         if (first != data.begin()) {
             auto prev = std::prev(first);
@@ -989,7 +993,8 @@ class Snapshotter {
         const auto& root = submission.commands;
         const auto offset = size_t(words.data() - root.words.data());
         try {
-            const auto steps = decode_scoped_graphics_sync(words.first(count),root.address + offset*4);
+            const auto base = live->chain ? live->chain->address(offset,count) : root.address + offset*4;
+            const auto steps = decode_scoped_graphics_sync(words.first(count),base);
             uint64_t released = 0;
             for (const auto& step : steps) {
                 if (step.kind == SyncStep::release) released = step.value;
@@ -1095,6 +1100,7 @@ public:
 // PS5S remains a bounded diagnostic projection. Neither the projection nor
 // the complete inventory establishes executable state or write authority.
 class IndexedLiveInventory {
+    std::optional<IndexedCommandChain> segments;
     gpu::SubmissionCapture frame;
     resource_detail::IndexedProvenance proof;
     std::vector<gpu::Resource> overflow;
@@ -1103,8 +1109,16 @@ class IndexedLiveInventory {
     IndexedLiveInventory(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
             uint64_t descriptor, const services::ScopedVm& vm, bool independent,
-            size_t draw, size_t dispatch, resource_detail::ShaderOwner owner)
-        : frame(root), proof{descriptor,mappings.generation(),{}} {
+            size_t draw, size_t dispatch, resource_detail::ShaderOwner owner,
+            std::optional<IndexedCommandChain> chain)
+        : segments(std::move(chain)), frame(root), proof{descriptor,mappings.generation(),{}} {
+        if (segments) {
+            if (segments->root()!=root.commands || independent || draw || dispatch)
+                throw gpu::Error{"invalid_indexed_segment_root",0};
+            segments->verify(engine,mappings,descriptor);
+            proof.chain=&*segments;
+            frame.commands=segments->commands();
+        }
         ScopedResourceState fresh;
         resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&proof,std::move(owner));
         auto extra = independent ? scan.indexed_dependencies(0,0,&vm)
@@ -1130,7 +1144,8 @@ public:
     static IndexedLiveInventory capture(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
             uint64_t descriptor, const services::ScopedVm& vm, bool independent,
-            size_t draw = 0, size_t dispatch = 0, resource_detail::ShaderOwner owner = {}) {
+            size_t draw = 0, size_t dispatch = 0, resource_detail::ShaderOwner owner = {},
+            std::optional<IndexedCommandChain> chain = {}) {
         if (root.origin != gpu::Origin::live || root.queue_id != 1 || !root.commands.address ||
             !root.resources.empty() || !root.vertex.words.empty() || !root.fragment.words.empty() ||
             (independent && (draw || dispatch)))
@@ -1138,12 +1153,13 @@ public:
         // Validate size and freshness before copying or following any pointers.
         validate_agc_submission(engine,root,descriptor);
         return IndexedLiveInventory(engine,mappings,shaders,root,descriptor,vm,independent,draw,dispatch,
-                                    std::move(owner));
+                                    std::move(owner),std::move(chain));
     }
 
     const gpu::SubmissionCapture& diagnostic() const & { return frame; }
     std::span<const gpu::Snapshot> memory() const & { return views; }
 
+    const IndexedCommandChain* chain() const { return proof.chain; }
     uint64_t descriptor() const { return proof.descriptor; }
     uint64_t mapping_generation() const { return proof.generation; }
     const std::set<IndexedOperand>& operands() const & { return proof.operands; }
@@ -1155,6 +1171,7 @@ public:
             const services::ScopedVm& vm, const resource_detail::ShaderOwner& owned) const {
         using Source = IndexedOperand::Source;
         if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
+        if (segments) segments->verify(engine,mappings,proof.descriptor);
         for (const auto& [address,bytes,source] : proof.operands) {
             bool ok = false;
             switch (source) {
@@ -1200,7 +1217,8 @@ public:
     // Recheck the same submission while paused, before consuming its inputs.
     // This does not replace shader verification or journal commit checks.
     void validate(cpu::Engine& engine) const {
-        validate_agc_submission(engine,frame,proof.descriptor);
+        if (segments) segments->verify_bytes(engine);
+        else validate_agc_submission(engine,frame,proof.descriptor);
         std::array<uint8_t,4096> scratch;
         for (const auto& [address,data] : views) {
             for (size_t at = 0; at < data.size();) {
