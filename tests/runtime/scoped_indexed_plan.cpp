@@ -672,7 +672,8 @@ int main() try {
         stage_indexed_passes(ordered,journal,tick,[&](size_t at) {
             trace.push_back(at);
             stage_scoped_compute(input,states.at(0),journal);
-        },bindings,[&](const auto& pass) {
+        },bindings,[&](const auto& pass, size_t ordinal) {
+            check(ordinal == (pass.draw == first ? 0u : 1u));
             trace.push_back(pass.draw);
             if (pass.draw == second) {
                 std::vector<uint8_t> data(tile);
@@ -688,14 +689,14 @@ int main() try {
         ScopedWriteSet mismatched(*engine,mappings,input,descriptor);
         fails("mismatched_indexed_pass", [&] {
             stage_indexed_passes(ordered,mismatched,tick,[](size_t) { check(false); },bindings,
-                                 [](const auto&) { check(false); });
+                                 [](const auto&, size_t) { check(false); });
         });
         check(!mismatched.size());
         std::swap(bindings.front(), bindings.back());
         ScopedWriteSet refused(*engine,mappings,input,descriptor);
         try {
             stage_indexed_passes(ordered,refused,tick,[](size_t){ check(false); },bindings,
-                [&](const auto& pass){ reject_unbound_indexed_pass(input,pass); });
+                [&](const auto& pass, size_t){ reject_unbound_indexed_pass(input,pass); });
             check(false);
         } catch (const gpu::Error& e) {
             check(std::string_view(e.reason) == "unsupported_indexed_offscreen_draw" &&

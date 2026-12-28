@@ -22,9 +22,12 @@ inline void stage_indexed_passes(const ScopedIndexedPlan& plan, ScopedWriteSet& 
     for (size_t i = 0; i < passes.size(); ++i)
         if (passes[i].draw != plan.draws[i])
             throw std::runtime_error("mismatched_indexed_pass");
+    // Ordinals count draws alone, independently of intervening grids. A
+    // future pack adapter must also bind segment, capture identity, verified
+    // programs and current journal views before replaying each single draw.
+    size_t ordinal = 0;
     stage_scoped_runs(plan, journal, clock_ticks, execute, [&](auto run) {
-        for (size_t i = 0; i < run.size(); ++i) render(passes[i]);
-        passes = passes.subspan(run.size());
+        for (size_t i = 0; i < run.size(); ++i, ++ordinal) render(passes[ordinal], ordinal);
     });
 }
 }

@@ -113,7 +113,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     };
     std::vector<uint8_t> linear;
     if (independent) {
-        stage_indexed_passes(plan, journal, clock_ticks, execute, passes, [&](const IndexedPassBindings& draw) {
+        stage_indexed_passes(plan, journal, clock_ticks, execute, passes, [&](const IndexedPassBindings& draw, size_t) {
             reject_unbound_indexed_pass(capture, draw);
         });
     } else {
