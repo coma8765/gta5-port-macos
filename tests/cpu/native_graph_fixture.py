@@ -260,7 +260,7 @@ def program():
     return image, blocks, spans, observed, graphs
 
 
-def generate(folder):
+def generate(folder, memory_stats=False):
     image, blocks, spans, observed, graphs = program()
     # Deterministic cancellation after the Nth admitted block, before the
     # following guard. Only the synthetic copies receive this test hook.
@@ -287,7 +287,8 @@ def generate(folder):
         flow = 'flow' in name
         granted = name.endswith('granted')
         accounted = name.startswith('accounted')
-        diagnostic = name in ('ordinary', 'selected', 'accounted')
+        # Keep dispatch instrumentation out of the four timed controls.
+        diagnostic = name in ('ordinary', 'selected', 'accounted') or (memory_stats and 'data' in name)
         ranges = 1 if 'single' in name else 2 if 'double' in name else 0
         data = 'data' in name or ranges != 0
         header = f'native_graph_{name}.hpp'
@@ -360,4 +361,4 @@ def generate(folder):
 
 
 if __name__ == '__main__':
-    generate(Path(sys.argv[1]))
+    generate(Path(sys.argv[1]), sys.argv[2:] == ['1'])

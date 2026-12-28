@@ -500,7 +500,7 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_accounted_frame_flow_data_offset.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
-                        "${CMAKE_CURRENT_BINARY_DIR}"
+                        "${CMAKE_CURRENT_BINARY_DIR}" "$<BOOL:${PS5_ARM_MEMORY_STATS}>"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
                         tools/graph_scalar.py tools/graph_flags.py tools/graph_flag_flow.py

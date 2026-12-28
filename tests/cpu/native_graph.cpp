@@ -843,6 +843,8 @@ void repeated_frame_reads() {
     for (Run cfg : {Run{}, Run{.protect=true}}) {
         compare(run,initial,cfg);
         auto result = initial;
+        Path path;
+        cfg.path = &path;
         const auto stats = run(result,cfg);
         // A read-only frame declines the speculative RW proof, but every
         // individual load is legal on the original checked path.
@@ -854,6 +856,9 @@ void repeated_frame_reads() {
         // Count the speculative probe even when the ordinary checks retry.
         require(stats.bp_probes == 1 && !stats.bp_grouped &&
                 stats.bp_single == (cfg.protect ? 5u : 0u), "frame admission counters");
+        // The proof and the retry are internal. Count each guest edge once.
+        require(path == (cfg.protect ? Path{"unknown",0,3,0,1} : Path{"unknown",3,0,0,1}),
+                "frame admission transfers");
 #endif
     }
     // The same guest interval now spans distinct allocations. Replace
@@ -865,6 +870,8 @@ void repeated_frame_reads() {
                     Run{.extra_permissions=6,.extra_value=44}}) {
         compare(run,initial,cfg);
         auto result = initial;
+        Path path;
+        cfg.path = &path;
         const auto stats = run(result,cfg);
         const bool readable = cfg.extra_permissions && !cfg.fence;
         require(stats.probes == 1 && stats.misses == 1 && !stats.groups &&
@@ -876,6 +883,8 @@ void repeated_frame_reads() {
 #ifdef PS5_ARM_MEMORY_STATS
         require(stats.bp_probes == 1 && !stats.bp_grouped && stats.bp_single == (readable ? 5u : 3u),
                 "split frame recovery counters");
+        require(path == (readable ? Path{"unknown",0,3,0,1} : Path{"refused",0,1}),
+                "split frame recovery transfers");
 #endif
     }
 }
