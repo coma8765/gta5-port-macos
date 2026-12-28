@@ -27,6 +27,8 @@ struct Tree {
 // Ordinary app directories take precedence. For a split install, open
 // its parent to expose source/{eboot.bin,sce_module} alongside app0/*.
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&);
+// Require a directory even if the named source changes before open.
+std::shared_ptr<const Tree> open_directory(const std::filesystem::path&);
 
 // Pin a regular image across multiple reads. Metadata and path identity must
 // remain stable through the supplied digest operation.

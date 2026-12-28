@@ -138,7 +138,7 @@ else:
         for source in (path, scratch):
             probe = subprocess.run([sys.argv[1], source, "--auto", "--unknown"],
                                    stderr=subprocess.PIPE, timeout=5)
-            if probe.returncode != 2 or b"usage: ps5_live IMAGE --execute-scoped" not in probe.stderr:
+            if probe.returncode != 2 or b"usage: ps5_live IMAGE --auto" not in probe.stderr:
                 raise ValueError("unrecognized source bypassed shared runtime")
         missing = subprocess.run([sys.argv[1], path.with_suffix(".missing")],
                                  stderr=subprocess.PIPE, timeout=5)

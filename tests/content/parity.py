@@ -9,8 +9,6 @@ import zlib
 
 BLOCK = 4096
 SECTOR = 512
-HEAP = 26
-CLUSTERS = 96
 
 
 def checksum(data, bits, skip):
@@ -21,20 +19,22 @@ def checksum(data, bits, skip):
     return value
 
 
-def exfat(folder, reverse, bad):
+def exfat(folder, reverse, bad, clusters):
+    fat_sectors = ((clusters + 2) * 4 + SECTOR - 1) // SECTOR
+    heap = 24 + 2 * fat_sectors
     # Exercise the second FAT and its bitmap independently of the first.
     active = int(reverse)
     copies = active + 1
     boot = bytearray(SECTOR * 11)
     boot[:11] = b"\xeb\x76\x90EXFAT   "
-    struct.pack_into("<QIIIII", boot, 72, HEAP + CLUSTERS, 24, 1, HEAP, CLUSTERS, 2)
+    struct.pack_into("<QIIIII", boot, 72, heap + clusters, 24, fat_sectors, heap, clusters, 2)
     struct.pack_into("<HHBBB", boot, 104, 0x100, active, 9, 0, copies)
     boot[510:512] = b"\x55\xaa"
     boot.extend(struct.pack("<I", checksum(boot, 32, {106, 107, 112})) * (SECTOR // 4))
-    data = boot * 2 + bytearray((CLUSTERS + HEAP - 24) * SECTOR)
+    data = boot * 2 + bytearray((clusters + heap - 24) * SECTOR)
     if bad == "checksum":
         data[23 * SECTOR] ^= 1
-    fat = (24 + active) * SECTOR
+    fat = (24 + active * fat_sectors) * SECTOR
     struct.pack_into("<II", data, fat, 0xfffffff8, 0xffffffff)
     next_cluster = 2
 
@@ -42,13 +42,13 @@ def exfat(folder, reverse, bad):
         nonlocal next_cluster
         chain = list(range(next_cluster, next_cluster + count))
         next_cluster += count
-        if next_cluster > CLUSTERS + 2:
+        if next_cluster > clusters + 2:
             raise ValueError("fixture too large")
         return chain
 
     def write(chain, payload, linked):
         for i, c in enumerate(chain):
-            start = (HEAP + c - 2) * SECTOR
+            start = (heap + c - 2) * SECTOR
             data[start:start+SECTOR] = payload[i*SECTOR:(i+1)*SECTOR].ljust(SECTOR, b"\0")
             if linked:
                 nxt = chain[i+1] if i+1 < len(chain) else 0xffffffff
@@ -128,7 +128,7 @@ def exfat(folder, reverse, bad):
             write(upcase_cluster, table, True)
             rows.extend(struct.pack("<B3xI12xIQ", 0x82, checksum(table, 32, set()),
                                     upcase_cluster[0], len(table)))
-            bits = bytearray((CLUSTERS + 7) // 8)
+            bits = bytearray((clusters + 7) // 8)
             for i in range(next_cluster - 2):
                 bits[i // 8] |= 1 << (i % 8)
             if bad in ("free", "free_root", "free_bitmap"):
@@ -153,8 +153,8 @@ def exfat(folder, reverse, bad):
     return data
 
 
-def pack(folder, reverse=False, bad=None):
-    data = exfat(folder, reverse, bad)
+def pack(folder, reverse=False, bad=None, *, clusters=96):
+    data = exfat(folder, reverse, bad, clusters)
     data.extend(bytes(-len(data) % BLOCK))
     stream = bytearray(BLOCK)
     struct.pack_into("<4sIIIQQQQ", stream, 0, b"PFSC", 0, 6, BLOCK, BLOCK, 64, BLOCK, len(data))

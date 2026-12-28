@@ -248,18 +248,24 @@ Bytes ImageFile::read(const std::function<void(const Bytes&)>& digest) const {
     return bytes;
 }
 
+static std::shared_ptr<const Tree> directory_tree(const Handle& file) {
+    const auto entries = names(file.fd);
+    auto has = [&](const char* name) { return std::binary_search(entries.begin(), entries.end(), name); };
+    if (!has("eboot.bin") && !has("sce_sys") && has("app0") && has("source")) {
+        Handle app(child(file.fd, "app0")), source(child(file.fd, "source"));
+        return std::make_shared<Directory>(app.fd, source.fd);
+    }
+    return std::make_shared<Directory>(file.fd);
+}
+
+std::shared_ptr<const Tree> open_directory(const std::filesystem::path& path) {
+    return directory_tree(Handle(open(path.c_str(), flags | O_DIRECTORY)));
+}
+
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path& path) {
     Handle file(open(path.c_str(), flags));
     auto item = attributes(file.fd, "");
-    if (item.directory) {
-        const auto entries = names(file.fd);
-        auto has = [&](const char* name) { return std::binary_search(entries.begin(), entries.end(), name); };
-        if (!has("eboot.bin") && !has("sce_sys") && has("app0") && has("source")) {
-            Handle app(child(file.fd, "app0")), source(child(file.fd, "source"));
-            return std::make_shared<Directory>(app.fd, source.fd);
-        }
-        return std::make_shared<Directory>(file.fd);
-    }
+    if (item.directory) return directory_tree(file);
     return image_tree(snapshot(file.fd, item.size));
 }
 

@@ -1,6 +1,7 @@
 #import "Runner.h"
 
 NSString *startupDescription(NSString *launchFlag) {
+    if ([launchFlag isEqual:@"--auto"]) return @"Run a package or directory in the session window until a blocker or execution limit.";
     if ([launchFlag isEqual:@"--execute-launch"]) return @"Continue through supported operations until a blocker or execution limit.";
     if ([launchFlag isEqual:@"--execute"]) return @"Stop before the first imported service.";
     if ([launchFlag isEqual:@"--execute-init-env"]) return @"Return from _init_env and stop before atexit.";
@@ -131,7 +132,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
         if ([descriptor[key] length]) [lines addObject:descriptor[key]];
     }
     for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
-                            @"verified", @"module", @"provider", @"target", @"slot", @"guest_pc", @"fault_address", @"resume_pc",
+                            @"verified", @"nid", @"service_count", @"module", @"provider", @"target", @"slot", @"guest_pc", @"fault_address", @"resume_pc",
                             @"return_pc", @"texture_source_released", @"continued_libc_calls",
                             @"continued_texture_calls", @"continued_texture_rows", @"continued_texture_uploads", @"created_pixel_shaders",
                             @"decoded_streams", @"joined_workers", @"init_env_returned", @"atexit_returns",

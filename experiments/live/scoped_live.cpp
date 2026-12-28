@@ -88,6 +88,7 @@ struct Progress {
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
     std::string nid;
     bool executed{};
+    std::optional<bool> source_unchanged;
     uint64_t busiest_return{}, busiest_count{}, window_end{};
 
     uint64_t events{}, prefix{}, previous_prefix{};
@@ -126,6 +127,7 @@ struct Progress {
         if (validation && reason != "checkpoint_saved")
             validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
+        if (source_unchanged) std::cout << std::boolalpha << R"("source_unchanged":)" << *source_unchanged << ',';
         if (menu.enabled()) {
             menu.print_input(std::cout);
             std::cout << R"(,"automatic_dispatches":)" << menu.automatic_dispatches
@@ -1561,6 +1563,15 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
     progress.capture_path = options.capture;
     progress.menu = options.menu;
     std::unique_ptr<cpu::Engine> engine;
+    std::optional<std::string> failure;
+    std::optional<gpu::Error> graphics_error;
+    std::optional<content::ImageFile> package;
+    std::optional<checkpoint::Digest> before;
+    auto digest = [](const content::Bytes& bytes) {
+        checkpoint::Hash hash;
+        hash.add(bytes.data(), bytes.size());
+        return hash.finish();
+    };
     try {
         if (options.menu.enabled()) {
             const char* dir = std::getenv("PS5_SCOPED_READBACK_DIR");
@@ -1576,7 +1587,14 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             throw std::runtime_error("invalid_guest_clock_checkpoint");
         const services::GuestClock guest_clock(options.guest_clock_divisor);
         if (options.validate_runtime) progress.validation = std::make_unique<ScopedValidation>();
-        auto tree = content::open_tree(source);
+        std::shared_ptr<const content::Tree> tree;
+        if (std::filesystem::is_directory(std::filesystem::symlink_status(source))) {
+            tree = content::open_directory(source);
+        } else {
+            package.emplace(source);
+            auto bytes = package->read([&](const auto& data) { before = digest(data); });
+            tree = content::image_tree(std::move(bytes));
+        }
         const auto application = content::describe(*tree);
         const auto& entry = application.entry;
         uint64_t remaining = module_read_budget;
@@ -1639,8 +1657,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         auto cxx = process.initialize ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
-            execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
-                    interrupted, options, layout, host);
+            if (!options.prepare_only)
+                execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
+                        interrupted, options, layout, host);
         } catch (...) {
             if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
             if (progress.stream) progress.stream->finish();
@@ -1648,21 +1667,37 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         }
         if (progress.stream) progress.stream->finish();
         if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
-        progress.executed = engine->began_execution();
-        if (options.observe) progress.report_trace();
         if (options.skip_draw_flips) engine->profile_frame(options.skip_draw_flips);
-        progress.print(options.skip_draw_flips ? "skip_draw_complete" :
-                       progress.menu.complete() ? "menu_probe_complete" : options.until_submission ? "submission_ready" : "checkpoint_saved");
-        return 0;
     } catch (const gpu::Error& error) {
-        progress.executed = engine && engine->began_execution();
-        progress.print(error.reason, &error);
+        graphics_error = error;
+        failure = error.reason;
     } catch (const std::exception& error) {
-        progress.executed = engine && engine->began_execution();
-        progress.print(error.what());
-        if (host && host->closed && std::string_view(error.what()) == "cancelled") return 0;
+        failure = error.what();
+    }
+    progress.executed = engine && engine->began_execution();
+    engine.reset();
+    // Recheck even on a failed import or cancellation. A changed package
+    // must never authorize a checkpoint replay or a successful window close.
+    if (before) {
+        try {
+            package->read([&](const auto& data) { progress.source_unchanged = digest(data) == *before; });
+            if (!*progress.source_unchanged) throw std::runtime_error("source_changed");
+        } catch (const std::exception& error) {
+            progress.source_unchanged = false;
+            progress.print(error.what());
+            return 1;
+        }
     }
     if (options.observe) progress.report_trace();
+    if (!failure) {
+        progress.print(options.prepare_only ? "prepared" :
+                       options.skip_draw_flips ? "skip_draw_complete" :
+                       progress.menu.complete() ? "menu_probe_complete" :
+                       options.until_submission ? "submission_ready" : "checkpoint_saved");
+        return 0;
+    }
+    progress.print(*failure, graphics_error ? &*graphics_error : nullptr);
+    if (host && host->closed && *failure == "cancelled") return 0;
     if (options.failure && progress.executed && progress.events && !interrupted && !(host && host->closed)) {
         // Never serialize a provider that may already have partially mutated state.
         // Replay to the dispatch boundary preceding the observed failure.
@@ -1670,7 +1705,6 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         retry.failure = false;
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
-        engine.reset();
         return run_live_session(source, interrupted, retry, backend, host);
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';

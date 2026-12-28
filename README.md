@@ -122,9 +122,11 @@ diagnostics without a display.
 
 **Open** selects a local directory or image and runs read-only inspection.
 Try `build/fixtures/A` and press **Check** to see the static launch blockers.
-With the CPU and tests enabled, **Prepare** checks a selected image without
-dispatch. Leave **Automatic** selected and press **Launch** to follow the
-supported guest path until an unsupported operation, fault or budget stop.
+With the CPU and tests enabled, **Automatic** accepts a package or directory.
+**Prepare** validates session startup without guest dispatch. **Launch** opens
+the session window for display and input and runs until an unsupported
+operation, fault, cancellation or budget stop. The staged diagnostics require
+a supported package.
 The worker checks CPU qualification on each attempt. A verified diagnostic
 boundary does not mean a frame has been displayed.
 
@@ -174,13 +176,18 @@ static checks and both synthetic gains remain available.
 ## Reproduce the experiments
 
 In a checked Release build, run `build/ps5_live "$SOURCE"` with a package
-or extracted directory. Use `build/ps5_live "$SOURCE" --auto OPTIONS` to
-supply options for the selected mode. A verified compatibility image uses
-`--execute-launch` and its prepared shader library. Other inputs go through
-`--execute-scoped`, which checks the module format, imports and startup
-contract and stops on unsupported operations. To test shared startup even
-for a qualified image, select `--execute-scoped` explicitly. The compatibility
-path still checks recorded service calls after CRT initialization.
+or extracted directory. Both inputs use the common session. Add `--auto OPTIONS`
+to supply session options, or use `--prepare-session` to check startup without
+executing the guest. Automatic launch uses extended mappings unless large
+mappings or checkpoints are requested. It looks for prepared shaders in
+`optimized/` beside the build directory unless given `--shader-library DIR`.
+Checkpoint runs retain their explicit mapping and shader settings.
+
+`--execute-session` and its alias `--execute-scoped` retain their explicit
+defaults. The session reports the first unsupported operation, including
+the NID for an unresolved import. It verifies package integrity again after
+teardown. Only explicit staged diagnostics such as `--execute-launch`
+require the image that matches their recorded service sites.
 
 Both launch modes validate the ELF entry and the CRT call to `DT_INIT`
 against the loader plan. They share relocation, initial stack and main-thread
@@ -431,15 +438,15 @@ pixel allocation. The five-second and 65,536-dispatch limits still apply.
 Select `--execute-texture-upload` to follow the guest into the graphics
 callback. It maps the texture, checks the 832-pixel pitch and compares
 each uploaded row and its padding before the source pixels are freed.
-Automatic launch checks the same rows while the allocation is live, then
-allows the guest to free it and continue. Only automatic launch can start a new
+The staged launch diagnostic checks the same rows while the allocation is live, then
+allows the guest to free it and continue. Only the staged launch diagnostic can start a new
 slice. Each verified texture release permits at most one renewal. After the first
 release, the runtime waits until half the current dispatch or time budget is used
 and a checked release or worker join returns to its caller. The session stays
 live and discards unused time and dispatches on renewal. At most eight slices can run,
 including the initial one. A timeout or failed check ends the attempt.
 Reports include `execution_slices` and cumulative `dispatch_count` and can contain guest register
-values. Keep them outside the repository. Automatic launch uses the existing
+values. Keep them outside the repository. The staged launch diagnostic uses the existing
 4,096-instruction quantum after UDS registration and 16,384 after the first
 resource allocation when only one context is runnable. Diagnostic profiles keep their original schedules.
 
