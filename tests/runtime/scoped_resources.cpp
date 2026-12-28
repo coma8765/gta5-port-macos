@@ -12,6 +12,7 @@ void check(bool value, int line = __builtin_LINE()) {
 }
 
 #include "scoped_fetch_test.hpp"
+#include "scoped_empty_fetch_test.hpp"
 #include "scoped_inventory_test.hpp"
 
 int main() try {
@@ -170,6 +171,7 @@ int main() try {
         auto proof = capture_resources(*engine, mappings, draw, shaders);
         check(proof.missing.size() == 1 && proof.missing[0].address == indices && draw.resources.empty());
     }
+    empty_fetch_test(*engine,mappings,make,write,slot+48,base+0x500000);
     declared_fetch_test(*engine,mappings,make,write,slot+32,base+0x600000,base+(8<<20));
     auto first = make({0xc0036300, table, 0, 0x80000000, 4,
                        0xc0087600, 0x0c, texture >> 8, 56u << 20, 0, 0x91b00fac, 0, 0x700000, 0, 0,

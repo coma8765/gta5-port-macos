@@ -1,5 +1,7 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
+#include "scoped_empty_fetch.hpp"
+#include <functional>
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
@@ -57,6 +59,8 @@ inline Address pointer(Words w) {
     return Address(w[0]) | (Address(w[1]) << 32);
 }
 
+using ShaderOwner = std::function<bool(Address,size_t,bool)>;
+
 struct IndexedTables {
     Address descriptor;
     std::set<std::pair<Address, size_t>> ranges;
@@ -86,6 +90,8 @@ class Snapshotter {
     std::map<Address, std::vector<uint8_t>> data;
     std::set<std::pair<Address, size_t>> absent;
     using Pair = services::Shader::ProgramPair;
+    ShaderOwner shader_owner;
+    std::map<Pair,std::array<Word,2>> empty_fetches;
     std::set<Pair> programs, legacy_primitives;
     std::map<Pair, gpu::IndexedFetchLayout> layouts;
     size_t index_budget = gpu::generic_vertex_budget;
@@ -262,7 +268,11 @@ class Snapshotter {
                 gpu::Resource h{r.header,{image.begin(),image.end()}};
                 if (auto l = gpu::indexed_fetch_layout(h,slot,key[1],key[3]))
                     layouts.emplace(key,std::move(*l));
-                else if (slot == 0xc8 && !gpu::program_detail::read_field(h,8,8))
+                else if (slot == 0xc8 && shader_owner && shader_owner(r.header,image.size(),false) &&
+                         shader_owner(r.code,n,true) && gpu::program_detail::read_field(h,8,8)) {
+                    if (auto controls = empty_primitive_fetch(h,key[1],key[3]))
+                        empty_fetches.emplace(key,*controls);
+                } else if (slot == 0xc8 && !gpu::program_detail::read_field(h,8,8))
                     legacy_primitives.insert(key);
             }
         });
@@ -485,10 +495,16 @@ class Snapshotter {
             fetch(constants.load_address<4>(0), 16);
             return;
         }
+        // DRAW_INDEX_AUTO can inherit descriptors and legacy pointers from
+        // earlier draws. Only an authenticated zero-input stage makes the
+        // entire primitive bank inactive. Recheck controls on every path.
+        const auto empty = empty_fetches.find(program_pair(state,0xc8));
+        const bool inactive = !compute && !indexed && empty != empty_fetches.end() &&
+                              at<2>(state.sh,0x8a) == empty->second;
         const auto vertex = indexed ? layout(state,0xc8) : nullptr;
         const auto pixel = indexed ? layout(state,8) : nullptr;
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
-            if ((bank == 0x240) != compute) continue;
+            if ((bank == 0x240) != compute || (bank == 0x8c && inactive)) continue;
             // COMPUTE_PGM_RSRC2 limits live user SGPRs. A short launch
             // must not complete a descriptor with an inherited tail.
             const auto declared = bank == 0x8c ? vertex : bank == 0xc ? pixel : nullptr;
@@ -591,7 +607,7 @@ class Snapshotter {
         // Legacy observation without a primitive program uses the old
         // two-descriptor stream. An indexed program must declare pointers.
         if (auto pair = at<2>(state.sh, 0x94);
-            (!indexed || (!state.sh.contains(0xc8) && !state.sh.contains(0x8b))) && pair && pointer(*pair)) {
+            !inactive && (!indexed || (!state.sh.contains(0xc8) && !state.sh.contains(0x8b))) && pair && pointer(*pair)) {
             const auto address = pointer(*pair);
             auto raw = fetch(address, 32);
             if (!raw.empty()) {
@@ -943,8 +959,9 @@ class Snapshotter {
 public:
     Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
                 const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration,
-                IndexedTables* tables = nullptr)
-        : live(tables), engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
+                IndexedTables* tables = nullptr, ShaderOwner owner = {})
+        : live(tables), engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration),
+          shader_owner(std::move(owner)) {}
 
     CapturedResources copy_dependencies() {
         copy_inputs = true;
@@ -1003,9 +1020,9 @@ class IndexedLiveInventory {
     IndexedLiveInventory(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
             uint64_t descriptor, const services::ScopedVm& vm, bool independent,
-            size_t draw, size_t dispatch) : frame(root), tables{descriptor,{}} {
+            size_t draw, size_t dispatch, resource_detail::ShaderOwner owner) : frame(root), tables{descriptor,{}} {
         ScopedResourceState fresh;
-        resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&tables);
+        resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&tables,std::move(owner));
         auto extra = independent ? scan.indexed_dependencies(0,0,&vm)
                                  : scan.display_dependencies(vm,draw,dispatch);
         if (!extra.missing.empty()) {
@@ -1028,14 +1045,15 @@ public:
     static IndexedLiveInventory capture(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
             uint64_t descriptor, const services::ScopedVm& vm, bool independent,
-            size_t draw = 0, size_t dispatch = 0) {
+            size_t draw = 0, size_t dispatch = 0, resource_detail::ShaderOwner owner = {}) {
         if (root.origin != gpu::Origin::live || root.queue_id != 1 || !root.commands.address ||
             !root.resources.empty() || !root.vertex.words.empty() || !root.fragment.words.empty() ||
             (independent && (draw || dispatch)))
             throw gpu::Error{"invalid_indexed_inventory",0};
         // Validate size and freshness before copying or following any pointers.
         validate_agc_submission(engine,root,descriptor);
-        return IndexedLiveInventory(engine,mappings,shaders,root,descriptor,vm,independent,draw,dispatch);
+        return IndexedLiveInventory(engine,mappings,shaders,root,descriptor,vm,independent,draw,dispatch,
+                                    std::move(owner));
     }
 
     const gpu::SubmissionCapture& diagnostic() const & { return frame; }
