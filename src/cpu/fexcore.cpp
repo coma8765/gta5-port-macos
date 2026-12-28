@@ -1410,7 +1410,7 @@ struct FexExecutor::Impl {
             if (cold_owner && cold_owner->active() && !(flags & 0x40100)) {
                 const auto available = r.deadline == std::chrono::steady_clock::time_point::max()
                     ? r.remaining : limit;
-                arm_native::Bank bank{cpu.gregs, nullptr, nullptr, r.pc, available, 0,
+                arm_native::Bank bank{cpu.gregs, cpu.xmm.sse.data, cpu.avx_high, r.pc, available, 0,
                     ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0), 0, false};
                 // Import the caller's live vectors once. This cold tier does
                 // not change FP controls. A checked step ends scalar admission.
@@ -1420,8 +1420,6 @@ struct FexExecutor::Impl {
                     if (missing && !transfer(uc, *ctx, thread, {.vread = missing}, nullptr))
                         throw std::runtime_error("arm_native_vector_import");
                     run.VectorLive |= missing;
-                    bank.lo = cpu.xmm.sse.data;
-                    bank.hi = cpu.avx_high;
                     bank.tls = scalar->fs;
                     uint64_t fpcr{};
                     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
@@ -1431,17 +1429,25 @@ struct FexExecutor::Impl {
                 }
                 const auto closed = scalar ? scalar->closed : 0;
                 const auto calls = scalar ? scalar->calls.completed : 0;
-                const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled, scalar);
+                cold::VectorInputs vectors{static_cast<uint16_t>(run.VectorLive | run.VectorDirty)};
+                const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled, scalar, &vectors);
                 const auto consumed = available + (scalar ? scalar->closed - closed : 0) - bank.left;
                 if (consumed) {
                     ctx->SetFlagsFromCompactedEFLAGS(thread, bank.flags);
                     run.VectorDirty |= bank.dirty;
+                    run.VectorLive |= bank.dirty;
                     r.pc = bank.pc;
                     r.remaining = r.remaining - available + bank.left;
                     const auto helpers = scalar ? scalar->calls.completed - calls : 0;
                     native += consumed - helpers;
                     services += helpers;
                     if (scalar && scalar->calls.pending_ret) return leave(Boundary::stop);
+                }
+                if (vectors.request) {
+                    if (!transfer(uc, *ctx, thread, {.vread = vectors.request}, nullptr))
+                        throw std::runtime_error("cold_vector_import");
+                    run.VectorLive |= vectors.request;
+                    continue;
                 }
                 // A mapped PC outside the emitter's address domain also
                 // makes no progress. Preserve C5's checked handoff there.

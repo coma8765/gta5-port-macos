@@ -993,7 +993,17 @@ if(PS5_FEXCORE)
                         COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regions_aot.py"
                                 --service-fixture "${service_image}" --include "${service_include}"
                         DEPENDS tests/cpu/fex_regions_aot.py VERBATIM)
-                    add_executable(cold_owner_test tests/cpu/cold_owner.cpp "${service_include}")
+                    add_custom_target(cold_service_image DEPENDS "${service_include}")
+                    add_executable(cold_owner_test tests/cpu/cold_owner.cpp)
+                    add_dependencies(cold_owner_test cold_service_image)
+                    add_executable(cold_vex_test tests/cpu/cold_vex.cpp)
+                    add_dependencies(cold_vex_test cold_service_image)
+                    target_include_directories(cold_vex_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+                    target_link_libraries(cold_vex_test PRIVATE ps5_cpu)
+                    ps5_sign_cpu(cold_vex_test)
+                    add_test(NAME cpu.cold_vex COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/cold_vex.py" "$<TARGET_FILE:cold_vex_test>")
+                    set_tests_properties(cpu.cold_vex PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
                     add_executable(cold_threads_test tests/cpu/native_threads.cpp)
                     target_compile_definitions(cold_threads_test PRIVATE PS5_TEST_COLD_THREADS)
                     foreach(case IN ITEMS cold_owner cold_threads)
