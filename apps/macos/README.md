@@ -43,13 +43,53 @@ missing. A passing report identifies `source` as `generated` and `executed`
 as false. Verifying input in an original application requires a separate live
 run.
 
-## Runtime viewport
+## Experimental source selection
 
-**Automatic → Launch** uses the checked FEXCore ARM64 JIT when available.
-Launch the app with `PS5_FEX_AUTO=0` in its environment for legacy Unicorn.
-Diagnostic stops and Prepare retain their original behavior.
+Set `PS5_EXPERIMENT_ARM_COLD=1` when starting the launcher. **Open…** uses
+the same `ps5run inspect SOURCE --json` worker as the CLI. Cancelling the
+panel preserves an existing selection. Inspect and Check accept packages and
+extracted folders. In a live-enabled build, a validated selection enables
+**Prepare** and **Launch**. Both source types use the common session (#888).
+Folders select Automatic and disable staged modes. Prepare runs
+`ps5_live SOURCE --prepare-session`. Automatic launch runs
+`ps5_live --window SOURCE --auto`.
 
-Each worker uses a fresh shared mapping. Click
+With this opt-in, inspection validates the entry module under the normal
+read budget and adds `executable_sha256` to its local report. The app passes
+this digest to that launch worker alone. Before using a module the worker
+checks the bytes it actually loaded. Changing the executable under the same
+path requires a new selection. This check neither grants execution nor
+selects a backend. The whole-image and provider checks still apply.
+
+**Stop** cancels the worker and revokes updates for that generation.
+If you stop, close the session window or encounter a launch failure,
+the picker waits for process exit and for outstanding Metal work to
+finish. **Return to Picker** clears an idle selection. Details preserve the original failure reason. Compiler jobs and
+guest mappings must stay with the worker that owns the launch. This change
+does not supply a cold compiler or a persistent native cache.
+
+Run the generated tests with
+
+```sh
+cmake --build build --target ui_selection_test ui_display_drain_test
+ctest --test-dir build -R '^macos[.](selection|display_drain)$' --output-on-failure
+```
+
+The selection test packages two synthetic fixtures, checks SHA-256 against
+Python and exercises cancellation, replacement, stop and restart through
+the real runner with a simulated loading thread. A live-enabled build also
+checks the actual preparation worker for both package and folder inputs,
+including rejection of a mismatched entry digest. The offscreen test holds
+a viewport copy across Stop while using the Metal executor. It skips on
+hosts without a Metal device. Neither test requires a private image. Live
+restart and visible playback remain separate checks (#920).
+
+## Staged diagnostic viewport
+
+**Automatic → Launch** opens the common session window. For the embedded
+runtime viewport, choose **Staged launch diagnostic** with a supported image.
+
+Each staged launch uses a fresh shared mapping. Click
 the viewport for keyboard or controller focus. Pause and Resume suspend
 and resume the worker. Wall-clock limits still apply. Stop or close the
 window to cancel. Launch again after the worker exits to start fresh.
