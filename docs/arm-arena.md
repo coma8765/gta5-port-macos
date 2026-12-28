@@ -99,3 +99,67 @@ pass. These diagnostics establish VA availability only.
   spills and calls on the generated path before dedicating a register.
   No probe enables dynamic dereferences. CPU and adjusted host deltas
   need separate scored builds after the permission and lifetime gates.
+
+## Shared backing prototype (#1094)
+
+With the generated native runtime enabled, set
+`PS5_EXPERIMENT_ARM_DIRECT_MEMORY=1` before engine creation. Only the
+exact value `1` opts in. The control leaves it unset. This stage changes
+placement only. Generated memory operations still go through existing
+rights, bounds and GPU checks.
+
+The owner reserves the low 2 GiB domain before installing guest mappings.
+Only R or RW allocations fully within the domain with host-page-aligned
+start and size may claim it. Each claim activates anonymous pages with
+`mprotect`. Host RW lets trusted loaders and consumers share the original
+allocation. Guest access remains governed by the narrower software rights.
+No executable or device-only mapping is admitted. There is no fixed
+replacement mapping and no second mutable copy. Missing reservations,
+unsupported layouts, pinned slots and activation failures fall back to
+ordinary anonymous storage.
+
+The allocation retains the reservation through the last region slice or
+GPU lease. Reusing a guest address while a consumer still holds an old
+allocation gives the new mapping distinct storage. Final release revokes
+host access and marks the slot dirty. Reclamation is advisory, so a
+subsequent claim zeros all retired pages before publication. A failed
+protection rollback quarantines the slot. Only claim and final release
+take the arena lock. Unicorn layout bookkeeping is staged before backend
+installation and discarded on failure.
+
+Run `cpu.fex_arena`, `cpu.fex_memory`, `cpu.fex_unmap` and the corresponding
+continuous FEX tests, then `cpu.native_moves` in a generated fixture build.
+The fixture matched Unicorn in all 76 arena cases (37 native and 39 guard
+exits), including service reads after a GPU lease write and comparisons
+of GPU-visible bytes after execution. The tests also cover a forced
+activation denial on a private retired slot, failed Unicorn installation,
+mapping budget exhaustion, failed detach, stale grants, pinned remap,
+rollback and a lease that outlives its engine.
+
+A separate local failure-injection fixture rejected reservation metadata,
+the anonymous reservation, map bookkeeping, allocation metadata and page
+flags one allocation at a time. Each failure left zero published bytes and
+allowed a subsequent map. In ten fresh synthetic runs, installing 640
+adjacent 1 MiB RW mappings without touching payloads took median 452 µs
+on ordinary backing and 400 µs in the arena, plus 25 µs for reservation
+and metadata (144 KiB median process RSS increase). Ordinary placement
+ran first each time. These startup diagnostics do not establish a gameplay
+speedup.
+
+In a memory statistics build, `ARM_BACKING` at frame 1 reports reservation
+success and time including metadata, process RSS before/after reservation
+and at the frame, admitted maps and bytes, eligible claim failures and
+total fallback maps. Failures are a subset of fallbacks. Counts describe
+successful mapping operations, including any subsequently rolled back.
+
+A signed Animal Well diagnostic with the switch on reserved the domain
+in 11.542 µs. Process RSS measured 293.80 MiB both before and immediately
+after reservation, then 824.64 MiB at frame 1 including all startup work.
+At that point 600 of 640 maps used the arena, covering 513.83 MiB
+(91.01% of mapped bytes). The other 40 used ordinary backing and zero
+eligible claims failed. This fraction measures allocation placement only.
+The 1,940-frame lag-one run matched reference work, 15 files and 137
+available digests. Across returns 1822–1940 the inventory matched all
+2,156,787,680 accesses with unchanged direct hits and validation counts.
+Keep placement opt-in for permission experiments. This unscored run
+does not measure paired CPU or adjusted host deltas.

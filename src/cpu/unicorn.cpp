@@ -261,13 +261,26 @@ public:
         return false;
     }
 
-    void record(uint64_t address, uint64_t size, unsigned flags) {
+    void record(uint64_t address, uint64_t size, unsigned flags, auto install) {
+        // Allocate bookkeeping before handing a pointer to Unicorn. Nothing
+        // after a successful install may throw and strand a backend mapping.
+        auto [entry, added] = mappings.emplace(address + size, Mapping{address, flags});
+        if (!added) throw std::runtime_error("overlapping_guest_mapping");
+        try {
+            install();
+        } catch (...) {
+            mappings.erase(entry);
+            throw;
+        }
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         clear_grants();
 #endif
         if ((flags & 3) == 1) immutable_end = std::max(immutable_end, address + size);
         invalidate_text();
-        mappings.emplace(address + size, Mapping{address, flags});
+    }
+
+    void record(uint64_t address, uint64_t size, unsigned flags) {
+        record(address, size, flags, [] {});
     }
 
     auto next_prt(uint64_t address) const {
@@ -1350,21 +1363,21 @@ public:
         if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
             throw std::invalid_argument("invalid_mapping");
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
+        checked.record(address, size, flags, [&] {
 #ifdef PS5_FEXCORE
-        if (shared_memory) {
-            if (executor) executor->invalidate_jump_pages();
-            auto* bytes = shared_memory->map(address, size, flags);
-            auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
-            if (result != UC_ERR_OK) {
-                shared_memory->discard_unpublished(address, size);
-                check(result);
+            if (shared_memory) {
+                if (executor) executor->invalidate_jump_pages();
+                auto* bytes = shared_memory->map(address, size, flags);
+                auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
+                if (result != UC_ERR_OK) {
+                    shared_memory->discard_unpublished(address, size);
+                    check(result);
+                }
+                return;
             }
-        } else
 #endif
-        {
             check(uc_mem_map(engine.get(), address, size, prot));
-        }
-        checked.record(address, size, flags);
+        });
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
