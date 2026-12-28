@@ -1,4 +1,4 @@
-#include "scoped_indexed_shader.hpp"
+#include "scoped_indexed.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_indexed_plan.hpp"
 #include "scoped_write_set.hpp"
@@ -136,8 +136,7 @@ struct Fixture {
     }
 };
 
-void prepared_draws() {
-    Fixture f;
+Words install_programs(Fixture& f) {
     // llvm-mc -triple=amdgcn -mcpu=gfx1030, tests/gpu/indexed_vertex.s
     // with table entry 1, and tests/gpu/interpolation.s with M0 in S16.
     const Words vertex{
@@ -160,6 +159,12 @@ void prepared_draws() {
     };
     install(vs_header, vs_code, 256, vertex);
     install(ps_header, ps_code, 0, pixel);
+    return vertex;
+}
+
+void prepared_draws() {
+    Fixture f;
+    const auto vertex = install_programs(f);
     auto draws = f.bind();
     unsigned resolutions = 0;
     auto resolve = [&](Word reg, Word low, Word high) {
@@ -443,8 +448,11 @@ void test_mask_draw(Mask kind) {
         }, "missing_range");
 }
 
+#include "scoped_mixed_live_test.hpp"
+
 void mixed_bindings() {
     Fixture f;
+    install_programs(f);
     auto backend = cpu::unicorn();
     auto& engine = *backend;
     services::ScopedMap mappings;
@@ -572,6 +580,7 @@ void mixed_bindings() {
     engine.write(cx+4,std::bit_cast<std::array<uint8_t,4>>((target>>8)+1));
     reject_binding();
     engine.write(cx+4,std::bit_cast<std::array<uint8_t,4>>(target>>8));
+    mixed_live(engine,mappings,vm,registry,root,output,nop,wait,label);
     // Bound the aggregate number of register nodes across all batches.
     Words bank;
     for (Word reg = 0; reg < 0x400; ++reg) bank.insert(bank.end(),{reg,0});
