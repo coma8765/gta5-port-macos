@@ -2,7 +2,9 @@
 #include "gpu/compiled_draw.hpp"
 #include "gpu/dcc_sample.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_bgra.hpp"
 #include <functional>
+#include <variant>
 
 namespace ps5::gpu {
 // The layouts and user words are reconstructed from both registered
@@ -17,13 +19,20 @@ struct IndexedSampleView {
     std::span<const uint8_t> tiles;
 };
 
+// Ordinary samples own the bytes checked against the ordered read. Only
+// DCC samples borrow a materialized plane from the submission owner.
+struct IndexedBgraSample {
+    IndexedBgraLayout layout;
+    std::vector<uint8_t> tiles;
+};
+
 struct IndexedBindingInputs {
     const CompiledDraw& draw;
     DrawPacket packet;
     Word base;
     IndexedStageInputs vertex, fragment;
     std::function<void(Address,std::span<uint8_t>)> read;
-    std::function<IndexedSampleView()> sample;
+    std::function<IndexedSampleView()> dcc_sample;
 };
 
 struct IndexedStream {
@@ -37,7 +46,7 @@ struct IndexedResources {
     std::vector<uint8_t> indices;
     std::vector<IndexedStream> streams;
     std::vector<std::vector<uint8_t>> vertex, fragment;
-    std::optional<IndexedSampleView> sample;
+    std::variant<std::monostate,IndexedSampleView,IndexedBgraSample> sample;
 };
 
 namespace indexed_resources {
@@ -224,18 +233,32 @@ class Resolver {
         }
         require(bool(image) == bool(sampler),"incomplete_indexed_sample");
         if (image) {
+            require(layout.direct_images.count() == 1 && layout.direct_samplers.count() == 1,
+                    "invalid_indexed_sample");
             match(layout.direct_images,image->guest_descriptor);
             match(layout.direct_samplers,sampler->guest_descriptor);
-            require(in.sample && std::ranges::equal(sampler->guest_descriptor,
+            const auto t = std::span(image->guest_descriptor).first<8>();
+            if (t[3] != 0x91b00fac) {
+                const auto view = indexed_bgra_layout(t);
+                require(view.has_value(),"invalid_indexed_bgra");
+                // Normalized XY clamp, R repeat, 8x anisotropic linear XY,
+                // nearest mip and zero sampler bias. Shader bias stays in MSL.
+                require(std::ranges::equal(sampler->guest_descriptor,
+                        std::array<Word,4>{0x612,0xfff000,0x06f00000,0}),"invalid_indexed_sampler");
+                out.sample = IndexedBgraSample{*view,read(view->color.address,view->color.bytes)};
+                return;
+            }
+            require(in.dcc_sample && std::ranges::equal(sampler->guest_descriptor,
                     std::array<Word,4>{0x92,0xfff000,0x06500000,0}),"invalid_indexed_sampler");
-            const auto expected = dcc_sampled_layout(std::span(image->guest_descriptor).first<8>());
+            const auto expected = dcc_sampled_layout(t);
             require(expected.color.bytes <= (16u<<20),"indexed_sample_budget");
-            out.sample = in.sample();
-            const auto& a = out.sample->layout;
+            const auto packed = in.dcc_sample();
+            const auto& a = packed.layout;
             require(a.width == expected.width && a.height == expected.height &&
                     a.color.address == expected.color.address && a.keys.address == expected.keys.address &&
                     a.color.bytes == expected.color.bytes && a.keys.bytes == expected.keys.bytes &&
-                    out.sample->tiles.size() == a.color.bytes,"indexed_sample_mismatch");
+                    packed.tiles.size() == a.color.bytes,"indexed_sample_mismatch");
+            out.sample = packed;
         }
     }
 public:

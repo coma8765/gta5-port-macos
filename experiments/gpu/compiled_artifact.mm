@@ -2869,21 +2869,35 @@ std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue> queue, const
         }
         id<MTLTexture> image = nil;
         id<MTLSamplerState> sampler = nil;
-        if (data.sample) {
-            const auto& [info,tiles] = *data.sample;
-            const auto surface = rgba_tiles(info.color.address,info.width,info.height);
-            std::vector<uint8_t> pixels(size_t(surface.row_bytes())*surface.height);
-            realtime_detail::unpack_attachment(surface,tiles,pixels);
-            image = metal::color_texture(device,MTLPixelFormatRGB10A2Unorm,info.width,info.height,
-                                         MTLTextureUsageShaderRead);
+        if (!std::holds_alternative<std::monostate>(data.sample)) {
             auto desc = [MTLSamplerDescriptor new];
             desc.normalizedCoordinates = YES;
             desc.sAddressMode = desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
             desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterLinear;
-            desc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+            auto upload = [&](MTLPixelFormat format, Word width, Word height, std::span<const uint8_t> pixels) {
+                image = metal::color_texture(device,format,width,height,MTLTextureUsageShaderRead);
+                if (!metal::upload_color8(image,0,pixels,width*4)) fail("indexed_sample_upload");
+            };
+            if (const auto* bgra = std::get_if<IndexedBgraSample>(&data.sample)) {
+                const auto& view = bgra->layout;
+                // The single allocated level bounds the shader's biased sample.
+                // Keep the S# filters independent of the number of T# levels.
+                desc.rAddressMode = MTLSamplerAddressModeRepeat;
+                desc.maxAnisotropy = 8;
+                desc.mipFilter = MTLSamplerMipFilterNearest;
+                desc.lodMaxClamp = 4095.f/256.f;
+                upload(view.srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm,
+                       view.width,view.height,unpack_indexed_bgra(view,bgra->tiles));
+            } else {
+                const auto& [info,tiles] = std::get<IndexedSampleView>(data.sample);
+                const auto surface = rgba_tiles(info.color.address,info.width,info.height);
+                std::vector<uint8_t> pixels(size_t(surface.row_bytes())*surface.height);
+                realtime_detail::unpack_attachment(surface,tiles,pixels);
+                desc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+                upload(MTLPixelFormatRGB10A2Unorm,info.width,info.height,pixels);
+            }
             sampler = [device newSamplerStateWithDescriptor:desc];
-            if (!sampler || !metal::upload_color8(image,0,pixels,surface.row_bytes()))
-                fail("indexed_sample_upload");
+            if (!sampler) fail("indexed_sample_upload");
         }
         item.layout = layout;
         item.indices = data.indices;
