@@ -17,7 +17,7 @@ from metal_pack import CROSS_REVISION, STAGES, check_reflection, check_varyings,
 ARTIFACTS = {stage + ext for stage in STAGES for ext in (".json", ".abi.json", ".spv", ".metal")}
 
 
-def identities(data):
+def identities(data, *, window=False):
     """Independently verify the packet identity, skipping payloads (including NOP scratch)."""
     require(48 <= len(data) <= 4 * 1024 * 1024, "invalid_capture_size")
     magic, version, origin, queue, sequence = struct.unpack_from("<4sIIII", data)
@@ -38,7 +38,7 @@ def identities(data):
                               packet_word_offset=at, index_count=words[end-2],
                               first_index=words[at+2] if op == 0xc0033500 else 0))
         at = end
-    require(0 < len(draws) <= 256, "invalid_indexed_count")
+    require(0 < len(draws) <= (4096 if window else 256), "invalid_indexed_count")
     return draws
 
 
@@ -84,8 +84,11 @@ def check_module(module, stage, identity, digest, spv):
                     "invalid_indexed_storage")
 
 
-def build_pair(args, snapshot, pair, identity):
+def build_pair(args, snapshot, pair, identity, context=None):
     command = [args.first_draw, "--indexed-pair", snapshot, str(identity["ordinal"]), pair]
+    if context is not None:
+        command[1] = "--indexed-window"
+        command.append(context)
     subprocess.run(command, check=True, env=dict(os.environ, ANYPS5_NO_SHADER_CACHE="1"))
     require(pair.is_dir() and not pair.is_symlink(), "invalid_pair_directory")
     manifest = {}
@@ -136,18 +139,37 @@ def pack(args):
         data = stream.read(4 * 1024 * 1024 + 1)
     digest = sha(data)
     require(digest == args.sha256, "capture_digest_mismatch")
-    draws = identities(data)
-    receipt = bytearray(struct.pack("<4s32sI", b"IPN1", bytes.fromhex(digest), len(draws)))
+    context = getattr(args, "window", None)
+    draws = identities(data, window=context is not None)
+    if context is not None:
+        require(args.receipt_fd is not None and 56 <= context.stat().st_size <= 56 + 3*4096*8,
+                "invalid_indexed_context")
+        wire = context.read_bytes()
+        magic, ordinal, offset = struct.unpack_from("<4sII", wire)
+        require(magic == b"ICW1" and sha(wire) == args.window_sha256 and ordinal < len(draws)
+                and draws[ordinal]["packet_word_offset"] == offset, "indexed_window_mismatch")
+        draws = [draws[ordinal]]
+        receipt = bytearray(struct.pack("<4s32s32s", b"IPW1", bytes.fromhex(digest),
+                                        bytes.fromhex(args.window_sha256)))
+    else:
+        require(getattr(args, "window_sha256", None) is None, "missing_indexed_context")
+        receipt = bytearray(struct.pack("<4s32sI", b"IPN1", bytes.fromhex(digest), len(draws)))
     require(run(args.translate_stage, "--revision") == CROSS_REVISION, "wrong_spirv_cross_revision")
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         snapshot = Path(tmp) / "frame.ps5s"
         snapshot.write_bytes(data)
         snapshot.chmod(0o400)
+        if context is not None:
+            context = Path(tmp) / "context"
+            context.write_bytes(wire)
+            context.chmod(0o400)
         result = Path(tmp) / "result"
         result.mkdir(mode=0o700)
         for draw in draws:
-            pin = build_pair(args, snapshot, result / f"pair{draw['ordinal']}", draw)
+            pin = build_pair(args, snapshot, result / f"pair{draw['ordinal']}", draw, context)
             receipt.extend(struct.pack("<II32s", draw["ordinal"], draw["packet_word_offset"], pin))
+        if context is not None:
+            require(context.read_bytes() == wire, "indexed_context_changed")
         require(snapshot.read_bytes() == data, "indexed_snapshot_changed")
         require(not os.path.lexists(args.output), "output_exists")
         result.rename(args.output)
@@ -159,6 +181,8 @@ if __name__ == "__main__":
     parser.add_argument("capture", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--window", type=Path)
+    parser.add_argument("--window-sha256")
     parser.add_argument("--receipt-fd", type=int, help="inherited compiler pipe for ordered manifest pins")
     for flag in ("--first-draw", "--spirv-val", "--translate-stage"):
         parser.add_argument(flag, required=True, type=Path)

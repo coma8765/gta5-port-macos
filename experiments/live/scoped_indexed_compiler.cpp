@@ -179,3 +179,52 @@ IndexedCompilerJob::IndexedCompilerJob(const IndexedCompilerTools& tools,
     }
 }
 }
+
+namespace ps5::gpu {
+IndexedPair import_indexed_window(const SubmissionCapture&, const IndexedPairRequest&,
+                                  const std::filesystem::path&, const IndexedManifestHash&);
+}
+
+namespace ps5::runtime::live_profile {
+gpu::IndexedPair IndexedCompilerJob::compile_window(const IndexedCompilerTools& tools,
+        const gpu::SubmissionCapture& capture, const gpu::IndexedPairRequest& request,
+        std::span<const uint8_t> context, std::stop_token stop) {
+    if (stop.stop_requested()) throw std::runtime_error("cancelled");
+    for (const auto* path : {&tools.python,&tools.indexed_pack,&tools.first_draw,
+                             &tools.spirv_val,&tools.translate_stage})
+        if (!path->is_absolute()) throw std::runtime_error("invalid_indexed_compiler_path");
+    if (capture.origin!=gpu::Origin::live || capture.queue_id!=1 || request.ordinal>=4096 ||
+        request.offset>=capture.commands.words.size() || context.size()<56 || context.size()>56+4096*24)
+        throw std::runtime_error("invalid_indexed_window");
+    IndexedCompilerJob job;
+    auto save = [&](const fs::path& path, std::span<const uint8_t> data) {
+        std::ofstream out(path,std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),data.size());
+        out.close();
+        if (!out) throw std::runtime_error("indexed_compiler_snapshot");
+        gpu::IndexedManifestHash hash;
+        CC_SHA256(data.data(),static_cast<CC_LONG>(data.size()),hash.data());
+        return hash;
+    };
+    const auto frame=fs::path(job.directory)/"frame.ps5s", wire=fs::path(job.directory)/"context";
+    const auto hash=save(frame,gpu::encode_submission(capture)), state=save(wire,context);
+    CompilerProcess process;
+    process.start({tools.python,"-E","-s","-B",tools.indexed_pack,frame,job.root(),"--sha256",hex(hash),
+                   "--first-draw",tools.first_draw,"--spirv-val",tools.spirv_val,
+                   "--translate-stage",tools.translate_stage,"--receipt-fd",std::to_string(receipt_fd),
+                   "--window",wire,"--window-sha256",hex(state)});
+    std::vector<uint8_t> expected{'I','P','W','1'};
+    expected.insert(expected.end(),hash.begin(),hash.end());
+    expected.insert(expected.end(),state.begin(),state.end());
+    for (auto v : {request.ordinal,request.offset})
+        for (int i=0;i<4;++i) expected.push_back(uint8_t(v>>(8*i)));
+    gpu::IndexedManifestHash pin;
+    const auto reply=process.receive(expected.size()+pin.size(),stop);
+    if (!std::equal(expected.begin(),expected.end(),reply.begin()) ||
+        !fs::is_directory(fs::symlink_status(job.root())))
+        throw std::runtime_error("indexed_window_receipt_mismatch");
+    std::copy_n(reply.begin()+expected.size(),pin.size(),pin.begin());
+    if (stop.stop_requested()) throw std::runtime_error("cancelled");
+    return gpu::import_indexed_window(capture,request,job.root(),pin);
+}
+}

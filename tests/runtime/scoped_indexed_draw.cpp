@@ -1,3 +1,4 @@
+#include "../../experiments/live/scoped_indexed_context_wire.hpp"
 #include "scoped_indexed_compiler_window.hpp"
 #include "scoped_indexed.hpp"
 #include "scoped_resources.hpp"
@@ -623,6 +624,12 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
         for (size_t ordinal : {255,256,257,481}) {
             const auto first = ordinal < 256 ? 0 : 256;
             const auto window = project(first,ordinal-first);
+            const auto wire = indexed_context_wire(ordinal,window.pass,{});
+            const auto decoded = decode_indexed_context(window.capture,ordinal,wire);
+            check(decoded.draw==window.pass.draw && decoded.sh==window.pass.sh &&
+                  decoded.cx==window.pass.cx && decoded.uc==window.pass.uc &&
+                  decoded.index.address==window.pass.index.address &&
+                  decoded.index.instances==window.pass.index.instances);
             const auto& frame = window.capture;
             check(window.ordinal == ordinal && window.pass.draw == bindings.plan.draws[ordinal] &&
                   window.pass.sh.at(12) == ordinal && window.pass.uc.at(0x24a) == (ordinal < 256 ? 7 : 0));

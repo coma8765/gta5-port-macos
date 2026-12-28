@@ -1,6 +1,6 @@
 #include "indexed_stage_request.hpp"
 #include "indexed_vertex_launch.hpp"
-#include "../../experiments/live/scoped_indexed_plan.hpp"
+#include "../../experiments/live/scoped_indexed_context_wire.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include <charconv>
@@ -663,7 +663,7 @@ auto compile_indexed(const RecompileRequest& request) {
     return result;
 }
 
-int run_indexed(const char* path, std::string_view selector, const std::filesystem::path& directory) {
+int run_indexed(const char* path, std::string_view selector, const std::filesystem::path& directory, const char* context) {
     using namespace ps5::runtime::live_profile;
     size_t ordinal = 0;
     const auto end = selector.data() + selector.size();
@@ -672,14 +672,17 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
         throw std::runtime_error("invalid_indexed_ordinal");
     const auto bytes = read_file(path);
     const auto capture = ps5::gpu::decode_submission(bytes);
-    const auto plan = plan_scoped_indexed(capture);
-    if (plan.handle || plan.offscreen_draw || ordinal >= plan.draws.size())
-        throw std::runtime_error("unsupported_indexed_selection");
-    std::vector<IndexedPassBindings> passes;
-    scoped_indexed_draws(capture, 0, 0, 0, 0, 0, nullptr, plan.dispatches, nullptr, &passes);
-    if (!std::ranges::equal(plan.draws, passes, {}, std::identity{}, &IndexedPassBindings::draw))
-        throw std::runtime_error("indexed_plan_mismatch");
-    const auto& pass = passes[ordinal];
+    const auto pass = [&]() -> IndexedPassBindings {
+        if (context) return decode_indexed_context(capture,ordinal,read_file(context));
+        const auto plan = plan_scoped_indexed(capture);
+        if (plan.handle || plan.offscreen_draw || ordinal >= plan.draws.size())
+            throw std::runtime_error("unsupported_indexed_selection");
+        std::vector<IndexedPassBindings> passes;
+        scoped_indexed_draws(capture, 0, 0, 0, 0, 0, nullptr, plan.dispatches, nullptr, &passes);
+        if (!std::ranges::equal(plan.draws, passes, {}, std::identity{}, &IndexedPassBindings::draw))
+            throw std::runtime_error("indexed_plan_mismatch");
+        return passes[ordinal];
+    }();
     indexed_request::with_requests(capture, pass, [&](const auto& vs, const auto& ps, auto vertices) {
         const auto vertex = compile_indexed(vs);
         const auto fragment = compile_indexed(ps);
@@ -767,17 +770,18 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool window = argc == 6 && std::string_view(argv[1]) == "--indexed-window";
     const bool indexed = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
-    const char* path = indexed || compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
+    const char* path = window || indexed || compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
         std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
-        if (indexed) return run_indexed(path, argv[3], argv[4]);
+        if (window || indexed) return run_indexed(path, argv[3], argv[4], window ? argv[5] : nullptr);
         if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
                            compile_mode && argc == 5 ? argv[4] : nullptr, pair_mode ? argv[3] : nullptr);

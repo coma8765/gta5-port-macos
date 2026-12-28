@@ -67,6 +67,13 @@ void check_mixed_retained(const MixedIndexedRun& run) {
         check(window.capture == run.project(0,1).capture);
         GeneratedPairs generated;
         generated.write(window.capture,passes,{},false);
+        const auto state = retained_detail::preflight(run.bindings,run.offsets,run.inherited,target,{});
+        const auto id0 = retained_detail::request(window,0,passes.front(),state.front(),run.inventory);
+        for (const char* failure : {"projection","inventory","ordinal","offset"}) {
+            IndexedCompilerTools tools{INDEXED_TEST_PYTHON,INDEXED_TEST_EXPORTER,generated.root,
+                                       std::filesystem::path("/")/failure,"/translate"};
+            reject("indexed_window_receipt_mismatch",[&] { retained_detail::compiler(run,tools)(window,id0); });
+        }
         for (std::string_view mode : {"cancel","history","ordinal","index","register","segment",
                                       "stale","pending","pin","stage","late_cancel","success"}) {
             std::stop_source source;
@@ -89,6 +96,11 @@ void check_mixed_retained(const MixedIndexedRun& run) {
             auto verify = [&](const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) {
                 check(request.ordinal==imported && request.offset==run.offsets[imported]);
                 ++imported;
+                if (mode=="success") {
+                    IndexedCompilerTools tools{INDEXED_TEST_PYTHON,INDEXED_TEST_EXPORTER,generated.root,
+                                               "/validator","/translate"};
+                    return retained_detail::compiler(run,tools)(w,request);
+                }
                 auto pin = generated.pins.at(request.ordinal);
                 if (mode=="pin" && request.ordinal) pin[0] ^= 1;
                 auto pair = gpu::import_indexed_pair(w.capture,request,generated.root,pin);

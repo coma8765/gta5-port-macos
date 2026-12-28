@@ -18,6 +18,36 @@ import indexed_pack as exporter
 fixture = compiler = translator = validator = None
 
 
+class WindowReceipt(unittest.TestCase):
+    def test_global_selection(self):
+        words = [0xc0042700, 3, 0x12000, 0, 3, 0]*257 + [0xc0021018, 1, 0, 0]
+        data = struct.pack("<4sIIII12xQI", b"PS5S", 1, 2, 1, 5, 0x4000, len(words))
+        data += struct.pack(f"<{len(words)}I", *words)
+        data += struct.pack("<I", zlib.crc32(data))
+        with self.assertRaisesRegex(ValueError, "invalid_indexed_count"):
+            exporter.identities(data)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wire = struct.pack("<4sII44x", b"ICW1", 256, 1536)
+            args = SimpleNamespace(capture=root/"frame", output=root/"result", window=root/"wire",
+                                   sha256=exporter.sha(data), window_sha256=exporter.sha(wire),
+                                   receipt_fd=3, translate_stage="stage")
+            args.capture.write_bytes(data)
+            args.window.write_bytes(wire)
+            with patch.object(exporter, "run", return_value=exporter.CROSS_REVISION), \
+                    patch.object(exporter, "build_pair", return_value=b"x"*32) as compile_pair:
+                reply = exporter.pack(args)
+                self.assertEqual(reply, struct.pack("<4s32s32sII32s", b"IPW1", bytes.fromhex(args.sha256),
+                                 bytes.fromhex(args.window_sha256), 256, 1536, b"x"*32))
+                compile_pair.assert_called_once()
+                self.assertEqual(compile_pair.call_args.args[3]["ordinal"], 256)
+                args.output = root/"rejected"
+                args.window.write_bytes(wire[:-1]+b"x")
+                with self.assertRaisesRegex(ValueError, "indexed_window_mismatch"):
+                    exporter.pack(args)
+                self.assertFalse(args.output.exists())
+
+
 class IndexedPack(unittest.TestCase):
     def setUp(self):
         if not fixture:

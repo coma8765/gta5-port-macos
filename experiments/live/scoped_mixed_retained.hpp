@@ -3,6 +3,8 @@
 #include "scoped_indexed_live.hpp"
 #include "scoped_indexed_metal.hpp"
 
+#include "scoped_indexed_context_wire.hpp"
+#include <CommonCrypto/CommonDigest.h>
 #include <deque>
 #include <tuple>
 
@@ -25,6 +27,46 @@ inline bool same_pass(const IndexedPassBindings& a, const IndexedPassBindings& b
     };
     return a.draw == b.draw && key(a.index) == key(b.index) &&
            a.cx == b.cx && a.sh == b.sh && a.uc == b.uc;
+}
+
+// The PS5S digest covers the original command segment and selected
+// operands. Bind overflow bytes and access roles once per retained run.
+inline gpu::IndexedManifestHash inventory_digest(const IndexedLiveInventory& inventory) {
+    std::vector<uint8_t> data;
+    auto append=[&](uint64_t n) {
+        for (int i=0;i<8;++i) data.push_back(uint8_t(n>>(8*i)));
+    };
+    auto digest=[](std::span<const uint8_t> bytes) {
+        gpu::IndexedManifestHash hash;
+        CC_SHA256(bytes.data(),static_cast<CC_LONG>(bytes.size()),hash.data());
+        return hash;
+    };
+    append(inventory.memory().size());
+    for (const auto& r : inventory.memory()) {
+        append(r.address);
+        append(r.data.size());
+        const auto hash=digest(r.data);
+        data.insert(data.end(),hash.begin(),hash.end());
+    }
+    append(inventory.operands().size());
+    for (auto [a,n,source] : inventory.operands()) {
+        append(a);
+        append(n);
+        append(static_cast<uint64_t>(source));
+    }
+    return digest(data);
+}
+
+inline auto compiler(const MixedIndexedRun& run, const IndexedCompilerTools& tools) {
+    return [hash=inventory_digest(run.inventory),stop=run.stop,tools](
+            const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) {
+        active(stop);
+        const auto context=indexed_context_wire(w.ordinal,w.pass,hash);
+        if (request.ordinal!=w.ordinal || request.offset!=w.pass.draw ||
+            !same_pass(w.pass,decode_indexed_context(w.capture,w.ordinal,context)))
+            throw std::runtime_error("indexed_window_selection_mismatch");
+        return IndexedCompilerJob::compile_window(tools,w.capture,request,context,stop);
+    };
 }
 
 // Check every batch before allocating Metal objects. A compiler window is

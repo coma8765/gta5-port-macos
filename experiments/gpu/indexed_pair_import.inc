@@ -68,10 +68,10 @@ void check_indexed_abi(const CompiledModule& module, NSDictionary* abi) {
     }
 }
 
-NSDictionary* indexed_identity(const SubmissionCapture& capture, const IndexedPairRequest& r) {
+NSDictionary* indexed_identity(const SubmissionCapture& capture, const IndexedPairRequest& r, size_t limit) {
     const auto& p = r.index;
     if (capture.origin != Origin::live || !capture.commands.address || r.offset >= capture.commands.words.size() ||
-        r.ordinal >= 256 || p.automatic || p.predicated || !p.count || !p.instances ||
+        r.ordinal >= limit || p.automatic || p.predicated || !p.count || !p.instances ||
         (p.width != 2 && p.width != 4) || p.bytes != uint64_t(p.count)*p.width)
         fail("invalid_indexed_pair_request");
     std::vector<Snapshot> memory;
@@ -93,11 +93,11 @@ NSDictionary* indexed_identity(const SubmissionCapture& capture, const IndexedPa
 }
 }
 
-IndexedPair import_indexed_pair(const SubmissionCapture& capture, const IndexedPairRequest& request,
-                                const std::filesystem::path& root, const IndexedManifestHash& pin) {
+static IndexedPair import_checked_pair(const SubmissionCapture& capture, const IndexedPairRequest& request,
+                                const std::filesystem::path& root, const IndexedManifestHash& pin, size_t limit) {
     @autoreleasepool {
         const auto hash = digest(encode_submission(capture));
-        const auto identity = indexed_identity(capture,request);
+        const auto identity = indexed_identity(capture,request,limit);
         const auto dir = root / ("pair"+std::to_string(request.ordinal));
         auto path = [&](const std::string& name) {
             auto file = dir / name;
@@ -139,6 +139,18 @@ IndexedPair import_indexed_pair(const SubmissionCapture& capture, const IndexedP
         return result;
     }
 }
+
+IndexedPair import_indexed_pair(const SubmissionCapture& capture, const IndexedPairRequest& request,
+                                const std::filesystem::path& root, const IndexedManifestHash& pin) {
+    return import_checked_pair(capture,request,root,pin,256);
+}
+
+// Internal entry point for the IPW1 compiler job only.
+IndexedPair import_indexed_window(const SubmissionCapture& capture, const IndexedPairRequest& request,
+                                 const std::filesystem::path& root, const IndexedManifestHash& pin) {
+    return import_checked_pair(capture,request,root,pin,4096);
+}
+
 }
 
 namespace ps5::gpu {

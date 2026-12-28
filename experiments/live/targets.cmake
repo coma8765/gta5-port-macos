@@ -209,6 +209,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(live_session PRIVATE live_indexed_metal feedback_metal "-framework Foundation" "-framework Metal")
     target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
     target_include_directories(live_session PUBLIC experiments/live)
+    target_compile_definitions(scoped_indexed_draw_test PRIVATE INDEXED_TEST_PYTHON="${Python3_EXECUTABLE}"
+        INDEXED_TEST_EXPORTER="${PROJECT_SOURCE_DIR}/tests/live/indexed_compiler_fixture.py")
     target_sources(scoped_indexed_draw_test PRIVATE tests/runtime/scoped_mixed_retained.mm)
     set_source_files_properties(tests/runtime/scoped_mixed_retained.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_target_properties(scoped_indexed_draw_test PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)

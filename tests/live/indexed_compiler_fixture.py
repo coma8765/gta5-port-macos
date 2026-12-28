@@ -17,6 +17,8 @@ parser.add_argument("--first-draw", type=Path, required=True)
 parser.add_argument("--spirv-val", required=True)
 parser.add_argument("--translate-stage", required=True)
 parser.add_argument("--receipt-fd", type=int, required=True)
+parser.add_argument("--window", type=Path)
+parser.add_argument("--window-sha256")
 args = parser.parse_args()
 mode = args.first_draw.name
 capture = hashlib.sha256(args.capture.read_bytes())
@@ -29,7 +31,16 @@ reply = bytearray(header)
 # fixture stages the generated files into the job-owned directory.
 if args.first_draw.is_dir():
     shutil.copytree(args.first_draw, args.output)
-    for ordinal in range(2):
+    selection = range(2)
+    if args.window:
+        context = args.window.read_bytes()
+        state = hashlib.sha256(context)
+        assert state.hexdigest() == args.window_sha256
+        magic, ordinal, offset = struct.unpack_from("<4sII", context)
+        assert magic == b"ICW1"
+        reply = bytearray(struct.pack("<4s32s32s", b"IPW1", capture.digest(), state.digest()))
+        selection = [ordinal]
+    for ordinal in selection:
         pair = args.output / f"pair{ordinal}"
         data = json.loads((pair / "vertex.json").read_bytes())
         if data["capture_sha256"] != capture.hexdigest():
@@ -38,6 +49,8 @@ if args.first_draw.is_dir():
         reply += struct.pack("<II32s", ordinal, data["draw"]["packet_word_offset"], pin)
     if Path(args.spirv_val).name == "stale":
         reply[-1] ^= 1
+    if args.window and Path(args.spirv_val).name in ("projection", "inventory", "ordinal", "offset"):
+        reply[dict(projection=4, inventory=36, ordinal=68, offset=72)[Path(args.spirv_val).name]] ^= 1
     os.write(args.receipt_fd, reply)
     raise SystemExit(0)
 
