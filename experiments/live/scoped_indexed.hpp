@@ -1,7 +1,7 @@
 #pragma once
 #include "scoped_indexed_shader.hpp"
 #include "ordered_color.hpp"
-#include "scoped_indexed_passes.hpp"
+#include "scoped_ordered_indexed.hpp"
 #include "scoped_indexed_work.hpp"
 #include "scoped_feedback.hpp"
 #include "scoped_graphics.hpp"
@@ -113,9 +113,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     };
     std::vector<uint8_t> linear;
     if (independent) {
-        stage_indexed_passes(plan, journal, clock_ticks, execute, passes, [&](const IndexedPassBindings& draw, size_t) {
-            reject_unbound_indexed_pass(capture, draw);
-        });
+        // No independent shader provider is authenticated yet.
+        stage_ordered_indexed(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes, {});
     } else {
         linear = stage_ordered_color(plan, journal, surface, clock_ticks, execute, [&](auto original) {
             return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
