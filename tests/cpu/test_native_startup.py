@@ -1,5 +1,6 @@
 """Synthetic CLI checks for private N0 startup extension, without a guest or compiler."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -345,6 +346,10 @@ class Startup(unittest.TestCase):
         self.assertTrue(header.startswith('#define PS5_ARM_OWNER_GRAPHS 2\n'))
         self.assertEqual(header, self.cli(*args, '--arm-runtime'))
         self.assertIn('#define PS5_ARM_OWNER_GRAPHS 2', header)
+        self.assertIn('#define PS5_ARM_PROGRAM_ABI 1', header)
+        self.assertIn('#define PS5_ARM_GENERATOR_VERSION 1', header)
+        expected = ','.join(map(str, hashlib.sha256(data).digest()))
+        self.assertIn(f'#define PS5_ARM_IMAGE_SHA256 {{{expected}}}', header)
         self.assertIn('#define PS5_ARM_DATA_OFFSETS 1', header)
         self.assertNotIn('#define PS5_ARM_PAGE_BRIDGES', header)
         self.assertNotIn('control_graph', header)

@@ -1,9 +1,14 @@
 // Two synthetic fixed pages, deliberately in reverse address order.
 #include <array>
 #include <cstdint>
+#include <ctime>
 #define PS5_ARM_FIXED_READ_PLAN 1
 #define PS5_ARM_OWNER_GRAPHS 2
 #define PS5_ARM_IMAGE_RANGE 0x100000, 4096
+#define PS5_ARM_PROGRAM_ABI 1
+#define PS5_ARM_GENERATOR_VERSION 1
+// native_trace.hpp followed by the zero-filled remainder of the RX page.
+#define PS5_ARM_IMAGE_SHA256 {106,31,193,20,122,67,50,182,115,132,52,60,138,11,181,111,87,17,64,122,150,176,254,48,217,143,114,63,41,120,236,46}
 namespace ps5::cpu::arm_native {
 static constexpr std::array<uint64_t, 2> fixed_read_pages{0x201000, 0x200000};
 }
@@ -115,7 +120,70 @@ static void ordinary_reads() {
     run(candidate, true, true, 3, 0x42);
 }
 
-int main() {
+// ADD RAX,[RIP+0x100001], JMP back. Time only the call and its body.
+// The two cases share the same block, fixed read specialization and state.
+[[gnu::noinline]] static PS5_ARM_BLOCK void linked_add(Machine& m) {
+    if (!m.enter(code, 9, 2)) return;
+    uint64_t word;
+    if (!m.read(m.fixed_read<data + 8>(), 8, word)) return m.refuse(code, m.left);
+    m.r[0] = m.add(m.r[0], word, 64, false);
+    m.commit(code, m.left - 2);
+}
+
+static void benchmark() {
+    static constexpr uint8_t bytes[]{0x48, 0x03, 0x05, 0x01, 0x00, 0x10, 0x00, 0xeb, 0xf7};
+    static constexpr Span text[]{{code, bytes}};
+    static constexpr Entry entries[]{{code, linked_add}};
+    FexMemory mem;
+    std::memcpy(mem.map(code, page, 5), bytes, sizeof(bytes));
+    mem.map(data, page, 6)[8] = 3;
+    Program program{text, entries};
+    program.descriptor.ownership = Ownership::owner;
+    program.descriptor.image = {code, sizeof(bytes)};
+    CC_SHA256(bytes, sizeof(bytes), program.descriptor.image.sha256.data());
+    Dispatcher d(std::make_shared<const Program>(program));
+    check(d.admit(mem));
+    const auto entry = d.lookup(code);
+    check(entry != nullptr);
+    constexpr uint64_t calls = 262144;
+    std::array<uint64_t, 31> direct{}, bound{};
+    auto sample = [&](bool resolved) {
+        WindowCache windows;
+        uint64_t regs[16]{};
+        uint8_t cancel{};
+        Machine m{mem, windows, regs, nullptr, nullptr, 0, code, 2*calls, 0, 0, 2, cancel};
+        m.owned = true;
+        const auto start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        if (resolved) {
+            for (uint64_t i=0; i<calls; ++i) entry(m);
+        } else {
+            for (uint64_t i=0; i<calls; ++i) linked_add(m);
+        }
+        const auto elapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start;
+        check(m.blocks == calls && regs[0] == 3*calls && !m.left && m.pc == code &&
+              m.page_grants[1] && d.validations == 1);
+        return elapsed;
+    };
+    sample(false);
+    sample(true);
+    for (size_t i=0; i<direct.size(); ++i) {
+        const auto first = sample(i%2);
+        const auto second = sample(!(i%2));
+        direct[i] = i%2 ? second : first;
+        bound[i] = i%2 ? first : second;
+    }
+    std::ranges::sort(direct);
+    std::ranges::sort(bound);
+    std::printf("calls=%llu samples=%zu direct_median_ns=%llu direct_p95_ns=%llu "
+                "bound_median_ns=%llu bound_p95_ns=%llu validations=%llu\n",
+                calls, direct.size(), direct[15], direct[29], bound[15], bound[29], d.validations);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {
+        benchmark();
+        return 0;
+    }
     ordinary_reads();
     Dispatcher dispatch;
     FexMemory mem, other;

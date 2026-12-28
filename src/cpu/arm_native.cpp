@@ -8,6 +8,7 @@
 #include "arm_fp.hpp"
 #include <algorithm>
 #include <mach/mach_time.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <atomic>
 #include <bit>
 #include <cassert>
@@ -19,7 +20,6 @@
 #include <string_view>
 
 namespace ps5::cpu::arm_native {
-struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
 using integer::mask;
 using integer::sext;
 #ifdef PS5_ARM_MEMORY_SAMPLE
@@ -557,17 +557,6 @@ struct Machine {
     bool cond(unsigned cc) const { return integer::cond(flags, cc); }
 };
 #undef PS5_MEMORY_BOUNDARY
-struct Program {
-    std::span<const Span> text;
-    std::span<const Entry> code;
-    std::span<const uint64_t> hints{};
-    std::span<const Span> bridge_text{};
-    std::span<const Entry> bridges{};
-    enum class Data { off, standalone, owner } data{};
-    uint64_t image_base{}, image_size{};
-
-    bool matches(std::span<const Span>, FexMemory&) const;
-};
 #include PS5_ARM_NATIVE_HEADER
 #if defined(PS5_ARM_OWNER_GRAPHS) && PS5_ARM_OWNER_GRAPHS != 2
 #error "Regenerate this private ARM program with tools/arm_native.py for single-graph execution"
@@ -588,12 +577,12 @@ static constexpr Program programs[] = {{spans, entries,
     {}, {},
 #endif
 #ifdef PS5_ARM_OWNER_GRAPHS
-#ifndef PS5_ARM_IMAGE_RANGE
+#if !defined(PS5_ARM_IMAGE_RANGE) || !defined(PS5_ARM_PROGRAM_ABI) || !defined(PS5_ARM_GENERATOR_VERSION) || !defined(PS5_ARM_IMAGE_SHA256)
 #error "Regenerate the combined ARM program with tools/arm_native.py for image ownership"
 #endif
-    Program::Data::owner, PS5_ARM_IMAGE_RANGE
+    owner_descriptor(PS5_ARM_PROGRAM_ABI, PS5_ARM_GENERATOR_VERSION, PS5_ARM_IMAGE_RANGE, PS5_ARM_IMAGE_SHA256)
 #elif defined(PS5_ARM_DATA_OFFSETS)
-    Program::Data::standalone
+    {.ownership=Ownership::standalone}
 #endif
 }};
 #endif
@@ -651,9 +640,22 @@ const uint8_t* Machine::ram(PageRead<Address, Ordinary>, unsigned size) const {
 
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
-Dispatcher::Dispatcher() {
+std::span<const Program> Dispatcher::linked_programs() { return programs; }
+
+Dispatcher::Dispatcher() { bind(linked_programs()); }
+
+Dispatcher::Dispatcher(std::shared_ptr<const Program> program) : pin(std::move(program)) {
+    // Only built-in fixtures may use partial diagnostic images.
+    if (pin && pin->descriptor.ownership == Ownership::owner) bind({pin.get(), 1});
+}
+
+void Dispatcher::bind(std::span<const Program> available) {
+    // Descriptor and entry ownership are immutable for the entire lease.
+    // Only executable contents and access rights vary with the text epoch.
+    for (const auto& program : available)
+        if (program.compatible()) candidates.push_back(&program);
     const auto* option = std::getenv("PS5_EXPERIMENT_ARM_DATA_OFFSETS");
-    data_offsets = only_owner_programs() || !option || std::string_view(option) == "1";
+    data_offsets = pin || only_owner_programs() || !option || std::string_view(option) == "1";
     const auto* direct = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_MEMORY");
     direct_memory = data_offsets && direct && std::string_view(direct) == "1";
 #ifdef PS5_ARM_TRACE_FRAME
@@ -663,16 +665,25 @@ Dispatcher::Dispatcher() {
     if (WindowReplay::enabled()) replay = std::make_unique<WindowReplay>();
 #endif
     // Single-program callers may look up a block before execute validates it.
-    if constexpr (std::size(programs) == 1) index(programs[0]);
+    if constexpr (std::size(programs) == 1) {
+        if (!pin && !candidates.empty()) index(programs[0]);
+    }
 }
 
-void Dispatcher::index(const Program& program) {
+bool Dispatcher::index(const Program& program) {
     table.assign(std::bit_ceil(program.code.size() * 2), Entry{});
     for (auto e : program.code) {
         size_t slot = hash_pc(e.pc) & (table.size()-1);
-        while (table[slot].run) slot = (slot+1) & (table.size()-1);
+        while (table[slot].run) {
+            if (table[slot].pc == e.pc) {
+                table.clear();
+                return false;
+            }
+            slot = (slot+1) & (table.size()-1);
+        }
         table[slot] = e;
     }
+    return true;
 }
 
 Dispatcher::~Dispatcher() = default;
@@ -811,20 +822,50 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
 
 bool Dispatcher::only_owner_programs() {
     // The launcher chooses defaults before it knows which image will match.
-    return std::ranges::all_of(programs, [](const auto& p) { return p.data == Program::Data::owner; });
+    return std::ranges::all_of(programs, [](const auto& p) { return p.descriptor.ownership == Ownership::owner; });
 }
 
 std::span<const uint64_t> Dispatcher::warm_sites() const {
     return selected ? selected->hints : std::span<const uint64_t>{};
 }
 
-bool Program::matches(std::span<const Span> required, FexMemory& memory) const {
-    for (auto [pc, code] : required) {
-        if (data == Data::owner) {
-            const auto offset = pc - image_base;
-            if (pc < image_base || offset >= image_size || code.size() > image_size - offset) return false;
+bool Program::compatible() const {
+    // Linked functions already have final host addresses. Reject unbound
+    // relocations rather than trusting an artifact to select a host PC.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    constexpr auto host = ProgramDescriptor::arm64 | ProgramDescriptor::neon;
+#else
+    constexpr uint64_t host = 0;
+#endif
+    if (!descriptor.compatible(host) || !relocations.empty() || text.empty() ||
+        code.empty() || hints.size() > 4096) return false;
+    auto covered = [](std::span<const Span> spans, std::span<const Entry> entries) {
+        uint64_t end = 0;
+        for (const auto& [pc, bytes] : spans) {
+            if (!pc || pc < end || pc >= (1ULL << 47) || bytes.empty() ||
+                bytes.size() > (1ULL << 47) - pc) return false;
+            end = pc + bytes.size();
         }
-        if (code.empty()) return false;
+        for (const auto& [pc, run] : entries) {
+            auto it = std::ranges::upper_bound(spans, pc, {}, &Span::pc);
+            if (!run || it == spans.begin()) return false;
+            --it;
+            if (pc - it->pc >= it->bytes.size()) return false;
+        }
+        return true;
+    };
+    for (size_t i = 1; i < bridges.size(); ++i)
+        if (bridges[i-1].pc >= bridges[i].pc) return false;
+    return covered(text, code) && covered(bridge_text, bridges);
+}
+
+bool Program::matches(std::span<const Span> required, FexMemory& memory) const {
+    const auto& image = descriptor.image;
+    for (auto [pc, code] : required) {
+        if (descriptor.ownership == Ownership::owner) {
+            const auto offset = pc - image.base;
+            if (pc < image.base || offset >= image.size || code.size() > image.size - offset) return false;
+        }
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
             auto* raw = memory.text(pc);
@@ -842,22 +883,26 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
         windows = {};
         ++validations;
         const Program* match = nullptr;
-        for (const auto& program : programs) {
-            // A combined image must still occupy one immutable mapping.
-            // Matching fragments in unrelated allocations are insufficient.
-            if (program.data == Program::Data::owner &&
-                !memory.immutable(program.image_base, program.image_size)) continue;
-            if (!program.matches(program.text, memory)) continue;
+        for (const auto* program : candidates) {
+            if (!program->matches(program->text, memory)) continue;
+            const auto& descriptor = program->descriptor;
+            if (descriptor.ownership == Ownership::owner) {
+                // Match even bytes in uncompiled gaps. immutable() proves
+                // this complete file-backed range is a single allocation.
+                const auto& image = descriptor.image;
+                if (!memory.immutable(image.base, image.size)) continue;
+                std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest{};
+                CC_SHA256(memory.text(image.base), static_cast<CC_LONG>(image.size), digest.data());
+                if (digest != image.sha256) continue;
+            }
             if (match) {
                 match = nullptr; // Never resolve overlapping identities by list order.
                 break;
             }
-            match = &program;
+            match = program;
         }
-        if constexpr (std::size(programs) > 1) {
-            if (!match) table.clear();
-            else if (match != selected) index(*match);
-        }
+        if (!match) table.clear();
+        else if ((table.empty() || (selected && match != selected)) && !index(*match)) match = nullptr;
         selected = match;
         generation = memory.text_epoch();
         if (!match) ++rejected;
@@ -910,8 +955,9 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
             const auto closed = scalar ? scalar->closed : 0;
             const auto completed = scalar ? scalar->calls.completed : 0;
-            retired = execute(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
-                              bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar);
+            // owned_lookup above resolved this exact PC in the live epoch.
+            retired = execute_resolved(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
+                                       bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar);
             if (bank.fp_enabled) bank.mxcsr = status;
             bank.dirty |= modified;
             if (scalar) {
@@ -952,11 +998,19 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     // A finite call or a rejected owner admission also uses the shared
     // ordinary blocks. Preserve their original refusal and retry policy.
     if (owned && owner_generation != generation) return 0;
-    const bool use_offsets = data_offsets && (selected->data == Program::Data::standalone ||
-                                              (owned && selected->data == Program::Data::owner));
-#ifdef PS5_ARM_NATIVE_REGISTRY
-    if (b != (owned ? owned_lookup(pc) : lookup(pc))) return 0; // Caller may hold a block from a previous generation.
-#endif
+    // An externally resolved entry may belong to another program.
+    if ((pin || std::size(programs) > 1) && b != (owned ? owned_lookup(pc) : lookup(pc))) return 0;
+    return execute_resolved(b, memory, regs, xmm, high, mxcsr, modified, flags, pc,
+                            limit, stop, service, cancel, scoped_ss, owned, scalar);
+}
+
+uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
+                                      uint32_t& mxcsr, uint16_t& modified, uint32_t& flags, uint64_t& pc,
+                                      uint64_t limit, uint64_t stop, uint64_t service,
+                                      uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar) {
+    const auto ownership = selected->descriptor.ownership;
+    const bool use_offsets = data_offsets && (ownership == Ownership::standalone ||
+                                              (owned && ownership == Ownership::owner));
 #ifdef PS5_ARM_MEMORY_STATS
     struct Restore {
         FexMemory& owner;
@@ -974,7 +1028,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     m.scalar = scalar;
     m.owned = owned;
     m.data_offsets = use_offsets;
-    m.direct_memory = direct_memory && use_offsets && owned && selected->data == Program::Data::owner;
+    m.direct_memory = direct_memory && use_offsets && owned && ownership == Ownership::owner;
 #ifdef PS5_ARM_WINDOW_REPLAY
     if (replay && replay->sample()) m.replay = replay.get();
     // A throwing block or trace must never leave borrowed pointers queued
