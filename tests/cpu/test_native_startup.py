@@ -359,6 +359,41 @@ class Startup(unittest.TestCase):
         self.assertNotIn('control_graph', ordinary)
         self.assertNotIn('m.try_service(', ordinary)
 
+    def test_checked_fallback_roots(self):
+        raw, trace, log = (self.root / n for n in ('text', 'trace', 'log'))
+        published = bytes.fromhex('eb00 eb00 eb00 ff2500000000')
+        # A checked miss at an ADD reaches both sides of JNZ. Stop at
+        # RET and UD2, leaving the valid but unreachable tail alone.
+        gap = bytes.fromhex('01d0 7501 c3 0f0b 01d0')
+        raw.write_bytes(published + gap)
+        self.evidence([(4096, 4, published.hex())])
+        trace.write_bytes(b''.join(pc.to_bytes(8, 'little') for pc in [4096,4098,4100,4102,0]*4))
+        args = [*self.extended, '--startup-text', 4096, raw, '--graph-trace', trace]
+        first = entries(self.cli(*args))
+        log.write_text('ARM_RESIDUAL 9 4108 5 40 0\nARM_CALLSITE 9 4108 5 1 40 0\n'
+                       'ARM_RESIDUAL 9 4115 1 0 0\nARM_RESIDUAL 9 9999 10 11 0\n')
+        extended = self.cli(*args, '--fallback-log', log)
+        self.assertEqual(entries(extended) - first, {4108, 4110, 4112})
+        self.assertEqual(spans(extended)[4108], gap[:5])
+        self.cli(*self.extended, '--fallback-log', log, error=True)
+        for bad in ['9999 1 40 0', '4108 1 10 1', '4108 -1 4 0', '4108 3 4', '4108 0 2 0']:
+            log.write_text('ARM_RESIDUAL 1 ' + bad + '\n')
+            self.cli(*args, '--fallback-log', log, error=True)
+
+    def test_fallback_never_reinterprets_published_bytes(self):
+        raw, log = self.root / 'text', self.root / 'log'
+        # MOV immediate contains bytes that would be a valid alternate
+        # instruction stream. A supplemental bridge reserves the final RET.
+        raw.write_bytes(bytes.fromhex('b8 01 d0 01 d0 c3'))
+        text = native_warm.StartupText('4096', raw)
+        text.publications.append((4096, 4101))
+        log.write_text('ARM_RESIDUAL 1 4097 10 10 0\nARM_RESIDUAL 1 4101 1 1 0\n')
+        rows, resumes = native_warm.fallback_paths(log, text, {}, [(4101, bytes([0xc3]))],
+                                                   arm_native.lower)
+        self.assertFalse(rows or resumes)
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            native_warm.fallback_paths(log, text, {}, [(4101, bytes([0xcc]))], arm_native.lower)
+
     def test_combined_image_ownership(self):
         raw, trace = self.root / 'text', self.root / 'trace'
         raw.write_bytes(bytes.fromhex('90c3'))

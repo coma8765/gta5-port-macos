@@ -264,3 +264,67 @@ def hints(path: Path, rows, *, startup=None, text=None):
     # Exclude repeated compilations from recency. Preserve original order
     # within the chosen tail. No bytes, counts or foreign cache are emitted.
     return list(starts)[-4096:]
+
+
+def fallback_paths(path, text, blocks, reserved, lower):
+    """Use logged checked-entry PCs as hints only. Never compile bytes from logs."""
+    from collections import deque
+
+    seeds = set()
+    if path.stat().st_size > 64 << 20:
+        raise ValueError('excessive fallback log')
+    with path.open('rb') as log:
+        for line in log:
+            if not line.startswith((b'ARM_RESIDUAL ', b'ARM_CALLSITE ')):
+                continue
+            tag, *args = line.split()
+            if (len(args) != (5 if tag == b'ARM_RESIDUAL' else 6) or
+                    any(not s.isdigit() or len(s) > 20 or int(s) >= 1 << 64 for s in args)):
+                raise ValueError('invalid fallback record')
+            frame, pc, calls, *rest = map(int, args)
+            retired, present = rest[-2:]
+            if present not in (0, 1) or not calls or (len(rest) == 3 and rest[0] > calls):
+                raise ValueError('invalid fallback counters')
+            if retired and not present and text.base <= pc < text.base + len(text.data):
+                seeds.add(pc)
+                if len(seeds) > 8192:
+                    raise ValueError('excessive fallback roots')
+    if not seeds:
+        raise ValueError('no in-image fallback roots')
+
+    # Never overlap previously admitted code, bridge spans or partial N0
+    # publications. Existing interior boundaries need only a resume entry.
+    occupied = bytearray(len(text.data))
+    for first, end in text.publications:
+        lo, hi = max(0, first - text.base), min(len(occupied), end - text.base)
+        if lo < hi:
+            occupied[lo:hi] = bytes([1]) * (hi - lo)
+    for pc, data in reserved:
+        if not text.match(pc, data):
+            raise ValueError('fallback span outside image')
+        offset = pc - text.base
+        occupied[offset:offset+len(data)] = bytes([1]) * len(data)
+    known = {i.address for seq in blocks.values() for i, *_ in seq}
+    pending = deque(sorted(seeds))
+    seen, rows = set(), []
+    while pending:
+        pc = pending.popleft()
+        off = pc - text.base
+        if pc in seen or not 0 <= off < len(occupied):
+            continue
+        seen.add(pc)
+        if occupied[off]:
+            continue
+        i = next(decoder.disasm(text.data[off:off+15], pc, 1), None)
+        if i is None or any(occupied[off:off+i.size]):
+            continue
+        try:
+            _, edges, _ = lower(i)
+        except Unsupported:
+            continue
+        if len(rows) >= 65536:
+            raise ValueError('excessive fallback expansion')
+        occupied[off:off+i.size] = bytes([1]) * i.size
+        rows.append(dict(pc=pc, hex=i.bytes.hex(), insns=1, retired=0))
+        pending.extend(edges)
+    return rows, seen & known

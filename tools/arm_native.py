@@ -477,6 +477,8 @@ def main():
                      help='supply raw RX text for bounded continuations and limit combined code to this image')
     cli.add_argument('--page-bridges', action='store_true',
                      help='compile verified straight-line gaps across RX pages for admitted native owners')
+    cli.add_argument('--fallback-log', type=Path,
+                     help='extend combined code from checked misses in a private CPU log')
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
@@ -513,6 +515,8 @@ def main():
             cli.error('--arm-runtime uses graph offsets, not --graph-stack-ranges')
         args.graph_offsets = args.compiled_services = args.page_bridges = True
         args.graph_frame_offsets = args.graph_data_offsets = args.graph_state_transfer = True
+    if args.fallback_log and not args.arm_runtime:
+        cli.error('--fallback-log requires combined generation')
     if args.warm_fallback_only and not args.warm_sites:
         cli.error('--warm-fallback-only requires --warm-sites')
     if args.include_startup and not (args.profile and args.warm_sites):
@@ -610,6 +614,14 @@ def main():
         blocks.update(extra)
         spans = sorted(spans + ranges)
         observed.update(starts)
+    if args.fallback_log:
+        paths, resumes = native_warm.fallback_paths(
+            args.fallback_log, text, blocks, spans + list(bridge_spans), lower)
+        extra, ranges, starts = inventory(paths, len(paths), allow_empty=True)
+        blocks.update(extra)
+        spans = sorted(spans + ranges)
+        observed.update(starts | resumes)
+        print('fallback instructions', len(paths), 'existing resumes', len(resumes))
     if text:
         checked = sorted(spans + bridge_spans) if bridges else spans
         if any(a + len(data) > b for (a, data), (b, _) in zip(checked, checked[1:])):

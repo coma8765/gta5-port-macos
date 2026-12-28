@@ -2287,9 +2287,10 @@ public:
                                      bool(retire), exits_seen == 0};
                 FexExecutor::Boundary boundary;
 #ifdef PS5_ARM_NATIVE_HEADER
-                if (admitted && deadline == Clock::time_point::max()) {
+                if (admitted) {
 #ifdef PS5_ARM_SERVICE_RESUME
-                    if (scalar && run.primary && !service_stop && resident_owner(thread) &&
+                    if (scalar && deadline == Clock::time_point::max() && run.primary &&
+                        !service_stop && resident_owner(thread) &&
                         uc_reg_read(engine.get(), UC_X86_REG_FS_BASE, &scalar->fs) == UC_ERR_OK)
                         run.scalar = scalar;
 #else

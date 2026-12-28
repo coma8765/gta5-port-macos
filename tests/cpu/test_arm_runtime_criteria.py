@@ -83,6 +83,17 @@ def owned(last_entries=400):
 
 
 class CriteriaTests(unittest.TestCase):
+    def test_precompiled_share(self):
+        sample = ['CPU_BACKEND fexcore', 'ARM_NATIVE 0 10 10 98 12 1 0 1 100',
+                  'ARM_OWNER 0 1 0 1', 'FEX_FRAME 0 100 99 1' + ' 0'*25]
+        report = criteria.coverage(sample + sample)
+        self.assertEqual(report['status'], 'pass')
+        self.assertEqual((report['other'], report['precompiled_pct']), (1, 98))
+        self.assertEqual(criteria.coverage(sample + sample[1:])['status'], 'unverified')
+        self.assertEqual(criteria.coverage(sample[:-1])['status'], 'unverified')
+        sample[1] = sample[1].replace(' 98 ', ' 97 ')
+        self.assertEqual(criteria.coverage(sample)['status'], 'fail')
+
     def test_all_and_inclusive_window(self):
         for width in (29, 33, 37):
             result = criteria.assess(log(width=width), 2, 3)
