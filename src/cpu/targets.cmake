@@ -448,10 +448,10 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_service_calls_test)
             add_test(NAME cpu.native_service_calls COMMAND native_service_calls_test)
             set_tests_properties(cpu.native_service_calls PROPERTIES TIMEOUT 30 ENVIRONMENT
-                "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
+                "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
             add_test(NAME cpu.native_service_calls_no_fences COMMAND native_service_calls_test)
             set_tests_properties(cpu.native_service_calls_no_fences PROPERTIES TIMEOUT 30 ENVIRONMENT
-                "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_GPU_PAGES=0")
+                "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_GPU_PAGES=0")
             if(PS5_ARM_SERVICE_PROBE)
                 add_executable(native_service_shadow_test tests/cpu/native_service_shadow.cpp)
                 target_include_directories(native_service_shadow_test PRIVATE src)
@@ -459,7 +459,7 @@ if(PS5_FEXCORE)
                 ps5_sign_cpu(native_service_shadow_test)
                 add_test(NAME cpu.native_service_shadow COMMAND native_service_shadow_test)
                 set_tests_properties(cpu.native_service_shadow PROPERTIES TIMEOUT 30 ENVIRONMENT
-                    "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_LAZY_STATE=1;PS5_FEX_BANKS=1;PS5_FEX_GPU_PAGES=1;PS5_FEX_TIMING=1")
+                    "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_LAZY_STATE=1;PS5_FEX_BANKS=1;PS5_FEX_GPU_PAGES=1;PS5_FEX_TIMING=1")
             endif()
             set(program_headers "")
             foreach(program IN ITEMS a b c)
@@ -582,20 +582,22 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_grants.py")
             add_test(NAME cpu.native_graph_offsets COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_offsets.py")
-            set(group_header "${CMAKE_CURRENT_BINARY_DIR}/native_grouped.hpp")
-            set(group_image "${CMAKE_CURRENT_BINARY_DIR}/native_grouped_image.hpp")
-            add_custom_command(OUTPUT "${group_header}" "${group_image}"
-                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_grouped.py"
-                        "${group_header}" "${group_image}"
-                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
-                        tests/cpu/native_grouped.py VERBATIM)
-            add_executable(native_grouped_test tests/cpu/native_grouped.cpp src/cpu/arm_native.cpp
-                           "${group_header}" "${group_image}")
-            target_compile_definitions(native_grouped_test PRIVATE PS5_ARM_NATIVE_HEADER="${group_header}")
-            target_include_directories(native_grouped_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
-            target_link_libraries(native_grouped_test PRIVATE ps5_cpu)
-            ps5_sign_cpu(native_grouped_test)
-            add_test(NAME cpu.native_grouped COMMAND native_grouped_test)
+            foreach(fixture grouped extended)
+                set(fixture_header "${CMAKE_CURRENT_BINARY_DIR}/native_${fixture}.hpp")
+                set(fixture_image "${CMAKE_CURRENT_BINARY_DIR}/native_${fixture}_image.hpp")
+                add_custom_command(OUTPUT "${fixture_header}" "${fixture_image}"
+                    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_${fixture}.py"
+                            "${fixture_header}" "${fixture_image}"
+                    DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                            tests/cpu/native_${fixture}.py VERBATIM)
+                add_executable(native_${fixture}_test tests/cpu/native_${fixture}.cpp src/cpu/arm_native.cpp
+                               "${fixture_header}" "${fixture_image}")
+                target_compile_definitions(native_${fixture}_test PRIVATE PS5_ARM_NATIVE_HEADER="${fixture_header}")
+                target_include_directories(native_${fixture}_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+                target_link_libraries(native_${fixture}_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(native_${fixture}_test)
+                add_test(NAME cpu.native_${fixture} COMMAND native_${fixture}_test)
+            endforeach()
             set(diff_header "${CMAKE_CURRENT_BINARY_DIR}/native_differential.hpp")
             add_custom_command(OUTPUT "${diff_header}"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_differential.py" "${diff_header}"
@@ -637,7 +639,7 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_threads_test)
             add_test(NAME cpu.native_threads COMMAND native_threads_test)
             set_tests_properties(cpu.native_threads PROPERTIES TIMEOUT 30 ENVIRONMENT
-                "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
+                "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
             add_test(NAME cpu.native_warm_sites COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_warm.py")
             add_test(NAME cpu.native_startup COMMAND "${Python3_EXECUTABLE}" -B

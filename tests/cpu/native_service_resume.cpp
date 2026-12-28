@@ -165,7 +165,7 @@ int main(int argc, char** argv) try {
 #ifdef PS5_ARM_SERVICE_RESUME
         using Test = compiled_service::Case;
         for (auto test : {Test::normal, Test::missing, Test::redirected, Test::after_cancel,
-                          Test::before_cancel, Test::short_budget, Test::exhausted, Test::disabled,
+                          Test::before_cancel, Test::short_budget, Test::exhausted,
                           Test::finite_deadline, Test::stop_at_ret, Test::resume_disabled,
                           Test::checked_prefix, Test::unprepared})
             compiled_service::compare(test);

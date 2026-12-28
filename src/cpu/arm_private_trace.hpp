@@ -51,10 +51,8 @@ public:
 
     static std::unique_ptr<PrivateTrace> create(uint64_t frame) noexcept {
         const auto* path = std::getenv("PS5_ARM_PRIVATE_TRACE");
-        const auto* enabled = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         const auto* timing = std::getenv("PS5_FEX_TIMING");
-        if (!path || !*path || !enabled || std::string_view(enabled) != "1" ||
-            (timing && std::string_view(timing) == "0")) return {};
+        if (!path || !*path || (timing && std::string_view(timing) == "0")) return {};
         try {
             return std::make_unique<PrivateTrace>(path, frame);
         } catch (...) {

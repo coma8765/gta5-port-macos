@@ -5,6 +5,12 @@ from fex_regions_aot import REG, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, literal, re
 OPS = {
     'vpand': (1, 1, 0xdb), 'vpxor': (1, 1, 0xef), 'vandnps': (1, 0, 0x55),
     'vpcmpeqd': (1, 1, 0x76), 'vpsubd': (1, 1, 0xfa), 'vpor': (1, 1, 0xeb),
+    'vpaddb': (1, 1, 0xfc), 'vpaddd': (1, 1, 0xfe),
+    'vpermq': (3, 1, 0x00), 'vpminud': (2, 1, 0x3b),
+    'vpmovsxbd': (2, 1, 0x21), 'vpmovsxbw': (2, 1, 0x20),
+    'vpackssdw': (1, 1, 0x6b), 'vpacksswb': (1, 1, 0x63), 'vpsllw': (1, 1, 0x71),
+    'vpcmpgtb': (1, 1, 0x64), 'vpunpckldq': (1, 1, 0x62),
+    'vpbroadcastq': (2, 1, 0x59), 'vextracti128': (3, 1, 0x39),
     'vpshufd': (1, 1, 0x70), 'vpextrd': (3, 1, 0x16),
     'vshufps': (1, 0, 0xc6), 'vblendvps': (3, 1, 0x4a),
     'vpbroadcastd': (2, 1, 0x58), 'vpinsrd': (3, 1, 0x22),
@@ -19,8 +25,11 @@ def lower(i, operand=None):
     ctrl = i.bytes[2 if vex3 else 1]
     wide = int(bool(ctrl & 4))
     require((i.bytes[1] & 31 if vex3 else 1, ctrl & 3, i.bytes[3 if vex3 else 2]) == OPS[op])
-    require(not vex3 or not (ctrl & 128))
-    require(len(args) == {'vpbroadcastd': 2, 'vpinsrd': 4, 'vshufps': 4, 'vblendvps': 4}.get(op, 3))
+    require(not vex3 or bool(ctrl & 128) == (op == 'vpermq'))
+    if op in ('vpbroadcastd', 'vpbroadcastq', 'vpmovsxbd', 'vpmovsxbw'):
+        require(len(args) == 2 and (ctrl & 0x78) == 0x78)
+    else:
+        require(len(args) == (4 if op in ('vpinsrd', 'vshufps', 'vblendvps') else 3))
     require(not vex3 or i.bytes[1] & 64 or any(a.type == X86_OP_MEM for a in args))
     end = i.address + i.size
     width = 32 if wide else 16
@@ -45,6 +54,48 @@ def lower(i, operand=None):
         if x.index:
             terms.append(f'{gpr(x.index)} * {x.scale}')
         return operand or ' + '.join(terms)
+
+    if op in ('vpermq', 'vpsllw', 'vextracti128'):
+        require(wide and args[2].type == X86_OP_IMM)
+        # Only VPSLLW uses VEX.vvvv as a destination.
+        require(op == 'vpsllw' or (ctrl & 0x78) == 0x78)
+        extract = op == 'vextracti128'
+        dst, src = vector(args[0], 16 if extract else 32), vector(args[1])
+        imm = args[2].imm & (1 if extract else 255)
+        return [f'fp::{op}<{imm}>(m, {dst}, {src});'], [end], None
+
+    if op in ('vpmovsxbd', 'vpmovsxbw'):
+        require(wide)
+        dst, src = vector(args[0]), args[1]
+        size = 8 if op == 'vpmovsxbd' else 16
+        if src.type == X86_OP_MEM:
+            body = [f'auto* p = m.ram<false>({mem(src, size)}, {size}); if (!p) return;']
+        else:
+            require(size == 8)
+            body = [f'auto* p = m.xmm + 16 * {vector(src, 16)};']
+        return body + [f'fp::{op}(m, {dst}, p);'], [end], None
+
+    if op in ('vpcmpgtb', 'vpunpckldq'):
+        require(not wide and args[2].type == X86_OP_MEM)
+        dst, lhs = vector(args[0]), vector(args[1])
+        return [f'auto* p = m.ram<false>({mem(args[2], 16)}, 16); if (!p) return;',
+                f'fp::{op}(m, {dst}, {lhs}, p);'], [end], None
+
+    if op == 'vpbroadcastq':
+        require(not wide)
+        dst, src = map(vector, args)
+        return [f'fp::vpbroadcastq(m, {dst}, {src});'], [end], None
+
+    if op in ('vpminud', 'vpackssdw', 'vpacksswb'):
+        require(wide)
+        dst, lhs, rhs = map(vector, args)
+        return [f'fp::binary_ymm(m, {dst}, {lhs}, {rhs}, fp::{op});'], [end], None
+
+    if op in ('vpaddb', 'vpaddd'):
+        require(wide)
+        dst, lhs, rhs = map(vector, args)
+        lane = 'uint8_t' if op == 'vpaddb' else 'uint32_t'
+        return [f'fp::vpadd<{lane}>(m, {dst}, {lhs}, {rhs});'], [end], None
 
     if op in ('vaesdec', 'vaesdeclast'):
         # The checked XMM helper reads old dst. Accept only VEX forms
@@ -82,7 +133,6 @@ def lower(i, operand=None):
             require(src.type == X86_OP_REG and src.size == 4)
             word = f'uint32_t({gpr(src.reg)})'
         if broadcast:
-            require((ctrl & 0x78) == 0x78)
             body.append(f'for (auto& lane : lanes) lane = {word};')
         else:
             require(not wide and args[3].type == X86_OP_IMM)

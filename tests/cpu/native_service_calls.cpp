@@ -21,10 +21,9 @@ void check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
 }
 
-void shared_reads(bool enabled) {
+void shared_reads() {
     using cpu::CopyResult;
     using Word = std::array<uint8_t,8>;
-    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
     auto engine = cpu::fexcore();
     cpu::enable_native_instruction_guard(*engine);
     constexpr uint64_t data = 0x744000, split = data+16384, adjacent = split+16384;
@@ -88,9 +87,8 @@ void shared_reads(bool enabled) {
     check(joins == 1,"duplicate retirement");
 }
 
-void privileged_reads(bool enabled) {
+void privileged_reads() {
     using Word = std::array<uint8_t,8>;
-    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
     auto engine = cpu::fexcore();
     cpu::enable_native_instruction_guard(*engine);
     constexpr uint64_t data = 0x764000, code = data+16384, wx = code+8192;
@@ -109,7 +107,7 @@ void privileged_reads(bool enabled) {
         engine->read(address,bytes);
         check(bytes == expected,"wrong privileged read");
 #ifdef PS5_ARM_NATIVE_READ_STATS
-        check(cpu::privileged_text_reads_for_test(*engine) == before + (enabled && eligible),
+        check(cpu::privileged_text_reads_for_test(*engine) == before + eligible,
               "privileged text route");
 #endif
     };
@@ -158,8 +156,7 @@ void privileged_reads(bool enabled) {
     }
 }
 
-void guards(bool enabled) {
-    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+void guards() {
     auto engine = cpu::fexcore();
     cpu::enable_native_instruction_guard(*engine);
     constexpr uint64_t code = 0x640000, unreadable = code+8192, data = code+16384;
@@ -177,7 +174,7 @@ void guards(bool enabled) {
     put(rsp,code+2);
     runtime::DirectServiceCalls reads(*engine,code,code+4096);
     auto* provider = cpu::native_service_text(*engine);
-    check(bool(provider) == enabled,"provider gate");
+    check(bool(provider),"provider gate");
     auto fast = [&](uint64_t address, size_t size) {
         std::array<uint8_t,8> empty{}, copy{};
         const bool hit = provider && provider->read_service_operand(address,std::span(copy).first(size));
@@ -198,7 +195,7 @@ void guards(bool enabled) {
     check(!fast(slot,8),"pre-service operand");
     const auto trap = engine->run(id,64,deadline());
     check(trap.reason == cpu::Reason::service,"service entry");
-    check(fast(rsp,8) == enabled && fast(slot,8) == enabled && fast(code,2) == enabled,"fast gate");
+    check(fast(rsp,8) && fast(slot,8) && fast(code,2),"fast gate");
     check(good() && ret() == code+2,"live operands");
     put(slot,code+1);
     check(!good(),"stale slot");
@@ -221,7 +218,7 @@ void guards(bool enabled) {
     for (size_t size : {2,8})
         for (uint64_t i=0; i<4096; ++i) compare(data+i,size);
     engine->protect_data(data,16384,4);
-    check(good() && fast(slot,8) == enabled,"read-only mapping");
+    check(good() && fast(slot,8),"read-only mapping");
     engine->protect_data(data,16384,6);
     const cpu::GpuWriteRange fence{slot,8};
     bool joined = false;
@@ -230,7 +227,7 @@ void guards(bool enabled) {
     check(ret() == code+2 && !joined,"unrelated read retired GPU");
     check(!good() && joined,"publication order");
     put(slot,code);
-    check(good() && fast(slot,8) == enabled,"restored slot");
+    check(good() && fast(slot,8),"restored slot");
     // An invalid slot must short-circuit before touching a fenced stub.
     const cpu::GpuWriteRange stub{data+4096,2};
     joined = false;
@@ -247,7 +244,7 @@ void guards(bool enabled) {
     else check(stopped->reason == cpu::Reason::stopped,"checked RET");
     check(!fast(slot,8),"not paused at service");
     check(engine->run(worker,64,deadline()).reason == cpu::Reason::service,"worker trap");
-    check(good() && fast(slot,8) == enabled,"worker to owner");
+    check(good() && fast(slot,8),"worker to owner");
     check(engine->run(worker,64,deadline(),code+2).reason == cpu::Reason::stopped,"worker RET");
     check(!fast(slot,8),"worker pause leaked");
     check(engine->run(id,64,deadline()).reason == cpu::Reason::service,"second trap");
@@ -261,8 +258,7 @@ void guards(bool enabled) {
     }
 }
 
-void test(bool enabled) {
-    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+void test() {
     auto engine = cpu::fexcore();
     cpu::enable_native_instruction_guard(*engine);
     constexpr uint64_t base = 0x340000, plt = base+32, ret = base+4098, slot = base+16384;
@@ -286,8 +282,7 @@ void test(bool enabled) {
     check(!calls.known(ret,slot), "pre-context admission");
     cpu::create_constructor(*engine,{.rip=base});
     calls.remember(ret,slot);
-    check(calls.known(ret,slot) == enabled, "flag gate");
-    if (!enabled) return;
+    check(calls.known(ret,slot), "service text proof");
     check(!calls.known(ret,slot+8) && !calls.known(ret+1,slot), "wrong key");
     // Neither mutable slot contents nor stub bytes are part of the proof.
     engine->write(slot,std::array<uint8_t,8>{1});
@@ -336,14 +331,10 @@ void test(bool enabled) {
 }
 
 int main() try {
-    shared_reads(false);
-    shared_reads(true);
-    privileged_reads(false);
-    privileged_reads(true);
-    test(false);
-    test(true);
-    guards(false);
-    guards(true);
+    shared_reads();
+    privileged_reads();
+    test();
+    guards();
 #ifdef PS5_ARM_SERVICE_RESUME
     using cpu::compiled_service::Case;
     for (auto test : {Case::bad_slot, Case::bad_stub, Case::bad_text, Case::miss,

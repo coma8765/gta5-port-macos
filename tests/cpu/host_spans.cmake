@@ -4,7 +4,7 @@ target_compile_definitions(native_host_spans_test PRIVATE PS5_ARM_NATIVE_READ_ST
 target_link_libraries(native_host_spans_test PRIVATE ps5_cpu)
 ps5_sign_cpu(native_host_spans_test)
 
-foreach(mode IN ITEMS native no_pages no_native)
+foreach(mode IN ITEMS native no_pages)
     set(test_name cpu.native_host_spans)
     if(NOT mode STREQUAL "native")
         string(APPEND test_name "_${mode}")

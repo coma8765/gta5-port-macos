@@ -22,7 +22,6 @@ enum class ArmRuntime { none, required, unavailable };
 
 struct CpuCapabilities {
     bool fex{}, checked{}, automatic{}, primary_compatible{true};
-    bool generated_arm{};
     ArmRuntime arm_runtime{};
 };
 
@@ -42,7 +41,6 @@ inline CpuRequirements scoped_requirements(bool checkpoints) {
 struct CpuPlan {
     Backend backend{Backend::unicorn};
     bool primary_defaults{};
-    bool native_first{};
     ArmRuntime arm_runtime{};
 };
 
@@ -53,17 +51,19 @@ inline CpuPlan select_cpu(CpuRequest request, CpuCapabilities caps, CpuRequireme
             throw std::invalid_argument("checkpoint_requires_unicorn");
         return {};
     }
-    auto checked_plan = [&](bool primary) {
-        if (caps.arm_runtime == ArmRuntime::unavailable)
+    // Generated programs have one execution path. Checkpoints above
+    // require a separate Unicorn state format and never run this path.
+    if (caps.arm_runtime != ArmRuntime::none) {
+        if (caps.arm_runtime == ArmRuntime::unavailable || !caps.fex || !caps.checked)
             throw std::invalid_argument("arm_runtime_unavailable");
-        const bool runtime = caps.arm_runtime != ArmRuntime::none;
-        return CpuPlan{Backend::fex, primary || runtime, runtime || (primary && caps.generated_arm),
-                       caps.arm_runtime};
-    };
+        if (request != automatic && request != fex)
+            throw std::invalid_argument("arm_runtime_requires_native");
+        return {Backend::fex, true, ArmRuntime::required};
+    }
     switch (request) {
     case automatic:
         if (caps.automatic && caps.checked && caps.fex && (!needs.checked_primary_only || caps.primary_compatible))
-            return checked_plan(true);
+            return {Backend::fex, true};
         [[fallthrough]];
     case unicorn:
         return {needs.unicorn_default};
@@ -83,7 +83,7 @@ inline CpuPlan select_cpu(CpuRequest request, CpuCapabilities caps, CpuRequireme
         if (needs.checked_primary_only && !caps.primary_compatible)
             throw std::invalid_argument("scoped_fex_configuration");
         if (request == fex_aot) return {Backend::fex_aot};
-        return checked_plan(needs.checked_primary_only);
+        return {Backend::fex, needs.checked_primary_only};
     }
 }
 }

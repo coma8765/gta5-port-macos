@@ -73,7 +73,7 @@ def compare(oracle, runs):
                 'inversion score disagrees with log')
         require(bench.static_report(lines, first - 1, last, mode if static else None, counters) == static,
                 'static score disagrees with log')
-        require(bench.arm_report(lines, first - 1, last, '1' if arm else None, counters) == arm,
+        require(bench.arm_report(lines, first - 1, last, bool(arm), counters) == arm,
                 'ARM score disagrees with log')
         row = dict(run=run.name, mode='arm' if arm else mode or 'off', frames=len(rows))
         if arm:

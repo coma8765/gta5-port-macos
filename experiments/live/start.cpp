@@ -1251,8 +1251,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         clockless_live_launch(clockless_mode, mode, prep.limits, cpu::arm_native_active(*engine));
     // A native-capable engine may still decline the loaded text. Keep the
     // original preparation limit and cancellation through image validation.
-    if (const auto* runtime = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
-        clockless && runtime && std::string_view(runtime) == "1") {
+    if (clockless) {
         std::stop_callback cancel(prep.limits.cancel, [&] { engine->cancel(); });
         clockless = cpu::prepare_arm_session(*engine, prep.deadline);
         prep.check();

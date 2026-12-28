@@ -79,7 +79,6 @@ class TrainingTests(unittest.TestCase):
     def launch(self, command, *, stderr, env, **kwargs):
         self.launches += 1
         self.assertEqual(list(map(str, command)), self.command)
-        self.assertEqual(env['PS5_EXPERIMENT_ARM_NATIVE'], '1')
         stderr.write(self.log)
         profile = env['LLVM_PROFILE_FILE']
         self.assertIn('%p', profile)
@@ -112,12 +111,12 @@ class TrainingTests(unittest.TestCase):
                 (self.out / 'cpu.profdata').write_bytes(b'existing')
         return subprocess.CompletedProcess(argv, 0)
 
-    def invoke(self, *, command=None, output=None, window='1:3', enabled='1'):
+    def invoke(self, *, command=None, output=None, window='1:3'):
         self.index += 1
         self.out = output or self.root / f'trial-{self.index}'
         args = ['--window', window, '--reference', str(self.reference), '--output', str(self.out),
                 '--', *(command or self.command)]
-        with patch.dict(os.environ, {'PS5_EXPERIMENT_ARM_NATIVE': enabled}, clear=True), \
+        with patch.dict(os.environ, {}, clear=True), \
                 patch.object(subprocess, 'Popen', self.launch), patch.object(subprocess, 'run', self.profdata), \
                 redirect_stderr(StringIO()), redirect_stdout(StringIO()):
             try:
@@ -144,7 +143,6 @@ class TrainingTests(unittest.TestCase):
         for window in ('0:3', '3:3', '3:1', '1:03', '1:4294967296'):
             with self.subTest(window=window):
                 self.assertNotEqual(self.invoke(window=window), 0)
-        self.assertNotEqual(self.invoke(enabled='0'), 0)
         self.assertNotEqual(self.invoke(output=self.root / 'trial-%p'), 0)
         self.assertNotEqual(self.invoke(command=[*self.command[:-1], '4']), 0)
         self.assertNotEqual(self.invoke(command=[*self.command, '--realtime-frames', '3']), 0)

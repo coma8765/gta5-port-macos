@@ -9,6 +9,8 @@ import tempfile
 live, fixture, generated = sys.argv[1:]
 fex = "--experimental-fexcore"
 control = "--unicorn"
+# Generated live builds retain Unicorn only for checkpoint diagnostics.
+reference = (control, "--checkpoint-observe-from", "1") if generated == "ON" else (control,)
 blocks = "--experimental-native-blocks"
 batch = "--experimental-arm64-batching"
 env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_FEX_", "PS5_EXPERIMENT_ARM_"))}
@@ -30,12 +32,14 @@ def run(root, *flags, backend="unicorn", reject=None, timing=False, **settings):
         assert p.returncode == 2 and f"reason={reject}" in lines, (flags, p.stdout, p.stderr[-2000:])
         assert "CPU_BACKEND " not in p.stderr and not p.stdout
         return
-    if flags == (control,) and '"reason":"backend_unqualified"' in p.stdout:
+    if flags == reference and '"reason":"backend_unqualified"' in p.stdout:
         print(p.stderr[-2000:], file=sys.stderr)
         sys.exit(77)
     assert p.returncode == 1, (flags, p.stdout, p.stderr[-2000:])
     assert f"CPU_BACKEND {backend}" in lines, (flags, p.stderr[-2000:])
     if backend == "fexcore":
+        warm = [line for line in lines if line.startswith("ARM_WARM ")]
+        assert len(warm) == int(generated == "ON"), warm
         stats, = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("FEX_STATS ")]
         assert stats["native_instructions"] > 0 and stats["fallback_instructions"] > 0, stats
     validation, = [json.loads(line) for line in lines if line.startswith('{"type":"runtime_validation"')]
@@ -68,30 +72,37 @@ with tempfile.TemporaryDirectory() as tmp:
         run(root, "--checkpoint-save", root / "unused", "--checkpoint-after-init", selector,
             reject="checkpoint_requires_unicorn")
         run(root, selector, "--checkpoint-observe-from", "1", reject="checkpoint_requires_unicorn")
-    run(root, "--experimental-fexcore-aot", reject="scoped_fex_aot_unsupported")
-    run(root, "--experimental-rosetta", reject="scoped_rosetta_unsupported")
-    for key, value in (("PS5_FEX_CONTINUOUS", "0"), ("PS5_FEX_PRIMARY", "0"),
-                       ("PS5_FEX_COVERAGE", "1"), ("PS5_EXPERIMENT_ARM_NATIVE", "invalid")):
-        run(root, fex, reject="scoped_fex_configuration", **{key: value})
+    if generated == "ON":
+        for selector in (control, batch, blocks, "--unset-experimental-arm64-batching",
+                         "--experimental-fexcore-aot", "--experimental-rosetta"):
+            run(root, selector, reject="arm_runtime_requires_native")
+        for key, value in (("PS5_FEX_CONTINUOUS", "0"), ("PS5_FEX_PRIMARY", "0"),
+                           ("PS5_FEX_PRIMARY_DEFAULTS", "0"), ("PS5_FEX_AUTO", "0"),
+                           ("PS5_FEX_BANKS", "0"), ("PS5_FEX_GPU_PAGES", "0"),
+                           ("PS5_FEX_COVERAGE", "1"), ("PS5_FEX_N0", "1"),
+                           ("PS5_FEX_TRAIN_EDGES", "1"), ("PS5_FEX_EXPERIMENT_INVERT", "1")):
+            for args in ((), (fex,)):
+                run(root, *args, reject=f"arm_runtime_configuration option={key} expected={1-int(value)}",
+                    **{key: value})
+    else:
+        run(root, "--experimental-fexcore-aot", reject="scoped_fex_aot_unsupported")
+        run(root, "--experimental-rosetta", reject="scoped_rosetta_unsupported")
+        for key, value in (("PS5_FEX_CONTINUOUS", "0"), ("PS5_FEX_PRIMARY", "0"),
+                           ("PS5_FEX_COVERAGE", "1")):
+            run(root, fex, reject="scoped_fex_configuration", **{key: value})
 
-    baseline = run(root, control)
+    baseline = run(root, *reference)
     assert baseline[0]["reason"] == "unresolved_call" and baseline[0]["service_count"] == 303
     assert baseline[1]["event"] == 304 and baseline[1]["current"]["args"][1] == 0x46
     assert run(root, backend="fexcore") == baseline
     assert run(root, fex, backend="fexcore") == baseline
-    assert run(root, PS5_FEX_AUTO="0") == baseline
-    assert run(root, PS5_EXPERIMENT_ARM_NATIVE="0", backend="fexcore") == baseline
-    if generated == "ON":
-        # The linked program belongs to a different guest. Keep checked execution.
-        assert run(root, fex, PS5_EXPERIMENT_ARM_NATIVE="1", backend="fexcore") == baseline
-    else:
-        run(root, fex, PS5_EXPERIMENT_ARM_NATIVE="1", reject="scoped_fex_configuration")
-        assert run(root, PS5_EXPERIMENT_ARM_NATIVE="1") == baseline
-    assert run(root, blocks) == baseline
-    assert run(root, batch) == baseline
+    if generated != "ON":
+        assert run(root, PS5_FEX_AUTO="0") == baseline
+        assert run(root, blocks) == baseline
+        assert run(root, batch) == baseline
 
-    for flag, backend in ((control, "unicorn"), (fex, "fexcore")):
-        if run(root, flag, backend=backend, timing=True) != baseline:
+    for flags, backend in ((reference, "unicorn"), ((fex,), "fexcore")):
+        if run(root, *flags, backend=backend, timing=True) != baseline:
             raise AssertionError("scoped timing changed terminal state or service history")
 
     # Cross the milestone and stop partway into the next interval.

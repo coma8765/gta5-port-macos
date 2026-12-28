@@ -12,9 +12,9 @@ compiled = subprocess.run([sys.argv[1], '--compiled'], env=clean)
 if compiled.returncode != 77:  # This build uses the single-program fixture
     compiled.check_returncode()
 
-for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,1,1,0)):
+for lazy, banks, timing in ((0,1,1), (1,1,1), (1,0,1), (1,1,0)):
     env = clean.copy()
-    env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_EXPERIMENT_ARM_NATIVE=str(arm),
+    env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1',
                PS5_FEX_LAZY_STATE=str(lazy), PS5_FEX_BANKS=str(banks), PS5_FEX_TIMING=str(timing))
     p = subprocess.run([sys.argv[1]], env=env, input=IMAGE, capture_output=True)
     if p.returncode:
@@ -24,11 +24,8 @@ for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,
     frames = [line.split() for line in p.stderr.splitlines() if line.startswith(b'ARM_NATIVE ')]
     totals = [json.loads(line[10:]) for line in p.stderr.splitlines() if line.startswith(b'FEX_STATS ')]
     assert len(totals) == 1 and totals[0]['fallback_instructions'] > 0
-    if arm:
-        assert len(frames) == 1 and list(map(int, frames[0][3:5])) == [2, 4]
-    else:
-        assert not frames
-    if arm and lazy and timing:
+    assert len(frames) == 1 and list(map(int, frames[0][3:5])) == [2, 4]
+    if lazy and timing:
         assert len(stats) == 1
         reads, writes, missing = map(int, stats[0])
         assert reads >= 8 and writes >= 2
@@ -44,7 +41,7 @@ for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,
     def clocks(tag):
         return [list(map(int, l.split()[1:])) for l in p.stderr.splitlines() if l.startswith(tag)]
     checked, due = clocks(b'ARM_DEADLINE '), clocks(b'ARM_DUE ')
-    if arm and timing:
+    if timing:
         assert len(checked) == len(due) == 2
         assert checked[0][:2] == due[0][:2] == [1, 0], (checked, due)
         assert checked[0][2] > 0 and due[0][2] > 0
@@ -52,18 +49,17 @@ for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,
         assert re.search(rb'^FEX_DEADLINE_500X interval=512000 polls=0 skipped=\d+$', p.stderr, re.M)
     else:
         assert not checked and not due
-    if arm:
-        p = subprocess.run([sys.argv[1], '--flags'], env=env, input=IMAGE, capture_output=True)
-        if p.returncode:
-            sys.stderr.buffer.write(p.stderr)
-            p.check_returncode()
-        rows = [list(map(int, l.split()[1:])) for l in p.stderr.splitlines() if l.startswith(b'ARM_NATIVE ')]
-        assert [r[0] for r in rows] == [1, 2, 3, 4, 5]
-        assert all(not r[6] for r in rows)
-        # Per seed the full-budget and overflow calls each retire
-        # ADD and RET. An interior stop and a short budget use FEX.
-        assert [r[3] for r in rows] == [16, 17, 23, 25, 28], rows
-        assert rows[2][3] == rows[1][3]+6 and rows[2][7] == rows[1][7]+3
-        # The jump chains through MOV and RET. Falling straight into
-        # the native CALL after SUB executes exactly one JIT instruction.
-        assert rows[3][7] == rows[2][7]+4 and rows[4][7] == rows[3][7]+1, rows
+    p = subprocess.run([sys.argv[1], '--flags'], env=env, input=IMAGE, capture_output=True)
+    if p.returncode:
+        sys.stderr.buffer.write(p.stderr)
+        p.check_returncode()
+    rows = [list(map(int, l.split()[1:])) for l in p.stderr.splitlines() if l.startswith(b'ARM_NATIVE ')]
+    assert [r[0] for r in rows] == [1, 2, 3, 4, 5]
+    assert all(not r[6] for r in rows)
+    # Per seed the full-budget and overflow calls each retire
+    # ADD and RET. An interior stop and a short budget use FEX.
+    assert [r[3] for r in rows] == [16, 17, 23, 25, 28], rows
+    assert rows[2][3] == rows[1][3]+6 and rows[2][7] == rows[1][7]+3
+    # The jump chains through MOV and RET. Falling straight into
+    # the native CALL after SUB executes exactly one JIT instruction.
+    assert rows[3][7] == rows[2][7]+4 and rows[4][7] == rows[3][7]+1, rows

@@ -37,6 +37,13 @@ void deadline_options() {
     parse({flag, "1", "--unicorn"}, 1);
     parse({"--experimental-fexcore", "--large-mappings", flag, "1800"}, 1800);
     constexpr auto menu = "--menu-probe-flips";
+    constexpr auto skip = "--skip-draw-flips";
+    parse({skip, "181", "--validate-runtime", "--extended-mappings"}, 360);
+    for (const auto* value : {"0", "1", "10001", "-1", "2x"}) parse({skip, value}, 0);
+    parse({skip, "2", skip, "2"}, 0);
+    parse({skip, "2", "--stop-after-first-submission"}, 0);
+    for (const auto* other : {menu, "--shader-library", "--checkpoint-load", "--capture-submission"})
+        parse({skip, "2", other, "1,2,3"}, 0);
     parse({menu, "1,2,3"}, 360);
     parse({flag, "5400", menu, "1,2,3"}, 5400);
     parse({menu, "1,2,3", flag, "1801"}, 1801);

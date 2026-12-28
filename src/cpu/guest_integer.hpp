@@ -3,6 +3,20 @@
 #include <cstdint>
 
 namespace ps5::cpu::integer {
+// The caller supplies a full writable RAM grant, including on mismatch.
+// A false return means refusal. Otherwise expected holds the old memory
+// value, whether the comparison succeeded or failed.
+inline bool locked_cmpxchg(uint64_t address, uint8_t* host, uint64_t& expected, uint64_t desired) {
+    if (!__atomic_always_lock_free(8, nullptr) || !host ||
+        ((address | reinterpret_cast<uintptr_t>(host)) & 7)) return false;
+    // LOCK is a full barrier even on mismatch, where CAS is only a load.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(host), &expected, desired,
+                                false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return true;
+}
+
 constexpr uint64_t mask(unsigned bits) { return UINT64_MAX >> (64 - bits); }
 constexpr uint64_t sext(uint64_t v, unsigned bits) {
     const auto sign = uint64_t{1} << (bits - 1);

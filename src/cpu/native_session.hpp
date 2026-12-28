@@ -2,6 +2,8 @@
 #include "ps5/cpu.hpp"
 
 namespace ps5::cpu {
+// Presence is independent of the requested backend and build capabilities.
+bool arm_program_present();
 // Single ARM path for complete generated programs. Session admission still
 // requires a bounded check of the immutable program and cancellation.
 bool arm_runtime_available();

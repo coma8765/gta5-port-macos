@@ -37,6 +37,21 @@ def fixed_pages(graphs, blocks, hits):
     return sorted(score, key=lambda page: (-score[page], page))[:8]
 
 
+def ordinary_pages(pages, graphs, blocks, hits):
+    """Keep every graph slot. Rank unused capacity by ordinary hot edges."""
+    graph_pcs = {node.pc for graph in graphs for node in graph.nodes}
+    incoming, outgoing, score = Counter(), Counter(), Counter()
+    for (u, v), weight in hits.items():
+        outgoing[u] += weight
+        incoming[v] += weight
+    for pc in (incoming.keys() | outgoing.keys()) - graph_pcs:
+        for i, *_ in blocks.get(pc, ()):
+            addr = fixed_read(i)
+            if addr is not None and (base := addr & ~4095) not in pages:
+                score[base] += max(incoming[pc], outgoing[pc])
+    return pages + sorted(score, key=lambda page: (-score[page], page))[:8-len(pages)]
+
+
 def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
          edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False):
     if data_offsets:

@@ -64,7 +64,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
     // successive producers and consumers, not just a flush or a release.
     auto sync = std::span(plan.effects);
     bool first = true;
-    auto boundary = [&](size_t offset) {
+    auto boundary = [&](size_t offset, bool same_buffer_run = false) {
         bool acquired = false;
         while (!sync.empty() && sync.front().offset < offset) {
             const auto& step = sync.front();
@@ -72,7 +72,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
                 acquired = true;
             sync = sync.subspan(1);
         }
-        if (!first && !acquired) throw gpu::Error{"missing_indexed_pass_acquire",offset};
+        if (!first && !acquired && !same_buffer_run) throw gpu::Error{"missing_indexed_pass_acquire",offset};
         first = false;
     };
 
@@ -83,14 +83,30 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
     };
     ScopedDccSamples samples;
     std::vector<Clear> clears;
+    bool previous_buffer = false;
     auto dispatch = [&](size_t offset) {
-        boundary(offset);
         const auto& launch = work.launches.at(work.next);
+        const auto kind = decode_scoped_extra(launch.state.code);
+        const bool buffer = !launch.copy && (kind == ScopedExtraKernel::buffer_x ||
+                                             kind == ScopedExtraKernel::buffer_xyzw);
+        // Only adjacent buffer stores in one planner-proven partial-flush
+        // group can share an acquire. Their scalar inputs are immutable and
+        // the journal independently rejects overlapping destinations.
+        boundary(offset,buffer && previous_buffer &&
+                 std::ranges::binary_search(plan.buffer_continuations,offset));
+        previous_buffer = false;
+        if (launch.copy || buffer) {
+            if (launch.copy && launch.copy->dispatch_offset != offset)
+                throw gpu::Error{"mismatched_indexed_copy",offset};
+            work.stage(engine,mappings,capture,journal,offset);
+            previous_buffer = buffer;
+            return; // Only a dense compute clear can grant replacement authority.
+        }
         const auto& user = launch.state.user;
         // Uniform full-tile BGRA8 stores have the same bytes in either layout.
         // stage_scoped_compute checks the program, all descriptor fields,
         // group dimensions and exact byte extent before issuing a token.
-        if (launch.copy || !decode_scoped_image_store(launch.state.code) ||
+        if (!decode_scoped_image_store(launch.state.code) ||
             (user[3] != 0xd0000f2e && user[3] != 0xd1b00f2e))
             throw gpu::Error{"unsupported_indexed_pass_grid",offset};
         const auto producer = journal.stage_dense_compute([&] {
@@ -103,6 +119,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
                           1+(user[1]>>30)+((user[2]&4095)<<2), 1+(user[2]>>14), producer});
     };
     stage_indexed_passes(plan,journal,clock_ticks,dispatch,passes,[&](const auto& pass, size_t ordinal) {
+        previous_buffer = false;
         boundary(pass.draw);
         const auto target = resolve_indexed_attachment(pass);
         const auto [address,size] = target.color;

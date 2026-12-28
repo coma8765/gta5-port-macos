@@ -23,7 +23,7 @@ constexpr uint64_t data = code + 16384, slot = data + 4096, sp = data + 8192, tl
 using Word = std::array<uint8_t, 8>;
 enum class Case {
     normal, missing, redirected, after_cancel, before_cancel, bad_slot, bad_stub, bad_text,
-    slot_fence, stack_fence, unrelated_fence, short_budget, exhausted, disabled, miss,
+    slot_fence, stack_fence, unrelated_fence, short_budget, exhausted, miss,
     finite_deadline, stop_at_ret, resume_disabled, checked_prefix, unprepared
 };
 
@@ -31,11 +31,10 @@ inline void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
 
-inline void configure(bool enabled) {
+inline void configure() {
     for (auto key : {"PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS", "PS5_FEX_LAZY_STATE", "PS5_FEX_BANKS",
-                     "PS5_EXPERIMENT_ARM_NATIVE", "PS5_EXPERIMENT_ARM_SERVICE_RESUME"})
+                     "PS5_EXPERIMENT_ARM_SERVICE_RESUME"})
         setenv(key, "1", 1);
-    setenv("PS5_EXPERIMENT_ARM_RUNTIME", enabled ? "1" : "0", 1);
     setenv("PS5_FEX_TIMING", "0", 1);
 }
 
@@ -101,9 +100,7 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
     const auto id = cpu.create({.rip=code-4096, .rsp=sp, .fs=tls, .rax=0x80000000,
         .rdi=data, .r11=19, .rsi=data+1024, .rdx=1, .rcx=rounds, .r8=start_pc, .r9=47, .rbp=sp+128});
     if (native && test != Case::unprepared) {
-        const auto* option = std::getenv("PS5_EXPERIMENT_ARM_RUNTIME");
-        const bool enabled = option && std::string_view(option) == "1";
-        check(prepare_arm_session(cpu, Clock::now() + std::chrono::seconds(5)) == enabled,
+        check(prepare_arm_session(cpu, Clock::now() + std::chrono::seconds(5)),
               "service admission");
     }
     check(cpu.run(id, 64, forever, start_pc).reason == Reason::stopped, "load service state");
@@ -220,7 +217,7 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
 
 inline void compare(Case test, uint32_t lane = 0x3fa00000) {
     std::fprintf(stderr, "compiled service case=%d lane=%08x\n", int(test), lane);
-    configure(test != Case::disabled);
+    configure();
 #ifdef PS5_ARM_DISPATCH_STATS
     if (test == Case::normal || test == Case::missing || test == Case::after_cancel)
         setenv("PS5_FEX_TIMING", "1", 1);
@@ -233,7 +230,7 @@ inline void compare(Case test, uint32_t lane = 0x3fa00000) {
 }
 
 inline void bench(bool compiled, bool miss) {
-    configure(compiled);
+    configure();
     run(*fexcore(), miss ? Case::miss : Case::normal, 0x3fa00000, 100000, compiled);
 }
 }
