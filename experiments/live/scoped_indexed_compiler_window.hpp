@@ -40,9 +40,13 @@ inline void project_direct(const IndexedPassBindings& pass, bool vertex,
             const A address=A(d[0]) | (A(d[1]&65535)<<32);
             const W stride=d[1]>>16;
             require(address && !(address%4) && d[2] &&
-                    ((stride==16 && d[3]==0x5204) ||
+                    ((stride==16 && (d[3]==0x5204 || d[3]==0x4dfac)) ||
                      (stride==4 && (d[3]==0x1d22c || d[3]==0x39fac))));
-            select(address,size_t(stride)*d[2],vertex ? Source::vertex_input : Source::mapping);
+            // Snapshotter captures float4 storage as an ordinary mapped
+            // range. A stream or split display matrix at the same address
+            // cannot authorize it, even when the byte count is identical.
+            const auto role = vertex && d[3]!=0x4dfac ? Source::vertex_input : Source::mapping;
+            select(address,size_t(stride)*d[2],role);
         } else if (image) {
             const auto view=gpu::indexed_bgra_layout(d);
             require(view.has_value());

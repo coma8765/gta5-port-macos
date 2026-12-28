@@ -483,3 +483,20 @@ For a generated cross-build check with those variables set, run
 scratch directory and pass both paths to
 `scoped_indexed_draw_test --compiled-window FRAME CONTEXT`. This exercises
 global ordinal 256 through the real compiler pipe and importer.
+
+For final acceptance, rebuild the scoped runner and `first_draw` from the
+same revision and rebuild `translate_stage` from `tools/anyps5/metal`.
+Configure the runner against that checkout so its CMake-selected Python
+and `indexed_pack.py` stay available. Verify the generated cross-build
+check above with the intended binaries first.
+
+`tools/session_matrix.py` removes inherited `PS5_*` settings. Pass the
+trusted absolute paths explicitly with `--indexed-first-draw`,
+`--indexed-spirv-val` and `--indexed-translate-stage`. A shader library
+or general shader exporter alone cannot enable this compiler.
+
+Start with fresh queue history. Graphics queue 1 must carry consecutive
+nonzero serials from the verified initial context or a successful graphics
+suspend. A loaded checkpoint alone cannot establish inherited CX. A
+diagnostic PS5S omitting register tables or shader resources cannot
+establish rejection or acceptance of the original live inventory.

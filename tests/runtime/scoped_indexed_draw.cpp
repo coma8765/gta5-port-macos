@@ -575,6 +575,10 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
             f.emit({0xc0017a00,0x20000243,0x400,0xc0002f00,1,0xc0042700,3,narrow,0,3,0});
             continue;
         }
+        // First draw of the next batch selects one mapped float4.
+        // The following draw restores the split-capable vertex input.
+        if (compiler && j==256) f.emit({0xc0047600,0x8c,matrix,16<<16,1,0x4dfac});
+        if (compiler && j==257) f.emit({0xc0047600,0x8c,matrix,16<<16,4,0x5204});
         if (j == gpu::max_submission_resources) f.emit({0xc0036400,0xa000,0,0x80000000,1});
         const Word type = j == gpu::max_submission_resources ? 0x400u : 0x401u;
         engine.write(lists+8*j,std::bit_cast<std::array<uint8_t,8>>(std::array{0x243u,type}));
@@ -708,7 +712,7 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
                 const auto it = std::ranges::find(frame.resources,address,&gpu::Resource::address);
                 return it == frame.resources.end() ? size_t{} : it->bytes.size();
             };
-            check(extent(matrix)==64 && !extent(texture) && !extent(cx) && !extent(lists));
+            check(extent(matrix)==(ordinal==256 ? 16 : 64) && !extent(texture) && !extent(cx) && !extent(lists));
             check(extent(vertex_header) == 224 && extent(pixel_header) == 224 &&
                   extent(vertex_code) == 16 && extent(pixel_code) == 16);
             check(extent(metadata) == 4 && extent(buffers+16) == 16);
@@ -749,7 +753,27 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
             reject_window("unverified_retained_descriptor",verify_sample);
             sampled.sh[reg]=before;
         }
+        auto direct = bindings.prefix.at(1).passes.front();
+        const auto vertex_layout = project(256,0).vertex_layout;
+        auto verify_buffer = [&] {
+            indexed_detail::project_direct(direct,true,vertex_layout,[&](auto address,auto bytes,auto role) {
+                check(address==matrix && bytes==16 && role==IndexedOperand::Source::mapping);
+            });
+        };
+        verify_buffer();
+        for (auto reg : {0x8c,0x8d,0x8e,0x8f}) {
+            const auto before=direct.sh.at(reg);
+            direct.sh[reg]=reg==0x8c ? matrix+1 : reg==0x8d ? 4u<<16 : reg==0x8f ? 0x4bfacu : 0;
+            reject_window("unverified_retained_descriptor",verify_buffer);
+            direct.sh[reg]=before;
+        }
         indexed_detail::CompilerRanges ranges(inventory,0);
+        reject_window("missing_indexed_compiler_operand",[&] {
+            ranges.select(matrix,16,IndexedOperand::Source::vertex_input);
+        });
+        reject_window("missing_indexed_compiler_operand",[&] {
+            ranges.select(matrix,32,IndexedOperand::Source::mapping);
+        });
         reject_window("missing_indexed_compiler_operand",[&] {
             ranges.select(matrix,64,IndexedOperand::Source::shader_header);
         });
