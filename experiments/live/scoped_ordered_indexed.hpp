@@ -40,6 +40,17 @@ struct IndexedPassRequest {
 // including padding. The journal owns the metadata and publication.
 using VerifiedIndexedDraw = std::function<std::vector<uint8_t>(const IndexedPassRequest&)>;
 
+// The live executor accepts only the Metal factory's provider. Tests can
+// still exercise the journal directly with a generated draw callback.
+class IndexedMetalProvider {
+    friend struct IndexedMetalFactory;
+    VerifiedIndexedDraw render;
+    explicit IndexedMetalProvider(VerifiedIndexedDraw draw) : render(std::move(draw)) {}
+public:
+    IndexedMetalProvider() = default;
+    const VerifiedIndexedDraw& draw() const { return render; }
+};
+
 inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
         const gpu::SubmissionCapture& capture, uint64_t descriptor, const ScopedIndexedPlan& plan,
         ScopedWriteSet& journal,

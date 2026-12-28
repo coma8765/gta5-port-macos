@@ -25,12 +25,14 @@ void check_indexed_abi(const CompiledModule& module, NSDictionary* abi) {
         const auto binding = word(r[@"binding"]);
         const auto b = std::ranges::find(module.bindings,binding,&CompiledBinding::binding);
         if (word(r[@"set"]) || !bindings.insert(binding).second || b == module.bindings.end() ||
-            !b->read_only || b->descriptor_set || b->count > 128 || word(r[@"count"]) != b->count)
+            b->descriptor_set || b->count > 128 || word(r[@"count"]) != b->count)
             fail("indexed_pair_binding_mismatch");
         const auto index = word(r[@"metal_index"]);
         const bool size = boolean(r[@"needs_byte_size"]);
         if (b->kind == Kind::storage_buffer && b->role == Role::guest_buffers &&
             [@"storage_buffer" isEqual:r[@"type"]]) {
+            // The exporter can leave read_only unset. Match the binder's
+            // per-element proof of no stores or atomics.
             if (b->buffer_written != std::vector<bool>(b->count,false) ||
                 b->buffer_atomic != b->buffer_written) fail("indexed_pair_storage_access");
             sizes |= size;
@@ -43,6 +45,8 @@ void check_indexed_abi(const CompiledModule& module, NSDictionary* abi) {
                    [@"sampler" isEqual:r[@"type"]]) {
             reserve(b->kind,index,b->count,16);
         } else fail("indexed_pair_binding_mismatch");
+        if (b->kind != Kind::storage_buffer && (!b->buffer_written.empty() || !b->buffer_atomic.empty()))
+            fail("indexed_pair_storage_access");
         const size_t stride = b->kind == Kind::sampled_image ? 8 : 4;
         if (b->guest_descriptor.size() != stride*b->count) fail("indexed_pair_descriptor_size");
         for (size_t i = 0; i < b->guest_descriptor.size(); i += stride) {

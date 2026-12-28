@@ -610,21 +610,47 @@ int main() try {
             r.bytes.resize(data.size()*4);
             std::memcpy(r.bytes.data(), data.data(), r.bytes.size());
         };
-        // Two synthetic relocated programs and six 16-bit indices.
-        for (uint32_t stage : {1u,2u}) {
+        // Independent draws use the same triangle but different PS programs.
+        constexpr uint32_t table=base+0x7000, attrs=table+0x100, positions=attrs+0x100, indices=positions+0x100;
+        for (uint32_t stage : {1u,2u,3u}) {
             const auto address = base + 0x6000 + stage*0x200;
             const auto code = address + 0x100;
-            add(address,{0x34333231,0x18,0,0,code,0,0,0,address+96,0,0,0,0,0,0,0,
-                112,16,0,0,0,0,stage<<16,2,stage==2 ? 0xc8u : 8u,code>>8,stage==2 ? 0xc9u : 9u,0});
+            const bool vertex = stage == 2;
+            std::vector<uint32_t> h(56);
+            h[0]=0x34333231; h[1]=0x18; h[2]=address+128; h[4]=code; h[8]=address+96;
+            h[16]=h.size()*4; h[17]=16; h[22]=(vertex?2:1)<<16; h[23]=2;
+            h[24]=vertex?0xc8:8; h[25]=code>>8; h[26]=h[24]+1; h[32]=address+184; h[43]=11;
+            std::fill_n(h.begin()+46,6,UINT32_MAX);
+            if (vertex) {
+                h[50]=0xffff0000; h[51]=2; h[12]=address+208; h[20]=1; h[52]=0x00020900;
+            } else if (stage==3) {
+                h[34]=address+208; h[38]=address+212; h[43]|=1<<16;
+                h[44]=1<<16; h[52]=4; h[53]=12;
+            }
+            add(address,h);
             add(code,{stage,0,0,0});
         }
-        add(0x800000,{0x10000,0x20002,1});
-        add(base+0x5400,{0xc8,(base+0x6500)>>8,0xc9,0,8,(base+0x6300)>>8,9,0});
-        constexpr uint32_t initial_cx = cx + 0x200;
+        add(indices,{0x10000,0x20002,1});
+        add(table,{positions,8<<16,3,0x4022c});
+        add(attrs,{0});
+        add(positions,{0xbf800000,0xbf800000,0x40400000,0xbf800000,0xbf800000,0x40400000});
+        for (const auto& r : input.resources)
+            if (r.address>=table && r.address<=indices) engine->write(r.address,r.bytes);
+        add(base+0x5400,{0xc8,(base+0x6500)>>8,0xc9,0,8,(base+0x6300)>>8,9,0,
+            0x8b,8,0x8c,table,0x8d,0,0x8e,attrs,0x8f,0,11,2});
+        add(base+0x5500,{8,(base+0x6700)>>8,9,0,11,32,13,0,14,0,15,0,
+            16,(image+tile)>>8,17,0xc3200000,18,(127u<<14)|31,19,0x91b00fac,
+            20,0,21,0x700000,22,0x6b0000,23,(image+2*tile)>>16,
+            24,0x92,25,0xfff000,26,0x06500000,27,0});
+        constexpr uint32_t initial_cx = base + 0x5800;
         add(initial_cx, {0x8e,15,0x8f,15,0x1c5,4,0x318,(image+tile)>>8,0x390,0,
             0x31b,0,0x31c,0x10008024,0x31d,0,0x31e,0x180028,0x31f,0,0x398,0,
-            0x321,0,0x3a0,0,0x325,(image+2*tile)>>8,0x3a8,0,0x3b0,(127u<<14)|127,0x3b8,0x4dc6c000});
-        add(cx, {0x318,image>>8,0x31c,0x8828,0x31e,0x48,0x325,0,0x3b8,0x4dc00000});
+            0x321,0,0x3a0,0,0x325,(image+2*tile)>>8,0x3a8,0,0x3b0,(127u<<14)|127,0x3b8,0x4dc6c000,
+            0x200,0,0x201,0,0x203,0x10,0x204,0x01080000,0x205,0x240,0x207,0,0x2f8,0,
+            0x2d5,0x02002000,0x292,2,0x1e0,0x20010001,0xb4,0,0xb5,0x3f800000,
+            0x10f,0x42800000,0x110,0x42800000,0x111,0xc2800000,0x112,0x42800000,0x113,0x3f800000,0x114,0,
+            0xc,0,0xd,0x800080,0x94,0,0x95,0x800080});
+        add(cx, {0x318,image>>8,0x31c,0x8828,0x31e,0x48,0x325,0,0x3b8,0x4dc00000,0x95,0x800040});
         add(sh, {0x20c, 0x120, 0x20d, 0, 0x213, 0xb98, 0x207, 8, 0x208, 8, 0x209, 1});
         add(constants, {0x3f800000, 0, 0, 0x3f800000});
         auto barrier = [&] {
@@ -635,11 +661,11 @@ int main() try {
             for (auto j : {14,20,28,31}) stream[start+j] = input.commands.address + 4*(start+1);
         };
         stream = {0xc0017a00,0x10000242,4, 0xc0017900,0x24a,0, 0xc0002f00,1,
-                  0xc0012600,0x800000,0, 0xc0001300,6, 0xc0017a00,0x20000243,0x400,
-                  0xc0036300,base+0x5400,0,0x80000000,4,
-                  0xc0017600,0xc,17, 0xc0039f00,initial_cx,0,0x80000000,17};
+                  0xc0012600,indices,0, 0xc0001300,6, 0xc0017a00,0x20000243,0x400,
+                  0xc0036300,base+0x5400,0,0x80000000,10,
+                  0xc0017600,0xc,17, 0xc0039f00,initial_cx,0,0x80000000,39};
         const auto first = stream.size();
-        stream.insert(stream.end(), {0xc0033500,3,0,3,0, 0xc0039f00,cx,0,0x80000000,5});
+        stream.insert(stream.end(), {0xc0033500,3,0,3,0, 0xc0039f00,cx,0,0x80000000,6});
         barrier();
         stream.insert(stream.end(), {0xc0036300,sh,0,0x80000000,6, 0xc00c7600,0x240,
             image>>8,0xc3800000,(127u<<14)|31,0xd0000f2e,0,0,0,0,constants,16<<16,1,0x4dfac});
@@ -647,7 +673,7 @@ int main() try {
         stream.insert(stream.end(), {0xc0031500,16,16,1,0x41, 0xc0004600,0x407,
                                      0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
         barrier();
-        stream.insert(stream.end(), {0xc0017600,0xc,23});
+        stream.insert(stream.end(), {0xc0036300,base+0x5500,0,0x80000000,18, 0xc0017600,0xc,23});
         const auto second = stream.size();
         stream.insert(stream.end(), {0xc0033500,3,3,3,0});
         barrier();
@@ -1404,6 +1430,7 @@ int main() try {
     return 1;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable" ||
+        std::string_view(e.what()) == "indexed_metal_unavailable" ||
         std::string_view(e.what()) == "feedback_uma_unavailable") return 77;
     throw;
 }
