@@ -5,6 +5,7 @@
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/scalar_views.hpp"
 #include "scoped_texel.hpp"
+#include "scoped_feedback_layout.hpp"
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -17,16 +18,6 @@
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
-// The copy replaces a complete allocation. Padded targets need a separate
-// version for the untouched bytes and cannot use this dense operation.
-inline void validate_feedback_image(gpu::TiledSurface surface, size_t bytes) {
-    if (surface.format != gpu::TiledPixelFormat::rg16_float || !surface.address ||
-        surface.address % 65536 || surface.size != bytes || bytes > (4u << 20) ||
-        surface != gpu::color_tiles(surface.address, surface.width, surface.height, surface.format) ||
-        bytes != size_t(surface.row_bytes()) * surface.height)
-        throw std::runtime_error("unsupported_feedback_inputs");
-}
-
 struct FeedbackBindings {
     gpu::TiledSurface base;
     struct Mask { uint64_t address; size_t bytes; };
@@ -42,8 +33,7 @@ inline FeedbackBindings validate_constant_descriptors(std::span<const uint32_t> 
         if (!ok) throw std::runtime_error("unsupported_constant_pixel_binding");
     };
     require(user30.size() == 30 && table12.size() == 12);
-    const auto base = gpu::tiled_image_geometry(user30.first<8>(), gpu::TiledFormatPolicy::compiled);
-    validate_feedback_image(base, base.size);
+    const auto base = feedback_surface(user30.first<8>());
     // Nearest sampling at pixel centers needs either the origin of a
     // single-texel view or the same R_X byte offset as the base image.
     auto mask = [&](std::span<const uint32_t,8> image) -> FeedbackBindings::Mask {

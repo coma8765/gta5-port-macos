@@ -371,19 +371,53 @@ void test_mask_draw(Mask kind) {
     check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() == kind.bytes);
     check(std::ranges::equal(d.fragment_uniform, f.bytes(mask_controls)));
     check(std::ranges::equal(d.coverage, f.bytes(coverage)));
-    if (kind.bytes == gpu::scoped_small_mip_bytes) {
+    auto producer = [](Word columns, Word high = 0) {
         OffscreenBindings pass{};
-        pass.sh = {{12, mip_texture >> 8}, {13, 0xc8200000}};
-        auto& resource = f.capture.resources.back();
+        pass.sh = {{12,mip_texture >> 8}, {13,0xc1d00000 | high}, {14,0x1fc000 | (32*columns-1)},
+                   {15,0x91b0022c}, {16,0}, {17,0x700000}, {18,0}, {19,0}};
+        return pass;
+    };
+    // Bind the physical producer range independently of the mip view.
+    // A two-tile producer can also cover the entire smallest chain.
+    for (Word columns : {1u,2u}) {
+        auto staged = before;
+        auto pass = producer(columns);
+        const auto prefix = columns * 65536;
+        auto& resource = staged.resources.back();
         check(resource.address == mip_texture);
-        resource.address += 65536;
-        resource.bytes.resize(65536);
+        if (prefix == kind.bytes) staged.resources.pop_back();
+        else {
+            resource.address += prefix;
+            resource.bytes.resize(kind.bytes-prefix);
+        }
+        const auto bound = scoped_indexed_draws(staged, handle, slot, target, width, height,
+                                                 nullptr, {}, &pass);
+        const auto texture = bound.back().texture;
+        check(pass.sampled.size() == kind.bytes && texture.data() == pass.sampled.data());
+        std::fill_n(pass.sampled.begin(), prefix, 0xab);
+        check(texture[prefix-1] == 0xab &&
+              std::ranges::equal(texture.subspan(prefix), d.texture.subspan(prefix)));
+    }
+    // A missing suffix cannot be inferred from the producer. Failure
+    // must leave no partially populated buffer that another draw can bind.
+    {
+        auto staged = before;
+        staged.resources.pop_back();
+        auto pass = producer(1);
+        try {
+            (void)scoped_indexed_draws(staged, handle, slot, target, width, height, nullptr, {}, &pass);
+            check(false);
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "missing_range" && pass.sampled.empty());
+        }
+    }
+    // A different high address byte selects a separate allocation even
+    // when the low address word is identical.
+    {
+        auto pass = producer(1,1);
         const auto bound = scoped_indexed_draws(f.capture, handle, slot, target, width, height,
                                                  nullptr, {}, &pass);
-        check(pass.sampled.size() == kind.bytes && bound.back().texture.data() == pass.sampled.data());
-        std::fill_n(pass.sampled.begin(), 65536, 0xab);
-        check(bound.back().texture[65535] == 0xab &&
-              std::ranges::equal(bound.back().texture.subspan(65536), resource.bytes));
+        check(pass.sampled.empty() && bound.back().texture.data() == d.texture.data());
     }
     // A valid descriptor for the other shape must not select this uniform.
     reject([&](Fixture& x) {

@@ -4,6 +4,7 @@
 #include "gpu/draw_packet.hpp"
 #include "gpu/video_slots.hpp"
 #include "scoped_graphics_user.hpp"
+#include "scoped_feedback_layout.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
 #include "scoped_sync.hpp"
@@ -154,7 +155,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
             }
             require(at && !plan.offscreen_draw);
             // A fresh SH table and 14 compute words precede the full barrier
-            // and single 128x128 copy. The executor proves resource ownership.
+            // and one 2D copy. The executor proves the exact grid and ownership.
             const auto q = p.subspan(n);
             require(q.size() >= 21 + 55 + 5);
             table(q, 0xc0036300);
@@ -173,7 +174,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
         }
         case 0xc0031500:
             require(at == plan.offscreen_dispatch && plan.offscreen_draw && !plan.handle &&
-                    p[1] == 16 && p[2] == 16 && p[3] == 1 && p[4] == 0x41);
+                    feedback_grid(p[1], p[2], p[3]) && p[4] == 0x41);
             break;
         case 0xc0107600: require(p[1] == 0x240); break;
         case 0xc00c7600: {

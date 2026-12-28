@@ -43,6 +43,13 @@ inline bool scoped_small_mip_descriptor(std::span<const uint32_t> image) {
            !image[4] && image[5] == 0x00700070 && !image[6] && !image[7];
 }
 
+inline std::size_t scoped_mip_allocation(std::span<const uint32_t> image) {
+    if (scoped_small_mip_descriptor(image)) return scoped_small_mip_bytes;
+    if (scoped_rect_mip_descriptor(image)) return scoped_rect_mip_bytes;
+    if (scoped_mip_descriptor(image)) return scoped_mip_bytes;
+    return 0;
+}
+
 inline std::vector<uint8_t> scoped_mip_level(std::span<const uint8_t> tiled, unsigned level) {
     const bool rectangular = tiled.size() == scoped_rect_mip_bytes;
     const bool small = tiled.size() == scoped_small_mip_bytes;

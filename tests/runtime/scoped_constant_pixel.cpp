@@ -78,6 +78,20 @@ void fragment_program() {
     rejects(error, run);
 }
 
+void feedback_ranges() {
+    const auto producer = gpu::color_tiles(0x40000,128,256,gpu::TiledPixelFormat::rg16_float);
+    if (feedback_prefix(producer,0x20000,0x20000) || feedback_prefix(producer,0x60000,0x20000) ||
+        feedback_prefix(producer,0x40000,0x30000) != producer.size ||
+        !feedback_grid(16,32,1) || !feedback_grid(32,16,1) ||
+        feedback_grid(0,16,1) || feedback_grid(16,0,1) || feedback_grid(16,16,2) ||
+        feedback_grid(2049,1,1) || feedback_grid(128,129,1))
+        throw std::logic_error("incorrect feedback range or launch bounds");
+    constexpr auto error = "partial_feedback_sample_range";
+    rejects(error, [&] { feedback_prefix(producer,0x30000,0x20000); });
+    rejects(error, [&] { feedback_prefix(producer,0x40000,0x10000); });
+    rejects(error, [&] { feedback_prefix(producer,0x50000,0x20000); });
+}
+
 void copy_binding() {
     constexpr uint64_t target = 0x100020000ull, base = 0x100030000ull;
     std::array<uint32_t,14> user{
@@ -295,6 +309,7 @@ void tiled_feedback() {
 
 int main() {
     fragment_program();
+    feedback_ranges();
     copy_binding();
     pixel_binding();
     registered_float_mode();
