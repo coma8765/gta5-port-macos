@@ -1,0 +1,56 @@
+name: macOS checks
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure Release without guest execution
+        run: |
+          xcodebuild -version
+          cmake --version
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF \
+            -DFIXTURE_LLVM="$ANDROID_HOME/ndk/23.1.7779620/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+      - name: Sample synthetic archive timings
+        run: |
+          cmake --build build --target archive_stream_bench --parallel 3
+          {
+            echo '### Archive streaming (diagnostic only, OS cache uncontrolled)'
+            echo '~~~'
+            for sample in 1 2 3 4 5; do
+              echo "Sample $sample"
+              ./build/archive_stream_bench
+            done
+            echo '~~~'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install fixture tools
+        run: |
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          sdkmanager "ndk;23.1.7779620"
+      - name: Build
+        run: cmake --build build --parallel 3
+      - name: Run standard checks
+        run: |
+          # CTest silently ignores unknown names in --tests-from-file.
+          ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > registered.txt
+          if grep -Fxv -f registered.txt .github/macos-standard.txt; then
+            echo 'Missing expected tests'
+            exit 1
+          fi
+          ctest --test-dir build --tests-from-file "$PWD/.github/macos-standard.txt" \
+            --no-tests=error --output-on-failure
