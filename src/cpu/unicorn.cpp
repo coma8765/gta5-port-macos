@@ -797,7 +797,8 @@ private:
         case 1:
             switch (opcode) {
             case 0x2c: return (op[prefix - 1] & 3) == 3; // VCVTTSD2SI
-            case 0x14: case 0x15: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS/HPS
+            case 0x14: case 0x15: return (op[prefix - 1] & 3) <= 1; // VUNPCKL/HPS, VUNPCKL/HPD
+            case 0x6c: case 0x6d: return (op[prefix - 1] & 3) == 1; // VPUNPCKL/HQDQ
             case 0x60: case 0x61: case 0x68: case 0x69: // VPUNPCKL/HBW, VPUNPCKL/HWD
             case 0x6a: case 0xf6: return (op[prefix - 1] & 3) == 1; // VPUNPCKHDQ / VPSADBW
             case 0x52: case 0x53: return (op[prefix - 1] & 3) == 0; // VRSQRTPS/VRCPPS
@@ -832,7 +833,7 @@ private:
                 if ((op[prefix - 1] & 7) == 3) return true; // VDIVSD
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
             case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x28: case 0x29:
-            case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
+            case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6e: case 0x6f: case 0x70:
             case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x7c: case 0x7d:
             case 0x7e: case 0x7f: case 0xc5: case 0xc6: case 0xd2: case 0xf2: case 0xd4: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
             case 0xeb: case 0xef: case 0xf4: case 0xfa: case 0xfc: case 0xfd: case 0xfe:

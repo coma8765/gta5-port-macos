@@ -434,7 +434,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_scalar = map == 2 && pp == 1 && !w &&
         (opcode == 0x18 || opcode == 0x58 || opcode == 0x78 || opcode == 0x79);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && opcode == 0x19));
-    const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
+    const bool unpack_q = map == 1 && pp == 1 &&
+        (opcode == 0x14 || opcode == 0x15 || opcode == 0x6c || opcode == 0x6d);
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
     const bool logic = map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x64 || opcode == 0x66);
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
@@ -675,7 +676,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 8;
     } else if (unpack_q || (map == 1 && !pp && opcode == 0x16 && direct && !wide)) {
         // VMOVLHPS has the same low-qword interleave on XMM registers.
-        kind = Kind::unpack_low_qword;
+        kind = Kind::unpack_qword;
     } else if (shuffle_pd) {
         kind = Kind::shuffle_pairs;
     } else if (insert_ps) {
@@ -884,7 +885,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if ((duplicate_float && wide) || mix_pd || merge_memory || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if ((duplicate_float && wide) || mix_pd || merge_memory || unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1443,12 +1444,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         value = std::bit_cast<Vector>(shuffled);
     } else if (kind == Kind::broadcast_qword) {
         for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) value[i] = rhs[i % 2];
-    } else if (kind == Kind::unpack_low_qword) {
+    } else if (kind == Kind::unpack_qword) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        // Both PD and QDQ select the same half in each independent 128-bit lane.
+        const unsigned offset = (opcode & 1) * 2;
         for (unsigned lane = 0; lane < length / 4; lane += 4) {
-            std::copy_n(left.begin() + lane, 2, value.begin() + lane);
-            std::copy_n(rhs.begin() + lane, 2, value.begin() + lane + 2);
+            std::copy_n(left.begin() + lane + offset, 2, value.begin() + lane);
+            std::copy_n(rhs.begin() + lane + offset, 2, value.begin() + lane + 2);
         }
     } else if (kind == Kind::shuffle_pairs) {
         // VSHUFPD selects even outputs from VEX.vvvv and odd outputs from

@@ -12,7 +12,7 @@ enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, 
                       permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes,
                       blend_immediate, broadcast_lane, broadcast_qword, duplicate_float, extract_lane128,
                       insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
-                      shuffle_pairs, unpack_low_qword, bit_or, greater_signed, shuffle_bytes,
+                      shuffle_pairs, unpack_qword, bit_or, greater_signed, shuffle_bytes,
                       minmax, multiply_low, horizontal_add, equal_words, extract_small, pack_unsigned_words, add_words, multiply_even,
                       equal_bytes, add_qwords, subtract_bytes, subtract_words, subtract_qwords, equal_qwords,
                       unpack_low_bytes, unpack_high_bytes, unpack_low_words, unpack_high_words };
