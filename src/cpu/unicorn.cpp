@@ -1,6 +1,7 @@
 #include "ps5/cpu.hpp"
 #include "native_session.hpp"
 #include "prt_detach.hpp"
+#include "uma_reads.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "arm_capture_refresh.hpp"
 #endif
@@ -81,6 +82,8 @@ class CheckedEngine;
 class CheckedMemory final : public GuestMemory {
     friend class CheckedEngine;
     Engine& engine;
+    bool emulating{};
+    void observe_operand(uint64_t address, uint64_t size);
     // Values 0 and 1 retain the existing one-byte checkpoint encoding.
     enum GpuAccess : uint8_t { gpu_none, gpu_match_cpu, gpu_read_only, gpu_only };
     struct Mapping {
@@ -469,7 +472,10 @@ public:
         CaptureRefresh::Leaf refresh(CaptureRefresh::read, bytes.size());
 #endif
         auto result = validate(address, bytes.size(), 4);
-        if (result == CopyResult::ok) engine.read(address, bytes);
+        if (result == CopyResult::ok) {
+            engine.read(address, bytes);
+            if (emulating) observe_operand(address, bytes.size());
+        }
         return result;
     }
 
@@ -590,6 +596,14 @@ private:
     bool batch_complement_copy{};
     std::unique_ptr<native_blocks::Cache> blocks;
     std::vector<GpuWriteRange> fenced;
+    std::unique_ptr<UmaReads> uma_reads;
+    // Only guest helpers that emulate an instruction use CheckedMemory
+    // for its operands. Ordinary Unicorn loads already have a memory hook.
+    struct Emulation {
+        CheckedMemory& memory;
+        explicit Emulation(CheckedMemory& m) : memory(m) { memory.emulating = true; }
+        ~Emulation() { memory.emulating = false; }
+    };
     std::function<void()> retire;
     std::exception_ptr gpu_failure;
     std::optional<GpuWriteRange> ticket;
@@ -954,6 +968,7 @@ private:
             op = self.checked.immutable_text(uc, pc);
             kind = correction(self, pc, size, op);
         }
+        Emulation guest(self.checked);
         switch (kind) {
         case Correction::none: return;
 #ifdef __ARM_FEATURE_AES
@@ -1030,6 +1045,7 @@ private:
                 if (!self.blocks->loop(uc,code,pc,self.remaining,self.checkpoint,self.service_stop))
                     self.halt(Reason::fault, "native_block_commit_failed");
             } else if (code[0] == 0xf3 && (code[1] == 0xa4 || code[1] == 0xaa)) {
+                Emulation guest(self.checked);
                 if (!self.blocks->string_op(uc,self.checked,code[1] == 0xa4,self.remaining))
                     self.halt(Reason::fault, "native_string_commit_failed");
             }
@@ -1174,6 +1190,9 @@ private:
                 }
             }
             self.synchronize(address, width);
+            // Retirement can publish the very bytes this access consumes.
+            if (self.uma_reads && width > 0)
+                self.uma_reads->access(address, width, kind == UC_MEM_WRITE);
         } catch (...) {
             self.halt(Reason::fault, "gpu_retirement_failed");
         }
@@ -1374,6 +1393,46 @@ public:
         Engine::map_gpu_only(address,size);
     }
 
+private:
+    void ensure_gpu_hook(std::span<const GpuWriteRange> ranges) {
+        // Hook ranges are inclusive and test the start of an operand. Include
+        // the preceding 63 bytes for a crossing 64-byte access.
+        uint64_t begin = ranges.front().address > 63 ? ranges.front().address - 63 : 0;
+        uint64_t end = ranges.back().address + ranges.back().size - 1;
+        if (!gpu_hook || begin < hook_begin || end > hook_end) {
+            if (gpu_hook) {
+                begin = std::min(begin, hook_begin);
+                end = std::max(end, hook_end);
+                check(uc_hook_del(engine.get(), gpu_hook));
+                gpu_hook = {};
+            }
+            check(uc_hook_add(engine.get(), &gpu_hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                              reinterpret_cast<void*>(gpu_access), this, begin, end));
+            hook_begin = begin;
+            hook_end = end;
+            check(uc_ctl_flush_tb(engine.get()));
+        }
+    }
+
+public:
+    void watch_outputs(uint32_t sequence, std::span<const GpuWriteRange> ranges, std::FILE* log) {
+        if (ranges.empty()) return;
+        if (!sequence || !log) throw std::invalid_argument("invalid_uma_observation");
+        for (const auto& range : ranges)
+            if (!gpu_writable(range.address, range.size))
+                throw std::invalid_argument("invalid_uma_output");
+        if (!uma_reads) uma_reads = std::make_unique<UmaReads>(log);
+        for (const auto& range : ranges) uma_reads->publish(sequence, range.address, range.size);
+        const auto live = uma_reads->ranges();
+        ensure_gpu_hook(live);
+#ifdef PS5_FEXCORE
+        // Writes can shrink the byte set between publications. Retaining
+        // conservative page watches until the next update avoids changing
+        // checked grants from a running instruction hook.
+        if (shared_memory) shared_memory->watch_gpu_reads(live);
+#endif
+    }
+
     bool defer_gpu_writes(std::span<const GpuWriteRange> ranges, std::function<void()> callback) override {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (retire || !callback || ranges.empty()) return false;
@@ -1406,23 +1465,7 @@ public:
             }
         }
         fenced.resize(used);
-        // Hook ranges are inclusive and test the start of an operand. Include
-        // the preceding 63 bytes for a crossing 64-byte access.
-        uint64_t begin = fenced.front().address > 63 ? fenced.front().address - 63 : 0;
-        uint64_t end = fenced.back().address + fenced.back().size - 1;
-        if (!gpu_hook || begin < hook_begin || end > hook_end) {
-            if (gpu_hook) {
-                begin = std::min(begin, hook_begin);
-                end = std::max(end, hook_end);
-                check(uc_hook_del(engine.get(), gpu_hook));
-                gpu_hook = {};
-            }
-            check(uc_hook_add(engine.get(), &gpu_hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
-                              reinterpret_cast<void*>(gpu_access), this, begin, end));
-            hook_begin = begin;
-            hook_end = end;
-            check(uc_ctl_flush_tb(engine.get()));
-        }
+        ensure_gpu_hook(fenced);
 #ifdef PS5_FEXCORE
         if (checked_gpu_pages) shared_memory->fence_gpu_pages(fenced);
 #endif
@@ -1562,7 +1605,7 @@ public:
         const auto region = checked.mappings.upper_bound(address);
         const auto end = address + size;
         if (region->second.start != address || region->first != end ||
-            !shared_memory->lookup(address, size, 6)) return false;
+            !shared_memory->host_lookup(address, size, 6)) return false;
 
         // A protection change may have merged multiple Unicorn mappings in
         // our checked view. Avoid any multi-region unmap or backend split.
@@ -1583,6 +1626,7 @@ public:
         if (executor) executor->invalidate_jump_pages();
         shared_memory->unmap_data(address, size, [&] { check(uc_mem_unmap(engine.get(), address, size)); });
         checked.mappings.erase(region);
+        if (uma_reads) uma_reads->access(address, size, true);
         checked.invalidate_text();
         publish_prt(replacement);
         return true;
@@ -1633,14 +1677,16 @@ private:
             (!retire || checked_gpu_pages) &&
             (checked.data_grant(address, address + bytes.size(), 2) ||
              checked.ordinary_data(address, bytes.size(), true))) {
-            if (auto* dst = shared_memory->lookup(address, bytes.size(), 6)) {
+            if (auto* dst = shared_memory->host_lookup(address, bytes.size(), 6)) {
                 std::memmove(dst, bytes.data(), bytes.size());
                 checked.span_stats.direct(bytes.size());
+                if (uma_reads) uma_reads->access(address, bytes.size(), true);
                 return;
             }
         }
 #endif
         checked.transfer<true>(engine.get(),address,bytes.data(),bytes.size());
+        if (uma_reads) uma_reads->access(address, bytes.size(), true);
     }
 
 public:
@@ -1655,7 +1701,7 @@ public:
         // an allocation crossing or a privileged read can still need Unicorn.
         constexpr uint64_t limit = uint64_t{1} << 47;
         if (use_hosts && address < limit && bytes.size() <= limit - address) {
-            if (const auto* src = shared_memory->lookup(address, bytes.size(), 4)) {
+            if (const auto* src = shared_memory->host_lookup(address, bytes.size(), 4)) {
                 std::memmove(bytes.data(), src, bytes.size());
                 return;
             }
@@ -1827,7 +1873,7 @@ public:
         if (tail_end && rsp >= (tail_end > saved.size() ? tail_end - saved.size() : 0) &&
             rsp <= (tail_end & ~uint64_t{4095}) + 4095)
             return "tail";
-        if (gpu_failure || pending_access(rsp, 8)) return "gpu";
+        if (gpu_failure || pending_access(rsp, 8) || (uma_reads && uma_reads->overlaps(rsp, 8))) return "gpu";
         if (!checked.ordinary_data(rsp, 8, false)) return "stack_mapping";
         // Unicorn's next TB may translate ahead of its first stop hook.
         if (!checked.immutable_exec_range(stop, 4096 + 15)) return "target_mapping";
@@ -2240,6 +2286,7 @@ public:
                 result = UC_ERR_OK;
                 break;
             }
+            Emulation guest(checked);
             auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next && !step.detail) step = clzero_step(pc);
@@ -2569,6 +2616,7 @@ public:
 #endif
         layout.erase(region);
         layout.merge(fragments);
+        if (uma_reads) uma_reads->access(address, size, true);
 #ifdef PS5_ARM_SERVICE_PROBE
         // Discard operands observed before this change to the guest map.
         ++service_mutations;
@@ -2637,7 +2685,7 @@ std::optional<bool> CheckedMemory::compare_snapshot(uint64_t address, std::span<
         validate(address, n, 4) != CopyResult::ok || probe_write(address, n) != CopyResult::ok ||
         !gpu_readable(address, n, true))
         return std::nullopt;
-    const auto* live = owner.shared_memory->lookup(address, n, 6);
+    const auto* live = owner.shared_memory->host_lookup(address, n, 6);
     if (!live) return std::nullopt;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     const auto zeros = zero_snapshot();
@@ -2668,6 +2716,12 @@ std::optional<size_t> CheckedMemory::scan_zero(uint64_t address, size_t limit) {
     return limit;
 }
 #endif
+
+void CheckedMemory::observe_operand(uint64_t address, uint64_t size) {
+    auto& owner = static_cast<CheckedEngine&>(engine);
+    if (owner.uma_reads && !owner.retirement_depth)
+        owner.uma_reads->access(address, size, false);
+}
 
 CopyResult CheckedMemory::write(uint64_t address, std::span<const uint8_t> bytes) {
     auto status = probe_write(address, bytes.size());
@@ -3094,6 +3148,11 @@ private:
     }
 };
 #endif
+}
+
+void watch_uma_outputs(Engine& engine, uint32_t sequence, std::span<const GpuWriteRange> ranges,
+                       std::FILE* log) {
+    dynamic_cast<CheckedEngine&>(engine).watch_outputs(sequence, ranges, log);
 }
 
 void release_guest_host(Engine& engine, unsigned thread) {

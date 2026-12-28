@@ -96,6 +96,9 @@ struct DrawInputRecording {
     std::optional<gpu::SubmissionCapture> enriched;
     std::optional<gpu::Error> backing_error;
     const char* reason{"unverified_dcb"};
+    // Diagnostic-only identities. No session pointer escapes to the worker.
+    struct Mapping { uint64_t base, size, generation; };
+    std::vector<Mapping> output_mappings;
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,
                uint64_t dcb_top, bool registered) noexcept;
 };

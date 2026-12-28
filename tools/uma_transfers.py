@@ -1,5 +1,6 @@
 """Reconcile PS5_UMA_TRACE transfers with a drained ARM_UPPER Metal run."""
 import argparse
+from bisect import bisect_left
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
@@ -15,12 +16,41 @@ def unsigned(*values):
     return tuple(map(int, values))
 
 
-def measure(lines, first=1822, last=1940):
+def cover(spans, lo, hi):
+    # Merge adjacent loads online so sequential reads of a large target
+    # need just one interval regardless of instruction width.
+    left = bisect_left(spans, (lo,))
+    if left and spans[left - 1][1] >= lo:
+        left -= 1
+    right = left
+    while right < len(spans) and spans[right][0] <= hi:
+        lo = min(lo, spans[right][0])
+        hi = max(hi, spans[right][1])
+        right += 1
+    spans[left:right] = [(lo, hi)]
+
+
+def allocation_rows(groups):
+    return [dict(kind=kind, generation=gen, allocation_base=base, offset=offset, size=size, **counts)
+            for (kind, gen, base, offset, size), counts in sorted(groups.items())]
+
+
+def measure(lines, first=1822, last=1940, *, allocations=False):
     require(1 <= first <= last, 'invalid window')
     capture, metal = defaultdict(Counter), defaultdict(Counter)
     commands, frames, plans, times, pubs = set(), [], {}, {}, {}
     resources = defaultdict(dict)
     queues = set()
+    outputs, mappings = {}, {}
+    watched = set()
+    traffic, coverage = defaultdict(Counter), defaultdict(list)
+    live = []
+    capture_groups, output_groups = defaultdict(Counter), defaultdict(Counter)
+
+    def mapping(gen, base, offset, size):
+        require(0 < size and base + offset + size <= 1 << 64 and gen < 1 << 64 and
+                (bool(gen) == bool(base)) and mappings.setdefault(gen, base) == base,
+                'invalid mapping identity')
 
     def observe():
         for line in lines:
@@ -34,12 +64,52 @@ def measure(lines, first=1822, last=1940):
                 seq, kind, gen, base, offset, size, same = fields
                 seq, gen, base, offset, size, same = unsigned(seq, gen, base, offset, size, same)
                 require(1 <= seq <= last and size and same <= 1 and (gen or not same), 'bad capture')
+                mapping(gen, base, offset, size)
                 if kind == 'commands':
                     require(seq not in commands, 'duplicate capture')
                     commands.add(seq)
                 if seq >= first:
-                    capture[kind].update(reads=1, host_bytes=size, unchanged_bytes=same * size,
-                                         unknown_mapping_bytes=0 if gen else size)
+                    counts = dict(reads=1, host_bytes=size, unchanged_bytes=same * size,
+                                  unknown_mapping_bytes=0 if gen else size)
+                    capture[kind].update(counts)
+                    if allocations:
+                        capture_groups[kind, gen, base, offset, size].update(counts)
+            elif tag == 'uma_output':
+                seq, address, gen, base, size = unsigned(*fields)
+                require(1 <= seq <= last and (seq, address) not in outputs and address >= base,
+                        'duplicate or invalid output')
+                mapping(gen, base, address - base, size)
+                # Verify claimed producers against subsequent GPU overwrites.
+                # CPU overwrites are handled by the watch at instruction time.
+                end = address + size
+                remaining = []
+                for lo, hi, producer in live:
+                    if lo >= end or hi <= address:
+                        remaining.append((lo, hi, producer))
+                        continue
+                    require(producer[0] < seq, 'overlapping or stale output')
+                    if lo < address:
+                        remaining.append((lo, address, producer))
+                    if hi > end:
+                        remaining.append((end, hi, producer))
+                live[:] = remaining
+                live.append((address, end, (seq, address)))
+                outputs[seq, address] = gen, base, size
+            elif tag == 'uma_watch':
+                seq, = unsigned(*fields)
+                require(1 <= seq <= last and seq not in watched, 'duplicate or invalid watch')
+                watched.add(seq)
+            elif tag == 'uma_guest_read':
+                seq, address, offset, size = unsigned(*fields)
+                key = seq, address
+                require(seq in watched and key in outputs and 0 < size and
+                        offset + size <= outputs[key][2], 'unwatched or out-of-range guest read')
+                require(any(producer == key and lo <= address + offset and address + offset + size <= hi
+                            for lo, hi, producer in live), 'overwritten guest read')
+                # Repeated loads count towards traffic. Only count a byte once
+                # per producer for coverage, including partial overlaps.
+                traffic[key].update(guest_read_events=1, guest_read_bytes=size)
+                cover(coverage[key], offset, offset + size)
             elif tag == 'UMA_PLAN':
                 seq, count, size, state = fields
                 seq, count, size = unsigned(seq, count, size)
@@ -79,6 +149,11 @@ def measure(lines, first=1822, last=1940):
     # Reuse the calibrated GPU exclusion and checked return boundary validation.
     clock = outer.measure(observe(), 1, last, rows=True, upper_only=True)
     require(len(commands) == len(times) == len(pubs) == last, 'incomplete transfer log')
+    require(not watched or len(watched) == last, 'incomplete watch')
+    if outputs or watched:
+        require(len(outputs) == sum(map(len, resources.values())) and all(
+            address in resources[seq] and resources[seq][address][1] == size
+            for (seq, address), (_, _, size) in outputs.items()), 'output identity mismatch')
     due = defaultdict(list)
     previous = 0
     for seq, f in enumerate(frames, 1):
@@ -98,9 +173,20 @@ def measure(lines, first=1822, last=1940):
                              observe_ns=observed-retired, join_ns=join, observed_ns=observed,
                              worker_tile_ns=end-begin, worker_fill_ns=fill))
         if ret >= first:
-            for kind, extent, host, blit, tile in resources[seq].values():
-                metal[kind].update(outputs=1, guest_bytes=extent, host_staging_bytes=host,
-                                   gpu_blit_bytes=blit, gpu_tile_bytes=tile)
+            for address, (kind, extent, host, blit, tile) in resources[seq].items():
+                counts = dict(outputs=1, guest_bytes=extent, host_staging_bytes=host,
+                              gpu_blit_bytes=blit, gpu_tile_bytes=tile)
+                key = seq, address
+                if watched:
+                    counts.update(guest_read_events=traffic[key]['guest_read_events'],
+                                  guest_read_bytes=traffic[key]['guest_read_bytes'],
+                                  guest_unique_read_bytes=sum(hi - lo for lo, hi in coverage[key]))
+                if outputs:
+                    gen, base, _ = outputs[key]
+                    counts['unknown_mapping_bytes'] = 0 if gen else extent
+                    if allocations:
+                        output_groups[kind, gen, base, address - base, extent].update(counts)
+                metal[kind].update(counts)
 
     rows = []
     for c in clock['rows']:
@@ -122,7 +208,10 @@ def measure(lines, first=1822, last=1940):
 
     payload = sum(v['host_bytes'] for v in capture.values()) + sum(
         v['guest_bytes'] + v['host_staging_bytes'] for v in metal.values())
+    detail = dict(capture_allocations=allocation_rows(capture_groups),
+                  output_allocations=allocation_rows(output_groups)) if allocations else {}
     return dict(first=first, last=last, diagnostic_only=True, capture=capture, metal=metal,
+                guest_watch=bool(watched), output_identities=bool(outputs), **detail,
                 tracked_host_payload_bytes=payload,
                 plans=Counter(plans.get(r['frame'], 'missing') for r in rows),
                 labels_bytes=sum(e['label_bytes'] for r in rows for e in r['events']),
@@ -136,9 +225,11 @@ if __name__ == '__main__':
     parser.add_argument('log', type=Path)
     parser.add_argument('--first', type=int, default=1822)
     parser.add_argument('--last', type=int, default=1940)
+    parser.add_argument('--allocations', action='store_true',
+                        help='group traffic by allocation generation, resource offset and size')
     args = parser.parse_args()
     try:
         with args.log.open() as stream:
-            print(json.dumps(measure(stream, args.first, args.last), indent=2))
+            print(json.dumps(measure(stream, args.first, args.last, allocations=args.allocations), indent=2))
     except (ValueError, OSError) as error:
         parser.error(str(error))

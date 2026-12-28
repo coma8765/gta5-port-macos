@@ -104,6 +104,11 @@ public:
         return std::nullopt;
     }
 
+    void visit_mappings(auto visit) const {
+        for (const auto& [_, a] : allocations)
+            if (a.address) visit(a.address, a.size, a.generation);
+    }
+
     // Diagnostic identity for an entire span. The session high-water mark
     // changes when unrelated allocations are mapped.
     std::pair<uint64_t, uint64_t> mapping_identity(uint64_t address, uint64_t size) const {

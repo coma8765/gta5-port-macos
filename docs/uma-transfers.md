@@ -36,6 +36,59 @@ publication. Worker time can overlap the owner and is reported separately.
   Capture reads do not establish whether guest code read an output before
   overwrite.
 
+## Guest reads before overwrite
+
+Use `PS5_UMA_TRACE=1 PS5_UMA_WATCH=1` for a separate diagnostic run.
+Analyze a drained trace with `python3 -IB tools/uma_transfers.py "$log" --allocations`.
+Leave both variables unset for a control. Transfer tracing alone records
+output identity without forcing guest loads through the read watch.
+
+After successful publication the owner associates the live output bytes with
+their producer sequence and original guest address. A load that triggers
+retirement is counted against the newly published bytes. CPU stores, host
+writes, unmaps and later GPU publications remove only the overwritten portion.
+The current direct-memory model has one guest mapping per allocation. Do not
+infer physical alias independence from these address intervals on other models.
+
+The watch invalidates cached grants and routes observed pages through checked
+execution. Ordinary operands use the Unicorn memory hook. Instruction helpers
+use checked memory. Host capture reads and instruction fetches are excluded.
+Use completed runs only, since the normal hook runs before the operand access.
+The watch changes execution routes, so its timings cannot size a speedup.
+
+* `guest_read_events` counts intersections with live producer spans. A load
+  across a partially overwritten range can emit more than one event.
+* `guest_read_bytes` counts traffic including repetitions.
+  `guest_unique_read_bytes` counts the union per published version.
+  The report groups reads by the return that published their producer.
+* `--allocations` groups capture and output rows by class, allocation generation,
+  base, offset and size. Generation zero preserves unknown attribution.
+  A missing watch omits read counts. A watched output with no observed reads
+  reports zero. Observation ends at the drain, so the last output may still
+  be consumed outside the measured interval.
+
+### Small local control for #1068
+
+Run `ctest --test-dir "$build" -R '^cpu[.]uma_reads$' -V` with a signed
+Release build. Each sample executes 64 four-byte loads and one branch in
+Unicorn. Five warmup samples precede 100 timed samples. The control installs
+no watch and emits no records. The diagnostic writes to a temporary stream.
+Times below are nanoseconds per sample from one local run.
+
+| Watch | Mean | p95 | Worst | Records including warmup |
+|---|---:|---:|---:|---:|
+| Off | 800 | 834 | 834 | 0 |
+| On | 20,347 | 23,958 | 48,208 | 6,720 |
+| On | 20,979 | 26,667 | 41,250 | 6,720 |
+| Off | 795 | 833 | 1,000 | 0 |
+
+The watch added about 19.87 µs per 64-load sample. In the separate deferred
+publication test, a four-byte load joined the producer, a one-byte store
+replaced offset one, and the next four-byte load consumed offsets zero, two
+and three. That yields seven bytes of traffic and four unique bytes. The
+host read and remapped page contributed no events. These synthetic checks
+do not measure game read frequency.
+
 ## Registration boundary
 
 The `live.shared_buffer` test is the only Metal registry consumer. It accepts
@@ -133,7 +186,7 @@ The first destination to evaluate after ownership is proven is the 3840×2160
 flip. Its tiled extent is 33,423,360 bytes including padding. All 120 outputs
 already used GPU tiling. The first input candidate is sampled linear storage,
 where all traced bytes matched the previous submission. Even unchanged data
-requires a lease or immutable snapshot. The trace has no coverage of guest
+requires a lease or immutable snapshot. The historical replay above predates the watch and has no coverage of guest
 instruction reads after publication. It cannot justify deferred materialization.
 No direct writeback, input sharing, texture residency or narrower waits are
 enabled by this experiment.

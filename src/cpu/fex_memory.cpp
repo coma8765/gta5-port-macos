@@ -81,7 +81,7 @@ uint8_t* FexMemory::Window::refill(FexMemory& memory, uint64_t address,
     auto* p = memory.fill(address, width, write ? 6 : 4, 1);
     if (!p) return nullptr;
     const auto& region = *memory.cache[address / page % memory.cache.size()];
-    const bool whole = region.uniform && !memory.has_gpu_fences();
+    const bool whole = region.uniform && !memory.has_gpu_fences() && memory.watched_reads.empty();
     if (whole) {
         start = region.start;
         size = std::min<uint64_t>(end - start, region.permissions.size() * page);
@@ -262,12 +262,30 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
     }
 }
 
-bool FexMemory::gpu_page(uint64_t address) const {
+bool FexMemory::covers_page(std::span<const GpuWriteRange> ranges, uint64_t address) {
     const auto base = address - address % page;
-    const auto it = std::partition_point(gpu_ranges.begin(), gpu_ranges.end(), [base](const auto& range) {
+    const auto it = std::partition_point(ranges.begin(), ranges.end(), [base](const auto& range) {
         return range.address + range.size <= base;
     });
-    return it != gpu_ranges.end() && it->address <= (base | (page - 1));
+    return it != ranges.end() && it->address <= (base | (page - 1));
+}
+
+bool FexMemory::gpu_page(uint64_t address) const {
+    return covers_page(gpu_ranges, address);
+}
+
+void FexMemory::watch_gpu_reads(std::span<const GpuWriteRange> sorted_union) {
+    if (sorted_union.empty() && watched_reads.empty()) return;
+    uint64_t end = 0;
+    for (const auto& r : sorted_union) {
+        if (!r.size || r.address < end || r.size > UINT64_MAX - r.address)
+            throw std::invalid_argument("invalid_gpu_read_watch");
+        end = r.address + r.size;
+    }
+    watched_reads.assign(sorted_union.begin(), sorted_union.end());
+    data_epoch = next_epoch();
+    for (auto& entry : tlb)
+        if (entry.tag && watched_page(entry.tag)) entry = {};
 }
 
 void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
@@ -283,6 +301,7 @@ void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
         if (entry.tag && gpu_page(entry.tag)) entry = {};
 }
 
+template<bool Host>
 uint8_t* FexMemory::fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
 #ifdef PS5_ARM_MEMORY_STATS
     if (native_stats) ++native_stats->fills;
@@ -303,13 +322,18 @@ uint8_t* FexMemory::fill(uint64_t address, uint64_t size, unsigned required, uns
     for (auto i = offset / page; i <= last; ++i) {
         // No alias or narrower access can republish a pending page. Only
         // Unicorn's ordinary byte-range hooks may service these operands.
-        if (!gpu_ranges.empty() && gpu_page(region->start + i * page)) return nullptr;
+        const auto at = region->start + i * page;
+        if ((!gpu_ranges.empty() && gpu_page(at)) || (!Host && watched_page(at))) return nullptr;
         const auto flags = region->permissions[i];
         if ((flags & required) != required || (flags & forbidden)) return nullptr;
     }
+    if constexpr (Host) return region->bytes + offset;
     const auto base = address - address % page;
     tlb[address / page % tlb.size()] = {
         base | region->permissions[offset / page], region->bytes + (base - region->start)};
     return region->bytes + offset;
 }
+
+template uint8_t* FexMemory::fill<false>(uint64_t, uint64_t, unsigned, unsigned) const;
+template uint8_t* FexMemory::fill<true>(uint64_t, uint64_t, unsigned, unsigned) const;
 }

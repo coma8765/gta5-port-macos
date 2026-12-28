@@ -23,6 +23,43 @@ void reject(auto op) {
     throw std::runtime_error("invalid unmap accepted");
 }
 
+void watched_pages() {
+    FexMemory memory;
+    auto* data = memory.map(base, 4 * page, 6);
+    const auto middle = base + page;
+    FexMemory::Window window;
+    check(window.access<true>(memory, base, 8) == data &&
+          memory.lookup(middle, 8, 4) == data + page, "warm watched grants");
+    const GpuWriteRange watch{middle + 3, 1};
+    memory.watch_gpu_reads({&watch, 1});
+    check(!memory.has_gpu_fences() && !memory.gpu_page(middle) &&
+          !memory.ordinary_read(middle, 1) && !memory.lookup(middle - 1, 2, 6) &&
+          !window.access<true>(memory, middle, 8), "cached watched grants");
+    check(memory.host_lookup(middle, 8, 6) == data + page &&
+          !memory.lookup(middle, 1, 4) && !memory.check_direct(middle, 1, false) &&
+          window.access<true>(memory, base, 8) == data &&
+          !window.access<false>(memory, middle, 1), "watched grant republished");
+    const GpuWriteRange pending{base, 1};
+    memory.fence_gpu_pages({&pending, 1});
+    check(!memory.host_lookup(base, 1, 4) && !memory.lookup(middle, 1, 4),
+          "watch replaced pending fence");
+    memory.release_gpu_pages();
+    check(memory.lookup(base, 1, 4) && !memory.lookup(middle, 1, 4), "watch lost on drain");
+    const GpuWriteRange crossing{base + 3 * page - 1, 2};
+    memory.watch_gpu_reads({&crossing, 1});
+    check(memory.lookup(middle, 1, 6) && !memory.lookup(base + 2 * page, 1, 4) &&
+          !memory.lookup(base + 3 * page, 1, 6), "watch replacement");
+    const GpuWriteRange bad{UINT64_MAX, 2};
+    reject([&] { memory.watch_gpu_reads({&bad, 1}); });
+    check(!memory.lookup(base + 2 * page, 1, 4), "invalid watch lost old set");
+    memory.unmap_data(base + 3 * page, page, [] {});
+    memory.map(base + 3 * page, page, 4);
+    check(!memory.lookup(base + 3 * page, 1, 4) &&
+          !memory.host_lookup(base + 3 * page, 1, 6), "watch or permission lost");
+    memory.watch_gpu_reads({});
+    check(memory.lookup(base + 3 * page, 1, 4), "watch removal");
+}
+
 void shared_registration() {
     FexMemory memory;
     constexpr auto length = 3 * page;
@@ -306,6 +343,7 @@ void guest(Engine& cpu) {
 }
 
 int main() try {
+    watched_pages();
     shared_registration();
     budget_and_residency();
     shared_views();
