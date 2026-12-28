@@ -67,6 +67,7 @@ class Snapshotter {
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
     std::set<Address> active_buffers;
+    std::set<Address> split_tables;
     std::map<Address, std::vector<uint8_t>> data;
     std::set<std::pair<Address, size_t>> absent;
     std::set<std::pair<Word, Address>> programs;
@@ -84,10 +85,18 @@ class Snapshotter {
     // Requests can be repeated, nested or partially overlapping. Never
     // merge adjacent allocations. Never authorize a read from an address
     // alone, including references embedded in descriptor or index tables.
-    std::span<const uint8_t> fetch(Address base, size_t n, bool registered = false) {
+    enum class Source { mapping, registered_shader, register_table };
+    std::span<const uint8_t> fetch(Address base, size_t n, Source source = Source::mapping) {
         constexpr Address end = 1ull << 48;
-        if (!n || absent.contains({base, n})) return {};
+        // Keep an ordinary operand's miss even if a later table covers it.
+        const bool table = source == Source::register_table;
+        if (!n || (!table && absent.contains({base, n}))) return {};
         if (!base || base >= end || n > end - base) {
+            missing(base, n);
+            return {};
+        }
+        // Even cached shader metadata cannot establish register-list access.
+        if (table && (!engine.gpu_readable(base, n) || !mappings.covers_virtual(base, n))) {
             missing(base, n);
             return {};
         }
@@ -97,8 +106,15 @@ class Snapshotter {
             if (base - prev->first < prev->second.size()) first = prev;
         }
         if (first != data.end() && first->first <= base &&
-            first->first + first->second.size() >= base + n)
+            first->first + first->second.size() >= base + n) {
+            // A nested WAIT or other ordinary operand still needs one owner.
+            if (source == Source::mapping && split_tables.contains(first->first) &&
+                !mappings.owns_virtual(base, n)) {
+                missing(base, n);
+                return {};
+            }
             return std::span(first->second).subspan(base - first->first, n);
+        }
 
         auto lo = base, hi = base + n;
         auto last = first;
@@ -126,9 +142,13 @@ class Snapshotter {
                 return {};
             }
         }
-        if (length > read_budget || data.size() >= 4096 ||
-            (registered && length != n) ||
-            (!registered && (!engine.gpu_readable(lo, length) || !mappings.owns_virtual(lo, length)))) {
+        const auto authorized = [&] {
+            if (source == Source::registered_shader) return length == n;
+            // Only the exact immutable list can span adjacent mappings.
+            if (table && length == n) return true;
+            return engine.gpu_readable(lo, length) && mappings.owns_virtual(lo, length);
+        };
+        if (length > read_budget || data.size() >= 4096 || !authorized()) {
             missing(base, n);
             return {};
         }
@@ -138,7 +158,9 @@ class Snapshotter {
             missing(base, n);
             return {};
         }
+        for (auto it = first; it != last; ++it) split_tables.erase(it->first);
         data.erase(first, last);
+        if (table && !mappings.owns_virtual(lo, length)) split_tables.insert(lo);
         auto it = data.emplace(lo, std::move(bytes)).first;
         return std::span(it->second).subspan(base-lo, n);
     }
@@ -167,13 +189,13 @@ class Snapshotter {
             found = true;
             // Shader metadata may have been registered from the guest heap
             // or the image. Never follow pointers from a changed header.
-            auto header = fetch(r.header, image.size(), true);
+            auto header = fetch(r.header, image.size(), Source::registered_shader);
             if (!std::ranges::equal(header, image)) {
                 missing(r.header, image.size());
                 return;
             }
             if (!engine.gpu_readable(r.code, n)) missing(r.code, n);
-            else if (fetch(r.code, n, true).size() == n && slot == 0xc8) verified_primitives.insert(entry);
+            else if (fetch(r.code, n, Source::registered_shader).size() == n && slot == 0xc8) verified_primitives.insert(entry);
         });
         if (!found) missing(entry, 4);
     }
@@ -690,7 +712,7 @@ class Snapshotter {
                     const auto base = pointer(p.subspan(1));
                     if (bytes > table_budget) throw gpu::Error{"capture_table_limit", 0, base, bytes};
                     table_budget -= bytes;
-                    table = fetch(base, bytes);
+                    table = fetch(base, bytes, Source::register_table);
                 }
                 for (auto& state : paths) packet(p, state, table);
             }
