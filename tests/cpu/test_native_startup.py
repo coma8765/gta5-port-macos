@@ -414,6 +414,34 @@ class Startup(unittest.TestCase):
         self.evidence(sites)
         self.cli(*args, error=True)
 
+    def test_page_bridge_direct_call_after_isolated_prefix(self):
+        raw = self.root / 'text'
+        args = [*self.extended, '--startup-text', 4093, raw, '--page-bridges']
+        # The isolated NOP prefix ends in a CALL across two text pages.
+        # The return and callee each have their own published RET.
+        raw.write_bytes(bytes.fromhex('9090e801000000c3c3'))
+        prefix = [(4093, 1, '90'), (4094, 2, '90')]
+        targets = [(4100, 1, 'c3'), (4101, 1, 'c3')]
+        self.evidence(prefix + targets)
+        header = self.cli(*args)
+        self.assertEqual(entries(header), {4093, 4100, 4101})
+        self.assertIn('bridge_4094[] = {144,232,1,0,0,0};', header)
+        self.assertIn('m.enter(0xffeULL, 6, 2)', header)
+        self.assertIn('8, 0x1004ULL)) return m.refuse(0xfffULL, budget - 1)', header)
+        self.assertIn('m.commit(0x1005ULL, budget - 2)', header)
+        self.assertIn('return b4101(m)', header)
+        # A missing, incomplete or overlapping publication invalidates the
+        # entire entry. A standalone gap cannot introduce a CALL either.
+        for sites in [prefix + targets[:1], prefix + targets[1:],
+                      prefix + [targets[0], (4101, 2, 'c3')],
+                      prefix + targets + [(4096, 0, '')],
+                      [(4093, 3, '9090')] + targets]:
+            self.evidence(sites)
+            self.cli(*args, error=True)
+        raw.write_bytes(bytes.fromhex('9090ffd0c3'))
+        self.evidence(prefix + [(4097, 1, 'c3')])
+        self.cli(*args, error=True)
+
     def test_static_call_bridge_rejections(self):
         raw = self.root / 'text'
         call = 'e8fb0f0000'

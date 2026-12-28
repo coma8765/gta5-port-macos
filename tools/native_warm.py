@@ -44,7 +44,7 @@ class StartupText:
             raise ValueError('startup text does not match inventory')
         return True
 
-    def _bridge(self, pc, blocks, lower):
+    def _bridge(self, pc, blocks, lower, *, allow_call=False):
         # The decoder gets at most one instruction from the image. Its
         # successor must already exist before any supplemental code is added.
         start = pc - self.base
@@ -59,7 +59,18 @@ class StartupText:
         index = bisect_left(self.publications, (end,))
         if index and self.publications[index - 1][1] > pc:
             return None
-        if not _straight(insn, lower):
+        if allow_call and insn.mnemonic == 'call':
+            # A direct CALL can finish an isolated prefix only when both
+            # targets have independent, complete compiled publications.
+            # Use the ordinary stack guard and live RET, never a guessed PC.
+            try:
+                _, edges, cond = lower(insn)
+            except Unsupported:
+                return None
+            if (cond is not None or len(edges) != 2 or edges[1] != end or
+                    edges[0] not in blocks or edges[0] not in self.complete_starts):
+                return None
+        elif not _straight(insn, lower):
             return None
         return dict(pc=pc, hex=insn.bytes.hex(), insns=1, retired=0)
 
@@ -84,7 +95,7 @@ class StartupText:
             left = 4096 - gap % 4096
             if left >= 15:
                 continue
-            final = self._bridge(gap, blocks, lower)
+            final = self._bridge(gap, blocks, lower, allow_call=gap != pc)
             if not final or len(final['hex']) <= 2 * left:
                 continue
             data = self.data[pc - self.base:gap - self.base]
