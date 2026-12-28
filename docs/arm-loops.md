@@ -41,7 +41,7 @@ service boundaries and mapping changes cannot inherit pointers.
 
 ## Verification
 
-Configure with `PS5_ARM_NATIVE_FIXTURE=ON`, build `native_loops_test`
+For reproduction use the isolated trial at `eb81bcd4`. Configure with `PS5_ARM_NATIVE_FIXTURE=ON`, build `native_loops_test`
 and `native_graph_test`, and run `ctest -R '^cpu.native_(loops|graph|graph_offsets|graph_plan)$'`.
 Repeat with `PS5_ARM_MEMORY_STATS=ON` in a separate build. Each
 `ARM_LOOP` record gives the frame, validations, denials, accesses and
