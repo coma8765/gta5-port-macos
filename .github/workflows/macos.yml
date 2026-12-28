@@ -14,6 +14,9 @@ jobs:
   checks:
     runs-on: macos-26
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
@@ -46,7 +49,8 @@ jobs:
       - name: Install fixture tools
         run: |
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
-          sdkmanager "ndk;23.1.7779620"
+          managers=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
+          "${managers[0]}" --sdk_root="$ANDROID_HOME" "ndk;23.1.7779620"
       - name: Build
         run: cmake --build build --parallel 3
       - name: Run standard checks
