@@ -1,4 +1,4 @@
-#include "shared_buffer_registry.hpp"
+#include "uma_transaction.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -7,11 +7,67 @@
 
 using ps5::cpu::FexMemory;
 using ps5::live::SharedBufferRegistry;
+using ps5::live::UmaTransaction;
 using Clock = std::chrono::steady_clock;
 
 namespace {
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+void transactions(id<MTLDevice> device, std::weak_ptr<const void>& lifetime) {
+    FexMemory memory;
+    constexpr uint64_t base = 0x200000;
+    const size_t page = getpagesize();
+    auto* data = memory.map(base, page, 6);
+    for (size_t i = 0; i < page; ++i) data[i] = uint8_t(i);
+    auto queue = [device newCommandQueue];
+    auto pin = [&](uint64_t address) {
+        const auto s = memory.shared_span(address, 256, true).value();
+        return ps5::cpu::GpuLease{s.owner, s.generation, address, s.host_length, s.guest_length,
+                                  s.offset, s.size, s.base};
+    };
+    std::shared_ptr<UmaTransaction> pending;
+    {
+        SharedBufferRegistry registry(device);
+        auto lease = pin(base + 16);
+        lifetime = lease.owner;
+        check(!UmaTransaction::prepare(registry, nil, lease), "missing backup queue accepted");
+        auto invalid = lease;
+        invalid.size = page;
+        check(!UmaTransaction::prepare(registry, queue, invalid), "overlong backup accepted");
+        pending = UmaTransaction::prepare(registry, queue, lease);
+        check(pending && pending->view.offset == 16, "failed to snapshot output");
+
+        // Simulate partial GPU progress followed by cancellation.
+        auto commands = [queue commandBuffer];
+        auto encoder = [commands blitCommandEncoder];
+        check(encoder != nil, "missing partial writer");
+        [encoder fillBuffer:pending->view.buffer range:NSMakeRange(16, 128) value:0xff];
+        [encoder endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        check(commands.status == MTLCommandBufferStatusCompleted && data[16] == 0xff, "partial write failed");
+
+        // A second outstanding snapshot must not overwrite the first.
+        auto other = UmaTransaction::prepare(registry, queue, pin(base + 512));
+        check(bool(other), "second snapshot failed");
+        data[512] = 42;
+        other->rollback();
+        check(data[512] == 0, "explicit rollback missed");
+        data[512] = 43;
+        other->rollback();
+        check(data[512] == 43, "duplicate rollback");
+        auto successful = UmaTransaction::prepare(registry, queue, pin(base + 512));
+        check(bool(successful), "snapshot reuse failed");
+        data[512] = 44;
+        successful->commit();
+        successful->commit();
+        successful->rollback();
+    }
+    pending.reset(); // RAII rollback after the registry has been destroyed
+    for (size_t i = 0; i < page; ++i)
+        check(data[i] == (i == 512 ? 44 : uint8_t(i)), "rollback damaged bytes or lost committed output");
 }
 
 void probe(id<MTLDevice> device, std::weak_ptr<const void>& lifetime) {
@@ -86,13 +142,14 @@ void probe(id<MTLDevice> device, std::weak_ptr<const void>& lifetime) {
 }
 
 int main() try {
-    std::weak_ptr<const void> lifetime;
+    std::weak_ptr<const void> lifetime, transaction_lifetime;
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory) return 77;
         probe(device, lifetime);
+        transactions(device, transaction_lifetime);
     }
-    check(lifetime.expired(), "leaked shared backing");
+    check(lifetime.expired() && transaction_lifetime.expired(), "leaked shared backing");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

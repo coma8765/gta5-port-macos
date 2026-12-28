@@ -1,4 +1,5 @@
 #include "fex_memory.hpp"
+#include "gpu_lease.hpp"
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -126,23 +127,41 @@ FexMemory::Region::Region(const Region& source, uint64_t address, uint64_t end)
       permissions(source.permissions.subspan((address - source.start) / page, (end - address) / page)),
       bytes(source.bytes + (address - source.start)), uniform(source.uniform) {}
 
-std::optional<FexMemory::SharedSpan> FexMemory::shared_span(
+const FexMemory::Region* FexMemory::shareable_region(
         uint64_t address, uint64_t size, bool write) const {
     constexpr uint64_t limit = 1ull << 47;
-    if (!size || address >= limit || size > limit - address || has_gpu_fences()) return std::nullopt;
+    if (!size || address >= limit || size > limit - address) return nullptr;
     const auto it = regions.upper_bound(address);
-    if (it == regions.end() || size > it->first - address) return std::nullopt;
+    if (it == regions.end() || size > it->first - address) return nullptr;
     const auto& r = it->second;
     // Registration wraps the entire allocation. Reject holes and mixed
     // permissions even if the requested slice itself would be accessible.
     const auto length = it->first - r.start;
     if (address < r.start || length != r.owner->flags.size() * page || !r.uniform)
-        return std::nullopt;
+        return nullptr;
     const unsigned elf = r.permissions.front();
-    if (elf != 6 && (write || elf != 4)) return std::nullopt;
-    r.owner->registered = true;
-    return SharedSpan{r.owner, data_epoch, r.bytes, r.owner->host_length, length,
-                      address - r.start, size, elf};
+    if (elf != 6 && (write || elf != 4)) return nullptr;
+    return &r;
+}
+
+std::optional<FexMemory::SharedSpan> FexMemory::shared_span(
+        uint64_t address, uint64_t size, bool write) const {
+    if (has_gpu_fences()) return std::nullopt;
+    const auto* r = shareable_region(address, size, write);
+    if (!r) return std::nullopt;
+    auto& allocation = *r->owner;
+    if (!allocation.generation) allocation.generation = next_epoch();
+    return SharedSpan{r->owner, allocation.generation, r->bytes, allocation.host_length,
+                      allocation.flags.size() * page, address - r->start, size, r->permissions.front()};
+}
+
+bool FexMemory::current_span(const GpuLease& lease, bool write) const {
+    const auto* r = shareable_region(lease.address, lease.size, write);
+    if (!r || !lease.generation || r->owner->generation != lease.generation) return false;
+    return lease.owner == r->owner && !lease.owner.owner_before(r->owner) &&
+           !r->owner.owner_before(lease.owner) && lease.base == r->bytes &&
+           lease.offset == lease.address - r->start && lease.host_length == r->owner->host_length &&
+           lease.guest_length == r->owner->flags.size() * page && lease.host_length == lease.guest_length;
 }
 
 uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
@@ -212,7 +231,7 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
     for (auto it = first; it != last; ++it) {
         auto& r = it->second;
         // Registered storage may remain pinned after the last guest detach.
-        if (r.owner.use_count() == 1 || r.owner->registered) continue;
+        if (r.owner.use_count() == 1 || r.owner->generation) continue;
         // Keep the virtual reservation for surviving slices. Discard only
         // whole host pages inside the hole. This is a residency hint, never
         // a substitute for a new zero-filled mapping on guest address reuse.
@@ -252,6 +271,7 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
             const auto lo = region.permissions.begin() + (pos - region.start) / page;
             const auto hi = region.permissions.begin() + (next - region.start) / page;
             if (commit) {
+                if (region.owner->generation) region.owner->generation = data_epoch;
                 region.uniform = (lo == region.permissions.begin() && hi == region.permissions.end()) ||
                                  (region.uniform && region.permissions.front() == elf);
                 std::fill(lo, hi, static_cast<uint8_t>(elf));

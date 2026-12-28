@@ -10,6 +10,7 @@
 #endif
 
 namespace ps5::cpu {
+struct GpuLease;
 #ifdef PS5_ARM_WINDOW_REPLAY
 namespace arm_native { class WindowReplay; }
 #endif
@@ -61,7 +62,9 @@ private:
     // Slices of it can share a 16 KiB host page even after a 4 KiB unmap.
     struct Allocation {
         const uint64_t host_length;
-        bool registered{};
+        // Zero until first registration. A protection change revokes all
+        // leases, while transient page fences only revoke CPU grants.
+        uint64_t generation{};
         std::vector<uint8_t> flags;
         uint8_t* base;
         Allocation(uint64_t size, unsigned elf);
@@ -183,6 +186,7 @@ public:
     FexMemory(const FexMemory&) = delete;
     FexMemory& operator=(const FexMemory&) = delete;
 private:
+    const Region* shareable_region(uint64_t address, uint64_t size, bool write) const;
     uint8_t* map_region(uint64_t address, uint64_t size, unsigned flags);
 public:
     // Paused owner only. Retention protects the reservation, not permission
@@ -195,6 +199,8 @@ public:
         unsigned permissions;
     };
     [[nodiscard]] std::optional<SharedSpan> shared_span(uint64_t address, uint64_t size, bool write) const;
+    // Compare metadata without granting a new pointer into a fenced region.
+    [[nodiscard]] bool current_span(const GpuLease&, bool write) const;
     uint8_t* map(uint64_t address, uint64_t size, unsigned elf);
     uint8_t* map_gpu_only(uint64_t address, uint64_t size) {
         return map_region(address, size, gpu_only);

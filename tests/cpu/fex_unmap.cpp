@@ -1,4 +1,5 @@
 #include "../../src/cpu/fex_memory.hpp"
+#include "../../src/cpu/gpu_lease.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -21,6 +22,48 @@ void reject(auto op) {
     try { op(); }
     catch (const std::invalid_argument&) { return; }
     throw std::runtime_error("invalid unmap accepted");
+}
+
+void gpu_leases() {
+    auto cpu = fexcore();
+    cpu->map(base, gpu, 6);
+    constexpr auto at = base + page - 1;
+    check(!pin_gpu(*cpu, at, 2, true), "CPU-only lease");
+    cpu->protect_data(base, gpu, 6);
+    auto lease = pin_gpu(*cpu, at, 2, true).value();
+    check(lease.data() == lease.base + page - 1 && lease.size == 2 &&
+          !pin_gpu(*cpu, base + gpu - 1, 2, false), "lease bounds");
+    auto alias = lease;
+    ++alias.offset;
+    check(!current_gpu(*cpu, alias, true), "lease offset mismatch");
+    unsigned joins = 0;
+    check(cpu->defer_gpu_writes(std::array{GpuWriteRange{at, 2}}, [&] {
+        ++joins;
+        check(current_gpu(*cpu, lease, true), "lease lost at retirement");
+        lease.data()[1] = 17;
+        commit_gpu(*cpu, lease);
+    }), "lease fence rejected");
+    check(current_gpu(*cpu, lease, true) && !pin_gpu(*cpu, at, 2, true), "pending lease");
+    reject([&] { commit_gpu(*cpu, lease); });
+    check(!joins, "premature publication");
+    Word bytes{};
+    cpu->read(at + 1, bytes);
+    cpu->finish_gpu_writes();
+    check(joins == 1 && bytes[0] == 17 && current_gpu(*cpu, lease, true), "lease visibility");
+
+    cpu->protect_gpu_readonly(base, gpu);
+    check(!pin_gpu(*cpu, at, 2, true) && pin_gpu(*cpu, at, 2, false) &&
+          !current_gpu(*cpu, lease, false), "lease permissions");
+    cpu->protect_data(base, gpu, 6);
+    check(!current_gpu(*cpu, lease, true), "revoked lease revived");
+    auto prior = pin_gpu(*cpu, at, 2, true).value();
+    cpu->unmap_data(base, gpu);
+    cpu->map(base, gpu, 6);
+    cpu->protect_data(base, gpu, 6);
+    auto fresh = pin_gpu(*cpu, at, 2, true).value();
+    check(prior.owner != fresh.owner && !current_gpu(*cpu, prior, true) &&
+          fresh.data()[1] == 0, "lease followed guest address reuse");
+    reject([&] { commit_gpu(*cpu, prior); });
 }
 
 void watched_pages() {
@@ -343,6 +386,7 @@ void guest(Engine& cpu) {
 }
 
 int main() try {
+    gpu_leases();
     watched_pages();
     shared_registration();
     budget_and_residency();
