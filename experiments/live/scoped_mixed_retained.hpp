@@ -3,6 +3,8 @@
 #include "scoped_indexed_live.hpp"
 #include "scoped_indexed_metal.hpp"
 
+#include "scoped_indexed_context_wire.hpp"
+#include <CommonCrypto/CommonDigest.h>
 #include <deque>
 #include <tuple>
 
@@ -25,6 +27,46 @@ inline bool same_pass(const IndexedPassBindings& a, const IndexedPassBindings& b
     };
     return a.draw == b.draw && key(a.index) == key(b.index) &&
            a.cx == b.cx && a.sh == b.sh && a.uc == b.uc;
+}
+
+// The PS5S digest covers the original command segment and selected
+// operands. Bind overflow bytes and access roles once per retained run.
+inline gpu::IndexedManifestHash inventory_digest(const IndexedLiveInventory& inventory) {
+    std::vector<uint8_t> data;
+    auto append=[&](uint64_t n) {
+        for (int i=0;i<8;++i) data.push_back(uint8_t(n>>(8*i)));
+    };
+    auto digest=[](std::span<const uint8_t> bytes) {
+        gpu::IndexedManifestHash hash;
+        CC_SHA256(bytes.data(),static_cast<CC_LONG>(bytes.size()),hash.data());
+        return hash;
+    };
+    append(inventory.memory().size());
+    for (const auto& r : inventory.memory()) {
+        append(r.address);
+        append(r.data.size());
+        const auto hash=digest(r.data);
+        data.insert(data.end(),hash.begin(),hash.end());
+    }
+    append(inventory.operands().size());
+    for (auto [a,n,source] : inventory.operands()) {
+        append(a);
+        append(n);
+        append(static_cast<uint64_t>(source));
+    }
+    return digest(data);
+}
+
+inline auto compiler(const MixedIndexedRun& run, const IndexedCompilerTools& tools) {
+    return [hash=inventory_digest(run.inventory),stop=run.stop,tools](
+            const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) {
+        active(stop);
+        const auto context=indexed_context_wire(w.ordinal,w.pass,hash);
+        if (request.ordinal!=w.ordinal || request.offset!=w.pass.draw ||
+            !same_pass(w.pass,decode_indexed_context(w.capture,w.ordinal,context)))
+            throw std::runtime_error("indexed_window_selection_mismatch");
+        return IndexedCompilerJob::compile_window(tools,w.capture,request,context,stop);
+    };
 }
 
 // Check every batch before allocating Metal objects. A compiler window is
@@ -62,7 +104,7 @@ inline std::vector<IndexedPassRaster> preflight(const MixedIndexedBindings& bind
                 !index.instances || !index.count || index.count > remaining/index.instances)
                 throw gpu::Error{"invalid_retained_draw",pass.draw};
             remaining -= size_t(index.count)*index.instances;
-            if (!same_target(resolve_indexed_attachment(pass),target))
+            if (!same_target(resolve_indexed_attachment(pass,true),target))
                 throw gpu::Error{"indexed_attachment_change",pass.draw};
             raster.push_back(indexed_pass_raster(pass,target,inherited));
         }
@@ -80,10 +122,17 @@ inline gpu::IndexedPairRequest request(const IndexedCompilerWindow& window, size
         capture.submit_pc != root.submit_pc || capture.commands != root.commands ||
         capture.vertex != root.vertex || capture.fragment != root.fragment)
         throw gpu::Error{"mismatched_retained_window",pass.draw};
-    // The compiler projection has no read authority for direct resources.
-    for (const auto* stage : {&window.pending_vertex,&window.pending_fragment})
-        if (stage->direct_buffers.any() || stage->direct_images.any() || stage->direct_samplers.any())
-            throw gpu::Error{"unverified_retained_descriptor",pass.draw};
+    auto verify = [&](bool vertex,const auto& layout) {
+        indexed_detail::project_direct(pass,vertex,layout,[&](auto a,auto n,auto role) {
+            if (!inventory.operands().contains({a,n,role}) ||
+                std::ranges::none_of(capture.resources,[&](const auto& r) {
+                    return r.address==a && r.bytes.size()==n;
+                }))
+                throw gpu::Error{"unverified_retained_descriptor",pass.draw,a,n,"resource"};
+        });
+    };
+    verify(true,window.vertex_layout);
+    verify(false,window.fragment_layout);
     gpu::validate_submission(capture,gpu::Layout::disjoint);
     for (const auto& [address,bytes] : capture.resources) {
         const auto expected = gpu::resource_range(address,bytes.size(),inventory.memory());
@@ -111,11 +160,9 @@ inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
         throw std::runtime_error("invalid_retained_inputs");
     const auto raster = preflight(run.bindings,run.offsets,run.inherited,target,run.stop);
 
-    // Requests, resource spans and compiled draws are borrowed by the
-    // synchronous binder. Stable owners survive through final readback.
-    std::deque<gpu::SubmissionCapture> captures;
+    // Modules and immutable inventory outlive all synchronous encodes.
+    // Never retain a second copy of shared streams or images per draw.
     std::deque<gpu::CompiledDraw> modules;
-    std::deque<IndexedPassRequest> requests;
     std::vector<gpu::RetainedIndexedDraw> draws;
     draws.reserve(raster.size());
     // Function reuse is local to this queue and device, after per-draw
@@ -154,8 +201,11 @@ inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
             const auto& state = raster[ordinal];
             auto window = run.project(batch.first_ordinal,local);
             const auto identity = request(window,ordinal,pass,state,run.inventory);
-            charge(window.capture.commands.words.size()*4);
-            for (const auto& r : window.capture.resources) charge(r.bytes.size());
+            charge(window.capture.resources.size()*sizeof(gpu::Snapshot));
+            std::vector<gpu::Snapshot> selected;
+            selected.reserve(window.capture.resources.size());
+            for (const auto& r : window.capture.resources)
+                selected.push_back({r.address,gpu::resource_range(r.address,r.bytes.size(),run.inventory.memory())});
             active(run.stop);
             auto pair = authenticate(std::as_const(window),identity);
             active(run.stop);
@@ -165,18 +215,27 @@ inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
                 throw gpu::Error{"mismatched_retained_pair",pass.draw};
             charge_module(d.vertex);
             charge_module(d.fragment);
-            const auto& capture = captures.emplace_back(std::move(window.capture));
             const auto& draw = modules.emplace_back(std::move(pair.draw));
-            const auto& r = requests.emplace_back(IndexedPassRequest{capture,pass,ordinal,target,initial,
-                                                                     {run.journal,target},{}});
+            const IndexedPassRequest r{window.capture,pass,ordinal,target,initial,{run.journal,target},{}};
             auto inputs = indexed_binding_inputs(r,draw);
-            // Compiler windows currently certify only vertex fetches.
-            // An aliased stream cannot authorize a direct descriptor.
-            for (const auto* stage : {&inputs.vertex,&inputs.fragment}) {
-                const auto& layout = stage->layout;
-                if (layout.direct_buffers.any() || layout.direct_images.any() || layout.direct_samplers.any())
-                    throw gpu::Error{"unverified_retained_descriptor",pass.draw};
-            }
+            // Drop both callbacks borrowing this transient request. Only
+            // projected spans, verified against inventory above, are readable.
+            inputs.dcc_sample = {};
+            inputs.read = [stop=run.stop,memory=r.memory,at=pass.draw,selected=std::move(selected)](
+                    gpu::Address address,std::span<uint8_t> data) {
+                active(stop);
+                const auto expected = gpu::resource_range(address,data.size(),selected);
+                memory.read_ordered_image(address,data);
+                if (!std::ranges::equal(expected,data))
+                    throw gpu::Error{"changed_indexed_binding",at,address,data.size(),"resource"};
+            };
+            auto matches=[](const auto& a,const auto& b) {
+                return a.direct_buffers==b.direct_buffers && a.direct_images==b.direct_images &&
+                       a.direct_samplers==b.direct_samplers;
+            };
+            if (!matches(inputs.vertex.layout,window.vertex_layout) ||
+                !matches(inputs.fragment.layout,window.fragment_layout))
+                throw gpu::Error{"unverified_retained_descriptor",pass.draw};
             Key key{pair.vertex.source,pair.vertex.abi,pair.fragment.source,pair.fragment.abi};
             auto [it,added] = functions.try_emplace(std::move(key));
             if (added) {
@@ -184,10 +243,6 @@ inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
                 it->second = gpu::indexed_pair_functions(queue.device,pair);
             }
             const auto& f = it->second;
-            inputs.read = [stop=run.stop,read=std::move(inputs.read)](gpu::Address at,std::span<uint8_t> data) {
-                active(stop);
-                read(at,data);
-            };
             gpu::IndexedBatchItem item{f.vertex,f.fragment,nil,f.fragment_abi,
                 state.target_mask,state.shader_mask,state.export_formats,state.blend,
                 state.raster,state.clockwise,state.cull_back};

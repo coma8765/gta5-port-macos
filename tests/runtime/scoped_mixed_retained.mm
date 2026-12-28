@@ -16,10 +16,11 @@ void reject(std::string_view reason, auto action) {
 }
 #include "scoped_indexed_import_test.hpp"
 
-void check_mixed_retained(const MixedIndexedRun& run) {
+void check_mixed_retained(const MixedIndexedRun& run,
+        const std::function<void(IndexedCompilerTools)>& execute) {
     @autoreleasepool {
         const auto& passes = run.bindings.prefix.at(0).passes;
-        const auto target = resolve_indexed_attachment(passes.at(0));
+        const auto target = resolve_indexed_attachment(passes.at(0),true);
         check(passes.size()==2 && target.width==128 && target.height==128);
         // Exercise the global ordinal split without creating hundreds of
         // shader artifacts or treating window-local pins as global receipts.
@@ -45,9 +46,9 @@ void check_mixed_retained(const MixedIndexedRun& run) {
         reject("invalid_retained_batch",inspect);
         batch.first_ordinal = 256;
         auto& last = batch.passes.back();
-        last.cx[0x318]++;
+        last.cx[0x318]+=256;
         reject("indexed_attachment_change",inspect);
-        last.cx[0x318]--;
+        last.cx[0x318]-=256;
         last.cx[0x205] = 0;
         reject("unsupported_indexed_raster",inspect);
         last.cx[0x205] = 0x240;
@@ -67,6 +68,13 @@ void check_mixed_retained(const MixedIndexedRun& run) {
         check(window.capture == run.project(0,1).capture);
         GeneratedPairs generated;
         generated.write(window.capture,passes,{},false);
+        const auto state = retained_detail::preflight(run.bindings,run.offsets,run.inherited,target,{});
+        const auto id0 = retained_detail::request(window,0,passes.front(),state.front(),run.inventory);
+        for (const char* failure : {"projection","inventory","ordinal","offset"}) {
+            IndexedCompilerTools tools{INDEXED_TEST_PYTHON,INDEXED_TEST_EXPORTER,generated.root,
+                                       std::filesystem::path("/")/failure,"/translate"};
+            reject("indexed_window_receipt_mismatch",[&] { retained_detail::compiler(run,tools)(window,id0); });
+        }
         for (std::string_view mode : {"cancel","history","ordinal","index","register","segment",
                                       "stale","pending","pin","stage","late_cancel","success"}) {
             std::stop_source source;
@@ -80,7 +88,7 @@ void check_mixed_retained(const MixedIndexedRun& run) {
                     if (mode=="index") ++w.pass.index.instances;
                     if (mode=="register") ++w.pass.sh.at(12);
                     if (mode=="segment") w.capture.commands.address += 4;
-                    if (mode=="pending") w.pending_fragment.direct_images.set(0);
+                    if (mode=="pending") w.fragment_layout.direct_images.set(0);
                     if (mode=="stale") w.capture.resources.back().bytes.back() ^= 1;
                 }
                 return w;
@@ -89,6 +97,11 @@ void check_mixed_retained(const MixedIndexedRun& run) {
             auto verify = [&](const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) {
                 check(request.ordinal==imported && request.offset==run.offsets[imported]);
                 ++imported;
+                if (mode=="success") {
+                    IndexedCompilerTools tools{INDEXED_TEST_PYTHON,INDEXED_TEST_EXPORTER,generated.root,
+                                               "/validator","/translate"};
+                    return retained_detail::compiler(run,tools)(w,request);
+                }
                 auto pin = generated.pins.at(request.ordinal);
                 if (mode=="pin" && request.ordinal) pin[0] ^= 1;
                 auto pair = gpu::import_indexed_pair(w.capture,request,generated.root,pin);
@@ -116,5 +129,17 @@ void check_mixed_retained(const MixedIndexedRun& run) {
             }
             check(std::ranges::all_of(initial,[](auto byte) { return byte==0x5a; }));
         }
+        check(!live_mixed_renderer({}));
+        IndexedCompilerTools tools{INDEXED_TEST_PYTHON,INDEXED_TEST_EXPORTER,generated.root,
+                                   "/validator","/translate"};
+        std::vector<uint8_t> staged(target.color.bytes);
+        run.journal.read_ordered_image(target.color.address,staged);
+        check(staged[2]==255 && staged[1]==0);
+        check(live_mixed_renderer(tools)(run)==2);
+        run.journal.read_ordered_image(target.color.address,staged);
+        for (size_t i=0;i<staged.size();i+=4)
+            check(!staged[i] && staged[i+1]==255 && !staged[i+2] && staged[i+3]==255);
+        reject("invalid_mixed_dense_producer",[&] { live_mixed_renderer(tools)(run); });
+        execute(tools);
     }
 }

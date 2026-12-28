@@ -19,6 +19,8 @@ class IndexedCompilerJob {
 public:
     IndexedCompilerJob(const IndexedCompilerTools&, const gpu::SubmissionCapture&,
                        std::span<const size_t> draws, std::stop_token = {});
+    static gpu::IndexedPair compile_window(const IndexedCompilerTools&, const gpu::SubmissionCapture&,
+            const gpu::IndexedPairRequest&, std::span<const uint8_t> context, std::stop_token);
     IndexedCompilerJob(const IndexedCompilerJob&) = delete;
     IndexedCompilerJob& operator=(const IndexedCompilerJob&) = delete;
     ~IndexedCompilerJob();

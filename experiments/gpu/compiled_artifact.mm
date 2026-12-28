@@ -2837,12 +2837,13 @@ namespace {
 // All borrowed spans and the binding closure refer to this stack frame.
 // Encode synchronously while the resolved buffers and sampled views exist.
 void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSDictionary* vertex_abi,
-        const IndexedBindingInputs& in, auto&& encode) {
+        const IndexedBindingInputs& in, auto&& encode,
+        IndexedInstanceBounds policy = IndexedInstanceBounds::strict) {
     @autoreleasepool {
         const auto device = queue.device;
         if (!device.hasUnifiedMemory || item.vertex.device != device || item.fragment.device != device)
             fail("invalid_indexed_device_or_stage");
-        const auto data = indexed_resources::Resolver(in).resolve();
+        const auto data = indexed_resources::Resolver(in,policy).resolve();
         const auto vs = indexed_slots(in.draw.vertex,vertex_abi,item.vertex,data.vertex);
         const auto ps = indexed_slots(in.draw.fragment,item.fragment_abi,item.fragment,data.fragment);
         auto layout = [MTLVertexDescriptor vertexDescriptor];
@@ -2956,6 +2957,11 @@ MTLPixelFormat validate_indexed_plane(const IndexedAttachment& a, size_t size) {
             fail("invalid_indexed_plane");
         return MTLPixelFormatRGB10A2Unorm;
     }
+    if (a.format == IndexedAttachmentFormat::bgra8_tiled) {
+        if (a.keys.address || a.keys.bytes || rgba_tiles(a.color.address,a.width,a.height).size != size)
+            fail("invalid_indexed_plane");
+        return MTLPixelFormatBGRA8Unorm;
+    }
     if (a.format != IndexedAttachmentFormat::bgra8_linear || !a.color.address ||
         a.color.address%256 || a.row_bytes%256 || a.keys.address || a.keys.bytes ||
         size != size_t(a.row_bytes)*a.height)
@@ -3015,7 +3021,7 @@ std::vector<uint8_t> replay_indexed_layers(id<MTLCommandQueue> queue, const Inde
         const auto w = target.width, h = target.height;
         std::optional<TiledSurface> tiles;
         std::vector<uint8_t> linear;
-        if (target.format == IndexedAttachmentFormat::rgb10a2_dcc) {
+        if (target.format != IndexedAttachmentFormat::bgra8_linear) {
             tiles = rgba_tiles(target.color.address,w,h);
             linear.resize(size_t(target.row_bytes)*h);
             realtime_detail::unpack_attachment(*tiles,initial,linear);
@@ -3101,7 +3107,7 @@ std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue> queue,
             disjoint(sample.layout.keys);
             return sample;
         };
-        with_indexed_bindings(queue,draw.item,draw.vertex_abi,inputs,encode);
+        with_indexed_bindings(queue,draw.item,draw.vertex_abi,inputs,encode,IndexedInstanceBounds::zero_select);
     });
 }
 }

@@ -55,6 +55,18 @@ int main() try {
     c[0x321] = c[0x3a0] = c[0x325] = c[0x3a8] = 0;
     c[0x3b8] = 0x4dc00000;
     c[0x3b0] = (255u<<14)|255;
+    auto tiled = linear;
+    tiled.cx[0x3b8] = 0x4dc6c000;
+    reject(tiled,[](auto&) {},"unsupported_indexed_attachment_layout");
+    const auto t = resolve_indexed_attachment(tiled,true);
+    check(t.format==IndexedAttachmentFormat::bgra8_tiled && t.color.bytes==262144 &&
+          t.color.address==color && !t.keys.bytes);
+    for (auto reg : {0x31c,0x31e,0x325,0x321,0x3b8}) {
+        auto bad=tiled;
+        bad.cx[reg]^=1;
+        try { resolve_indexed_attachment(bad,true); check(false); }
+        catch (const gpu::Error& e) { check(e.reason=="unsupported_indexed_attachment_layout"); }
+    }
     const auto d = resolve_indexed_attachment(linear);
     check(d.format == IndexedAttachmentFormat::bgra8_linear && d.width == 256 && d.height == 256 &&
           d.row_bytes == 1024 && d.color.address == color && d.color.bytes == 262144 &&

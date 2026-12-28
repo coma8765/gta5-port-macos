@@ -18,6 +18,36 @@ import indexed_pack as exporter
 fixture = compiler = translator = validator = None
 
 
+class WindowReceipt(unittest.TestCase):
+    def test_global_selection(self):
+        words = [0xc0042700, 3, 0x12000, 0, 3, 0]*257 + [0xc0021018, 1, 0, 0]
+        data = struct.pack("<4sIIII12xQI", b"PS5S", 1, 2, 1, 5, 0x4000, len(words))
+        data += struct.pack(f"<{len(words)}I", *words)
+        data += struct.pack("<I", zlib.crc32(data))
+        with self.assertRaisesRegex(ValueError, "invalid_indexed_count"):
+            exporter.identities(data)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wire = struct.pack("<4sII44x", b"ICW1", 256, 1536)
+            args = SimpleNamespace(capture=root/"frame", output=root/"result", window=root/"wire",
+                                   sha256=exporter.sha(data), window_sha256=exporter.sha(wire),
+                                   receipt_fd=3, translate_stage="stage")
+            args.capture.write_bytes(data)
+            args.window.write_bytes(wire)
+            with patch.object(exporter, "run", return_value=exporter.CROSS_REVISION), \
+                    patch.object(exporter, "build_pair", return_value=b"x"*32) as compile_pair:
+                reply = exporter.pack(args)
+                self.assertEqual(reply, struct.pack("<4s32s32sII32s", b"IPW1", bytes.fromhex(args.sha256),
+                                 bytes.fromhex(args.window_sha256), 256, 1536, b"x"*32))
+                compile_pair.assert_called_once()
+                self.assertEqual(compile_pair.call_args.args[3]["ordinal"], 256)
+                args.output = root/"rejected"
+                args.window.write_bytes(wire[:-1]+b"x")
+                with self.assertRaisesRegex(ValueError, "indexed_window_mismatch"):
+                    exporter.pack(args)
+                self.assertFalse(args.output.exists())
+
+
 class IndexedPack(unittest.TestCase):
     def setUp(self):
         if not fixture:
@@ -44,6 +74,30 @@ class IndexedPack(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
         return pair
+
+    def test_window_export(self):
+        if not translator or not validator:
+            self.skipTest("requires indexed export tools")
+        context = self.root / "context"
+        subprocess.run([fixture, "--write-window", self.frame, context], check=True)
+        capture_hash = exporter.sha(self.frame.read_bytes())
+        state_hash = exporter.sha(context.read_bytes())
+        out = self.root / "window"
+        r, w = os.pipe()
+        with os.fdopen(r, "rb") as reader:
+            try:
+                subprocess.run([sys.executable, "-B", exporter.__file__, self.frame, out,
+                                "--first-draw", compiler, "--translate-stage", translator,
+                                "--spirv-val", validator, "--receipt-fd", str(w),
+                                "--sha256", capture_hash, "--window", context,
+                                "--window-sha256", state_hash], check=True, pass_fds=(w,))
+            finally:
+                os.close(w)
+            pin = exporter.sha((out/"pair256"/"manifest.json").read_bytes())
+            self.assertEqual(reader.read(), struct.pack("<4s32s32sII32s", b"IPW1", bytes.fromhex(capture_hash),
+                             bytes.fromhex(state_hash), 256, 35+256*5, bytes.fromhex(pin)))
+        self.assertEqual(list(out.iterdir()), [out/"pair256"])
+        self.compile_pair(256, "independent", error="unsupported_scoped_indexed_submission")
 
     def test_identity(self):
         self.assertEqual([d["packet_word_offset"] for d in self.draws], [35, 95])

@@ -1,5 +1,5 @@
 #include "indexed_stage_request.hpp"
-#include "../../experiments/live/scoped_indexed_plan.hpp"
+#include "../../experiments/live/scoped_indexed_context_wire.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -201,6 +201,31 @@ void ordinary_draw() {
 int main(int argc, char** argv) try {
     const bool primitive = argc == 3 && std::string_view(argv[1]) == "--write-primitive";
     const auto bytes = synthetic_pair(primitive);
+    if (argc==4 && std::string_view(argv[1])=="--write-window") {
+        auto capture=ps5::gpu::decode_submission(bytes);
+        std::vector<IndexedPassBindings> passes;
+        ps5::runtime::live_profile::scoped_indexed_draws(capture,0,0,0,0,0,nullptr,{},nullptr,&passes);
+        auto pass=passes.front();
+        auto& words=capture.commands.words;
+        capture.commands.address=0x10000;
+        const Words draw(words.begin()+pass.draw,words.begin()+pass.draw+5);
+        words.resize(pass.draw);
+        for (size_t i=0;i<=256;++i) {
+            pass.draw=words.size();
+            words.insert(words.end(),draw.begin(),draw.end());
+        }
+        words.insert(words.end(),{0xc0021018,1,0,0});
+        words.insert(words.end(),draw.begin(),draw.end());
+        auto save=[](const char* path,const auto& data) {
+            std::ofstream out(path,std::ios::binary);
+            out.write(reinterpret_cast<const char*>(data.data()),data.size());
+            out.close();
+            check(bool(out));
+        };
+        save(argv[2],ps5::gpu::encode_submission(capture));
+        save(argv[3],indexed_context_wire(256,pass,{}));
+        return 0;
+    }
     if (argc == 3 && (primitive || std::string_view(argv[1]) == "--write-synthetic")) {
         std::ofstream out(argv[2],std::ios::binary);
         out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
