@@ -158,11 +158,17 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "$<BOOL:${PS5_TRACE_SCOPED_MAP}>" "--config=$<CONFIG>")
     set_tests_properties(services.scoped_map_trace PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_library(feedback_metal STATIC experiments/live/scoped_feedback.mm)
+    target_compile_options(feedback_metal PRIVATE -fobjc-arc)
+    target_link_libraries(feedback_metal PRIVATE ps5_gpu "-framework Foundation" "-framework Metal")
+    target_link_libraries(scoped_constant_pixel_test PRIVATE feedback_metal)
+    target_link_libraries(scoped_indexed_plan_test PRIVATE feedback_metal)
+
     add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
         experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
     set_source_files_properties(experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(live_session PRIVATE "-framework Foundation" "-framework Metal")
+    target_link_libraries(live_session PRIVATE feedback_metal "-framework Foundation" "-framework Metal")
     target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
     target_include_directories(live_session PUBLIC experiments/live)
     add_executable(gpu_scoped_mip_test tests/gpu/scoped_mip.cpp)

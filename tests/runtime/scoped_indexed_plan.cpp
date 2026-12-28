@@ -603,8 +603,10 @@ int main() try {
         ScopedWriteSet journal(*engine, mappings, input, descriptor);
         std::vector<size_t> executed;
         std::vector<uint8_t> data(tile);
-        auto linear = std::vector<uint8_t>(block.begin(), block.end());
-        linear.back() ^= 1; // Pixel (127,127) ends at byte 0xf0ff in the tiled image.
+        const auto sampled = gpu::color_tiles(image + tile, 128, 128, gpu::TiledPixelFormat::rg16_float);
+        const std::array<uint8_t,4> on{128}, off{};
+        std::vector<uint8_t> mask(tile);
+        mask[0xf0fc] = 255; // Pixel (127,127) in the tiled image.
         auto clock = [&] {
             check(display && executed.size() == 2);
             return uint64_t{11};
@@ -613,15 +615,20 @@ int main() try {
             executed.push_back(offset);
             if (offset == ordered.offscreen_draw) {
                 check(journal.size() == 0);
-                journal.stage_dense_image(image, linear);
+                const auto rows = feedback_pixels(sampled, data, on, mask, {0.5f,0.25f}, 1u<<21);
+                check(rows[1] == 0x38 && rows[3] == 0 && rows.back() == 0x34);
+                journal.stage_dense_image(image, rows);
             } else if (offset == ordered.offscreen_dispatch) {
                 check(journal.size() == 3);
-                const auto sampled = gpu::color_tiles(image + tile, 128, 128, gpu::TiledPixelFormat::rg16_float);
                 stage_scoped_feedback_copy(journal, {image, sampled});
             } else {
                 check(journal.size() == 7);
                 journal.read_ordered_image(image + tile, data);
-                check(data.front() == 0xa5 && data[0xf0ff] == 0xa4 && data.back() == 0xa5);
+                check(data[1] == 0x38 && data[0xf0ff] == 0x34 && data.back() == 0);
+                // The next Metal draw must see the private copy, not the
+                // still-zero guest image, at both ends of the swizzled tile.
+                auto next = feedback_pixels(sampled, data, off, on, {1.f,0.5f}, 1u<<21);
+                check(next[1] == 0x38 && next[3] == 0x38 && next.back() == 0x3a);
             }
         };
         if (display) {
@@ -638,11 +645,11 @@ int main() try {
         wanted.insert(wanted.end(), ordered.draws.begin(), ordered.draws.end());
         check(executed == wanted && journal.size() == (display ? 9 : 4) && snapshot() == expected);
         engine->read(image + tile, data);
-        check(data.back() == 0);
+        check(std::ranges::all_of(data, [](auto b) { return !b; }));
         if (!display) {
             journal.commit();
             engine->read(image + tile, data);
-            check(data[0xf0ff] == 0xa4 && data.back() == 0xa5);
+            check(data[1] == 0x38 && data[0xf0ff] == 0x34 && data.back() == 0);
             engine->write(image, std::vector<uint8_t>(tile * 2));
         }
     }
@@ -1058,6 +1065,7 @@ int main() try {
     std::cerr << e.reason << " " << e.offset << '\n';
     return 1;
 } catch (const std::runtime_error& e) {
-    if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
+    if (std::string_view(e.what()) == "unicorn_host_cache_unavailable" ||
+        std::string_view(e.what()) == "feedback_uma_unavailable") return 77;
     throw;
 }
