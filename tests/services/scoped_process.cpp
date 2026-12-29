@@ -149,6 +149,8 @@ int main() {
         check(r.parameters == bias + process && r.libc == bias + libc);
         check(r.heap == bias + heap && r.cxx == bias + cxx);
         check(r.initialize == bias + text && r.finalize == bias + text + 8);
+        check(r.replacement("Ujf3KzMvRmI") == bias + text + 6 * 8);
+        check(r.replacement(services::realloc_nid) == bias + text + 5 * 8);
         for (size_t i = 0; i < r.operators.size(); ++i)
             check(r.operators[i] == bias + text + 0x100 + 8 * i);
         services::ScopedCxx state(plan, r.parameters);
@@ -166,6 +168,7 @@ int main() {
         Memory memory(plan.modules.front(), f);
         const auto r = services::scoped_process(plan, f.file, &memory);
         check(r.parameters && !r.initialize && !r.finalize);
+        check(!r.replacement(services::memalign_nid));
         memory.bytes[heap + 0x20] = 1;
         reject("scoped_process_memory_mismatch", [&] { services::scoped_process(plan, f.file, &memory); });
         f.put(heap + 0x20, text);

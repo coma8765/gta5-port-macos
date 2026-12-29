@@ -206,17 +206,6 @@ struct Progress {
     }
 };
 
-uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
-    if (nid == "bzQExy189ZI") return p.initialize;
-    constexpr std::array<std::string_view, 4> heap_nids{
-        services::malloc_nid, services::free_nid, services::calloc_nid, services::realloc_nid};
-    for (size_t i = 0; i < heap_nids.size(); ++i)
-        if (nid == heap_nids[i]) return p.allocator[i];
-    for (size_t i = 0; i < p.operator_nids.size(); ++i)
-        if (nid == p.operator_nids[i]) return p.operators[i];
-    return 0;
-}
-
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree,
@@ -333,7 +322,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         allowed.push_back({pc, pc + 1});
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
-        if (const auto target = replacement(process, nid)) {
+        if (const auto target = process.replacement(nid)) {
             initial.install(engine, pc, target);
             allowed.push_back({pc + 14, pc + 15});
             if (nid == "bzQExy189ZI") init_trap = pc;
@@ -883,6 +872,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                       "invalid_scoped_init_env");
         }
         if (bridge.installed(pc)) {
+            if (nid == services::memalign_nid)
+                check(std::has_single_bit(regs.rdi), "invalid_guest_memalign");
             bridge.enter(pc, regs, progress.caller);
             complete_service();
             continue;

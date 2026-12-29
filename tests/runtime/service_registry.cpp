@@ -93,7 +93,7 @@ struct Session {
             result[b.value] = &bindings.emplace(b.value, b).first->second;
         }
         if (scoped) {
-            for (auto nid : {services::calloc_nid, services::array_new_nid, services::array_delete_nid,
+            for (auto nid : {services::calloc_nid, services::memalign_nid, services::array_new_nid, services::array_delete_nid,
                              services::aligned_new_nid, services::aligned_delete_nid,
                              services::sized_aligned_delete_nid}) {
                 auto b = binding(nid, true);
@@ -193,6 +193,27 @@ void allocations(Session& session) {
     check(!call(malloc_nid, 1) && call(operator_delete_nid, p) == 77, "new/delete arena");
     if (session.scoped) {
         const auto head = call(calloc_nid, 1, 1);
+        const auto slot = binding(memalign_nid, true).value;
+        check(slot % 16 == 0 && registry.contains(slot) && !registry.independent(slot), "memalign slot");
+        for (unsigned type : {1, 6}) {
+            auto eager = binding(memalign_nid, true);
+            eager.type = type;
+            check(registry.resolve(eager, slot).has_value(), "eager memalign");
+        }
+        check(!call(memalign_nid, UINT64_MAX, 1) && !call(memalign_nid, 32, UINT64_MAX),
+              "memalign overflow");
+        check(registry.invoke(slot, memory, {.rdi = 4096, .rsi = 33}) == head + 4096 &&
+              !heap.owns(head + 4096), "aborted memalign");
+        const auto block = call(memalign_nid, 4096, 33);
+        check(block == head + 4096 && heap.owns(block, 33) && !heap.contains(block, 34),
+              "memalign argument order or extent");
+        rejects("invalid_aligned_delete", [&] { call(aligned_delete_nid, block, 4096); });
+        check(call(free_nid, block) == 77 && !heap.owns(block), "memalign release");
+        for (auto [request, offset] : {std::pair{0, 32}, std::pair{33, 64}}) {
+            const auto empty = call(memalign_nid, request, 0);
+            check(empty == head + offset && heap.owns(empty, 0), "default alignment rounding");
+            call(free_nid, empty);
+        }
         const auto aligned = call(aligned_new_nid, 33, 256);
         check(!memory.bytes[0] && aligned == head + 256 && heap.owns(aligned, 33), "aligned new");
         const auto gap = call(array_new_nid, 240);

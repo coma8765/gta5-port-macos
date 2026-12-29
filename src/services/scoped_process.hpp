@@ -1,5 +1,6 @@
 #pragma once
 #include "loader/native_image.hpp"
+#include "services/allocation.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -30,6 +31,17 @@ struct ScopedProcess {
         "z+P+xCnWLBk", "McsGnqV6yRE", "MLWl90SFWNE", "m-fSo3EbxNA", // delete, delete[]
         "lYDzBVE5mZs", "7VPIYFpwU2A", "FOt55ZNaVJk", "7lCihI18N9I"  // sized delete, sized delete[]
     };
+
+    uint64_t replacement(std::string_view nid) const {
+        if (nid == "bzQExy189ZI") return initialize;
+        constexpr std::array<std::string_view, 5> heap_nids{
+            malloc_nid, free_nid, calloc_nid, realloc_nid, memalign_nid};
+        for (size_t i = 0; i < heap_nids.size(); ++i)
+            if (nid == heap_nids[i]) return allocator[i];
+        for (size_t i = 0; i < operator_nids.size(); ++i)
+            if (nid == operator_nids[i]) return operators[i];
+        return 0;
+    }
 };
 
 // Use the checked loader plan and the same immutable main file. Pass memory
