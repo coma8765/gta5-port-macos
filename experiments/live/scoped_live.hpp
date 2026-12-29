@@ -2,7 +2,9 @@
 #include "cpu_launch.hpp"
 #include "realtime.hpp"
 #include "menu_probe.hpp"
+#include "services/apr_read_budget.hpp"
 #include "services/guest_clock.hpp"
+#include "services/scoped_sort.hpp"
 #include <atomic>
 #include <charconv>
 #include <cstdint>
@@ -27,11 +29,34 @@ struct Checkpoints {
     uint64_t seconds = 360;
     unsigned guest_clock_divisor = 1;
 
+    // Select before automatic heap defaults obscure an explicit --extended-mappings.
+    bool automatic_allocations{};
+    void select_direct_allocations() {
+        automatic_allocations = !enabled() && !extended_mappings && !large_mappings;
+    }
+
     bool valid_seconds() const {
         return seconds && seconds <= (menu.enabled() ? max_probe_seconds : max_seconds);
     }
 
     bool enabled() const { return load || save || observe; }
+    bool automatic_direct{};
+    bool expanded_shader_registry() const { return automatic_direct || large_mappings; }
+    services::AprReadBudget apr_read_budget() const {
+        if (automatic_direct) return services::AprReadBudget::automatic;
+        return large_mappings ? services::AprReadBudget::large : services::AprReadBudget::ordinary;
+    }
+    services::ScopedSort::Limit qsort_limit() const {
+        using Limit = services::ScopedSort::Limit;
+        if (automatic_direct) return Limit::automatic;
+        return large_mappings ? Limit::live : Limit::standard;
+    }
+    void apply_automatic_defaults() {
+        if (enabled() || extended_mappings || large_mappings) return;
+        extended_mappings = true; // Keep the expanded session heap.
+        automatic_direct = true;
+    }
+
     bool parse(int argc, char** argv) {
         bool timeout_set = false, divisor_set = false;
         for (int i = 3; i < argc; ++i) {
@@ -112,5 +137,6 @@ struct Checkpoints {
     }
 };
 struct Window;
-int run_live_session(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*);
+int run_live_session(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*,
+                     std::string_view selected = {});
 }

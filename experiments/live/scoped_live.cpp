@@ -1,6 +1,7 @@
 #include "checkpoint/archive.hpp"
-#include "cpu/native_session.hpp"
+#include "fex_defaults.hpp"
 #include "scoped_live.hpp"
+#include "runtime/selected_executable.hpp"
 #include "service_timer.hpp"
 #include "window_frame.hpp"
 #include "scoped_validation.hpp"
@@ -15,6 +16,7 @@
 #include "scoped_growth.hpp"
 #include "scoped_bsearch.hpp"
 #include "scoped_qsort.hpp"
+#include "scoped_np_callbacks.hpp"
 #include "scoped_json_init.hpp"
 #include "scoped_event_op.hpp"
 #include "scoped_acb.hpp"
@@ -75,6 +77,7 @@ struct Progress {
     std::optional<ScopedCapture> stream;
     // Diagnostic state belongs to this host pass only, never to the archive.
     std::unique_ptr<ScopedValidation> validation;
+    std::unique_ptr<services::SemaphoreEvidence> semaphores;
     MenuProbe menu;
     IndexedDispatchAudit indexed_audit;
     const char* capture_path{};
@@ -124,6 +127,7 @@ struct Progress {
         constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
         if (reason.empty() || reason.size() > 96 || reason.find_first_not_of(safe) != reason.npos)
             reason = "scoped_execution_error";
+        if (semaphores && reason != "checkpoint_saved") semaphores->report(std::cerr);
         if (validation && reason != "checkpoint_saved")
             validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
@@ -189,12 +193,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     using scoped_detail::check;
     std::optional<ScopedCpuTiming> timing;
     if (options.skip_draw_flips || ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
+    auto* const validation = progress.validation.get();
     auto complete_service = [&] {
+        if (validation) validation->completed();
         ++progress.calls;
         if (timing) timing->completed();
     };
-    services::ReservedMemory address_space(options.large_mappings, options.extended_mappings);
+    services::ReservedMemory address_space(options.large_mappings, options.extended_mappings,
+                                           options.automatic_direct);
     auto& [vm, direct, mappings] = address_space;
+    if (options.automatic_allocations) direct = services::ScopedDirect::large();
     ScopedBatches batches;
     auto& mapper = std::get<services::Batch4>(batches.handlers);
     const auto map_direct = [&](const cpu::Registers& args) {
@@ -244,7 +252,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedAv av;
     services::ScopedGuestDialogs guest_dialogs;
     services::ScopedAgc agc;
-    services::ScopedShader shaders(options.large_mappings);
+    services::ScopedShader shaders(options.expanded_shader_registry());
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
@@ -275,7 +283,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const TscBinding tsc{engine, options.guest_clock_divisor != 1};
     services::FallbackKernel kernel(nullptr, scoped_fs);
     services::ScopedEqueue queues;
-    services::ScopedApr apr(files, &queues, &mapper.counters, options.large_mappings);
+    services::ScopedApr apr(files, &queues, &mapper.counters, options.apr_read_budget());
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
     services::ThreadPad thread_pad;
@@ -311,7 +319,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
     allowed.push_back({ScopedBsearch::stop(search_stub), ScopedBsearch::stop(search_stub) + 1});
-    ScopedQsort sorts(options.large_mappings);
+    ScopedQsort sorts(options.qsort_limit());
     constexpr auto sort_stub = callbacks + 0x180;
     static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
     ScopedQsort::install(engine, sort_stub);
@@ -321,6 +329,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(json_stub > ScopedQsort::stop(sort_stub) + 1 && ScopedJsonInit::stop(json_stub) + 2 < callbacks + page);
     ScopedJsonInit::install(engine, json_stub);
     allowed.push_back({ScopedJsonInit::stop(json_stub), ScopedJsonInit::stop(json_stub) + 1});
+    ScopedNpCallbacks notifications;
+    constexpr auto np_stub = callbacks + 0x200;
+    static_assert(np_stub > ScopedJsonInit::stop(json_stub) + 1 && ScopedNotification::stop(np_stub) + 1 < callbacks + page);
+    ScopedNotification::install(engine, np_stub);
+    allowed.push_back({ScopedNotification::stop(np_stub), ScopedNotification::stop(np_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -507,6 +520,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("checkpoint_active_ngs2");
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
         if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
+        if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -530,10 +544,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     }
     // Admit only after all executable mappings and service bindings exist.
     // Checkpoint replay retains its original scheduler and context lifetime.
-    if (!options.enabled() && cpu::arm_native_active(engine))
-        cpu::prepare_arm_session(engine, session.current_deadline());
-    auto* const validation = progress.validation.get();
+    const bool static_worker = static_selection_enabled();
+    const bool prepared = !options.enabled() && cpu::arm_native_active(engine) &&
+                          cpu::prepare_arm_session(engine, session.current_deadline());
+    const bool require_native = static_worker || options.request == CpuRequest::native_arm64;
+    if (require_native) {
+        if (cancelled || interrupted || (host && host->closed)) throw std::runtime_error("cancelled");
+        if (std::chrono::steady_clock::now() >= session.current_deadline()) throw std::runtime_error("deadline");
+        require_static_owner(engine, prepared);
+    }
     auto comparisons = ScopedCompareProgress::open();
+    if (validation) schedule.observe(validation->lifecycle, bool(options.load));
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted && !cancelled) {
@@ -552,8 +573,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
+        if (validation) validation->lifecycle.boundary(progress.events);
         auto next = [&] { return session.waits.next(allowed); };
+        const auto ticks_before = validation ? session.ticks() : 0;
         auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
+        const bool dispatched = validation && ScopedValidation::dispatched(session, ticks_before, event.thread);
+        const auto preserved = validation ? ScopedValidation::sample_preserved(
+            engine, event.thread, event.exit, dispatched) : std::nullopt;
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
@@ -580,7 +606,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& exit = event.exit;
         const auto& regs = exit.state;
         const auto pc = exit.trap_pc;
-        if (validation) validation->select(thread, exit);
+        if (validation) validation->select(thread, exit, progress.events, progress.calls, dispatched, preserved);
         progress.pc = regs.rip;
         progress.trap = pc;
         progress.caller = 0;
@@ -602,6 +628,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             }
             return result;
         };
+        auto deliver_np = [&](bool resume, uint64_t caller) {
+            return notifications.advance(manager, engine, thread, regs, caller, context.worker.bottom,
+                                         context.worker.top, np_stub, resume, [&](uint64_t target) {
+                return ScopedThreadExit::executable(image, target);
+            });
+        };
+        if (pc == ScopedNotification::stop(np_stub)) {
+            progress.nid = services::scoped_np_manager_nids.front();
+            ServiceTimer timer(progress.nid, "libSceNpManager.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
+            if (deliver_np(true, 0)) continue;
+            engine.set_rax(thread, 0);
+            session.waits.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            complete_service();
+            continue;
+        }
         if (pc == growth_stop) {
             const auto pending = growing.find(thread);
             check(pending != growing.end(), "unsolicited_agc_growth_return");
@@ -649,6 +691,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
+            check(!notifications.active(thread), "unfinished_np_callback");
             check(!json_init.active(thread), "unfinished_json_allocator");
             check(!sorts.active(thread), "unfinished_qsort");
             check(!searches.active(thread), "unfinished_bsearch");
@@ -658,15 +701,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     value, via_ret)) return;
             check(thread != main_thread, via_ret ? "scoped_main_exit" : "scoped_exit");
             schedule.finish(thread, value);
+            if (validation) validation->retired();
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
-            check(!json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
+            check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
             auto value = context.exits.resume(engine, thread, regs);
             if (value) {
                 check(thread != main_thread, "scoped_exit");
                 schedule.finish(thread, *value);
+                if (validation) validation->retired();
                 ++progress.workers_exited;
             }
             continue;
@@ -694,6 +739,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         const auto& b = *startup.targets.at(pc);
         progress.nid = b.symbol.substr(0, 11);
+        if (validation) validation->lifecycle.service(thread, progress.calls);
         if (validation) validation->begin(progress.events, regs, progress.nid,
                                           b.required.module ? std::string_view(*b.required.module) : std::string_view{});
         ServiceTimer timer(progress.nid, b.required.module ? std::string_view(*b.required.module) : std::string_view{},
@@ -718,7 +764,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
-        check(json_init.accepts(thread, regs, progress.caller) ||
+        check(notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
               sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
               growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
@@ -881,6 +927,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         session.begin_scoped_flip_interval();
                         ++skipped;
                         timing->skipped_flip();
+                        // The ordinary completion path already reports the last flip.
+                        if (require_native && validation && skipped < options.skip_draw_flips)
+                            engine.profile_frame(skipped);
                         break;
                     }
                     if (menu.enabled()) ++menu.automatic_flips;
@@ -963,6 +1012,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         auto& memory = engine.memory();
                         using Provider = std::remove_cvref_t<decltype(h)>;
                         if constexpr (std::is_same_v<Provider, services::Batch1>) {
+                            if (validation) {
+                                if (!progress.semaphores) progress.semaphores = std::make_unique<services::SemaphoreEvidence>();
+                                h.evidence = progress.semaphores.get();
+                                h.evidence->thread = thread;
+                                h.evidence->event = progress.events;
+                                h.evidence->services = progress.calls;
+                            }
                             if (nid == services::Batch1::wait_sema_nid)
                                 return h.wait_sema(memory, r, kernel);
                             if (nid == services::Batch1::mtypeprotect_nid)
@@ -1091,9 +1147,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = registry.invoke(pc, engine.memory(), regs);
             else if (b.required.module == "libSceGameUpdate.prx")
                 value = updates.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libSceNpManager.prx")
+            else if (b.required.module == "libSceNpManager.prx") {
+                if (nid == services::scoped_np_manager_nids.front() && deliver_np(false, progress.caller)) continue;
                 value = manager.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
+            } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
                 const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 :
                                     regs.rdi == services::share_module_id ? offline.share_loaded() :
                                     regs.rdi == services::ScopedPlayGo::module_id ? playgo.load_count() != 0 :
@@ -1329,6 +1386,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const bool fallback = pc >= fallback_base && pc < fallback_end;
                 if (fallback) checked_fallback_offer(pc, b);
                 const auto result = kernel_wait(session.waits, queues, engine.memory(), *operation, event, progress.caller);
+                if (validation && *operation == KernelWait::sleep)
+                    validation->sleep(uint32_t(regs.rdi), !result);
                 if (!result) continue;
                 value = *result;
                 if (fallback) {
@@ -1474,7 +1533,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                       "cross_reservation_copy");
                 value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::transfer_nids, nid))
-                value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings);
+                value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings,
+                                                options.enabled() ? nullptr : &image);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
@@ -1558,7 +1618,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 
 int run_live_session(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
-                    Backend backend, Window* host) {
+                    Backend backend, Window* host, std::string_view selected) {
     Progress progress;
     progress.capture_path = options.capture;
     progress.menu = options.menu;
@@ -1581,7 +1641,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         }
         if (!options.valid_seconds())
             throw std::runtime_error("invalid_scoped_seconds");
-        if (options.large_mappings && (options.enabled() || options.extended_mappings))
+        if ((options.large_mappings && (options.enabled() || options.extended_mappings)) ||
+            (options.automatic_direct && (options.enabled() || !options.extended_mappings)))
             throw std::runtime_error("invalid_large_mapping_options");
         if (options.guest_clock_divisor != 1 && options.enabled())
             throw std::runtime_error("invalid_guest_clock_checkpoint");
@@ -1600,6 +1661,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         uint64_t remaining = module_read_budget;
         constexpr std::string_view path = "sce_module/libc.prx";
         const auto image = read_planned_module(*tree, entry, remaining);
+        if (image) verify_selected_executable(*image, selected);
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
@@ -1623,7 +1685,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services42-shared-heap/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services43-np-callbacks/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             for (auto value : application.user_defined_params) hash.scalar(value);
@@ -1671,6 +1733,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
     } catch (const gpu::Error& error) {
         graphics_error = error;
         failure = error.reason;
+    } catch (const services::AprReadBudgetError& error) {
+        if (progress.validation) progress.validation->apr_read_budget = error;
+        failure = error.what();
     } catch (const std::exception& error) {
         failure = error.what();
     }
@@ -1705,7 +1770,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         retry.failure = false;
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
-        return run_live_session(source, interrupted, retry, backend, host);
+        return run_live_session(source, interrupted, retry, backend, host, selected);
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;

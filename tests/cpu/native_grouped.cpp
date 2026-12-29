@@ -150,6 +150,9 @@ int main() try {
           "changed continuation");
     text[41] ^= 1;
     memory.bump_text_epoch();
+    // Rejection drops the lookup table. The caller must validate the
+    // restored generation before retrying an indirect destination.
+    check(!dispatch.lookup(pc) && dispatch.validate_generation(memory), "restore after byte change");
     check(run(64) == 26 && pc == code+43, "restored continuation");
     shared(0);
     FexMemory blocked;
@@ -157,6 +160,7 @@ int main() try {
     check(!dispatch.execute(dispatch.lookup(pc),blocked,r,lo,hi,mxcsr,dirty,flags,pc,64,0,0,cancel) &&
           dispatch.rejected == 2 && pc == code+16 && r[4] == stack,
           "non-executable continuation");
+    check(!dispatch.lookup(pc) && dispatch.validate_generation(memory), "restore execute permission");
     check(run(64) == 26 && pc == code+43, "executable continuation");
     // Compare a full trace against every reachable split and resume.
     auto frame = [&](uint64_t dst, uint32_t a = 42, uint32_t b = 77) {

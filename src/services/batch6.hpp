@@ -234,12 +234,11 @@ struct Batch6 {
             premium_callback=0;
             return 0;
         case Call::reachability:
-            // Requires an initial guest callback on CheckCallback. The
-            // existing scoped manager exposes no delivery slots.
-            return r.rdi ? 0x8055001d : invalid;
+            if (!np) throw std::runtime_error("missing_np_manager_session");
+            return np->register_reachability(r.rdi, r.rsi);
         case Call::state_remove:
-            // ScopedNpManager::RegisterStateCallbackA never allocates.
-            return uint32_t(r.rdi)-1u<8 ? 0x80550009 : 0x80550015;
+            if (!np) throw std::runtime_error("missing_np_manager_session");
+            return np->remove_state(uint32_t(r.rdi));
         case Call::unknown: throw std::runtime_error("unknown_batch6_service");
         }
         throw std::runtime_error("unknown_batch6_service");

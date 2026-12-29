@@ -60,6 +60,9 @@ void run(std::span<const uint8_t> image, bool match, bool bounded = false) {
     check(!cpu::arm_session_active(*cpu) && cpu::prepare_arm_session(*cpu, limit) == match &&
           cpu::arm_session_active(*cpu) == match, "wrong worker admission");
     runtime::Session session(*cpu, std::array{child}, 64, 1024, match && !bounded ? Clock::time_point::max() : limit);
+#ifdef PS5_TEST_COLD_THREADS
+    cpu->profile_frame(0); // Separate the finite preparation limit.
+#endif
     std::atomic_bool cancelled{};
     session.bind_cancellation(cancelled);
     auto& waits = session.waits;
@@ -189,7 +192,9 @@ int main(int argc, char** argv) {
     std::array<uint8_t,43> image;
     check(argc == 2 && std::ifstream(argv[1], std::ios::binary).read(
               reinterpret_cast<char*>(image.data()), image.size()), "missing generated fixture");
-    run(image, false);
+#ifndef PS5_TEST_COLD_THREADS
+    run(image, false); // Generated-owner mismatch only.
+#endif
     run(image, true);
     run(image, true, true);
 }

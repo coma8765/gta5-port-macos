@@ -1,0 +1,8 @@
+; Applied after the Metal test profile. Only the private launch uses this.
+(allow process-fork)
+(allow process-exec file-map-executable file-read*
+    (subpath (param "WORK")) (subpath (param "DEVELOPER")) (subpath "/usr/bin")
+    (subpath "/bin") (subpath "/Library/Developer"))
+(allow file-read* (literal (param "GAME")) (subpath (param "SHADERS"))
+    (literal "/private/var/db/xcode_select_link"))
+(allow file-read* (literal (param "XCRUN")) (literal "/Library/Preferences/com.apple.dt.Xcode.plist"))

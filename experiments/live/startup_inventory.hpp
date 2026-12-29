@@ -9,9 +9,40 @@
 #include <set>
 
 namespace ps5::runtime::live_profile {
-// Inspect the same entry and libc snapshot throughout this pass. Unlike
-// --compare, extended data imports require a supported application libc ELF.
-inline int startup_inventory(const char* source) {
+// Only literals cross the public JSON boundary. Plan blockers can contain
+// entry names, candidate paths and import identifiers after the reason.
+inline std::string_view startup_reason(std::string_view error) {
+    static constexpr std::string_view known[]{
+        "missing_metadata", "invalid_metadata", "missing_entry", "invalid_entry",
+        "module_read_limit", "short_module_read", "not_regular_file", "module_truncated",
+        "unsupported_wrapper", "unsupported_elf", "invalid_phdr", "invalid_segment",
+        "invalid_rela", "invalid_relative", "overlapping_relocations", "relocation_scan_limit",
+        "invalid_native_tags", "invalid_native_plt", "ambiguous_native_tags",
+        "missing_native_libc", "native_object_file_limit", "unsupported_native_object_module",
+        "missing_native_object_tags", "invalid_native_object_export", "invalid_native_object_segment",
+        "missing_native_object_pointer", "invalid_native_object_pointer",
+        "module_mismatch", "version_mismatch", "abi_mismatch", "ambiguous_dependency",
+        "missing_dependency", "unsupported_native_startup", "ambiguous_provider",
+        "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
+        "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
+        "unsupported_relocation", "invalid_relocation_target", "unsupported_permissions",
+        "metadata_limit", "dependency_limit", "invalid_scoped_image", "incomplete_scoped_plan"
+    };
+    for (auto code : known) if (error == code) return code;
+    return "startup_inventory_unavailable";
+}
+
+struct StartupFinding {
+    std::string_view stage = "entry", reason;
+
+    void print() const {
+        std::cout << R"({"executed":false,"prepared":false,"profile":"scoped","admission":")";
+        if (reason.empty()) std::cout << R"(no_static_blocker")";
+        else std::cout << R"(blocked","stage":")" << stage << R"(","reason":")" << reason << '"';
+    }
+};
+
+inline int inspect_startup(const char* source, StartupFinding& finding) {
     using namespace loader;
     auto tree = content::open_tree(source);
     const auto entry = content::describe(*tree).entry;
@@ -22,25 +53,36 @@ inline int startup_inventory(const char* source) {
     NativeImports imports;
     count_relocations(*image, imports);
     if (!imports.valid) throw std::runtime_error("invalid_native_tags");
-    const bool extended = std::ranges::any_of(imports.symbols, [&](const auto& ref) {
-        return ref.type == 1 && imports.modules.at(ref.module).dependency == "libc.prx" &&
-               ref.nid != "P330P3dFF68";
-    });
+    // Admission always requires the session's libc. If it is unavailable,
+    // retain the legacy static inventory only where it needed no extra backing.
+    finding.stage = "native_objects";
     std::optional<content::Bytes> libc;
     std::optional<services::NativeObjects> backing;
-    if (extended) {
+    try {
         libc = read_planned_module(*tree, path, remaining);
         if (!libc) throw std::runtime_error("missing_native_libc");
         backing.emplace(*libc, object_base);
+    } catch (const std::runtime_error& error) {
+        if (std::ranges::any_of(imports.symbols, [&](const auto& ref) {
+            return ref.type == 1 && imports.modules.at(ref.module).dependency == "libc.prx" &&
+                   ref.nid != "P330P3dFF68";
+        })) throw;
+        finding.reason = startup_reason(error.what());
     }
+    if (finding.reason.empty()) finding.stage = "typed_plan";
     const auto* objects = backing ? &*backing : nullptr;
     const auto options = provider_catalog(session_providers(objects));
     auto plan = plan_typed(entry, [&](std::string_view name) -> std::optional<content::Bytes> {
         if (name == entry) return std::move(image);
-        if (extended && name == path) return std::move(libc);
+        if (name == path) return std::move(libc);
         return read_planned_module(*tree, name, remaining);
     }, options);
     auto issues = startup_blockers(plan);
+    if (finding.reason.empty() && !issues.empty()) {
+        std::string_view first = issues.front();
+        if (first.starts_with(entry + ":")) first.remove_prefix(entry.size() + 1);
+        finding.reason = startup_reason(first.substr(0, first.find(':')));
+    }
     if (plan.modules.size() != 1) throw std::runtime_error("invalid_scoped_image");
     const auto& main = plan.modules.front();
     const auto& m = main.module;
@@ -87,6 +129,9 @@ inline int startup_inventory(const char* source) {
         })) stops.insert(r.symbol);
         else functions.insert(r.symbol);
     }
+    const auto missing_objects = std::ranges::count_if(imports.symbols, [&](const auto& ref) {
+        return ref.type == 1 && ref.eager && unresolved.contains(ref.symbol_index);
+    });
     for (auto index : unresolved) {
         data.erase(index);
         functions.erase(index);
@@ -94,15 +139,30 @@ inline int startup_inventory(const char* source) {
     }
     // Counts describe addresses only. Even a fully matched entry does not
     // establish dependency initialization, callable behavior or guest execution.
-    std::cout << R"({"executed":false,"profile":"scoped","eager":)" << eager.size()
+    const auto unqualified = std::ranges::count_if(m.dependencies, [&](const auto& dep) {
+        return !plan.stateless_dependencies.contains(dep);
+    });
+    if (finding.reason.empty() && !unresolved.empty()) finding.reason = "unresolved_eager_import";
+    if (finding.reason.empty() && unqualified) finding.reason = "unqualified_dependency";
+    finding.print();
+    std::cout << R"(,"eager":)" << eager.size() << R"(,"unresolved_eager_objects":)" << missing_objects
               << R"(,"data":)" << data.size() << R"(,"functions":)" << functions.size()
               << R"(,"terminal":)" << stops.size() << R"(,"unresolved":)" << unresolved.size()
               << R"(,"eager_slots":)" << bound << R"(,"deferred_slots":)" << deferred
               << R"(,"rejected_slots":)" << rejected << R"(,"startup_issues":)" << issues.size()
-              << R"(,"unqualified_dependencies":)"
-              << std::ranges::count_if(m.dependencies, [&](const auto& dep) {
-                    return !plan.stateless_dependencies.contains(dep);
-                 }) << "}\n";
+              << R"(,"unqualified_dependencies":)" << unqualified << "}\n";
     return std::cout ? 0 : 1;
+}
+
+inline int startup_inventory(const char* source) {
+    StartupFinding finding;
+    try {
+        return inspect_startup(source, finding);
+    } catch (const std::exception& error) {
+        if (finding.reason.empty()) finding.reason = startup_reason(error.what());
+        finding.print();
+        std::cout << "}\n";
+        return 1;
+    }
 }
 }

@@ -20,6 +20,7 @@
 #include "services/scoped_audio.hpp"
 #include "services/scoped_ajm.hpp"
 #include "services/scoped_dialogs.hpp"
+#include "services/callback_nids.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
 #include "services/scoped_vm.hpp"
@@ -82,7 +83,7 @@ struct ScopedCall {
 
 // ps5rs 6122a08e libScePosix.txt. AnyPS5 7251c7a8 Pthread/Posix/Thread.cpp.
 inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
-    "Jmi+9w9u0E4", "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
+    services::posix_thread_create_nid, "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
 };
 
 inline constexpr std::string_view scoped_kernel_join_nid = "onNY9Byn-W8";

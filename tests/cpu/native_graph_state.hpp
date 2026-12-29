@@ -129,7 +129,14 @@ Stats RUN_GRAPH(State& s, Run cfg) {
         memory.discard_unpublished(data+s.page.size(),4096);
     }
     if (cfg.protect) memory.protect(data+4096,4096,6);
-    if (cfg.mutate) { text[start] ^= 1; memory.bump_text_epoch(); }
+    if (cfg.mutate) {
+        // Refusing the changed image clears the lookup table. Revalidate the
+        // restored bytes before the next independent case looks up its PC.
+        text[start] ^= 1;
+        memory.bump_text_epoch();
+        if (!dispatch.validate_generation(memory))
+            throw std::runtime_error("restored synthetic image rejected");
+    }
     if (std::memcmp(text,image,sizeof(image))) throw std::runtime_error("text modified");
     Stats result{dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges,
             dispatch.links.offset_probes,dispatch.links.offset_misses,dispatch.links.offset_reuses,

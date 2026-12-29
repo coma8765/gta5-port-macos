@@ -108,7 +108,33 @@ int main() {
     check(call("+yqjab2fUJA")==0x80550003 && !call("+yqjab2fUJA",100));
     check(call("+yqjab2fUJA",200)==0x80550008 && !call("-Rjp3-YViXc"));
     check(call("-Rjp3-YViXc")==0x80550009 && !call("+yqjab2fUJA",200));
-    check(call("hw5KNqAAels")==0x80550003 && call("hw5KNqAAels",100)==0x8055001d);
+    auto add = [&](uint64_t target, uint64_t user = 0) {
+        return np.dispatch("qQJfO8HAiaY", m, {.rdi=target, .rsi=user});
+    };
+    auto remove_reach = [&] { return np.dispatch("cRILAEvn+9M", m, {}); };
+    check(!np.poll().next(np).target && remove_reach()==0x80550009);
+    check(call("hw5KNqAAels")==0x80550003 && !call("hw5KNqAAels",100,200));
+    check(call("hw5KNqAAels",101)==0x80550008 && !remove_reach());
+    check(!np.poll().next(np).target && !call("hw5KNqAAels",101,201));
+    check(add(0)==0x80550003 && call("M3wFXbYQtAA",0)==0x80550015);
+    for (unsigned i=1; i<=8; ++i) check(add(1000+i,2000+i)==i);
+    check(add(1003,99)==0x80550008 && add(1009)==0x8055001d);
+    check(!call("M3wFXbYQtAA",2) && add(1009,3009)==2 && !call("M3wFXbYQtAA",8));
+    auto poll=np.poll();
+    // Replacing a registration during delivery leaves the claimed snapshot intact.
+    check(!call("M3wFXbYQtAA",3) && add(1010,3010)==3);
+    for (unsigned i=1; i<=7; ++i) {
+        const auto event=poll.next(np);
+        check(event.target==(i==2 ? 1009 : 1000+i) && event.user==(i==2 ? 3009 : 2000+i) && event.state==1);
+    }
+    check(!remove_reach() && !poll.next(np).target);
+    check(!call("hw5KNqAAels",102,202));
+    auto next=np.poll();
+    check(next.next(np).target==1010);
+    const auto reach_event=next.next(np);
+    check(reach_event.target==102 && reach_event.user==202 && !reach_event.state);
+    check(!next.next(np).target && !np.poll().next(np).target);
+    check(!remove_reach() && !call("hw5KNqAAels",103,203));
     check(call("M3wFXbYQtAA",8)==0x80550009 && call("M3wFXbYQtAA",9)==0x80550015);
     check(call("eiqMCt9UshI",UINT64_MAX)==0x80550003 && call("eiqMCt9UshI",100)==0x80550011);
     m.data.fill(0); m.data[100]=24;
@@ -127,6 +153,10 @@ int main() {
     restored.checkpoint(load); other.checkpoint(load);
     check(pos==fields.size() && restored.premium_callback==200 && restored.share_callback==100 &&
           restored.share_userdata==101 && restored.ent_ready && restored.shareplay_ready);
+    auto saved=other.poll();
+    check(saved.next(other).user==203 && !saved.next(other).target);
+    check(!other.poll().next(other).target && np.poll().next(np).user==203);
+    check(other.dispatch("qQJfO8HAiaY",m,{.rdi=1001})==0x80550008);
     check(!np.dispatch("S7QTn72PrDw",m,{.rdi=id}));
     check(call("uqcPJLWL08M",id,200)==0x80550014 && call("OzKvTvg3ZYU",id)==0x80550014);
     check(np.dispatch("GpLQDNKICac",m,{})==id && call("uqcPJLWL08M",id,200)==0x80550015);

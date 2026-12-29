@@ -13,7 +13,7 @@
 
 using namespace ps5::cpu;
 namespace {
-#include "native_owner.inc"
+#include PS5_TEST_OWNER_IMAGE
 using Clock = std::chrono::steady_clock;
 constexpr auto unlimited = Clock::time_point::max();
 constexpr uint64_t data = code+16384, output = data+128, hole = data+32768;
@@ -21,6 +21,11 @@ using Lanes = std::array<uint8_t,32>;
 
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
+}
+
+void check_loop(const Exit& e, uint64_t start, uint64_t eax=0x69) {
+    check(e.reason == Reason::service && e.trap_pc == start+10 && e.state.rip == start+11 &&
+          e.state.rax == eax && !e.state.rcx, "unexpected loop result");
 }
 
 Registers seed(uint64_t pc, uint64_t count) {
@@ -68,6 +73,8 @@ void verify(Engine& cpu) {
         return b;
     };
     const auto full = compare(0,rounds,Reason::service);
+    check_loop(full,code);
+    if constexpr (loop_only) return;
     const auto mixed = compare(32,rounds,Reason::service);
     check(full.state.rax == mixed.state.rax && !mixed.state.rcx, "unequal loop work");
     const auto before = compare(64,1,Reason::stopped,code+70);
@@ -105,6 +112,7 @@ void verify(Engine& cpu) {
     check(b.reason == Reason::service && observe(a) == observe(b) && banks(*ref) == banks(cpu),
           "finite mixed continuation");
     cpu.profile_frame(++frame);
+    check_loop(compare(checked_offset,rounds,Reason::service),code+checked_offset);
 }
 
 void benchmark(Engine& cpu) {
@@ -112,6 +120,7 @@ void benchmark(Engine& cpu) {
     uint32_t expected = 0xffffffff;
     for (unsigned i=0; i<count; ++i) expected = (expected+1)^0x55;
     for (unsigned offset : {0u,32u}) {
+        if (loop_only && offset) break; // Static input has no profile gap.
         std::array<uint64_t,31> samples;
         for (unsigned n=0; n<samples.size()+2; ++n) {
             cpu.reset_thread(0,seed(code+offset,count));
@@ -133,21 +142,25 @@ int main(int argc, char** argv) try {
     auto cpu = fexcore();
     enable_native_instruction_guard(*cpu);
     const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
+    const bool wrong = argc == 2 && std::string_view(argv[1]) == "--wrong-image";
+    const bool timed = argc == 2 && std::string_view(argv[1]) == "--benchmark";
+    if (loop_only && argc != 1 && !wrong && !timed) return 2;
     setup(*cpu,split);
+    if (wrong) cpu->write(code,std::array<uint8_t,1>{0x29}); // SUB replaces ADD before admission.
     check(arm_native_active(*cpu), "missing generated dispatcher");
-    if (split) {
-        // All instruction bytes still match, but the file-backed range
-        // crosses into an unrelated allocation.
+    if (split || wrong) {
+        // Split preserves the bytes across two allocations. Wrong preserves
+        // the original contiguous extent with a different instruction.
         check(!prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
-              !arm_session_active(*cpu), "split image admitted");
+              !arm_session_active(*cpu), "incompatible image admitted");
         const auto result = cpu->run(0,512001,unlimited);
         cpu->profile_frame(1);
-        check(result.reason == Reason::service && !result.state.rcx, "checked fallback");
+        check_loop(result,code,wrong ? 0xffffffab : 0x69);
         return 0;
     }
     check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
           arm_session_active(*cpu), "admission");
-    if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark(*cpu);
+    if (timed) benchmark(*cpu);
     else verify(*cpu);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_owner %s\n",e.what());

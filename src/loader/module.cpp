@@ -217,9 +217,11 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
             if (imports && !counts && tags.contains(tag) &&
                 (tag == 24 || tag == 30 || tag == 0x6ffffffb))
                 refs->invalid = true;
-            if (refs && tags.contains(tag) &&
-                (tag == 4 || tag == 5 || tag == 6 || tag == 10 || tag == 11 || tag == 0x6ffffef5))
-                refs->invalid = true;
+            if (tags.contains(tag) &&
+                (tag == 4 || tag == 5 || tag == 6 || tag == 10 || tag == 11 || tag == 0x6ffffef5)) {
+                m.ambiguous_symbols = true;
+                if (refs) refs->invalid = true;
+            }
             tags[tag] = value;
         }
     }
@@ -408,6 +410,10 @@ Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeI
         auto ph = headers.subspan(i * 56, 56);
         auto kind = get<uint32_t>(ph, 0);
         Segment seg{get(ph, 8), get(ph, 16), get(ph, 32), get(ph, 40), get<uint32_t>(ph, 4)};
+        if (kind == 0x6474e550) { // PT_GNU_EH_FRAME, unverified until static extraction
+            m.eh_frame_hdr = m.eh_frame_hdr ? Segment{} : seg;
+            continue;
+        }
         if (kind != 1 && kind != 2 && kind != 7) continue;
         auto align = seg.align = get(ph, 48);
         if (seg.memsz < seg.filesz || seg.memsz > (1ull << 30) ||
