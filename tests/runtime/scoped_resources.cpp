@@ -106,16 +106,46 @@ int main() try {
             check(fs::exists(root / gpu::stream::rejection_name) == !committed);
             check(!fs::exists(root / "1"));
         }
-        const auto timeout = fs::path(dir) / "timeout";
-        std::optional<ScopedCapture> timed(std::in_place, timeout.c_str());
+        // An exact one-event allowance must not reset on retirement.
+        const auto limited = fs::path(dir) / "limited";
+        const auto bytes = gpu::encode_submission(raw).size() + gpu::stream::encode_ranges({}, {}).size();
+        std::optional<ScopedCapture> bounded(std::in_place, limited.c_str(), bytes);
+        unsigned effects = 0;
+        for (int i = 0; i < 3; ++i) {
+            bounded->stage(*engine, slot, mappings, shaders, raw, nullptr);
+            observe_submission(bounded, "execute", nullptr, [&] {
+                ++effects;
+                bounded->committed();
+            });
+            bounded->publish();
+            bounded->retire();
+            ++raw.sequence;
+        }
+        check(effects == 3 && !fs::exists(limited / "2"));
         try {
-            observe_submission(timed, "snapshot", nullptr, [] { throw std::runtime_error("deadline"); });
+            observe_submission(bounded, "classify", &raw, [] { throw std::runtime_error("original_failure"); });
             check(false);
         } catch (const std::runtime_error& e) {
-            check(std::string_view(e.what()) == "deadline");
+            check(std::string_view(e.what()) == "original_failure");
         }
-        timed->finish();
-        check(!fs::exists(timeout / gpu::stream::rejection_name));
+        bounded->finish();
+        std::ifstream journal(limited / gpu::stream::index_name);
+        const std::string records{std::istreambuf_iterator<char>(journal), {}};
+        check(records.find("retire 1\ncapture_limit\nend 1 ") != std::string::npos);
+        check(fs::exists(limited / gpu::stream::rejection_name));
+        for (bool combined : {false, true}) {
+            const auto timeout = fs::path(dir) / (combined ? "combined-timeout" : "timeout");
+            std::optional<ScopedCapture> timed(std::in_place, timeout.c_str(),
+                                               combined ? ScopedCapture::native_limit : SIZE_MAX);
+            try {
+                observe_submission(timed, "snapshot", nullptr, [] { throw std::runtime_error("deadline"); });
+                check(false);
+            } catch (const std::runtime_error& e) {
+                check(std::string_view(e.what()) == "deadline");
+            }
+            timed->finish();
+            check(!fs::exists(timeout / gpu::stream::rejection_name));
+        }
         fs::remove_all(dir);
     }
     check(!shaders.create(engine->memory(), slot+8, header, code, [](auto...) { return true; }));

@@ -36,6 +36,19 @@ with tempfile.TemporaryDirectory() as temp:
     prefix = root / "prefix"
     subprocess.run([fixture, prefix, "prefix"], check=True)
     assert not (prefix / "rejected.ps5gpu").exists()
+    # The same replayable packets must not certify an unrelated restored suffix.
+    gap, dest = root / "gap", root / "gap-out"
+    subprocess.run([fixture, gap, "gap"], check=True)
+    for rows in (run(gap), run(gap, dest, 1)):
+        assert rows[0]["type"] == "missing_prefix"
+        assert rows[-2]["replay"] == "missing_evidence" and not rows[-2]["prefix_complete"]
+        assert rows[-1]["frames"] == 0 and not dest.exists()
+    limited = root / "limited"
+    subprocess.run([fixture, limited, "limited"], check=True)
+    rows = run(limited, root / "limited-out", 1)
+    assert rows[-2]["reason"] == "original_failure" and rows[-2]["stage"] == "execute"
+    assert rows[-2]["replay"] == "missing_evidence" and not rows[-2]["commands_complete"]
+    assert rows[-1]["submissions"] == 0 and not (limited / "1").exists()
     for mode, outcome in [("reject", "reproduced"), ("missing", "missing_evidence"),
                           ("mismatch", "mismatch"), ("success", "mismatch"), ("no-root", "missing_evidence")]:
         path = root / mode

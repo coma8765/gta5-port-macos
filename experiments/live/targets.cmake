@@ -251,7 +251,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     if(PS5_ARM_STATIC_LAUNCH)
         add_test(NAME runtime.native_checkpoint_graphics COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint.py" "${CMAKE_BINARY_DIR}"
-            "$<TARGET_FILE:scoped_validation_fixture>")
+            "$<TARGET_FILE:scoped_validation_fixture>" "$<TARGET_FILE:gpu_replay>")
         set_tests_properties(runtime.native_checkpoint_graphics PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
     endif()
     if(TARGET native_owner_test)

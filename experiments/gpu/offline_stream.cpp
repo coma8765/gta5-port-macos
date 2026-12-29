@@ -39,7 +39,7 @@ struct Prefix {
     size_t length{};
     uint32_t crc{};
     Order order;
-    bool seen_graphics{};
+    bool seen_graphics{}, missing_prefix{};
 };
 
 std::vector<Entry> journal(const fs::path& directory, Prefix& prefix) {
@@ -47,9 +47,12 @@ std::vector<Entry> journal(const fs::path& directory, Prefix& prefix) {
     std::string_view data(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     require(data.starts_with("PS5GPU 1\n"), "invalid_capture_version");
     data.remove_prefix(9);
+    constexpr std::string_view gap = "missing_prefix\n";
+    const bool missing_prefix = data.starts_with(gap);
+    if (missing_prefix) data.remove_prefix(gap.size());
     Order order;
     std::vector<Entry> entries;
-    bool pending = false, seen_graphics = false;
+    bool pending = false, seen_graphics = false, limited = false;
     while (!data.empty()) {
         const auto start = bytes.size() - data.size();
         auto n = data.find('\n');
@@ -71,7 +74,11 @@ std::vector<Entry> journal(const fs::path& directory, Prefix& prefix) {
             return value;
         };
         auto kind = field();
-        if (kind == "submit") {
+        require(!limited || kind == "end", "invalid_capture_limit");
+        if (kind == "capture_limit") {
+            require(!pending, "invalid_capture_limit");
+            limited = true;
+        } else if (kind == "submit") {
             require(!pending && entries.size() < max_events && number() == entries.size()+1,
                     "invalid_capture_order");
             auto& item = entries.emplace_back();
@@ -122,7 +129,7 @@ std::vector<Entry> journal(const fs::path& directory, Prefix& prefix) {
         } else if (kind == "end") {
             require(number() == entries.size() && number() == checksum(std::span(bytes).first(start)) &&
                     line.empty() && data.empty(), "capture_index_mismatch");
-            prefix = {bytes.size(), checksum(bytes), std::move(order), seen_graphics};
+            prefix = {bytes.size(), checksum(bytes), std::move(order), seen_graphics, missing_prefix || limited};
             return entries;
         } else throw Error{"unknown_capture_record", start};
         require(line.empty(), "trailing_capture_field");
@@ -268,7 +275,8 @@ bool diagnostic(const fs::path& path, Prefix& prefix, size_t count, OfflineRende
         row << R"(,"queue_id":)" << capture->queue_id << R"(,"sequence":)" << capture->sequence
             << R"(,"missing_ranges":)" << missing.size();
     }
-    std::string_view outcome = !complete ? "missing_evidence" : "not_requested";
+    if (prefix.missing_prefix) row << R"(,"prefix_complete":false)";
+    std::string_view outcome = (!complete || prefix.missing_prefix) ? "missing_evidence" : "not_requested";
     if (renderer && complete) {
         outcome = "mismatch";
         try {
@@ -303,7 +311,11 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
         auto entries = inventory(input, prefix);
         const auto sidecar = fs::path(input) / rejection_name;
         const bool rejected = prefix.length && !probe_index && fs::exists(sidecar);
-        require(!entries.empty() || rejected, "no_submissions");
+        if (prefix.missing_prefix) {
+            std::cout << "{\"type\":\"missing_prefix\",\"prefix_complete\":false}\n";
+            require(!probe_index, "missing_capture_prefix");
+        }
+        require(!entries.empty() || rejected || prefix.missing_prefix, "no_submissions");
         require(!rejected || entries.empty() || entries.back().retired, "rejection_after_pending");
         auto decimal = [](std::string_view field) {
             size_t value{};
@@ -315,7 +327,7 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
         const size_t selected = probe_index ? decimal(probe_index) : 0;
         if (probe_index) require(selected && selected <= entries.size(), "invalid_dispatch_index");
         std::optional<OfflineRenderer> renderer;
-        if (output) {
+        if (output && !prefix.missing_prefix) {
             require(mkdir(output, 0700) == 0, "output_directory_create");
             renderer.emplace(output);
         }
@@ -454,7 +466,7 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                   << R"(","submissions":)" << index << R"(,"failed_inputs":)" << failures
                   << R"(,"blank_flips":)" << blanks
                   << R"(,"frames":)" << frames << "}\n";
-        return !matched || failures || !std::cout ? 1 : 0;
+        return (output && prefix.missing_prefix) || !matched || failures || !std::cout ? 1 : 0;
     } catch (const Error& e) {
         error_record(index, e);
     } catch (const std::exception&) {
