@@ -2,7 +2,7 @@
 #include "gpu/dcc_sample.hpp"
 
 namespace ps5::gpu {
-enum class IndexedAttachmentFormat { rgb10a2_dcc, bgra8_linear, bgra8_tiled };
+enum class IndexedAttachmentFormat { rgb10a2_dcc, bgra8_linear, bgra8_tiled, rg16_float_linear };
 
 struct IndexedAttachment {
     IndexedAttachmentFormat format;
@@ -38,13 +38,15 @@ inline IndexedAttachment indexed_attachment_from_cx(auto&& get, bool retained=fa
         const auto tiles=rgba_tiles(color,width,height);
         return {IndexedAttachmentFormat::bgra8_tiled,{color,tiles.size},{},width,height,width*4};
     }
-    if (info == 0x8828 && control == 0x48 && mode == 0x4dc00000 && !keys && !fmask) {
+    const bool rg16 = info == 0x40714;
+    if ((info == 0x8828 || rg16) && control == 0x48 && mode == 0x4dc00000 && !keys && !fmask) {
         // SW_LINEAR dense rows must already satisfy the 256-byte pitch.
         const size_t bytes = size_t(width)*4*height;
         if (!color || width*4 % 256)
-            throw Error{"invalid_linear_bgra_extent",0,color,bytes,"resource"};
+            throw Error{rg16 ? "invalid_linear_rg16_extent" : "invalid_linear_bgra_extent",0,color,bytes,"resource"};
         check_resource_range(color,bytes);
-        return {IndexedAttachmentFormat::bgra8_linear,{color,bytes},{},width,height,width*4};
+        return {rg16 ? IndexedAttachmentFormat::rg16_float_linear : IndexedAttachmentFormat::bgra8_linear,
+                {color,bytes},{},width,height,width*4};
     }
     throw Error{"unsupported_indexed_attachment_layout",0};
 }

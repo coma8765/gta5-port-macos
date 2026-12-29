@@ -68,6 +68,8 @@ class ScopedWriteSet {
         bool replaced{};
         // Only a checked R64KB_X BGRA8 dispatch may bind a tiled target.
         std::optional<gpu::TiledSurface> tiled;
+        uint32_t rg16_width{};
+        bool rendered{};
     };
     std::vector<ComputeImage> compute_images;
     // A split store is still one logical image for forwarding. Keep DCC
@@ -762,10 +764,24 @@ private:
     // Called only after encode_dense_image verifies a complete dispatch.
     // Unlike tiled copies, this packed byte stream can be divided at VM
     // page boundaries. No intersection authorizes any other operation.
-    void stage_compute_image(uint64_t address, std::span<const uint8_t> data) {
+    void stage_compute_image(uint64_t address, std::span<const uint8_t> data, uint32_t rg16_width = 0,
+                             std::span<const uint8_t> observed = {}) {
         begin();
         verify_owners();
         const auto n = data.size();
+        // Only a complete RG16 clear can supersede a rendered RG16 plane.
+        // The first allocation still owns the snapshot and rollback slots.
+        if (rg16_width && observed.empty()) {
+            for (auto& image : compute_images) {
+                if (!image.rendered || image.rg16_width != rg16_width ||
+                    image.range.address != address || image.range.bytes != n) continue;
+                check_compute_image(image);
+                std::memcpy(pending.data()+writes[image.first].offset,data.data(),n);
+                image.rendered = false;
+                closed = false;
+                return;
+            }
+        }
         if (!address || !n || n > (4u<<20) || n > (8u<<20) - dense_bytes ||
             address % 65536 || n % 65536 || address > UINT64_MAX-n)
             throw std::runtime_error("invalid_scoped_dense_image");
@@ -798,13 +814,47 @@ private:
         const auto first = writes.size();
         dense_bytes += n;
         for (auto [at,len] : parts) {
-            append(at,data.subspan(at-address,len),false,true);
+            const auto raw = observed.empty() ? observed : observed.subspan(at-address,len);
+            append(at,data.subspan(at-address,len),false,true,nullptr,raw);
             begin();
         }
-        compute_images.push_back({{address,n},first,writes.size()});
+        compute_images.push_back({{address,n},first,writes.size(),false,{},rg16_width});
         closed = false;
     }
 public:
+    // Load, render and replace one complete linear RG16 plane. No other
+    // attachment, clear format or partial alias can lend its pending bytes.
+    void stage_rg16_draw(gpu::BufferRange color, uint32_t width, uint32_t height, auto&& draw) try {
+        const auto [address,n] = color;
+        if (closed || !width || !height || width>16384 || height>16384 ||
+            width%128 || height%128 || address%65536 || n!=size_t(width)*height*4 || n>(4u<<20))
+            throw std::runtime_error("invalid_rg16_attachment");
+        verify_owners();
+        std::vector<uint8_t> initial(n);
+        size_t index = 0;
+        while (index<compute_images.size() && compute_images[index].range.address!=address) ++index;
+        if (index==compute_images.size()) {
+            read_wave_range(address,initial,true);
+            stage_compute_image(address,initial,width,initial);
+        } else {
+            const auto& plane = compute_images[index];
+            if (plane.rg16_width!=width || plane.range.bytes!=n)
+                throw std::runtime_error("mismatched_rg16_attachment");
+            read_ordered_image(address,initial);
+        }
+        const auto result = draw(std::span<const uint8_t>(initial));
+        begin();
+        verify_owners();
+        auto& plane = compute_images.at(index);
+        check_compute_image(plane);
+        auto pixels = std::span(pending).subspan(writes[plane.first].offset,n);
+        if (result.size()!=n || !std::ranges::equal(pixels,initial))
+            throw std::runtime_error("invalid_rg16_version");
+        std::memcpy(pixels.data(),result.data(),n);
+        plane.rendered = true;
+        closed = false;
+    } catch (...) { discard(); throw; }
+
     // Only the queue owner wrapping one verified dense compute dispatch
     // obtains a producer. Ordinary feedback, copy and attachment stores
     // do not grant permission to replace their output.
@@ -896,7 +946,7 @@ private:
             throw std::runtime_error("invalid_scoped_image_producer");
         auto& image = compute_images[producer.index];
         const auto n = image.range.bytes;
-        if (image.replaced || image.tiled != tiled || image.range.address != address ||
+        if (image.replaced || image.rg16_width || image.tiled != tiled || image.range.address != address ||
             n != result.size() || consumed.size() != n)
             throw std::runtime_error("invalid_scoped_image_producer");
         verify_owners();

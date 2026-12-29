@@ -55,6 +55,18 @@ int main() try {
     c[0x321] = c[0x3a0] = c[0x325] = c[0x3a8] = 0;
     c[0x3b8] = 0x4dc00000;
     c[0x3b0] = (255u<<14)|255;
+    auto rg = linear;
+    rg.cx[0x31c] = 0x40714;
+    for (auto mask : {3u,15u}) {
+        rg.cx[0x8e] = mask;
+        const auto plane = resolve_indexed_attachment(rg);
+        check(plane.format == IndexedAttachmentFormat::rg16_float_linear &&
+              plane.row_bytes == 1024 && plane.color.bytes == 262144 && !plane.keys.bytes);
+    }
+    reject(rg,[](auto& cx){ cx[0x8e] = 1; },"unsupported_indexed_attachment_exports");
+    reject(linear,[](auto& cx){ cx[0x8e] = 3; },"unsupported_indexed_attachment_exports");
+    reject(rg,[](auto& cx){ cx[0x3b8] = 0x4dc6c000; },"unsupported_indexed_attachment_layout");
+    reject(rg,[](auto& cx){ cx[0x325] = 1; },"unsupported_indexed_attachment_layout");
     auto tiled = linear;
     tiled.cx[0x3b8] = 0x4dc6c000;
     reject(tiled,[](auto&) {},"unsupported_indexed_attachment_layout");
