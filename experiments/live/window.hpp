@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 namespace ps5::runtime::live_profile {
 // Mirror keyboard directions on the left stick, as in scripted gameplay.
@@ -33,6 +34,14 @@ struct DisplayFrame {
 struct Window {
     std::shared_ptr<macos::PadChannel> pad = std::make_shared<macos::PadChannel>();
     services::Pad::Source pad_source() const { return macos::pad_source(pad); }
+    // The window thread owns both held keys and the channel writer.
+    // Drop all input from the loading period before creating a new reader.
+    std::function<bool()> reset_pad;
+    services::Pad::Source resume_pad_source() const {
+        if (!pad || !reset_pad || !reset_pad())
+            throw std::runtime_error("window_pad_reset_failed");
+        return pad_source();
+    }
     enum class Audio { muted, buffering, playing, unavailable };
     std::atomic<Audio> audio{Audio::muted};
     std::atomic<bool> closed{};

@@ -5,6 +5,7 @@
 #include "compiled_artifact.hpp"
 #include "../live/uma_transaction.hpp"
 #include "indexed_batch.hpp"
+#include "indexed_array_texture.hpp"
 #include "indexed_pair_metal.hpp"
 #include "host_timing.hpp"
 #include "realtime_surface_write.hpp"
@@ -233,6 +234,13 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     if (id offset = fields[@"memory_offset_dword"]) module.memory_offset_dword = word(offset);
     if (id count = fields[@"shader_data_dwords"]) module.shader_data_dwords = word(count);
     if (id registers = fields[@"shader_data_user_words"]) module.shader_data_user_words = words(registers);
+    if (id raw = fields[@"indexed_sampler_sites"]) {
+        if (!indexed || !reflection_hash || expected!=CompiledStage::fragment)
+            fail("invalid_indexed_literal_sampler");
+        const auto sites=words(raw);
+        if (sites.size()!=5) fail("invalid_indexed_literal_sampler");
+        std::ranges::copy(sites,module.indexed_sampler_sites.emplace().begin());
+    }
     if (!module.guest_entry || module.guest_entry % 4 || !module.runtime_abi ||
         code.size() % 4 || code.size() / 4 != word(fields[@"spirv_words"]))
         fail("invalid_compiled_stage_metadata");
@@ -2930,7 +2938,7 @@ namespace ps5::gpu {
 namespace {
 struct IndexedSlots {
     StageStorage<8> storage{};
-    Word texture{}, sampler{};
+    Word texture{}, sampler{}, layered{};
     bool push{};
 };
 
@@ -2938,7 +2946,7 @@ IndexedSlots indexed_slots(const CompiledModule& module, NSDictionary* abi, id<M
                            const std::vector<std::vector<uint8_t>>& buffers) {
     IndexedSlots slots;
     const bool vertex = module.stage == CompiledStage::vertex;
-    const auto resources = array(abi[@"resources"],3);
+    const auto resources = array(abi[@"resources"],4);
     if (![function.name isEqual:abi[@"entry_point"]] || resources.count != module.bindings.size())
         fail("invalid_indexed_metal_abi");
     if (id native = abi[@"native_barycentric"])
@@ -2955,7 +2963,7 @@ IndexedSlots indexed_slots(const CompiledModule& module, NSDictionary* abi, id<M
         fail("missing_indexed_metal_push");
     if (buffers.empty() ? abi[@"buffer_size_table_index"] != NSNull.null :
         word(abi[@"buffer_size_table_index"]) != 25) fail("invalid_indexed_size_table");
-    std::set<Word> consumed;
+    std::set<Word> consumed, textures;
     for (id item in resources) {
         auto row = object(item);
         const auto slot = word(row[@"binding"]), index = word(row[@"metal_index"]);
@@ -2972,12 +2980,16 @@ IndexedSlots indexed_slots(const CompiledModule& module, NSDictionary* abi, id<M
                 slots.storage.sizes[index+i] = Word(buffers[i].size());
             }
         } else if (it->kind == CompiledBindingKind::sampled_image) {
-            if (![@"sampled_image" isEqual:row[@"type"]] || index >= 128 ||
-                ![@"2d" isEqual:row[@"shape"]] || ![@"float" isEqual:row[@"sample_scalar"]])
+            if (![@"sampled_image" isEqual:row[@"type"]] || index >= 128 || it->count>128-index ||
+                ![@"float" isEqual:row[@"sample_scalar"]])
                 fail("invalid_indexed_metal_image");
-            slots.texture = index;
+            for (Word i=0; i<it->count; ++i)
+                if (!textures.insert(index+i).second) fail("indexed_pair_slot_collision");
+            if (it->image_shape==1 && [@"2d" isEqual:row[@"shape"]]) slots.texture=index;
+            else if (it->image_shape==2 && [@"2d_array" isEqual:row[@"shape"]]) slots.layered=index;
+            else fail("invalid_indexed_metal_image");
         } else {
-            if (![@"sampler" isEqual:row[@"type"]] || index >= 16) fail("invalid_indexed_metal_sampler");
+            if (![@"sampler" isEqual:row[@"type"]] || index >= 16 || it->count>16-index) fail("invalid_indexed_metal_sampler");
             slots.sampler = index;
         }
     }
@@ -3044,7 +3056,50 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
         }
         id<MTLTexture> image = nil;
         id<MTLSamplerState> sampler = nil;
-        if (!std::holds_alternative<std::monostate>(data.sample)) {
+        std::array<id<MTLTexture>,8> textures{};
+        id<MTLTexture> layered = nil;
+        id<MTLSamplerState> linear_sampler = nil;
+        const auto* ordered = std::get_if<IndexedOrderedSamples>(&data.sample);
+        if (ordered) {
+            auto desc = [MTLSamplerDescriptor new];
+            desc.normalizedCoordinates = YES;
+            desc.sAddressMode = desc.tAddressMode = desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
+            desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterNearest;
+            desc.mipFilter = MTLSamplerMipFilterNearest;
+            desc.lodMaxClamp = 4095.f/256.f;
+            sampler = [device newSamplerStateWithDescriptor:desc];
+            if (!sampler) fail("indexed_sample_upload");
+            if (ordered->linear_mask) {
+                desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterLinear;
+                linear_sampler = [device newSamplerStateWithDescriptor:desc];
+                if (!linear_sampler) fail("indexed_sample_upload");
+            }
+            for (size_t i=0; i<ordered->images.size(); ++i) {
+                const auto& [view,bytes,encoding] = ordered->images[i];
+                using Encoding = IndexedOrderedSamples::Image::Encoding;
+                const bool rg = view.format==TiledPixelFormat::rg16_float;
+                const auto format = rg ? MTLPixelFormatRG16Float :
+                    encoding==Encoding::r8 ? MTLPixelFormatR8Unorm :
+                    encoding==Encoding::bgra_srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
+                auto texture = metal::color_texture(device,format,view.width,view.height,MTLTextureUsageShaderRead);
+                std::vector<uint8_t> linear;
+                if (rg) {
+                    linear.resize(size_t(view.row_bytes())*view.height);
+                    realtime_detail::unpack_attachment(view,bytes,linear);
+                }
+                if (encoding==Encoding::r8) {
+                    if (!texture || bytes.size()!=size_t(view.width)*view.height) fail("indexed_sample_upload");
+                    [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                                 withBytes:bytes.data() bytesPerRow:view.width];
+                } else if (!metal::upload_color8(texture,0,rg ? linear : bytes,view.row_bytes()))
+                    fail("indexed_sample_upload");
+                textures.at(i)=texture;
+            }
+            if (ordered->layered)
+                layered=indexed_array_texture(device,*ordered->layered,[&](auto upload) {
+                    in.stream_array(*ordered->layered,upload);
+                });
+        } else if (!std::holds_alternative<std::monostate>(data.sample)) {
             auto desc = [MTLSamplerDescriptor new];
             desc.normalizedCoordinates = YES;
             desc.sAddressMode = desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -3096,7 +3151,14 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
             if (ps.push) bind_stage(device,encoder,ps.storage,false,in.draw.packet_word_offset,nullptr);
             for (size_t i = 0; i < streams.size(); ++i)
                 [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
-            if (image) {
+            if (ordered) {
+                if (layered) [encoder setFragmentTexture:layered atIndex:ps.layered];
+                for (size_t i=0; i<ordered->images.size(); ++i)
+                    [encoder setFragmentTexture:textures[i] atIndex:ps.texture+i];
+                for (size_t i=0; i<ordered->sampler_count; ++i)
+                    [encoder setFragmentSamplerState:((ordered->linear_mask & (1u<<i)) ? linear_sampler : sampler)
+                                           atIndex:ps.sampler+i];
+            } else if (image) {
                 [encoder setFragmentTexture:image atIndex:ps.texture];
                 [encoder setFragmentSamplerState:sampler atIndex:ps.sampler];
             }

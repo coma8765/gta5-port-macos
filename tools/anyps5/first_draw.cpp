@@ -1,4 +1,5 @@
 #include "indexed_stage_request.hpp"
+#include "indexed_literal_sampler.hpp"
 #include "indexed_vertex_launch.hpp"
 #include "../../experiments/live/scoped_indexed_context_wire.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -7,6 +8,7 @@
 #include <type_traits>
 
 #include "CacheKey.hpp"
+#include "ShaderDiskCache.hpp"
 #include "SceShaders.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
@@ -245,6 +247,14 @@ void write_metadata(const char* path, const RecompileResult& result, const auto&
     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(draw)>, IndexedSelection>) {
         if (fragment) {
             const indexed_request::Registers regs{draw.pass};
+            if (std::ranges::any_of(result.bindings,[](const auto& b) {
+                    return b.binding==69 && b.imageShape==DescriptorImageShape::Image2DArray;
+                })) {
+                if (const auto sites=indexed_literals::prove(binary.code)) {
+                    out << R"(,"indexed_sampler_sites":)";
+                    numbers(*sites);
+                }
+            }
             out << R"(,"color_exports":{"shader_mask":)" << require_context(regs, 0x8f)
                 << R"(,"target_mask":)" << require_context(regs, 0x8e)
                 << R"(,"export_formats":)" << require_context(regs, 0x1c5) << '}';
@@ -663,7 +673,7 @@ auto compile_indexed(const RecompileRequest& request) {
     return result;
 }
 
-int run_indexed(const char* path, std::string_view selector, const std::filesystem::path& directory, const char* context) {
+int run_indexed(const char* path, std::string_view selector, const std::filesystem::path& directory, const char* context, const char* terminal) {
     using namespace ps5::runtime::live_profile;
     size_t ordinal = 0;
     const auto end = selector.data() + selector.size();
@@ -676,7 +686,16 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
         // Only the verified window carries immutable display registers.
         // A bare PS5S has no registered display or inventory authority.
         if (context) return decode_indexed_context(capture,ordinal,read_file(context));
-        const auto plan = plan_scoped_indexed(capture);
+        std::optional<IndexedCommandChain> chain;
+        if (terminal) {
+            const auto data = read_file(terminal);
+            std::array<uint32_t,14> link{};
+            if (data.size()!=sizeof(link)) throw std::runtime_error("invalid_indexed_compiler_tail");
+            std::memcpy(link.data(),data.data(),sizeof(link));
+            chain.emplace(IndexedCommandChain::compiler_tail(capture.commands,link));
+        }
+        const auto plan = chain ? scoped_detail::scan_indexed(capture,false,nullptr,&*chain)
+                                : plan_scoped_indexed(capture);
         if (plan.handle || plan.offscreen_draw || ordinal >= plan.draws.size())
             throw std::runtime_error("unsupported_indexed_selection");
         std::vector<IndexedPassBindings> passes;
@@ -697,6 +716,9 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
         write_module((directory / "fragment.spv").c_str(), *fragment);
         write_metadata((directory / "fragment.json").c_str(), *fragment, draw, capture, hash, ps.shader);
     },context!=nullptr);
+    // This tool exits after one pair. Complete queued writes before a
+    // subsequent process attempts to verify the warm cache, if enabled.
+    ShaderDiskCache::Flush();
     return 0;
 }
 
@@ -773,7 +795,8 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 
 int main(int argc, char** argv) {
     const bool window = argc == 6 && std::string_view(argv[1]) == "--indexed-window";
-    const bool indexed = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
+    const bool tail = argc == 6 && std::string_view(argv[1]) == "--indexed-tail";
+    const bool indexed = tail || (argc == 5 && std::string_view(argv[1]) == "--indexed-pair");
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
@@ -783,7 +806,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        if (window || indexed) return run_indexed(path, argv[3], argv[4], window ? argv[5] : nullptr);
+        if (window || indexed) return run_indexed(path, argv[3], argv[4], window ? argv[5] : nullptr, tail ? argv[5] : nullptr);
         if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
                            compile_mode && argc == 5 ? argv[4] : nullptr, pair_mode ? argv[3] : nullptr);

@@ -173,6 +173,8 @@ public:
         require(address && bytes <= (4u<<20) && address <= (uint64_t{1}<<48)-bytes);
     }
 
+    size_t texel_count() const { return size_t(width)*height*depth; }
+
     bool in_bounds(std::span<const W> coords) const {
         require(coords.size() == (store ? 3 : 2));
         return coords[0] < width && coords[1] < height && (!store || coords[2] < depth);

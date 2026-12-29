@@ -20,6 +20,7 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
             draw.packet_word_offset == pass.draw && indexed_detail::get(pass.uc,0x242) == 4 &&
             (!pass.uc.contains(0x24b) || !pass.uc.at(0x24b)));
     std::optional<gpu::IndexedBindingInputs::ExtendedTable> extended;
+    std::optional<gpu::IndexedLiteralSampler> literal;
     std::vector<gpu::Snapshot> snapshots;
     for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
     auto stage = [&](bool vertex) {
@@ -33,6 +34,17 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
                 allocation.entry == (vertex ? draw.vertex : draw.fragment).guest_entry);
         gpu::IndexedStageInputs result{std::move(layout->direct),{}};
         for (gpu::Word i = 0; i < count; ++i) result.users.push_back(get(start+i));
+        const auto& sites = (vertex ? draw.vertex : draw.fragment).indexed_sampler_sites;
+        if (sites) {
+            require(!vertex && scope==IndexedBindingScope::independent);
+            const auto offset=allocation.entry-allocation.code.address;
+            auto bytes=std::span(allocation.code.bytes).subspan(offset);
+            require(bytes.size()%4==0 && bytes.size()<=65536);
+            std::vector<gpu::Word> code(bytes.size()/4);
+            std::memcpy(code.data(),bytes.data(),bytes.size());
+            literal=gpu::indexed_literal_sampler(code,*sites);
+            require(literal && result.layout.direct_images[literal->image_slot]);
+        }
         if (layout->extended_words) {
             require(!vertex && scope == IndexedBindingScope::independent);
             (void)gpu::indexed_extended_table(*layout,result.users,snapshots,pass.draw);
@@ -40,6 +52,20 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
         }
         return result;
     };
+    gpu::IndexedBindingInputs::OrderedRg16 rg16;
+    if constexpr (requires { request.memory.read_rg16(gpu::Word{},std::array<gpu::Word,8>{}); }) {
+        if (scope==IndexedBindingScope::independent)
+            rg16=[&request](auto slot,const auto& image) { return request.memory.read_rg16(slot,image); };
+    }
+    gpu::IndexedBindingInputs::StreamArray stream;
+    if constexpr (requires { request.memory.stream_array(gpu::Word{},std::array<gpu::Word,8>{},
+                                                        gpu::IndexedBindingInputs::Upload{}); }) {
+        if (scope==IndexedBindingScope::independent)
+            stream=[&request](const auto& use,const auto& upload) {
+                if (use.draw!=request.bindings.draw) throw gpu::Error{"invalid_indexed_array_binding",use.draw};
+                request.memory.stream_array(use.slot,use.descriptor,upload);
+            };
+    }
     return {draw,pass.index,indexed_detail::get(pass.uc,0x24a),stage(true),stage(false),
         [&request,snapshots=std::move(snapshots)](gpu::Address address, std::span<uint8_t> data) {
             const auto expected = gpu::resource_range(address,data.size(),snapshots);
@@ -51,6 +77,6 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
             if (!request.bind_dcc_sample) throw gpu::Error{"missing_indexed_sample",request.bindings.draw};
             const auto result = request.bind_dcc_sample(draw);
             return gpu::IndexedSampleView{result.layout,result.tiles};
-        },extended};
+        },extended,std::move(rg16),std::move(stream),literal};
 }
 }

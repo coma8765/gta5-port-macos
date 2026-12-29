@@ -101,6 +101,11 @@ class WindowTranslations:
 
 def build_pair(args, snapshot, pair, identity, context=None, translations=None):
     command = [args.first_draw, "--indexed-pair", snapshot, str(identity["ordinal"]), pair]
+    terminal = getattr(args, "terminal", None)
+    if terminal is not None:
+        require(context is None and terminal.stat().st_size == 56, "invalid_indexed_compiler_tail")
+        command[1] = "--indexed-tail"
+        command.append(terminal)
     if context is not None:
         command[1] = "--indexed-window"
         command.append(context)
@@ -233,6 +238,7 @@ if __name__ == "__main__":
     parser.add_argument("capture", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--terminal", type=Path)
     parser.add_argument("--window", type=Path)
     parser.add_argument("--window-sha256")
     parser.add_argument("--window-count", type=int, default=1)

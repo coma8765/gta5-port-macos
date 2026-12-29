@@ -92,4 +92,61 @@ static void delayed_grid_tests(std::span<const uint32_t> scratch) {
             catch (const gpu::Error& e) { check(e.offset == (at < launches[1] ? at-1 : launches[1])); }
         }
     }
+
+    // A full direct bank launches before a separately bound grid and
+    // its barrier. Neither binding may inherit a missing workgroup axis.
+    c.resources[1].bytes[48] = 9;
+    words.clear();
+    draws.clear();
+    launches.clear();
+    add({0xc0036300,wide,0,0x80000000,7,0xc0107600,0x240});
+    words.resize(words.size()+16,1);
+    launches.push_back(words.size());
+    add({0xc0031500,3,2,4,0x41});
+    grid(false);
+    barrier();
+    draw();
+    barrier();
+    add({0xc0064900,0x528,0x42000000,0x300000,0,42,0,0});
+    check(scoped_detail::scan_indexed(c,true).dispatches==launches);
+    check(plan_scoped_indexed(c).dispatches==launches);
+    const auto leading=fold();
+    check(leading.size()==2 && leading[0].code[0]==22 && leading[1].code[0]==11);
+    passes.clear();
+    check(scoped_indexed_draws(c,0,0,0,0,0,nullptr,launches,nullptr,&passes).empty());
+    check(passes.size()==1);
+    for (size_t i : {0u,1u}) {
+        auto& axis=c.resources[1-i].bytes[48];
+        axis=10;
+        try { (void)fold(); check(false); }
+        catch (const gpu::Error& e) { check(e.offset==launches[i]); }
+        axis=9;
+    }
+    for (auto pos : {launches[0]+1,launches[0]+4,launches[1]-55}) {
+        auto bad=c;
+        bad.commands.words[pos]=0;
+        for (bool preliminary : {true,false}) {
+            try { (void)scoped_detail::scan_indexed(bad,preliminary); check(false); }
+            catch (const gpu::Error& e) { check(e.offset==launches[0]); }
+        }
+    }
+    // A volume program must explicitly disable shared VGPRs in the
+    // same table. A preceding register value cannot supply the proof.
+    auto& sh=c.resources[1].bytes;
+    auto reg=[&](size_t off,W value){ std::memcpy(sh.data()+off,&value,4); };
+    reg(28,0xba0);
+    auto denied=[&]{
+        try { (void)fold(); check(false); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason)=="invalid_r16_upload_resources" && e.offset==launches[0]);
+        }
+    };
+    denied();
+    sh.resize(64);
+    words[4]=8;
+    reg(56,0x228);
+    reg(60,1);
+    denied();
+    reg(60,0);
+    check(fold().size()==launches.size());
 }

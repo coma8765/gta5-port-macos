@@ -1086,6 +1086,11 @@ if(PS5_FEXCORE)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" checked_vectors
                 REGEX "^#define FEXCORE_CHECKED_VEX_V1 ")
             if(checked_vectors)
+                if(NOT PS5_FEX_REPLAY)
+                    add_test(NAME cpu.checkpoint_fex COMMAND cpu_checkpoint_test --checked-fex)
+                    set_tests_properties(cpu.checkpoint_fex PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+                        ENVIRONMENT "PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_BANKS=1;PS5_FEX_LAZY_STATE=1;PS5_EXPERIMENT_ARM_COLD=0;PS5_FEX_EXPERIMENT_INVERT=0")
+                endif()
                 add_executable(cold_capability_test tests/cpu/cold_capability.cpp)
                 # Resolve the same compiler from a fixture-only object with JIT support vetoed.
                 add_executable(cold_unavailable_test tests/cpu/cold_capability.cpp src/cpu/cold_compiler.cpp)

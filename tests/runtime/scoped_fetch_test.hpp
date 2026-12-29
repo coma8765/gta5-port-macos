@@ -92,6 +92,15 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
         const auto it = std::ranges::find(resources,at,&gpu::Resource::address);
         return it != resources.end() && it->bytes.size() == bytes;
     };
+    {
+        auto pairs=input;
+        auto& w=pairs.commands.words;
+        w[14]=8u<<16;
+        w[16]=0x4022c;
+        check(has(observe(pairs),buffers+64,32));
+        w[13]+=2;
+        observe(pairs,buffers+66,32);
+    }
     // Packed array layers have independent Standard64KB padding. Even
     // two 1x1 layers require two tiles, and an oversized array must fail
     // at the consuming draw before reading an unbounded guest allocation.

@@ -281,6 +281,10 @@ struct Fixture {
 } // namespace
 int main() {
     static_assert(std::size(Batch4::imports) == 40);
+    check(Batch4::index(Batch4::fusion_postfix)==Batch4::Fuse);
+    check(Batch4::accepts("libSceAgc.prx","libSceAgc",Batch4::fusion_postfix));
+    check(!Batch4::accepts("libSceAgcDriver.prx","libSceAgc",Batch4::fusion_postfix));
+    check(!Batch4::accepts("libSceAgc.prx","libSceAgcDriver",Batch4::fusion_postfix));
     for (auto i : Batch4::imports) {
         check(Batch4::accepts(i.module, i.library, i.nid));
         check(!Batch4::accepts(i.module, "", i.nid) && !Batch4::accepts("", i.library, i.nid));

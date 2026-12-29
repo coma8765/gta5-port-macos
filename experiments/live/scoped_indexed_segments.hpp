@@ -2,6 +2,7 @@
 #include "runtime/agc_submission.hpp"
 #include "services/scoped_map.hpp"
 #include <cstring>
+#include "scoped_graphics_user.hpp"
 #include <optional>
 #include <span>
 #include <vector>
@@ -54,6 +55,60 @@ public:
     }
     const gpu::WordBuffer& commands() const { return logical; }
     const gpu::WordBuffer& root() const { return segments.front().physical; }
+    // Independent compilation consumes the original root draw offsets.
+    // The child can finish an existing barrier but cannot introduce a
+    // draw, dispatch, second jump or change the address of a stage input.
+    size_t restore_words(size_t at) const {
+        if (segments.size()!=2 || segments.back().first!=at || at<8) return 0;
+        size_t pos=at-8;
+        for (auto event : {0x407u,0x410u,0x2eu,0x2cu}) {
+            if (logical.words[pos]!=0xc0004600 || logical.words[pos+1]!=event) return 0;
+            pos+=2;
+        }
+        const auto tail=std::span(segments.back().physical.words);
+        size_t i=0;
+        while (i<tail.size()) {
+            const auto n=2+((tail[i]>>16)&0x3fffu);
+            if (n>tail.size()-i || !scoped_queue_user_write(tail.subspan(i,n))) break;
+            i+=n;
+        }
+        // The planner validates all scratch fields and both final releases.
+        if (!i || tail.size()-i!=47+16 || tail[i]!=0xc0081000 ||
+            tail[i+47]!=0xc0064900 || tail[i+55]!=0xc0064900) return 0;
+        return i;
+    }
+    std::span<const uint32_t> independent_link() const {
+        const size_t at=segments.front().count;
+        if (!restore_words(at))
+            throw gpu::Error{"unsupported_indexed_segment_route",at};
+        return std::span(root().words).subspan(at,14);
+    }
+
+    // Compiler-only view. Keep the original terminal packet separate from
+    // PS5S so its physical scratch location is checked without rewriting
+    // either the logical command bytes or their authenticated digest.
+    static IndexedCommandChain compiler_tail(const gpu::WordBuffer& joined,
+                                              std::span<const uint32_t> link) {
+        const auto& w=joined.words;
+        auto fail=[] { throw gpu::Error{"invalid_indexed_compiler_tail",0}; };
+        if (link.size()!=14 || link.front()!=jump || !terminal(link,0) || !link[10] || link[10]>=w.size() ||
+            w.size()>gpu::max_submission_words-14) fail();
+        const size_t at=w.size()-link[10];
+        const uint64_t next=link[8] | (uint64_t(link[9])<<32);
+        const size_t bytes=link[10]*4;
+        if (!next || next%4 || next>(uint64_t{1}<<48)-bytes ||
+            !joined.address || joined.address%4 || joined.address>(uint64_t{1}<<48)-(at+14)*4) fail();
+        gpu::WordBuffer parent{joined.address,{w.begin(),w.begin()+at}};
+        if (terminal(parent.words,0) || terminal(std::span(w).subspan(at),at)) fail();
+        parent.words.insert(parent.words.end(),link.begin(),link.end());
+        IndexedCommandChain result;
+        result.logical=joined;
+        result.segments.push_back({0,at,std::move(parent)});
+        if (result.overlaps(next,bytes)) fail();
+        result.segments.push_back({at,link[10],{next,{w.begin()+at,w.end()}}});
+        (void)result.independent_link();
+        return result;
+    }
     // Never synthesize an address from the concatenated stream. In
     // particular, a scratch sequence cannot straddle a segment boundary.
     uint64_t address(size_t offset,size_t count) const {
@@ -63,7 +118,7 @@ public:
         throw gpu::Error{"invalid_indexed_segment_span",offset};
     }
     void verify(cpu::Engine& engine,const services::ScopedMap& mappings,uint64_t packet) const {
-        if (packet!=descriptor || mappings.generation()!=generation)
+        if (!descriptor || packet!=descriptor || mappings.generation()!=generation)
             throw gpu::Error{"stale_indexed_segment_owner",0};
         for (const auto& segment:segments) {
             const auto& p=segment.physical;

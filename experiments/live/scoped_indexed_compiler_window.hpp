@@ -41,8 +41,8 @@ inline void project_direct(const IndexedPassBindings& pass, bool vertex,
             const A address=A(d[0]) | (A(d[1]&65535)<<32);
             const W stride=d[1]>>16;
             require(address && !(address%4) && d[2] &&
-                    ((stride==16 && (d[3]==0x5204 || d[3]==0x4dfac)) ||
-                     (stride==4 && (d[3]==0x1d22c || d[3]==0x39fac))));
+                    ((stride==16 && d[3]==0x4dfac) ||
+                     gpu::indexed_typed_storage(vertex,stride,d[3])));
             // Mirror Snapshotter::matrix only for the declared four-column
             // vertex input. A split matrix cannot authorize other storage.
             auto role = vertex && d[3]!=0x4dfac ? Source::vertex_input : Source::mapping;

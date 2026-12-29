@@ -245,6 +245,7 @@ inline constexpr BatchImport batch_imports[] = {
     {6, "libSceTextToSpeech2.prx", "libSceTextToSpeech2", "t4e879M-cSw", 257},
     {6, "libSceTextToSpeech2.prx", "libSceTextToSpeech2", "8ntsRd07EQA", 257},
     {6, "libSceTextToSpeech2.prx", "libSceTextToSpeech2", "08JSg9p6bgQ", 257},
+    {4, "libSceAgc.prx", "libSceAgc", services::Batch4::fusion_postfix, 257},
 };
 // Reserve the tail of the RX trampoline page. The catalog checks the
 // end of its 16-byte callback slots before installing any of these pairs.

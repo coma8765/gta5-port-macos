@@ -84,8 +84,7 @@ inline void stage_scoped_compute(const gpu::SubmissionCapture& capture, const Sc
         }
         require(stride == 4);
         const auto scalar = scoped_input_words<1>(capture, input->address);
-        std::vector<uint32_t> data(records, scalar[0]);
-        writes.stage(address, {reinterpret_cast<const uint8_t*>(data.data()), data.size() * 4});
+        writes.stage_scalar_fill(address,records,scalar[0]);
         return;
     }
     if (rgba && (p[1] > 1 || p[2] > 1)) {

@@ -17,56 +17,7 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_indexed_plan_test_failed");
 }
 
-// Inject one failure after a partial publication. The journal must restore
-// both that surface and all preceding stores through the same guest API.
-class InterruptedCommit final : public cpu::Engine {
-    struct Memory final : cpu::GuestMemory {
-        cpu::GuestMemory& guest;
-        unsigned calls{}, fail_at;
-        uint64_t failed_address{};
-        Memory(cpu::GuestMemory& guest, unsigned fail_at) : guest(guest), fail_at(fail_at) {}
-        cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
-            return guest.read(address,bytes);
-        }
-        std::optional<bool> compare_snapshot(uint64_t address, std::span<const uint8_t> expected) override {
-            std::vector<uint8_t> live(expected.size());
-            if (read(address,live) != cpu::CopyResult::ok) return std::nullopt;
-            return std::ranges::equal(live,expected);
-        }
-        cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
-            if (++calls != fail_at) return guest.write(address,bytes);
-            failed_address = address;
-            check(guest.write(address,bytes.first(bytes.size()/2)) == cpu::CopyResult::ok);
-            return cpu::CopyResult::protected_access;
-        }
-    } proxy;
-    cpu::Engine& engine;
-    uint64_t device;
-public:
-    explicit InterruptedCommit(cpu::Engine& engine, uint64_t device=0, unsigned fail_at=3)
-        : proxy(engine.memory(),fail_at), engine(engine), device(device) {}
-    unsigned calls() const { return proxy.calls; }
-    uint64_t failed_address() const { return proxy.failed_address; }
-    cpu::GuestMemory& memory() override { return proxy; }
-    bool gpu_readable(uint64_t at, uint64_t n) const override { return engine.gpu_readable(at,n); }
-    bool gpu_writable(uint64_t at, uint64_t n) const override { return engine.gpu_writable(at,n); }
-    void map(uint64_t,uint64_t,unsigned) override { check(false); }
-    void read(uint64_t at,std::span<uint8_t> bytes) override {
-        check(device && at == device && bytes.size() == 65536);
-        engine.read(at,bytes);
-    }
-    void write(uint64_t at,std::span<const uint8_t> bytes) override {
-        check(device && at == device && bytes.size() == 65536);
-        engine.write(at,bytes);
-    }
-    unsigned create(cpu::Registers) override { throw std::runtime_error("unexpected_create"); }
-    void set_r11(unsigned,uint64_t) override { check(false); }
-    cpu::Exit run(unsigned,uint64_t,std::chrono::steady_clock::time_point,uint64_t) override {
-        throw std::runtime_error("unexpected_run");
-    }
-    bool began_execution() const override { return false; }
-    void cancel() override { check(false); }
-};
+#include "interrupted_commit.hpp"
 }
 
 #include "scoped_indexed_import_test.hpp"
@@ -681,7 +632,7 @@ int main() try {
             return input;
         };
         const auto split = plan_scoped_indexed(mixed_run(482));
-        check(split.pre_wait_count == 482 && split.draws.size() == 484 &&
+        check(split.mixed_display() && split.pre_wait_count == 482 && split.draws.size() == 484 &&
               split.draws[481] < split.render_wait && split.draws[482] > split.render_wait);
         auto input = mixed_run(4094);
         check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
@@ -714,7 +665,17 @@ int main() try {
             invalid(changed);
         };
         corrupt(33,gpu::generic_vertex_budget / 6); // unresolved UC still costs expanded indices
-        corrupt(53,0x240); // compute bank between draws
+        corrupt(53,0x240); // not a complete compute user restore
+        {
+            auto changed=input;
+            auto& pending=changed.commands.words;
+            pending.resize(55);
+            pending.insert(pending.end(),{0xc00c7600,0x240});
+            pending.resize(69);
+            invalid(changed); // restore cannot replace the pending draw
+            pending.insert(pending.end(),{0xc0031500,1,1,1,0x41});
+            invalid(changed); // no launch between the graphics bank and draw
+        }
         corrupt(55,0xc0064900); // release inside an unfinished draw run
         corrupt(wait-6,0x40000000);
         corrupt(wait,0xc0021019);
@@ -847,10 +808,53 @@ int main() try {
         check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
         check(independent_inputs);
         const auto ordered = plan_scoped_indexed(input);
+        check(!ordered.mixed_display() && ordered.pre_wait_count == ordered.draws.size());
         check(!ordered.handle && !ordered.sync.interrupt && !ordered.offscreen_draw &&
               ordered.draws == std::vector<size_t>{first,second} &&
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
+        {
+            // Move only the final scratch unit and releases into a physical
+            // child. User restores must survive reduction but not alter draws.
+            auto joined=input;
+            auto& words=joined.commands.words;
+            constexpr uint32_t child=0x37000000;
+            const auto at=second+5+8;
+            std::vector<uint32_t> restore{0xc00c7600,0x240};
+            restore.resize(14,29);
+            restore.insert(restore.end(),{0xc0017600,12,31,0xc0017600,0x8c,37});
+            words.insert(words.begin()+at,restore.begin(),restore.end());
+            for (auto j : {14,20,28,31})
+                words[at+restore.size()+j]=child+4*(restore.size()+1);
+            words.insert(words.end()-8,{0xc0064900,0x528,0x60000000,label+8,0,0,0,0});
+            std::vector<uint32_t> link{0xc00c3f00,1,0,0,0,0,0,0,child,0,uint32_t(words.size()-at),0,0,0};
+            auto scan=[&]() {
+                const auto chain=IndexedCommandChain::compiler_tail(joined.commands,link);
+                return scoped_detail::scan_indexed(joined,false,nullptr,&chain);
+            };
+            const auto restored=scan();
+            check(restored.draws==ordered.draws && restored.dispatches==ordered.dispatches &&
+                  !restored.handle && restored.sync.waits==3 && restored.sync.releases==5);
+            indexed_detail::Bank final;
+            std::vector<IndexedPassBindings> passes;
+            scoped_indexed_draws(joined,0,0,0,0,0,&final,restored.dispatches,nullptr,&passes);
+            check(passes.size()==2 && passes.back().sh.at(12)==23 && final.at(12)==31 &&
+                  final.at(0x8c)==37 && final.at(0x240)==29);
+            auto bad=[&](uint32_t& field,uint32_t value) {
+                auto old=field;
+                field=value;
+                bool caught=false;
+                try { (void)scan(); } catch (const gpu::Error&) { caught=true; }
+                field=old;
+                check(caught);
+            };
+            bad(link[8],child+256);
+            bad(link[10],link[10]-1);
+            bad(link[11],1);
+            bad(words[at+1],0x213);
+            bad(words[at+15],8);
+            bad(words[at+restore.size()+31],child);
+        }
         for (auto at : {first+9, first+11, grid+1, second+6}) {
             auto invalid = input;
             invalid.commands.words[at] = 0;

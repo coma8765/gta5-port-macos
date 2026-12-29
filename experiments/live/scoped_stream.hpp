@@ -64,6 +64,16 @@ public:
             pending = Pending{std::move(copy), std::move(state), std::move(ranges), display, fresh_graphics};
         });
     }
+    // A synchronous journal cannot describe work on a second queue
+    // while the first waits. Seal just the prefix, with no false retirement.
+    void deferred_compute() {
+        record([&] {
+            writer.limit();
+            pending.reset();
+            limited = true;
+            std::fputs("gpu_capture_incomplete=1 reason=deferred_compute\n", stderr);
+        });
+    }
     void publish() {
         published = false;
         record([&] {
