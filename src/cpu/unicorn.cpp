@@ -938,10 +938,8 @@ private:
         // Wide moves, including stack SIB operands, need checked 32-byte
         // transfers even when Unicorn reports a complete SSE translation.
         if (op[0] == 0xc5 && size >= 4) {
-            // VMOVLPD m64,xmm already delegates to Unicorn. Only qualify
-            // the reserved vvvv=1111, L=0 memory encoding. VMOVLPS (pp=0)
-            // still needs the checked store in vector_step.
-            if (op[2] == 0x13 && (op[1] & 0x7f) == 0x79 && op[3] < 0xc0) return true;
+            // Leave VMOVLPS/LPD to vector_step. Unicorn can commit the
+            // mapped prefix of a low-lane store before a split-page fault.
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
                 if (pp >= 2) return op[3] < 0xc0 || (op[1] & 4);

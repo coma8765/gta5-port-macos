@@ -61,10 +61,12 @@ struct VectorLeaf {
             memory=true;
         } else {
             auto m=decode_operand(bytes);
-            // vex_move checks L=0 and reserved vvvv for scalar memory
-            // transfers. Other short transfers (e.g. VMOVD) stay checked.
+            // vex_move checks L=0 and reserved vvvv for short transfers.
+            // VMOVLPS/LPD use the same D0 store as VMOVSD. The 0x12
+            // merge loads and unrelated short moves stay checked.
             const bool scalar=(opcode==0x10 || opcode==0x11) && (m.width==4 || m.width==8);
-            if (!m.length || !m.unaligned || (!scalar && m.width!=16 && m.width!=32)) return 0;
+            const bool low_store=opcode==0x13 && m.store && m.width==8;
+            if (!m.length || !m.unaligned || (!scalar && !low_store && m.width!=16 && m.width!=32)) return 0;
             operand=m;
             memory=true;
         }

@@ -20,6 +20,10 @@ constexpr uint8_t dec[]{0x49,0x89,0xc0,0xff,0xc9,0x75,0xf9,0xcc};
 // SUB ECX,1 defines the flags across AH -> AX, EAX -> RDX, AL -> R8D.
 constexpr uint8_t widen[]{0x83,0xe9,1,0x66,0x0f,0xbe,0xc4,0x48,0x63,0xd0,0x44,0x0f,0xb6,0xc0,
                           0x75,0xf0,0xcc};
+// ADD EAX,1 / MOV AH,AL / AND AH,0xf0 / MOV DX,AX / SUB ECX,1 /
+// TEST CL,0xff / MOV R8B,DL / JNZ. Only the tested low byte controls exit.
+constexpr uint8_t lanes[]{0x83,0xc0,1,0x88,0xc4,0x80,0xe4,0xf0,0x66,0x89,0xc2,
+                          0x83,0xe9,1,0xf6,0xc1,0xff,0x44,0x8a,0xc2,0x75,0xea,0xcc};
 constexpr uint8_t overflow[]{0x01,0xd0,0x01,0xde,0x01,0xef,0x44,0x01,0xc0,0x83,0xe9,1,0x75,0xf2,0xcc};
 
 void check(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); }
@@ -95,6 +99,21 @@ void compare(std::span<const uint8_t> image, bool benchmark) {
     f.hot.report(0);
 }
 
+void multiply() {
+    // The odd initial RAX reaches zero after 64 doublings. The final
+    // product is -2^64, so the low half is zero and both CF and OF are set.
+    constexpr uint8_t image[]{0x48,0x0f,0xaf,0xc2,0x75,0xfa,0xcc};
+    Fixture f(image);
+    f.hot.hint_register_loop(pc,6,f.memory.text_epoch());
+    const auto expected=f.run(f.baseline,0);
+    check(!expected.regs[0] && expected.flags==0x847 && expected.next==pc+6 &&
+          expected.left==UINT64_MAX-128 && expected==f.run(f.hot,0),"IMUL backedge");
+    f.drain();
+    check(f.hot.promotions().published==1 && f.run(f.hot,0)==expected,"promoted IMUL flags");
+    for (unsigned budget=124;budget<=128;++budget)
+        check(f.run(f.hot,0,budget)==f.run(f.baseline,0,budget),"promoted IMUL budget");
+}
+
 void hint_and_remap() {
     Fixture f;
     const auto& h=f.hot.promotions();
@@ -164,7 +183,9 @@ int main(int argc,char** argv) try {
     for (auto image : {std::span<const uint8_t>(count),std::span<const uint8_t>(mixed),
                        std::span<const uint8_t>(dec)}) compare(image,bench);
     compare(widen,false);
+    compare(lanes,false);
     hint_and_remap();
+    multiply();
     cancel();
     for (unsigned i=0;i<8;++i) {
         std::jthread other(pressure);

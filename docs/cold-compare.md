@@ -51,3 +51,50 @@ the new CMP lowering.
 The prior path needed four refills. Both native runs retired 786,432
 non-service instructions in the owner. The timing applies to this
 aligned synthetic scan. Application latency requires a separate replay.
+
+## Empty direct branches
+
+The linked owner can evaluate a standalone direct branch from its
+metadata when the emitter produced only the return epilogue. The
+published entry stays available to the unlinked control. The owner
+preserves charge, cancellation, PC and edge accounting. A branch with
+arithmetic or an internal polling loop always executes its emitted body.
+
+`ARM_COLD_LINKS.branch_elided` counts skipped calls. `invocations`
+continues to count actual generated calls. This reduces the denominator
+of the checked-call percentage. Compare absolute calls and instruction
+charges alongside that percentage.
+
+On the same synthetic comparison scan at the later branch baseline, the
+serial baseline / elided / elided / baseline medians were 221.666 /
+206.667 / 227.792 / 248.416 µs. The corresponding p95 values were
+240.417 / 235.208 / 243.625 / 262.625 µs. Cumulative emitted calls fell
+from 655,360 to 393,216. Both versions visited 655,360 leaves, retired
+786,432 instructions and made zero checked calls. Timing ranges overlap.
+
+## CMP followed by a forward conditional branch
+
+A linked CMP leaf can include one immediately following direct Jcc with
+a nonnegative displacement. Keep the CMP length for RIP-relative
+addressing and the full pair length for stop and service checks. A
+one-instruction budget or boundary at Jcc selects the original single
+CMP. Cancellation after the compare preserves flags, charges one
+instruction and resumes at Jcc. Backward branches remain separate and
+a memory leaf never enters the generated register-only loop.
+
+`ARM_COLD_LINKS.cmp_jcc` counts completed pairs. Each pair retires two
+instructions with one invocation and one leaf visit. The following
+serial scan used the same fixture and compiler settings as above.
+
+| Run order | Median µs | p95 µs | Leaf visits | Generated calls |
+|---|---:|---:|---:|---:|
+| Baseline | 218.750 | 224.583 | 655,360 | 655,360 |
+| Empty calls elided | 203.083 | 206.333 | 655,360 | 393,216 |
+| CMP with Jcc | 154.500 | 154.625 | 393,216 | 393,216 |
+| CMP with Jcc | 151.125 | 151.417 | 393,216 | 393,216 |
+| Empty calls elided | 205.292 | 206.500 | 655,360 | 393,216 |
+| Baseline | 215.709 | 220.625 | 655,360 | 655,360 |
+
+Each fused run completed 262,144 pairs. All runs retired 786,432
+instructions and made zero checked calls. The scan deliberately puts a
+branch after each comparison. Application frequency remains unmeasured.

@@ -37,7 +37,7 @@ struct Result { uint64_t value, rhs; };
 // Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, logic, dec };
+enum class Flags { none, add, sub, logic, dec, imul };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
@@ -53,16 +53,17 @@ struct Block {
     unsigned count{}, bits{}, condition{16};
     Flags flags{};
     Edge edge{};
-    bool backedge{};
+    bool backedge{}, empty_branch{};
     uint8_t sampled{};
     Shape shape{};
     Tier tier{};
     unsigned taken{};
-    // Direct edges use fixed taken/fallthrough slots. An indirect site
-    // uses the same space as a two-entry polymorphic cache.
+    // Direct edges retain a record per successor, including a checked
+    // boundary or service. Indirect sites cache only generated entries.
     struct Link { uint64_t pc{}; Block* block{}; };
     Link links[2]{};
     unsigned replace{};
+    bool load_tail{};
     CheckedProfile::Site* site{};
     bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
 };
@@ -226,6 +227,36 @@ struct Builder {
         for (unsigned i=1; (value>>=16)!=0; ++i)
             word(0xf2800000 | (i<<21) | ((value & 0xffff)<<5) | dst); // MOVK
     }
+    // REX.W, ModRM register only. Read both inputs before either write,
+    // including F7 /5 where the source may itself be RAX or RDX.
+    unsigned imul(Block& b, std::span<const uint8_t> s, unsigned i, unsigned op, unsigned rex) {
+        const bool pair=op==0xf7;
+        const unsigned n=op==0x69?4:op==0x6b?1:0;
+        if (i+n>=s.size()) return 0;
+        const unsigned modrm=s[i++];
+        if (modrm<0xc0 || (pair && (modrm&0x38)!=0x28)) return 0;
+        const unsigned src=(modrm&7) | ((rex&1)<<3);
+        const unsigned dst=pair ? 0 : ((modrm>>3)&7) | ((rex&4)<<1);
+        load(src,8,true);
+        if (n) {
+            uint64_t raw{};
+            std::memcpy(&raw,s.data()+i,n);
+            const auto factor=integer::sext(raw,8*n);
+            if (factor>>63) {
+                word(0x92800009 | ((~factor&0xffff)<<5)); // MOVN X9,#imm16
+                if ((factor>>16 & 0xffff)!=0xffff)
+                    word(0xf2a00009 | ((factor>>16 & 0xffff)<<5)); // MOVK X9,#imm16,LSL #16
+            } else literal(9,factor);
+        } else load(dst,9,true);
+        word(0x9b097d0a); // MUL X10,X8,X9
+        word(0x9b497d09); // SMULH X9,X8,X9
+        store(dst,10);
+        if (pair) store(2,9);
+        if (!resident) word(0xa900244a); // STP X10,X9,[X2]
+        b.flags=Flags::imul;
+        b.bits=64;
+        return i+n;
+    }
     void push_x8() {
         word(0xc89ffc28); // STLR X8,[X1]
         load(4,8,true);
@@ -340,13 +371,75 @@ struct Builder {
         return m.length;
     }
 
+    // A high byte is selected only in the absence of every REX prefix.
+    // Use the same lane for little-endian bank accesses and resident GPRs.
+    struct Lane {
+        unsigned reg;
+        bool high, half;
+        unsigned offset() const { return ((8*reg+high)/(half?2:1))<<10; }
+    };
+    static Lane lane(unsigned reg, unsigned rex, bool half=false) {
+        const bool high=!half && !rex && reg>=4;
+        return {high?reg-4:reg,high,half};
+    }
+    void read_lane(Lane src) {
+        if (!resident) {
+            word((src.half?0x79400008:0x39400008)|src.offset()); // LDRH/B W8,[X0,#offset]
+            return;
+        }
+        const unsigned shift=src.high?8:0;
+        word(0x53000008 | (shift<<16) | ((shift+(src.half?15:7))<<10) |
+             (resident->map(src.reg)<<5)); // UBFX W8,Wsrc
+    }
+    void write_lane(Lane dst, unsigned src) {
+        if (!resident) {
+            word((dst.half?0x79000000:0x39000000)|dst.offset()|src); // STRH/B
+            return;
+        }
+        // BFI Xdst,Xsrc,#8,#8 for AH..BH, otherwise BFXIL at bit zero.
+        word(0xb3400000 | (dst.high?56u<<16:0) | ((dst.half?15:7)<<10) |
+             (src<<5) | resident->map(dst.reg));
+        resident->dirty |= 1u<<dst.reg;
+    }
+
+    unsigned byte_logic(Block& b, std::span<const uint8_t> s, unsigned rex, unsigned i) {
+        const auto op=s[i-1];
+        unsigned reg=0; // 24 and A8 always select AL.
+        if (op==0x80 || op==0xf6) {
+            // Only /4 AND and /0 TEST with a register destination.
+            if (i>=s.size() || (s[i]&0xf8)!=(op==0x80?0xe0:0xc0)) return 0;
+            reg=(s[i++]&7) | ((rex&1)<<3);
+        }
+        if (i>=s.size()) return 0;
+        const auto src=lane(reg,rex);
+        read_lane(src);
+        literal(9,s[i++]);
+        word(0x0a09010a); // AND W10,W8,W9. X10 holds the exact zero-extended byte for JZ/JNZ.
+        if (op==0x80 || op==0x24) write_lane(src,10);
+        if (!resident) word(0xa900244a);
+        b.flags=Flags::logic;
+        b.bits=8;
+        return i;
+    }
+
     unsigned narrow_move(Block& b, std::span<const uint8_t> s, unsigned rex) {
         const bool half=s[0]==0x66;
+        unsigned i=half?1:!!rex;
         if (half) {
-            unsigned i=1;
             if (i<s.size() && (s[i]&0xf0)==0x40) rex=s[i++];
-            if (!(rex&8) && i+1<s.size() && s[i]==0x0f && (s[i+1]==0xb6 || s[i+1]==0xbe))
+            if ((rex&8) || i+1>=s.size()) return 0;
+            if (s[i]==0x0f && (s[i+1]==0xb6 || s[i+1]==0xbe))
                 return widen(b,s,rex,i+2,true);
+            if (s[i]!=0x89 && s[i]!=0x8b) return 0;
+        }
+        if (i+1<s.size() && s[i+1]>=0xc0) {
+            const auto modrm=s[i+1];
+            const auto rm=lane((modrm&7) | ((rex&1)<<3),rex,half);
+            const auto reg=lane(((modrm>>3)&7) | ((rex&4)<<1),rex,half);
+            const bool reverse=s[i]&2;
+            read_lane(reverse?rm:reg); // Preserve aliases, e.g. MOV AH,AL.
+            write_lane(reverse?reg:rm,8);
+            return i+2;
         }
         if (b.count || resident) return 0;
         FexOperand m;
@@ -401,6 +494,7 @@ struct Builder {
             if (auto length=compare_memory(b,s)) return length;
         }
         if (s[0]==0x66 || op==0x88 || op==0x8a) return narrow_move(b,s,rex);
+        if (op==0x24 || op==0xa8 || op==0x80 || op==0xf6) return byte_logic(b,s,rex,i);
         const bool wide = rex&8;
         const auto bits = wide ? 64u : 32u;
         auto immediate = [&](unsigned n) {
@@ -410,6 +504,9 @@ struct Builder {
             return v;
         };
         if (op==0x90 && !rex) { word(0xd503201f); return i; }
+        if (wide && (op==0x69 || op==0x6b || op==0xf7 ||
+                     (op==0x0f && i<s.size() && s[i]==0xaf)))
+            return imul(b,s,i+(op==0x0f),op,rex);
         if (op>=0xb8 && op<=0xbf) {
             if (s.size()-i < bits/8) return 0;
             literal(8,immediate(bits/8));
@@ -484,7 +581,7 @@ struct Builder {
             return m.length;
         }
         if (modrm<0xc0) {
-            // A data operand is a separate block. A failed proof cannot
+            // A data operand starts a block. A failed proof cannot
             // skip a prior register change or replay a completed store.
             if (b.count || (op!=0x8b && op!=0x89 && op!=0x8d)) return 0;
             auto m=decode_operand(s);
@@ -547,7 +644,46 @@ struct Builder {
         return i;
     }
 
-    void build(Block& b, FexMemory& mem, uint64_t pc, bool single) {
+    void register_tail(Block& b, FexMemory& mem, Fetch& fetch) {
+        const auto& m=b.operand;
+        if (b.count!=1 || b.edge!=Edge::fallthrough || b.flags!=Flags::none || b.vector ||
+            !m.length || m.store || m.lea || m.arithmetic || m.compare) return;
+        if (m.opcode!=0x8a && m.opcode!=0x8b && m.opcode!=0x63 &&
+            !(m.extended && (m.opcode==0xb6 || m.opcode==0xb7 || m.opcode==0xbe || m.opcode==0xbf))) return;
+
+        // Preserve the original cancellation point after committing the
+        // load. A non-looping leaf normally returns X3 (zero). Return one
+        // only for a cut here, before any suffix result or flag is live.
+        const unsigned start=used;
+        word(0x08dffc8b); // LDARB W11,[X4]
+        word(0x3400006b); // CBZ W11,tail
+        word(0xd2800020); // MOV X0,#1
+        word(0xd65f03c0); // RET
+        Block tail;
+        tail.count=1; // instruction() isolates memory, stack and vector ops.
+        tail.end=b.end;
+        while (tail.count<max_insns) {
+            const unsigned at=used;
+            const auto n=instruction(tail,fetch.at(mem,tail.end));
+            if (!n) { used=at; break; }
+            // Leave control-flow blocks intact, including hot register
+            // backedges. Never make a RAM read part of an emitted loop.
+            if (tail.edge!=Edge::fallthrough || tail.operand.length || tail.vector) {
+                used=start;
+                return;
+            }
+            ++tail.count;
+            tail.end+=n;
+        }
+        if (tail.count==1 || tail.count==max_insns) { used=start; return; }
+        b.load_tail=true;
+        b.end=tail.end;
+        b.count=tail.count;
+        b.flags=tail.flags;
+        b.bits=tail.bits;
+    }
+
+    void build(Block& b, FexMemory& mem, uint64_t pc, bool single, bool linking) {
         b.end=pc;
         Fetch fetch;
         do {
@@ -556,6 +692,20 @@ struct Builder {
             b.end+=length;
             ++b.count;
         } while (!single && b.count<max_insns && b.edge==Edge::fallthrough && !b.operand.length);
+        if (linking && !single && b.operand.length && !b.operand.compare) register_tail(b,mem,fetch);
+        if (linking && !single && b.operand.compare) {
+            // Only absorb one forward Jcc. A backwards edge must return
+            // to the owner for a fresh memory read on every iteration.
+            const auto tail=fetch.at(mem,b.end);
+            const bool short_cc=tail.size()>=2 && (tail[0]&0xf0)==0x70 && tail[1]<0x80;
+            const bool near_cc=tail.size()>=6 && tail[0]==0x0f && (tail[1]&0xf0)==0x80 && tail[5]<0x80;
+            if (short_cc || near_cc) {
+                if (auto n=instruction(b,tail)) {
+                    b.end+=n; // Keep operand.length relative to the end of CMP.
+                    ++b.count;
+                }
+            }
+        }
         finish(b,pc);
     }
 
@@ -572,7 +722,7 @@ struct Builder {
         }
         // A register-only loop can consume its own ZF from the final
         // arithmetic result in X10. Never cross a stop or a budget cut.
-        if (b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
+        if (!b.operand.length && b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
             ((b.condition==4 || b.condition==5) && b.flags!=Flags::none))) {
             b.backedge=true;
             if (b.condition!=16)
@@ -588,6 +738,9 @@ struct Builder {
             for (unsigned i=0; i<16; ++i)
                 if ((resident->dirty>>i)&1) word(0xf9000000 | (i<<10) | resident->host[i]);
         }
+        // The owner already evaluates direct edges. A bare branch with
+        // no loop body needs only its metadata, not this empty epilogue.
+        b.empty_branch=!used && b.count==1 && b.edge==Edge::branch;
         word(0xaa0303e0); // done: MOV X0,X3
         word(0xd65f03c0);
     }
@@ -821,7 +974,7 @@ struct Compiler::Impl {
         b={};
         b.generation=epoch;
         Builder out;
-        out.build(b,mem,pc,single);
+        out.build(b,mem,pc,single,linking);
         if (trace_enabled()) admission.decode(b,pc,single);
         if (b.edge!=Edge::service) ++misses;
         const size_t size=out.used*sizeof(uint32_t);
@@ -878,13 +1031,19 @@ struct Compiler::Impl {
             ++links.indirect_misses;
         } else {
             if (link.pc==pc && link.block && link.block->generation==epoch) {
-                ++links.direct_hits;
+                if (link.block->entry) ++links.direct_hits;
+                else if (link.block->edge==Edge::service) ++links.direct_service_hits;
+                else ++links.direct_negative_hits;
                 return link.block;
             }
             ++links.direct_misses;
         }
         auto* target=get(mem,pc);
-        if (target && target->entry) {
+        // A fixed successor can remember the lookup even when the next
+        // instruction needs the checked owner. run() still handles the
+        // exact PC and validates fetch before a checked attempt. Do not
+        // install a missing fetch or evict a generated indirect target.
+        if (target && (target->entry || (!dynamic && target->generation==epoch && mem.text(pc)))) {
             link={pc,target};
             if (dynamic) from->replace^=1;
         }
@@ -1001,19 +1160,19 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
-        uint64_t compare_input;
+        uint64_t aligned_input;
         if (data_operand) {
             if (m.lea) operand=addr;
             else {
                 auto* p = access.resolve(addr, m.width, m.store);
                 if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
-                if (m.compare && (addr & (m.width-1))) {
+                if ((m.compare || b->load_tail) && (addr & (m.width-1))) {
                     // LDAR requires alignment. Copy only the granted width.
                     // Both paths execute the same operand order and flag code.
                     first_guest();
-                    compare_input=0;
-                    access.unaligned(p,compare_input,m.width,false);
-                    p=reinterpret_cast<uint8_t*>(&compare_input);
+                    aligned_input=0;
+                    access.unaligned(p,aligned_input,m.width,false);
+                    p=reinterpret_cast<uint8_t*>(&aligned_input);
                 } else if (!b->vector && (addr & (m.width-1))) {
                     first_guest();
                     auto& dst=bank.gpr[m.reg];
@@ -1043,18 +1202,52 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         Result result{};
         first_guest();
         const auto extra=s.linking && b->backedge ? bank.left/b->count-1 : 0;
-        const auto left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
-        bank.dirty |= b->vector.writes;
-        ++s.links.invocations;
+        uint64_t left=extra;
+        if (s.linking && b->empty_branch) {
+            ++s.links.branch_elided;
+        } else {
+            left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
+            bank.dirty |= b->vector.writes;
+            ++s.links.invocations;
+        }
+        if (b->load_tail) {
+            if (left) {
+                bank.pc=pc+m.length;
+                --bank.left;
+                ++s.charges;
+                ++s.entries;
+                break;
+            }
+            ++s.links.load_tails;
+            s.links.tail_instructions+=b->count-1;
+        }
         if (b->edge==Edge::ret) {
             if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
             bank.gpr[4]+=8;
         }
-        if (b->flags==Flags::logic) integer::logic(bank.flags,result.value,b->bits);
-        else if (b->flags!=Flags::none) {
+        if (b->flags==Flags::logic || b->flags==Flags::imul) {
+            // Checked FEX and Unicorn derive SF/ZF/PF from the low half
+            // and clear AF. IMUL sets CF and OF if the high half differs
+            // from the sign extension of the low half.
+            integer::logic(bank.flags,result.value,b->bits);
+            if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
+                bank.flags|=0x801;
+        } else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
             integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
+        }
+        if (b->edge==Edge::branch && m.compare) {
+            // Keep the original observation point between the two
+            // instructions. The flags commit even if the Jcc is cancelled.
+            if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
+                bank.pc=pc+m.length;
+                --bank.left;
+                ++s.charges;
+                ++s.entries;
+                break;
+            }
+            ++s.links.cmp_jcc;
         }
         bank.pc=b->end;
         if (b->indirect()) bank.pc=result.value;
@@ -1101,8 +1294,12 @@ void Compiler::report(uint64_t sequence) const {
     const auto& l=s.links;
     if (trace_enabled()) s.admission.report(sequence);
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
-                 "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu\n",
+                 "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
+                 "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu cmp_jcc=%llu "
+                 "load_tails=%llu tail_instructions=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
-                 l.indirect_hits,l.indirect_misses,l.checked,l.recompiled);
+                 l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
+                 l.direct_negative_hits,l.direct_service_hits,l.branch_elided,l.cmp_jcc,
+                 l.load_tails,l.tail_instructions);
 }
 }
