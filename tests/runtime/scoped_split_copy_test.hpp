@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_image_copy.hpp"
+#include "scoped_linear_transfer_test.hpp"
 
 namespace {
 void split_copy_test() {
@@ -41,6 +42,7 @@ void split_copy_test() {
     auto journal = [&](const services::ScopedVm* owner) {
         return ScopedWriteSet(*engine,mappings,capture,base+16,owner);
     };
+    linear_transfer_test(*engine,mappings,[&]{return journal(&vm);},source,source+tile,label);
     auto deny = [&](std::string_view reason, auto action) {
         try { action(); }
         catch (const gpu::Error& e) {

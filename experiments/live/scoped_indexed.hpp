@@ -19,7 +19,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
         QueueCompletion& completions, IndexedDispatchAudit* audit,
         IndexedLiveQueue& indexed_queue, const IndexedLiveInventory* inventory,
-        const ScopedIndexedPlan& selection, std::span<const IndexedArrayUse> arrays) {
+        const ScopedIndexedPlan& selection, const CapturedResources* borrowed) {
     uint32_t width{}, height{};
     uint64_t target{};
     gpu::TiledSurface surface{};
@@ -100,14 +100,23 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         (void)pending.update(reg, std::span(&value, 1));
     auto journal = inventory ? ScopedWriteSet(engine,mappings,*inventory,descriptor,&vm,std::ref(owned))
                              : ScopedWriteSet(engine,mappings,capture,descriptor,&vm);
-    for (const auto& use : arrays) {
+    auto verify_image = [&](const IndexedArrayUse& use) {
         const auto pass=std::ranges::find(passes,use.draw,&IndexedPassBindings::draw);
         if (!independent || pass==passes.end() || use.slot>24 || use.slot%4)
             throw gpu::Error{"unverified_indexed_array",use.draw};
         for (uint32_t i=0; i<8; ++i)
             if (get(pass->sh,0xc+use.slot+i)!=use.descriptor[i])
                 throw gpu::Error{"stale_indexed_array_descriptor",use.draw};
-        journal.pin_array(use,indexed_queue.cancellation());
+    };
+    if (borrowed) {
+        for (const auto& use : borrowed->arrays) {
+            verify_image(use);
+            journal.pin_array(use,indexed_queue.cancellation());
+        }
+        for (const auto& use : borrowed->rg16) {
+            verify_image(use);
+            journal.pin_rg16(use.draw,use.slot,feedback_surface(use.descriptor));
+        }
     }
     for (const auto& draw : draws)
         journal.protect_vertex_matrix(draw.matrix_address,draw.vertex_uniform);
@@ -191,9 +200,9 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     if (chain && (!selection.handle || selection.offscreen_draw))
         throw gpu::Error{"unsupported_indexed_segment_route",chain->root().words.size()-14};
     auto execute = [&](const auto& frame, const IndexedLiveInventory* inventory, const auto& plan,
-                       std::span<const IndexedArrayUse> arrays = {}) {
+                       const CapturedResources* borrowed = nullptr) {
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
-            clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan,arrays);
+            clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan,borrowed);
     };
     if (selection.handle && (selection.pre_wait_count || chain)) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
@@ -224,6 +233,6 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         throw gpu::Error{"indexed_dependency_overflow", draw_offset, resource.address,
                          resource.bytes.size(), "resource"};
     }
-    return execute(capture,nullptr,plan_scoped_indexed(capture),extra.arrays);
+    return execute(capture,nullptr,plan_scoped_indexed(capture),&extra);
 }
 }
