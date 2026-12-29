@@ -1,5 +1,6 @@
 // CMP memory forms must neither write a source nor consume a denied read.
 #include "cpu/cold_compiler.hpp"
+#include "cpu/cold_trace.hpp"
 #include "cpu/fex_memory.hpp"
 #include <algorithm>
 #include <array>
@@ -51,6 +52,70 @@ struct Direct {
         const bool bridge=compiler.run(memory,bank,0,0,cancel);
         check(bridge==(!length && !cancel) && bank.pc==code+offset+length && bank.left==!length &&
               bank.flags==(length?(flags&0x8d5)|0x202:0xad7) && regs==before,"CMP boundary");
+    }
+
+    void branches() {
+        // Short JE, near JNE, backwards JE and RIP-relative CMP / JE.
+        constexpr uint8_t image[][16]{
+            {0x83,0x3f,1,0x74,2},
+            {0x66,0x83,0x3f,0xff,0x0f,0x85,2,0,0,0},
+            {0x83,0x3f,1,0x74,0xfb},
+            {0x66,0x81,0x3d,0,0,0,0,0x23,0x81,0x74,2}
+        };
+        std::memcpy(text,image,sizeof(image));
+        constexpr int32_t disp=end-2-(code+48+9);
+        std::memcpy(text+51,&disp,4);
+        std::memcpy(ram+(end-data-2),image[3]+7,2);
+        std::memcpy(text+page-4,image[0],4); // Incomplete Jcc.
+        memory.bump_text_epoch();
+        uint64_t regs[16]{};
+        regs[7]=data+page-1;
+        uint8_t cancel{};
+        auto step=[&](unsigned pc, unsigned limit, unsigned next, unsigned left,
+                      uint64_t stop=0, uint64_t service=0, bool denied=false) {
+            arm_native::Bank bank{regs,nullptr,nullptr,code+pc,limit,0,2,0,false};
+            const auto bridge=compiler.run(memory,bank,stop,service,cancel);
+            check(bridge==denied && bank.pc==code+next && bank.left==left,"CMP/Jcc boundary");
+            return bank.flags;
+        };
+        const auto& links=compiler.links();
+        auto* operand=ram+page-1;
+        const uint32_t one=1;
+        std::memcpy(operand,&one,4);
+        check(step(0,2,7,0)==0x46,"taken short JE");
+        step(16,2,28,0);
+        step(48,2,61,0);
+        check(links.cmp_jcc==3,"missing CMP fusion");
+        check(step(0,1,3,0)==0x46 && step(0,2,3,1,code+3)==0x46 &&
+              step(0,2,3,1,0,code+3)==0x46,"split CMP flags");
+        step(page-4,1,page-1,0);
+        memory.fence_gpu_pages(std::array{GpuWriteRange{data+page,1}});
+        check(step(0,2,0,2,0,0,true)==2,"denied CMP changed flags");
+        memory.release_gpu_pages();
+        const auto before=links.invocations;
+        step(32,6,32,0);
+        check(links.invocations-before==3 && links.cmp_jcc==3,"repeated memory in one leaf");
+        std::memset(operand,0xff,4);
+        step(32,2,37,0);
+        step(0,2,5,0);
+        step(16,2,26,0);
+        check(links.cmp_jcc==5,"incorrect CMP fusion count");
+
+        // Request cancellation after the entry poll but before executing
+        // the newly published pair. The original between-leaf poll wins.
+        struct Cancel final : cold::Trace {
+            uint8_t* flag{};
+            void interval(const char* stage,uint64_t,uint64_t) override {
+                if (std::string_view(stage)=="publish") *flag=1;
+            }
+            void miss(uint64_t,const char*,uint64_t) override {}
+            ~Cancel() override { cold::observer=nullptr; }
+        } observer;
+        observer.flag=&cancel;
+        cold::observer=&observer;
+        memory.bump_text_epoch();
+        std::memcpy(operand,&one,4);
+        check(step(0,2,3,1)==0x46 && cancel && links.cmp_jcc==5,"cancelled CMP/Jcc");
     }
 
     void edges() {
@@ -133,6 +198,7 @@ void differential(Engine& cpu) {
             check(fault(*oracle)==fault(cpu),"CMP fault differential");
         }
     }
+    direct.branches();
     direct.edges();
 }
 

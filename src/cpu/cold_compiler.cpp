@@ -547,7 +547,7 @@ struct Builder {
         return i;
     }
 
-    void build(Block& b, FexMemory& mem, uint64_t pc, bool single) {
+    void build(Block& b, FexMemory& mem, uint64_t pc, bool single, bool linking) {
         b.end=pc;
         Fetch fetch;
         do {
@@ -556,6 +556,19 @@ struct Builder {
             b.end+=length;
             ++b.count;
         } while (!single && b.count<max_insns && b.edge==Edge::fallthrough && !b.operand.length);
+        if (linking && !single && b.operand.compare) {
+            // Only absorb one forward Jcc. A backwards edge must return
+            // to the owner for a fresh memory read on every iteration.
+            const auto tail=fetch.at(mem,b.end);
+            const bool short_cc=tail.size()>=2 && (tail[0]&0xf0)==0x70 && tail[1]<0x80;
+            const bool near_cc=tail.size()>=6 && tail[0]==0x0f && (tail[1]&0xf0)==0x80 && tail[5]<0x80;
+            if (short_cc || near_cc) {
+                if (auto n=instruction(b,tail)) {
+                    b.end+=n; // Keep operand.length relative to the end of CMP.
+                    ++b.count;
+                }
+            }
+        }
         finish(b,pc);
     }
 
@@ -572,7 +585,7 @@ struct Builder {
         }
         // A register-only loop can consume its own ZF from the final
         // arithmetic result in X10. Never cross a stop or a budget cut.
-        if (b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
+        if (!b.operand.length && b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
             ((b.condition==4 || b.condition==5) && b.flags!=Flags::none))) {
             b.backedge=true;
             if (b.condition!=16)
@@ -824,7 +837,7 @@ struct Compiler::Impl {
         b={};
         b.generation=epoch;
         Builder out;
-        out.build(b,mem,pc,single);
+        out.build(b,mem,pc,single,linking);
         if (trace_enabled()) admission.decode(b,pc,single);
         if (b.edge!=Edge::service) ++misses;
         const size_t size=out.used*sizeof(uint32_t);
@@ -1070,6 +1083,18 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
             integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
         }
+        if (b->edge==Edge::branch && m.compare) {
+            // Keep the original observation point between the two
+            // instructions. The flags commit even if the Jcc is cancelled.
+            if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
+                bank.pc=pc+m.length;
+                --bank.left;
+                ++s.charges;
+                ++s.entries;
+                break;
+            }
+            ++s.links.cmp_jcc;
+        }
         bank.pc=b->end;
         if (b->indirect()) bank.pc=result.value;
         if (b->edge==Edge::call || (b->edge==Edge::branch &&
@@ -1116,9 +1141,9 @@ void Compiler::report(uint64_t sequence) const {
     if (trace_enabled()) s.admission.report(sequence);
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
                  "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
-                 "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu\n",
+                 "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu cmp_jcc=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
                  l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
-                 l.direct_negative_hits,l.direct_service_hits,l.branch_elided);
+                 l.direct_negative_hits,l.direct_service_hits,l.branch_elided,l.cmp_jcc);
 }
 }
