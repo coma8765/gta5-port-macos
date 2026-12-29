@@ -31,12 +31,25 @@ with tempfile.TemporaryDirectory() as scratch:
     root = Path(scratch)
     source = root / "app"
     (source / "sce_sys").mkdir(parents=True)
+
+    def startup(stage=None, reason=None, code=0):
+        run = subprocess.run([probe, "--startup", source], capture_output=True, timeout=15)
+        assert run.returncode == code and not run.stderr, run
+        assert len(run.stdout) < 1024 and str(source).encode() not in run.stdout
+        result = json.loads(run.stdout)
+        assert result["executed"] is result["prepared"] is False and result["profile"] == "scoped"
+        assert result["admission"] == ("blocked" if stage else "no_static_blocker"), result
+        assert (result.get("stage"), result.get("reason")) == (stage, reason), result
+        return result
+
     failed = compare(source, 1)
     for name in ("bare", "launch"):
         assert failed[name]["status"] == "fail" and failed[name]["counts"] is None
     (source / "sce_sys/param.json").write_text("{}")
     entry = source / "eboot.bin"
+    startup("entry", "missing_entry", 1)
     entry.write_bytes(b"invalid")
+    startup("entry", "unsupported_wrapper", 1)
     blocked = compare(source)
     for name in ("bare", "launch"):
         assert blocked[name]["status"] == "blocked" and blocked[name]["counts"] is None
@@ -55,12 +68,14 @@ with tempfile.TemporaryDirectory() as scratch:
     for dep in deps:
         library(root, llvm, dep, ".text\nret")
 
-    def generate(count):
-        assemble(root, llvm, "app/eboot.bin", """
+    def generate(count, *, eager_object=False):
+        first = (".data\n.type FirstImportXXXX,@object\n.quad FirstImportXXXX\n.text"
+                 if eager_object else "call FirstImportXXXX@PLT")
+        assemble(root, llvm, "app/eboot.bin", f"""
             .text
             .global _start
             _start:
-                call FirstImportXXXX@PLT
+                {first}
                 call ExitHandlerXXXX@PLT
                 ret
         """, "-pie", "-Ttext=0x2000", "-z", "lazy", "--unresolved-symbols=ignore-all",
@@ -94,6 +109,38 @@ with tempfile.TemporaryDirectory() as scratch:
         assert report["entry_relocations"] == {"rela": {}, "plt": {"7": 2}}
         return report["native_imports"]
 
+    # Reuse the generated session libc. The fixture writes ELF files only.
+    fixture = root / "fixture"
+    subprocess.run(["/usr/bin/clang++", "-std=c++20", tests / "runtime/scoped_validation_fixture.cpp",
+                    "-o", fixture], check=True)
+    generated = root / "generated"
+    subprocess.run([fixture, generated, "1"], check=True)
+    libc = source / "sce_module/libc.prx"
+    libc.parent.mkdir()
+    valid = (generated / "sce_module/libc.prx").read_bytes()
+    lazy = (generated / "eboot.bin").read_bytes()
+    entry.write_bytes(lazy)
+    # Even a lazy-only image requires libc for session admission. Static
+    # counts remain available to callers when preparation would be blocked.
+    missing = startup("native_objects", "missing_native_libc")
+    assert missing["deferred_slots"] == 1 and missing["unresolved_eager_objects"] == 0
+    libc.write_bytes(b"invalid")
+    startup("native_objects", "unsupported_wrapper")
+    libc.write_bytes(valid.replace(b"#D#A", b"#D#B"))
+    startup("native_objects", "invalid_native_object_export")
+    libc.write_bytes(valid)
+    control = startup()
+    assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
+    wrong_abi = bytearray(lazy)
+    struct.pack_into("<H", wrong_abi, 7, 0x309)
+    entry.write_bytes(wrong_abi)
+    startup("typed_plan", "abi_mismatch")
+    entry.write_bytes(generate(1, eager_object=True).replace(b"rEh728kXk3w", b"ZZZZZZZZZZZ"))
+    gap = startup("typed_plan", "unresolved_symbol")
+    assert gap["unresolved_eager_objects"] == gap["unresolved"] == gap["deferred_slots"] == 1
+    assert "ZZZZZZZZZZZ" not in str(gap) and "eboot.bin" not in str(gap)
+    libc.unlink()
+
     pair = generate(2)
     phoff, = struct.unpack_from("<Q", pair, 32)
     size, num = struct.unpack_from("<HH", pair, 54)
@@ -112,6 +159,7 @@ with tempfile.TemporaryDirectory() as scratch:
 
     unavailable = {"reason": "native_imports_unavailable"}
     assert diagnostic(patch(pair, dyn + 78, "H", 0)) == unavailable  # duplicate module
+    startup("entry", "invalid_native_tags", 1)
     assert diagnostic(patch(pair, dyn + 94, "H", 0)) == unavailable  # duplicate library
     assert diagnostic(patch(pair, dyn + 16, "Q", 0x60000001)) == unavailable  # missing module
     assert diagnostic(patch(pair, dyn + 46, "H", 64)) == unavailable
@@ -261,18 +309,13 @@ with tempfile.TemporaryDirectory() as scratch:
     assert compare(source)["native_imports"] == dict(referenced=1, dependencies=1, libraries=1,
                                                      exact=1, missing=0, incompatible=0, ambiguous=0,
                                                      eager=1, eager_unmatched=0)
-    def startup():
-        result = json.loads(subprocess.check_output([probe, "--startup", source]))
-        assert not result["executed"] and result["profile"] == "scoped"
-        return result
-
-    ready = startup()
+    ready = startup("native_objects", "missing_native_libc")
     assert ready["eager"] == ready["eager_slots"] == ready["functions"] == 1
     assert ready["unresolved"] == ready["rejected_slots"] == ready["startup_issues"] == 0
     entry.write_bytes(native.replace(b"rEh728kXk3w", b"XXXXXXXXXXX"))
     unresolved = compare(source)["native_imports"]
     assert unresolved["eager"] == unresolved["eager_unmatched"] == 1
-    gap = startup()
+    gap = startup("native_objects", "missing_native_libc")
     assert gap["unresolved"] == gap["rejected_slots"] == 1 and gap["deferred_slots"] == slots
     entry.write_bytes(image)
 
