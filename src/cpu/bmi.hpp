@@ -12,8 +12,36 @@ inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned de
     std::array<uint8_t, 10> op{}; // VEX3, opcode, ModRM, SIB, disp32.
     if (decoded_size && (decoded_size < 5 || decoded_size > op.size())) return delegate;
     auto fetch = [&](unsigned n) { return memory.fetch(pc, std::span(op).first(n)) == CopyResult::ok; };
-    if (!fetch(decoded_size ? decoded_size : 5) ||
-        op[0] != 0xc4 || (op[1] & 31) != 2 || (op[2] & 3)) return delegate;
+    if (!fetch(decoded_size ? decoded_size : 5)) return delegate;
+    constexpr int regs[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+                         UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+                         UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+                         UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+    // Unicorn 2.1.4 rejects ADCX. Handle 66 [REX.W=0] 0F 38 F6 /r with
+    // register operands, keeping the guest CPUID policy unchanged.
+    if (op[0] == 0x66) {
+        const unsigned rex = (op[1] & 0xf8) == 0x40 ? op[1] : 0;
+        const unsigned i = rex ? 2 : 1;
+        const unsigned size = i + 4;
+        if (op[i] != 0x0f || op[i+1] != 0x38 || op[i+2] != 0xf6 ||
+            (decoded_size && decoded_size != size)) return delegate;
+        if (!decoded_size && rex && !fetch(size)) return delegate;
+        const auto mr = op[i+3];
+        if (mr < 0xc0 || pc > UINT64_MAX - size) return delegate;
+        const auto dst = regs[((mr >> 3) & 7) | ((rex & 4) << 1)];
+        const auto src = regs[(mr & 7) | ((rex & 1) << 3)];
+        uint64_t x{}, y{};
+        uint32_t flags{};
+        if (uc_reg_read(uc, dst, &x) != UC_ERR_OK || uc_reg_read(uc, src, &y) != UC_ERR_OK ||
+            uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK) return {};
+        const uint64_t result = uint32_t(x + y + (flags & 1));
+        const bool carry = result < uint32_t(x) || (result == uint32_t(x) && (flags & 1));
+        flags = (flags & ~1u) | carry;
+        if (uc_reg_write(uc, dst, &result) != UC_ERR_OK ||
+            uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK) return {};
+        return {pc + size};
+    }
+    if (op[0] != 0xc4 || (op[1] & 31) != 2 || (op[2] & 3)) return delegate;
     const bool bzhi = op[3] == 0xf5;
     const bool blsi = op[3] == 0xf3 && (op[4] & 0xf8) == 0xd8;
     if (!bzhi && !blsi && op[3] != 0xf7) return delegate;
@@ -32,10 +60,6 @@ inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned de
     }
     if (pc > UINT64_MAX - size) return {};
 
-    constexpr int regs[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-                         UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
-                         UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
-                         UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
     const int src = regs[(op[4] & 7) | ((~op[1] & 0x20) >> 2)];
     const int dst = regs[((op[4] >> 3) & 7) | ((~op[1] & 0x80) >> 4)];
     const int selector = regs[(~op[2] & 0x78) >> 3];

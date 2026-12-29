@@ -792,7 +792,7 @@ legal edge. A mixed join keeps a tag until the next overwrite. Direct calls
 and returns may carry a calculation through the checked path. The actual
 stack word and target are still checked. A different destination, refusal
 or stop recovers the precise preceding state. Partial writes such as INC,
-carry consumers such as ADC and unrecognized helpers require concrete flags.
+carry consumers such as ADC and ADCX, and unrecognized helpers require concrete flags.
 Alternate roots start with concrete flags even when a backedge can bring a
 deferred value to the same block. The synthetic graph tests cover both
 the original and extended policies with and without edge accounting.
@@ -1054,6 +1054,18 @@ ordinary admissions without borrowing preexisting graph grants.
 the fixed row. Successful accesses also contribute to direct hits.
 Include its validations in the translation denominator alongside
 ordinary4 and ordinary8. The checked retry appears in arbitrary.
+
+### Scalar carry and memory shifts
+
+Register ADCX reads both low dwords and the incoming carry before replacing
+the destination. It clears the upper dword and updates only CF. The checked
+frontend handles this form on an invalid-instruction retry because the pinned
+Unicorn model rejects it. Guest CPUID responses are unchanged.
+
+Memory shifts require read and write access to the full operand even when
+the masked count is zero. The D0 and D1 encodings supply a count of one
+without an immediate byte. The decoder can label that count with the
+operand width, including `imm64` for a qword shift.
 
 ### Locked updates and cache hints
 

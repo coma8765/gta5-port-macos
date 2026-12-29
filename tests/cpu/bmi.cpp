@@ -13,6 +13,32 @@ using namespace std::chrono_literals;
 namespace {
 constexpr uint64_t code = 0x100000, data = 0x200000, page = 4096;
 
+void carry_chain() {
+    auto cpu = unicorn();
+    cpu->map(code, 2 * page, 5);
+    cpu->map(data, page, 6);
+    // Split the first ModRM onto the next page. Stop after that instruction
+    // and resume a second ADCX which aliases both input registers.
+    constexpr uint8_t program[]{
+        0xb1,0x80, 0x80,0xc1,0x80,      // ADD CL,128 sets CF, PF, ZF, OF
+        0x66,0x45,0x0f,0x38,0xf6,0xd8,  // ADCX R11D,R8D
+        0x66,0x0f,0x38,0xf6,0xc0,       // ADCX EAX,EAX
+        0x9c,0x59,0xcc                   // PUSHFQ, POP RCX, INT3
+    };
+    constexpr auto pc = code + page - 10;
+    cpu->write(pc, program);
+    const auto id = cpu->create({.rip=pc, .rsp=data+128, .rax=0x123456787fffffff,
+                                 .r11=UINT64_MAX, .r8=1ull<<32});
+    const auto first = cpu->run(id, 3, std::chrono::steady_clock::now() + 1s);
+    if (first.reason != Reason::budget || first.state.rip != pc+11 || first.state.r11 ||
+        first.state.rax != 0x123456787fffffff || first.state.r8 != (1ull << 32))
+        throw std::runtime_error("ADCX split fetch or budget");
+    const auto last = cpu->run(id, 4, std::chrono::steady_clock::now() + 1s);
+    if (last.reason != Reason::service || last.state.rax != UINT32_MAX ||
+        (last.state.rcx & 0x8d5) != 0x844 || last.state.rsp != data+128)
+        throw std::runtime_error("ADCX carry chain or preserved flags");
+}
+
 // Intel SDM vol. 2 BEXTR. The low two control bytes are start and
 // length. Only ZF, CF and OF have specified arithmetic flag results.
 void extract(std::initializer_list<uint8_t> op, bool memory = false) {
@@ -89,6 +115,7 @@ void fault(std::initializer_list<uint8_t> op, std::string_view detail,
 
 int main() try {
     full_width();
+    carry_chain();
     extract({0xc4, 0xe2, 0x68, 0xf7, 0xc7}); // bextr %edx,%edi,%eax
     extract({0xc4, 0xe2, 0x68, 0xf7, 0x47, 0x90}, true); // bextr %edx,-112(%rdi),%eax
     extract({0xc4, 0x42, 0x30, 0xf7, 0xd8, 0x4c, 0x89, 0xd8}); // bextr %r9d,%r8d,%r11d; mov %r11,%rax

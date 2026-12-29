@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from arm_native import REG, decoder, lower
+from arm_native import REG, X86_OP_MEM, decoder, lower
 from fex_regions_aot import Unsupported
 from native_region import FLAGS, modified
 import native_arithmetic_cases
@@ -374,7 +374,19 @@ def generate(encodings=None):
             yield '        m.next = target;'
         yield '        m.ok = true;'
         flags = ', '.join(str(v).lower() for v in (indirect, encoded in fp_forms, encoded in legacy, encoded in integer))
-        yield '    }, {' + ','.join(map(str, raw)) + '}, ' + f'{len(raw)}, {flags}}},'
+        width = offset = 0
+        if encoded in integer:
+            for arg in insn.operands:
+                if arg.type != X86_OP_MEM or insn.reg_name(arg.mem.base) != 'rdi':
+                    continue
+                # The integer fixture seeds RSI and R8 to two.
+                mem = arg.mem
+                if mem.index and insn.reg_name(mem.index) not in ('rsi', 'r8'):
+                    raise ValueError('unseeded scalar index ' + encoded)
+                offset = mem.disp + (2 * mem.scale if mem.index else 0)
+                if insn.mnemonic in ('mul', 'neg', 'tzcnt', 'sar', 'shr'):
+                    width = arg.size
+        yield '    }, {' + ','.join(map(str, raw)) + '}, ' + f'{len(raw)}, {flags}, {width}, {offset}}},'
     yield '};'
 
 

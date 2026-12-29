@@ -255,6 +255,14 @@ def lower(i, operand=None):
                 high = f'(m.r[{regno}] & ~mask(16)) | ' if bits == 16 else ''
                 emit(f'm.r[{regno}] = {high}(dividend {symbol} divisor);')
         return out, [end], None
+    if op == 'adcx':
+        require(len(args) == 2 and all(x.type == X86_OP_REG and x.size == 4 for x in args))
+        require(i.prefix[2] == 0x66 and i.modrm_offset == 4 + bool(i.rex))
+        # Both masked reads are uint64_t. Snapshot them before writing an alias.
+        emit(f'const auto sum = {read(a)} + {read(args[1])} + (m.flags & 1);')
+        write(a, 'sum')
+        emit('m.flags = (m.flags & ~1u) | unsigned(sum >> 32);')
+        return out, [end], None
     if op in ('adc', 'sbb'):
         require(len(args) == 2 and a.type in (X86_OP_REG, X86_OP_MEM))
         b = args[1]
@@ -507,7 +515,8 @@ def lower(i, operand=None):
             require(bits == 32 and a.type == args[1].type == X86_OP_REG and b.type == X86_OP_IMM)
         lane = None
         if a.type == X86_OP_MEM:
-            require(bits >= 32 or (op == 'shl' and bits == 16))
+            require(bits >= 32 or (op == 'shl' and bits == 16) or
+                    (op == 'shr' and bits == 8 and b.type == X86_OP_IMM and not i.prefix[2]))
             src = rmw(a)
         else:
             lane = byte_lane(i, a) if bits == 8 else None
