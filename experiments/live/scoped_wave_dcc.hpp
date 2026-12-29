@@ -31,6 +31,14 @@ inline ScopedWaveDcc plan_wave_dcc(std::span<const uint32_t,8> d, bool store, ui
     return {expanded,image,{base,count}};
 }
 
+inline bool expandable_wave_keys(std::span<const uint8_t> keys) {
+    if (keys.empty()) return false;
+    const auto k = keys.front();
+    // A clear-register key requires separately verified register state.
+    return (k == 0xff || k == 0x10 || !(k & 0x3f)) &&
+           std::ranges::all_of(keys,[=](uint8_t value) { return value == k; });
+}
+
 // Operate only on a private color snapshot. The caller must commit all
 // expanded bytes together with uncompressed keys after successful stores.
 inline void expand_wave_dcc(const ScopedWaveDcc& plan, std::span<uint8_t> color,
@@ -42,9 +50,7 @@ inline void expand_wave_dcc(const ScopedWaveDcc& plan, std::span<uint8_t> color,
         (a <= b ? b-a < color.size() : a-b < keys.size()))
         throw std::runtime_error("invalid_scoped_wave_dcc_storage");
     const auto k = keys.front();
-    // A clear-register key requires separately verified register state.
-    if ((k != 0xff && k != 0x10 && (k & 0x3f)) ||
-        !std::ranges::all_of(keys,[=](uint8_t value) { return value == k; }))
+    if (!expandable_wave_keys(keys))
         throw std::runtime_error("unsupported_scoped_wave_dcc_keys");
     if (k == 0xff) return;
 

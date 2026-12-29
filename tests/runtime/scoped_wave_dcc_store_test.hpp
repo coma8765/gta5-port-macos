@@ -123,5 +123,63 @@ void test_wave_dcc_store() {
     check(byte(planes+1)==0x3c && byte(planes+volume-1)==0x3c &&
           byte(planes+written+1)==0x3c && byte(planes+written+7)==0 &&
           byte(planes+4*volume-1)==0x77);
+
+    // One thin slice, 64x64 RGBA16. Complete logical coverage writes
+    // whole blocks in the lower half and leaves the upper half raw.
+    auto thin = view(0);
+    thin[4]=0;
+    constexpr size_t slice=65536;
+    auto fill = [&](ScopedWaveMemory& wave, unsigned n) {
+        std::array<W,4> zero{};
+        for (unsigned i=0; i<n; ++i)
+            wave.image(true,thin,std::array<W,3>{i%64,i/64,0},15,zero);
+    };
+    auto reset = [&](uint8_t sentinel, uint8_t key) {
+        host->write(planes,std::vector<uint8_t>(slice,sentinel));
+        host->write(keys,std::vector<uint8_t>(slice/256,key));
+    };
+    auto verify = [&](uint8_t sentinel) {
+        std::vector<uint8_t> data(slice), expected(slice,sentinel), tags(slice/256);
+        std::fill_n(expected.begin(),slice/2,0);
+        host->read(planes,data);
+        host->read(keys,tags);
+        check(data==expected && std::ranges::all_of(tags,[](uint8_t k){return k==0xff;}));
+    };
+    reset(0x47,0x20);
+    for (unsigned missing : {1u,64u}) {
+        auto journal=bind();
+        ScopedWaveMemory wave(journal);
+        fill(wave,4096-missing);
+        rejects([&]{wave.stage();},"unsupported_scoped_wave_dcc_keys");
+        check(!journal.size() && byte(keys)==0x20 && byte(planes)==0x47);
+    }
+    {
+        auto journal=bind();
+        ScopedWaveMemory wave(journal);
+        fill(wave,4096);
+        wave.stage();
+        journal.commit();
+        verify(0x47);
+    }
+    reset(0x63,0xc0);
+    auto complete = [&] {
+        auto journal=bind();
+        ScopedWaveMemory wave(journal);
+        wave.begin_recording();
+        fill(wave,4096);
+        wave.stage();
+        journal.commit();
+        verify(0x63);
+        return std::move(wave).save();
+    }();
+    reset(0x75,0);
+    host->write(keys+1,std::array<uint8_t,1>{0xff});
+    {
+        auto journal=bind();
+        ScopedWaveMemory wave(journal);
+        check(wave.replay(complete,{}));
+        journal.commit();
+        verify(0x75);
+    }
 }
 }

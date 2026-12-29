@@ -93,7 +93,9 @@ private:
             b.original=b.data;
             b.metadata.resize(keys.bytes);
             journal.read_wave_range(keys.address,b.metadata,true);
-            expand_wave_dcc(*dcc,b.data,b.metadata);
+            // Unknown keys can only be retired after proving a complete
+            // overwrite. Stores cannot read or alias this private image.
+            if (expandable_wave_keys(b.metadata)) expand_wave_dcc(*dcc,b.data,b.metadata);
         }
         images.push_back(std::move(b));
         if (recording) order.push_back({0,images.size()-1});
@@ -103,6 +105,28 @@ private:
         else bytes+=n;
         binding_failed = false;
         return images.back();
+    }
+
+    static void prepare_dcc(Binding& b, std::span<const uint64_t> written) {
+        if (!b.keys.bytes) return;
+        if (b.original.size()!=b.data.size() || b.metadata.size()!=b.keys.bytes)
+            throw std::runtime_error("invalid_scoped_wave_dcc_storage");
+        // Each accepted coordinate is in bounds and unique. Require the
+        // same number of physical texels in whole 256-byte blocks. Only
+        // then is the rest of the allocation exclusively padding.
+        size_t blocks = 0;
+        bool whole = written.size() == b.metadata.size();
+        for (auto bits : written) {
+            if (bits == UINT64_MAX) ++blocks;
+            else if (bits) { whole = false; break; }
+        }
+        if (!whole || blocks*32 != b.image.texel_count()) {
+            if (!expandable_wave_keys(b.metadata))
+                throw std::runtime_error("unsupported_scoped_wave_dcc_keys");
+            return;
+        }
+        for (size_t i=0; i<written.size(); ++i)
+            if (!written[i]) std::memcpy(b.data.data()+256*i,b.original.data()+256*i,256);
     }
 
     void stage_binding(Binding& b) {
@@ -170,12 +194,14 @@ public:
             if (index / 64 >= b.texels.size() || (b.texels[index / 64] & bit))
                 throw std::runtime_error("unsupported_scoped_wave_scatter");
             b.texels[index / 64] |= bit;
-            if (recording && b.written.empty()) b.written.resize((b.data.size()+255)/256);
+            if ((recording || b.keys.bytes) && b.written.empty()) b.written.resize((b.data.size()+255)/256);
         }
         b.image.access(b.data, coordinates, data, b.written);
     }
 
     void stage() {
+        for (auto& b : images)
+            if (b.store && !b.texels.empty()) prepare_dcc(b,b.written);
         for (auto& b : images)
             if (b.store && !b.texels.empty()) stage_binding(b);
     }
@@ -241,7 +267,10 @@ public:
                     }
                 }
             }
-            stage_binding(now);
+            prepare_dcc(now,old.written);
+        }
+        for (size_t i = 0; i < saved.images.size(); ++i) {
+            if (!saved.images[i].written.empty()) stage_binding(images[i]);
         }
         return true;
     }
