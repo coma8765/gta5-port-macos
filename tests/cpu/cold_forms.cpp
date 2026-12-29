@@ -29,7 +29,8 @@ constexpr uint64_t code=0x19c0000, data=code+0x4000;
 }
 
 int main(int argc, char** argv) try {
-    if (argc!=2) return 1;
+    if (argc!=2 && argc!=3) return 1;
+    const bool terminal=argc==3 && std::string_view(argv[2])=="terminal";
     const std::string_view name=argv[1];
     // Incomplete fetches must not guess operand widths or addressing.
     constexpr uint8_t truncated[]{0xc7,0xc0,1};
@@ -59,9 +60,10 @@ int main(int argc, char** argv) try {
                               : e.reason!=Reason::service)
                 throw std::runtime_error("unexpected fixture exit");
         }
-        cpu->profile_frame(frame);
+        if (!terminal) cpu->profile_frame(frame);
     };
     run(1,1);
+    if (terminal) return 0;
     run(2,1821);
     if (name=="rewrite") write("test");
     run(3,1940);

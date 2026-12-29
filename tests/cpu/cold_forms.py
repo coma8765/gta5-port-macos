@@ -8,13 +8,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_checked_forms import checked_forms, require
 
 
-def run(name, *, timed=True, trace=True):
+def run(name, *, timed=True, trace=True, terminal=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_PREFIX_POLLS='1',
                PS5_FEX_AOT_CACHE='', PS5_EXPERIMENT_ARM_COLD='1', PS5_FEX_TIMING=str(int(timed)))
     if trace:
         env['PS5_ARM_COLD_CASE'] = 'cold'
-    job = subprocess.run([sys.argv[1], name], text=True, capture_output=True, env=env, timeout=8)
+    args = [sys.argv[1], name]
+    if terminal:
+        args.append('terminal')
+    job = subprocess.run(args, text=True, capture_output=True, env=env, timeout=8)
     if job.returncode == 77:
         sys.exit(77)
     job.check_returncode()
@@ -22,6 +25,20 @@ def run(name, *, timed=True, trace=True):
     if not trace:
         require(not any(line.startswith('ARM_CHECKED_') for line in lines), 'inactive diagnostics')
         return
+    final = [line.split() for line in lines if line.startswith('ARM_CHECKED_TERMINAL_')]
+    if terminal:
+        require(not any(line.startswith(('ARM_CHECKED_TOTAL ', 'ARM_CHECKED_FORM ', 'FEX_FRAME '))
+                        for line in lines), 'invented a frame')
+        if name == 'native':
+            require(not final, 'empty terminal profile')
+            return
+        total, form = final
+        site, = [line.split() for line in lines if line.startswith('ARM_CHECKED_SITE ')]
+        require(total[0] == 'ARM_CHECKED_TERMINAL_TOTAL' and form[0] == 'ARM_CHECKED_TERMINAL_FORM'
+                and len(form) == 10 and form[5:8] == total[1:] == site[2:]
+                and bool(int(total[3])) == timed, 'terminal accounting')
+        return form
+    require(not final, 'duplicate terminal profile after frame')
     result = checked_forms(lines)
     if name == 'native':
         for phase in result.values():
@@ -40,6 +57,8 @@ def run(name, *, timed=True, trace=True):
 
 if __name__ == '__main__':
     run('native')
+    run('native', terminal=True)
+    run('mov', terminal=True, trace=False)
     for name, expected in {
         'mov': ('mov_imm', 32, 'reg', 'semantics'),
         'test': ('test_imm', 32, 'reg', 'semantics'),
@@ -55,6 +74,12 @@ if __name__ == '__main__':
         first, = report['startup']['forms']
         require(tuple(first[k] for k in ('family', 'bits', 'addressing', 'reason')) == expected,
                 'wrong classification for '+name)
+        if name in ('mov', 'unknown', 'memory', 'sib'):
+            form = run(name, terminal=True, timed=name != 'unknown')
+            require((form[1], int(form[2]), *form[3:5]) == expected and
+                    list(map(int, form[5:7]+form[8:])) ==
+                    [first[k] for k in ('calls', 'retired', 'retries', 'after_invalidation')],
+                    'terminal mismatch for '+name)
         require(first['retries'] == int(name == 'sib') and first['calls'] == 1+first['retries'],
                 'lost refill accounting')
     logs, changed = run('rewrite')
