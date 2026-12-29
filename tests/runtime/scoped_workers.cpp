@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <sstream>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -275,7 +276,21 @@ int main() try {
                                std::chrono::steady_clock::now() + std::chrono::seconds(2));
         ScopedSchedule restored(fresh, fresh_kernel, {parent, parent_fs, data, data + page}, bridge, data + 320);
         checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored, workers); });
+        runtime::WorkerEvidence evidence;
+        restored.observe(evidence, true);
+        std::ostringstream parked;
+        evidence.report(parked);
+        check(parked.str().find(R"("origin":"restored","state":"parked")") != std::string::npos,
+              "missing restored waiter");
+        evidence.boundary(1);
         const auto replay = fresh.waits.next(traps);
+        evidence.service(replay.thread, 0);
+        std::ostringstream resumed;
+        evidence.report(resumed);
+        check(resumed.str().find(R"("state":"runnable")") != std::string::npos &&
+              resumed.str().find(R"("dispatches":0,)") != std::string::npos &&
+              resumed.str().find(R"("saved_resumes":1,)") != std::string::npos,
+              "saved waiter counted as fresh CPU work");
         check(replay.thread == parent && replay.exit.trap_pc == parent_pc &&
               restored.select(replay).exits.size() == 1, "fresh session lost parked call");
         fresh.waits.validate(caller);

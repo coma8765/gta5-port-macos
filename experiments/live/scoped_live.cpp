@@ -547,6 +547,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     if (!options.enabled() && cpu::arm_native_active(engine))
         cpu::prepare_arm_session(engine, session.current_deadline());
     auto comparisons = ScopedCompareProgress::open();
+    if (validation) schedule.observe(validation->lifecycle, bool(options.load));
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted && !cancelled) {
@@ -565,6 +566,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
+        if (validation) validation->lifecycle.boundary(progress.events);
         auto next = [&] { return session.waits.next(allowed); };
         auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
         // Direct guest stores can release the tail between two service calls.
@@ -726,6 +728,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         const auto& b = *startup.targets.at(pc);
         progress.nid = b.symbol.substr(0, 11);
+        if (validation) validation->lifecycle.service(thread, progress.calls);
         if (validation) validation->begin(progress.events, regs, progress.nid,
                                           b.required.module ? std::string_view(*b.required.module) : std::string_view{});
         ServiceTimer timer(progress.nid, b.required.module ? std::string_view(*b.required.module) : std::string_view{},
