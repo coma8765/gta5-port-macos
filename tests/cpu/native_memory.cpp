@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -31,11 +32,44 @@ void contention() {
     uint32_t probe = 1;
     check(!locked_fetch<Fetch::add>(base, p+1, probe) &&
           !locked_fetch<Fetch::add>(base+1, p, probe) && probe == 1, "unaligned host or guest");
+    // One wrap in each direction exposes a carry or borrow into a guard.
+    // Offset 20 gives the OR destination exactly four-byte alignment.
+    std::memset(p+12, 0xa5, 16);
+    p[13] = 0xf0;
+    p[15] = 0x0f;
+    std::memset(p+20, 0, 4);
+    std::atomic<unsigned> progress[2][3]{};
+    uint32_t returned[2][3]{};
     std::atomic<unsigned> ready{}, published[2]{};
     auto increment = [&] {
         uint64_t observed = 0;
         const unsigned self = ready++;
         while (ready != 2) std::this_thread::yield();
+        for (unsigned i = 0; i < 16; ++i) {
+            // Exactly i of the prior updates are ours. Seeing any peer
+            // updates must also expose at least that many publications.
+            auto record = [&](unsigned op, unsigned prior) {
+                check(prior < 32 && prior >= i && prior - i <= progress[1-self][op].load(std::memory_order_relaxed),
+                      "locked fetch ordering");
+                returned[self][op] |= 1u << prior;
+            };
+            uint8_t inc = 1, dec = 1;
+            progress[self][0].store(i+1, std::memory_order_relaxed);
+            check(locked_fetch<Fetch::add>(base+13, p+13, inc), "byte increment");
+            record(0, uint8_t(inc - 0xf0));
+            progress[self][1].store(i+1, std::memory_order_relaxed);
+            check(locked_fetch<Fetch::sub>(base+15, p+15, dec), "byte decrement");
+            record(1, uint8_t(0x0f - dec));
+
+            // Each thread sets its own half of the dword from low to high.
+            uint32_t bits = 1u << (16*self + i);
+            progress[self][2].store(i+1, std::memory_order_relaxed);
+            check(locked_fetch<Fetch::bit_or>(base+20, p+20, bits), "dword OR");
+            const unsigned mine = uint16_t(bits >> (16*self));
+            const unsigned peer = uint16_t(bits >> (16*(1-self)));
+            check(mine == (1u << i) - 1 && !(peer & (peer+1)), "dword OR old bits");
+            record(2, std::popcount(bits));
+        }
         for (unsigned i = 0; i < 1024;) {
             const auto old = observed;
             check(locked_cmpxchg(base, p, observed, old+1), "atomic grant");
@@ -58,6 +92,13 @@ void contention() {
     std::thread worker(increment);
     increment();
     worker.join();
+    // All 32 old values per operation must be accounted for exactly once.
+    for (unsigned op = 0; op < 3; ++op)
+        check((returned[0][op] | returned[1][op]) == UINT32_MAX, "lost or repeated locked fetch");
+    uint32_t bits;
+    std::memcpy(&bits, p+20, 4);
+    check(p[13] == 0x10 && p[15] == 0xef && bits == UINT32_MAX, "lost byte or dword update");
+    for (unsigned i : {12,14,16,19,24}) check(p[i] == 0xa5, "locked fetch width");
     uint64_t total;
     uint32_t tickets;
     std::memcpy(&total, p, 8);
