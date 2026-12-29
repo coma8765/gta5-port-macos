@@ -16,7 +16,7 @@ PODMAN = '/opt/homebrew/bin/podman'
 
 
 def api(path):
-    with urllib.request.urlopen('https://api.github.com/repos/' + REPO + path, timeout=6) as reply:
+    with urllib.request.urlopen(urllib.request.Request('https://api.github.com/repos/' + REPO + path, headers={'Cache-Control': 'no-cache'}), timeout=6) as reply:
         return json.load(reply)
 
 

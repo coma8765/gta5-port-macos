@@ -11,7 +11,20 @@ The physical job limit is five minutes, excluding queue time. Superseding
 a PR run cancels its Actions jobs. A native operation already in progress
 can finish before the worker accepts another request.
 
-Build publishes the CLI, GUI and `metal-<PR head SHA>`. On the M1, the
+Build publishes the CLI and `metal-<PR head SHA>`. Hosted builds also upload
+the GUI directly. M1 sends a zstd patch against the CLI. Publish GUI restores
+the original ZIP on Linux and verifies its SHA-256 and ZIP integrity before
+publication. The M1 frame job may reuse a staged CLI only after verifying
+the published digest. The host repeats that verification and checks signing.
+
+The sandbox runs the physical test manifest with a single CTest worker.
+The verification job requires every named test to pass and checks evidence
+of both native execution and simulated fallback. Only then does hosted
+Test subtract the physical partition. The capability test runs on both.
+Coverage lists native-only exclusions when the instrumented capability
+probe proves that only checked fallback works on the VM.
+
+On the M1, the
 test archive is staged in Podman under the run ID and SHA. A separate
 physical job verifies its digest and publishes it after Metal, even when
 Metal fails. Benchmark can start as soon as Build finishes. The single

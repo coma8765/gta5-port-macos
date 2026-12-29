@@ -60,6 +60,24 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(data['files']['src/x.cpp']['missed'], [3])
             self.assertIn('1/2 (50.00%)', '\n'.join(report.coverage_table(dict(data, ctest=0), None)))
 
+    def test_physical_partition(self):
+        verify = load('verify-physical.py').verify
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp)/'required'
+            manifest.write_text('cpu.cold_backend\n')
+            xml = Path(tmp)/'physical.xml'
+            probe = ('<testcase name="cpu.cold_capability" status="run"><system-out>'
+                     'simulated=0 supported=1 native=executed\n'
+                     'simulated=1 supported=1 native=unavailable</system-out></testcase>')
+            case = '<testcase name="cpu.cold_backend" status="run"/>'
+            xml.write_text('<testsuite>'+probe+case+'</testsuite>')
+            verify(manifest, xml)
+            for cases in [probe, case, probe+case+case, probe+case.replace('/>', '><skipped/></testcase>'),
+                          probe+case.replace('/>', '><failure/></testcase>'), probe.replace('executed','none')+case]:
+                xml.write_text('<testsuite>'+cases+'</testsuite>')
+                with self.assertRaises(ValueError):
+                    verify(manifest, xml)
+
     def test_junit(self):
         with tempfile.TemporaryDirectory() as tmp:
             xml = Path(tmp)/'log.xml'

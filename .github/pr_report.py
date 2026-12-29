@@ -118,6 +118,8 @@ def coverage_table(head, base):
     for name, data in [('Master', base), ('PR', head)]:
         if data and data.get('mismatch'):
             lines.append(f'{name} · LLVM reported mismatched function profiles. Counts are approximate. See llvm.log.')
+        if data and data.get('native_excluded'):
+            lines.append(f"{name} · {data['native_excluded']} native-only tests unavailable for instrumentation on this VM. M1 results are separate.")
         if data and data['ctest']:
             lines.append(f'**{name} coverage is partial.** Instrumented CTest returned {int(data["ctest"])}.')
     return lines
@@ -139,10 +141,14 @@ def render(jobs, baseline, env, now):
               f"PR `{env['HEAD_SHA'][:12]}` · master `{env['BASE_SHA'][:12]}` · {now:%Y-%m-%d %H:%M UTC}", '']
     if failures:
         header.extend(['### Failed or cancelled steps', *failures, ''])
-    tests = read('TESTS')
-    if tests:
+    for key, platform in [('PHYSICAL_TESTS', 'M1 JIT and audio'), ('TESTS', 'Hosted')]:
+        tests = read(key)
+        if not tests:
+            continue
         passed = tests['total'] - tests['failed'] - tests['skipped']
-        header.append(f"**CTest** · {passed} passed · {tests['failed']} failed · {tests['skipped']} skipped · {tests['total']} selected")
+        header.append(f"**{platform} CTest** · {passed} passed · {tests['failed']} failed · {tests['skipped']} skipped · {tests['total']} selected")
+        if tests.get('slow'):
+            header.append('Slowest · ' + ' · '.join(f"`{clean(n)}` {t:.2f}s" for t,n in tests['slow']))
         if tests['jit']:
             header.append('The runner reported `jit_write_protection_unsupported`.')
         if tests['names']:

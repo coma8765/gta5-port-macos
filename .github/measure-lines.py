@@ -80,6 +80,8 @@ def main():
                     raise RuntimeError('llvm-cov export failed, see llvm.log')
         mismatch |= 'mismatched data' in (dest/'llvm.log').read_text()
     report = totals(hits, base, root)
+    excluded = dest/'excluded.txt'
+    report['native_excluded'] = len(excluded.read_text().splitlines()) if excluded.exists() else 0
     report.update(mismatch=mismatch, binaries=len(objects), ctest=int((dest/'ctest-status').read_text()))
     (dest/'coverage.json').write_text(json.dumps(report))
     print(f"{len(objects)} binaries, {report['covered']}/{report['total']} lines covered")

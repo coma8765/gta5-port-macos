@@ -1,5 +1,6 @@
 """Download only matching CI artifacts. No checkout or host credentials."""
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,6 +60,18 @@ def request(lines):
     try:
         directory.mkdir(mode=0o700)
         for item in files:
+            # Reuse only the exact published bytes. The host independently
+            # verifies the artifact digest and code signature as usual.
+            if mode == 'frames' and item['name'].endswith('.zip'):
+                cached = Path(f"/tmp/ps5-checks/{build['id']}-{sha}.zip")
+                if cached.is_file() and cached.stat().st_size == item['size_in_bytes']:
+                    target = directory / str(item['id'])
+                    shutil.copyfile(cached, target)
+                    if 'sha256:' + hashlib.sha256(target.read_bytes()).hexdigest() == item['digest']:
+                        print('Validated local copy of published CLI')
+                        cached.unlink()
+                        continue
+                    target.unlink()
             url = f"https://api.github.com/repos/{repo}/actions/artifacts/{item['id']}/zip"
             subprocess.run(['curl', '--fail', '--silent', '--location', '--proto', '=https',
                             '--max-time', '115' if item['name'].endswith('.zip') else '20', '--max-filesize', str(item['size_in_bytes']),

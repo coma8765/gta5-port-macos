@@ -23,7 +23,10 @@ def main():
         return
     if path.suffix == '.xml':
         data = summary(path)
-        data['jit'] = 'jit_write_protection_unsupported' in path.read_text(errors='replace')
+        cases = ET.parse(path).findall('.//testcase')
+        data['slow'] = sorted([[round(float(c.get('time') or 0), 2), c.attrib['name'][:100]]
+                               for c in cases], reverse=True)[:5]
+        data['jit'] = 'simulated=0 supported=0 native=unavailable' in path.read_text(errors='replace')
     else:
         data = json.loads(path.read_text())
         data.pop('files', None)

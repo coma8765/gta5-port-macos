@@ -16,13 +16,13 @@ WORK = Path('/private/tmp/ps5-m1-ci')
 SCRIPTS = Path(__file__).resolve().parent
 
 
-def compile_release(deadline):
+def compile_release(deadline, baseline=False):
     dev = Path(sp.check_output(['/usr/bin/xcode-select', '-p'], text=True).strip())
     temp = Path(sp.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip())
     args = ['/usr/bin/sandbox-exec', '-D', f'WORK={WORK}', '-D', f'DEVELOPER={dev.parent}',
             '-D', f'XCRUN={temp.resolve()}/xcrun_db', '-f', SCRIPTS/'build.sb', '/bin/bash', '-s']
     with (SCRIPTS/'build.sh').open() as script, (WORK/'build.log').open('w') as log:
-        with sp.Popen(args, cwd=WORK, env=dict(DEVELOPER_DIR=str(dev), PATH='/usr/bin:/bin'),
+        with sp.Popen(args, cwd=WORK, env=dict(DEVELOPER_DIR=str(dev), BASELINE=str(int(baseline)), PATH='/usr/bin:/bin'),
                       stdin=script, stdout=log, stderr=sp.STDOUT, start_new_session=True) as proc:
             try:
                 if proc.wait(timeout=max(0, deadline-time.monotonic())):
@@ -77,7 +77,7 @@ def build(key, run_id, number, sha, deadline, baseline=None):
     ready = time.monotonic()
     products = WORK/'products.tar'
     products.unlink(missing_ok=True)
-    compile_release(deadline)
+    compile_release(deadline, baseline is not None)
     done = time.monotonic()
     if products.is_symlink() or not products.is_file():
         raise ValueError('Invalid build output')
