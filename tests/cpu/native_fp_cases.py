@@ -23,7 +23,7 @@ def forms():
     yield from ('c5f92ec2', 'c5f92e07', 'c5f92ec0', 'c5f82fc2', 'c5f82f07',
                 'c5f82fc0', 'c4a1782f444701', 'c5f35dc2', 'c5f05dc2', 'c5f45fc0',
                 'c5f15dc2', 'c5f35fc2', 'c5f35f07', 'c4a1735f444701', 'c5f15fc2',
-                'c5f15f07', 'c5f2c2c004', 'c5f3c2c103')
+                'c5f15f07', 'c5f55fc2', 'c5f55fc0', 'c5f55fca', 'c5f2c2c004', 'c5f3c2c103')
     # All VCMP relations and signaling modes. Exercise the common predicates
     # on PS, PD, SS, SD, YMM PS and YMM PD, including unaligned memory.
     for mode in range(6):
@@ -33,7 +33,8 @@ def forms():
                 yield f'c5{0xf0 + mode:02x}c207{predicate:02x}'
     for ctrl in ('70', '72', '73', '74'):
         yield f'c4a1{ctrl}c244470104'
-    yield 'c4a172c244470100'
+    for ctrl in ('70', '72', '74'):
+        yield f'c4a1{ctrl}c244470100'
 
     # Widen, narrow, and truncate with nonzero old destination lanes.
     for opcode in ('c5fa5b', 'c5fe5b', 'c5f9e6', 'c5fde6', 'c5f85a', 'c5fc5a',
