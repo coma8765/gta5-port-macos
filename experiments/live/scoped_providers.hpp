@@ -262,6 +262,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::callback_allocation_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
+            install(services::memalign_nid);
             if (next > batch_first) throw std::runtime_error("scoped_callback_batch_collision");
         }
         if (dep.dependency == "libSceAvPlayer.native.prx" && dep.module == "libSceAvPlayer" &&

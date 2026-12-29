@@ -5,6 +5,7 @@ namespace ps5::services {
 // SysV entry points in AnyPS5 7251c7a8, core/libs/prx/libc/src/
 // FileAndHeap.cpp, StdioExtras.cpp (_Znam, _ZdaPv) and Strings.cpp.
 inline constexpr std::string_view calloc_nid = "2X5agFjKxMc";
+inline constexpr std::string_view memalign_nid = "Ujf3KzMvRmI";
 inline constexpr std::string_view array_new_nid = "hdm0YfMa7TQ";
 inline constexpr std::string_view array_delete_nid = "MLWl90SFWNE";
 
@@ -13,13 +14,13 @@ inline constexpr std::string_view aligned_delete_nid = "bZx+FFSlkUM";
 inline constexpr std::string_view sized_aligned_delete_nid = "nwujzxOPXzQ";
 
 // Keep the original callback slot order. Aligned forms are CRT exports.
-inline constexpr std::array<std::string_view, 11> allocation_nids{
+inline constexpr std::array<std::string_view, 12> allocation_nids{
     malloc_nid, calloc_nid, realloc_nid, free_nid,
     operator_new_nid, operator_delete_nid, array_new_nid, array_delete_nid,
-    aligned_new_nid, aligned_delete_nid, sized_aligned_delete_nid
+    aligned_new_nid, aligned_delete_nid, sized_aligned_delete_nid, memalign_nid
 };
 inline constexpr auto callback_allocation_nids = std::span(allocation_nids).first<8>();
-inline constexpr auto aligned_nids = std::span(allocation_nids).last<3>();
+inline constexpr auto aligned_nids = std::span(allocation_nids).subspan<8, 3>();
 
 // Prepare guest output in free space. Ownership changes only after the
 // serialized service return, without copying the session's allocation maps.
@@ -28,6 +29,14 @@ struct Allocation {
 
     uint64_t prepare(std::string_view nid, const Heap& heap, cpu::GuestMemory& memory,
                      const cpu::Registers& r) {
+        if (nid == memalign_nid) {
+            // AnyPS5 7251c7a8 FileAndHeap.cpp:417,1651. The default heap
+            // rounds up to at least 32 bytes. Ordinary free owns this block.
+            if (r.rdi > Heap::capacity) return 0;
+            size = r.rsi;
+            address = heap.candidate(size, std::bit_ceil(std::max<uint64_t>(32, r.rdi)));
+            return address;
+        }
         if (nid == aligned_new_nid) {
             aligned_to = r.rsi;
             if (!std::has_single_bit(aligned_to) || aligned_to > Heap::capacity)
