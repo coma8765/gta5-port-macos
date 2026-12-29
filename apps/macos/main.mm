@@ -1,4 +1,5 @@
 #import "Runner.h"
+#import "SourceSession.h"
 #import "RuntimeDisplay.h"
 #import "macos/controller.h"
 #include "macos/pacing.hpp"
@@ -69,7 +70,7 @@ struct ReplaySession {
     unsigned _releaseAttempts;
     __weak PS5RuntimeDisplay *_previousDisplay;
     std::weak_ptr<ps5::macos::RuntimeChannel> _previousChannel;
-    NSURL *_source;
+    PS5SourceSession *_source;
     BOOL _busy, _quitting, _smokeInteractive;
     NSMenuItem *_startScene, *_sceneAudio;
     NSObject *_activeSample;
@@ -88,6 +89,7 @@ struct ReplaySession {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     _runner = [PS5Runner new];
+    _source = [PS5SourceSession new];
     NSMenu *menu = [NSMenu new];
     NSMenu *app = [NSMenu new];
     [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""].submenu = app;
@@ -328,12 +330,16 @@ struct ReplaySession {
 // Explicit private test. Cancel before guest dispatch, then restart only after the
 // first worker has acknowledged cancellation and released its runner slot.
 - (void)smokeLaunchCompleted:(NSDictionary *)report error:(NSString *)error stopped:(BOOL)stopped {
-    if (!_window.visible || _quitting || !_launch.enabled || _stop.enabled || ![_launch.toolTip isEqual:@"--execute-launch"]) exit(1);
-    if (_smokeStep == 0) {
+    if (!_window.visible || _quitting || ![_launch.toolTip isEqual:@"--execute-launch"]) exit(1);
+    if (_source.cold) {
+        if (_launch.enabled != _source.canLaunch || _stop.enabled != (_source.url != nil)) exit(1);
+    } else if (!_launch.enabled || _stop.enabled) exit(1);
+    if (_smokeStep == 0 || (_smokeStep == 3 && _source.cold)) {
         if (stopped || error || ![report[@"status"] isEqual:@"pass"] || ![report[@"executed"] isEqual:@NO]) exit(1);
         ++_smokeStep;
         [_launch performClick:nil];
         if (!_stop.enabled || _launch.enabled) exit(1);
+        if (_smokeStep == 4) return;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if (self->_stop.enabled) {
                 ++self->_smokeStep;
@@ -347,6 +353,10 @@ struct ReplaySession {
         }
         fprintf(stderr, "pre_dispatch_cancelled_restarting\n");
         ++_smokeStep;
+        if (_source.cold) {
+            if (_source.url || _stop.enabled || _launch.enabled) exit(1);
+            return [self selectSource:_smokeImage];
+        }
         [_launch performClick:nil];
         if (!_stop.enabled || _launch.enabled) exit(1);
     } else {
@@ -437,17 +447,19 @@ struct ReplaySession {
     _position.enabled = !busy && count > 1;
     _position.maxValue = MAX(1, count - 1);
     _position.integerValue = count ? _frameIndex : 0;
-    _inspect.enabled = _check.enabled = !busy && _source;
+    _inspect.enabled = _check.enabled = !busy && _source.url;
     _draw.enabled = _sample.enabled = !busy && _viewport.device;
 #ifdef LIVE_RUNNER
-    _prepare.enabled = _launch.enabled = !busy && _source;
-    _mode.enabled = _launch.enabled && !_source.hasDirectoryPath;
+    _prepare.enabled = _launch.enabled = !busy && _source.canLaunch;
+    _mode.enabled = _launch.enabled && !_source.url.hasDirectoryPath;
 #else
     _prepare.enabled = _launch.enabled = _mode.enabled = NO;
 #endif
     _pause.enabled = NO;
     _pause.title = @"Pause";
-    _stop.enabled = busy;
+    BOOL canReturn = !busy && _source.cold && _source.url;
+    _stop.title = canReturn ? @"Return to Picker" : @"Stop";
+    _stop.enabled = busy || canReturn;
     if (!busy && _quitting) [NSApp replyToApplicationShouldTerminate:YES];
 }
 
@@ -500,7 +512,7 @@ struct ReplaySession {
 // Use the actual menu and Stop button. A second child starts only after
 // PS5Runner has drained the first report and released its single worker slot.
 - (void)smokeInteractive {
-    if (!_startScene.enabled || !_sceneAudio.enabled || _source || _replay || _busy) exit(1);
+    if (!_startScene.enabled || !_sceneAudio.enabled || _source.url || _replay || _busy) exit(1);
     [_startScene.menu performActionForItemAtIndex:[_startScene.menu indexOfItem:_startScene]];
     if (!_busy || !_stop.enabled || _startScene.enabled || _sceneAudio.enabled || _pause.enabled) exit(1);
     if (_smokeStep) return;
@@ -544,6 +556,7 @@ struct ReplaySession {
 }
 
 - (void)open:(id)sender {
+    if (_busy || _quitting || _window.attachedSheet) return;
     NSOpenPanel *picker = NSOpenPanel.openPanel;
     picker.canChooseDirectories = YES;
     [picker beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
@@ -553,7 +566,7 @@ struct ReplaySession {
 }
 
 - (void)selectSource:(NSURL *)url {
-    _source = url;
+    if (_busy || _quitting || ![_source select:url]) return;
 #ifdef LIVE_RUNNER
     if (url.hasDirectoryPath) {
         [_mode selectItemAtIndex:0];
@@ -563,6 +576,18 @@ struct ReplaySession {
     _path.stringValue = url.lastPathComponent;
     _path.toolTip = url.path;
     [self run:_inspect];
+}
+
+- (void)returnToPicker {
+    [_source clear];
+    _path.stringValue = @"Choose an image or folder";
+    _path.toolTip = nil;
+    _replay.reset();
+    _captureURL = nil;
+    _metrics = nil;
+    _input.hidden = YES;
+    [self resetViewport];
+    _caption.stringValue = @"No frame submitted";
 }
 
 - (void)openCapture:(id)sender {
@@ -669,17 +694,20 @@ struct ReplaySession {
         _metrics[@"depth"], _metrics[@"peak"]];
 }
 
-- (void)connectRuntime:(std::shared_ptr<ps5::macos::RuntimeChannel>)channel {
+- (void)connectRuntime:(std::shared_ptr<ps5::macos::RuntimeChannel>)channel generation:(uint64_t)generation {
     _display = [[PS5RuntimeDisplay alloc] initWithViewport:_viewport channel:channel generated:_runtimeProbe
         resize:^(NSSize size) {
+            if (![self->_source accepts:generation]) return;
             if (NSEqualSizes(self->_textureSize, size)) return;
             self->_textureSize = size;
             [self layoutViewport];
         } update:^(NSDictionary *metrics) {
+            if (![self->_source accepts:generation]) return;
             self->_metrics = metrics;
             if (!self->_runner.paused) [self runtimeCaption];
             if (self->_runtimeProbe) [self probeFrame];
         } failure:^(NSString *reason) {
+            if (![self->_source accepts:generation]) return;
             self->_displayError = reason;
             [self stop:nil];
         }];
@@ -694,10 +722,11 @@ struct ReplaySession {
 }
 
 - (void)run:(NSButton *)sender {
-    if (_busy || (!_source && !(_runtimeProbe && sender == _launch))) return;
+    if (_busy || (!_source.url && !(_runtimeProbe && sender == _launch))) return;
     NSString *worker = workerPath(@STATIC_RUNNER);
     NSString *operation = sender.title;
     NSArray *args;
+    NSString *selected = nil;
 #ifdef RUNTIME_FIXTURE
     if (_runtimeProbe) {
         worker = workerPath(@RUNTIME_FIXTURE);
@@ -712,12 +741,16 @@ struct ReplaySession {
         if (index < 0 || index >= (NSInteger)startupModes.size()) return;
         const auto& mode = startupModes[index];
         operation = [NSString stringWithFormat:@"%@ · %@", sender.title, @(mode.title)];
-        args = mode.arguments(_source.path, sender == _prepare);
+        if (!_source.canLaunch || (_source.url.hasDirectoryPath && !mode.session_window)) return;
+        selected = _source.executable;
+        args = mode.arguments(_source.url.path, sender == _prepare);
     } else
 #endif
     {
-        args = @[sender == _check ? @"check" : @"inspect", _source.path, @"--json"];
+        args = @[sender == _check ? @"check" : @"inspect", _source.url.path, @"--json"];
     }
+    const auto generation = [_source begin];
+    if (!generation) return;
     _metrics = nil;
     _displayError = nil;
     _replay.reset();
@@ -732,6 +765,7 @@ struct ReplaySession {
     _details.string = invocation;
     auto start = presentation::Clock::now();
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *) {
+        if (![self->_source accepts:generation]) return;
         auto elapsed = std::chrono::duration<double>(presentation::Clock::now() - start);
         self->_details.string = [NSString stringWithFormat:@"%@\n\nWorker elapsed  %.0f s", invocation, elapsed.count()];
     }];
@@ -741,16 +775,20 @@ struct ReplaySession {
         [self showInput];
         keyboard = _input.keyboard;
         runtime = ^(std::shared_ptr<ps5::macos::RuntimeChannel> channel) {
-            [self connectRuntime:channel];
+            [self connectRuntime:channel generation:generation];
         };
     }
     _pause.enabled = sender == _launch;
-    [_runner run:worker arguments:args keyboard:keyboard runtime:runtime
+    [_runner run:worker arguments:args keyboard:keyboard runtime:runtime selected:selected
       completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
         [timer invalidate];
+        if (![self->_source owns:generation]) return;
         self->_pause.enabled = NO;
         self->_input.hidden = YES;
         auto finish = ^{
+            NSString *status = [self->_source finish:generation inspection:sender == self->_inspect
+                report:report error:self->_displayError ?: error stopped:stopRequested];
+            if (!status) return;
             if (self->_runtimeProbe && self->_display)
                 self->_resources = [self->_display resources];
             self->_display = nil;
@@ -760,7 +798,8 @@ struct ReplaySession {
             self->_details.string = [NSString stringWithFormat:@"%@\n\n%@", operation,
                 diagnostics(report, error, stopRequested)];
             [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
-            self->_status.stringValue = self->_displayError ?: report[@"reason"] ?: error ?: @"Finished";
+            self->_status.stringValue = self->_displayError ?: status;
+            if (self->_source.cold && !self->_source.url && !self->_runtimeProbe) [self returnToPicker];
             [self setBusy:NO];
             if (self->_runtimeProbe) [self runtimeDone:report error:error stopped:stopRequested];
             if (self->_smokeImage) [self smokeLaunchCompleted:report error:error stopped:stopRequested];
@@ -791,6 +830,13 @@ struct ReplaySession {
 
 - (void)stop:(id)sender {
     if (!_stop.enabled) return;
+    if (!_busy) {
+        [self returnToPicker];
+        _details.string = @"";
+        _status.stringValue = @"Ready";
+        return [self setBusy:NO];
+    }
+    [_source stop];
     _stop.enabled = NO;
     _pause.enabled = NO;
     _input.hidden = YES;

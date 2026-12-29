@@ -1,5 +1,6 @@
 """Emit private ARM64 compilation input from a reduced N0 profile or raw executable range."""
 import argparse
+import hashlib
 import json
 import os
 from bisect import bisect_right
@@ -240,7 +241,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
          stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
-         arm_runtime=False, image_range=None):
+         arm_runtime=False, image=None):
     if state_transfer and (offsets is None or regions):
         raise ValueError('state transfer requires graph offsets without regions')
     if data_offsets and offsets is None:
@@ -249,13 +250,18 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         raise ValueError('frame offsets require graph offsets')
     # Keep the capability in the preamble, before variable-length warm data.
     if arm_runtime:
-        if image_range is None:
-            raise ValueError('missing native image range')
-        base, size = image_range
-        if not 0 < base < LIMIT or not 0 < size <= LIMIT - base:
+        if image is None:
+            raise ValueError('missing native image')
+        base, raw = image
+        size = len(raw)
+        if not 0 < base < LIMIT or not 0 < size <= min(64 << 20, LIMIT - base):
             raise ValueError('invalid native image range')
+        digest = ','.join(map(str, hashlib.sha256(raw).digest()))
         yield '#define PS5_ARM_OWNER_GRAPHS 2'
         yield f'#define PS5_ARM_IMAGE_RANGE {literal(base)}, {size}ULL'
+        yield '#define PS5_ARM_PROGRAM_ABI 1'
+        yield '#define PS5_ARM_GENERATOR_VERSION 1'
+        yield f'#define PS5_ARM_IMAGE_SHA256 {{{digest}}}'
     if dispatch_stats:
         yield '#define PS5_ARM_DISPATCH_PLAN 1'
     # Plan the exact public entries once. A single observed interior PC
@@ -675,7 +681,7 @@ def main():
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
                          data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
                          bridges=bridges, arm_runtime=args.arm_runtime,
-                         image_range=(text.base, len(text.data)) if text else None):
+                         image=(text.base, text.data) if text else None):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

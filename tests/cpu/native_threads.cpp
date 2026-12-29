@@ -386,7 +386,9 @@ int main() try {
     shadow(false);
     shadow(true);
 #endif
+#ifndef PS5_TEST_COLD_THREADS
     run(false);
+#endif
     run(true);
     retirement_exit(false);
     retirement_exit(true);

@@ -1,5 +1,6 @@
 // Exercise the real generated entry tables without a JIT or guest assets.
 #include "cpu/arm_native.hpp"
+#include "cpu/native_threads.hpp"
 #include <cstring>
 #include <stdexcept>
 
@@ -161,12 +162,14 @@ struct Session {
         bank.fp_enabled = true;
         check(execute() == arm_native::Exit::yield && bank.pc == gap + 4 && !bank.left &&
               calls == 1 && regs[0] == 1, "bridge exceeded budget");
-        for (auto* byte : {extra + 4095, tail + 2}) {
+        // A single changed byte invalidates the whole RX identity, including
+        // the uncompiled gap and either half of a supplemental bridge.
+        for (auto* byte : {extra + 2048, extra + 4095, tail + 2}) {
             *byte ^= 1;
             memory.bump_text_epoch();
-            check(execute() == arm_native::Exit::invalidated && dispatcher.validate_generation(memory) &&
-                  !dispatcher.admit(memory) && execute() == arm_native::Exit::invalidated,
-                  "stale bridge on changed text");
+            check(execute() == arm_native::Exit::invalidated && !dispatcher.validate_generation(memory) &&
+                  !dispatcher.lookup(other) && !dispatcher.admit(memory) && execute() == arm_native::Exit::invalidated,
+                  "stale program on changed text");
             *byte ^= 1;
             memory.bump_text_epoch();
             check(dispatcher.admit(memory), "restored bridge rejected");
@@ -221,9 +224,58 @@ struct Session {
               bank.left == 1 && regs[4] == slot + 8 && saved() == other, "CALL wrote protected stack");
     }
 };
+
+void interface_checks() {
+    using namespace arm_native;
+    Session session;
+    session.load(44, true);
+    const auto& linked = Dispatcher::linked_programs().back();
+    const auto reject = [&](auto change) {
+        auto candidate = std::make_shared<Program>(linked);
+        change(*candidate);
+        Dispatcher d(candidate);
+        check(!d.admit(session.memory) && !d.lookup(other) && d.warm_sites().empty(),
+              "incompatible program exposed an entry");
+    };
+    Dispatcher empty(std::shared_ptr<const Program>{});
+    check(!empty.admit(session.memory), "null program selected the built-in registry");
+    reject([](Program& p) { p.descriptor = {}; });
+    reject([](Program& p) { ++p.descriptor.abi; });
+    reject([](Program& p) { ++p.descriptor.generator; });
+    reject([](Program& p) { p.descriptor.required_cpu |= 1ULL << 63; });
+    reject([](Program& p) { p.descriptor.services = Services(99); });
+    reject([](Program& p) { p.descriptor.image.sha256[0] ^= 1; });
+    reject([](Program& p) { p.descriptor.image.size = UINT64_MAX; });
+    const Relocation unresolved[]{{0, Relocation::Target::entry, 0}};
+    reject([&](Program& p) { p.relocations = unresolved; });
+    const Entry duplicate[]{linked.code.front(), linked.code.front()};
+    reject([&](Program& p) { p.code = duplicate; });
+    const Entry missing[]{{other + 2048, linked.code.front().run}};
+    reject([&](Program& p) { p.code = missing; });
+
+    auto program = std::make_shared<const Program>(linked);
+    std::weak_ptr<const Program> lifetime = program;
+    {
+        Dispatcher d(std::move(program));
+        check(d.admit(session.memory) && !lifetime.expired(), "missing program pin");
+        Worker worker;
+        auto job = [&] {
+            uint64_t regs[16]{};
+            uint8_t lo[256]{}, hi[256]{}, cancel{};
+            Bank bank{regs, lo, hi, other, 1, 0, 2, 0x1f80, true};
+            check(d.run(bank, session.memory, other+5, 0, cancel, false, false, nullptr,
+                        [](void*, Bank&) { return false; }) == arm_native::Exit::stop &&
+                  !bank.left && regs[0] == 33 && !lifetime.expired(), "worker lost program");
+        };
+        worker.invoke(job);
+        check(d.validations == 1, "repeated admission during execution");
+    }
+    check(lifetime.expired(), "drained dispatcher retained the program");
+}
 }
 
 int main() {
+    interface_checks();
     Session writable(7);
     writable.load(11);
     writable.fallback(); // Matching bytes in writable memory cannot qualify.

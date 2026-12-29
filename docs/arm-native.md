@@ -2,6 +2,8 @@
 
 This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
 
+[Cold-start probes and replay evidence](arm-cold-start.md)
+
 ## Default combined runtime
 
 [Frame, CPU, memory and service diagrams](arm-frame-flow.md)
@@ -86,7 +88,8 @@ Set `RX_BASE` to the loaded segment address (including load bias) and
 `RX_TEXT` to the exact file-backed executable bytes, without a dump
 header, page padding or synthesized service code. Keep the profile, N0
 inventory and trace from the same build. Regenerate every combined header
-in a registry. Older combined headers lack the required `PS5_ARM_IMAGE_RANGE`.
+in a registry. Combined headers now include the exact RX digest, program ABI
+and generator revision. The build rejects old headers missing these fields.
 
 The combined generator validates the full inventory before restricting the
 ranked cut, supplemental entries and warm hints to this segment. Partial
@@ -98,13 +101,120 @@ bindings. Leave them to the checked path. Never concatenate trap pages to
 the image or edit the emitted span table.
 
 On each text epoch the full range must fit one immutable executable
-mapping. The dispatcher compares every required instruction byte and
-checks supplemental bridges before owner execution. For final acceptance
+mapping. The dispatcher compares every required instruction byte, hashes
+the entire file-backed range including uncompiled gaps, and checks
+supplemental bridges before owner execution. For final acceptance
 use fresh cold and warm sessions with the same pinned binary and normal
 qualification. Check the final live `ARM_NATIVE` row in each log with
 `tools/session_matrix.py`. Both native charges and blocks must be positive.
 Also verify the requested flips, input and reference images. A completed
 frame sequence alone can come entirely from checked FEX.
+
+### Native program ABI v1
+
+`src/cpu/native_program.hpp` defines the versioned values used by the
+linked adapter in `src/cpu/arm_native.hpp`. Combined programs require
+ARM64 and NEON. The ABI and compiler revision must both match. Bump the
+ABI for a change to bank, exit, service or entry semantics, and the
+generator revision for changed lowering requirements. Keep the separate
+owner-graph format marker for graph compatibility.
+
+| Part | Contract |
+|---|---|
+| Image | Loaded base, exact byte length up to 64 MiB, and SHA-256 of that range. The digest identifies the image. Only trusted host code supplies executable bindings. |
+| Text and entries | Each table ordinal identifies a guest PC and its immutable byte span or linked block. Every PC must be covered. Duplicates fail admission. The bridge table is sorted, independently checked and owner-only. |
+| Ownership | Built-in fixtures can use checked or standalone partial programs. A supplied program requires a complete owner image. Multiple matching programs disable dispatch. |
+| State | One session lends a `Bank` with 16 GPRs in x86 order, both halves of 16 YMMs, compact EFLAGS, MXCSR and read-only TLS. Publish next PC, remaining charges and the dirty YMM mask on exit. |
+| Exits | Stop, service, yield, cancellation, invalidation, fetch failure, GPU fence and unsupported operation remain distinct. A refused instruction preserves the completed prefix. |
+| Services | The v1 scalar service borrows the session callback for one dispatch. Only the checked continuation can consume an INT3 and authorize RET. An interrupted helper publishes the pending C3. The helper cannot retain page grants. |
+| Relocations | A record identifies a code offset, target kind and entry or service ordinal. The linked adapter rejects any unresolved relocation. |
+
+`Dispatcher` filters immutable descriptors at construction and selects
+one program on a text-epoch change. Owner execution uses the existing
+indexed block directly. Internal direct edges still tail-call their
+targets and fixed reads still resolve slots at compile time. No descriptor
+lookup, hashing or shared ownership operation runs per guest instruction.
+Invalidation clears grants and requires fresh image admission. A different
+image needs a fresh session before owner execution.
+
+Linked tables have process lifetime. For a trusted in-process provider,
+pass an aliasing `shared_ptr<const Program>` whose owner also holds all
+code, table and byte storage immutable. The dispatcher pins it across worker
+handoffs. A worker synchronously returns before the next owner handoff.
+Drain outstanding callbacks, join the workers, then destroy the dispatcher.
+Its pin is released after the index and grants. A null pin fails closed.
+`Machine`, C++ spans and function pointers stay inside the host adapter.
+The experimental warm metadata path below keeps native bindings inside
+the signed host. Cache serialization remains separate work in #1130.
+
+For an isolated call-cost check, build `native_fixed_pages_test` with
+`PS5_ARM_NATIVE_FIXTURE=ON` and `PS5_ARM_FIXED_PAGES=ON`, then run
+`native_fixed_pages_test --benchmark`. It alternates direct calls and
+calls through the once-resolved entry to the same synthetic ADD/JMP block.
+Both paths check the full charge count, accumulator and fixed-page grant.
+The timed samples exclude admission and measure CPU time for the entire
+batch. Use a second fixture build with fixed pages off and
+`PS5_ARM_SERVICE_RESUME=ON` for the multi-program compiled service tests.
+
+### Experimental warm metadata (#1124)
+
+For a trusted combined owner build, leave both linked header selectors
+empty. In the usual checked Release configuration add
+
+```sh
+cmake -S . -B "$BUILD" -DPS5_ARM_NATIVE_HEADER= -DPS5_ARM_NATIVE_HEADERS= \
+  "-DPS5_ARM_WARM_HEADERS=$PRIVATE/a.hpp;$PRIVATE/b.hpp" \
+  -DPS5_ARM_FIXED_PAGES=ON -DPS5_ARM_SERVICE_RESUME=ON
+cmake --build "$BUILD" --target ps5_live
+PS5_EXPERIMENT_ARM_COLD=1 "$BUILD/ps5_live" "$SOURCE" --execute-session
+```
+
+Use ordinary session inputs and limits. Keep the generated
+`arm_modules-<index>.bin` files beside the executable. They contain private
+guest text, relative entry records and fallback hints. The signed host
+contains the trusted entry banks, expected package digests and image
+descriptors. The current catalog shares up to eight distinct fixed pages
+across headers. An unsupported catalog fails the build.
+
+```mermaid
+flowchart LR
+    RX[Immutable RX allocation] --> ID[Select one compatible owner]
+    ID --> Check[Check package size and digest]
+    Check --> Bind[Bind host ordinals and verify text]
+    Bind --> Publish[Pin program and publish index]
+    Publish --> Drain[Drain callbacks and join workers]
+    Drain --> Release[Release index and package]
+```
+
+Only the runtime build chooses package names. The loader reads a bounded
+regular file into owned storage and checks the same bytes it decodes.
+A miss publishes no entry. Each ordinary or bridge relocation must agree
+with its signed ordinal and guest PC. The only permitted service ABI is
+the checked scalar callback supplied by the current dispatch. Page grants
+start empty in each machine and clear on service entry. A changed text
+epoch revalidates the pinned identity. A new image needs a new session.
+
+On a hit, `ARM_MODULE` measures four consecutive elapsed intervals.
+Lookup includes the complete loaded image digest. Validation includes file
+I/O and package hashing. Relocation includes descriptor and span checks,
+entry binding and bridge validation. Publication includes the dispatcher
+index and pin. The `fixed` and `services` fields identify compiled features.
+Confirm actual use with execution counters and the synthetic revocation
+test. These intervals overlap CPU preparation and must not be added to it.
+
+The hardened development host rejected a separate ad hoc signed library
+under platform library validation. This approach keeps library validation
+enabled. It releases package data after the worker and owner handoffs
+drain. Native functions still have process lifetime, so adding an optimized
+title requires rebuilding the signed host. Startup inventory treats this
+build as prelinked. It cannot qualify as an independent warm installation
+or a clean cold launch. A platform-approved independently signed code
+provider remains open.
+
+Run `cpu.native_modules` to check same-PC owner selection, a crossing
+bridge, GPU-only permission changes, worker callback lifetime, and
+incompatible or corrupt packages. Compare against an ordinary linked
+control with the same owner header and replay inputs.
 
 ### Dispatch
 
