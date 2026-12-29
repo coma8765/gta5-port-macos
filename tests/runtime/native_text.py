@@ -168,7 +168,11 @@ def run(tool, root):
     assert output.is_symlink() and entry.read_bytes() == wrapped[:-1] + b"\xff"
     output.unlink()
 
+    # A larger RX budget still requires all claimed bytes in the file.
+    truncated = bytearray(elf())
+    struct.pack_into("<QQ", truncated, 64 + 32, 144 << 20, 144 << 20)
     for data, reason in [
+        (truncated, "module_truncated"),
         (elf()[:-1], "module_truncated"),
         (elf(entry=RX + len(CODE)), "invalid_entry"),
         (elf(flags=7), "unsupported_permissions"),

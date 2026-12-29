@@ -1,16 +1,18 @@
 """Reachability and inventory tests using synthetic x86-64 bytes only."""
 from inspect import signature
+from io import BytesIO
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from arm_native import candidates, continuations, inventory
+from arm_native import candidates, continuations, emit, inventory
 from native_warm import StartupText
 from arm_static import discover
 from audit_static_candidates import audit
-from fex_regions_aot import LIMIT
+from fex_regions_aot import LIMIT, valid_text_range
 
 
 BASE = 0x1000
@@ -173,6 +175,30 @@ class StaticProgram(unittest.TestCase):
         self.assertEqual([r['hex'] for r in self.rows('90 e8 00 00')], ['90'])
         rows = self.rows('90 '*129 + 'c3')
         self.assertEqual([len(r['hex'])//2 for r in rows], [64, 64, 2])
+
+    def test_owner_text_range(self):
+        # Same boundaries as the runtime descriptor in cold_cache.cpp.
+        cap = 256 << 20
+        for size in (1, 64 << 20, (64 << 20) + 1, 144 << 20, cap):
+            self.assertTrue(valid_text_range(LIMIT - size, size))
+            self.assertFalse(valid_text_range(LIMIT - size + 1, size))
+        for size in (0, cap + 1, (1 << 64) - 1):
+            self.assertFalse(valid_text_range(BASE, size))
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'rx'
+            path.write_bytes(b'\xc3')
+            text = StartupText(str(LIMIT - 1), path)
+            self.assertEqual(discover(text.data, text.base, text.base)[0]['hex'], 'c3')
+            lines = emit({}, [], set(), arm_runtime=True, image=(text.base, text.data))
+            next(lines)
+            self.assertEqual(next(lines), '#define PS5_ARM_IMAGE_RANGE 0x7fffffffffffULL, 1ULL')
+            with self.assertRaises(ValueError):
+                next(emit({}, [], set(), arm_runtime=True, image=(text.base, b'XX')))
+            # File shortened or extended between stat and read.
+            for data in (b'', b'XX'):
+                with patch.object(Path, 'open', return_value=BytesIO(data)), self.assertRaises(ValueError):
+                    StartupText(str(BASE), path)
 
     def test_invalid_ranges_and_overlaps(self):
         for data, base, entry, limit in (

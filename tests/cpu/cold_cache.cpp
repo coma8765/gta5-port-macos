@@ -28,6 +28,17 @@ struct Root {
     ~Root() { fs::remove_all(path); }
 };
 
+// Exercise owner admission without allocating a full-size RX mapping.
+constexpr bool admits(uint64_t base, uint64_t size) {
+    return arm_native::owner_descriptor(1, 1, base, size, {}).compatible(3);
+}
+constexpr uint64_t end = 1ULL << 47, cap = 256ULL << 20;
+static_assert(admits(1, 64ULL << 20) && admits(1, (64ULL << 20) + 1));
+static_assert(admits(1, 144ULL << 20) && admits(end - cap, cap));
+static_assert(!admits(1, cap + 1) && !admits(end - cap + 1, cap));
+static_assert(!admits(UINT64_MAX, 2) && !admits(1, UINT64_MAX));
+static_assert(!admits(0, 1) && !admits(1, 0));
+
 using Image = std::array<uint8_t, 4096>;
 Key identity(std::span<const uint8_t> image) {
     std::array<uint8_t, 32> digest{};
