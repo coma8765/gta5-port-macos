@@ -5,7 +5,7 @@
 
 namespace ps5::cpu {
 // Unicorn 2.1.4 drops the top bit on full-width BEXTR and BZHI,
-// sets BZHI carry one index too early and inverts CF for register BLSI r32.
+// sets BZHI carry one index too early and inverts CF for register BLSI.
 // Intercept both translated instructions and invalid-instruction retries.
 inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0) {
     constexpr VectorStep delegate{0, {}, nullptr};
@@ -15,12 +15,11 @@ inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned de
     if (!fetch(decoded_size ? decoded_size : 5) ||
         op[0] != 0xc4 || (op[1] & 31) != 2 || (op[2] & 3)) return delegate;
     const bool bzhi = op[3] == 0xf5;
-    const bool blsi = op[3] == 0xf3 && !(op[2] & 128) && (op[4] & 0xf8) == 0xd8;
+    const bool blsi = op[3] == 0xf3 && (op[4] & 0xf8) == 0xd8;
     if (!bzhi && !blsi && op[3] != 0xf7) return delegate;
     if (op[2] & 4) return {}; // VEX.L=1 is reserved.
     const bool direct = op[4] >= 0xc0;
     const unsigned bits = op[2] & 128 ? 64 : 32;
-    if (!direct && bits == 64) return delegate;
     const auto rex = (~op[1] >> 5) & 7;
     // A SIB escape changes the displacement size. Determine the exact
     // length before fetching the rest, even on an invalid-instruction retry.
@@ -54,18 +53,17 @@ inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned de
         for (auto index : {recipe.base, recipe.index})
             if (index != FexOperand::none && uc_reg_read(uc, regs[index], &values[index]) != UC_ERR_OK) return {};
         const auto address = recipe.address(values, pc);
-        std::array<uint8_t, 4> bytes{};
-        const auto status = memory.read(address, bytes);
+        std::array<uint8_t, 8> bytes{};
+        const auto status = memory.read(address, std::span(bytes).first(bits / 8));
         if (status != CopyResult::ok)
             return {0, address, status == CopyResult::protected_access ? "read_protected" : "read_unmapped"};
-        operand = std::bit_cast<uint32_t>(bytes);
+        operand = std::bit_cast<uint64_t>(bytes);
     }
     const unsigned start = control & 255;
     uint64_t result;
     if (blsi) {
-        const auto source = uint32_t(operand);
-        result = source & -source;
-        flags = (flags & ~0x8d5u) | (source ? 1u : 0x40u) | ((result >> 31) ? 0x80u : 0u);
+        result = operand & -operand;
+        flags = (flags & ~0x8d5u) | (operand ? 1u : 0x40u) | ((result >> (bits - 1)) ? 0x80u : 0u);
     } else if (bzhi) {
         result = start >= bits ? operand : operand & ~(UINT64_MAX << start);
         // Keep the checked BMI convention of clearing undefined PF and AF.

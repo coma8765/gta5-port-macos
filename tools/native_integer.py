@@ -53,8 +53,6 @@ def lower(i, operand=None):
                 raw = raw[1:]
             require(raw.startswith(b'\x0f\x1f') and not (i.modrm & 0x38))
         return [], [end], None
-    require(i.addr_size == 8 and not i.prefix[1] and not i.prefix[3])
-    require(i.prefix[2] in (0, 0x66))
 
     def reg(r):
         name = i.reg_name(r)
@@ -71,6 +69,35 @@ def lower(i, operand=None):
             terms.append(f'{reg(x.index)} * {x.scale}')
         return operand or ' + '.join(terms)
 
+    if op == 'lea':
+        # REX.W can override 66. With 67 the address wraps at 32 bits.
+        require(len(args) == 2 and not i.prefix[0] and not i.prefix[1])
+        dst, src = args
+        require(dst.type == X86_OP_REG and src.type == X86_OP_MEM and operand is None)
+        require((i.addr_size == 8 and dst.size == 8 and i.rex & 8) or
+                (i.addr_size == 4 and dst.size == 4))
+        emit(f'{reg(dst.reg)} = uint{8*dst.size}_t({address(src)});')
+        return out, [end], None
+    if op == 'mov' and i.prefix[1] == 0x64:
+        # An ordinary fixed-address grant cannot substitute for a
+        # thread-relative address. Restrict this to displacement-only FS.
+        require(len(args) == 2 and i.addr_size == 8 and not i.prefix[0] and operand is None)
+        dst, src = args
+        load = dst.type == X86_OP_REG
+        mem = src if load else dst
+        require(mem.type == X86_OP_MEM and i.reg_name(mem.mem.segment) == 'fs'
+                and not mem.mem.base and not mem.mem.index and (i.modrm & 0xc7) == 4)
+        slot = f'm.fs + {literal(mem.mem.disp)}'
+        if load:
+            require(dst.size == src.size == 8 and i.rex & 8)
+            emit(f'uint64_t value; if (!m.read({slot}, 8, value)) return;')
+            emit(f'{reg(dst.reg)} = value;')
+        else:
+            require(dst.size == 4 and src.type == X86_OP_IMM and i.imm_size == 4)
+            emit(f'if (!m.write({slot}, 4, {literal(src.imm)})) return;')
+        return out, [end], None
+    require(i.addr_size == 8 and not i.prefix[1] and not i.prefix[3])
+    require(i.prefix[2] in (0, 0x66))
     if op in native_strings.OPS:
         return native_strings.lower(i, operand)
     if op in native_atomic.OPS:
@@ -82,6 +109,9 @@ def lower(i, operand=None):
         if a.type == X86_OP_IMM:
             return literal(a.imm)
         if a.type == X86_OP_REG:
+            if i.reg_name(a.reg) in HIGH_BYTES:
+                require(op in ('mov', 'movzx', 'cmp', 'adc', 'sbb', 'mul'))
+                return byte_read(byte_lane(i, a))
             return f'({reg(a.reg)} & mask({8*a.size}))'
         require(a.type == X86_OP_MEM)
         emit(f'uint64_t value; if (!m.read({address(a)}, {a.size}, value)) return;')
@@ -92,10 +122,27 @@ def lower(i, operand=None):
             emit(f'if (!m.write({address(a)}, {a.size}, {expr})) return;')
             return
         require(a.type == X86_OP_REG)
+        if i.reg_name(a.reg) in HIGH_BYTES:
+            require(op in ('mov', 'adc', 'sbb'))
+            emit(byte_write(byte_lane(i, a), expr))
+            return
         dst, bits = reg(a.reg), 8*a.size
         high = f'({dst} & ~mask({bits})) | ' if bits < 32 else ''
         emit(f'{dst} = {high}(({expr}) & mask({bits}));')
 
+    def rmw(a):
+        # Validate the entire writable span before changing even a flag.
+        emit(f'auto* p = m.ram<true>({address(a)}, {a.size}); if (!p) return;')
+        emit(f'uint64_t value = 0; std::memcpy(&value, p, {a.size});')
+        return 'value'
+
+    def store_rmw(a, expr):
+        emit(f'value = {expr};')
+        emit(f'std::memcpy(p, &value, {a.size});')
+
+    if op == 'cmc':
+        require(i.bytes == b'\xf5')
+        return ['m.flags = m.flags ^ 1u;'], [end], None
     if op in ('mfence', 'lfence', 'sfence'):
         require(not args and i.size == 3)
         order = {'mfence': 'SEQ_CST', 'lfence': 'ACQUIRE', 'sfence': 'RELEASE'}[op]
@@ -123,17 +170,30 @@ def lower(i, operand=None):
     require(args)
     a = args[0]
     bits = 8*a.size
-    if op in ('lzcnt', 'tzcnt'):
+    if op in ('bsf', 'bsr', 'lzcnt', 'tzcnt', 'popcnt'):
         require(len(args) == 2 and bits in (16, 32, 64) and a.type == X86_OP_REG)
         src = args[1]
         require(src.size == a.size and src.type in (X86_OP_REG, X86_OP_MEM))
-        # Capstone treats mandatory F3 as part of the opcode. Exclude BSR
-        # and ambiguous combinations of legacy prefixes before the REX.
+        # Capstone folds mandatory F3 into the opcode. Keep plain BSF/BSR
+        # separate from the count instructions even with a REX prefix.
         prefix = bytes(i.bytes[:i.modrm_offset-2-int(bool(i.rex))])
+        if op in ('bsf', 'bsr'):
+            require(not prefix and bits == 32 and src.type == X86_OP_REG)
+            emit(f'const auto src = uint32_t({read(src)});')
+            # On zero the checked CPU writes back the old low dword.
+            index = 'std::countr_zero(src)' if op == 'bsf' else '31 - std::countl_zero(src)'
+            write(a, f'src ? {index} : {read(a)}')
+            emit('(void)m.logic(src, 32);')
+            return out, [end], None
+        if op == 'popcnt':
+            require(prefix == b'\xf3' and bits in (32, 64))
+            emit(f'const auto count = std::popcount(uint{bits}_t({read(src)}));')
+            write(a, 'count')
+            emit('m.flags = (m.flags & ~0x8d5u) | (count ? 0u : 64u);')
+            return out, [end], None
         require(prefix in (b'\xf3', b'\x66\xf3', b'\xf3\x66'))
         if op == 'tzcnt':
-            # The checked guest exposes BMI1. Never interpret plain BSF as TZCNT.
-            require(prefix == b'\xf3' and bits == 64 and src.type == X86_OP_REG)
+            require(prefix == b'\xf3' and (bits == 32 or (bits == 64 and src.type == X86_OP_REG)))
         count = 'countr_zero' if op == 'tzcnt' else 'countl_zero'
         emit(f'const auto zeros = std::{count}(uint{bits}_t({read(src)}));')
         write(a, 'zeros')
@@ -162,10 +222,13 @@ def lower(i, operand=None):
             else:
                 emit(byte_write(dst, f'm.logic({lhs} | {rhs}, 8)'))
         return out, [end], None
-    if (op == 'movzx' and len(args) == 2 and args[1].type == X86_OP_REG and
-            (name := i.reg_name(args[1].reg)) in HIGH_BYTES):
-        require(not i.rex and bits in (16, 32))
-        write(a, f'uint8_t(m.r[{HIGH_BYTES.index(name)}] >> 8)')
+    if (op in ('mov', 'movzx', 'cmp') and len(args) == 2 and args[1].type == X86_OP_REG
+            and i.reg_name(args[1].reg) in HIGH_BYTES):
+        require(bits in (16, 32) if op == 'movzx' else bits == 8 and not i.prefix[2])
+        if op == 'cmp':
+            emit(f'(void)m.add({read(a)}, {read(args[1])}, 8, true);')
+        else:
+            write(a, read(args[1]))
         return out, [end], None
     if op in ('bswap', 'movbe'):
         if op == 'bswap':
@@ -177,7 +240,7 @@ def lower(i, operand=None):
         write(a, f'__builtin_bswap{bits}({read(args[-1])})')
         return out, [end], None
     if op == 'div':
-        require(len(args) == 1 and (bits != 16 or a.type == X86_OP_REG))
+        require(len(args) == 1 and a.type in (X86_OP_REG, X86_OP_MEM))
         emit(f'const uint64_t divisor = {read(a)};')
         if bits == 8:
             emit('const auto dividend = uint16_t(m.r[0]);')
@@ -192,34 +255,33 @@ def lower(i, operand=None):
                 high = f'(m.r[{regno}] & ~mask(16)) | ' if bits == 16 else ''
                 emit(f'm.r[{regno}] = {high}(dividend {symbol} divisor);')
         return out, [end], None
-    if op == 'sbb':
-        require(len(args) == 2 and a.type == X86_OP_REG and not i.prefix[2])
+    if op in ('adc', 'sbb'):
+        require(len(args) == 2 and a.type in (X86_OP_REG, X86_OP_MEM))
         b = args[1]
-        require((bits == 32 and b.type == X86_OP_IMM and i.imm_size in (1, 4)) or
-                (bits in (32, 64) and b.type == X86_OP_REG and b.size == a.size))
-        emit(f'const uint64_t x = {read(a)}, y = uint{bits}_t({read(b)});')
-        emit('const unsigned borrow = m.flags & 1;')
-        emit('const uint64_t diff = x - y - borrow;')
-        write(a, f'm.logic(diff, {bits})')
-        # Compare before folding in the borrow to avoid a wrapped y + 1.
-        emit('m.flags |= (x < y || (x == y && borrow)) | ((x ^ y ^ diff) & 16) | '
-             f'((((x ^ y) & (x ^ diff)) >> {bits-1}) << 11 & 0x800u);')
-        return out, [end], None
-    if op == 'adc':
-        require(len(args) == 2 and a.type == X86_OP_REG)
-        b = args[1]
-        require(bits == 32 or (bits == 64 and not i.prefix[2] and
-                               b.type == X86_OP_IMM and i.imm_size in (1, 4)))
-        emit(f'const uint64_t x = {read(a)};')
-        rhs = f'sext({read(b)}, {8*i.imm_size})' if bits == 64 else f'uint32_t({read(b)})'
-        emit(f'const uint64_t y = {rhs};')
-        # Widen before adding so even UINT64_MAX + CF keeps its carry.
-        wide = '__uint128_t' if bits == 64 else 'uint64_t'
-        emit(f'const auto sum = {wide}(x) + y + (m.flags & 1);')
-        emit('const uint64_t v = uint64_t(sum);')
-        write(a, f'm.logic(v, {bits})')
-        emit(f'm.flags |= unsigned(sum >> {bits}) | ((x ^ y ^ v) & 16) | '
-             f'(((~(x ^ y) & (x ^ v)) >> {bits-1} & 1) << 11);')
+        if b.type == X86_OP_IMM:
+            require(i.imm_size in (1, min(4, a.size)))
+            rhs = f'sext({read(b)}, {8*i.imm_size})'
+        else:
+            require(b.size == a.size and (b.type == X86_OP_REG or
+                    (a.type == X86_OP_REG and b.type == X86_OP_MEM)))
+            rhs = read(b)
+        lhs = rmw(a) if a.type == X86_OP_MEM else read(a)
+        emit(f'const uint64_t x = {lhs}, y = uint{bits}_t({rhs});')
+        emit('const unsigned carry = m.flags & 1;')
+        # Use the masked sum for carry and the original operands for borrow.
+        # Equality handles y + CF wrapping for ADC and x == y for SBB.
+        if op == 'adc':
+            sym, cf, sign = '+', 'v < x || (v == x && carry)', '~(x ^ y)'
+        else:
+            sym, cf, sign = '-', 'x < y || (x == y && carry)', '(x ^ y)'
+        emit(f'uint64_t v = x {sym} y {sym} carry;')
+        emit(f'v = m.logic(v, {bits});')
+        emit(f'm.flags |= ({cf}) | ((x ^ y ^ v) & 16) | '
+             f'((({sign} & (x ^ v)) >> {bits-1} & 1) << 11);')
+        if a.type == X86_OP_MEM:
+            store_rmw(a, 'v')
+        else:
+            write(a, 'v')
         return out, [end], None
     if op in ('jmp', 'call', 'push'):
         # Direct edges and PUSH r64 were handled by base_lower. Capture the
@@ -246,7 +308,7 @@ def lower(i, operand=None):
         # Only unprefixed or operand-size-prefixed forms. LOCK, segments,
         # and address-size overrides were declined before reaching here.
         if op in ('inc', 'dec'):
-            require(len(args) == 1 and bits in (16, 32, 64))
+            require(len(args) == 1)
             result = f'm.add(value, 1, {bits}, {int(op == "dec")}, true)'
         else:
             require(len(args) == 2 and args[1].type in (X86_OP_REG, X86_OP_IMM))
@@ -256,25 +318,29 @@ def lower(i, operand=None):
             else:
                 sym = {'and': '&', 'or': '|', 'xor': '^'}[op]
                 result = f'm.logic(value {sym} {rhs}, {bits})'
-        emit(f'auto* p = m.ram<true>({address(a)}, {a.size}); if (!p) return;')
-        emit(f'uint64_t value = 0; std::memcpy(&value, p, {a.size});')
-        emit(f'value = {result};')
-        emit(f'std::memcpy(p, &value, {a.size});')
+        rmw(a)
+        store_rmw(a, result)
         return out, [end], None
-    if op == 'blsi':
-        require(len(args) == 2 and all(x.type == X86_OP_REG and x.size == 4 for x in args))
-        # VEX.NDD.LZ.0F38.W0, with only B and vvvv selecting registers.
-        require(i.size == 5 and i.bytes[0] == 0xc4 and i.bytes[1] in (0xe2, 0xc2)
-                and not (i.bytes[2] & 0x87))
-        emit(f'const uint32_t src = uint32_t({read(args[1])});')
-        emit('const uint32_t result = src & (0u - src);')
+    if op in ('blsi', 'blsr', 'blsmsk'):
+        # VEX.NDD.LZ.0F38. The destination is vvvv, not ModRM.reg.
+        require(len(args) == 2 and bits in (32, 64) and a.type == X86_OP_REG)
+        src = args[1]
+        require(src.size == a.size and (src.type == X86_OP_REG or
+                (op == 'blsr' and bits == 32 and src.type == X86_OP_MEM)))
+        require(i.bytes[0] == 0xc4 and (i.bytes[1] & 0x9f) == 0x82
+                and (i.bytes[2] & 0x87) == (0x80 if bits == 64 else 0))
+        emit(f'const auto src = uint{bits}_t({read(src)});')
+        expr = {'blsi': 'src & -src', 'blsr': 'src & (src - 1)', 'blsmsk': 'src ^ (src - 1)'}[op]
+        emit(f'const auto result = {expr};')
         write(a, 'result')
-        emit('m.flags = (m.flags & ~0x8d5u) | (result ? 1u : 64u) | ((result >> 31) << 7);')
+        carry = 'src != 0' if op == 'blsi' else 'src == 0'
+        emit(f'm.flags = (m.flags & ~0x8d5u) | ({carry}) | (result ? 0u : 64u) | ((result >> {bits-1}) << 7);')
         return out, [end], None
     if op == 'mulx':
-        require(i.size == 5 and i.bytes[0] == 0xc4 and (i.bytes[1] & 0x5f) == 0x42 and
-                (i.bytes[2] & 0x87) == 0x83 and len(args) == 3 and
-                all(x.type == X86_OP_REG and x.size == 8 for x in args))
+        require(i.bytes[0] == 0xc4 and (i.bytes[1] & 31) == 2 and (i.bytes[2] & 0x87) == 0x83)
+        require(len(args) == 3 and all(x.size == 8 for x in args) and
+                a.type == args[1].type == X86_OP_REG and args[2].type in (X86_OP_REG, X86_OP_MEM))
+        require(i.bytes[1] & 0x40 or (args[2].type == X86_OP_MEM and args[2].mem.index))
         # Snapshot implicit RDX and the explicit multiplier first. If both
         # destinations coincide only the high half is architecturally visible.
         emit(f'const auto product = __uint128_t(m.r[2]) * {read(args[2])};')
@@ -306,8 +372,6 @@ def lower(i, operand=None):
         else:
             require(src.type in (X86_OP_REG, X86_OP_MEM) and sel.type == X86_OP_REG)
             require(src.size == sel.size == a.size)
-            if op in ('bzhi', 'bextr'):
-                require(bits == 32 or src.type == X86_OP_REG)
             if op == 'bzhi':
                 emit(f'const unsigned index = uint8_t({read(sel)});')
                 emit(f'const uint64_t result = {read(src)} & (index >= {bits} ? UINT{bits}_MAX : (1ULL << index) - 1);')
@@ -339,7 +403,7 @@ def lower(i, operand=None):
         require(a.type == X86_OP_REG or (op == 'bt' and a.type == X86_OP_MEM and
                 args[1].type == X86_OP_IMM and bits in (32, 64)))
         if op != 'bt':
-            require(bits == (32 if op == 'btc' else 64) and not i.prefix[2] and
+            require(bits in (32, 64) and not i.prefix[2] and
                     args[1].type == X86_OP_REG and args[1].size == a.size)
         emit(f'const unsigned bit = {read(args[1])} & {bits-1};')
         emit(f'm.flags = (m.flags & ~1u) | (({read(a)} >> bit) & 1);')
@@ -351,9 +415,13 @@ def lower(i, operand=None):
             write(a, f'{read(a)} ^ (1ULL << bit)')
         return out, [end], None
     if op in ('not', 'neg'):
-        require(len(args) == 1 and a.type == X86_OP_REG)
-        value = read(a)
-        write(a, f'~{value}' if op == 'not' else f'm.add(0, {value}, {bits}, true)')
+        require(len(args) == 1 and a.type in (X86_OP_REG, X86_OP_MEM))
+        value = rmw(a) if a.type == X86_OP_MEM else read(a)
+        result = f'~{value}' if op == 'not' else f'm.add(0, {value}, {bits}, true)'
+        if a.type == X86_OP_MEM:
+            store_rmw(a, result)
+        else:
+            write(a, result)
         return out, [end], None
     if op in ('mov', 'movzx', 'movsx', 'cmp', 'add', 'sub', 'test', 'and', 'or', 'xor'):
         require(len(args) == 2 and any(x.size == 2 for x in args))
@@ -386,19 +454,29 @@ def lower(i, operand=None):
         # CMOV always reads memory. A false r32 move also clears the high half.
         rhs = read(args[1])
         write(a, f'm.cond({COND.index("j" + op[4:])}) ? {rhs} : {read(a)}')
-    elif op == 'mul':
-        require(len(args) == 1 and a.type == X86_OP_REG and bits == 64)
-        require(i.size == 3 and i.bytes[0] in (0x48, 0x49))
-        # The multiplier can alias either output. Match IMUL's undefined flags.
-        emit(f'const auto product = __uint128_t(m.r[0]) * {read(a)};')
-        emit('m.r[0] = m.logic(uint64_t(product), 64);')
-        emit('m.r[2] = uint64_t(product >> 64);')
-        emit('m.flags |= product >> 64 ? 0x801u : 0u;')
+    elif op in ('mul', 'imul') and len(args) == 1:
+        require(a.type in (X86_OP_REG, X86_OP_MEM))
+        # Snapshot the source before changing AX or either half of RDX:RAX.
+        if op == 'imul':
+            require(bits == 64)
+            emit(f'const auto product = __int128_t(int64_t(m.r[0])) * int64_t({read(a)});')
+            overflow = 'product != int64_t(product)'
+        else:
+            require(bits in (8, 32, 64))
+            wide = '__uint128_t' if bits == 64 else 'uint64_t'
+            emit(f'const auto product = {wide}(uint{bits}_t(m.r[0])) * {read(a)};')
+            overflow = f'product >> {bits}'
+        if bits == 8:
+            emit('m.r[0] = (m.r[0] & ~mask(16)) | uint16_t(product);')
+            emit('(void)m.logic(product, 8);')
+        else:
+            emit(f'm.r[0] = m.logic(uint64_t(product), {bits});')
+            emit(f'm.r[2] = uint64_t(product >> {bits});')
+        emit(f'm.flags |= {overflow} ? 0x801u : 0u;')
     elif op == 'imul':
         require(a.type == X86_OP_REG and bits in (16, 32, 64) and len(args) in (2, 3))
         require(len(args) == 2 or args[2].type == X86_OP_IMM)
-        # Only the dword 0F AF [rip+disp] form is qualified.
-        require(bits == 32 or len(args) != 2 or args[1].type != X86_OP_MEM or i.reg_name(args[1].mem.base) != 'rip')
+        require(bits >= 32 or len(args) != 2 or args[1].type != X86_OP_MEM or i.reg_name(args[1].mem.base) != 'rip')
         x, y = map(read, args[-2:])
         emit(f'int{bits}_t product;')
         emit(f'const bool overflow = __builtin_mul_overflow(int{bits}_t({x}), int{bits}_t({y}), &product);')
@@ -421,49 +499,58 @@ def lower(i, operand=None):
             emit('if (quotient != int32_t(quotient)) return;')
         emit(f'm.r[0] = uint{bits}_t(quotient);')
         emit(f'm.r[2] = uint{bits}_t(dividend % divisor);')
-    elif op == 'rol':
-        require(len(args) == 2 and a.type == X86_OP_REG)
-        if bits == 32:
-            require(args[1].type == X86_OP_REG and i.reg_name(args[1].reg) == 'cl')
-            require(i.size == 2 or (i.size == 3 and i.bytes[0] in (0x40, 0x41)))
+    elif op in ('rol', 'ror', 'shl', 'shr', 'sar', 'shrd'):
+        require(len(args) == (3 if op == 'shrd' else 2))
+        b = args[-1]
+        require(b.type == X86_OP_IMM or (b.type == X86_OP_REG and i.reg_name(b.reg) == 'cl'))
+        if op == 'shrd':
+            require(bits == 32 and a.type == args[1].type == X86_OP_REG and b.type == X86_OP_IMM)
+        lane = None
+        if a.type == X86_OP_MEM:
+            require(bits >= 32 or (op == 'shl' and bits == 16))
+            src = rmw(a)
         else:
-            require(bits in (8, 16) and args[1].type == X86_OP_IMM and i.imm_size == 1)
-            require(i.modrm_offset == 1 + bool(i.rex) + (bits == 16))
-        lane = byte_lane(i, a) if bits == 8 else None
-        src = byte_read(lane) if lane else read(a)
-        emit(f'const unsigned count = {read(args[1])} & 31;')
-        emit(f'const auto result = std::rotl(uint{bits}_t({src}), count);')
-        emit('if (count) {')
-        emit('    const unsigned carry = result & 1;')
-        emit(f'    m.flags = (m.flags & ~0x801u) | carry | (((result >> {bits-1}) ^ carry) << 11);')
+            lane = byte_lane(i, a) if bits == 8 else None
+            src = byte_read(lane) if lane else read(a)
+        # Snapshot CL before writing an alias. Implicit one is an immediate
+        # without an encoded byte. Only a masked count of zero preserves flags.
+        emit(f'const unsigned count = {read(b)} & {63 if bits == 64 else 31};')
+        if op in ('rol', 'ror'):
+            rotate = 'rotl' if op == 'rol' else 'rotr'
+            emit(f'const auto result = std::{rotate}(uint{bits}_t({src}), count);')
+            carry = 'result & 1' if op == 'rol' else f'result >> {bits-1}'
+            other = f'result >> {bits-1}' if op == 'rol' else f'(result >> {bits-2}) & 1'
+            emit('if (count) {')
+            emit(f'    const unsigned carry = {carry};')
+            emit(f'    m.flags = (m.flags & ~0x801u) | carry | ((({other}) ^ carry) << 11);')
+        else:
+            # SHRD shifts the concatenated source and destination. A zero
+            # count still writes the low dword and clears its high half.
+            if op == 'shrd':
+                src = f'({read(args[1])} << 32) | {src}'
+            emit(f'const uint64_t old = {src};')
+            if op == 'shl':
+                result, carry = 'old << count', f'(old >> (({bits} - count) & 63)) & 1'
+                prior = 'carry'
+            else:
+                result = f'uint64_t(int{bits}_t(old) >> count)' if op == 'sar' else 'old >> count'
+                source = f'uint64_t(int{bits}_t(old))' if op == 'sar' else 'old'
+                carry = f'({source} >> ((count - 1) & 63)) & 1'
+                # The last right shift moved the prior sign one bit lower.
+                prior = f'((result >> {bits-2}) & 1)'
+            emit(f'const uint64_t result = {result};')
+            emit('if (count) {')
+            emit(f'    m.logic(result, {bits});')
+            emit(f'    const unsigned carry = {carry};')
+            overflow = '0' if op == 'sar' else f'({prior} ^ ((result >> {bits-1}) & 1))'
+            emit(f'    m.flags |= carry | ({overflow} << 11);')
         emit('}')
-        if lane:
+        if a.type == X86_OP_MEM:
+            store_rmw(a, 'result')
+        elif lane:
             emit(byte_write(lane, 'result'))
         else:
             write(a, 'result')
-    elif op in ('shl', 'shr', 'sar'):
-        require(len(args) == 2 and a.type == X86_OP_REG)
-        b = args[1]
-        require(b.type == X86_OP_IMM or (b.type == X86_OP_REG and i.reg_name(b.reg) == 'cl'))
-        # The count masks to 5 bits even for byte and word operands.
-        emit(f'const unsigned count = {read(b)} & {63 if bits == 64 else 31};')
-        emit(f'const uint64_t old = {read(a)};')
-        if op == 'shl':
-            result, carry = 'old << count', f'(old >> (({bits} - count) & 63)) & 1'
-        else:
-            result = 'old >> count' if op == 'shr' else f'uint64_t(int{bits}_t(old) >> count)'
-            source = f'uint64_t(int{bits}_t(old))' if op == 'sar' else 'old'
-            carry = f'({source} >> ((count - 1) & 63)) & 1'
-        emit(f'const uint64_t result = {result};')
-        emit('if (count) {')
-        emit(f'    m.logic(result, {bits});')
-        emit(f'    const unsigned carry = {carry};')
-        # As in the checked backend, OF compares the last two sign bits.
-        prior = 'carry' if op == 'shl' else f'((old >> {bits-1}) & (count == 1))' if op == 'shr' else '0'
-        overflow = '0' if op == 'sar' else f'({prior} ^ ((result >> {bits-1}) & 1))'
-        emit(f'    m.flags |= carry | ({overflow} << 11);')
-        emit('}')
-        write(a, 'result')
     else:
         raise Unsupported()
     return out, [end], None

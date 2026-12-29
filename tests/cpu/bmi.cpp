@@ -45,6 +45,34 @@ void extract(std::initializer_list<uint8_t> op, bool memory = false) {
     }
 }
 
+void full_width() {
+    auto cpu = unicorn();
+    cpu->map(code, page, 1);
+    cpu->map(data, page, 6);
+    constexpr uint64_t operand = data + page - 8, sign = 1ULL << 63;
+    cpu->write(operand, std::bit_cast<std::array<uint8_t, 8>>(sign));
+    // Keep the expected results independent of both instruction lowerers.
+    constexpr uint8_t bytes[]{
+        0xc4,0xe2,0xe8,0xf7,0x07,0x9c,0x59,0xcc, // BEXTR RAX,[RDI],RDX
+        0xc4,0xe2,0xe8,0xf5,0x07,0x9c,0x59,0xcc, // BZHI RAX,[RDI],RDX
+        0xc4,0xe2,0xf8,0xf3,0xda,0x9c,0x59,0xcc, // BLSI RAX,RDX
+    };
+    cpu->write(code, bytes);
+    struct Case { unsigned offset; uint64_t input, result, mask, flags; };
+    constexpr Case cases[]{
+        {0,0x4000,sign,0x841,0}, {0,0x013f,1,0x841,0},
+        {8,63,0,0x8c1,0x40}, {8,64,sign,0x8c1,0x81},
+        {16,0,0,0x8c1,0x40}, {16,sign,sign,0x8c1,0x81},
+    };
+    for (auto c : cases) {
+        const auto id = cpu->create({.rip = code+c.offset, .rsp = data+128, .rdi = operand, .rdx = c.input});
+        const auto exit = cpu->run(id, 4, std::chrono::steady_clock::now() + 1s);
+        if (exit.reason != Reason::service || exit.state.rax != c.result ||
+            (exit.state.rcx & c.mask) != c.flags || exit.state.rsp != data+128)
+            throw std::runtime_error("full-width BMI result or flags");
+    }
+}
+
 void fault(std::initializer_list<uint8_t> op, std::string_view detail,
            std::optional<uint64_t> address = {}) {
     auto cpu = unicorn();
@@ -60,12 +88,14 @@ void fault(std::initializer_list<uint8_t> op, std::string_view detail,
 }
 
 int main() try {
+    full_width();
     extract({0xc4, 0xe2, 0x68, 0xf7, 0xc7}); // bextr %edx,%edi,%eax
     extract({0xc4, 0xe2, 0x68, 0xf7, 0x47, 0x90}, true); // bextr %edx,-112(%rdi),%eax
     extract({0xc4, 0x42, 0x30, 0xf7, 0xd8, 0x4c, 0x89, 0xd8}); // bextr %r9d,%r8d,%r11d; mov %r11,%rax
     extract({0xc4, 0xe2, 0x68, 0xf7, 0xff, 0x48, 0x89, 0xf8}); // destination aliases source
     fault({0xc4, 0xe2, 0x6c, 0xf7, 0xc7}, "invalid_instruction"); // VEX.L=1
     fault({0xc4, 0xe2, 0x68, 0xf7, 0x47, 0x04}, "read_protected", data + 4);
+    fault({0xc4, 0xe2, 0xe8, 0xf7, 0x47, 0x04}, "read_protected", data + 4);
     fault({0xc4, 0xe2, 0x68, 0xf7, 0x47, 0xfc}, "read_unmapped", data - 4);
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

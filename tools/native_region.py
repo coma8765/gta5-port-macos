@@ -130,6 +130,16 @@ def modified(insn, body):
     return bits
 
 
+def stack_delta(i):
+    """Known implicit adjustment for lowered 64-bit stack instructions."""
+    if i.mnemonic in ('push', 'call'):
+        return -8
+    if i.mnemonic == 'ret' or (i.mnemonic == 'pop' and i.reg_name(i.operands[0].reg) != 'rsp'):
+        return 8
+    # POP RSP replaces the stack base with an arbitrary value.
+    return None
+
+
 def grants(path, blocks):
     """Prove fixed stack slots from the entry RSP/RBP. Only SP changes
     with an unambiguous delta survive a write to the corresponding base.
@@ -142,9 +152,8 @@ def grants(path, blocks):
             op, args = i.mnemonic, i.operands
             mem = [a for a in args if a.type == X86_OP_MEM]
             base = None
-            delta = None
-            if op in ('push', 'pop', 'call', 'ret'):
-                delta = -8 if op in ('push', 'call') else 8
+            delta = stack_delta(i)
+            if delta is not None:
                 if not mem:
                     base, disp, size = 4, min(0, delta), 8
             elif op in ('add', 'sub') and args[0].type == X86_OP_REG and (

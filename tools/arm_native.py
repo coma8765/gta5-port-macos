@@ -233,7 +233,7 @@ def continuations(blocks):
 
 def writes_memory(op, index):
     # Capstone's access tags omit writes for some read-modify-write forms.
-    return index == 0 and op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'jmp')
+    return index == 0 and op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'mul', 'imul', 'jmp')
 
 
 def fuse(seq, stack_singles=False, *, data_singles=False):
@@ -247,7 +247,7 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
         op, args = i.mnemonic, i.operands
         mem = [(k, a) for k, a in enumerate(args) if a.type == X86_OP_MEM]
         base = None
-        stack = op in ('push', 'call', 'pop', 'ret')
+        stack = native_region.stack_delta(i)
         if stack and not mem:
             write = op in ('push', 'call')
             base, disp, width = 4, -8 if write else 0, 8
@@ -270,16 +270,16 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             group['write'] |= write
             group['uses'].append((j, disp, pos, width))
         changed = {REG.get(i.reg_name(r)) for r in i.regs_access()[1]}
-        if op.startswith('lock ') or op == 'xchg':
+        if (op.startswith('lock ') or op == 'xchg' or
+                (args and args[0].type == X86_OP_REG and args[0].size == 1)):
             # Include implicit mismatch outputs and the parents of AH..BH,
             # which are missing from Capstone's canonical register writes.
             writes = native_region.modified(i, body)
             changed.update(k for k in range(16) if writes & (1 << k))
         changed.update(REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG)
         if stack:
-            # POP RSP is rejected by the lowerer. Exclude dual accesses
-            # (PUSH/CALL [mem]) above, but account for their stack shift.
-            delta += -8 if op in ('push', 'call') else 8
+            # Dual accesses (PUSH/CALL [mem]) still change the stack.
+            delta += stack
             changed.discard(4)
         for reg in changed:
             active.pop(reg, None)
