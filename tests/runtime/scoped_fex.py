@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([fixture, root, "300", "fallback"], check=True)
     for args in [(control, fex), (fex, fex), (blocks, batch)]:
         run(root, *args, reject="multiple_cpu_selectors")
-    for selector in (fex, blocks, batch):
+    for selector in (fex, blocks, batch, "--native-arm64"):
         run(root, selector, "--checkpoint-load", "missing", reject="checkpoint_requires_unicorn")
         run(root, "--checkpoint-save", root / "unused", "--checkpoint-after-init", selector,
             reject="checkpoint_requires_unicorn")
@@ -104,6 +104,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 run(root, *args, reject=f"arm_runtime_configuration option={key} expected={1-int(value)}",
                     **{key: value})
     else:
+        run(root, "--native-arm64", reject="arm_runtime_unavailable")
         run(root, "--experimental-fexcore-aot", reject="scoped_fex_aot_unsupported")
         run(root, "--experimental-rosetta", reject="scoped_rosetta_unsupported")
         for key, value in (("PS5_FEX_CONTINUOUS", "0"), ("PS5_FEX_PRIMARY", "0"),

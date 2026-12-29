@@ -6,6 +6,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import inventory
 from arm_static import discover
+from audit_static_candidates import audit
 from fex_regions_aot import LIMIT
 
 
@@ -28,6 +29,15 @@ class StaticProgram(unittest.TestCase):
     def test_unreachable_calls_and_loops_are_data(self):
         for suffix in ('cc 83 e9 01 75 fb c3', 'e8 01 00 00 00 c3 31 c0 c3'):
             self.assertEqual(self.rows('c3 '+suffix), [dict(pc=BASE, hex='c3', retired=0)])
+
+    def test_speculative_targets_stay_out_of_inventory(self):
+        loop = bytes.fromhex('c3 cc 83 e9 01 75 fb c3')
+        call = bytes.fromhex('c3 e8 01 00 00 00 c3 31 c0 c3')
+        self.assertEqual(audit(loop, BASE, BASE)['unverified_loops'], 1)
+        self.assertEqual(audit(call, BASE, BASE)['unverified_calls'], 1)
+        self.assertEqual(audit(call, BASE, BASE+1)['unique_candidates'], 0)
+        self.assertTrue(audit(loop, BASE, BASE, limit=1)['incomplete'])
+        self.assertEqual(audit(bytes.fromhex('c3 e8 00 10 00 00'), BASE, BASE)['unique_candidates'], 0)
 
     def test_direct_call_and_return_continuation(self):
         stats = {}

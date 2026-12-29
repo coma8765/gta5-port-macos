@@ -547,7 +547,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const bool static_worker = static_selection_enabled();
     const bool prepared = !options.enabled() && cpu::arm_native_active(engine) &&
                           cpu::prepare_arm_session(engine, session.current_deadline());
-    if (static_worker) {
+    const bool require_native = static_worker || options.request == CpuRequest::native_arm64;
+    if (require_native) {
         if (cancelled || interrupted || (host && host->closed)) throw std::runtime_error("cancelled");
         if (std::chrono::steady_clock::now() >= session.current_deadline()) throw std::runtime_error("deadline");
         require_static_owner(engine, prepared);
@@ -927,7 +928,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         ++skipped;
                         timing->skipped_flip();
                         // The ordinary completion path already reports the last flip.
-                        if (static_worker && validation && skipped < options.skip_draw_flips)
+                        if (require_native && validation && skipped < options.skip_draw_flips)
                             engine.profile_frame(skipped);
                         break;
                     }
