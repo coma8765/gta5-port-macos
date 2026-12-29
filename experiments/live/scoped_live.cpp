@@ -1501,7 +1501,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                       "cross_reservation_copy");
                 value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::transfer_nids, nid))
-                value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings);
+                value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings,
+                                                options.enabled() ? nullptr : &image);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
