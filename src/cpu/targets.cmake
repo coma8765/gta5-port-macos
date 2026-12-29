@@ -1066,6 +1066,13 @@ if(PS5_FEXCORE)
                             "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_EXPERIMENT_ARM_COLD=1")
                     endforeach()
                 endif()
+                add_executable(cold_rebuild_test tests/cpu/cold_rebuild.cpp)
+                target_include_directories(cold_rebuild_test PRIVATE src)
+                target_link_libraries(cold_rebuild_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_rebuild_test)
+                add_test(NAME cpu.cold_rebuild COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_rebuild.py" "$<TARGET_FILE:cold_rebuild_test>")
+                set_tests_properties(cpu.cold_rebuild PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
                 add_test(NAME cpu.cold_first_touch COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/cpu/cold_guest.py" "$<TARGET_FILE:cold_guest_test>"
                     "$<TARGET_FILE:fex_frontend_chain_test>")

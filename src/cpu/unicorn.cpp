@@ -1805,7 +1805,7 @@ private:
         if (may_have_code && checked.overlaps_immutable_code(address, bytes.size())) {
             if (!threads.empty()) check(uc_ctl_flush_tb(engine.get()));
 #ifdef PS5_FEXCORE
-            if (executor) executor->invalidate();
+            if (executor) executor->invalidate(address, bytes.size());
 #endif
         }
         checked.invalidate_write(address, bytes.size());

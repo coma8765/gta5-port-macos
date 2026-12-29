@@ -74,7 +74,7 @@ public:
     void charge_invalid();
     void invalidate_jump_pages();
     void after_reference_resume(bool invalid_instruction);
-    void invalidate();
+    void invalidate(uint64_t address, uint64_t size);
     void frame(uint64_t);
     bool primary_execution() const;
     bool cold_active() const;
