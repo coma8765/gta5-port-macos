@@ -40,6 +40,7 @@ jobs:
     outputs:
       shards: ${{ steps.inputs.outputs.shards }}
       physical: ${{ steps.inputs.outputs.physical }}
+      checks_digest: ${{ steps.stage.outputs.digest }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
@@ -163,7 +164,18 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 4
         run: /usr/bin/python3 -I /opt/metal/build_client.py
+      - name: Stage checks for the same runner
+        id: stage
+        if: runner.os == 'Linux'
+        run: |
+          # Only this runner has the M1 label. Keep pending runs separate.
+          umask 077
+          mkdir -p /tmp/ps5-checks
+          find /tmp/ps5-checks -type f -mtime +1 -delete
+          echo "digest=$(sha256sum checks.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          mv checks.tar.zst "/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
       - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
         with:
           name: checks
           path: checks.tar.zst
@@ -210,9 +222,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: /usr/bin/python3 -I /opt/metal/client.py
 
+  publish-checks:
+    name: Publish M1 test archive
+    needs: [build, metal]
+    # Give Metal the first physical slot. Its result does not gate CPU tests.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      needs.build.outputs.physical == 'true'
+    runs-on: ps5-metal-m1
+    timeout-minutes: 5
+    steps:
+      - name: Verify archive from this build
+        env:
+          DIGEST: ${{ needs.build.outputs.checks_digest }}
+        run: |
+          file="/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          echo "$DIGEST  $file" | sha256sum -c -
+          cp "$file" checks.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checks
+          path: checks.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+      - name: Release staged archive
+        run: rm "/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
+
   test:
     name: Test ${{ matrix.shard }}
-    needs: build
+    needs: [build, publish-checks]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.build.outputs.physical != 'true' || needs.publish-checks.result == 'success')
     strategy:
       fail-fast: false
       matrix:
