@@ -40,15 +40,15 @@ if compiled.returncode != 77:  # A single-program build has no compiled scalar f
         sys.stderr.buffer.write(scoped.stderr[-4000:])
         scoped.check_returncode()
     cases = scoped.stderr.split(b'scoped case=')[1:]
-    if len(cases) != 11:
+    if len(cases) != 12:
         raise RuntimeError('missing scoped return scenarios')
     for case, log in enumerate(cases):
         def counters(tag):
             return [list(map(int, line.split()[1:])) for line in log.splitlines() if line.startswith(tag)]
 
         # Each case runs without and with an offer. Only the unchanged
-        # main-thread return may commit, and only once.
-        if counters(b'ARM_SCOPED_RET ') != [[1, 0], [2, 0], [1, 0], [2, int(case < 2)]]:
+        # main, worker or resident return may commit, and only once.
+        if counters(b'ARM_SCOPED_RET ') != [[1, 0], [2, 0], [1, 0], [2, int(case in (0, 1, 10, 11))]]:
             raise RuntimeError(f'wrong scoped return admission {case=}')
         if case >= 2:
             continue

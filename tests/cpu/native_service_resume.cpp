@@ -162,13 +162,13 @@ auto state(const Exit& e) {
 
 #ifdef PS5_ARM_SERVICE_RESUME
 namespace ps5::cpu::compiled_service {
-enum class Return { normal, refill, changed, invalid, unmapped, opcode, pending, limited, stopped, cancelled, worker };
+enum class Return { normal, refill, changed, invalid, unmapped, opcode, pending, limited, stopped, cancelled, worker, resident };
 
 // The import lives outside the generated program. The same scheduler quantum
 // must cover its C3, the generated caller and the next service boundary.
 auto scoped(Engine& cpu, Return test, bool offer) {
     auto* native = native_service_text(cpu);
-    if (native) enable_native_instruction_guard(cpu);
+    if (native && test == Return::resident) enable_native_instruction_guard(cpu);
     constexpr uint64_t service = 0x70000000, caller = code + 5, alias = sp - 4096 + (1 << 20);
     cpu.map(code - 4096, 12288, 5);
     cpu.map(service, 4096, 5);
@@ -209,6 +209,11 @@ auto scoped(Engine& cpu, Return test, bool offer) {
     if (test == Return::unmapped) cpu.unmap_data(data+4096, 4096);
     if (test == Return::opcode) cpu.write(service+1, std::array<uint8_t, 2>{0x90, 0xc3});
     if (test == Return::cancelled) cpu.cancel();
+    if (test == Return::worker) {
+        const auto other = cpu.run(0, 64, forever);
+        check(other.reason == Reason::service && other.trap_pc == done && other.state.rsp == sp+512,
+              "wrong thread consumed return");
+    }
     if (native) cpu.profile_frame(1);
     const auto first = cpu.run(id, test == Return::pending ? 0 : test == Return::limited ? 1 : 64,
                                forever, test == Return::stopped ? service+1 : 0);
@@ -244,7 +249,7 @@ void compare_scoped() {
     configure();
     setenv("PS5_FEX_TIMING", "1", 1);
     for (auto test : {Return::normal, Return::refill, Return::changed, Return::invalid, Return::unmapped, Return::opcode,
-                      Return::pending, Return::limited, Return::stopped, Return::cancelled, Return::worker}) {
+                      Return::pending, Return::limited, Return::stopped, Return::cancelled, Return::worker, Return::resident}) {
         std::fprintf(stderr, "scoped case=%d\n", int(test));
         const auto reference = scoped(*fexcore(), test, false);
         check(reference == scoped(*fexcore(), test, true), "scoped return changed guest state");
