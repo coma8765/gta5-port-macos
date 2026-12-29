@@ -202,7 +202,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
         // the launcher-provided stack, callback trap and fresh RDI.
         constexpr uint64_t worker = 0x1500, fail = 0x1510, handle = 0x4200, result = 0x4210;
         const auto child = std::to_array<uint8_t>({0x48, 0x89, 0xf8, 0xc3}); // mov rax,rdi; ret
-        std::copy(child.begin(), child.end(), elf.bytes.begin() + worker);
+        // In the single-child control, keep the parent parked across budgets.
+        auto dest = elf.bytes.begin() + worker;
+        if (iterations == 1) {
+            constexpr uint8_t spin[]{0xb9,0,0,2,0, 0xff,0xc9, 0x75,0xfc}; // ecx=131072; dec; jnz
+            dest = std::copy_n(spin, sizeof spin, dest);
+        }
+        std::copy(child.begin(), child.end(), dest);
         elf.bytes[fail] = 0xcc; // forbidden trap on any mismatch
         auto check_zero = [&] { emit({0x85, 0xc0, 0x0f, 0x85}); displacement(fail); };
         emit({0x41, 0xbc}); elf.put(pc, iterations); pc += 4; // mov r12d,iterations

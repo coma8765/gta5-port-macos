@@ -237,6 +237,7 @@ void Session::suspend(unsigned thread) {
 void ThreadWaits::pause(unsigned thread) {
     if (cpu::arm_session_active(session.engine)) session.suspend(thread);
     else session.retire(thread);
+    if (session.worker_evidence) session.worker_evidence->park(thread);
 }
 
 std::span<const unsigned> ThreadWaits::runnable_threads() const { return session.runnable; }
@@ -364,6 +365,7 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
             engine_scope.finish(OuterClock::ns(finished), fast.has_value());
 #endif
         }
+        if (worker_evidence) worker_evidence->dispatch(thread, elapsed, exit.reason == Reason::budget);
         last_state = exit.state;
         if (fast) ++fast_service_returns;
 #ifdef PS5_ARM_NATIVE_SERVICES

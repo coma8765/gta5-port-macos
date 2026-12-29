@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_validation_class.hpp"
 #include "gpu/commands.hpp"
+#include "runtime/worker_evidence.hpp"
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <array>
@@ -94,6 +95,7 @@ class ScopedValidation {
         active = false;
     }
 public:
+    WorkerEvidence lifecycle;
     // A park, guest callback or thread exit may leave without a direct
     // return. Keep the attempt, without inventing an RAX value.
     void boundary() {
@@ -142,6 +144,7 @@ public:
         quote(out, reason);
         out << R"(,"category":")" << validation_category(reason)
             << R"(","event":)" << event << R"(,"service_count":)" << services;
+        lifecycle.report(out);
         if (thread) out << R"(,"thread":)" << *thread << R"(,"guest_pc":)" << rip << R"(,"trap_pc":)" << trap;
         if (fault) out << R"(,"fault_address":)" << *fault;
         if (gpu_error) {

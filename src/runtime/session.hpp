@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/post_join.hpp"
+#include "runtime/worker_evidence.hpp"
 #include "runtime/thread_waits.hpp"
 #include "runtime/bounded.hpp"
 #include "gpu/capture.hpp"
@@ -33,6 +34,7 @@
 #include "services/ngs2.hpp"
 #include "services/atexit.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <utility>
@@ -228,6 +230,8 @@ class Session {
 
 public:
     ThreadWaits waits{*this};
+    WorkerEvidence* worker_evidence{}; // Borrowed for one validation pass only.
+    bool runnable_thread(unsigned id) const { return std::ranges::find(runnable, id) != runnable.end(); }
     // The launch owns this flag through the last dispatch. Never archive it.
     void bind_cancellation(const std::atomic_bool& stop) { interrupted = &stop; }
     void enable_scoped_slice_trace() { scoped_slice_sequence = 1; }
