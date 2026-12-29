@@ -686,6 +686,19 @@ class GraphTest(unittest.TestCase):
             start = next(j for j, line in enumerate(lines) if 'fp::LegacyXmm' in line)
             self.assertEqual(lines[start-1].strip(), 'm.publish_scalar(8, scalar);')
 
+    def test_fx_state_barrier(self):
+        # Forward the first store, then flush before reading or replacing
+        # the XMM bank. The second store must use the live register.
+        for op in ('0fae07', '0fae0f'):
+            blocks, spans = inventory([(0, f'c57a1006 c5791307 {op} c5791307 eb00 ffe0')])
+            graph, = choose(blocks, spans, [0, 17, None]*3)
+            for transfer in (False, True):
+                lines = list(native_graph_emit.emit(graph, blocks, arm.bind, arm.lower, arm.fuse,
+                                                    offsets={}, state_transfer=transfer))
+                start = next(j for j, line in enumerate(lines) if 'x87::native<' in line)
+                self.assertEqual(lines[start-1].strip(), 'm.publish_scalar(8, scalar);')
+                self.assertTrue(any('m.store_vec<' in line for line in lines[start+1:]))
+
     def test_shared_return(self):
         images = [(128, 'c3')]
         path = []

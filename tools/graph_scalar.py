@@ -12,7 +12,7 @@ from native_legacy import OPS as LEGACY
 def vector_instruction(i):
     # Legacy SSE helpers also observe the resident XMM bank. Treat unknown
     # lane use conservatively, including a destructive destination read.
-    return i.mnemonic.startswith('v') or i.mnemonic in LEGACY
+    return i.mnemonic.startswith('v') or i.mnemonic in LEGACY or i.mnemonic in ('fxsave', 'fxrstor')
 
 
 @dataclass(frozen=True)

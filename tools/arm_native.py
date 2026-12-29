@@ -26,6 +26,7 @@ import native_packed
 import native_frame
 import native_region
 import native_strings
+import native_x87
 
 
 # The checked engine owns exception delivery, guest feature queries and
@@ -36,6 +37,8 @@ CHECKED_EXITS = frozenset(('ud2', 'cpuid', 'int', 'int3', 'hlt', 'xgetbv', 'moni
 def lower(i, operand=None):
     if i.mnemonic in CHECKED_EXITS:
         raise Unsupported
+    if i.mnemonic in native_x87.OPS:
+        return native_x87.lower(i, operand)
     if not i.mnemonic.startswith('v'):
         if i.mnemonic in native_legacy.OPS and i.modrm_offset:
             return native_legacy.lower(i, operand)
@@ -176,6 +179,7 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instruc
                 starts.update(edges)
                 starts.add(end)
             elif (instructions is not None and cc is None and len(bodies) < MAX_FORMS and
+                  i.mnemonic not in native_x87.OPS and
                   not any(a.type == X86_OP_MEM and a.mem.base == X86_REG_RIP for a in i.operands)):
                 # Only straight-line, location-independent bodies are reusable.
                 bodies[i.bytes] = body

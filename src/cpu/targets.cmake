@@ -293,7 +293,7 @@ if(PS5_FEXCORE)
     set(arm_lowerers tools/native_legacy.py tools/native_mmx.py tools/native_sse_moves.py
                      tools/native_sse_packed.py tools/native_sse_scalar.py
                      tools/native_vex.py tools/native_moves.py tools/native_masked.py tools/native_packed.py
-                     tools/native_integer.py tools/native_atomic.py tools/native_strings.py tools/native_fp.py)
+                     tools/native_integer.py tools/native_atomic.py tools/native_strings.py tools/native_fp.py tools/native_x87.py)
     option(PS5_ARM_NATIVE_FIXTURE "Generate the synthetic ARM64 execution test" OFF)
     if(PS5_ARM_NATIVE_FIXTURE)
         if(PS5_ARM_NATIVE_HEADER OR NOT BUILD_TESTING)
@@ -687,7 +687,7 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_grants.py")
             add_test(NAME cpu.native_graph_offsets COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_offsets.py")
-            foreach(fixture grouped extended strings mmx)
+            foreach(fixture grouped extended strings mmx x87_state)
                 set(fixture_header "${CMAKE_CURRENT_BINARY_DIR}/native_${fixture}.hpp")
                 set(fixture_image "${CMAKE_CURRENT_BINARY_DIR}/native_${fixture}_image.hpp")
                 add_custom_command(OUTPUT "${fixture_header}" "${fixture_image}"
