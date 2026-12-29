@@ -77,6 +77,10 @@ class Dispatcher {
     std::unordered_map<uint64_t, Residual> residuals;
 public:
     uint64_t probes{}, entries{}, charges{}, blocks{}, validations{}, rejected{}, ticks{};
+    // Cumulative owner diagnostics. No per-site state or frame resets.
+    struct Progress {
+        uint64_t missing{}, zero{}, steps{}, reentries{}, dynamic_misses{}, refusals{};
+    } progress;
     struct Links {
         uint64_t frames{}, returns{}, hits{};
         uint64_t regions{}, region_blocks{}, region_charges{};

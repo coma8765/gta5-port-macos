@@ -147,6 +147,13 @@ def run(exe, benchmark=False, reject=None, static=False):
 
     arm, fex = deltas('ARM_NATIVE'), deltas('FEX_FRAME')
     owner = deltas('ARM_OWNER')
+    summary, = [dict(item.split('=') for item in line.split()[1:])
+                for line in proc.stderr.splitlines() if line.startswith('ARM_CHECKED_SUMMARY ')]
+    counts = {key: int(value) for key, value in summary.items()}
+    require(counts['requests'] == sum(frame[3] for frame in owner) ==
+            counts['missing'] + counts['zero'], 'incomplete owner fallback accounting')
+    require(2*ROUNDS <= counts['reentries'] <= counts['steps'] < counts['requests'],
+            'lost productive re-entry or failed recovery')
     require(owner[0][1:] == [1, 0, 0], 'checked adapter in native-only loop')
     # FEX_FRAME.native pools both engines. The owner can run without a
     # single generated instruction, even with a matching image.

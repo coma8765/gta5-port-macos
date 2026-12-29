@@ -20,6 +20,36 @@ the compiler as trusted. A warm hit still extracts and checks the image,
 verifies the signature and requires runtime admission. Indirect targets
 outside the discovered graph may incur checked fallback.
 
+## Startup diagnostics
+
+With detailed FEX timing enabled, the owner emits ARM_CHECKED_PROGRESS
+before checked request 2^20 and each subsequent power of two. On teardown
+ARM_CHECKED_SUMMARY includes the final partial interval, even if no frame
+was reported. All fields are cumulative for one engine.
+
+- `entries` and `native_charges` include generated work invoked by the
+  adapter. The request breakdown and re-entry counters are owner-only.
+- `requests = missing + zero`. A missing entry failed the owner lookup
+  including bridges. A zero entry ran generated code without retiring.
+- `steps` counts successful owner steps that spent budget. The current
+  request is still pending in a progress line. `checked_retired` also
+  includes checked adapter work and excludes host-completed jumps.
+- `reentries` counts the first productive generated entry after a run
+  of checked steps within the same owner call.
+- `dynamic_misses` counts failed lookups inside generated dispatch after
+  productive work. `refusals` counts explicit runtime refusals, including
+  those after a productive prefix. These can overlap later requests.
+- Compare `services` with SCOPED_CPU service and dispatch progress and
+  the session's retired waits. Scalar service totals update on owner
+  return. A quiet log alone cannot establish a wait.
+
+A lookup miss alone identifies neither an indirect transfer nor rejected
+lowering. For private offline analysis compare observed sites with the
+same image's discovered instruction starts and lowering results. Separate
+undiscovered starts, unsupported instructions and lowered interiors.
+Keep observations out of static generation. Use complete flip records
+for performance comparisons.
+
 ## Shared pipeline
 
 | Stage | Existing implementation | Required control |

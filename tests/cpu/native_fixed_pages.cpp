@@ -136,6 +136,44 @@ static void ordinary_reads() {
     m.commit(code, m.left - 2);
 }
 
+static PS5_ARM_BLOCK void progress_block(Machine& m) {
+    if (m.pc == code) return m.refuse(m.pc, m.left);
+    m.commit(m.pc + 1, m.left - 1);
+}
+
+static void owner_progress() {
+    static constexpr uint8_t bytes[]{0x90, 0x90, 0x90, 0x90, 0xcc};
+    static constexpr Span text[]{{code, bytes}};
+    static constexpr Entry entries[]{{code, progress_block}, {code + 2, progress_block}};
+    FexMemory mem;
+    std::memcpy(mem.map(code, page, 5), bytes, sizeof(bytes));
+    Program program{text, entries};
+    program.descriptor.ownership = Ownership::owner;
+    program.descriptor.image = {code, sizeof(bytes)};
+    CC_SHA256(bytes, sizeof(bytes), program.descriptor.image.sha256.data());
+    Dispatcher d(std::make_shared<const Program>(program));
+    check(d.admit(mem));
+    uint8_t cancel{};
+    auto step = [](void*, Bank& bank) {
+        ++bank.pc;
+        --bank.left;
+        return true;
+    };
+    for (bool trace : {false, true}) {
+        d.trace_links = trace;
+        Bank bank{.pc = code, .left = 5};
+        check(d.run(bank, mem, 0, 0, cancel, false, false, nullptr, step) == arm_native::Exit::service);
+        check(bank.pc == code + 5 && !bank.left);
+        const auto& p = d.progress;
+        check(p.zero == trace && p.refusals == trace && p.missing == 2u * trace);
+        check(p.steps == 3u * trace && p.reentries == trace && p.dynamic_misses == trace);
+    }
+    Bank bank{.pc = code + 1, .left = 1};
+    check(d.run(bank, mem, 0, 0, cancel, false, false, nullptr,
+                [](void*, Bank&) { return false; }) == arm_native::Exit::unsupported);
+    check(d.progress.missing == 3 && d.progress.steps == 3 && bank.left == 1);
+}
+
 static void benchmark() {
     static constexpr uint8_t bytes[]{0x48, 0x03, 0x05, 0x01, 0x00, 0x10, 0x00, 0xeb, 0xf7};
     static constexpr Span text[]{{code, bytes}};
@@ -191,6 +229,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     ordinary_reads();
+    owner_progress();
     Dispatcher dispatch;
     FexMemory mem, other;
     setup(mem);
