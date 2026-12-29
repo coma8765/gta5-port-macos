@@ -965,6 +965,7 @@ Block Dispatcher::owned_lookup(uint64_t pc) const {
 Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t service,
                      uint8_t& cancel, bool gpu_pending, bool scoped_ss, void* opaque, Step step,
                      ScalarRun* scalar) {
+    bool checked = false;
     for (;;) {
         if (owner_generation != memory.text_epoch()) return Exit::invalidated;
         const auto* code = bank.pc ? memory.text(bank.pc) : nullptr;
@@ -981,7 +982,8 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         const auto start = trace_links ? mach_absolute_time() : 0;
         ++probes;
         uint64_t retired{};
-        if (auto b = owned_lookup(bank.pc)) {
+        const auto b = owned_lookup(bank.pc);
+        if (b) {
             uint16_t modified{};
             uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
             const auto closed = scalar ? scalar->closed : 0;
@@ -999,7 +1001,13 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             }
             bank.left -= retired;
         }
-        if (trace_links) ticks += mach_absolute_time() - start;
+        if (trace_links) {
+            ticks += mach_absolute_time() - start;
+            if (retired && checked) {
+                ++progress.reentries;
+                checked = false;
+            }
+        }
 #ifdef PS5_ARM_DISPATCH_STATS
         if (retired && trace_links) dispatch.record('A');
 #endif
@@ -1014,7 +1022,13 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         // Even a zero-progress check can retire a fence or invalidate
         // the conditions under which this service offer was made.
         scalar = nullptr;
+        if (trace_links) ++(b ? progress.zero : progress.missing);
+        const auto left = bank.left;
         if (!step(opaque, bank)) return Exit::unsupported;
+        if (trace_links && bank.left < left) {
+            ++progress.steps;
+            checked = true;
+        }
     }
 }
 
@@ -1085,6 +1099,12 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
 #endif
     } while (b);
     const auto retired = limit + m.replenished - m.left;
+    // A dynamic lookup can fail after a productive prefix. Its target
+    // may hit a boundary before the next probe ever requests a step.
+    if (owned && m.links) {
+        progress.dynamic_misses += !b;
+        progress.refusals += m.refused;
+    }
 #ifdef PS5_ARM_DISPATCH_STATS
     if (m.links) {
         dispatch.entries += retired != 0;

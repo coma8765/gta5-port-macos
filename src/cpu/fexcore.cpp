@@ -759,6 +759,14 @@ struct FexExecutor::Impl {
     std::unique_ptr<arm_native::Dispatcher> arm;
     uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
+    void report_progress(const char* kind) const {
+        const auto& p = arm->progress;
+        std::fprintf(stderr, "ARM_CHECKED_%s requests=%llu entries=%llu native_charges=%llu "
+                     "checked_retired=%llu owners=%llu missing=%llu zero=%llu steps=%llu "
+                     "reentries=%llu dynamic_misses=%llu refusals=%llu services=%llu\n",
+                     kind, fallback_requests, arm->entries, arm->charges, fex_retired, owner_runs,
+                     p.missing, p.zero, p.steps, p.reentries, p.dynamic_misses, p.refusals, services);
+    }
     unsigned long long xmm_reads{}, xmm_writes{}, xmm_misses{};
 #endif
 #if defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_HAS_COLD_COMPILER)
@@ -2188,6 +2196,9 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (detailed_timing && owner_runs) report_progress("SUMMARY");
+#endif
 #ifdef PS5_HAS_COLD_COMPILER
         if (cold_owner) cold_owner->checked_sites(ticks_to_ns);
         recipes.finish(cold_owner, memory);
@@ -3046,8 +3057,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
             // sampling guest addresses or adding another timer.
             const auto requests = ++x.fallback_requests;
             if (requests >= (1ULL << 20) && !(requests & (requests - 1)))
-                std::fprintf(stderr, "ARM_CHECKED_PROGRESS requests=%llu entries=%llu native_charges=%llu checked_retired=%llu owners=%llu\n",
-                             requests, x.arm->entries, x.arm->charges, x.fex_retired, x.owner_runs);
+                x.report_progress("PROGRESS");
         }
         auto& run = x.hooks.run;
         run.VectorLive = 0xffff;
