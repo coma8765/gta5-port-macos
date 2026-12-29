@@ -43,18 +43,31 @@ class ScopedValidation {
             if (before && before - 1 == now) decrement |= bit;
         }
     };
+    using Preserved = std::array<uint64_t, 5>;
+    struct Relations {
+        std::optional<uint64_t> previous;
+        Masks full, low;
+
+        void compare(const auto& before, const auto& now) {
+            for (size_t i = 0; i < now.size(); ++i) {
+                full.compare(1u << i, before[i], now[i]);
+                low.compare(1u << i, uint32_t(before[i]), uint32_t(now[i]));
+            }
+        }
+    };
     struct Observation {
         uint64_t event, services, local_services, pc, trap;
         const char* kind;
         std::optional<uint64_t> caller, sleep_us, ticks;
         std::string_view source{"unavailable"};
-        std::optional<uint64_t> previous{};
-        Masks full{}, low{};
+        Relations ordinary{};
+        std::optional<Relations> preserved{};
     };
     struct Worker {
         std::array<Observation, 32> ring{};
         uint64_t seen{}, completed{};
         Bank bank{};
+        std::optional<Preserved> preserved;
         std::optional<uint64_t> baseline;
         Observation& latest() { return ring[(seen - 1) % ring.size()]; }
     };
@@ -75,10 +88,21 @@ class ScopedValidation {
         out << '}';
     }
 
+    static void write_relations(std::ostream& out, const Relations& bank) {
+        out << R"({"previous_event":)";
+        number(out, bank.previous);
+        out << R"(,"u64":)";
+        write_masks(out, bank.full, bank.previous.has_value());
+        out << R"(,"u32":)";
+        write_masks(out, bank.low, bank.previous.has_value());
+        out << '}';
+    }
+
     void write_worker(std::ostream& out) const {
         const auto& w = *selected;
         const auto first = w.seen > w.ring.size() ? w.seen - w.ring.size() : 0;
         out << R"(,"gpr_order":["rax","rcx","rdx","rsp","rbp","rsi","rdi","r8","r9","r11"])";
+        out << R"(,"preserved_order":["rbx","r12","r13","r14","r15"])";
         out << R"(,"worker_evicted":)" << first << R"(,"worker_history":[)";
         for (auto i = first; i < w.seen; ++i) {
             const auto& row = w.ring[i % w.ring.size()];
@@ -92,15 +116,11 @@ class ScopedValidation {
             out << R"(,"ticks":)";
             number(out, row.ticks);
             out << R"(,"gpr_source":")" << row.source << R"(","gpr":)";
-            if (row.source == "fresh") {
-                out << R"({"previous_event":)";
-                number(out, row.previous);
-                out << R"(,"u64":)";
-                write_masks(out, row.full, row.previous.has_value());
-                out << R"(,"u32":)";
-                write_masks(out, row.low, row.previous.has_value());
-                out << '}';
-            } else out << "null";
+            if (row.source == "fresh") write_relations(out, row.ordinary);
+            else out << "null";
+            out << R"(,"preserved":)";
+            if (row.preserved) write_relations(out, *row.preserved);
+            else out << "null";
             out << '}';
         }
         out << ']';
@@ -190,7 +210,24 @@ public:
         session.checkpoint_dispatch(inspect);
         return ran;
     }
-    void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services, bool dispatched) {
+    // jump_state reads the saved context or its resident owner. On a lazy
+    // service it would spill the pending FEX bank. Only a checked memory
+    // fault proves fallback already materialized it, unlike a rejected trap.
+    static std::optional<Preserved> sample_preserved(auto& engine, unsigned id, const cpu::Exit& exit,
+                                                     bool dispatched, bool eager) {
+        if (!dispatched || (exit.reason != cpu::Reason::service && exit.reason != cpu::Reason::fault))
+            return {};
+        if (!eager && !(exit.reason == cpu::Reason::fault && exit.fault_address)) return {};
+        try {
+            const auto r = engine.jump_state(id);
+            return Preserved{r.rbx, r.r12, r.r13, r.r14, r.r15};
+        } catch (const std::exception&) {
+            // A diagnostic read failure must not replace the guest outcome.
+            return {};
+        }
+    }
+    void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services, bool dispatched,
+                std::optional<Preserved> preserved = {}) {
         thread = id;
         rip = exit.state.rip;
         trap = exit.trap_pc;
@@ -203,6 +240,7 @@ public:
         // Session cancellation can carry another thread's last state.
         if (exit.reason != cpu::Reason::service && exit.reason != cpu::Reason::fault) {
             selected->baseline.reset();
+            selected->preserved.reset();
             return;
         }
         if (!dispatched) {
@@ -214,12 +252,14 @@ public:
         const auto& r = exit.state;
         const Bank now{r.rax, r.rcx, r.rdx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r11};
         row.source = "fresh";
-        row.previous = selected->baseline;
-        for (size_t i = 0; i < now.size(); ++i) {
-            const auto before = selected->bank[i];
-            row.full.compare(1u << i, before, now[i]);
-            row.low.compare(1u << i, uint32_t(before), uint32_t(now[i]));
+        row.ordinary.previous = selected->baseline;
+        row.ordinary.compare(selected->bank, now);
+        if (preserved) {
+            auto& extra = row.preserved.emplace();
+            if (selected->preserved) extra.previous = selected->baseline;
+            extra.compare(selected->preserved.value_or(*preserved), *preserved);
         }
+        selected->preserved = preserved;
         selected->bank = now;
         selected->baseline = event;
     }

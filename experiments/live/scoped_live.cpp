@@ -187,11 +187,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, const SessionHeap& layout,
-             Window* host) {
+             Window* host, Backend backend) {
     using scoped_detail::check;
     std::optional<ScopedCpuTiming> timing;
     if (options.skip_draw_flips || ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
     auto* const validation = progress.validation.get();
+    // Match FexExecutor::enable_lazy_state at launch. Generated owners
+    // can retain the bank regardless of the environment setting.
+    const bool eager = validation && [&] {
+        if (backend != Backend::fex && backend != Backend::fex_aot) return true;
+        const auto* mode = std::getenv("PS5_FEX_LAZY_STATE");
+        return !cpu::arm_program_present() && (!mode || std::string_view(mode) != "1");
+    }();
     auto complete_service = [&] {
         if (validation) validation->completed();
         ++progress.calls;
@@ -565,6 +572,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto ticks_before = validation ? session.ticks() : 0;
         auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
         const bool dispatched = validation && ScopedValidation::dispatched(session, ticks_before, event.thread);
+        const auto preserved = validation ? ScopedValidation::sample_preserved(
+            engine, event.thread, event.exit, dispatched, eager) : std::nullopt;
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
@@ -591,7 +600,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& exit = event.exit;
         const auto& regs = exit.state;
         const auto pc = exit.trap_pc;
-        if (validation) validation->select(thread, exit, progress.events, progress.calls, dispatched);
+        if (validation) validation->select(thread, exit, progress.events, progress.calls, dispatched, preserved);
         progress.pc = regs.rip;
         progress.trap = pc;
         progress.caller = 0;
@@ -1693,7 +1702,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         try {
             if (!options.prepare_only)
                 execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
-                        interrupted, options, layout, host);
+                        interrupted, options, layout, host, backend);
         } catch (...) {
             if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
             if (progress.stream) progress.stream->finish();

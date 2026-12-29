@@ -177,6 +177,26 @@ with tempfile.TemporaryDirectory() as tmp:
         assert terminal["kind"] == "fault" and terminal["gpr"]["previous_event"] == last["event"]
         assert masks == {"zero": mirrored, "changed": 1023, "decrement": mirrored}, masks
 
+    # A checkpoint pass always uses an eager bank, even on lazy builds.
+    preserved = root / "preserved"
+    subprocess.run([fixture, preserved, "3", "preserved"], check=True)
+    baseline, disabled = run(preserved)
+    checked, (observed,) = run(preserved, validate)
+    assert checked == baseline and not disabled and observed["fault_address"] == 0
+    assert observed["preserved_order"] == ["rbx", "r12", "r13", "r14", "r15"]
+    assert observed["worker_history"][-1]["preserved"]["u64"]["zero"] == 31
+    _, (eager,) = run(preserved, validate, "--checkpoint-before-failure",
+                      "--checkpoint-save", root / "preserved.ps5state", status=0)
+    first, continuing, last, terminal = eager["worker_history"][-4:]
+    assert terminal["kind"] == "fault"
+    for width in ("u64", "u32"):
+        for before, row in ((first, continuing), (continuing, last), (last, terminal)):
+            bank = row["preserved"]
+            assert bank["previous_event"] == before["event"]
+            assert bank[width] == {"changed": 31, "decrement": 31,
+                                   "zero": 31 if row is terminal else 0}, bank
+        assert continuing["gpr"][width]["changed"] == last["gpr"][width]["changed"] == 0
+
     timeout = root / "timeout"
     subprocess.run([fixture, timeout, "2000", "timeout"], check=True)
     baseline, disabled = run(timeout)
@@ -187,6 +207,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [row["kind"] for row in (before, park, resume, after, stop)] == [
         "read_tsc", "sleep_park", "sleep_resume", "read_tsc", "fault"]
     assert resume["gpr_source"] == "saved" and resume["gpr"] is None
+    assert resume["preserved"] is None
     assert after["gpr"]["previous_event"] == park["event"]
     assert park["sleep_us"] == resume["sleep_us"] == 2000
     assert park["service_count"] == resume["service_count"]
