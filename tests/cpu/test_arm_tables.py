@@ -4,10 +4,12 @@ from pathlib import Path
 from struct import pack
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import inventory
 from arm_static import discover
+from arm_switches import StrictSwitches
 from arm_tables import ranges, targets
 
 BASE = 0x1000
@@ -235,6 +237,110 @@ class Dispatch(unittest.TestCase):
         data = virtual()
         data[OBJECT:OBJECT+8] = pack('<Q', 2**64-4)
         self.assertFalse(self.starts(data))
+
+
+def relative_dispatch(bound='83 e7 03', *, pc=0, table=TABLE, load='48 63 04 ba', end='48 01 d0 ff e0'):
+    # AND EDI,3 / LEA RDX,[RIP+table] / MOVSXD RAX,[RDX+RDI*4] / ADD RAX,RDX / JMP RAX
+    head = bytes.fromhex(bound + ' 48 8d 15')
+    return head + pack('<i', table - pc - len(head) - 4) + bytes.fromhex(load + ' ' + end)
+
+
+def words(entries=(FIRST, SECOND)*2, table=TABLE):
+    return b''.join(pack('<i', target - table) for target in entries)
+
+
+class StrictDispatch(unittest.TestCase):
+    def scan(self, code, raw=words(), *, table=TABLE, frames=((0, TABLE),), seeds=()):
+        ro = ((BASE + table, memoryview(raw)),)
+        providers = (partial(targets, readonly=ro), StrictSwitches(ro, frames))
+        return discover(image(code)[:TABLE], BASE, BASE, providers=providers, seeds=seeds)
+
+    def starts(self, *args, **kwargs):
+        return {r['pc']-BASE for r in self.scan(*args, **kwargs) if 'jump-table' in r['sources']}
+
+    def test_masked_switch_keeps_dynamic_jump(self):
+        rows = self.scan(relative_dispatch(), words((FIRST, SECOND)*2 + (EXTRA,)))
+        blocks, _, _ = inventory(rows, len(rows))
+        self.assertEqual(set(blocks), {BASE, BASE+FIRST, BASE+SECOND})
+        self.assertEqual(blocks[BASE][-1][0].mnemonic, 'jmp')
+        self.assertEqual(blocks[BASE][-1][2], [])
+
+    def test_unsigned_guard_and_reversed_add_with_independent_write(self):
+        def guarded(bound, **kwargs):
+            # Positive relative offsets, XOR ECX,ECX before ADD RDX,RAX.
+            code = relative_dispatch(bound, table=-TABLE, end='31 c9 48 01 c2 ff e2')
+            return self.starts(code, words(table=-TABLE), table=-TABLE, **kwargs)
+        for bound in ('48 83 ff 03 77 3a', '83 ff 04 73 3b 89 ff'):
+            self.assertEqual(guarded(bound), {FIRST, SECOND})
+        self.assertFalse(guarded('48 83 ff 03 7f 3a'))  # signed guard
+        self.assertFalse(guarded('83 ff 03 77 3b'))  # upper bits unknown
+        self.assertFalse(guarded('48 83 ff 03 77 3a', seeds=((6, 'symbol'),)))
+        self.assertFalse(guarded('48 83 ff 03 77 3a', frames=((6, TABLE),)))
+
+    def test_bound_requires_every_slot(self):
+        for bound, count in (('0f b6 39', 256), ('48 0f b6 ff', 256), ('81 e7 ff 03 00 00', 1024)):
+            raw = words((FIRST,)*(count-1) + (SECOND,))
+            code = relative_dispatch(bound)
+            self.assertEqual(self.starts(code, raw), {FIRST, SECOND})
+            self.assertFalse(self.starts(code, raw[:-1]))
+        for bound in ('', '83 e7 05', '81 e7 ff 07 00 00', '66 83 e7 03', '0f be 39', '0f b7 39'):
+            self.assertFalse(self.starts(relative_dispatch(bound), words()*512), bound)
+
+    def test_live_register_clobbers_and_incorrect_addressing(self):
+        alias = relative_dispatch('83 e0 03', load='48 63 04 82')  # MOVSXD RAX,[RDX+RAX*4]
+        self.assertEqual(self.starts(alias), {FIRST, SECOND})
+        for change in (dict(bound='83 e7 03 40 b7 ff'),  # DIL
+                       dict(bound='83 e0 03 b4 01', load='48 63 04 82'),  # AH aliases RAX
+                       dict(load='48 89 ca 48 63 04 ba'),  # RDX base replaced
+                       dict(load='48 63 04 ba f7 e1'),  # MUL implicitly writes EAX and EDX
+                       dict(load='48 63 04 ba 0f b1 f1'),  # CMPXCHG may replace EAX
+                       dict(load='48 63 04 ba d7'),  # XLATB writes AL
+                       dict(load='48 63 04 ba 0f 01 ee'),  # RDPKRU writes EAX and EDX
+                       dict(bound='83 e7 03 f3 0f 1e cf'),  # RDSSPD may replace EDI
+                       dict(load='48 63 04 ba f3 48 0f 1e c8'),  # RDSSPQ may replace RAX
+                       dict(load='48 63 04 a2'),  # scale without a real index
+                       dict(load='48 63 04 7a'), dict(load='64 48 63 04 ba'),
+                       dict(end='48 01 d0 b0 ff ff e0'), dict(end='48 01 d0 ff e2')):
+            self.assertFalse(self.starts(relative_dispatch(**change)), change)
+        self.assertFalse(self.starts(relative_dispatch(), seeds=((3, 'symbol'),)))
+
+    def test_bad_slot_or_untrusted_range_rejects_whole_table(self):
+        code = relative_dispatch()
+        for bad in (FIRST+1, 1, -1, TABLE):
+            self.assertFalse(self.starts(code, words((FIRST, SECOND, FIRST, bad))), bad)
+        for frames in ((), ((0, SECOND), (SECOND, TABLE)), ((0, 80), (64, TABLE)), ((0, TABLE+1),)):
+            self.assertFalse(self.starts(code, frames=frames), frames)
+        self.assertFalse(self.starts(code, bytearray(words())))
+        self.assertFalse(self.starts(code, memoryview(bytearray(words())).toreadonly()))
+        self.assertFalse(self.starts(relative_dispatch(table=80), words(table=80), table=80))
+
+    def test_conflict_with_known_instruction_rejects_sibling_slots(self):
+        # Linear decoding sees MOV AL,0x31. The seeded path starts at 0x31
+        # and consumes the apparent target at FIRST+1 as part of XOR EAX,EAX.
+        data = image(relative_dispatch())[:TABLE]
+        data[FIRST-1] = 0xb0
+        ro = ((BASE + TABLE, words((FIRST+1, SECOND)*2)),)
+        provider = StrictSwitches(ro, ((0, TABLE),))
+        rows = discover(data, BASE, BASE, seeds=((FIRST, 'symbol'),), providers=(provider,))
+        self.assertEqual({r['pc']-BASE for r in rows}, {0, FIRST})
+
+    def test_conflicting_table_does_not_shorten_bound(self):
+        # Both dispatches are reachable. All eight words also look valid relative to the first base.
+        first = relative_dispatch('75 16 83 e7 07')
+        code = first.ljust(24, b'\xcc') + relative_dispatch(pc=24, table=TABLE+16)
+        raw = words() + words((EXTRA,)*4, TABLE+16)
+        self.assertEqual(self.starts(code, raw), {EXTRA})
+
+    def test_budget_spans_rounds_and_charges_rejected_reads(self):
+        inner = relative_dispatch(pc=24, table=TABLE+16)
+        nested = relative_dispatch().ljust(24, b'\xcc') + inner
+        both = relative_dispatch('75 16 83 e7 03').ljust(24, b'\xcc') + inner
+        second = words((EXTRA,)*4, TABLE+16)
+        for budget in (7, 8):
+            with patch('arm_switches.MAX_SLOTS', budget):
+                expected = {EXTRA} if budget == 8 else set()
+                self.assertEqual(self.starts(nested, words((24, FIRST)*2) + second), {24, FIRST} | expected)
+                self.assertEqual(self.starts(both, words((FIRST, SECOND, FIRST, 1)) + second), expected)
 
 
 if __name__ == '__main__':

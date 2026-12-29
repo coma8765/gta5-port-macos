@@ -65,6 +65,9 @@ extractor records the range's guest base, bytes and entry address.
 It also writes callback slots, eligible read-only table data and
 [candidate instruction starts][seeds] from initialization, function
 symbols, relative relocations and unwind information.
+For validated x86-64 `zR` unwind records, the extractor also writes the
+function length next to its start. If an extent crosses the next indexed
+start, the loader keeps the starts and omits the lengths for that image.
 
 For a supported main executable with packaged dependencies, the loader
 [follows application libraries][libs] under `Media/Modules/`.
@@ -103,6 +106,16 @@ local inputs. Keep generated workers out of source control.
    seeds and [callback and jump-table targets][providers]. Mandatory paths
    take priority over optional proposals. The work has a limit of five
    million decode attempts per image. Unvisited bytes can remain gaps.
+
+   The worker and offline analyzer share a [strict relative switch
+   recognizer][switches]. An unsigned guard, a low-bit mask or a zero-extended
+   byte must bound the index. All slots must fit in one read-only range and
+   lead to instruction boundaries in the dispatching function that agree with
+   known decodes. A conflicting table reference rejects the table. The
+   recognizer uses at most 1,024 slots per table and 16,384 additional slot
+   reads per image across all rounds, including rejected reads. The jump
+   remains dynamic. Without validated lengths, only the original providers run.
+
 2. **Lower and group.** [`inventory`][inventory] checks instruction
    boundaries and calls the [instruction lowerers][lower]. Supported
    instructions become C++ operations. Deliberate checked exits such as
@@ -225,35 +238,36 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L498-L582
+[main]: ../../tools/arm_prebuild.py#L522-L606
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L35-L50
 [extract-error]: ../../tools/arm_prebuild.py#L46-L55
 [verify]: ../../experiments/live/scoped_live.cpp#L1828-L1836
-[prepare]: ../../tools/arm_prebuild.py#L451-L495
+[prepare]: ../../tools/arm_prebuild.py#L473-L519
 [extract]: ../../src/cli/native_text.cpp#L88-L107
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
-[seeds]: ../../src/runtime/native_seeds.hpp#L13-L66
+[seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
 [libs]: ../../src/runtime/native_text.hpp#L106-L139
-[manifest]: ../../tools/arm_prebuild.py#L140-L178
+[manifest]: ../../tools/arm_prebuild.py#L151-L189
 [fingerprint]: ../../tools/arm_prebuild.py#L75-L108
-[library-id]: ../../tools/arm_prebuild.py#L125-L137
-[valid]: ../../tools/arm_prebuild.py#L323-L335
-[discover]: ../../tools/arm_static.py#L59-L215
-[providers]: ../../tools/arm_prebuild.py#L245-L267
+[library-id]: ../../tools/arm_prebuild.py#L136-L148
+[valid]: ../../tools/arm_prebuild.py#L345-L357
+[discover]: ../../tools/arm_static.py#L68-L233
+[providers]: ../../tools/arm_prebuild.py#L256-L268
+[switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L144-L209
 [lower]: ../../tools/arm_native.py#L32-L54
 [graphs]: ../../tools/native_graph.py#L166-L176
 [required]: ../../tools/arm_native.py#L855-L865
 [library-rule]: ../../tools/arm_native.py#L794-L803
-[units]: ../../tools/arm_prebuild.py#L204-L242
+[units]: ../../tools/arm_prebuild.py#L215-L253
 [entries]: ../../tools/arm_native.py#L388-L399
 [resume-unit]: ../../tools/arm_native.py#L611-L622
 [resume]: ../../tools/arm_resume.py#L125-L207
-[combined]: ../../tools/arm_prebuild.py#L277-L320
-[compile]: ../../tools/arm_prebuild.py#L410-L447
+[combined]: ../../tools/arm_prebuild.py#L298-L342
+[compile]: ../../tools/arm_prebuild.py#L432-L469
 [launch]: ../../experiments/live/main.cpp#L442-L477
 [admission]: ../../experiments/live/scoped_live.cpp#L627-L639
 [validation]: ../../src/cpu/arm_native.cpp#L888-L958

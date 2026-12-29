@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from native_libraries import library
-from native_text import RX, callback_image, elf, self_image
+from native_text import DATA, RX, callback_image, elf, self_image
 
 ROOT = Path(__file__).resolve().parents[2]
 LOADER = ROOT / "build/ps5_native_text"
@@ -21,7 +21,9 @@ if __name__ == "__main__" and not find_spec("capstone"):
 
 import analyze_eboot as audit
 import arm_native
+import arm_prebuild
 import arm_static
+from native_seeds import indexed_elf
 
 
 def program(code):
@@ -85,6 +87,52 @@ class EbootAudit(unittest.TestCase):
         report = self.invoke(self_image())
         self.assertEqual(report["images"][0]["default"]["metadata"]["format"], "self")
         self.assertEqual(report["totals"]["decoded"], 2)
+
+    def test_masked_switch_reaches_analyzer_and_worker(self):
+        # Append four relative slots to the generated ELF's read-only load.
+        # Its existing FDE starts at RX+8. Only the switch reaches the cases.
+        raw = indexed_elf()
+        table = DATA + 4096 + 68
+        head = bytes.fromhex("83 e7 03 48 8d 15")  # AND EDI,3 / LEA RDX,[RIP+disp]
+        code = head + struct.pack("<i", table - (RX + 8 + len(head) + 4))
+        code += bytes.fromhex("48 63 04 ba 48 01 d0 ff e0")
+        cases = (8 + len(code), 8 + len(code) + 3)
+        code += bytes.fromhex("31 c0 c3 31 c9 c3")
+        raw[512:515] = bytes.fromhex("eb 00 c3")  # Minimal entry graph for worker generation.
+        raw[520:520+len(code)] = code
+        raw.extend(struct.pack("<4i", *(RX + pc - table for pc in cases * 2)))
+        struct.pack_into("<Q", raw, 24, RX)
+        struct.pack_into("<Q", raw, 64 + 32, 8 + len(code))
+        struct.pack_into("<QQ", raw, 64 + 3*56 + 32, 68 + 16, 68 + 16)
+        struct.pack_into("<I", raw, 1024 + 56, len(code))
+        self.source.write_bytes(raw)
+        img, = audit.extract(self.source, LOADER, self.root, False)
+        rows = self.root / "rows"
+        self.assertEqual(audit.discover(img, rows)["decoded"], 11)
+        self.assertEqual(list(audit.ranges(rows))[-2:], [(pc, 3) for pc in cases])
+        frames = []
+        seeds, _ = arm_prebuild.read_seeds(img.seeds, frames=frames)
+
+        # Relocate a second copy as a library. Each image can spend four slots.
+        delta = 0x100000
+        library_tables = self.root / "library.tables"
+        snapshot = bytearray(img.tables.read_bytes())
+        address, = struct.unpack_from("<Q", snapshot)
+        struct.pack_into("<Q", snapshot, 0, address + delta)
+        library_tables.write_bytes(snapshot)
+        lib = arm_prebuild.Library(img.base + delta, img.entry + delta, img.digest, img.image,
+                                  img.callbacks, library_tables, img.seeds)
+        with patch("arm_switches.MAX_SLOTS", 4):
+            arm_prebuild.generate_images(self.root / "combined.hpp", img.image, img.base, img.entry,
+                                         False, seeds, {}, [lib], frames=frames)
+        for index, base in enumerate((img.base, lib.base)):
+            entries = (self.root / str(index) / "entries.inc").read_text()
+            for pc in cases:
+                self.assertIn(f", b{base + pc}}}", entries)
+
+        # A legacy extractor supplies the same starts without extents.
+        img.seeds.write_text("elf unwind-index\n8 unwind\n")
+        self.assertEqual(audit.discover(img, rows)["decoded"], 7)
 
     def test_loader_selected_libraries(self):
         folder = self.root / "Media/Modules"

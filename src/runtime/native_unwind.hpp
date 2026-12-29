@@ -46,19 +46,22 @@ inline std::string_view unwind_starts(const NativeText& text, auto add) {
     const auto end = pos < header ? header : data.size();
     const auto& rx = text.single_range();
     const auto start = rx.base - text.image.bias;
-    std::map<uint64_t, uint64_t> index;
-    uint64_t previous = 0;
-    for (size_t i = 0; i < count; ++i) {
+    // The next indexed PC bounds a function even when its CIE is unsupported.
+    struct Entry { uint64_t pc, next; };
+    std::map<uint64_t, Entry> index;
+    uint64_t next = UINT64_MAX;
+    for (size_t i = count; i-- > 0;) {
         const auto at = header + 12 + 8*i;
         uint64_t pc, frame;
-        if (!relative(h.vaddr, at, pc) || (i && pc <= previous) ||
+        if (!relative(h.vaddr, at, pc) || (i + 1 < count && pc >= next) ||
             !relative(header, at + 4, frame) || frame < pos || frame >= end ||
-            !index.emplace(frame, pc).second) return unsupported;
-        previous = pc;
+            !index.emplace(frame, Entry{pc, next}).second) return unsupported;
+        next = pc;
     }
 
     std::map<uint64_t, bool> common;
-    std::vector<uint64_t> starts;
+    std::vector<std::pair<uint64_t, uint32_t>> starts;
+    bool disjoint = true;
     constexpr uint8_t zr[] = {1, 'z', 'R', 0, 1, 0x78, 16, 1, 0x1b};
     while (pos < end) {
         if (end - pos < 4) return unsupported;
@@ -78,11 +81,12 @@ inline std::string_view unwind_starts(const NativeText& text, auto add) {
             if (cie->second) {
                 uint64_t pc;
                 if (size < 13 || data[pos + 16] || !relative(load->vaddr + pos + 8, pos + 8, pc) ||
-                    pc != frame->second || pc < start || pc - start >= rx.bytes.size())
+                    pc != frame->second.pc || pc < start || pc - start >= rx.bytes.size())
                     return unsupported;
                 const auto length = word(pos + 12);
                 if (!length || length > rx.bytes.size() - (pc - start)) return unsupported;
-                starts.push_back(pc);
+                if (length > frame->second.next - pc) disjoint = false;
+                starts.emplace_back(pc, length);
             }
             index.erase(frame);
         }
@@ -90,7 +94,8 @@ inline std::string_view unwind_starts(const NativeText& text, auto add) {
     }
     // Publish nothing until every index entry matched a distinct FDE boundary.
     if (!index.empty()) return unsupported;
-    for (auto pc : starts) add(text.image.bias + pc);
+    // Overlaps invalidate the optional bounds but preserve the original starts.
+    for (auto [pc, length] : starts) add(text.image.bias + pc, disjoint ? length : 0);
     return "unwind-index";
 }
 }
