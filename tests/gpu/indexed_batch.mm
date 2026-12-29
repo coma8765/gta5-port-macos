@@ -22,11 +22,11 @@ fragment Exports six(constant float4& c [[buffer(0)]]) {
 }
 )msl";
 
-void check(id<MTLCommandQueue> queue, id<MTLLibrary> library, bool tiled) {
+void check(id<MTLCommandQueue> queue, id<MTLLibrary> library, bool tiled, bool rg=false) {
     const Word w = tiled ? 133 : 64, h = 15;
     const IndexedAttachment a = tiled ?
         IndexedAttachment{IndexedAttachmentFormat::rgb10a2_dcc,{65536,131072},{262144,4096},w,h,w*4} :
-        IndexedAttachment{IndexedAttachmentFormat::bgra8_linear,{65536,w*h*4},{},w,h,w*4};
+        IndexedAttachment{rg ? IndexedAttachmentFormat::rg16_float_linear : IndexedAttachmentFormat::bgra8_linear,{65536,w*h*4},{},w,h,w*4};
     std::vector<uint8_t> initial(a.color.bytes);
     for (size_t i = 0; i < initial.size(); ++i) initial[i] = uint8_t(i*17 + i/257);
     const auto original = initial;
@@ -62,7 +62,9 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library, bool tiled) {
     draw.raster.scissor_width = w-3;
     draw.target_mask = 255;
     reject("unsupported_indexed_outputs",run);
-    draw.target_mask = 15;
+    draw.target_mask = rg ? 1 : 3;
+    reject("unsupported_indexed_outputs",run);
+    draw.target_mask = rg ? 3 : 15;
     if (!tiled) {
         id last = outputs.lastObject;
         [outputs removeLastObject];
@@ -86,7 +88,7 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library, bool tiled) {
     for (Word y = 3; y < h-1; ++y)
         for (Word x = 2; x < w-1; ++x) {
             const auto offset = tiled ? guest_surface_offset(rgba_tiles(65536,w,h),x,y) : (y*w+x)*4;
-            const Word red = tiled ? 0xc00003ffu : 0xffff0000u;
+            const Word red = tiled ? 0xc00003ffu : rg ? 0x00003c00u : 0xffff0000u;
             std::memcpy(expected.data()+offset,&red,4);
         }
     if (bound != 1 || result != expected || initial != original)
@@ -95,10 +97,11 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library, bool tiled) {
     // Model the next journal load. One pixel changes, the preceding
     // pass and the original allocation's padding must both survive.
     initial = result;
+    draw.target_mask = 15;
     color[0] = 0;
     color[1] = 1;
     draw.raster.scissor_width = draw.raster.scissor_height = 1;
-    const Word green = tiled ? 0xc00ffc00u : 0xff00ff00u;
+    const Word green = tiled ? 0xc00ffc00u : rg ? 0x3c000000u : 0xff00ff00u;
     const auto offset = tiled ? guest_surface_offset(rgba_tiles(65536,w,h),2,3) : (3*w+2)*4;
     std::memcpy(expected.data()+offset,&green,4);
     if (run() != expected || initial != result || bound != 2)
@@ -116,6 +119,7 @@ int main() try {
         if (!library) { NSLog(@"%@",error); return 1; }
         check(queue,library,true);
         check(queue,library,false);
+        check(queue,library,false,true);
     }
     return 0;
 } catch (const Error& e) {

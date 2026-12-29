@@ -54,10 +54,14 @@ drain. Each list is sorted by elapsed nanoseconds and then by calls.
 * `ARM_CHECKED_FORM` records return, family, width in bits, addressing
   form, decline reason, calls, retired instructions, elapsed nanoseconds,
   retries and first attempts after invalidation. Reasons distinguish
-  unsupported semantics and prefixes from memory denials, unavailable
-  targets, vector state and capacity limits. Unsupported classifications
+  unsupported semantics and prefixes from memory denials, alignment
+  failures, unavailable targets, vector state and capacity limits. Unsupported classifications
   remain unknown. VEX scalar widths are element widths. Packed widths
-  reflect the vector length.
+  reflect the vector length. Separate VMOVAPS and VMOVAPD names replace
+  the combined vmov_aligned labels. Extra VEX families include unpacking,
+  broadcasts, permutations, packed integer operations and BMI shifts.
+  Unresolved encodings remain vex_unknown. Earlier aggregate logs cannot
+  recover the family split. Use a fresh diagnostic to rank these forms.
 * A zero-progress retry within the same checked handoff counts as another
   call. `after_invalidation` marks the first checked attempt at a previously
   classified site in a new executable generation. It does not prove that

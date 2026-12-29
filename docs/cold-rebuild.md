@@ -37,6 +37,47 @@ A missing PC, missing emission, batched counter delta or exhausted
 4,096-sample callback buffer goes to `unresolved`. Never substitute checked
 dispatch wall time or a fallback entry PC for a compilation measurement.
 
+## Which forms triggered compilation?
+
+Run `python3 tools/arm_checked_compiles.py "$LOG"` on a single-engine
+diagnostic. The JSON ranks cumulative costs at return 1 and through
+return 1940, and subtracts return 1821 for the gameplay window. The
+compiler's own counters still work with `PS5_FEX_TIMING=0`. No new
+clock, visit lookup or byte fetch runs on a checked cache hit.
+
+Two rows distinguish a checked **call** from a compiler **start**.
+
+```text
+ARM_CHECKED_VISIT frame trigger calls misses
+ARM_CHECKED_COMPILE frame family bits addressing start trigger relation blocks compile_ns bytes
+```
+
+* `trigger` describes the requested instruction. `first` is the first
+  checked visit to that PC in this session, `later` a subsequent visit,
+  and `retry` an immediate re-entry following no retirement and a refill.
+  A cache clear preserves visit history. `unknown` retains untracked work.
+* `misses` counts calls where the compiled-block counter changed. A
+  refill can retry without a compiler miss. Visit counts and misses
+  reconcile to calls and calls minus hits in `FEX_FRAME`.
+* `start` uses the four generation classes of `ARM_CHECKED_REBUILD`.
+  `entry` indicates the compiled PC matched the requested PC. A distinct
+  emitted start during that call is a `successor`. A single miss can
+  compile several starts. Classification reads each start's own immutable
+  text after the callback. An unknown instruction can still have a known
+  generation. Missing attribution stays `unresolved`.
+* Summing blocks, elapsed compilation time and emitted bytes must reproduce
+  `FEX_COMPILE`. Each row covers all code generated at those starts,
+  potentially including a long suffix. Its elapsed time overlaps checked
+  execution time. The ranking does not predict the savings of lowering
+  one instruction.
+
+Build `cold_forms_test` and `cold_rebuild_test`, then run
+`ctest --test-dir build -R '^cpu\.cold_(forms|rebuild)$' --repeat until-fail:2`.
+The engine test covers cache hits, a refill, rewriting MOV to TEST, timing
+disabled and tracing disabled. The deterministic callback fixture covers
+one call emitting two distinct forms, a retry compile, a changed start
+after a clear and a batch without a reliable start.
+
 ## Reproduce the baseline
 
 Build `cold_rebuild_test` and run `ctest -R '^cpu.cold_rebuild$' -V` in

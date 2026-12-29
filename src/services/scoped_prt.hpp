@@ -4,6 +4,9 @@
 #include "services/scoped_vm.hpp"
 #include "cpu/prt_detach.hpp"
 #include "cpu/zero_snapshot.hpp"
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
 #include <map>
 #include <memory>
 
@@ -27,6 +30,19 @@ class ScopedPrt {
     std::vector<Removal> removed;
     uint64_t undo_bytes{};
     std::map<uint64_t, uint64_t> free; // Physical start -> exclusive end.
+
+    // One diagnostic per cause per process, including ordinary Release builds.
+    enum class Cause { undo, records, backing, amm_pages };
+    uint32_t reject(Cause cause, uint64_t requested, uint64_t available) const {
+        constexpr const char* names[]{"undo", "records", "backing", "amm_pages"};
+        static std::atomic_flag reported[std::size(names)]{};
+        const auto i = static_cast<size_t>(cause);
+        if (!reported[i].test_and_set(std::memory_order_relaxed))
+            std::fprintf(stderr, "SCOPED_PRT_FAILURE reason=%s result=%08x requested=%" PRIu64
+                         " available=%" PRIu64 " backing_bytes=%" PRIu64 " budget=%" PRIu64 "\n",
+                         names[i], exhausted, requested, available, staged.used, staged.backing_budget);
+        return exhausted;
+    }
 
     void consume(uint64_t start, uint64_t size) {
         auto it = free.upper_bound(start);
@@ -57,8 +73,7 @@ class ScopedPrt {
     // committed pages to the pool, and preserve a GPU-only zero view.
     uint32_t unmap(uint64_t address, uint64_t end) {
         // Charge the entire logical cut even if zero chunks can be elided.
-        const auto undo_limit = std::min<uint64_t>(staged.active_budget,
-            staged.active_budget == ScopedMap::large_budget ? 512ull << 20 : 256ull << 20);
+        const auto undo_limit = staged.large_profile ? 512ull << 20 : 256ull << 20;
         uint64_t covered = 0;
         auto& ranges = staged.sparse;
         for (const auto& r : ranges) {
@@ -77,7 +92,8 @@ class ScopedPrt {
                 if (m.flags != ScopedMap::prt_flag) return busy;
                 const auto bytes = hi - lo;
                 if (i < original) {
-                    if (bytes > undo_limit - undo_bytes) return exhausted;
+                    if (bytes > undo_limit - undo_bytes)
+                        return reject(Cause::undo, bytes, undo_limit - undo_bytes);
                     removed.push_back({lo, bytes, {}});
                     undo_bytes += bytes;
                 }
@@ -105,7 +121,7 @@ class ScopedPrt {
             ++last;
         }
         const auto pos = ranges.erase(first, last);
-        if (ranges.size() >= range_limit) return exhausted;
+        if (ranges.size() >= range_limit) return reject(Cause::records, 1, 0);
         ranges.insert(pos, cpu::PrtRange{address, end-address});
         return 0;
     }
@@ -132,7 +148,7 @@ public:
         if (uint32_t(packet[0]) == 25) {
             // A replacement would discard committed data. Only create fresh views.
             if (staged.overlaps_virtual(address, size)) return busy;
-            if (ranges.size() >= range_limit) return exhausted;
+            if (ranges.size() >= range_limit) return reject(Cause::records, 1, 0);
             const auto it = std::ranges::lower_bound(ranges, address, {}, &cpu::PrtRange::address);
             ranges.insert(it, cpu::PrtRange{address, size});
             return 0;
@@ -145,18 +161,19 @@ public:
         --it;
         const auto run_end = it->address + it->size;
         if (end > run_end) return busy;
-        if (size > staged.active_budget - staged.used) return exhausted;
+        if (size > staged.remaining_backing())
+            return reject(Cause::backing, size, staged.remaining_backing());
         if (address == it->address) it = ranges.erase(it);
         else {
             it->size = address - it->address;
             ++it;
         }
         if (end != run_end) {
-            if (ranges.size() >= range_limit) return exhausted;
+            if (ranges.size() >= range_limit) return reject(Cause::records, 1, 0);
             ranges.insert(it, cpu::PrtRange{end, run_end - end});
         }
         for (auto at = address; at < end;) {
-            if (free.empty()) return exhausted;
+            if (free.empty()) return reject(Cause::amm_pages, (end - at) / page, 0);
             const auto [physical, stop] = *free.begin();
             const auto bytes = std::min(stop - physical, end - at);
             staged.mappings.push_back({at, physical, bytes, prot, ScopedMap::prt_flag, type});

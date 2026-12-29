@@ -156,3 +156,52 @@ void check_mixed_retained(const MixedIndexedRun& run,
         execute(tools);
     }
 }
+
+void check_array_texture() {
+    @autoreleasepool {
+        using W=uint32_t;
+        // More than 128 MiB of mapped Standard data, with partial edges
+        // along both axes. Generate a different pattern for every tile.
+        constexpr W width=389, height=395, layers=137, base=0x20000000;
+        IndexedArrayUse use{23,4,{base>>8,50u<<20,((height-1)<<14)|((width-1)/4),
+                                  0xd0900fac,layers-1,0x700000,0,0}};
+        auto device=MTLCreateSystemDefaultDevice();
+        check(device.hasUnifiedMemory);
+        IndexedArrayInputs inputs;
+        auto read=[](uint64_t a,std::span<uint8_t> dst) {
+            check(a>=base && !(a%65536) && dst.size()==65536);
+            const W block=(a-base)/65536;
+            for (W i=0; i<16384; ++i) {
+                const W pixel=(block<<16)|i;
+                std::memcpy(dst.data()+4*i,&pixel,4);
+            }
+            return true;
+        };
+        inputs.pin(use,{},[](auto a,auto n){check(a==base && n==layers*1024*1024);},read);
+        auto texture=indexed_array_texture(device,use,[&](auto upload){inputs.stream(use,read,upload);});
+        check(texture.storageMode==MTLStorageModeShared && texture.textureType==MTLTextureType2DArray &&
+              texture.arrayLength==layers && texture.pixelFormat==MTLPixelFormatRGB10A2Unorm);
+        std::vector<W> pixels(width*height);
+        for (W layer=0;layer<layers;++layer) {
+            [texture getBytes:pixels.data() bytesPerRow:4*width bytesPerImage:4*width*height
+                    fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0 slice:layer];
+            for (W y=0;y<height;++y) for (W x=0;x<width;++x) {
+                const W block=16*layer+4*(y/128)+x/128;
+                auto spread=[](W value) {
+                    value=(value|(value<<4))&0x0f0f;
+                    value=(value|(value<<2))&0x3333;
+                    return (value|(value<<1))&0x5555;
+                };
+                const W index=(x&3)|((y&3)<<2)|(spread((y&127)>>2)<<4)|(spread((x&127)>>2)<<5);
+                check(pixels[y*width+x]==((block<<16)|index));
+            }
+        }
+        inputs.verify(read);
+        use.descriptor[2]=0;
+        use.descriptor[4]=0;
+        reject("incomplete_indexed_array",[&]{indexed_array_texture(device,use,[](auto){});});
+        reject("invalid_indexed_array_tile",[&]{
+            indexed_array_texture(device,use,[](auto upload){upload(1,0,0,1,1,{});});
+        });
+    }
+}

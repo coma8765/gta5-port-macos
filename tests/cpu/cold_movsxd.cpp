@@ -36,7 +36,7 @@ void boundary() {
         {0x4f,0x63,0x5c,0x81,0xf0}, // R11 <- [R9+R8*4-16]
         {0x48,0x63,0x15},           // RDX <- [RIP+disp32]
         {0x63,7},                   // no REX.W
-        {0x48,0x63,0xc7},           // register source
+        {0x48,0x63,0xc1},           // RAX <- sign-extended ECX
         {0x66,0x48,0x63,7},         // unsupported prefix
     };
     std::memcpy(text,image,sizeof(image));
@@ -49,6 +49,7 @@ void boundary() {
     std::memcpy(bytes,&value,4);
     std::array<uint64_t,16> seed{};
     seed.fill(0xdecafbad12345678);
+    seed[1]=0x1234567880000001;
     seed[7]=seed[9]=data;
     seed[8]=4;
     auto run=[&](unsigned off, unsigned length=0, unsigned dst=0, uint8_t cancel=0) {
@@ -63,7 +64,8 @@ void boundary() {
     run(8,3,7);
     run(16,5,11);
     run(24,7,2);
-    for (auto off:{32,40,48,4094}) run(off);
+    run(40,3);
+    for (auto off:{32,48,4094}) run(off);
     run(0,0,0,1);
     const std::array fence{GpuWriteRange{data,4}};
     m.fence_gpu_pages(fence);

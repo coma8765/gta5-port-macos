@@ -34,7 +34,7 @@ struct ScopedIndexedPlan {
 // attachment, resource ownership and successful draws before publication.
 namespace scoped_detail {
 inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capture, bool preliminary,
-                                               const IndexedLiveInventory* inventory) {
+                                               const IndexedLiveInventory* inventory, const IndexedCommandChain* chain) {
     size_t at = 0;
     auto require = [&](bool ok, size_t relative = 0) {
         if (!ok) throw gpu::Error{"unsupported_scoped_indexed_submission", at + relative};
@@ -131,7 +131,8 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             require(sync_words <= p.size());
             uint32_t label = 0;
             const auto steps = decode("unsupported_scoped_submission", [&] {
-                return decode_scoped_graphics_sync(p.first(sync_words), base + at * 4, at == buffer_acquire);
+                const auto start = chain ? chain->address(at,sync_words) : base + at * 4;
+                return decode_scoped_graphics_sync(p.first(sync_words), start, at == buffer_acquire);
             });
             for (auto step : steps) {
                 const auto relative = step.offset;
@@ -157,6 +158,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 plan.effects.push_back(step);
             }
             at += sync_words;
+            continue;
+        }
+        if (flipped && n<=p.size() && scoped_queue_user_write(p.first(n))) {
+            at+=n;
             continue;
         }
         require(!flipped && (!predicate || p[0] == 0xc004105c));
@@ -392,13 +397,16 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
 }
 
 inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, bool preliminary,
-                                      const IndexedLiveInventory* inventory = nullptr) {
+                                      const IndexedLiveInventory* inventory = nullptr,
+                                      const IndexedCommandChain* chain = nullptr) {
+    if (inventory) chain = inventory->chain();
+    if (chain && capture.commands != chain->commands()) throw gpu::Error{"invalid_indexed_segment_root",0};
     if (inventory && (preliminary || &inventory->diagnostic() != &capture))
         throw gpu::Error{"invalid_indexed_inventory",0};
     // Submission validation reports resource or sequence offsets, not packets.
     gpu::validate_submission(capture);
     try {
-        return scan_indexed_packets(capture, preliminary, inventory);
+        return scan_indexed_packets(capture, preliminary, inventory, chain);
     } catch (gpu::Error& e) {
         const auto& words = capture.commands.words;
         if (!e.stage) e.at_word("packet", words);

@@ -375,6 +375,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (map == 1 && pp <= 1 && (opcode == 0x28 || opcode == 0x29));
     const bool scalar_memory_move = map == 1 && !direct && !wide && pp >= 2 &&
         (opcode == 0x10 || opcode == 0x11);
+    // Preflight the whole eight-byte store, including SIB addressing.
+    const bool low_store = map == 1 && !direct && opcode == 0x13 && (pp == 0 || (pp == 1 && !w));
     const bool checked_move = aligned_move || scalar_memory_move || (map == 1 &&
         ((pp <= 1 && (opcode == 0x10 || opcode == 0x11)) ||
          (pp == 2 && (opcode == 0x6f || opcode == 0x7f))));
@@ -486,7 +488,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !minmax && !multiply_low && !horizontal_add && !unpack_small && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
-        !merge_memory && !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
+        !merge_memory && !low_store && !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
         !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
@@ -576,9 +578,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = unpack_high ? Kind::unpack_high : Kind::unpack_low;
     } else if (sad_bytes) {
         kind = Kind::sad_bytes;
-    } else if (map == 1 && pp == 0 && opcode == 0x13 && !direct) {
+    } else if (low_store) {
         if (lhs || wide) return {};
-        kind = Kind::store; // VMOVLPS m64, xmm
+        kind = Kind::store; // VMOVLPS/LPD m64, xmm
         length = 8;
     } else if (map == 1 && pp == 1 && w && direct && (opcode == 0x6e || opcode == 0x7e)) {
         if (lhs || wide) return {};
@@ -884,7 +886,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if ((duplicate_float && wide) || mix_pd || merge_memory || scalar_divide || (blend_variable && opcode == 0x4c) || unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if ((duplicate_float && wide) || mix_pd || merge_memory || low_store || scalar_divide || (blend_variable && opcode == 0x4c) || unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)

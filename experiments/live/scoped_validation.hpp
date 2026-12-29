@@ -1,11 +1,13 @@
 #pragma once
 #include "scoped_validation_class.hpp"
 #include "gpu/commands.hpp"
+#include "runtime/worker_evidence.hpp"
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <ostream>
 #include <sstream>
@@ -30,6 +32,46 @@ class ScopedValidation {
     std::optional<unsigned> thread;
     uint64_t rip{}, trap{};
     std::optional<uint64_t> fault;
+
+    // Only selected dispatches, never samples of guest memory or registers.
+    struct Observation {
+        uint64_t event, services, local_services, pc, trap;
+        const char* kind;
+        std::optional<uint64_t> caller, sleep_us, ticks;
+    };
+    struct Worker {
+        std::array<Observation, 32> ring{};
+        uint64_t seen{}, completed{};
+        Observation& latest() { return ring[(seen - 1) % ring.size()]; }
+    };
+    // The scheduler bounds live slots. Discard retired generations before reuse.
+    std::map<unsigned, Worker> workers;
+    Worker* selected{};
+
+    static void number(std::ostream& out, std::optional<uint64_t> value) {
+        if (value) out << *value;
+        else out << "null";
+    }
+
+    void write_worker(std::ostream& out) const {
+        const auto& w = *selected;
+        const auto first = w.seen > w.ring.size() ? w.seen - w.ring.size() : 0;
+        out << R"(,"worker_evicted":)" << first << R"(,"worker_history":[)";
+        for (auto i = first; i < w.seen; ++i) {
+            const auto& row = w.ring[i % w.ring.size()];
+            if (i != first) out << ',';
+            out << R"({"event":)" << row.event << R"(,"service_count":)" << row.services
+                << R"(,"worker_services":)" << row.local_services << R"(,"kind":")" << row.kind
+                << R"(","guest_pc":)" << row.pc << R"(,"trap_pc":)" << row.trap << R"(,"return_pc":)";
+            number(out, row.caller);
+            out << R"(,"sleep_us":)";
+            number(out, row.sleep_us);
+            out << R"(,"ticks":)";
+            number(out, row.ticks);
+            out << '}';
+        }
+        out << ']';
+    }
 
     static void quote(std::ostream& out, std::string_view value) {
         out << '"';
@@ -94,18 +136,37 @@ class ScopedValidation {
         active = false;
     }
 public:
+    WorkerEvidence lifecycle;
     // A park, guest callback or thread exit may leave without a direct
     // return. Keep the attempt, without inventing an RAX value.
     void boundary() {
         if (active) finish();
+        selected = nullptr;
         thread.reset();
         fault.reset();
     }
-    void select(unsigned id, const cpu::Exit& exit) {
+    void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services) {
         thread = id;
         rip = exit.state.rip;
         trap = exit.trap_pc;
         fault = exit.fault_address;
+        selected = &workers[id];
+        ++selected->seen;
+        selected->latest() = {event, services, selected->completed, rip, trap,
+                              exit.reason == cpu::Reason::fault ? "fault" : "dispatch", {}, {}, {}};
+    }
+    void completed() {
+        if (selected) ++selected->completed;
+    }
+    void retired() {
+        selected = nullptr;
+        workers.erase(*thread);
+    }
+    void sleep(uint32_t us, bool parked) {
+        auto& row = selected->latest();
+        row.sleep_us = us;
+        // A nonzero delay returns directly only on retry of the saved import.
+        row.kind = parked ? "sleep_park" : us ? "sleep_resume" : "sleep_immediate";
     }
     void begin(uint64_t event, const cpu::Registers& r, std::string_view nid, std::string_view module) {
         auto& c = calls[next];
@@ -122,6 +183,7 @@ public:
         active = true;
     }
     void caller(uint64_t address) {
+        selected->latest().caller = address;
         calls[next].caller = address;
         calls[next].caller_known = true;
     }
@@ -131,6 +193,13 @@ public:
         auto& c = calls[next];
         c.returned = true;
         c.result = result;
+        const std::string_view nid(c.nid, c.nid_bytes);
+        if (std::string_view(c.module, c.module_bytes) == "libkernel.prx" &&
+            (nid == "-2IRUCO--PM" || nid == "fgxnMeTNUtY")) {
+            auto& row = selected->latest();
+            row.kind = nid == "-2IRUCO--PM" ? "read_tsc" : "process_counter";
+            row.ticks = result;
+        }
         if (c.rejected) last_error = c;
         finish();
     }
@@ -142,8 +211,10 @@ public:
         quote(out, reason);
         out << R"(,"category":")" << validation_category(reason)
             << R"(","event":)" << event << R"(,"service_count":)" << services;
+        lifecycle.report(out);
         if (thread) out << R"(,"thread":)" << *thread << R"(,"guest_pc":)" << rip << R"(,"trap_pc":)" << trap;
         if (fault) out << R"(,"fault_address":)" << *fault;
+        if (selected) write_worker(out);
         if (gpu_error) {
             out << R"(,"gpu":{"offset":)" << gpu_error->offset << R"(,"address":)" << gpu_error->address
                 << R"(,"bytes":)" << gpu_error->bytes;

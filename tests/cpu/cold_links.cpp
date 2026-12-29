@@ -3,6 +3,7 @@
 #include "cpu/fex_memory.hpp"
 #include "cpu/native_threads.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -134,16 +135,55 @@ void increment() {
     check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+6 &&
           !regs[1] && b.flags==0x57,"INC lost preceding carry");
 
+    // INC RAX, SBB ECX,0. Check entry carry across a budget cut.
+    for (unsigned cf : {0,1}) {
+        for (unsigned budget : {1,2}) {
+            install({0x48,0xff,0xc0,0x83,0xd9,0});
+            regs[0]=0;
+            regs[1]=1;
+            b.flags=2|cf;
+            b.left=budget;
+            if (budget==1) {
+                check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+3 &&
+                      regs[0]==1 && regs[1]==1 && b.flags==(2|cf),"INC cut before SBB");
+                b.left=1;
+            }
+            check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+6 &&
+                  regs[0]==1 && regs[1]==1-cf && b.flags==(cf?0x46u:2u),"INC to SBB carry");
+        }
+    }
+    // INC RAX, SBB ECX,0, JMP back. The first borrow clears CF.
+    install({0x48,0xff,0xc0,0x83,0xd9,0,0xeb,0xf8});
+    regs[0]=0;
+    regs[1]=2;
+    b.flags=3;
+    b.left=6;
+    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code &&
+          regs[0]==2 && regs[1]==1 && b.flags==2,"INC loop reused stale carry");
+
+    // INC RAX sets ZF for SETE CL and leaves CF for SETB DL.
+    for (unsigned cf : {0,1}) {
+        install({0x48,0xff,0xc0,0x0f,0x94,0xc1,0x0f,0x92,0xc2});
+        regs[0]=UINT64_MAX;
+        regs[1]=regs[2]=0x1234;
+        b.left=3;
+        b.flags=2|cf;
+        check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+9 &&
+              !regs[0] && regs[1]==0x1201 && regs[2]==(0x1200|cf) &&
+              b.flags==(0x56|cf),"INC predicate inputs");
+    }
+
     const auto before=regs;
+    const auto flags=b.flags;
     for (auto bytes : {std::initializer_list<uint8_t>{0x48,0xff,0x00}, {0x66,0xff,0xc0}}) {
         install(bytes);
         check(c.run(f.memory,b,0,0,cancel) && b.pc==code && b.left==1 &&
-              regs==before && b.flags==0x57,"imprecise INC refusal");
+              regs==before && b.flags==flags,"imprecise INC refusal");
     }
     install({0x48,0xff,0xc0});
     cancel=1;
     check(!c.run(f.memory,b,0,0,cancel) && b.pc==code && b.left==1 &&
-          regs==before && b.flags==0x57,"cancelled INC");
+          regs==before && b.flags==flags,"cancelled INC");
 }
 
 void handoff(bool benchmark) {
@@ -202,14 +242,233 @@ void stack_guards() {
     check(c.run(f.memory,bank,0,0,cancel) && bank.pc==first+8 && bank.left==1 &&
           regs[4]==sp,"RET advanced on missing stack");
 }
+
+void sbb() {
+    Fixture f(0);
+    cold::Compiler c;
+    uint8_t cancel{};
+    auto install=[&](std::initializer_list<uint8_t> bytes) {
+        std::copy(bytes.begin(),bytes.end(),f.text);
+        f.memory.bump_text_epoch();
+    };
+    for (int imm : {-128,-1,0,1,127}) {
+        install({0x41,0x83,0xd8,uint8_t(imm),0xcc}); // SBB R8D,imm8
+        for (uint32_t x : {0u,1u,15u,16u,0x7fffffffu,0x80000000u,0xffffff80u,0xffffffffu})
+            for (unsigned cf : {0u,1u}) {
+                uint64_t regs[16]{};
+                regs[8]=0xffffffff00000000ull|x;
+                arm_native::Bank b{regs,nullptr,nullptr,code,2,0,0xad6u|cf,0,false};
+                const auto before=c.links().invocations;
+                check(!c.run(f.memory,b,0,0,cancel) && c.links().invocations==before+1 &&
+                      b.pc==code+4 && b.left==1,"SBB native retirement");
+                const int64_t diff=int64_t(x)-uint32_t(imm)-cf;
+                const int64_t signed_diff=int64_t(int32_t(x))-imm-cf;
+                const auto v=uint32_t(diff);
+                const unsigned flags=0x202 | (diff<0) | ((std::popcount(uint8_t(v))%2==0)<<2) |
+                    (((x&15)<(uint32_t(imm)&15)+cf)<<4) | ((!v)<<6) | ((v>>31)<<7) |
+                    ((signed_diff<INT32_MIN || signed_diff>INT32_MAX)<<11);
+                check(regs[8]==v && b.flags==flags,"SBB result or flags");
+            }
+    }
+    // Verify in-leaf carry forwarding and owner boundaries independently.
+    auto pair=[&](std::initializer_list<uint8_t> bytes, uint32_t x, unsigned cf, unsigned borrow, unsigned calls=1) {
+        install(bytes);
+        uint64_t regs[16]{x,1};
+        arm_native::Bank b{regs,nullptr,nullptr,code,3,0,2u|cf,0,false};
+        const auto before=c.links().invocations;
+        check(!c.run(f.memory,b,0,0,cancel) && c.links().invocations==before+calls &&
+              b.pc==code+bytes.size()-1 && b.left==1 && regs[1]==1-borrow &&
+              b.flags==(borrow?0x46u:2u),"SBB block carry");
+    };
+    pair({0x83,0xc0,1,0x83,0xd9,0,0xcc},UINT32_MAX,0,1);
+    pair({0x83,0xf8,1,0x83,0xd9,0,0xcc},0,0,1);
+    pair({0x83,0xe8,1,0x83,0xd9,0,0xcc},1,1,0);
+    pair({0x31,0xc0,0x83,0xd9,0,0xcc},0,1,0);
+    pair({0xff,0xc8,0x83,0xd9,0,0xcc},1,1,1);
+    pair({0x83,0xd8,1,0x83,0xd9,0,0xcc},0,0,1);
+
+    pair({0xf7,0xd8,0x83,0xd9,0,0xcc},1,0,1); // NEG EAX
+    pair({0xd1,0xe8,0x83,0xd9,0,0xcc},1,0,1,2); // SHR EAX,1
+    pair({0x48,0x6b,0xc0,0,0x83,0xd9,0,0xcc},1,1,0,2); // IMUL RAX,RAX,0
+    pair({0x0f,0x94,0xc0,0x83,0xd9,0,0xcc},0,1,1,2); // SETZ AL, CF differs from ZF
+    pair({0x8b,0x00,0x83,0xd9,0,0xcc},stack,1,1,2); // X1 holds a load address
+
+    uint64_t regs[16]{};
+    arm_native::Bank b{regs,nullptr,nullptr,code,1,0,2,0,false};
+    install({0x83,0xd8,1,0x83,0xd8,0,0xcc});
+    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+3 &&
+          regs[0]==UINT32_MAX && b.flags==0x97,"SBB budget cut");
+    // First iteration borrows, second must consume that borrow.
+    install({0x83,0xd8,1,0xeb,0xfb});
+    regs[0]=0;
+    b.pc=code;
+    b.left=4;
+    b.flags=2;
+    check(!c.run(f.memory,b,0,0,cancel) && b.pc==code && !b.left &&
+          regs[0]==0xfffffffdu && b.flags==0x82,"SBB loop carry");
+    install({0x83,0x18,1,0x48,0x83,0xd8,1,0x66,0x83,0xd8,1,0x81,0xd8,1,0,0,0});
+    f.text[4094]=0x83;
+    f.text[4095]=0xd8;
+    for (unsigned offset : {0,3,7,11,4094}) {
+        b.pc=code+offset;
+        b.left=1;
+        check(c.run(f.memory,b,0,0,cancel) && b.pc==code+offset && b.left==1 &&
+              regs[0]==0xfffffffdu && b.flags==0x82,"SBB refusal");
+    }
+}
+
+void fixed_boundaries() {
+    Fixture f(0);
+    // CMP ECX,0 / JE service / LAHF / INT3. Both fixed successor slots
+    // end a native run, without retiring the boundary instruction.
+    constexpr uint8_t body[]{0x83,0xf9,0,0x74,1,0x9f,0xcc};
+    std::memcpy(f.text,body,sizeof(body));
+    std::memset(f.text+64,0xcc,2048);
+    f.text[16]=0xff; f.text[17]=0xe2; // JMP RDX
+    f.text[4094]=0xeb; f.text[4095]=0; // JMP to missing executable page
+    cold::Compiler c(true,false);
+    const auto& row=c.links();
+    auto run=[&](unsigned n, bool bridge, unsigned offset, unsigned left,
+                 unsigned budget=4, uint64_t stop=0, uint64_t service=0) {
+        uint64_t regs[16]{0x1234,n};
+        uint8_t cancel{};
+        arm_native::Bank bank{regs,nullptr,nullptr,code,budget,0,2,0,false};
+        check(c.run(f.memory,bank,stop,service,cancel)==bridge && bank.pc==code+offset &&
+              bank.left==left && bank.flags==(n?2:0x46) && regs[0]==0x1234 && regs[1]==n,
+              "fixed successor changed budget, flags or resume");
+    };
+    run(0,false,6,2);
+    run(1,true,5,2);
+    run(1,false,5,0,2);
+    run(1,false,5,2,4,code+5);
+    run(0,false,6,2,4,0,code+6);
+    check(row.direct_misses==2 && !row.direct_negative_hits && !row.direct_service_hits,
+          "crossed a stop or finite budget");
+    uint8_t cancel{};
+    uint64_t regs[16]{0,0,code+5};
+    arm_native::Bank bank{regs,nullptr,nullptr,0,1,0,2,0,false};
+    for (unsigned i=0;i<2048;++i) { // Force index growth after linking.
+        bank.pc=first+i;
+        check(!c.run(f.memory,bank,0,0,cancel) && bank.left==1,"unexpected service charge");
+    }
+    run(0,false,6,2);
+    run(1,true,5,2);
+    check(row.direct_negative_hits==1 && row.direct_service_hits==1 && !row.direct_hits &&
+          row.direct_misses==2,"boundary link lost or charged as native");
+    for (unsigned i=0;i<2;++i) {
+        bank.pc=code+16;
+        bank.left=2;
+        check(c.run(f.memory,bank,0,0,cancel) && bank.pc==code+5 && bank.left==1,
+              "indirect checked target");
+        bank.pc=code+4094;
+        bank.left=2;
+        check(!c.run(f.memory,bank,0,0,cancel) && bank.pc==code+4096 && bank.left==1,
+              "missing fetch was treated as checked");
+    }
+    check(row.indirect_misses==2 && !row.indirect_hits && row.direct_misses==4 &&
+          row.direct_negative_hits==1,"installed missing or indirect boundary");
+    f.text[5]=0x90; // The same successor now contains native NOP.
+    f.memory.bump_text_epoch();
+    run(1,false,6,1);
+    run(1,false,6,1);
+    check(row.direct_hits==1 && row.direct_service_hits==2,"stale negative after rewrite");
+    f.text[5]=0xcc;
+    f.text[6]=0x9f;
+    f.memory.bump_text_epoch();
+    run(0,true,6,2);
+    run(1,false,5,2);
+    run(0,true,6,2);
+    run(1,false,5,2);
+    check(row.direct_negative_hits==2 && row.direct_service_hits==3,"stale service after rewrite");
+}
+
+// Time the owner through handoff. No checked execution or service body
+// is included. The NOP control executes one extra native instruction.
+void boundary_cost(const char* kind, uint8_t op) {
+    Fixture f(0);
+    f.text[0]=0xeb; f.text[1]=0;
+    f.text[2]=op; f.text[3]=0xcc;
+    cold::Compiler c(true,false);
+    uint8_t cancel{};
+    uint64_t regs[16]{};
+    arm_native::Bank bank{regs,nullptr,nullptr,0,0,0,2,0,false};
+    auto batch=[&] {
+        auto start=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        for (unsigned i=0;i<rounds;++i) {
+            bank.pc=code;
+            bank.left=2;
+            check(c.run(f.memory,bank,0,0,cancel)==(op==0x9f) &&
+                  bank.pc==code+2+(op==0x90) && bank.left==(op!=0x90),"boundary result");
+        }
+        return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
+    };
+    batch();
+    Samples times{};
+    for (auto& t:times) t=batch();
+    report(kind,true,times);
+    c.report(1);
+}
+
+void empty_branches() {
+    FexMemory memory;
+    auto* text=memory.map(code,4096,5);
+    constexpr uint8_t image[]{
+        0x74,6,                 // JE +8
+        0x0f,0x85,2,0,0,0,     // JNE +10
+        0xeb,0,                 // JMP +10
+        0xeb,0xfe,              // Self-loop has budget and cancellation code.
+        0x83,0xc0,1,0x75,1      // ADD EAX,1 / JNE +18 has real work.
+    };
+    std::memcpy(text,image,sizeof(image));
+    for (bool linking:{false,true}) {
+        cold::Compiler compiler(linking,false);
+        check(compiler.active(),"no native branch compiler");
+        uint64_t regs[16]{};
+        uint8_t cancel{};
+        arm_native::Bank bank{regs,nullptr,nullptr,code,2,0,0x42,0,false};
+        auto run=[&](uint64_t next,uint64_t left,uint64_t stop=0,uint64_t service=0) {
+            check(!compiler.run(memory,bank,stop,service,cancel) &&
+                  bank.pc==code+next && bank.left==left,"direct branch exit");
+        };
+        run(8,1,code+8);
+        run(8,1,0,code+8);
+        cancel=1;
+        run(8,1);
+        cancel=0;
+        run(10,0);
+        bank.pc=code;
+        bank.left=2;
+        bank.flags=2;
+        run(10,0);
+        const auto& links=compiler.links();
+        check(links.branch_elided==(linking?4:0) && links.invocations==(linking?0:4) &&
+              bank.flags==2,"incorrect branch call accounting");
+        bank.left=17;
+        run(10,0);
+        bank.pc=code+12;
+        bank.left=2;
+        run(18,0);
+        check(regs[0]==1 && links.branch_elided==(linking?4:0) &&
+              links.invocations==(linking?2:22),"elided a working leaf");
+    }
+}
 }
 
 int main(int argc,char** argv) try {
+    if (argc==2 && std::string_view(argv[1])=="--boundaries") {
+        boundary_cost("negative",0x9f);
+        boundary_cost("service",0xcc);
+        boundary_cost("native",0x90);
+        return 0;
+    }
     const bool bench=argc==2 && std::string_view(argv[1])=="--benchmark";
     for (unsigned sites : {0,1,2,32}) branches(sites,bench);
     handoff(bench);
     increment();
     stack_guards();
+    fixed_boundaries();
+    empty_branches();
+    sbb();
 } catch (const std::exception& e) {
     std::fprintf(stderr,"cold_links %s\n",e.what());
     return 1;

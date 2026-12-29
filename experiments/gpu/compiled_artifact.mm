@@ -3092,10 +3092,11 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
     }
 }
 
-void validate_indexed_outputs(const IndexedBatchItem& draw) {
-    // Only full RGBA MRT0 reaches memory. Require a dense declaration
+void validate_indexed_outputs(const IndexedBatchItem& draw, IndexedAttachmentFormat format) {
+    // All physical MRT0 channels must reach memory. Require a dense declaration
     // and matching float4 ABI even for the discarded MRTs.
-    if (draw.target_mask != 15 || (draw.export_formats & 15) != 4 ||
+    const bool rg = format == IndexedAttachmentFormat::rg16_float_linear && draw.target_mask == 3;
+    if ((!rg && draw.target_mask != 15) || (draw.export_formats & 15) != 4 ||
         ![draw.fragment.name isEqual:draw.fragment_abi[@"entry_point"]])
         fail("unsupported_indexed_outputs");
     Word seen = 0;
@@ -3128,17 +3129,18 @@ MTLPixelFormat validate_indexed_plane(const IndexedAttachment& a, size_t size) {
             fail("invalid_indexed_plane");
         return MTLPixelFormatBGRA8Unorm;
     }
-    if (a.format != IndexedAttachmentFormat::bgra8_linear || !a.color.address ||
+    const bool rg = a.format == IndexedAttachmentFormat::rg16_float_linear;
+    if ((!rg && a.format != IndexedAttachmentFormat::bgra8_linear) || !a.color.address ||
         a.color.address%256 || a.row_bytes%256 || a.keys.address || a.keys.bytes ||
         size != size_t(a.row_bytes)*a.height)
         fail("invalid_indexed_plane");
     check_resource_range(a.color.address,size);
-    return MTLPixelFormatBGRA8Unorm;
+    return rg ? MTLPixelFormatRG16Float : MTLPixelFormatBGRA8Unorm;
 }
 
 void encode_indexed_draw(metal::OrderedPasses& passes, id<MTLTexture> output,
                          const IndexedAttachment& target, const IndexedBatchItem& d) {
-    validate_indexed_outputs(d);
+    validate_indexed_outputs(d,target.format);
     const auto blend = decode_blend_equations(d.blend_control,0);
     const auto& r = d.raster;
     if (r.topology != PrimitiveTopology::triangle_list || r.first_vertex || !r.vertex_count ||
@@ -3187,7 +3189,8 @@ std::vector<uint8_t> replay_indexed_layers(id<MTLCommandQueue> queue, const Inde
         const auto w = target.width, h = target.height;
         std::optional<TiledSurface> tiles;
         std::vector<uint8_t> linear;
-        if (target.format != IndexedAttachmentFormat::bgra8_linear) {
+        if (target.format == IndexedAttachmentFormat::bgra8_tiled ||
+            target.format == IndexedAttachmentFormat::rgb10a2_dcc) {
             tiles = rgba_tiles(target.color.address,w,h);
             linear.resize(size_t(target.row_bytes)*h);
             realtime_detail::unpack_attachment(*tiles,initial,linear);

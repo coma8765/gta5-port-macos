@@ -56,7 +56,7 @@ struct ScopedFusionStorage {
                 return pending = at;
         }
         const auto length = std::max(slab, (bytes + page - 1) & ~(page - 1));
-        if (maps.used > maps.active_budget || length > maps.active_budget - maps.used) return 0;
+        if (length > maps.remaining_backing()) return 0;
         maps.mappings.reserve(maps.mappings.size() + 1);
         auto staged = vm;
         Slot slot;
