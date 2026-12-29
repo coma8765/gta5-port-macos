@@ -82,8 +82,9 @@ def fingerprint(build, recipe_args):
     return h.hexdigest()
 
 
-def generate(rx, base, entry, header, stats):
+def generate(rx, base, entry, header, stats, callbacks):
     import arm_native
+    from arm_pointers import pointers
     original = sys.argv
     try:
         sys.argv = ['arm_native.py', '--static', str(rx), '--base', str(base),
@@ -91,7 +92,9 @@ def generate(rx, base, entry, header, stats):
         if stats:
             sys.argv.append('--dispatch-stats')
         with contextlib.redirect_stdout(sys.stderr):
-            arm_native.main()
+            slots = {int(slot): reg for slot, reg in
+                     (line.split() for line in callbacks.read_text().splitlines())}
+            arm_native.main(providers=(pointers(slots),))
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
     finally:
@@ -121,7 +124,8 @@ def compile_worker(build, args, rx, base, entry, stage, result):
     compile_args, link, macro = args
     header, obj, worker = stage / 'program.hpp', stage / 'owner.o', stage / 'ps5_live'
     start = time.monotonic_ns()
-    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args)
+    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
+             stage / 'callbacks')
     result['emit_ms'] = elapsed(start)
     start = time.monotonic_ns()
     compile_args = compile_args.copy()
@@ -153,11 +157,13 @@ def prepare(build, source, result):
         stage = Path(temp)
         rx = stage / 'image'
         start = time.monotonic_ns()
-        coords = run([build / 'ps5_native_text', source, rx], build, 'static_image_failed')
+        callbacks = stage / 'callbacks'
+        coords = run([build / 'ps5_native_text', source, rx, '--callbacks', callbacks],
+                     build, 'static_image_failed')
         base, entry = map(int, coords.split())
         result['extract_ms'] = elapsed(start)
         identity = fingerprint(build, args)
-        key = hashlib.sha256(json.dumps([identity, base, entry, digest(rx)]).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps([identity, base, entry, digest(rx), digest(callbacks)]).encode()).hexdigest()
         slot = directory / key
         with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

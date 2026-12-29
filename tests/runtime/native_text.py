@@ -35,6 +35,35 @@ def elf(kind=3, rx=RX, entry=None, flags=5, second=None, relocations=((DATA + 19
     return bytes(file)
 
 
+def callback_image(module="libc", library="libc", names=("AEJdIVZTEmo",), *,
+                   abi=0x209, version=0x101, info=0x12, addend=0, relocation=7):
+    """Native imports with independent library and module IDs and reversed PLT order."""
+    file = bytearray(elf(kind=0xfe10)[:768]) + bytearray(1024)
+    struct.pack_into("<H", file, 7, abi)
+    struct.pack_into("<Q", file, 64 + 56 + 32, 1024)
+    struct.pack_into("<QQ", file, 64 + 112 + 32, 192, 192)
+    strings = bytearray(b"\0")
+
+    def name(value):
+        start = len(strings)
+        strings.extend(value.encode() + b"\0")
+        return start
+
+    tags = [(1, name(module + ".prx")), (0x61000045, 2 << 48 | version << 32 | name(module)),
+            (0x61000049, 3 << 48 | 1 << 32 | name(library))]
+    for i, nid in enumerate(names, 1):
+        struct.pack_into("<IB", file, 768 + 512 + i * 24, name(nid + "#D#C"), info)
+        struct.pack_into("<QQq", file, 768 + 768 + i * 24, DATA + 1024 - i * 8,
+                         i << 32 | relocation, addend)
+    file[1024:1024 + len(strings)] = strings
+    struct.pack_into("<II", file, 768 + 704, 1, len(names) + 1)
+    tags += [(5, DATA + 256), (10, len(strings)), (4, DATA + 704), (6, DATA + 512),
+             (11, 24), (23, DATA + 792), (2, 24 * len(names)), (20, 7), (0, 0)]
+    for i, tag in enumerate(tags):
+        struct.pack_into("<QQ", file, 768 + i * 16, *tag)
+    return file
+
+
 def self_image():
     # The SELF records, not the embedded ELF's logical offsets, locate text.
     raw = elf(kind=0xfe10)
@@ -61,8 +90,11 @@ def run(tool, root):
     env = {**os.environ, "PS5_ARM_PRIVATE_TRACE": str(trace), "PS5_EXPERIMENT_ARM_COLD": "0"}
     env.pop(PIN, None)
 
-    def invoke(source=folder, pin=None, reason=None, base=RX + 0x800000):
-        result = subprocess.run([tool, source, output], env=env if pin is None else {**env, PIN: pin},
+    facts = root / "callback slots"
+
+    def invoke(source=folder, pin=None, reason=None, base=RX + 0x800000, callbacks=None):
+        extra = [] if callbacks is None else ["--callbacks", facts]
+        result = subprocess.run([tool, source, output, *extra], env=env if pin is None else {**env, PIN: pin},
                                 text=True, capture_output=True, timeout=5)
         if reason:
             assert result.returncode == 1 and not result.stdout and reason in result.stderr, result
@@ -71,6 +103,26 @@ def run(tool, root):
         assert result.returncode == 0 and result.stdout == f"{base} {base + 1}\n", result
         assert output.read_bytes() == CODE and not (output.stat().st_mode & 0o077)
         output.unlink()
+        if callbacks is not None:
+            assert not (facts.stat().st_mode & 0o077)
+            assert facts.read_text() == callbacks
+            facts.unlink()
+
+    slot = 0x800000 + DATA + 1016
+    entry.write_bytes(callback_image(names=("AEJdIVZTEmo", "8G2LB+A3rzg", "tsvEmnenz48")))
+    invoke(callbacks=f"{slot - 16} rdi\n{slot - 8} rdi\n{slot} rcx\n")
+    for library, nid in (("libkernel", "6UgtwV+0zb4"), ("libScePosix", "Jmi+9w9u0E4")):
+        entry.write_bytes(callback_image("libkernel", library, (nid,)))
+        invoke(callbacks=f"{slot} rdx\n")
+    for options in (dict(abi=1), dict(version=1), dict(info=0x11), dict(addend=1),
+                    dict(relocation=6), dict(module="other"), dict(library="other"),
+                    dict(names=("6UgtwV+0zb4",))):
+        entry.write_bytes(callback_image(**options))
+        invoke(callbacks="")
+    facts.write_bytes(b"keep")
+    invoke(callbacks="", reason="output_create_failed")
+    assert facts.read_bytes() == b"keep" and not output.exists()
+    facts.unlink()
 
     entry.write_bytes(elf(kind=2))
     invoke(base=RX)
