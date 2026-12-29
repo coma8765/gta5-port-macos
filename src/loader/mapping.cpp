@@ -60,9 +60,13 @@ void validate(const Mapping& image, const Plan& plan) {
 std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader& read) {
     std::vector<Candidate> found;
     std::optional<Mapping> selected;
-    for (std::string prefix : {"", "sce_module/", "fakelib/"}) {
+    constexpr auto modules = "Media/Modules/";
+    const bool prx = dep.ends_with(".prx");
+    for (std::string prefix : {"", "sce_module/", "fakelib/", modules}) {
+        // Application modules are requested by their exact PRX names.
+        if (prefix == modules && !prx) continue;
         for (bool alias : {false, true}) {
-            if (alias && !dep.ends_with(".prx")) continue;
+            if (alias && (!prx || prefix == modules)) continue;
             auto path = prefix + (alias ? dep.substr(0, dep.size()-4) + ".sprx" : dep);
             Candidate c{dep, path, {}, {}, 0, {}};
             try {
