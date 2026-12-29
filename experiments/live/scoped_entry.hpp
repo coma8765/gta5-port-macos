@@ -132,13 +132,14 @@ inline bool returning(uint64_t pc) {
            std::ranges::none_of(scoped_calls, [pc](auto c) { return c.pc == pc && c.terminal; });
 }
 
-inline std::set<uint64_t> verified_traps(const loader::Plan& plan, const services::NativeObjects& objects) {
+inline std::set<uint64_t> verified_traps(const loader::Plan& plan, const services::NativeObjects& objects,
+                                         loader::PluginResidents resident = {}) {
     using namespace loader;
     const auto catalog = provider_catalog(session_providers(&objects));
     std::set<uint64_t> result, writes;
     std::map<uint64_t, const NativeExport*> addresses;
     std::span<const Binding> remaining = plan.bindings;
-    const bool multi = plan.modules.size() > 1;
+    const bool multi = resident || plan.modules.size() > 1;
     for (const auto& image : plan.modules) {
         // Each ELF has its own local IDs. Require the same qualified catalog
         // export across images before allowing them to share a trap.
@@ -148,7 +149,7 @@ inline std::set<uint64_t> verified_traps(const loader::Plan& plan, const service
             for (const auto& ref : tags.symbols)
                 check(tags.modules.contains(ref.module) && tags.libraries.contains(ref.library) &&
                       ref.symbol_index < image.module.symbols.size(), "invalid_native_tags");
-            check(qualify_scoped(plan, image, tags, catalog, offers, addresses).empty(),
+            check(qualify_scoped(plan, image, tags, catalog, offers, addresses, resident).empty(),
                   "invalid_scoped_provider");
         }
         const auto n = image.module.relocations.size();

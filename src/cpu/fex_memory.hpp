@@ -259,6 +259,7 @@ public:
 private:
     const Region* shareable_region(uint64_t address, uint64_t size, bool write) const;
     uint8_t* map_region(uint64_t address, uint64_t size, unsigned flags);
+    void unmap(uint64_t address, uint64_t size, const std::function<void()>& detach, bool module);
 public:
     // Paused owner only. Retention protects the reservation, not permission
     // or contents. Reacquire after mapping changes. No live GPU submission.
@@ -280,7 +281,12 @@ public:
     void discard_unpublished(uint64_t address, uint64_t size);
     // Paused owner only. Stage fragments before calling the backing consumer.
     // The consumer must remove its own references before returning.
-    void unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach);
+    void unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach) {
+        unmap(address, size, detach, false);
+    }
+    void unmap_module_segment(uint64_t address, uint64_t size, const std::function<void()>& detach) {
+        unmap(address, size, detach, true);
+    }
     // Internal protection tag, never an ELF map permission. No R/W/X
     // bits, but unlike a guard page this data remains mutable by its owner.
     static constexpr unsigned gpu_only = 8;

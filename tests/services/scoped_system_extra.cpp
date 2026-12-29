@@ -36,6 +36,10 @@ int main() {
     const auto [remove, submit, write, wait, alloc, symbol, start, map2, stop] = system_extra_nids;
     int reads = 0, maps = 0;
     auto dispatch = [&](auto id, R r) {
+        if (sys.module_call(id))
+            return sys.module_request(id, m, r, [&](std::string_view) {
+                return id == start ? 0x80020002u : absent;
+            }).value();
         return sys.dispatch(id, m, r, [&](uint32_t fd, uint64_t addr, uint64_t n, uint64_t offset) {
             check(fd == 9 && addr == 1024 && n == 64 && offset == 77);
             ++reads;
@@ -87,6 +91,26 @@ int main() {
     check(dispatch(start,r)==fault && load(76)==0);
     r.r9=UINT64_MAX;
     check(dispatch(start,r)==fault);
+    // The loader must only see a bounded, complete guest name. Lookups
+    // never clear the output when validation or the selected lookup fails.
+    set(80, UINT64_MAX);
+    unsigned requests = 0;
+    auto lookup = [&](R args) {
+        return sys.module_request(symbol, m, args, [&](std::string_view name) {
+            check(name == "optionalHook");
+            ++requests;
+            return absent;
+        });
+    };
+    std::memcpy(m.data.data() + 2400, "optionalHook", 13);
+    check(lookup({.rdi=1, .rsi=2400, .rdx=80}) == absent && requests == 1 && load(80) == UINT64_MAX);
+    check(lookup({.rdi=1, .rsi=2400, .rdx=8188}) == fault);
+    std::memset(m.data.data() + 2400, 'x', 1024);
+    check(lookup({.rdi=1, .rsi=2400, .rdx=80}) == fault);
+    check(lookup({.rdi=1, .rsi=UINT64_MAX, .rdx=80}) == fault && requests == 1);
+    check(dispatch(start, {.rdi=2400, .rcx=1}) == invalid);
+    check(dispatch(stop, {.rdi=1, .r8=1}) == invalid);
+    check(dispatch(start, {.rdi=2400, .rsi=4}) == fault);
     r={};
     r.rdi=200; r.rsi=2; r.rdx=1; r.rcx=100;
     set(200,std::array<uint64_t,5>{77,64,1024,400,9});

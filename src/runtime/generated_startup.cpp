@@ -121,7 +121,7 @@ uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv, uint6
 }
 
 std::vector<Constructor> startup_constructors(cpu::Engine& engine, const loader::Plan& plan,
-                                              std::span<const loader::ModuleStartup> steps) {
+                                              std::span<const loader::ModuleStartup> steps, bool finalize) {
     std::map<std::string_view, const loader::Mapping*> images;
     std::map<uint64_t, const loader::Binding*> writes;
     for (const auto& image : plan.modules) images.emplace(image.name, &image);
@@ -156,10 +156,13 @@ std::vector<Constructor> startup_constructors(cpu::Engine& engine, const loader:
         require(step.owner == loader::InitializerOwner::loader, "unexpected_initializer_owner");
         const auto& image = plan.modules.at(step.index);
         const auto& m = image.module;
-        if (m.init) append(image, image.bias + *m.init);
-        if (!m.init_array) continue;
-        for (uint64_t offset = 0; offset < m.init_array_size; offset += 8) {
-            const auto slot = image.bias + *m.init_array + offset;
+        const auto direct = finalize ? m.fini : m.init;
+        const auto array = finalize ? m.fini_array : m.init_array;
+        const auto size = finalize ? m.fini_array_size : m.init_array_size;
+        if (direct) append(image, image.bias + *direct);
+        if (!array) continue;
+        for (uint64_t offset = 0; offset < size; offset += 8) {
+            const auto slot = image.bias + *array + offset;
             Word bytes{};
             require(engine.memory().read(slot, bytes) == cpu::CopyResult::ok,
                     "initializer_read_denied");
@@ -191,11 +194,13 @@ std::vector<Constructor> startup_constructors(cpu::Engine& engine, const loader:
                     b.selected->source == loader::ProviderSource::guest &&
                     b.selected->identity.kind == loader::SymbolKind::function &&
                     b.selected->address == address, "invalid_initializer");
+            require(images.contains(b.provider), "invalid_initializer");
             const auto& owner = *images.at(b.provider);
             require(owner.callable(b.symbol) == address, "invalid_initializer");
             append(owner, address);
         }
     }
+    if (finalize) std::ranges::reverse(calls);
     return calls;
 }
 

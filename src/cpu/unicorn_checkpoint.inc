@@ -18,7 +18,7 @@ void CheckedEngine::validate_native_layout() const {
     for (const auto& [end, m] : checked.mappings) {
         // Partial tails are checked-only, backed by one padded UC page.
         const auto rights = m.gpu == CheckedMemory::gpu_only ? FexMemory::gpu_only : m.flags;
-        if (end != tail_end && !shared_memory->checkpoint_region(m.start, end, rights))
+        if (!is_tail(m.start, end) && !shared_memory->checkpoint_region(m.start, end, rights))
             throw std::runtime_error("checkpoint_native_allocation");
         if (m.device) continue;
         const auto prot = (m.flags & 4) >> 2 | (m.flags & 2) | (m.flags & 1) << 2;
@@ -64,6 +64,9 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
 #endif
     if (!native_owner && (worker || blocks)) throw std::runtime_error("unsupported_checkpoint_engine_state");
     auto backend = version;
+    // Keep the original single-tail field. All partial ranges are also
+    // serialized below and must match the fresh loader's exact boundaries.
+    const uint64_t tail_end = tails.empty() ? 0 : tails.begin()->second.end;
     auto tail = tail_end;
     auto executed = began_execution();
     ar(backend, tail, executed);
@@ -103,7 +106,7 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
                 throw std::runtime_error("checkpoint_native_backing");
         }
         if (m.start < previous || end <= m.start ||
-            m.start % 4096 || (end % 4096 && end != tail) || m.flags > 7 ||
+            m.start % 4096 || (end % 4096 && !is_tail(m.start, end)) || m.flags > 7 ||
             m.gpu > CheckedMemory::gpu_only || (m.gpu == CheckedMemory::gpu_read_only && m.flags != 6) ||
             (m.gpu == CheckedMemory::gpu_only && m.flags != 0))
             throw std::runtime_error("checkpoint_mapping_range");

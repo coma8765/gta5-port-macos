@@ -259,7 +259,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     set_source_files_properties(tests/runtime/scoped_indexed_functions.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_target_properties(scoped_indexed_plan_test PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 
-    add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp
+    add_library(live_session STATIC experiments/live/start.cpp experiments/live/scoped_live.cpp experiments/live/scoped_plugins.cpp
         experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm)
     set_source_files_properties(experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")

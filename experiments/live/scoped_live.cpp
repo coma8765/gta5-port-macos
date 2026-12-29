@@ -42,6 +42,7 @@
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "scoped_initializers.hpp"
+#include "scoped_plugins.hpp"
 #include "session_heap.hpp"
 #include "services/allocation_trace.hpp"
 #include "services/scoped_batch.hpp"
@@ -294,7 +295,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     IndexedLiveQueue indexed_queue(indexed_tools,bool(options.load),file_stop.get_token(),
                                    live_mixed_renderer(indexed_tools));
     services::GuestFiles files(tree, file_stop.get_token());
-    ServiceRegistry registry{random, counter, system, intent, heap, startup.targets, &files};
+    ServiceRegistry base_registry{random, counter, system, intent, heap, startup.targets, &files};
     // Scaled RDTSC and kernel counter imports share one session origin.
     // The engine outlives this stack frame, including on a diagnostic stop.
     struct TscBinding {
@@ -370,6 +371,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(ScopedInitializers::stub > ScopedFinalize::stop(finalize_stub) + 1);
     ScopedInitializers initializers(startup);
     if (initializers.pending()) allowed.push_back({ScopedInitializers::stop, ScopedInitializers::stop + 1});
+    static_assert(ScopedPlugins::stub >= ScopedInitializers::stub + 64);
+    ScopedPlugins plugins(engine, tree, plan, startup, objects, base_registry, allowed);
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -627,6 +630,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (finalize.active()) throw std::runtime_error("checkpoint_pending_finalize");
+        // The archive cannot recreate dynamically selected images or the
+        // next unused handle. Never restore a session with stale identities.
+        if (plugins.used()) throw std::runtime_error("checkpoint_dynamic_modules");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
@@ -741,6 +747,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
         auto& context = schedule.select(event);
         auto& bridge = context.bridge;
+        if (pc == ScopedPlugins::finished) {
+            auto result = plugins.resume(thread, regs);
+            if (!result) continue;
+            progress.nid = result->loading ? services::load_start_nid : services::stop_unload_nid;
+            if (validation) validation->callback_result(result->event, result->value);
+            session.waits.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            complete_service();
+            continue;
+        }
         if (pc == ScopedInitializers::stop) {
             check(thread == main_thread && !bridge.active(), "invalid_dependency_return");
             initializers.advance(engine, main_thread, regs);
@@ -830,6 +846,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
+            check(!plugins.pending(thread), "unfinished_plugin_callback");
             check(!notifications.active(thread), "unfinished_np_callback");
             check(!json_init.active(thread), "unfinished_json_allocator");
             check(!sorts.active(thread), "unfinished_qsort");
@@ -877,16 +894,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             }
             continue;
         }
-        const auto& target = *startup.targets.at(pc);
+        std::array<uint8_t, 8> bytes{};
+        check(regs.rsp >= context.worker.bottom && regs.rsp <= context.worker.top - 8 &&
+              engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
+        progress.caller = std::bit_cast<uint64_t>(bytes);
+        auto* plugin = plugins.caller(thread, regs, progress.caller);
+        const auto& targets = plugin ? plugin->targets : startup.targets;
+        auto& registry = plugin ? *plugin->registry : base_registry;
+        const auto found = targets.find(pc);
+        check(found != targets.end(), "invalid_scoped_call");
+        const auto& target = *found->second;
         progress.nid = target.symbol.substr(0, 11);
         const auto module = target.required.module ? std::string_view(*target.required.module) : std::string_view{};
         if (validation) validation->lifecycle.service(thread, progress.calls);
         if (validation) validation->begin(progress.events, regs, progress.nid, module);
         ServiceTimer timer(progress.nid, module, progress.calls, progress.indexed_flips + progress.chain_flips);
-        std::array<uint8_t, 8> bytes{};
-        check(regs.rsp >= context.worker.bottom && regs.rsp <= context.worker.top - 8 &&
-              engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
-        progress.caller = std::bit_cast<uint64_t>(bytes);
         if (validation) validation->caller(progress.caller);
         session.waits.validate(progress.caller);
         ++recent[progress.caller];
@@ -910,7 +932,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
               notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
               sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
               growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
-              (bridge.accepts_nested_call(regs) && caller != plan.modules.end()), "invalid_scoped_return");
+              (bridge.accepts_nested_call(regs) && (plugin || caller != plan.modules.end())), "invalid_scoped_return");
         const auto& b = [&]() -> const loader::Binding& {
             if (!aliases.empty() && caller != plan.modules.end() && caller->name != target.module)
                 if (const auto it = aliases.find(pc); it != aliases.end())
@@ -928,7 +950,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                    std::bit_cast<uint64_t>(bytes) == pc;
         };
         // A PLT reference and an eager function pointer may share one trap.
-        check(live_slot(b) || std::ranges::any_of(plan.bindings, live_slot), "invalid_scoped_call");
+        check(live_slot(b) || std::ranges::any_of(plugin ? plugin->plan.bindings : plan.bindings, live_slot),
+              "invalid_scoped_call");
         const auto& nid = progress.nid;
         const bool environment = startup.init_env && pc == startup.init_env->trap_pc;
         if (environment) {
@@ -1271,6 +1294,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = services::scoped_fiber(nid, memory, regs);
                     break;
                 case ExtendedService::kernel:
+                    if (system_extra.module_call(nid)) {
+                        const auto result = plugins.request(nid, thread, regs, progress.caller,
+                            context.worker.bottom, context.worker.top, progress.events);
+                        if (!result) continue;
+                        value = *result;
+                        break;
+                    }
                     value = system_extra.dispatch(nid, memory, regs,
                         [&](uint32_t fd, uint64_t address, uint64_t size, uint64_t offset) {
                             return files.dispatch(services::fallback_file_nids[2], memory,

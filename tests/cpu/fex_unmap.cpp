@@ -430,6 +430,55 @@ void device_storage(Engine& cpu) {
     check(run(code,base+3*gpu).state.rax==0,"stale backing after CPU reuse");
 }
 
+void module_segments(Engine& cpu) {
+    constexpr auto first = base + 2 * page, second = first + 2 * page;
+    cpu.map(code, page, 5);
+    cpu.write(code, std::array<uint8_t, 4>{0x48,0x89,0x07,0xcc}); // mov [rdi],rax
+    auto run = [&](uint64_t pc, uint64_t at = 0) {
+        const auto thread = cpu.create({.rip=pc, .rax=UINT64_MAX, .rdi=at});
+        return cpu.run(thread, 32, std::chrono::steady_clock::now() + 3s);
+    };
+    cpu.map_tail(first, 17);
+    check(run(code, first + 9).reason == Reason::service, "first writable tail");
+
+    // Install a second image while paused. Its mapping and hook must be
+    // independent of the first, including after removing one of them.
+    cpu.map_tail(second, 93);
+    cpu.map(base, 2 * page, 5);
+    cpu.write(base, std::array<uint8_t, 6>{0xb8,7,0,0,0,0xcc});
+    check(run(base).state.rax == 7, "module entry");
+    reject([&] { cpu.unmap_data(base, 2 * page); });
+    reject([&] { cpu.unmap_module_segment(base, page); });
+    reject([&] { cpu.unmap_module_segment(base + page, page); });
+    reject([&] { cpu.unmap_module_segment(first, 16); });
+    reject([&] { cpu.unmap_module_segment(first, page); });
+    reject([&] { cpu.unmap_module_segment(second, 0); });
+    auto boundary = [&](uint64_t end) {
+        Word bytes{};
+        check(cpu.memory().write(end - 8, Word{}) == CopyResult::ok, "tail seed");
+        const auto result = run(code, end - 4);
+        check(result.reason == Reason::fault && result.fault_address == end &&
+              cpu.memory().read(end - 8, bytes) == CopyResult::ok && bytes == Word{},
+              "module tail boundary");
+    };
+    boundary(first + 17);
+    boundary(second + 93);
+    cpu.unmap_module_segment(first, 17);
+    Word bytes{};
+    check(cpu.memory().read(first, bytes) == CopyResult::unmapped, "detached tail readable");
+    cpu.map(first, page, 6);
+    check(run(code, first + 17).reason == Reason::service, "stale tail hook");
+    boundary(second + 93);
+    cpu.unmap_module_segment(first, page);
+    cpu.unmap_module_segment(second, 93);
+    cpu.unmap_module_segment(base, 2 * page);
+    check(run(base).reason == Reason::fault, "stale module execution");
+    cpu.map(base, page, 5);
+    cpu.write(base, std::array<uint8_t, 6>{0xb8,9,0,0,0,0xcc});
+    const auto fresh = run(base);
+    check(fresh.reason == Reason::service && fresh.state.rax == 9, "stale reloaded module");
+}
+
 void guest(Engine& cpu) {
     constexpr auto middle = base + gpu;
     cpu.map(code, page, 5);
@@ -529,6 +578,8 @@ int main() try {
     shared_views();
     device_storage(*unicorn());
     device_storage(*fexcore());
+    module_segments(*unicorn());
+    module_segments(*fexcore());
     guest(*unicorn());
     guest(*fexcore());
 } catch (const std::runtime_error& e) {

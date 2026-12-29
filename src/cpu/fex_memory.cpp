@@ -449,22 +449,33 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
 #endif
 }
 
-void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach) {
+void FexMemory::unmap(uint64_t address, uint64_t size, const std::function<void()>& detach, bool module) {
     if (!size || (address | size) % page || size > UINT64_MAX - address || has_gpu_fences())
-        throw std::invalid_argument("invalid_data_unmap");
+        throw std::invalid_argument(module ? "invalid_module_unmap" : "invalid_data_unmap");
     const auto end = address + size;
     const auto first = regions.upper_bound(address);
     auto last = first;
-    // One protected range in CheckedMemory can span several allocations.
-    for (auto pos = address; pos < end; ++last) {
-        if (last == regions.end() || last->second.start > pos)
-            throw std::invalid_argument("invalid_data_unmap");
-        const auto& r = last->second;
-        const auto stop = std::min(end, last->first);
-        const auto slice = r.permissions.subspan((pos - r.start) / page, (stop - pos) / page);
-        if (!std::ranges::all_of(slice, [](uint8_t f) { return f == 4 || f == 6 || f == gpu_only; }))
-            throw std::invalid_argument("invalid_data_unmap");
-        pos = stop;
+    if (module) {
+        // A loader segment is one complete, unchanged allocation.
+        if (first == regions.end() || first->first != end || first->second.start != address ||
+            first->second.owner->flags.size() != size / page || !first->second.uniform)
+            throw std::invalid_argument("invalid_module_unmap");
+        const auto flags = first->second.permissions.front();
+        if (flags != 1 && flags != 4 && flags != 5 && flags != 6)
+            throw std::invalid_argument("invalid_module_unmap");
+        ++last;
+    } else {
+        // One protected range in CheckedMemory can span several allocations.
+        for (auto pos = address; pos < end; ++last) {
+            if (last == regions.end() || last->second.start > pos)
+                throw std::invalid_argument("invalid_data_unmap");
+            const auto& r = last->second;
+            const auto stop = std::min(end, last->first);
+            const auto slice = r.permissions.subspan((pos - r.start) / page, (stop - pos) / page);
+            if (!std::ranges::all_of(slice, [](uint8_t f) { return f == 4 || f == 6 || f == gpu_only; }))
+                throw std::invalid_argument("invalid_data_unmap");
+            pos = stop;
+        }
     }
     decltype(regions) fragments;
     if (first->second.start < address)

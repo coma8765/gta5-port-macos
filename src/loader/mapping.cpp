@@ -1,5 +1,6 @@
 #include "loader/internal.hpp"
 #include "loader/initializers.hpp"
+#include "loader/native_image.hpp"
 
 #include <algorithm>
 #include <set>
@@ -51,7 +52,7 @@ void index_exports(Mapping& image) {
 }
 
 namespace {
-void validate(const Mapping& image, const Plan& plan) {
+void validate(const Mapping& image, std::span<const Mapping> resident) {
     // Every relative target has already passed the full writable span
     // check. Bounding each biased segment also bounds all compact writes.
     if (image.bias >= limit) throw std::runtime_error("address_limit");
@@ -61,7 +62,7 @@ void validate(const Mapping& image, const Plan& plan) {
         if (s.vaddr + s.memsz > limit - image.bias) throw std::runtime_error("address_limit");
         if ((s.flags & ~7u) || (s.flags & 3) == 3)
             throw std::runtime_error("unsupported_permissions");
-        for (const auto& other : plan.modules)
+        for (const auto& other : resident)
             for (const auto& t : other.module.segments)
                 if (s.memsz && t.memsz && image.bias + s.vaddr < other.bias + t.vaddr + t.memsz &&
                     other.bias + t.vaddr < image.bias + s.vaddr + s.memsz)
@@ -153,7 +154,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 if (c.reason.empty()) {
                     index_exports(image);
                     c.exports = image.exports.size();
-                    validate(image, plan);
+                    validate(image, plan.modules);
                     selected = std::move(image);
                 } else {
                     // Count visible definitions for inventory without proposing addresses.
@@ -431,6 +432,41 @@ std::vector<Mapping> inspect_application_mappings(std::string entry, const Reade
 
 Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {
     return build_plan(std::move(entry), read, options, {});
+}
+
+Plan plan_plugin(std::string path, std::span<const uint8_t> file, uint64_t bias,
+                 const LinkOptions& options, std::span<const Mapping> resident) {
+    Plan result;
+    try {
+        if (!options.scoped_native || !valid_plugin_path(path))
+            throw std::runtime_error("invalid_plugin_path");
+        Mapping image{std::move(path), {}, bias};
+        auto& m = image.module;
+        m = inspect_plugin(file, image.native_imports);
+        if (!native_image(m) || m.elf_type != 0xfe18 || m.abi != 0x209 ||
+            !m.native_exports || !image.native_imports.valid)
+            throw std::runtime_error("invalid_plugin_image");
+        if (!m.soname.empty() && image.name != "Media/Plugins/" + m.soname)
+            throw std::runtime_error("identity_mismatch");
+        if (m.tls) throw std::runtime_error("unsupported_plugin_tls");
+        validate(image, resident);
+        index_exports(image);
+
+        // No recursive file discovery here. Only the startup graph and
+        // exact catalog offers may satisfy the plugin's DT_NEEDED edges.
+        for (const auto& dep : m.dependencies) {
+            const auto name = "Media/Modules/" + dep;
+            const auto count = std::ranges::count(resident, name, &Mapping::name);
+            if (count > 1) throw std::runtime_error("ambiguous_dependency");
+            m.candidates.push_back({dep, name, count ? "" : "missing_dependency"});
+        }
+        result.initialization.push_back(image.name);
+        result.modules.push_back(std::move(image));
+        link(result, options, {}, result.modules.front().native_imports, resident);
+    } catch (const std::runtime_error& error) {
+        result.blockers.emplace_back(error.what());
+    }
+    return result;
 }
 
 Plan plan(std::string entry, const Reader& read, const LegacyServices& services) {

@@ -177,12 +177,13 @@ std::string qualify_offline(const NativeDependency& dep, const NativeImports& im
 // selects a pair; descriptor order does not associate a library with a module.
 std::string qualify_scoped(const Plan& plan, const Mapping& image, const NativeImports& imports,
                            const LinkOptions& options, ScopedOffers& offers,
-                           std::map<uint64_t, const NativeExport*>& addresses) {
+                           std::map<uint64_t, const NativeExport*>& addresses, PluginResidents resident) {
     auto& out = offers.runtime;
     auto& stateless = offers.stateless;
     const auto& catalog = options.native_dependencies;
     const auto& m = image.module;
-    if (!imports.valid || m.elf_type != (&image == &plan.modules.front() ? 0xfe10 : 0xfe18) ||
+    const bool main = !resident && &image == &plan.modules.front();
+    if (!imports.valid || m.elf_type != (main ? 0xfe10 : 0xfe18) ||
         imports.abi != m.abi || imports.modules.size() != m.dependencies.size())
         return "invalid_native_tags";
     std::set<std::string_view> observed;
@@ -191,8 +192,9 @@ std::string qualify_scoped(const Plan& plan, const Mapping& image, const NativeI
         if (c.reason == "module_read_limit") return c.reason;
         if (c.reason == "missing_dependency") continue;
         if (c.reason.empty()) {
-            auto child = std::ranges::find(plan.modules, c.path, &Mapping::name);
-            if (child == plan.modules.end() || child->module.elf_type != 0xfe18 ||
+            const auto images = resident.value_or(plan.modules);
+            auto child = std::ranges::find(images, c.path, &Mapping::name);
+            if (child == images.end() || child->module.elf_type != 0xfe18 ||
                 !observed.insert(c.dependency).second) return "ambiguous_dependency";
             if (auto error = match_application_library(*child, imports, c.dependency, options);
                 !error.empty()) return error;

@@ -163,6 +163,11 @@ struct Engine {
     [[nodiscard]] virtual std::optional<PreservedGprs> observe_preserved_gprs(unsigned) const {
         return std::nullopt;
     }
+    // Paused loader only. Remove one complete image mapping on rollback or
+    // final unload. The loader owns the list of addresses and extents.
+    virtual void unmap_module_segment(uint64_t, uint64_t) {
+        throw std::runtime_error("unsupported_module_unmap");
+    }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
 // Neither creates another logical guest thread.

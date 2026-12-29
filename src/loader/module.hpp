@@ -104,6 +104,9 @@ struct Module {
     bool ambiguous_symbols{};
     std::optional<Segment> eh_frame_hdr;
     std::optional<NativeExports> native_exports;
+    // Only loadable plugins have a checked unload sequence.
+    std::optional<uint64_t> fini, fini_array;
+    uint64_t fini_array_size{};
 };
 
 // Minimal synthetic process stack. argc, argv terminator, envp terminator,

@@ -10,6 +10,83 @@
 namespace {
 using scoped_fixture::Elf;
 
+Elf plugin(bool other = false) {
+    Elf elf(0xfe18);
+    elf.segment(1, 5, 0x1000, 4096, 4096);
+    elf.segment(1, 6, 0x4000, 256, 256);
+    elf.segment(1, 0, 0x4100, 0, 3840);
+    elf.segment(1, 4, 0x7000, 0x4000, 0x4000);
+    // tools/import_trace.py nid("guestValue") with the defining library's IDs.
+    constexpr char strings[] = "\0guest\0ck9e4jAO4aQ#A#A\0libkernel\0libkernel.prx\0BNowx2l588E#B#B";
+    std::memcpy(elf.bytes.data() + 0x7000, strings, sizeof(strings));
+    if (other) std::memcpy(elf.bytes.data() + 0x7001, "other", 5);
+    elf.put(0x7418, 7u);
+    elf.put(0x741c, 0x10012u);
+    elf.put(0x7420, 0x1100ull);
+    elf.put(0x7800, 1u);
+    elf.put(0x7804, 3u);
+    elf.put(0x7430, 47u);
+    elf.bytes[0x7434] = 0x12;
+    elf.put(0x8800, std::array<uint64_t, 12>{
+        0x4000, 8, 0x4010, 0x4030, 8, 0x1280, 0x4038, 8, 0x12a0, 0x4040, 8, 0x12c0});
+    elf.put(0x8900, std::array<uint64_t, 3>{0x4020, (2ull << 32) | 7, 0});
+    const uint64_t tags[]{
+        0x61000043, (257ull << 32) + 1, 0x61000047, (1ull << 32) + 1,
+        1, 33, 0x61000045, (0x10101ull << 32) + 23, 0x61000049, (0x10001ull << 32) + 23,
+        23, 0x8900, 2, 24, 20, 7,
+        12, 0x1200, 13, 0x1240, 5, 0x7000, 10, sizeof(strings), 6, 0x7400, 11, 24, 4, 0x7800,
+        25, 0x4030, 27, 8, 26, 0x4038, 28, 16,
+        7, 0x8800, 8, 96, 9, 24, 0, 0};
+    std::memcpy(elf.bytes.data() + 0x8000, tags, sizeof(tags));
+    elf.segment(2, 0, 0x8000, sizeof(tags), sizeof(tags));
+
+    // Each routine appends a digit to the caller's event log. Initialization
+    // increments a private counter even on failure, exposing partial rollback.
+    int pc = 0x1200;
+    auto emit = [&](std::initializer_list<uint8_t> code) {
+        std::copy(code.begin(), code.end(), elf.bytes.begin() + pc);
+        pc += code.size();
+    };
+    auto count = [&] {
+        emit({0x48, 0x8b, 0x05}); // mov rax,[relocated local pointer]
+        elf.put(pc, int32_t(0x4000 - pc - 4));
+        pc += 4;
+    };
+    auto append = [&](uint8_t digit) {
+        emit({0x6b, 0x06, 10, 0x83, 0xc0, digit, 0x89, 0x06}); // *args = *args * 10 + digit
+    };
+    // Nested service imported by the plugin alone, before publication.
+    emit({0x56, 0xff, 0x15});
+    elf.put(pc, int32_t(0x4020 - pc - 4));
+    pc += 4;
+    emit({0x5e});
+    count();
+    emit({0xff, 0x00, 0x8b, 0x06, 0x85, 0xc0, 0x79, 1, 0xc3}); // return a negative argument
+    append(1);
+    emit({0x31, 0xc0, 0xc3});
+    pc = 0x1100;
+    append(2);
+    count();
+    emit({0x8b, 0x00}); // private lifecycle counter
+    if (other) emit({0x83, 0xc0, 10}); // same export, distinct implementation
+    emit({0xc3});
+    pc = 0x1240;
+    count();
+    // INIT, init array, then the two fini array elements in reverse.
+    emit({0x81, 0x38});
+    elf.put(pc, 1465u);
+    pc += 4;
+    emit({0x74, 6, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3});
+    append(3);
+    emit({0x31, 0xc0, 0xc3});
+    for (uint8_t i = 0; i < 3; ++i) {
+        pc = 0x1280 + i * 32;
+        count();
+        emit({0x6b, 0x08, 10, 0x83, 0xc1, uint8_t(4 + i), 0x89, 0x08, 0xc3});
+    }
+    return elf;
+}
+
 // A transitive chain, eboot -> outer -> inner. Keep the file small while
 // placing both libraries beyond the heap and control pages at their biases.
 Elf dependency(bool outer, bool overlap = false) {
@@ -146,6 +223,10 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto on_exit = import(indirect ? 1 : 2, "8G2LB+A3rzg");
     const auto missing = import(3, "BBBBBBBBBBB");
     const auto create = import(4, "6UgtwV+0zb4", true);
+    const bool plugins = mode == "plugin";
+    const auto load = plugins ? import(5, "wzvqT4UqKX8", true) : 0;
+    const auto symbol = plugins ? import(6, "LwG8g3niqwA", true) : 0;
+    const auto stop = plugins ? import(7, "QKd0qM58Qes", true) : 0;
     const bool archive = mode == "archive";
     const bool dependencies = mode == "dependencies";
     const bool tls = mode == "tls" || dependencies;
@@ -166,7 +247,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
     const bool continuation = reject || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
-    const auto slots = continuation ? 11u : graphics ? 10u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    const auto slots = continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
@@ -228,6 +309,85 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(on_exit);
     call(init);
     elf.bytes[init] = 0xc3;
+
+    if (plugins) {
+        constexpr uint64_t log = 0x4100, result = 0x4104, output = 0x4108;
+        constexpr uint64_t path = 0x4200, name_key = 0x4300, nid = 0x4320, optional = 0x4340;
+        auto string_at = [&](size_t at, const auto& s) { std::memcpy(elf.bytes.data() + at, s, sizeof(s)); };
+        string_at(path, "/app0/Media/Plugins/guest.prx");
+        string_at(0x4240, "/app0/Media/Plugins/missing.prx");
+        string_at(0x4280, "/app0/Media/Plugins/../Plugins/guest.prx");
+        string_at(0x42c0, "/app0/Media/Plugins/other.prx");
+        string_at(0x4380, "/app0/Media/Plugins/invalid.prx");
+        string_at(name_key, "guestValue");
+        string_at(nid, "ck9e4jAO4aQ");
+        string_at(optional, "optionalHook");
+        elf.put(log, -1);
+        emit({0xe9}); displacement(0x1600);
+        pc = 0x1600;
+        auto args = [&] {
+            emit({0xbe, 4, 0, 0, 0, 0x48, 0x8d, 0x15}); displacement(log); // size and args
+            emit({0x31, 0xc9, 0x45, 0x31, 0xc0, 0x4c, 0x8d, 0x0d}); displacement(result);
+        };
+        auto start = [&](uint64_t file) {
+            emit({0x48, 0x8d, 0x3d}); displacement(file);
+            args(); call(load);
+        };
+        auto handle = [&] { emit({0x44, 0x89, 0xe7}); }; // edi = r12d
+        auto unload = [&] { handle(); args(); call(stop); };
+        auto lookup = [&](uint64_t key) {
+            handle();
+            emit({0x48, 0x8d, 0x35}); displacement(key);
+            emit({0x48, 0x8d, 0x15}); displacement(output);
+            call(symbol);
+        };
+        auto invoke = [&] {
+            emit({0x48, 0x8d, 0x35}); displacement(log);
+            emit({0xff, 0x15}); displacement(output);
+            emit({0x41, 0x01, 0xc6}); // accumulate guest results in r14d
+        };
+        emit({0x45, 0x31, 0xf6, 0x41, 0xbc, 0xff, 0xff, 0xff, 0xff});
+        lookup(name_key); // invalid handle
+        start(0x4240);
+        start(0x4280);
+        start(0x4380); // invalid finalizer must reject before any guest calls
+        start(path); // fail after touching module-local state
+        emit({0x44, 0x8b, 0x3d}); displacement(result); // save DT_INIT result in r15d
+        emit({0x31, 0xc0, 0x89, 0x05}); displacement(log); // permit successful initialization
+        start(path);
+        emit({0x41, 0x89, 0xc4}); // r12d = handle
+        start(path);
+        start(0x42c0);
+        emit({0x41, 0x89, 0xc5}); // r13d = other handle
+        auto swap = [&] { emit({0x45, 0x87, 0xec}); }; // xchg r12d,r13d
+        lookup(name_key);
+        lookup(optional); // missing optional hook must preserve the previous output
+        invoke();
+        unload(); // a reference remains
+        swap();
+        lookup(name_key);
+        invoke();
+        swap();
+        lookup(nid);
+        invoke();
+        unload();
+        lookup(name_key);
+        unload();
+        swap();
+        unload();
+        swap();
+        start(path);
+        emit({0x41, 0x89, 0xc5}); // r13d = new handle
+        lookup(name_key); // original handle stays stale even after reload
+        emit({0x45, 0x89, 0xec});
+        lookup(name_key);
+        invoke();
+        unload();
+        emit({0x8b, 0x3d}); displacement(log);
+        emit({0x44, 0x89, 0xf6, 0x44, 0x89, 0xfa}); // aggregate and failed DT_INIT result
+        call(missing);
+        return elf;
+    }
 
     if (graphics) {
         // Add a separate data segment. The guest copies its own programs and
@@ -504,7 +664,7 @@ int main(int argc, char** argv) try {
     const bool overlap = mode == "dependency-overlap";
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" &&
+        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" &&
         mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
@@ -517,6 +677,14 @@ int main(int argc, char** argv) try {
     std::filesystem::create_directory(root / "sce_sys");
     if (!(std::ofstream(root / "sce_sys/param.json") << "{}")) return 1;
     write_image(root / "sce_module/libc.prx", scoped_fixture::libc_image(true));
+    if (mode == "plugin") {
+        std::filesystem::create_directories(root / "Media/Plugins");
+        write_image(root / "Media/Plugins/guest.prx", plugin());
+        write_image(root / "Media/Plugins/other.prx", plugin(true));
+        auto bad = plugin();
+        bad.put(0x8840, 0x4010ull); // finalizer points to writable storage
+        write_image(root / "Media/Plugins/invalid.prx", bad);
+    }
     if (mode == "dependencies") {
         const auto modules = root / "Media/Modules";
         std::filesystem::create_directories(modules);
