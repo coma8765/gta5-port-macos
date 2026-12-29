@@ -170,6 +170,58 @@ def elapsed(start):
     return (time.monotonic_ns() - start) / 1e6
 
 
+def available_memory():
+    """Estimate reclaimable bytes on macOS. Unknown capacity means serial."""
+    try:
+        report = subprocess.check_output(
+            ['/usr/bin/vm_stat'], stderr=subprocess.DEVNULL, timeout=2,
+            env={**os.environ, 'LC_ALL': 'C'}, text=True)
+        lines = report.splitlines()
+        page = int(lines[0].split('page size of ')[1].split()[0])
+        pages = {key: int(value.strip().rstrip('.'))
+                 for key, _, value in (line.partition(':') for line in lines)
+                 if key in ('Pages free', 'Pages inactive')}
+        if page in (4096, 16384) and min(pages.values()) >= 0:
+            return page * (pages['Pages free'] + pages['Pages inactive'])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError):
+        pass
+    return 0
+
+
+def compile_batches(sizes, cpus, available):
+    # Reserve half the snapshot for the host. These are admission weights,
+    # not RSS predictions. Allow 512 MiB for Clang and common headers,
+    # then 32x generated text for AST, IR and optimizer working space.
+    # A unit over budget must still run on its own.
+    batches = []
+    used = 0
+    for index, size in enumerate(sizes):
+        weight = (512 << 20) + 32 * size
+        if not batches or len(batches[-1]) >= cpus or used + weight > available // 2:
+            batches.append([])
+            used = 0
+        batches[-1].append(index)
+        used += weight
+    return batches
+
+
+def compile_headers(headers, compile_unit, result):
+    # ImageUnits includes shared.hpp in the owner and every image.
+    shared = headers[0].with_name('shared.hpp').stat().st_size
+    sizes = [path.stat().st_size + shared for path in headers]
+    cpus = os.cpu_count() or 1
+    available = available_memory()
+    batches = compile_batches(sizes, cpus, available)
+    widths = list(map(len, batches))
+    result.update(compile_cpu_limit=cpus, compile_budget_mib=(available // 2) >> 20,
+                  compile_batches=widths, compile_workers=max(widths))
+    times = []
+    with ThreadPoolExecutor(max_workers=max(widths)) as pool:
+        for batch in batches:
+            times.extend(pool.map(compile_unit, [headers[i] for i in batch]))
+    return times
+
+
 def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
@@ -186,8 +238,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
         run(command, build, 'static_compile_failed')
         return elapsed(begin)
 
-    with ThreadPoolExecutor(max_workers=min(len(headers), os.cpu_count() or 1)) as pool:
-        owner, *images = pool.map(compile_unit, headers)
+    owner, *images = compile_headers(headers, compile_unit, result)
     result.update(owner_ms=owner, image_units=len(images), slowest_image_ms=max(images))
     result['compile_ms'] = elapsed(start)
     start = time.monotonic_ns()
