@@ -12,6 +12,10 @@ for lazy in ("0", "1"):
         sys.stderr.write(result.stderr)
         result.check_returncode()
         markers = [s for s in result.stderr.splitlines() if s.startswith("FEX_LAZY_STATE ")]
+        control = subprocess.run([sys.argv[1], "--unobserved"], stderr=subprocess.PIPE,
+                                 text=True, env=env, check=True)
+        if markers != [s for s in control.stderr.splitlines() if s.startswith("FEX_LAZY_STATE ")]:
+            raise RuntimeError("observation changed lazy resumes or spills")
         if lazy == "1" and "RESIDENT_AVAILABLE" in result.stderr:
             if len(markers) != 1 or not re.fullmatch(
                     r"FEX_LAZY_STATE resumes=[1-9]\d* spills=[1-9]\d*", markers[0]):

@@ -53,7 +53,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool archive = mode == "archive";
     const bool recycle = mode == "recycle";
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
-    const bool clock = mode == "clock";
+    const bool clock = mode == "clock" || mode == "timeout";
     const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
     const bool graphics = mode == "graphics";
@@ -192,6 +192,15 @@ Elf app(uint32_t iterations, std::string_view mode) {
         pc += 4;
         call(sleep);
         call(tsc);
+        if (mode == "timeout") {
+            // Fault only when at least one millisecond of guest ticks elapsed.
+            emit({0x4c, 0x29, 0xe0, 0x48, 0x3d}); // sub rax,r12; cmp rax,imm32
+            elf.put(pc, uint32_t(1596301));
+            pc += 4;
+            emit({0x72, 5, 0x31, 0xc0, 0x48, 0x8b, 0x00}); // jb short; read [0]
+            call(missing);
+            return elf;
+        }
         emit({0x4c, 0x89, 0xe7, 0x48, 0x89, 0xc6}); // mov rdi,r12; mov rsi,rax
         call(missing);
         return elf;
@@ -202,7 +211,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
         // the launcher-provided stack, callback trap and fresh RDI.
         constexpr uint64_t worker = 0x1500, fail = 0x1510, handle = 0x4200, result = 0x4210;
         const auto child = std::to_array<uint8_t>({0x48, 0x89, 0xf8, 0xc3}); // mov rax,rdi; ret
-        std::copy(child.begin(), child.end(), elf.bytes.begin() + worker);
+        // In the single-child control, keep the parent parked across budgets.
+        auto dest = elf.bytes.begin() + worker;
+        if (iterations == 1) {
+            constexpr uint8_t spin[]{0xb9,0,0,2,0, 0xff,0xc9, 0x75,0xfc}; // ecx=131072; dec; jnz
+            dest = std::copy_n(spin, sizeof spin, dest);
+        }
+        std::copy(child.begin(), child.end(), dest);
         elf.bytes[fail] = 0xcc; // forbidden trap on any mismatch
         auto check_zero = [&] { emit({0x85, 0xc0, 0x0f, 0x85}); displacement(fail); };
         emit({0x41, 0xbc}); elf.put(pc, iterations); pc += 4; // mov r12d,iterations
@@ -276,7 +291,7 @@ int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "graphics" && mode != "slices" && mode != "fallback") return 2;
+        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "slices" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

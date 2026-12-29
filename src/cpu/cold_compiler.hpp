@@ -9,6 +9,7 @@ namespace ps5::cpu {
 class FexMemory;
 namespace arm_native { struct ScalarRun; }
 namespace cold {
+class CheckedProfile;
 
 // Missing sources request a transfer at the unchanged vector PC. Dirty
 // destinations supersede the paused image and must never be reread.
@@ -16,7 +17,10 @@ struct VectorInputs { uint16_t live{}, request{}; };
 
 struct Links {
     uint64_t owner_runs{}, invocations{}, direct_hits{}, direct_misses{},
-             indirect_hits{}, indirect_misses{}, recompiled{}, checked{}, index_full{}, slab_full{};
+             indirect_hits{}, indirect_misses{}, recompiled{}, checked{}, direct_negative_hits{}, direct_service_hits{},
+             branch_elided{}, cmp_jcc{}, load_tails{}, tail_instructions{}, load_jcc{}, load_jmp{},
+             vector_plans{}, vector_planned{}, vector_runs{}, vector_instructions{},
+             vector_splits{}, vector_lazy{}, vector_cuts{}, index_full{}, slab_full{};
 };
 struct Promotions {
     uint64_t hinted{}, queued{}, coalesced{}, deferred{}, stale{}, declined{}, published{}, invocations{},
@@ -36,9 +40,11 @@ public:
     explicit Compiler(bool linking = true, bool optimize = true);
     ~Compiler();
     bool active() const;
+    const CheckedProfile* checked_profile() const;
     void first_guest();
     void checked_attempt();
-    void checked_cost(uint64_t pc, uint64_t retired, uint64_t ticks);
+    void checked_cost(uint64_t pc, uint64_t next, uint64_t retired, uint64_t ticks);
+    void trace_boundary(bool service);
     void checked_snapshot(uint64_t frame, uint64_t (*ns)(uint64_t), bool timed) const;
     void checked_sites(uint64_t (*ns)(uint64_t)) const;
     // True only for a checked handoff at bank.pc. A normal stop, service,

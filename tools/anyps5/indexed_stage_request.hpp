@@ -34,7 +34,7 @@ struct Stage {
     ShaderFloatMode mode;
     ps5::gpu::IndexedFetchLayout layout;
 
-    Stage(const SubmissionCapture& capture, Registers regs, bool vertex)
+    Stage(const SubmissionCapture& capture, Registers regs, bool vertex, bool retained)
         : allocation(detail::program(capture, regs.pass.sh, vertex, regs.pass.draw)),
           code(words_from(allocation.code)) {
         const Word resource = vertex ? 0x8a : 0xa;
@@ -45,19 +45,25 @@ struct Stage {
         const auto& h = allocation.header;
         using ps5::gpu::program_detail::read_field;
         const Word reg = vertex ? 0xc8 : 8;
-        const auto declared = ps5::gpu::indexed_fetch_layout(
+        const auto declared = ps5::gpu::indexed_capture_layout(
             h, reg, detail::get(regs.pass.sh,reg), detail::get(regs.pass.sh,reg+1));
-        if (!declared) throw std::runtime_error("unsupported_indexed_stage_layout");
-        layout = *declared;
+        if (!declared || (declared->extended_words && retained))
+            throw std::runtime_error("unsupported_indexed_stage_layout");
+        layout = declared->direct;
+        if (declared->extended_words) {
+            std::vector<ps5::gpu::Snapshot> memory;
+            for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+            // RequestMemoryView will resolve actual SMEM reads from these
+            // same bounded snapshots. Never append the table to the SGPRs.
+            ps5::gpu::indexed_extended_table(*declared,users,memory,regs.pass.draw);
+        }
         for (Word i = 0; i < 32; ++i)
             if ((layout.direct_buffers[i] && i+4 > count) || (layout.direct_images[i] && i+8 > count))
                 throw std::runtime_error("short_indexed_descriptor_bank");
         // Capture only follows memory-bearing descriptors. Samplers also
         // occupy four user words and must fit before the compiler sees them.
-        const auto data = read_field(h,8,8) - h.address;
-        const auto samplers = read_field(h,data+24,8) - h.address;
-        for (size_t i = 0; i < read_field(h,data+50,2); ++i)
-            if ((read_field(h,samplers+2*i,2) & 0x7fff)+4 > count)
+        for (Word i = 0; i < 32; ++i)
+            if (layout.direct_samplers[i] && i+4 > count)
                 throw std::runtime_error("short_indexed_sampler_bank");
         const auto table = read_field(h,32,8) - h.address;
         std::optional<Word> flags, user;
@@ -174,7 +180,7 @@ inline void with_requests(const SubmissionCapture& capture, const IndexedPassBin
         p.first > p.capacity || p.count > p.capacity-p.first || p.address != p.base+Address(p.first)*p.width)
         throw std::runtime_error("unsupported_indexed_draw_state");
     ps5::gpu::validate_submission(capture);
-    const Stage vs(capture,regs,true), ps(capture,regs,false);
+    const Stage vs(capture,regs,true,retained), ps(capture,regs,false,retained);
     auto pixel = decode_pixel_context(regs, header_input_count(ps.allocation.header));
     pixel.targetExportMapping = export_mappings(regs,true);
 

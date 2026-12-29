@@ -10,6 +10,7 @@ struct ScopedIndexedWork {
     struct Launch {
         ScopedDispatchState state;
         std::optional<ScopedCopyShader> copy;
+        std::optional<BlockMove> move{};
     };
     std::vector<Launch> launches;
     std::vector<gpu::Snapshot> memory;
@@ -27,6 +28,30 @@ struct ScopedIndexedWork {
             throw std::runtime_error("incomplete_indexed_work");
         const auto& launch = launches[next];
         if (launch.copy) stage_image_copy(engine, mappings, journal, *launch.copy, memory, budget);
+        else if (launch.move) {
+            try {
+                const auto& op=*launch.move;
+                if (op.bytes>budget) throw gpu::Error{"block_move_budget",offset};
+                for (const auto& r : op.buffers)
+                    if (!mappings.owns_virtual(r.address,r.bytes))
+                        throw gpu::Error{"unmapped_block_move_buffer",offset,r.address,r.bytes,"resource"};
+                const auto [lookup,src,dst,uniform]=op.buffers;
+                std::array<uint32_t,4> cb{};
+                std::vector<uint32_t> table(lookup.bytes/4);
+                auto read=[&](auto r, auto& values) {
+                    journal.read_ordered_image(r.address,{reinterpret_cast<uint8_t*>(values.data()),r.bytes});
+                };
+                read(uniform,cb);
+                read(lookup,table);
+                std::vector<uint8_t> source(src.bytes), before(dst.bytes);
+                journal.read_ordered_image(src.address,source);
+                journal.read_wave_range(dst.address,before,true);
+                auto result=before;
+                metal_block_move(offset,op.lanes,cb,table,source,result);
+                journal.stage_record_buffer(dst.address,before,result);
+                budget-=op.bytes;
+            } catch (...) { journal.discard(); throw; }
+        }
         else stage_scoped_compute(scalar_inputs ? *scalar_inputs : capture, launch.state, journal);
         ++next;
     }
@@ -94,6 +119,13 @@ inline ScopedIndexedWork prepare_indexed_work(const gpu::SubmissionCapture& capt
                                      : scoped_input(capture,program->record.code,program->sizes.code);
         if (offset > bytes.size() || bytes.size() - offset < 15 * sizeof(uint32_t))
             throw std::runtime_error("invalid_indexed_compute_entry");
+        if (state.resource2==block_move_resource2) {
+            if (program->record.type || pair[3]>255)
+                throw gpu::Error{"invalid_block_move_program",state.offset};
+            const auto move=bind_block_move(capture.commands.words,state,bytes.subspan(offset));
+            work.launches.push_back({state,{},move});
+            continue;
+        }
         std::array<uint32_t, scoped_extra_words> prefix{};
         std::memcpy(prefix.data(), bytes.data() + offset, std::min<size_t>(bytes.size() - offset, sizeof(prefix)));
         const auto kind = decode_scoped_extra(prefix);

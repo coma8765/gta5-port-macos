@@ -62,6 +62,8 @@ class ObservedEngine final : public cpu::Engine {
     std::unique_ptr<cpu::Engine> cpu_ = cpu::unicorn();
     unsigned runs{};
 public:
+    unsigned budgets{};
+    std::chrono::steady_clock::time_point wake{};
     bool fail_restore{};
     unsigned contexts{};
     uint64_t cancel_at{};
@@ -80,11 +82,41 @@ public:
         if (fail_restore && ++runs == 3) throw std::runtime_error("restore_failed");
         observed_deadline = deadline;
         auto exit = cpu_->run(thread, budget, deadline, stop);
+        if (wake != std::chrono::steady_clock::time_point{} && exit.reason == cpu::Reason::budget &&
+            ++budgets == 2)
+            std::this_thread::sleep_until(wake);
         if (cancel_at && exit.reason == cpu::Reason::stopped && exit.state.rip == cancel_at)
             stop_source.request_stop();
         return exit;
     }
 };
+
+// The worker reaches its own INT3 only after two full quanta. Hold the
+// second budget exit until the sleeper is due, independent of CPU speed.
+static void budget_wakeup() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    constexpr uint64_t pc = 0x100000;
+    constexpr std::array<Trap, 2> traps{{{pc, pc + 1}, {pc + 5, pc + 6}}};
+    ObservedEngine engine;
+    engine.map(pc, 4096, 5);
+    engine.write(pc, Bytes{0xcc, 0x90, 0x90, 0x90, 0x90, 0xcc});
+    const auto sleeper = engine.create({.rip = pc});
+    const auto worker = engine.create({.rip = pc + 1});
+    Session session(engine, std::array{sleeper, worker}, 2, 8, Clock::now() + 5s);
+    const auto pending = session.waits.next(traps);
+    require(pending.thread == sleeper && pending.exit.reason == cpu::Reason::service, "missing sleeper");
+    engine.wake = Clock::now() + 100ms;
+    session.waits.sleep_until_ready(pending, 42, engine.wake);
+    const auto resumed = session.waits.next(traps);
+    require(engine.budgets == 2 && resumed.thread == sleeper && resumed.exit.trap_pc == pc &&
+            resumed.exit.state.rip == pc + 1 && session.ticks() == 3, "budget retry delayed sleeper");
+    session.waits.validate(42);
+    require(!session.waits.delay(resumed, 42, 1), "lost pending return");
+    const auto next = session.waits.next(traps);
+    require(next.thread == worker && next.exit.trap_pc == pc + 5 && session.ticks() == 4 &&
+            session.switches() == 1, "timer repeated or displaced worker");
+}
 
 // Enter at generated INT3/RET stubs, supplying the checked submission
 // sequence at the renewal boundary. Exercise real RETs with exact stops.
@@ -471,6 +503,7 @@ int main(int argc, char** argv) {
 
     auto first = run();
     if (first.reason == "unicorn_host_cache_unavailable") return 77;
+    budget_wakeup();
     submission_budget_checks();
     init_env_checks();
     atexit_checks();

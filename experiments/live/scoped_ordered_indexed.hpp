@@ -13,9 +13,17 @@ namespace ps5::runtime::live_profile {
 class IndexedPassMemory {
     ScopedWriteSet& journal;
     const gpu::IndexedAttachment& target;
+    size_t draw;
 public:
-    IndexedPassMemory(ScopedWriteSet& writes, const gpu::IndexedAttachment& attachment)
-        : journal(writes), target(attachment) {}
+    IndexedPassMemory(ScopedWriteSet& writes, const gpu::IndexedAttachment& attachment, size_t offset=0)
+        : journal(writes), target(attachment), draw(offset) {}
+    void stream_array(gpu::Word slot, const std::array<gpu::Word,8>& descriptor, auto&& upload) const {
+        const auto range=gpu::indexed_standard_input(descriptor,draw).plane;
+        for (auto r : {target.color,target.keys})
+            if (r.bytes && range.address < r.address+r.bytes && r.address < range.address+range.bytes)
+                throw std::runtime_error("indexed_pass_self_alias");
+        journal.stream_array({draw,slot,descriptor},upload);
+    }
     void read_ordered_image(uint64_t address, std::span<uint8_t> data) const {
         gpu::check_resource_range(address,data.size());
         for (auto r : {target.color,target.keys})
@@ -64,7 +72,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
     // successive producers and consumers, not just a flush or a release.
     auto sync = std::span(plan.effects);
     bool first = true;
-    auto boundary = [&](size_t offset, bool same_buffer_run = false) {
+    auto boundary = [&](size_t offset, bool same_run = false) {
         bool acquired = false;
         while (!sync.empty() && sync.front().offset < offset) {
             const auto& step = sync.front();
@@ -72,7 +80,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
                 acquired = true;
             sync = sync.subspan(1);
         }
-        if (!first && !acquired && !same_buffer_run) throw gpu::Error{"missing_indexed_pass_acquire",offset};
+        if (!first && !acquired && !same_run) throw gpu::Error{"missing_indexed_pass_acquire",offset};
         first = false;
     };
 
@@ -84,7 +92,9 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
     ScopedDccSamples samples;
     std::vector<Clear> clears;
     bool previous_buffer = false;
+    std::optional<gpu::IndexedAttachment> previous_rg;
     auto dispatch = [&](size_t offset) {
+        previous_rg.reset();
         const auto& launch = work.launches.at(work.next);
         const auto kind = decode_scoped_extra(launch.state.code);
         const bool buffer = !launch.copy && (kind == ScopedExtraKernel::buffer_x ||
@@ -95,7 +105,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         boundary(offset,buffer && previous_buffer &&
                  std::ranges::binary_search(plan.buffer_continuations,offset));
         previous_buffer = false;
-        if (launch.copy || buffer) {
+        if (launch.copy || launch.move || buffer) {
             if (launch.copy && launch.copy->dispatch_offset != offset)
                 throw gpu::Error{"mismatched_indexed_copy",offset};
             work.stage(engine,mappings,capture,journal,offset);
@@ -103,12 +113,18 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
             return; // Only a dense compute clear can grant replacement authority.
         }
         const auto& user = launch.state.user;
-        // Uniform full-tile BGRA8 stores have the same bytes in either layout.
+        // A uniform float store is an ordered producer, but cannot authorize
+        // replacement of a BGRA attachment even with identical byte bounds.
         // stage_scoped_compute checks the program, all descriptor fields,
         // group dimensions and exact byte extent before issuing a token.
         if (!decode_scoped_image_store(launch.state.code) ||
-            (user[3] != 0xd0000f2e && user[3] != 0xd1b00f2e))
+            (user[3] != 0xd0000f2e && user[3] != 0xd1b00f2e &&
+             user[3] != 0xd000022c && user[3] != 0xd0000204))
             throw gpu::Error{"unsupported_indexed_pass_grid",offset};
+        if (user[3]==0xd000022c || user[3]==0xd0000204) {
+            work.stage(engine,mappings,capture,journal,offset);
+            return;
+        }
         const auto producer = journal.stage_dense_compute([&] {
             work.stage(engine,mappings,capture,journal,offset);
         });
@@ -120,12 +136,18 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
     };
     stage_indexed_passes(plan,journal,clock_ticks,dispatch,passes,[&](const auto& pass, size_t ordinal) {
         previous_buffer = false;
-        boundary(pass.draw);
         const auto target = resolve_indexed_attachment(pass);
         const auto [address,size] = target.color;
+        // Consecutive renders of the same fully bound linear plane use
+        // ordered attachment loads. A grid or a view change ends the run.
+        const bool rg = target.format == IndexedAttachmentFormat::rg16_float_linear;
+        boundary(pass.draw,rg && previous_rg && (sync.empty() || sync.front().offset>=pass.draw) &&
+                 previous_rg->color.address==address &&
+                 previous_rg->width==target.width && previous_rg->height==target.height);
+        previous_rg.reset();
         if (size > (4u<<20)) throw gpu::Error{"indexed_pass_plane_limit",pass.draw};
         auto draw = [&](std::span<const uint8_t> initial) {
-            const IndexedPassRequest request{capture,pass,ordinal,target,initial,{journal,target},
+            const IndexedPassRequest request{capture,pass,ordinal,target,initial,{journal,target,pass.draw},
                 [&](const gpu::CompiledDraw& compiled) {
                     return bind_indexed_dcc_sample(capture,descriptor,plan,ordinal,pass,compiled,samples,journal);
                 }};
@@ -135,6 +157,11 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         };
         if (target.format == IndexedAttachmentFormat::rgb10a2_dcc) {
             journal.stage_dcc_attachment({target.color,target.keys,target.width,target.height},draw);
+            return;
+        }
+        if (rg) {
+            journal.stage_rg16_draw(target.color,target.width,target.height,draw);
+            previous_rg = target;
             return;
         }
         const auto clear = std::ranges::find(clears,address,&Clear::address);

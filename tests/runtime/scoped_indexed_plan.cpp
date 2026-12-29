@@ -75,7 +75,9 @@ public:
 #include "scoped_tiled_store_test.hpp"
 #include "scoped_delayed_grid_test.hpp"
 
+#include "scoped_indexed_segments_test.hpp"
 int main() try {
+    indexed_segments_test();
     for (bool shifted : {false, true}) {
         auto live = observed_fixture();
         auto& words = live.commands.words;

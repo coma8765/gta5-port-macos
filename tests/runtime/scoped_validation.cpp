@@ -31,7 +31,7 @@ int main() {
     cpu::Exit exit{cpu::Reason::service, {.rip=42, .rsi=3, .rdx=4}, {}, 41};
     auto begin = [&](uint64_t event, std::string_view nid, std::string_view module = "libkernel.prx") {
         v.boundary();
-        v.select(7, exit);
+        v.select(7, exit, event, event-1);
         v.begin(event, exit.state, nid, module);
     };
     auto report = [&](std::string_view reason, const gpu::Error* gpu = nullptr) {
@@ -64,9 +64,49 @@ int main() {
     text = report("scoped_workers_blocked");
     check(has(R"("current":null)") && has(R"("category":"synchronization")"));
     exit.fault_address = 0;
-    v.select(0, exit);
+    exit.reason = cpu::Reason::fault;
+    v.select(0, exit, 803, 800);
     text = report("read_unmapped");
     check(has(R"("fault_address":0)") && has(R"("thread":0,"guest_pc":42)") && has(R"("current":null)"));
+    check(has(R"("worker_evicted":0,"worker_history":[{"event":803,)"));
+
+    // A worker's observations survive more than a full global window.
+    v.boundary();
+    cpu::Exit service{cpu::Reason::service, {.rip=51}, {}, 50};
+    v.select(0, service, 804, 800);
+    v.begin(804, service.state, "-2IRUCO--PM", "libkernel.prx");
+    v.caller(88);
+    v.returned(0);
+    v.completed();
+    v.boundary();
+    v.select(0, service, 805, 801);
+    v.begin(805, service.state, "QcteRwbsnV0", "libkernel.prx");
+    v.sleep(250, true);
+    for (unsigned i = 806; i < 1106; ++i) {
+        v.boundary();
+        v.select(7, service, i, i-5);
+        v.begin(i, service.state, "other", "libkernel.prx");
+        v.returned(1);
+        v.completed();
+    }
+    v.boundary();
+    v.select(0, service, 1106, 1101);
+    v.sleep(250, false);
+    v.boundary();
+    v.select(0, exit, 1107, 1101);
+    text = report("read_unmapped");
+    check(has(R"("history":[{"event":850,)") && has(R"("return_pc":88,"sleep_us":null,"ticks":0)"));
+    check(has(R"("service_count":801,"worker_services":1,"kind":"sleep_park")") &&
+          has(R"("service_count":1101,"worker_services":1,"kind":"sleep_resume")"));
+    v.boundary();
+    v.select(7, exit, 1108, 1101);
+    text = report("read_unmapped");
+    check(has(R"("worker_evicted":1071,"worker_history":[{"event":1075,)") && !has("sleep_park"));
+    v.retired();
+    v.boundary();
+    v.select(7, exit, 1109, 1101);
+    text = report("read_unmapped");
+    check(has(R"("worker_evicted":0,"worker_history":[{"event":1109,)"));
     const gpu::Error gpu{"unsupported_scoped_submission", 8, 123, 16, "packet", 73};
     text = report(gpu.reason, &gpu);
     check(has(R"("gpu":{"offset":8,"address":123,"bytes":16,"operation":73,"stage":"packet"})"));

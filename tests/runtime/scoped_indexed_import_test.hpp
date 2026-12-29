@@ -90,7 +90,8 @@ struct GeneratedPairs {
                         for (unsigned j=0; j<n; ++j) json << (j ? "," : "") << pass.sh.at(first+j);
                     };
                     json << R"({"kind":4,"role":1,"set":0,"binding":68,"count":1,"read_only":false,)"
-                         << R"("image_shape":1,"image_samplers":[1],"guest_descriptor":[)";
+                         << R"("image_shape":)" << ((bad=="array" || bad=="shape") ? 2 : 1)
+                         << R"(,"image_samplers":[1],"guest_descriptor":[)";
                     words(16,8);
                     json << R"(],"buffer_extent":[],"buffer_read_bound":[]},)"
                          << R"({"kind":6,"role":2,"set":0,"binding":122,"count":1,"read_only":true,"guest_descriptor":[)";
@@ -99,7 +100,9 @@ struct GeneratedPairs {
                          << R"("shader_data_user_words":[4,5,6,7,8,9,10,11,12,13,14,15],"push_constants":[)";
                     for (unsigned j=0; j<48; ++j)
                         json << (j ? "," : "") << ((pass.sh.at(16+j/4)>>(8*(j%4)))&255);
-                    abi << R"({"type":"sampled_image","shape":"2d","sample_scalar":"float","metal_index":0,)"
+                    abi << R"({"type":"sampled_image","shape":")"
+                        << ((bad=="array" || bad=="abi_shape") ? "2d_array" : "2d")
+                        << R"(","sample_scalar":"float","metal_index":0,)"
                         << R"("count":1,"needs_byte_size":false,"set":0,"binding":)" << (bad=="binding" ? 69 : 68)
                         << R"(},{"type":"sampler","metal_index":0,"count":1,"needs_byte_size":false,"set":0,"binding":122})";
                     msl += "fragment float4 fragment_main(texture2d<float> t [[texture(0)]],sampler s [[sampler(0)]])"

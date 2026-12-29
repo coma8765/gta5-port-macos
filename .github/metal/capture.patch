@@ -1,0 +1,13 @@
+diff --git a/experiments/live/main.cpp b/experiments/live/main.cpp
+index 621e5add..4ebb1031 100644
+--- a/experiments/live/main.cpp
++++ b/experiments/live/main.cpp
+@@ -572,7 +572,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
+         if (!limits.pad_input) return 2;
+     }
+     if (execute) {
+-        if (int status = prepare_cpu(launch.cpu, pad || runtime, false)) return status;
++        if (int status = prepare_cpu(launch.cpu, false, true)) return status;
+     }
+     std::stop_source cancel;
+     std::jthread monitor([&](std::stop_token done) {

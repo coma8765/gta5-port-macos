@@ -116,6 +116,7 @@ class NativeInteger(unittest.TestCase):
     def test_refuse_unsupported_integer_variants(self):
         for code in ('f066ff0f', '480fab17', '480fbae801', '0fabd0', 'f3480fbc07',
                      '480fbcc1', 'c4e2e8f507', 'c4e268f5c1', '481907', '19c0',
+                     '831801', '6683d801', '4883d801', '80d801',
                      '66f7f1', '0fc8'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
@@ -138,7 +139,8 @@ class NativeInteger(unittest.TestCase):
             for code in ('486bc1ff', '0faf07', '668907', '668b07', '480fbf07',
                          '0fb707', '6683f8ff', 'ffc0', '48ffc8', '0f9507',
                          '0f4407', '48c1e002', 'd3e0', '99', 'f7f9', '48f7f9',
-                         '48f7f1', '48f737', '4819c0', '81d8ffffffff', 'c4e2e8f5d1'):
+                         '48f7f1', '48f737', '4819c0', '81d8ffffffff', 'c4e2e8f5d1',
+                         '83d8ff', '4183d880', '83d87f', '83d800'):
                 insn = decode(code)
                 lines, targets, cc = native_integer.lower(insn)
                 self.assertEqual(targets, [insn.address + insn.size])
@@ -263,6 +265,17 @@ int main() {
     assert(r[0] == UINT64_MAX && m.flags == 0x95);
     op_81d8ffffffff(m);
     assert(r[0] == UINT32_MAX && m.flags == 0x95);
+    op_83d8ff(m);
+    assert(r[0] == UINT32_MAX && m.flags == 0x95);
+    r[8] = 0xffffffff7fffffffULL;
+    op_4183d880(m);
+    assert(r[8] == 0x8000007e && m.flags == 0x885);
+    r[0] = 0xffffffff80000000ULL;
+    op_83d87f(m);
+    assert(r[0] == 0x7fffff80 && m.flags == 0x810);
+    r[0] = 1ULL << 32;
+    op_83d800(m);
+    assert(!r[0] && m.flags == 0x44);
     r[1] = UINT64_MAX;
     r[2] = 63;
     op_c4e2e8f5d1(m);

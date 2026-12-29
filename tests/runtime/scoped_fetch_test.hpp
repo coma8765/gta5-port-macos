@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_dcc_sample.hpp"
+#include "scoped_array_stream_test.hpp"
 
 namespace {
 void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, auto make, auto write,
@@ -11,7 +12,8 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
     const W index = base+1024, table = index+64, metadata = table+64, stream = metadata+64;
     const W buffers = stream+1024, image = base+65536;
     services::ScopedShader registry;
-    auto create = [&](bool vertex, W attributes, W descriptors) {
+    const W eh=base+3072, ec=eh+256;
+    auto create = [&](bool vertex, W attributes, W descriptors, bool extended=false) {
         // Generated, unrelocated metadata. The fetch pairs follow three
         // direct V#s. Reverse their order to test the declared offsets.
         std::array<uint8_t,224> h{};
@@ -46,7 +48,15 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
             put(194,uint16_t{0x8008});
             put(196,uint16_t{12});
         }
-        const W header = vertex ? vh : ph, code = vertex ? vc : pc;
+        if (extended) {
+            put(152,uint16_t{12});
+            put(178,uint16_t{16}); // direct resource 5, EUD pointer pair
+            put(158,uint16_t{4});
+            put(196,std::array<uint16_t,2>{32,0x8028});
+            put(136,200u-136);
+            put(200,uint16_t{12});
+        }
+        const W header = vertex ? vh : extended ? eh : ph, code = vertex ? vc : extended ? ec : pc;
         write(header,h);
         write(code,0xbf810000u);
         check(!registry.create(engine.memory(),slot,header,code,[](auto...){return true;}));
@@ -82,6 +92,58 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
         const auto it = std::ranges::find(resources,at,&gpu::Resource::address);
         return it != resources.end() && it->bytes.size() == bytes;
     };
+    // Packed array layers have independent Standard64KB padding. Even
+    // two 1x1 layers require two tiles, and an oversized array must fail
+    // at the consuming draw before reading an unbounded guest allocation.
+    {
+        auto array=input;
+        auto& w=array.commands.words;
+        w[35]=50u<<20;
+        w[36]=0;
+        w[37]=0xd0900fac;
+        w[38]=1;
+        check(has(observe(array),image,2*65536));
+        array_stream_test(engine,mappings,registry,array,base,image);
+        auto fails=[&](std::string_view reason,size_t size) {
+            try { (void)observe(array); check(false); }
+            catch (const gpu::Error& e) {
+                check(e.reason==reason && e.offset==w.size()-5 && e.address==image && e.bytes==size);
+            }
+        };
+        w[40]=1;
+        fails("invalid_indexed_standard_input",0);
+        w[40]=0;
+        w[36]=(128u<<14)|32; // 129x129 occupies four tiles per layer.
+        w[38]=512;
+        fails("indexed_sample_array_budget",513*4*65536);
+        w[38]=2048;
+        fails("invalid_indexed_standard_input",0);
+        w[35]=1u<<20;
+        w[36]=(64u<<14)|16; // 65x65, three partially covered blocks.
+        w[37]=0x90500204;
+        w[38]=0;
+        check(has(observe(array),image,4*4096));
+        std::vector<uint8_t> tile(4*4096,0xee);
+        tile[0]=1;
+        tile[4095]=2;
+        tile[4096]=3;
+        tile[8192]=4;
+        tile[12288]=5;
+        const std::span<const W,8> view(w.data()+34,8);
+        size_t seen=0;
+        gpu::for_each_indexed_r8(view,tile,0,[&](W x,W y,uint8_t value) {
+            ++seen;
+            const auto expected=x==0 && y==0 ? 1 : x==63 && y==63 ? 2 :
+                x==64 && y==0 ? 3 : x==0 && y==64 ? 4 : x==64 && y==64 ? 5 : 0xee;
+            check(value==expected);
+        });
+        check(seen==65*65);
+        tile.pop_back();
+        try { gpu::for_each_indexed_r8(view,tile,0,[](auto...){});check(false); }
+        catch (const gpu::Error& e) { check(std::string_view(e.reason)=="invalid_indexed_r8_input"); }
+        w[38]=1;
+        fails("invalid_indexed_standard_input",0);
+    }
     auto resources = observe(input);
     check(has(resources,vh,224));
     auto h = *std::ranges::find(resources,vh,&gpu::Resource::address);
@@ -232,6 +294,71 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
     auto truncated = input;
     truncated.commands.words[31] = 7u<<1;
     check(!has(observe(truncated),image,2*65536));
+    {
+        // Extended offsets start at 32, independent of the 18 active SGPRs.
+        // Keep the direct image and the table image in separate banks.
+        create(false,0,0,true);
+        services::ScopedVm vm;
+        auto frame=input;
+        auto& w=frame.commands.words;
+        constexpr W extOffset=3584;
+        const W eud=base+extOffset, second=image+2*65536;
+        w[27]=ec>>8;
+        w[31]=18u<<1;
+        w.insert(w.begin()+54,{0xc0027600,0x1c,eud,0});
+        write(eud,std::array<W,12>{second>>8,1u<<20,0,0x90500204,0,0x700000,0,0,
+                                   buffers+256,16u<<16,2,0x4dfac});
+        const auto captured=observe(frame,0,0,&vm);
+        check(has(captured,eud,48) && has(captured,second,4096) && has(captured,image,2*65536) &&
+              has(captured,buffers+256,32));
+        check(has(captured,eh,224));
+        auto header=*std::ranges::find(captured,eh,&gpu::Resource::address);
+        check(!gpu::indexed_fetch_layout(header,8,ec>>8,0));
+        auto parse=[&]{ return gpu::indexed_capture_layout(header,8,ec>>8,0); };
+        check(parse() && parse()->extended.direct_images[0] && parse()->extended.direct_buffers[8]);
+        auto reject=[&](size_t at,uint8_t value) {
+            const auto prior=header.bytes[at];
+            header.bytes[at]=value;
+            check(!parse());
+            header.bytes[at]=prior;
+        };
+        reject(178,12); // pointer overlaps sampler
+        reject(178,17);
+        reject(178,32);
+        reject(152,16); // undeclared tail
+        reject(152,8);
+        reject(154,1); // unsupported SRT
+        reject(196,28); // descriptor straddles banks
+        reject(198,36); // overlapping extended declarations
+        w[56]=unmapped;
+        observe(frame,unmapped,48,&vm);
+        auto invalid=[&] {
+            try { (void)observe(frame,0,0,&vm); check(false); }
+            catch(const gpu::Error& e) { check(std::string_view(e.reason)=="invalid_indexed_extended_pointer"); }
+        };
+        w[56]=eud+2;
+        invalid();
+        w[56]=eud;
+        w[31]=17u<<1;
+        invalid();
+        w[31]=18u<<1;
+        w[57]=1u<<16;
+        invalid();
+        w[57]=0;
+        w[49]=0x24; // missing direct sampler
+        try { (void)observe(frame,0,0,&vm); check(false); }
+        catch (const gpu::Error& e) { check(std::string_view(e.reason)=="invalid_indexed_extended_bank"); }
+        w[49]=0x18;
+        w[35]=50u<<20;
+        w[36]=(128u<<14)|32;
+        w[37]=0xd0900fac;
+        w[38]=512;
+        try { (void)observe(frame,0,0,&vm); check(false); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason)=="indexed_sample_array_budget" && e.bytes==513*4*65536 &&
+                  e.offset==w.size()-5);
+        }
+    }
     write(vh+184,uint16_t{12});
     check(!has(observe(input,vh),metadata,8));
 }

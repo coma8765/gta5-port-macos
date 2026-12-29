@@ -175,10 +175,14 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
                 << R"(,"count":)" << count(shader_type)
                 << R"(,"needs_byte_size":)" << needs_size;
             if (type == "sampled_image") {
-                if (shader_type.image.dim != spv::Dim2D || shader_type.image.arrayed || shader_type.image.ms)
+                if (shader_type.image.dim != spv::Dim2D || shader_type.image.ms ||
+                    (shader_type.image.arrayed && (vertex || shader_type.image.depth)))
                     throw std::runtime_error("unsupported_metal_image_shape");
                 const auto& component = compiler.get_type(shader_type.image.type);
-                abi << R"(,"shape":"2d","sample_scalar":")" << scalar_type(component) << '"';
+                if (shader_type.image.arrayed && component.basetype != SPIRType::Float)
+                    throw std::runtime_error("unsupported_metal_image_shape");
+                abi << R"(,"shape":")" << (shader_type.image.arrayed ? "2d_array" : "2d")
+                    << R"(","sample_scalar":")" << scalar_type(component) << '"';
             }
             abi << '}';
             separator = ",";

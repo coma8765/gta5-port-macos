@@ -209,8 +209,8 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
         size_t n = 2 + ((op >> 16) & 0x3fff);
         require(n <= words.size() - i);
         const auto p = words.subspan(i, n);
-        if (scoped_graphics_user_write(p)) {
-            require(!flipped && !child);
+        if (flipped ? scoped_queue_user_write(p) : scoped_graphics_user_write(p)) {
+            require(flipped || !child);
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             i += n;
             continue;

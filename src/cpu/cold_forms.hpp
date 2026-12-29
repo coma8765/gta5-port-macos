@@ -17,6 +17,125 @@ struct Form {
     auto operator<=>(const Form&) const = default;
 };
 
+inline Form extra_vex_family(unsigned map, unsigned op, unsigned control, unsigned modrm, auto vex) {
+    // Additional normalized families taken from the checked vector
+    // engine. Classify only the reached operand, independently of
+    // execution admission. ModRM and immediate bytes must be complete.
+    const unsigned width=control&4?256:128, pp=control&3;
+    const bool wide=width==256, w=control&128;
+    const bool direct=modrm>=0xc0, reserved=(control&0x78)==0x78;
+    if (map==1) {
+        if (pp<=1) {
+            if (op==0x14) return vex(pp?"vunpcklpd":"vunpcklps",width);
+            if (op==0x15) return vex(pp?"vunpckhpd":"vunpckhps",width);
+            if (op==0x50 && direct && reserved) return vex(pp?"vmovmskpd":"vmovmskps",width);
+            if (op==0x2b && !direct && reserved) return vex(pp?"vmovntpd":"vmovntps",width);
+            if ((op==0x12 || op==0x16) && !wide) {
+                if (!direct) return vex(op==0x12?(pp?"vmovlpd_load":"vmovlps_load"):
+                                                   (pp?"vmovhpd_load":"vmovhps_load"),64);
+                if (!pp) return vex(op==0x12?"vmovhlps":"vmovlhps",128);
+            }
+            if ((op==0x13 || op==0x17) && !wide && !direct && reserved)
+                return vex(op==0x13?(pp?"vmovlpd_store":"vmovlps_store"):
+                                     (pp?"vmovhpd_store":"vmovhps_store"),64);
+        }
+        if (pp==2 && reserved && (op==0x12 || op==0x16))
+            return vex(op==0x12?"vmovsldup":"vmovshdup",width);
+        if (pp==3 && reserved && op==0x12) return vex("vmovddup",width);
+        if (pp==2 && reserved && !wide && op==0x7e) return vex("vmovq_load",64);
+        if ((pp==1 || pp==3) && (op==0x7c || op==0x7d))
+            return vex(op==0x7c?(pp==1?"vhaddpd":"vhaddps"):(pp==1?"vhsubpd":"vhsubps"),width);
+        if (pp==1) {
+            if (op>=0x60 && op<=0x6d) {
+                constexpr std::string_view names[]{
+                    "vpunpcklbw","vpunpcklwd","vpunpckldq","vpacksswb","vpcmpgtb","vpcmpgtw","vpcmpgtd",
+                    "vpackuswb","vpunpckhbw","vpunpckhwd","vpunpckhdq","vpackssdw","vpunpcklqdq","vpunpckhqdq"};
+                return vex(names[op-0x60],width);
+            }
+            if (op>=0xf8 && op<=0xfe) {
+                constexpr std::string_view names[]{"vpsubb","vpsubw","vpsubd","vpsubq","vpaddb","vpaddw","vpaddd"};
+                return vex(names[op-0xf8],width);
+            }
+            switch (op) {
+            case 0x74: return vex("vpcmpeqb",width);
+            case 0x75: return vex("vpcmpeqw",width);
+            case 0x76: return vex("vpcmpeqd",width);
+            case 0xd4: return vex("vpaddq",width);
+            case 0xd6: if (!wide && reserved) return vex("vmovq_store",64); break;
+            case 0xd7: if (direct && reserved) return vex("vpmovmskb",width); break;
+            case 0xdb: return vex("vpand",width);
+            case 0xdf: return vex("vpandn",width);
+            case 0xe7: if (!direct && reserved) return vex("vmovntdq",width); break;
+            case 0xeb: return vex("vpor",width);
+            case 0xf6: return vex("vpsadbw",width);
+            }
+        }
+    }
+    if (map==2 && pp==1) {
+        if (op==0x00) return vex("vpshufb",width);
+        if (op==0x02) return vex("vphaddd",width);
+        if (op==0x17 && reserved) return vex("vptest",width);
+        if ((op==0x16 || op==0x36) && wide && !w) return vex(op==0x16?"vpermps":"vpermd",256);
+        if ((op==0x0c || op==0x0d) && !w) return vex(op==0x0c?"vpermilps":"vpermilpd",width);
+        if ((op==0x0e || op==0x0f) && !w && reserved) return vex(op==0x0e?"vtestps":"vtestpd",width);
+        if (reserved && !w) {
+            switch (op) {
+            case 0x18: return vex("vbroadcastss",width);
+            case 0x19: if (wide) return vex("vbroadcastsd",width); break;
+            case 0x1a: case 0x5a:
+                if (wide && !direct) return vex(op==0x1a?"vbroadcastf128":"vbroadcasti128",width);
+                break;
+            case 0x58: return vex("vpbroadcastd",width);
+            case 0x59: return vex("vpbroadcastq",width);
+            case 0x78: return vex("vpbroadcastb",width);
+            case 0x79: return vex("vpbroadcastw",width);
+            }
+        }
+        if (reserved && (op&0xe0)==0x20 && (op&15)<=5) {
+            constexpr std::string_view names[][6]{
+                {"vpmovsxbw","vpmovsxbd","vpmovsxbq","vpmovsxwd","vpmovsxwq","vpmovsxdq"},
+                {"vpmovzxbw","vpmovzxbd","vpmovzxbq","vpmovzxwd","vpmovzxwq","vpmovzxdq"}};
+            return vex(names[(op>>4)&1][op&15],width);
+        }
+        if (op==0x29 || op==0x37) return vex(op==0x29?"vpcmpeqq":"vpcmpgtq",width);
+        if (op>=0x38 && op<=0x3f) {
+            constexpr std::string_view names[]{"vpminsb","vpminsd","vpminuw","vpminud",
+                                               "vpmaxsb","vpmaxsd","vpmaxuw","vpmaxud"};
+            return vex(names[op-0x38],width);
+        }
+        if (op==0x40) return vex("vpmulld",width);
+    }
+    if (map==3 && pp==1) {
+        if (op<=1 && w && wide && reserved) return vex(op?"vpermpd":"vpermq",256,1);
+        if ((op==0x04 || op==0x05) && !w && reserved)
+            return vex(op==0x04?"vpermilps":"vpermilpd",width,1);
+        if ((op==0x06 || op==0x46) && wide && !w) return vex(op==0x06?"vperm2f128":"vperm2i128",256,1);
+        if (op>=0x08 && op<=0x0b && (op<0x0a?reserved:!wide)) {
+            constexpr std::string_view names[]{"vroundps","vroundpd","vroundss","vroundsd"};
+            return vex(names[op-8],op<0x0a?width:op==0x0a?32:64,1);
+        }
+        if ((op==0x18 || op==0x38) && wide && !w) return vex(op==0x18?"vinsertf128":"vinserti128",256,1);
+        if ((op==0x19 || op==0x39) && wide && !w && reserved)
+            return vex(op==0x19?"vextractf128":"vextracti128",256,1);
+        if (!wide && !w && op==0x21) return vex("vinsertps",32,1);
+        if (!wide && !w && op==0x17 && reserved) return vex("vextractps",32,1);
+        if (!wide && op==0x22) return vex(w?"vpinsrq":"vpinsrd",w?64:32,1);
+        if (!wide && op==0x16 && reserved) return vex(w?"vpextrq":"vpextrd",w?64:32,1);
+    }
+    // A VEX prefix does not imply a vector operation.
+    if (!wide && map==2) {
+        if (pp==0 && op==0xf2) return vex("andn",w?64:32);
+        if (op==0xf5 && pp!=1) return vex(pp==0?"bzhi":pp==2?"pext":"pdep",w?64:32);
+        if (op==0xf6 && pp==3) return vex("mulx",w?64:32);
+        if (op==0xf7) {
+            constexpr std::string_view names[]{"bextr","shlx","sarx","shrx"};
+            return vex(names[pp],w?64:32);
+        }
+    }
+    if (!wide && map==3 && pp==3 && op==0xf0 && reserved) return vex("rorx",w?64:32,1);
+    return {"vex_unknown"};
+}
+
 inline Form classify(std::span<const uint8_t> bytes) {
     if (bytes.empty() || bytes.size()>15) return {};
     const auto at = [&](unsigned i) -> unsigned { return i < bytes.size() ? bytes[i] : 256; };
@@ -46,6 +165,11 @@ inline Form classify(std::span<const uint8_t> bytes) {
             return operand(p+1,name,bits,imm);
         };
         if (map==1) {
+            const bool reserved=(control&0x78)==0x78;
+            if ((op==0x28 || op==0x29 || op==0x6f || op==0x7f) && !reserved)
+                return {"vex_unknown"};
+            if ((op==0x10 || op==0x11) && ((pp>=2 && width==256) ||
+                ((!reserved) && (pp<=1 || at(p+1)<0xc0)))) return {"vex_unknown"};
             auto fp_op=[&](std::array<std::string_view,4> names) {
                 return vex(names[pp],fp);
             };
@@ -56,7 +180,8 @@ inline Form classify(std::span<const uint8_t> bytes) {
             case 0x10: return fp_op({"vmovups_load","vmovupd_load","vmovss_load","vmovsd_load"});
             case 0x11: return fp_op({"vmovups_store","vmovupd_store","vmovss_store","vmovsd_store"});
             case 0x28: case 0x29:
-                if (pp<=1) return vex(op==0x28?"vmov_aligned_load":"vmov_aligned_store",width);
+                if (pp<=1) return vex(op==0x28?(pp?"vmovapd_load":"vmovaps_load"):
+                                                 (pp?"vmovapd_store":"vmovaps_store"),width);
                 break;
             case 0x6f: case 0x7f:
                 if (pp==1 || pp==2)
@@ -104,7 +229,7 @@ inline Form classify(std::span<const uint8_t> bytes) {
             constexpr std::string_view family[]{"vfma132","vfma213","vfma231"};
             return vex(family[(op>>4)-9],op&1?(control&128?64:32):width);
         }
-        return {"vex_unknown"};
+        return extra_vex_family(map,op,p==2?control&0x7f:control,at(p+1),vex);
     }
 
     unsigned i=0;
