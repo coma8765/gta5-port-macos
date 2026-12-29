@@ -109,6 +109,34 @@ void mixed_copy_test() {
             catch (const std::runtime_error& e) { check(reason==e.what()); return; }
             check(false);
         };
+        // The first projection lacks even the last SH register table.
+        denied("indexed_dependency_overflow",[&] { (void)inventory.independent_graphics(); });
+        {
+            auto small = root;
+            auto& packet = small.commands.words;
+            packet.erase(packet.begin(),packet.begin()+10);
+            // An ordinary WAIT reuses part of the dispatch constants.
+            // Keep the complete backing even on a cache hit. Program and
+            // other compute-only inputs stay in the checked inventory.
+            packet.insert(packet.end(),{0xc0053c00,0x13,constants+4,0,0,UINT32_MAX,0x19});
+            write(stream,packet);
+            write(desc,std::array<Word,4>{stream,0,Word(packet.size()),0});
+            const auto full = IndexedLiveInventory::capture(*engine,mappings,shaders,small,desc,vm,true);
+            const auto& projection = full.diagnostic();
+            check(!full.independent_graphics().overflow.empty());
+            check(projection.resources.size()==gpu::max_submission_resources);
+            check(std::ranges::any_of(projection.resources,[&](const auto& r) {
+                return r.address==constants && r.bytes.size()>=48;
+            }));
+            check(std::ranges::none_of(projection.resources,[&](const auto& r) {
+                return r.address==header || r.address==store_code;
+            }));
+            const std::array projected_offsets{offsets[0]-10,offsets[1]-10};
+            auto projected = capture_indexed_work(full,projected_offsets,verify);
+            check(projected.launches.size()==2 && projected.launches.front().copy);
+            write(stream,words);
+            write(desc,std::array<Word,4>{stream,0,Word(words.size()),0});
+        }
         denied("missing_range",[&] { capture_indexed_work(frame,offsets,verify); });
         denied("invalid_indexed_table",[&] { inventory.table(table,8); });
         denied("invalid_indexed_compute_state",[&] {
