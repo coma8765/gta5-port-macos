@@ -16,7 +16,7 @@ label = event['label']['name'] if event['action'] == 'labeled' else ''
 mode = {'metal-photo': 'photo', 'metal-video': 'video'}.get(label, 'check')
 run = '/actions/runs/' + env['GITHUB_RUN_ID']
 issue = '/issues/' + str(pr['number'])
-start = time.time()
+start = time.monotonic()
 
 
 def api(path, data=None, method=None):
@@ -33,7 +33,7 @@ def request():
     result.write_text(key + ' ' + mode)
     result.replace('/tmp/metal-request')
     while not result.exists():
-        if time.time() - start > (15 if mode == 'check' else 273):
+        if time.monotonic() - start > (15 if mode == 'check' else 273):
             raise TimeoutError
         time.sleep(.05)
     info = json.loads(result.read_text())
@@ -46,7 +46,9 @@ lines = [marker, f'### Metal {mode} · Apple M1 Pro · [`{sha[:10]}`](https://gi
 ok = False
 try:
     key, info = request()
-    lines.append(f"Host dispatch {info['start'] - start:.2f} s from step start. Host work {info['seconds']:.2f} s.")
+    # The Linux VM and macOS host clocks can differ by tens of milliseconds.
+    overhead = time.monotonic() - start - info['seconds']
+    lines.append(f"Bridge round trip excluding host work {overhead:.2f} s. Host work {info['seconds']:.2f} s.")
     lines.append(info['message'])
     if info.get('file'):
         lines.append(f"Private capture on the Mac at `~/ps5-metal-ci/captures/{key}/{info['file']}`.")
