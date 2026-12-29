@@ -244,21 +244,21 @@ def make_native(root, llvm):
     (root / "native-duplicate").write_bytes(data)
 
 
-def make_offline(root, llvm):
+def offline_image(root, llvm, filename, names):
     # Two lazy functions and three declarations without relocation uses.
-    names = ["libSceSsl", "libSceIme", "libSceRandom", "libSceContentExport"]
+    assert len(names) == 4
     deps = [item for name in names for item in (name + ".prx", name, name + "Pad")]
     deps.append("policy")
     for dep in deps:
         library(root, llvm, dep, ".text\nret")
-    assemble(root, llvm, "offline", """
+    assemble(root, llvm, filename, """
         .text
         .global _start
         _start: call MissingCallXXXX@PLT
                 call AnotherCallXXXX@PLT
                 ret
     """, "-pie", "--unresolved-symbols=ignore-all", "-z", "lazy", "--no-as-needed", *deps)
-    data = bytearray((root / "offline").read_bytes()).replace(b"MissingCallXXXX", b"MissingCall#D#A")
+    data = bytearray((root / filename).read_bytes()).replace(b"MissingCallXXXX", b"MissingCall#D#A")
     data = data.replace(b"AnotherCallXXXX", b"AnotherCall#D#A")
     struct.pack_into("<H", data, 7, 0x209)
     struct.pack_into("<H", data, 16, 0xfe10)
@@ -277,6 +277,23 @@ def make_offline(root, llvm):
     policy = dynamic + len(names) * 48
     assert struct.unpack_from("<Q", data, policy)[0] == 1
     struct.pack_into("<QQ", data, policy, 0x60000001, 0)
+    return data, dynamic, policy
+
+
+def make_offline(root, llvm):
+    names = ["libSceRemoteplay", "libSceRtc", "libSceAudio3d", "libSceRandom"]
+    data, _, policy = offline_image(root, llvm, "services", names)
+    (root / "services").write_bytes(data)
+    for variant, suffix in (("rtc", b"#C#B"), ("audio", b"#B#C"), ("cross", b"#C#A")):
+        (root / ("services-" + variant)).write_bytes(data.replace(b"AnotherCall#D#A", b"AnotherCall" + suffix))
+    obj = data.copy()
+    obj[first_symbol_info(obj)] = 0x11  # STB_GLOBAL | STT_OBJECT
+    (root / "services-data").write_bytes(obj)
+    struct.pack_into("<Q", data, policy, 24)
+    (root / "services-now").write_bytes(data)
+
+    names = ["libSceSsl", "libSceIme", "libSceRandom", "libSceContentExport"]
+    data, dynamic, policy = offline_image(root, llvm, "offline", names)
     (root / "offline").write_bytes(data)
     ime = data.replace(b"AnotherCall#D#A", b"AnotherCall#C#B")
     (root / "offline-unused-call").write_bytes(ime)

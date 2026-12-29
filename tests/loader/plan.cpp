@@ -655,6 +655,48 @@ static void check_scoped_native(const fs::path& root) {
     check(build(files, empty).blockers.at(0) == "eboot.bin:missing_dependency:audio.prx");
 }
 
+static void check_scoped_services(const fs::path& root) {
+    LinkOptions options;
+    options.scoped_native = true;
+    options.native_dependencies.push_back({"libSceRtc.prx", "libSceRtc", "libSceRtc", 257, 1, 0x209,
+        NativeStartup::stateless, {{"AnotherCall", SymbolKind::function, 0x71000000}}});
+    ps5::runtime::live_profile::add_offline_dependencies(options);
+    ps5::runtime::live_profile::extend_scoped_dependencies(options);
+    auto trial = [&](const char* name) {
+        return build({{"eboot.bin", load(root / name)}}, options);
+    };
+    const auto plan = trial("services");
+    check(plan.blockers.empty() && plan.bindings.size() == 2);
+    check(plan.stateless_dependencies == std::set<std::string>{
+        "libSceRemoteplay.prx", "libSceRtc.prx", "libSceAudio3d.prx", "libSceRandom.prx"});
+    for (const auto& b : plan.bindings)
+        check(b.required.module == "libSceRemoteplay.prx" && b.required.version == "257/1" &&
+              b.decision == BindingDecision::deferred && b.deferred && !b.selected && !b.value &&
+              b.reason == "unresolved_symbol");
+    const auto rtc = trial("services-rtc");
+    check(rtc.blockers.empty() && std::ranges::any_of(rtc.bindings, [](const auto& b) {
+        return b.required.module == "libSceRtc.prx" && b.selected && b.selected->address == 0x71000000;
+    }));
+    for (auto name : {"services-now", "services-data", "services-audio"})
+        check(trial(name).blockers.at(0) == "unsupported_native_startup");
+    check(trial("services-cross").blockers.at(0) == "module_mismatch");
+    for (auto name : {"libSceRemoteplay.prx", "libSceRtc.prx", "libSceAudio3d.prx"}) {
+        auto& catalog = options.native_dependencies;
+        auto dep = std::ranges::find(catalog, name, &NativeDependency::dependency);
+        check(dep != catalog.end());
+        ++dep->module_bits;
+        check(trial("services").blockers.at(0) == "version_mismatch");
+        --dep->module_bits;
+        auto guest = load(root / name);
+        guest[7] = 9;
+        guest[8] = 2;
+        guest[16] = 0x18;
+        guest[17] = 0xfe;
+        check(build({{"eboot.bin", load(root / "services")}, {"sce_module/" + std::string(name), guest}},
+                    options).blockers.at(0) == "ambiguous_dependency");
+    }
+}
+
 static void check_offline(const fs::path& root) {
     LinkOptions options;
     options.scoped_native = true;
@@ -954,6 +996,7 @@ int main(int argc, char** argv) {
     check_native_profile(extra);
     check_scoped_native(extra);
     check_offline(extra);
+    check_scoped_services(extra);
     check_console_lazy(extra);
     check_console_imports(extra);
     check_calls(extra/"calls");
