@@ -43,8 +43,8 @@ struct Selection {
     }
 };
 
-std::string offer_pair(const Mapping& image, const NativeDependency& dep, const std::string& suffix,
-                       std::set<uint64_t>& addresses, LinkOptions& out) {
+std::string offer_pair(const Plan& plan, const NativeDependency& dep, const std::string& suffix,
+                       std::map<uint64_t, const NativeExport*>& addresses, LinkOptions& out) {
     std::set<std::string> nids;
     for (const auto& exp : dep.exports) {
         if (!valid_nid(exp.nid)) return "invalid_native_identifier";
@@ -52,11 +52,15 @@ std::string offer_pair(const Mapping& image, const NativeDependency& dep, const 
         if (exp.kind != SymbolKind::function && exp.kind != SymbolKind::data)
             return "unknown_provider_kind";
         if (exp.convention != native_convention(exp.kind)) return "calling_convention_mismatch";
-        if (!exp.address || exp.address >= (1ull << 47) || !addresses.insert(exp.address).second)
+        // The same catalog export may be requested with different local
+        // suffixes. Distinct exports may never claim the same address.
+        if (!exp.address || exp.address >= (1ull << 47) ||
+            addresses.try_emplace(exp.address, &exp).first->second != &exp)
             return "invalid_provider_address";
-        for (const auto& s : image.module.segments)
-            if (exp.address >= image.bias + s.vaddr && exp.address - image.bias - s.vaddr < s.memsz)
-                return "invalid_provider_address";
+        for (const auto& image : plan.modules)
+            for (const auto& s : image.module.segments)
+                if (exp.address >= image.bias + s.vaddr && exp.address - image.bias - s.vaddr < s.memsz)
+                    return "invalid_provider_address";
         SymbolIdentity id{dep.dependency, dep.abi,
                           version(dep.module_bits, dep.library_bits),
                           exp.kind, exp.nid + suffix};
@@ -96,14 +100,14 @@ std::string qualify_native(const Plan& plan, const std::vector<NativeDependency>
 
     std::set<char> modules, libraries;
     std::map<std::string, const NativeDependency*> suffixes;
-    std::set<uint64_t> addresses;
+    std::map<uint64_t, const NativeExport*> addresses;
     for (const auto& [name, match] : requested) {
         if (auto error = match.error(); !error.empty()) return error;
         const auto& suffix = m.import_hints.at(name).suffix;
         if (!modules.insert(suffix[3]).second || !libraries.insert(suffix[1]).second)
             return "ambiguous_native_tags";
         suffixes.emplace(suffix, match.selected);
-        if (auto error = offer_pair(image, *match.selected, suffix, addresses, out); !error.empty())
+        if (auto error = offer_pair(plan, *match.selected, suffix, addresses, out); !error.empty())
             return error;
     }
 
@@ -171,20 +175,30 @@ std::string qualify_offline(const NativeDependency& dep, const NativeImports& im
 
 // Module and library IDs are separate namespaces. The undefined symbol
 // selects a pair; descriptor order does not associate a library with a module.
-std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
-                           const std::vector<NativeDependency>& catalog, LinkOptions& out,
-                           std::set<std::string>& stateless) {
-    if (plan.modules.size() != 1) return "ambiguous_dependency";
-    const auto& image = plan.modules.front();
+std::string qualify_scoped(const Plan& plan, const Mapping& image, const NativeImports& imports,
+                           const LinkOptions& options, ScopedOffers& offers,
+                           std::map<uint64_t, const NativeExport*>& addresses) {
+    auto& out = offers.runtime;
+    auto& stateless = offers.stateless;
+    const auto& catalog = options.native_dependencies;
     const auto& m = image.module;
-    if (!imports.valid || m.elf_type != 0xfe10 || imports.abi != m.abi ||
-        imports.modules.size() != m.dependencies.size()) return "invalid_native_tags";
-    // A nested native image is inventory only. It cannot contribute
-    // exports or satisfy the dependency without a matching catalog pair.
+    if (!imports.valid || m.elf_type != (&image == &plan.modules.front() ? 0xfe10 : 0xfe18) ||
+        imports.abi != m.abi || imports.modules.size() != m.dependencies.size())
+        return "invalid_native_tags";
     std::set<std::string_view> observed;
+    std::map<std::string_view, const Mapping*> guests;
     for (const auto& c : m.candidates) {
         if (c.reason == "module_read_limit") return c.reason;
         if (c.reason == "missing_dependency") continue;
+        if (c.reason.empty()) {
+            auto child = std::ranges::find(plan.modules, c.path, &Mapping::name);
+            if (child == plan.modules.end() || child->module.elf_type != 0xfe18 ||
+                !observed.insert(c.dependency).second) return "ambiguous_dependency";
+            if (auto error = match_application_library(*child, imports, c.dependency, options);
+                !error.empty()) return error;
+            guests.emplace(c.dependency, &*child);
+            continue;
+        }
         // A non-ELF, non-SELF .sprx alias in fakelib cannot supply any
         // guest exports. Keep it visible to offline and duplicate checks.
         // Only a matching stateless provider can satisfy the dependency.
@@ -221,9 +235,30 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
         auto& kind = kinds[name];
         if (kind && ref.type && kind != ref.type) return "conflicting_import_kind";
         if (ref.type) kind = ref.type;
-        requested.try_emplace(Pair{mod.dependency, lib.name}, Request{&ref});
-        out.imports[{image.name, ref.symbol_index}] = {
-            mod.dependency, m.abi, version(mod.version, lib.version), SymbolKind::unknown, name};
+        auto& id = out.imports[{image.name, ref.symbol_index}];
+        id = {mod.dependency, m.abi, version(mod.version, lib.version), SymbolKind::unknown, name};
+        auto mapped = guests.find(mod.dependency);
+        if (mapped == guests.end()) {
+            requested.try_emplace(Pair{mod.dependency, lib.name}, Request{&ref});
+            continue;
+        }
+        // match_application_library checked the exact pair, revision and kind.
+        // Only translate the suffix for a validated addressable definition.
+        const auto& child = *mapped->second;
+        const auto& libs = child.module.native_exports->libraries;
+        auto exported = std::ranges::find_if(libs, [&](const auto& item) {
+            return item.second.name == lib.name;
+        });
+        if (exported == libs.end()) return "module_mismatch";
+        const auto symbol = ref.nid + "#" + native_alphabet.at(exported->first) + "#A";
+        auto address = child.exports.find(symbol);
+        if (address == child.exports.end()) return "unresolved_symbol";
+        auto provided = child.functions.contains(symbol) ? SymbolKind::function : SymbolKind::data;
+        if (provided != (ref.type == 2 ? SymbolKind::function : SymbolKind::data))
+            return "symbol_kind_mismatch";
+        Provider provider{id, ProviderSource::guest, address->second};
+        provider.identity.kind = provided;
+        offers.guest.try_emplace(name, &child, std::move(provider));
     }
 
     // Select an exact revision before offering any symbols. Offline proofs
@@ -254,13 +289,12 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
             return "ambiguous_dependency";
     }
 
-    std::set<uint64_t> addresses;
     for (const auto& [pair, request] : requested) {
         if (!request.match.offered) continue; // Preserve eager and lazy missing-import policy.
         if (auto error = request.match.error(); !error.empty()) return error;
         const auto& dep = *request.match.selected;
         const auto suffix = m.symbols.at(request.ref->symbol_index).name.substr(11);
-        if (auto error = offer_pair(image, dep, suffix, addresses, out); !error.empty())
+        if (auto error = offer_pair(plan, dep, suffix, addresses, out); !error.empty())
             return error;
         stateless.insert(dep.dependency);
     }
