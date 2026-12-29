@@ -248,6 +248,16 @@ def lower(i, operand=None):
         emit(f'value = {result};')
         emit(f'std::memcpy(p, &value, {a.size});')
         return out, [end], None
+    if op == 'blsi':
+        require(len(args) == 2 and all(x.type == X86_OP_REG and x.size == 4 for x in args))
+        # VEX.NDD.LZ.0F38.W0, with only B and vvvv selecting registers.
+        require(i.size == 5 and i.bytes[0] == 0xc4 and i.bytes[1] in (0xe2, 0xc2)
+                and not (i.bytes[2] & 0x87))
+        emit(f'const uint32_t src = uint32_t({read(args[1])});')
+        emit('const uint32_t result = src & (0u - src);')
+        write(a, 'result')
+        emit('m.flags = (m.flags & ~0x8d5u) | (result ? 1u : 64u) | ((result >> 31) << 7);')
+        return out, [end], None
     if op in ('shlx', 'shrx', 'sarx', 'andn', 'bextr', 'bzhi', 'rorx'):
         # VEX.L=0. BMI data and shift counts are GPRs, not XMM registers.
         require(len(args) == 3 and a.type == X86_OP_REG and bits in (32, 64))
@@ -357,6 +367,14 @@ def lower(i, operand=None):
         # CMOV always reads memory. A false r32 move also clears the high half.
         rhs = read(args[1])
         write(a, f'm.cond({COND.index("j" + op[4:])}) ? {rhs} : {read(a)}')
+    elif op == 'mul':
+        require(len(args) == 1 and a.type == X86_OP_REG and bits == 64)
+        require(i.size == 3 and i.bytes[0] in (0x48, 0x49))
+        # The multiplier can alias either output. Match IMUL's undefined flags.
+        emit(f'const auto product = __uint128_t(m.r[0]) * {read(a)};')
+        emit('m.r[0] = m.logic(uint64_t(product), 64);')
+        emit('m.r[2] = uint64_t(product >> 64);')
+        emit('m.flags |= product >> 64 ? 0x801u : 0u;')
     elif op == 'imul':
         require(a.type == X86_OP_REG and bits in (16, 32, 64) and len(args) in (2, 3))
         require(len(args) == 2 or args[2].type == X86_OP_IMM)
@@ -384,6 +402,17 @@ def lower(i, operand=None):
             emit('if (quotient != int32_t(quotient)) return;')
         emit(f'm.r[0] = uint{bits}_t(quotient);')
         emit(f'm.r[2] = uint{bits}_t(dividend % divisor);')
+    elif op == 'rol':
+        require(len(args) == 2 and bits == 32 and a.type == X86_OP_REG)
+        require(args[1].type == X86_OP_REG and i.reg_name(args[1].reg) == 'cl')
+        require(i.size == 2 or (i.size == 3 and i.bytes[0] in (0x40, 0x41)))
+        emit(f'const unsigned count = {read(args[1])} & 31;')
+        emit(f'const uint32_t result = std::rotl(uint32_t({read(a)}), count);')
+        emit('if (count) {')
+        emit('    const unsigned carry = result & 1;')
+        emit('    m.flags = (m.flags & ~0x801u) | carry | (((result >> 31) ^ carry) << 11);')
+        emit('}')
+        write(a, 'result')
     elif op in ('shl', 'shr', 'sar'):
         require(len(args) == 2 and a.type == X86_OP_REG)
         b = args[1]
