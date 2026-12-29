@@ -68,6 +68,35 @@ void probe(Engine& cpu, uint64_t& pc, uint8_t op, bool wide, Source form,
     pc += 64;
 }
 
+void string_results(Engine& cpu, uint64_t& pc) {
+    // An ordered prefix at byte 15 of a full register must set bit 15.
+    // Alias the mask destination with the right input, including dirty YMMH.
+    Bytes left{1,2,3}, right, expected{}, actual{};
+    right.fill(0xff);
+    right[15] = 1;
+    expected[1] = 0x80;
+    const uint8_t program[]{
+        0xc5,0xfe,0x6f,0x0f,            // vmovdqu ymm1,[rdi]
+        0xc5,0xfe,0x6f,0x47,32,         // vmovdqu ymm0,[rdi+32]
+        0xc4,0xe3,0x79,0x61,0xc8,12,    // vpcmpestri xmm1,xmm0,12
+        0x49,0x89,0xc8,                 // mov r8,rcx
+        0xc4,0xe3,0x79,0x63,0xc8,12,    // vpcmpistri xmm1,xmm0,12
+        0xc4,0xe3,0x79,0x62,0xc8,12,    // vpcmpistrm xmm1,xmm0,12
+        0xc5,0xfe,0x7f,0x47,64,         // vmovdqu [rdi+64],ymm0
+        0x9c,0x58,0xcc                  // pushfq, pop rax, int3
+    };
+    cpu.write(pc, program);
+    cpu.write(data, left);
+    cpu.write(data + 32, right);
+    const auto id = cpu.create({.rip=pc, .rsp=data+512, .rax=3, .rdi=data, .rdx=16, .rcx=UINT64_MAX});
+    const auto result = cpu.run(id, 16, std::chrono::steady_clock::now() + 3s);
+    cpu.read(data + 64, actual);
+    if (result.reason != Reason::service || result.trap_pc != pc + sizeof(program) - 1 ||
+        result.state.r8 != 15 || result.state.rcx != 15 || (result.state.rax & 0x8d5) != 0x81 ||
+        actual != expected) throw std::runtime_error("packed string indices, mask or flags");
+    pc += 64;
+}
+
 void wide_logical(Engine& cpu) {
     // VPTEST must retain the two input banks, and must clear PF/AF/SF/OF
     // left by ADD even when just one non-sign bit decides the result.
@@ -187,6 +216,7 @@ int main(int argc, char** argv) try {
     cpu->map(data, 4096, 6);
     wide_logical(*cpu);
     auto pc = code;
+    string_results(*cpu, pc);
     for (uint8_t op : {0x0e, 0x0f}) {
         for (bool wide : {false, true}) {
             probe(*cpu, pc, op, wide, Source::self, 0, 1);

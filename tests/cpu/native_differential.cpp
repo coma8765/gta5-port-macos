@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 using namespace ps5::cpu;
@@ -206,6 +207,40 @@ void seed_sse(const Op& op, Model& m, uc_engine* u, unsigned k) {
     }
 }
 
+// Keep the same edge cases in both split registers and m128/m256.
+void seed_comparisons(Model& m, uc_engine* u, std::string_view name, unsigned k) {
+    using Words = std::array<uint64_t,4>;
+    auto set = [&](unsigned reg, const Words& v) {
+        std::memcpy(m.lo[reg],v.data(),16);
+        std::memcpy(m.hi[reg],v.data()+2,16);
+        check(uc_reg_write(u,UC_X86_REG_YMM0+reg,v.data()));
+    };
+    Words a{}, b{};
+    constexpr uint64_t sign = 1ULL << 63;
+    if (name == "vpmovmskb eax, ymm2" && k < 32) {
+        b[k/8] = 0x80ULL << (8*(k%8));
+        set(2,b);
+        return;
+    }
+    if (k < 2 && (name.starts_with("vpcmpgt") || name.starts_with("vpcmpeqw") ||
+                  name.starts_with("vpmin") || name.starts_with("vpmax"))) {
+        a = {sign, INT64_MAX, 0x8000808080007fff, 0xffff00007f0080ff};
+        b = {INT64_MAX, sign, 0x7fff7f7f7fff8000, a[3]};
+        if (k) std::swap(a,b);
+    } else if (k < 8 && (name.starts_with("vtest") || name.starts_with("vptest"))) {
+        // All four CF/ZF pairs. Alternate banks and include non-sign bits.
+        const unsigned off = k & 4 ? 2 : 0;
+        a[off] = sign;
+        b[off] = k & 1 ? sign : 0;
+        if (name.starts_with("vtest")) b[off] |= 1;
+        b[off+1] = k & 2 ? sign : 0;
+    } else return;
+    set(1,a);
+    set(2,b);
+    std::memcpy(m.bytes.data()+36,b.data(),32);
+    check(uc_mem_write(u,data+36,b.data(),32));
+}
+
 bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsigned length) {
     auto* u = mem.u;
     uint64_t next{};
@@ -236,17 +271,19 @@ int main() try {
     check_conversions();
     check_dot();
     check_packed_math();
+    check_predicates();
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
-    check_predicates();
     check(uc_mem_map(u,code,code_size+6*4096,5));
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u,data,4096};
     // Unicorn may translate past a single-step stop. Populate adjacent
     // instructions before allowing any translated blocks to be cached.
     auto address = [](unsigned i) { return i < 3 ? code+code_size+i*8192+4095 : code+i*32; };
-    for (unsigned i = 0; i < std::size(ops); ++i)
+    for (unsigned i = 0; i < std::size(ops); ++i) {
+        check_strings<Model>(ops[i]);
         check(uc_mem_write(u,address(i),ops[i].bytes,ops[i].length));
+    }
     check_crypto(u);
     check_insertq(u, code + code_size + 5*4096 + 2048);
     unsigned accepted = 0, declined = 0;
@@ -264,7 +301,6 @@ int main() try {
             // against the checked correction path at the actual split.
             const auto pc = address(i);
             const auto& op = ops[i];
-            check_strings<Model>(op);
             if (std::strncmp(op.name,"vdivss ",7) == 0) {
                 Model m;
                 auto scoped_rng = rng;
@@ -398,8 +434,11 @@ int main() try {
                     std::memcpy(m.bytes.data()+36,&m.lo[2][0],8);
                     check(uc_mem_write(u,data+36,&m.lo[2][0],8));
                 }
+                seed_comparisons(m,u,op.name,k);
                 const State before = m;
                 op.run(m);
+                if (k < 32 && std::string_view(op.name) == "vpmovmskb eax, ymm2" &&
+                    (!m.ok || m.r[0] != (1ULL << k))) throw std::runtime_error("byte sign order");
                 if (imc && (m.ok != vex128::available || (m.ok && !k && uint32_t(m.lo[dst][0]) != 0x0b0d090eu)))
                     throw std::runtime_error("incorrect VAESIMC column");
                 if (update && m.ok != (k < 60 || k > 62))
