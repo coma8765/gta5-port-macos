@@ -123,3 +123,28 @@ cpu.native_static and cpu.native_owner controls and the cpu.native_static_discov
 cpu.native_graph_plan and cpu.native_startup tests. The static loop requires
 positive ARM_REGIONS charges in addition to native retirement. The wrong-image
 control must execute zero generated instructions.
+
+## Require native execution in scoped benchmarks
+
+Use the signed worker printed by the preparation command above (omit
+`--launch`). Pass the same game source to the worker and benchmark.
+
+```sh
+python3 -B tools/first_submission.py "$WORKER" "$GAME" --native-arm64
+python3 -B tools/skip_draw.py "$WORKER" "$GAME" --native-arm64 --flips 181
+```
+
+The scoped selector requires a compatible generated program and successful
+admission before execution. Checked fallback remains available for uncovered
+instructions. The generic packaged startup test keeps its existing defaults.
+The first command measures through the first graphics packet. The second
+validates counters for every flip and reports the share of precompiled
+guest charges between flips 1 and 181. Neither result measures rendered
+gameplay or the percentage of dispatcher calls. The trained coverage gate
+remains separate.
+
+For offline investigation, run
+`python3 -B tools/audit_static_candidates.py RX_FILE BASE ENTRY` on the
+loader-extracted image. It counts direct call targets and short conditional
+backedges outside entry-rooted discovery. Embedded data can resemble code.
+These counts are speculative and never change the production inventory.

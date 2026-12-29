@@ -33,7 +33,7 @@ def check(build, fixture, folder):
     second, _ = prepare(b)
     assert first[0] != second and prepare(a) == (first[0], True)
     for worker, source, count in [(first[0], a, 11), (second, b, 23), (first[0], b, None)]:
-        p = subprocess.run([worker, source, '--execute-session', '--validate-runtime'],
+        p = subprocess.run([worker, source, '--execute-session', '--native-arm64', '--validate-runtime'],
                            env=env, capture_output=True, text=True, timeout=240)
         assert p.returncode == 1, (p.returncode, p.stderr[-500:])
         info = json.loads(p.stdout)

@@ -426,7 +426,7 @@ void arm_runtime_defaults() {
         throw std::logic_error("ignored ARM preset setter failure");
     auto unsupported = combined;
     unsupported.arm_runtime = ArmRuntime::unavailable;
-    for (auto request : {CpuRequest::automatic, CpuRequest::fex}) {
+    for (auto request : {CpuRequest::automatic, CpuRequest::native_arm64, CpuRequest::fex}) {
         try {
             select_cpu(request, unsupported, {});
         } catch (const std::invalid_argument& error) {
@@ -576,11 +576,15 @@ void backend_requirements() {
     reject(CpuRequest::fex, unchecked, scoped);
     reject(CpuRequest::fex_aot, full, scoped);
     reject(CpuRequest::rosetta, full, scoped);
+    if (cpu_selector("--native-arm64") != CpuRequest::native_arm64)
+        throw std::logic_error("missing ARM64 selector");
+    reject(CpuRequest::native_arm64, full, scoped);
+    reject(CpuRequest::native_arm64, full, {});
     auto generated = full;
     generated.arm_runtime = ArmRuntime::required;
     generated.automatic = generated.primary_compatible = false;
     for (auto needs : {CpuRequirements{}, scoped}) {
-        for (auto request : {CpuRequest::automatic, CpuRequest::fex}) {
+        for (auto request : {CpuRequest::automatic, CpuRequest::native_arm64, CpuRequest::fex}) {
             const auto plan = select_cpu(request, generated, needs);
             if (plan.backend != Backend::fex || !plan.primary_defaults || plan.arm_runtime != ArmRuntime::required)
                 throw std::logic_error("generated selection depends on environment");
@@ -589,6 +593,7 @@ void backend_requirements() {
                              CpuRequest::unicorn, CpuRequest::plain, CpuRequest::rosetta})
             reject(request, generated, needs);
     }
+    reject(CpuRequest::native_arm64, generated, checkpoint);
     expect(CpuRequest::automatic, generated, checkpoint, Backend::unicorn);
     const auto baseline = cpu_capabilities([](const char*) -> const char* { return nullptr; });
     for (const char* key : {"PS5_FEX_N0", "PS5_FEX_TRAIN_EDGES", "PS5_FEX_COVERAGE",

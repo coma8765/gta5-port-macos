@@ -5,9 +5,10 @@
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
-enum class CpuRequest { automatic, unicorn, batches, plain, native_blocks, rosetta, fex, fex_aot };
+enum class CpuRequest { automatic, native_arm64, unicorn, batches, plain, native_blocks, rosetta, fex, fex_aot };
 
 inline std::optional<CpuRequest> cpu_selector(std::string_view flag) {
+    if (flag == "--native-arm64") return CpuRequest::native_arm64;
     if (flag == "--unicorn") return CpuRequest::unicorn;
     if (flag == "--experimental-fexcore") return CpuRequest::fex;
     if (flag == "--experimental-fexcore-aot") return CpuRequest::fex_aot;
@@ -56,11 +57,12 @@ inline CpuPlan select_cpu(CpuRequest request, CpuCapabilities caps, CpuRequireme
     if (caps.arm_runtime != ArmRuntime::none) {
         if (caps.arm_runtime == ArmRuntime::unavailable || !caps.fex || !caps.checked)
             throw std::invalid_argument("arm_runtime_unavailable");
-        if (request != automatic && request != fex)
+        if (request != automatic && request != native_arm64 && request != fex)
             throw std::invalid_argument("arm_runtime_requires_native");
         return {Backend::fex, true, ArmRuntime::required};
     }
     switch (request) {
+    case native_arm64: throw std::invalid_argument("arm_runtime_unavailable");
     case automatic:
         if (caps.automatic && caps.checked && caps.fex && (!needs.checked_primary_only || caps.primary_compatible))
             return {Backend::fex, true};

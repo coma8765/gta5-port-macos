@@ -48,6 +48,8 @@ inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::pa
     const bool execute = argc > 2 && std::string_view(argv[2]) == "--execute-launch";
     const auto request = argc > 3 ? cpu_selector(argv[3]) : std::nullopt;
     if (request) {
+        if (*request == CpuRequest::native_arm64)
+            throw std::invalid_argument("native_arm64_requires_scoped_session");
         if (!execute && *request == CpuRequest::unicorn)
             throw std::invalid_argument("unicorn_requires_execute_launch");
         if (!execute && (*request == CpuRequest::fex || *request == CpuRequest::fex_aot))
