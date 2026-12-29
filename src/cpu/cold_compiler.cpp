@@ -296,21 +296,26 @@ struct Builder {
         }
         if (op==0x0f) why="extended";
         if (op==0xe8 || op==0xc3 || op==0xff) why="control";
-        if (i>=s.size()) return 0;
+        const bool movzx=op==0x0f && i<s.size() && s[i]==0xb6;
+        if (movzx) ++i;
+        if (i>=s.size() || (movzx && s[i]>=0xc0)) return 0;
         const unsigned modrm=s[i++];
         const unsigned rm=(modrm&7) | ((rex&1)<<3), reg=((modrm>>3)&7) | ((rex&4)<<1);
         if (modrm<0xc0) {
             // A data operand is a separate block. A failed proof cannot
             // skip a prior register change or replay a completed store.
-            if (b.count || (op!=0x8b && op!=0x89 && op!=0x8d && op!=0x63)) return 0;
+            if (b.count || (!movzx && op!=0x8b && op!=0x89 && op!=0x8d && op!=0x63)) return 0;
             auto m=decode_operand(s);
-            if (!m.length || (m.width!=4 && m.width!=8)) return 0;
+            if (!m.length || (movzx ? m.width!=1 : m.width!=4 && m.width!=8)) return 0;
             b.operand=m;
             if (m.store) {
                 load(m.reg,8,wide);
                 word(wide?0xc89ffc28:0x889ffc28); // STLR X8/W8,[X1]
             } else {
                 if (m.lea) word(wide?0xaa0103e8:0x2a0103e8); // MOV X8/W8,X1/W1
+                // LDARB reads one byte and clears the upper bits for
+                // either destination width without changing flags.
+                else if (movzx) word(0x08dffc28); // LDARB W8,[X1]
                 else {
                     // REX.W MOVSXD has a 64-bit result but reads exactly four bytes.
                     word(m.width==8?0xc8dffc28:0x88dffc28); // LDAR X8/W8,[X1]

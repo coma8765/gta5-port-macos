@@ -240,3 +240,31 @@ and 257 proofs. Each case had 256 taken edges and 193 weighted edges.
 Neither queued a job. The arithmetic control queued its first job on the
 64th taken edge. Both trace modes matched Unicorn state. Promotion behavior
 is unchanged. Gameplay attribution requires a new instrumented replay.
+
+## Byte loads (#1165)
+
+The cold owner now lowers `0F B6 /r` memory sources with 32- or 64-bit
+destinations. The shared address decoder handles SIB, displacement and
+RIP-relative addressing. Compute the address before assigning an aliased
+destination. Borrow exactly one byte through the ordinary access path.
+`LDARB W8,[X1]` clears the upper bits, including for REX.W, and leaves
+flags untouched. An unavailable grant exits at the original PC. Register
+sources and operand-size or segment overrides stay checked.
+
+Run `cpu.cold_movzx` for Unicorn parity, fault boundaries, truncated
+instructions, rights changes, remapping, GPU watches and fences. To time
+the same page scan, invoke `cold_movzx_test --bench` with
+`PS5_EXPERIMENT_ARM_COLD=1 PS5_FEX_PRIMARY=1 PS5_FEX_CONTINUOUS=1
+PS5_FEX_PREFIX_POLLS=1 PS5_FEX_AOT_CACHE=`. A signed Release fixture
+with memory statistics enabled compared the previous owner against this
+one on a shared Apple M3 Pro. Each process ran one warm-up and 31 timed
+scans of 4,096 bytes. Times include the arithmetic and branch on each byte.
+
+| Owner | First scan checked attempts | Median / p95 / max thread CPU µs |
+|---|---:|---:|
+| Before byte lowering | 4,097 | 380.875 / 392.333 / 397.541 |
+| Native byte load | 0 | 69.292 / 72.125 / 77.208 |
+
+The native scan used one proof and 4,095 reuses. The load stays in its own
+leaf, so the two-block cycle still requires separate promotion work.
+These synthetic results do not measure application startup or gameplay.
