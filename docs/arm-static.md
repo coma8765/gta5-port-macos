@@ -357,15 +357,21 @@ For offline comparisons pass the same provider to `static_inventory` using
 The provider checks unsigned fallthrough guards and RIP-relative bases,
 then reads signed table-relative dwords or absolute runtime pointers.
 For a 32-bit comparison it requires a zero-extended index before using
-the full register. It tracks 32-bit conditional moves back to a defining
-move and recognizes matching stack spills of the pre-subtraction index.
+the full register. A 32-bit ADD with an immediate bias also clears the
+high half. The provider tracks conditional moves back to a defining write
+and recognizes matching stack spills of the pre-subtraction index.
+For a byte or word subtraction, the preceding MOVZX must copy that exact
+low register into the value saved by the full-width spill. The reload
+must use the same stack slot and the subtraction must preserve its base.
 A frame-pointer spill needs a local zero-extension proof. Interleaved
 VMOVSD, VCVTSD2SS and MOVZX instructions must target registers and
 preserve the registers used to load the table and select the destination.
 
 A virtual slot requires an immutable receiver and a constant slot in its
-immutable table. The provider examines up to 256 cases per switch and
-16,384 slots per round. Shared discovery handles boundaries and recursion.
+immutable table. Virtual slots retain their 256-entry limit. The provider
+examines up to 1,024 cases per switch and 16,384 slots per round.
+The entire switch table must fit in one immutable range.
+Shared discovery handles boundaries and recursion.
 New starts do not specialize the branch. A changed or unrecognized target
 still goes through the existing dynamic lookup and checked fallback.
 
