@@ -209,6 +209,10 @@ int main() try {
                 std::memcpy(s.page.data()+4096-e.width,b,e.width);
             }
             const bool atomic = e.op.starts_with("lock ") || e.op == "xchg";
+            // The hint uses the same indexed address as an ordinary byte read,
+            // but it must also retire when the target is beyond the mapping.
+            const bool hint = e.op == "prefetchnta";
+            const bool access = e.width && !hint;
             const bool streaming = e.op.starts_with("vmovnt");
             const bool masked = e.mask >= 0;
             const bool needs_alignment = atomic || streaming || e.op == "vmovdqa" || e.op == "vmovaps" ||
@@ -230,15 +234,15 @@ int main() try {
             const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy || fma || compare || e.transfer);
             if (unaligned) s.r[7] -= needs_alignment && e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
-            bool decline = cancel || (unaligned && needs_alignment) ||
-                           (e.width && !e.relative && (k == 28 || k == 29));
+            const bool beyond = access && !e.relative && (k == 28 || k == 29);
+            bool decline = cancel || (unaligned && needs_alignment) || beyond;
             std::optional<uint64_t> fault;
             if (masked) fault = mask_boundary(s,e,k);
             if (streaming && decline && !cancel) fault = s.r[7];
             // Checked reads retain each family's split-fault contract. The
             // denied instruction must leave both vector banks and RIP intact.
             if (e.op.starts_with("vaes") && !vex128::available) decline = true;
-            else if (e.width && !e.relative && (k == 28 || k == 29)) {
+            else if (beyond) {
                 // A zero DPPS product mask still requires the entire memory operand.
                 if (e.op == "vdpps" || e.op == "vmulpd" || e.op == "vdivpd" || e.op == "vaddsubps" ||
                     e.op == "vhaddps" || fma || e.op == "vmovhpd" || e.op == "vunpckhps" || e.op == "vcvtdq2ps" ||
@@ -283,7 +287,7 @@ int main() try {
                 decline |= s.r[2] >= divisor;
             }
             std::memcpy(page,s.page.data(),4096);
-            if (k == 30 && e.width) {
+            if (k == 30 && access) {
                 // Retire BSWAP RBX, refuse the protected access and resume
                 // at the second instruction after restoring permissions.
                 memory.protect(data,4096,e.store ? 4 : FexMemory::gpu_only);
@@ -306,8 +310,10 @@ int main() try {
             auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel,
                                       e.scoped(),false,nullptr,nullptr,s.fs);
             if (!decline && e.op == "div") expected.flags ^= (expected.flags ^ s.flags) & 0x8d5;
+            if (!decline && e.op == "lock or") expected.flags ^= (expected.flags ^ s.flags) & 0x10; // undefined AF
             std::memcpy(s.page.data(),page,4096);
-            const bool wrong_dirty = ((fma || compare) && dirty != (decline ? 0 : 1)) ||
+            const bool wrong_dirty = ((atomic || hint) && dirty) ||
+                ((fma || compare) && dirty != (decline ? 0 : 1)) ||
                 ((masked || streaming || e.legacy || e.transfer) && dirty != (!decline && !e.store ? 1u << 2 : 0));
             if (n != unsigned(!decline) || s != expected || (decline && dirty) || wrong_dirty) {
                 std::fprintf(stderr,"%s case %u retired %llu flags %x/%x\n",e.op.data(),k,n,s.flags,expected.flags);
