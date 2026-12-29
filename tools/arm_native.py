@@ -4,8 +4,12 @@ import hashlib
 import json
 import os
 from bisect import bisect_right
+from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
+
+from capstone import CS_GRP_BRANCH_RELATIVE
+from capstone.x86_const import X86_OP_IMM
 
 from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
                              X86_OP_MEM, X86_OP_REG)
@@ -74,30 +78,83 @@ def lower(i, operand=None):
         return floating(i, operand)
 
 
-def inventory(rows, count, *, allow_empty=False):
-    # Use the union of the hottest observed shapes. A missing instruction
-    # creates an exact side exit. Do not infer bytes across profile gaps.
-    code, starts, stream, observed = {}, set(), {}, set()
-    for row in sorted(rows, key=lambda r: -r['retired'])[:count]:
+@dataclass(frozen=True)
+class Candidate:
+    offset: int
+    data: bytes
+    sources: tuple[str, ...]
+    weight: int | None
+
+
+def ranked_rows(rows, count):
+    if any(type(r.get('retired')) is not int or r['retired'] < 0 for r in rows):
+        raise ValueError('invalid measured weight')
+    return sorted(rows, key=lambda r: -r['retired'])[:count]
+
+
+def candidates(rows, count, *, image=None):
+    """Normalize selected shapes relative to RX (or the first legacy span)."""
+    # Keep the stable trained cut before coalescing duplicate publications.
+    # Static discovery always contributes its entire worklist.
+    if any('retired' in r for r in rows):
+        rows = ranked_rows(rows, count)
+    elif any(not r.get('sources') for r in rows):
+        raise ValueError('missing candidate provenance')
+    base = image.base if image else min((r['pc'] for r in rows), default=0)
+    unique = {}
+    for row in rows:
         pc, data = row['pc'], bytes.fromhex(row['hex'])
-        if not 0 < pc < LIMIT or pc+len(data) > LIMIT or row['retired'] < 0:
+        if (type(pc) is not int or not 0 < pc < LIMIT or pc+len(data) > LIMIT
+                or (image and not image.match(pc, data))):
             raise ValueError('invalid executable range')
-        for off, b in enumerate(data):
-            if stream.setdefault(pc+off, b) != b:
-                raise ValueError('conflicting instruction bytes')
+        key = pc-base, data
+        sources, _ = unique.setdefault(key, (set(), row.get('retired')))
+        sources.update(row.get('sources', ('profile',)))
+    # Compare each overlap with the furthest reaching prior span.
+    anchor, prior = 0, b''
+    result = []
+    for (offset, data), (sources, weight) in sorted(unique.items()):
+        pos = offset-anchor
+        overlap = min(len(data), len(prior)-pos)
+        if overlap > 0 and prior[pos:pos+overlap] != data[:overlap]:
+            raise ValueError('conflicting instruction bytes')
+        if pos+len(data) > len(prior):
+            anchor, prior = offset, data
+        result.append(Candidate(offset, data, tuple(sorted(sources)), weight))
+    return base, result
+
+
+def inventory(rows, count, *, allow_empty=False, image=None):
+    base, shapes = candidates(rows, count, image=image)
+    code, starts, observed = {}, set(), set()
+    # Decode each publication separately so a short tail cannot borrow
+    # bytes from a gap. Checked instructions reserve their boundaries too.
+    decoded = {}
+    for shape in shapes:
+        pc = base + shape.offset
         observed.add(pc)
-        for i in decoder.disasm(data, pc):
-            if i.address in code:
-                continue
-            try:
-                body, edges, cc = lower(i)
-            except Unsupported:
-                starts.add(i.address+i.size)
-                continue
-            code[i.address] = (i, body, edges, cc)
-            if edges != [i.address+i.size] or i.mnemonic == 'jmp':
-                starts.update(edges)
-                starts.add(i.address+i.size)
+        if shape.weight is None:
+            starts.add(pc)
+        for i in decoder.disasm(shape.data, pc):
+            decoded.setdefault(i.address, i)
+    boundaries = observed | decoded.keys()
+    for pc, i in decoded.items():
+        if CS_GRP_BRANCH_RELATIVE in i.groups:
+            args = i.operands
+            if len(args) == 1 and args[0].type == X86_OP_IMM:
+                boundaries.add(args[0].imm)
+    if any(pc+j in boundaries for pc, i in decoded.items() for j in range(1, i.size)):
+        raise ValueError('overlapping instructions')
+    for pc, i in decoded.items():
+        try:
+            body, edges, cc = lower(i)
+        except Unsupported:
+            starts.add(pc+i.size)
+            continue
+        code[pc] = (i, body, edges, cc)
+        if edges != [pc+i.size] or i.mnemonic == 'jmp':
+            starts.update(edges)
+            starts.add(pc+i.size)
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
@@ -105,8 +162,6 @@ def inventory(rows, count, *, allow_empty=False):
     end = 0
     for pc in sorted(code):
         i = code[pc][0]
-        if pc < end:
-            raise ValueError('overlapping instructions')
         if pc != end:
             spans.append((pc, bytearray()))
         if pc != end or pc in starts or len(block) == 64:
@@ -469,7 +524,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '};'
 
 
-def main():
+def main(*, seeds=(), providers=()):
     cli = argparse.ArgumentParser(description=__doc__)
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument('--profile', type=Path)
@@ -587,9 +642,8 @@ def main():
         import native_warm
         text = native_warm.StartupText(str(args.base), args.static)
         stats = {}
-        rows = arm_static.discover(text.data, text.base, args.entry, stats=stats)
-        # Static rows have no measured frequency. Keep every discovered row.
-        args.blocks = len(rows)
+        rows = arm_static.discover(text.data, text.base, args.entry, stats=stats,
+                                   seeds=seeds, providers=providers)
         print('ARM_STATIC', json.dumps(stats, sort_keys=True))
     elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
@@ -612,14 +666,15 @@ def main():
         def owned(row):
             return text.match(row['pc'], bytes.fromhex(row['hex']))
 
-        ranked = sorted(rows, key=lambda r: -r['retired'])[:args.blocks]
+        ranked = ranked_rows(rows, args.blocks)
         rows = list(filter(owned, ranked))
         startup = list(filter(owned, startup))
         warm = [pc for pc in warm if text.base <= pc < text.base + len(text.data)]
         print('outside image in ranked cut', len(ranked) - len(rows))
     # A sparse gameplay cut can be entirely unsupported while valid
     # startup code still exists. Only the preliminary pass may be empty.
-    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup))
+    image = text if args.arm_runtime else None
+    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup), image=image)
     if startup is not None:
         print('additional startup shapes', len(startup))
     if startup:
@@ -630,15 +685,15 @@ def main():
             if any(i.address in observed for i, *_ in seq[1:]):
                 retained.update(i.address for i, *_ in seq[1:])
         del blocks, spans
-        selected = sorted(rows, key=lambda r: -r['retired'])[:args.blocks] + startup
-        blocks, spans, observed = inventory(selected, len(selected))
+        selected = ranked_rows(rows, args.blocks) + startup
+        blocks, spans, observed = inventory(selected, len(selected), image=image)
         observed.update(retained)
     bridges, bridge_spans = (), []
     if args.page_bridges:
         gaps = text.page_bridges(blocks, lower)
         if not gaps and not args.arm_runtime:
             cli.error('no verified page bridges')
-        extra, bridge_spans, _ = inventory(gaps, len(gaps), allow_empty=args.arm_runtime)
+        extra, bridge_spans, _ = inventory(gaps, len(gaps), allow_empty=args.arm_runtime, image=text)
         if len(extra) != len(gaps) or any(len(extra.get(r['pc'], ())) != r['insns'] for r in gaps):
             raise ValueError('invalid page bridges')
         bridges = sorted(extra.items())
@@ -651,7 +706,7 @@ def main():
         print('static fallthrough instructions', len(added))
         # New isolated spans cannot move any existing block cut. Give every
         # instruction its own observed entry for cold resumes and short budgets.
-        extra, ranges, starts = inventory(added, len(added))
+        extra, ranges, starts = inventory(added, len(added), image=text)
         if blocks.keys() & starts:
             raise ValueError('overlapping startup entry')
         blocks.update(extra)
@@ -660,7 +715,7 @@ def main():
     if args.fallback_log:
         paths, resumes = native_warm.fallback_paths(
             args.fallback_log, text, blocks, spans + list(bridge_spans), lower)
-        extra, ranges, starts = inventory(paths, len(paths), allow_empty=True)
+        extra, ranges, starts = inventory(paths, len(paths), allow_empty=True, image=text)
         blocks.update(extra)
         spans = sorted(spans + ranges)
         observed.update(starts | resumes)

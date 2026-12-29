@@ -2,9 +2,11 @@
 from pathlib import Path
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from arm_native import inventory
+from arm_native import candidates, continuations, inventory
+from native_warm import StartupText
 from arm_static import discover
 from audit_static_candidates import audit
 from fex_regions_aot import LIMIT
@@ -17,18 +19,87 @@ class StaticProgram(unittest.TestCase):
     def rows(self, hexcode, **kwargs):
         return discover(bytes.fromhex(hexcode), BASE, BASE, **kwargs)
 
+    def test_providers_share_reachable_snapshot(self):
+        image = bytes.fromhex('90 90 c3 cc ff e0 cc 31 c0 c3')
+        seen = []
+
+        def pointers(data, base, rows):
+            self.assertEqual((data, base), (image, BASE))
+            with self.assertRaises(TypeError):
+                rows[0]['pc'] = 0
+            seen.append(len(rows))
+            return [(4, 'pointer'), (1, 'callback')]
+
+        def tables(data, base, rows):
+            return [(7, 'table')] if any(r['hex'] == 'ffe0' for r in rows) else []
+
+        def run(*providers):
+            return discover(image, BASE, BASE, seeds=[(1, 'symbol')]*2, providers=providers)
+
+        rows = run(pointers, tables)
+        self.assertEqual(seen, [2, 3, 4])
+        self.assertEqual(rows, run(tables, pointers))
+        self.assertEqual(rows[1]['sources'], ('callback', 'symbol'))
+        self.assertEqual([r['pc']-BASE for r in rows], [0, 1, 4, 7])
+        self.assertTrue(all(c.weight is None for c in candidates(rows, 1)[1]))
+        self.assertEqual(set(inventory(rows, 1)[0]), {r['pc'] for r in rows})
+
+    def test_optional_starts_preserve_existing_boundaries(self):
+        stats = {}
+        rows = self.rows('b8 01 00 00 00 c3 eb f9', stats=stats,
+                         seeds=[(1, 'inside'), (-1, 'below'), (8, 'above'), (6, 'bad-edge')])
+        self.assertEqual([r['hex'] for r in rows], ['b801000000c3'])
+        self.assertEqual(stats['skipped'], 4)
+        for seed in [(True, 'bad'), (0, '')]:
+            with self.assertRaises(ValueError):
+                self.rows('c3', seeds=[seed])
+        self.assertEqual(len(self.rows('c3 c3', seeds=[(1, 'extra')], limit=1, stats=stats)), 1)
+        self.assertTrue(stats['capped'])
+
+    def test_trained_static_parity(self):
+        data = bytes.fromhex('e8 03 00 00 00 90 c3 cc 31 c0 c3')
+        static = discover(data, BASE, BASE)
+        trained = [dict(pc=BASE+8, hex=data[8:].hex(), retired=3),
+                   dict(pc=BASE, hex=data[:7].hex(), retired=7)]
+        with TemporaryDirectory() as folder:
+            rx = Path(folder) / 'rx'
+            rx.write_bytes(data)
+            image = StartupText(str(BASE), rx)
+            def plan(rows):
+                blocks, spans, _ = inventory(rows, len(rows), image=image)
+                return ([(pc, [(i.address, i.size, edges) for i, _, edges, _ in seq])
+                         for pc, seq in blocks.items()], spans, continuations(blocks))
+            self.assertEqual(plan(static), plan(trained))
+            self.assertEqual(plan(static)[2], {BASE+10: {BASE+5}})
+            base, shapes = candidates(trained + [dict(trained[0], retired=1)], 3, image=image)
+            self.assertEqual(base, BASE)
+            self.assertEqual([(s.offset, s.weight) for s in shapes], [(0, 7), (8, 3)])
+            for pc in (BASE-1, BASE, BASE+len(data)):
+                with self.assertRaises(ValueError):
+                    inventory([dict(pc=pc, hex='90', retired=1)], 1, image=image)
+
+    def test_conflicts_and_checked_interiors(self):
+        def trained(offset, raw):
+            return dict(pc=BASE+offset, hex=raw, retired=1)
+        for rows in ([trained(0, '90c3'), trained(1, '90')],
+                     [trained(0, '0f0b'), trained(1, '0b')],
+                     [trained(0, 'b801000000ebfa')]):
+            for order in (rows, rows[::-1]):
+                with self.assertRaisesRegex(ValueError, 'conflicting|overlapping'):
+                    inventory(order, len(order), allow_empty=True)
+
     def test_sparse_entry_and_direct_jump(self):
         image = bytes.fromhex('cc cc eb 02 cc cc 31 c0 c3')
         rows = discover(image, BASE, BASE+2)
-        self.assertEqual(rows, [dict(pc=BASE+2, hex='eb02', retired=0),
-                                dict(pc=BASE+6, hex='31c0c3', retired=0)])
+        self.assertEqual(rows, [dict(pc=BASE+2, hex='eb02', sources=('entry',)),
+                                dict(pc=BASE+6, hex='31c0c3', sources=('direct',))])
         blocks, spans, observed = inventory(rows, len(rows))
         self.assertEqual(set(blocks), observed)
         self.assertEqual(spans, [(BASE+2, image[2:4]), (BASE+6, image[6:])])
 
     def test_unreachable_calls_and_loops_are_data(self):
         for suffix in ('cc 83 e9 01 75 fb c3', 'e8 01 00 00 00 c3 31 c0 c3'):
-            self.assertEqual(self.rows('c3 '+suffix), [dict(pc=BASE, hex='c3', retired=0)])
+            self.assertEqual(self.rows('c3 '+suffix), [dict(pc=BASE, hex='c3', sources=('entry',))])
 
     def test_speculative_targets_stay_out_of_inventory(self):
         loop = bytes.fromhex('c3 cc 83 e9 01 75 fb c3')
