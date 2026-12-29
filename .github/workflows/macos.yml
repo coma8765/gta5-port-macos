@@ -180,7 +180,9 @@ jobs:
         id: stage
         if: runner.os == 'Linux'
         run: |
+          # The persistent runner must never reuse an earlier test result.
           mkdir -p evidence
+          rm -f evidence/physical.{failed,log,xml}
           mv metal-bin/physical.* evidence/
           mv metal-bin/gui.patch metal-bin/gui.sha256 .
           # Only this runner has the M1 label. Keep pending runs separate.

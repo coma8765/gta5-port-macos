@@ -24,8 +24,7 @@ Test subtract the physical partition. The capability test runs on both.
 Coverage lists native-only exclusions when the instrumented capability
 probe proves that only checked fallback works on the VM.
 
-On the M1, the
-test archive is staged in Podman under the run ID and SHA. A separate
+On the M1, the test archive is staged in Podman under the run ID and SHA. A separate
 physical job verifies its digest and publishes it after Metal, even when
 Metal fails. Benchmark can start as soon as Build finishes. The single
 hosted Test job waits for publication. Rerun the full workflow if the
@@ -39,7 +38,9 @@ session. The physical Metal job downloads the published probes after Build.
 ## PR measurements
 
 After test archive publication, the M1 runs the published PR CLI and a
-separate CI build of the exact master SHA from the run. Both use neutral
+separate CI build of the exact master SHA from the run. The host caches
+one master source archive by commit outside the compiler sandbox. It still
+builds the CLI and executes the full frame window for each comparison. Both use neutral
 offscreen Animal Well sessions with Unicorn and native ARM64 blocks.
 The measured window is frames 963–980. The first frame is sampled outside
 that window for correctness qualification. Only numeric timings leave the

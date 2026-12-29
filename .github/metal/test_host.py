@@ -61,6 +61,22 @@ class WorkerTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         builder.verify_active('12', metadata, name)
 
+    def test_master_source_cache_is_pinned_and_never_used_for_pr(self):
+        calls = []
+        def run(*args, **kwargs):
+            if args[0].endswith('/curl'):
+                calls.append(args[-3])
+                args[-1].write_bytes(b'archive')
+
+        with patch.object(builder, 'SCRIPTS', host.root/'runner'):
+            for sha in ('a', 'a', 'b'):
+                path = builder.fetch_source(run, sha*40, host.root, True)
+                self.assertEqual(path.read_bytes(), b'archive')
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(list((host.root/'master-source').glob('*.tar.gz'))), 1)
+            builder.fetch_source(run, 'b'*40, host.root, False)
+            self.assertEqual(len(calls), 3)
+
     def test_master_frames(self):
         with patch.object(host, 'build', return_value='d'*64), patch.object(host, 'unpack'), \
                 patch.object(host.sp, 'run'), patch.object(host, 'measure', return_value=[]):

@@ -47,6 +47,32 @@ def verify_active(run_id, metadata, name):
     raise ValueError('No active build job on this runner')
 
 
+def fetch_source(run, sha, folder, baseline):
+    # A single serial worker owns this cache outside the build sandbox.
+    # Only the run's independently verified master SHA can populate it.
+    cache = SCRIPTS.parent/'master-source'
+    target = cache/(sha + '.tar.gz')
+    if baseline:
+        cache.mkdir(mode=0o700, exist_ok=True)
+        if target.is_file():
+            return target
+    archive = folder/'source.tar.gz'
+    run('/usr/bin/curl', '-fsSL', '--proto', '=https', '--connect-timeout', '8',
+        '--max-time', '35', '--retry', '1', '--retry-delay', '1',
+        f'https://codeload.github.com/{REPO}/tar.gz/{sha}', '-o', archive)
+    if baseline:
+        run('/usr/bin/tar', '-tzf', archive, stdout=sp.DEVNULL)
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
+            with archive.open('rb') as data:
+                shutil.copyfileobj(data, tmp)
+        Path(tmp.name).replace(target)
+        for old in cache.glob('*.tar.gz'):
+            if old != target:
+                old.unlink()
+        return target
+    return archive
+
+
 def build(key, run_id, number, sha, deadline, baseline=None):
     start = time.monotonic()
     metadata = trusted_build(run_id, number, sha)
@@ -66,11 +92,9 @@ def build(key, run_id, number, sha, deadline, baseline=None):
         sp.run(args, check=True, timeout=max(0, deadline-time.monotonic()), **kwargs)
 
     with tempfile.TemporaryDirectory(dir=WORK) as folder:
-        archive = Path(folder)/'source.tar.gz'
+        archive = fetch_source(run, sha, Path(folder), baseline is not None)
         source = Path(folder)/'src'
         source.mkdir()
-        run('/usr/bin/curl', '-fsSL', '--proto', '=https', '--max-time', '30',
-            f'https://codeload.github.com/{REPO}/tar.gz/{sha}', '-o', archive)
         run('/usr/bin/tar', '-xzf', archive, '--strip-components=1', '-C', source)
         # Preserve timestamps of unchanged inputs for Ninja, including across PRs.
         run('/usr/bin/rsync', '-rcpl', '--delete', str(source) + '/', WORK/'src')
