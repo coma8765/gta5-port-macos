@@ -10,7 +10,19 @@ static void check(bool ok) {
     if (!ok) throw std::runtime_error("unexpected validation diagnostic");
 }
 
+struct Dispatch {
+    unsigned owner, ticks;
+    void checkpoint_dispatch(auto& inspect) {
+        inspect(0, 0, 0, 0, std::optional{owner}, cpu::Registers{}, 0, ticks);
+    }
+};
+
 int main() {
+    Dispatch dispatch{7, 42};
+    check(ScopedValidation::dispatched(dispatch, 41, 7));
+    check(!ScopedValidation::dispatched(dispatch, 42, 7)); // saved import
+    check(!ScopedValidation::dispatched(dispatch, 41, 8)); // timer after another worker's slice
+
     auto parse = [](std::vector<std::string> flags, bool valid) {
         std::vector<char*> argv(3);
         for (auto& flag : flags) argv.push_back(flag.data());
@@ -31,7 +43,7 @@ int main() {
     cpu::Exit exit{cpu::Reason::service, {.rip=42, .rsi=3, .rdx=4}, {}, 41};
     auto begin = [&](uint64_t event, std::string_view nid, std::string_view module = "libkernel.prx") {
         v.boundary();
-        v.select(7, exit, event, event-1);
+        v.select(7, exit, event, event-1, true);
         v.begin(event, exit.state, nid, module);
     };
     auto report = [&](std::string_view reason, const gpu::Error* gpu = nullptr) {
@@ -65,7 +77,7 @@ int main() {
     check(has(R"("current":null)") && has(R"("category":"synchronization")"));
     exit.fault_address = 0;
     exit.reason = cpu::Reason::fault;
-    v.select(0, exit, 803, 800);
+    v.select(0, exit, 803, 800, true);
     text = report("read_unmapped");
     check(has(R"("fault_address":0)") && has(R"("thread":0,"guest_pc":42)") && has(R"("current":null)"));
     check(has(R"("worker_evicted":0,"worker_history":[{"event":803,)"));
@@ -73,40 +85,71 @@ int main() {
     // A worker's observations survive more than a full global window.
     v.boundary();
     cpu::Exit service{cpu::Reason::service, {.rip=51}, {}, 50};
-    v.select(0, service, 804, 800);
+    v.select(0, service, 804, 800, true);
     v.begin(804, service.state, "-2IRUCO--PM", "libkernel.prx");
     v.caller(88);
     v.returned(0);
     v.completed();
     v.boundary();
-    v.select(0, service, 805, 801);
+    v.select(0, service, 805, 801, true);
     v.begin(805, service.state, "QcteRwbsnV0", "libkernel.prx");
     v.sleep(250, true);
     for (unsigned i = 806; i < 1106; ++i) {
         v.boundary();
-        v.select(7, service, i, i-5);
+        v.select(7, service, i, i-5, true);
         v.begin(i, service.state, "other", "libkernel.prx");
         v.returned(1);
         v.completed();
     }
     v.boundary();
-    v.select(0, service, 1106, 1101);
+    v.select(0, service, 1106, 1101, false);
     v.sleep(250, false);
     v.boundary();
-    v.select(0, exit, 1107, 1101);
+    v.select(0, exit, 1107, 1101, true);
     text = report("read_unmapped");
     check(has(R"("history":[{"event":850,)") && has(R"("return_pc":88,"sleep_us":null,"ticks":0)"));
     check(has(R"("service_count":801,"worker_services":1,"kind":"sleep_park")") &&
           has(R"("service_count":1101,"worker_services":1,"kind":"sleep_resume")"));
     v.boundary();
-    v.select(7, exit, 1108, 1101);
+    v.select(7, exit, 1108, 1101, true);
     text = report("read_unmapped");
     check(has(R"("worker_evicted":1071,"worker_history":[{"event":1075,)") && !has("sleep_park"));
     v.retired();
     v.boundary();
-    v.select(7, exit, 1109, 1101);
+    v.select(7, exit, 1109, 1101, true);
     text = report("read_unmapped");
     check(has(R"("worker_evicted":0,"worker_history":[{"event":1109,)"));
+    check(has(R"("gpr_source":"fresh","gpr":{"previous_event":null,)"));
+
+    // Exercise every bit, a saved retry with stale values, and an unrelated
+    // worker. A high-half change hides the low-half decrement at full width.
+    auto sample = [&](unsigned id, unsigned event, uint64_t value, bool fresh = true) {
+        v.boundary();
+        auto& r = service.state;
+        r.rax = r.rcx = r.rdx = r.rsp = r.rbp = r.rsi = r.rdi = r.r8 = r.r9 = r.r11 = value;
+        v.select(id, service, event, 0, fresh);
+        text = report("unresolved_call");
+    };
+    sample(8, 1110, 2);
+    check(has(R"("u64":{"zero":0,"changed":null,"decrement":null})"));
+    sample(9, 1111, 77);
+    sample(8, 1112, 99, false);
+    check(has(R"("gpr_source":"saved","gpr":null)"));
+    sample(8, 1113, 1);
+    check(has(R"("previous_event":1110,"u64":{"zero":0,"changed":1023,"decrement":1023})"));
+    sample(8, 1114, 1ull << 32);
+    check(has(R"("previous_event":1113,"u64":{"zero":0,"changed":1023,"decrement":0},"u32":{"zero":1023,"changed":1023,"decrement":1023})"));
+    sample(8, 1115, 0);
+    check(has(R"("previous_event":1114,"u64":{"zero":1023,"changed":1023,"decrement":0},"u32":{"zero":1023,"changed":0,"decrement":0})"));
+    sample(8, 1116, UINT64_MAX);
+    check(has(R"("previous_event":1115,"u64":{"zero":0,"changed":1023,"decrement":0},"u32":{"zero":0,"changed":1023,"decrement":0})"));
+    v.boundary();
+    cpu::Exit cancelled{cpu::Reason::cancelled, {}, "deadline"};
+    v.select(8, cancelled, 1117, 0, false);
+    text = report("deadline");
+    check(has(R"("gpr_source":"unavailable","gpr":null)"));
+    sample(8, 1118, 3);
+    check(!has(R"("previous_event":1116,)") && !has(R"("previous_event":1117,)"));
     const gpu::Error gpu{"unsupported_scoped_submission", 8, 123, 16, "packet", 73};
     text = report(gpu.reason, &gpu);
     check(has(R"("gpu":{"offset":8,"address":123,"bytes":16,"operation":73,"stage":"packet"})"));

@@ -256,8 +256,15 @@ Elf app(uint32_t iterations, std::string_view mode) {
     emit({0x41, 0xbc}); // mov r12d, iterations
     elf.put(pc, iterations);
     pc += 4;
+    auto mirror = [&] {
+        // Mirror the counter in all remaining exposed GPRs except the
+        // stack and the required null callback argument.
+        emit({0x89,0xf0, 0x89,0xf1, 0x89,0xf2, 0x89,0xf5}); // eax, ecx, edx, ebp
+        emit({0x41,0x89,0xf0, 0x41,0x89,0xf1, 0x41,0x89,0xf3}); // r8d, r9d, r11d
+    };
     const auto loop = pc;
     emit({0x31, 0xff, 0x44, 0x89, 0xe6}); // xor edi,edi; mov esi,r12d
+    if (mode == "fault") mirror();
     if (mode != "slices") call(on_exit); // CPU-only loop for budget tracing
     emit({0x41, 0xff, 0xcc, 0x0f, 0x85}); // dec r12d; jnz loop
     displacement(loop);
@@ -266,7 +273,9 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x39, 0xc0, 0x9f, 0x0f, 0xb6, 0xf4}); // cmp eax,eax; lahf; movzx esi,ah
     }
     if (mode == "fault") {
-        emit({0x31, 0xc0, 0x48, 0x8b, 0x00}); // xor eax,eax; mov rax,[rax]
+        emit({0x44, 0x89, 0xe6}); // expose the terminal count in esi
+        mirror();
+        emit({0xbf, 1, 0, 0, 0, 0x48, 0x8b, 0x00}); // mov edi,1; read [0]
     }
     emit({0xbf, 1, 0, 0, 0}); // mov edi,1 (non-executable callback)
     call(mode == "invalid" ? on_exit : missing);

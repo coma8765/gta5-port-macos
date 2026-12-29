@@ -32,15 +32,30 @@ class ScopedValidation {
     uint64_t rip{}, trap{};
     std::optional<uint64_t> fault;
 
-    // Only selected dispatches, never samples of guest memory or registers.
+    // Bit order covers every GPR in cpu::Registers. Only one private baseline
+    // per live slot. The ring retains endpoint relationships, never raw banks.
+    using Bank = std::array<uint64_t, 10>;
+    struct Masks {
+        unsigned changed{}, zero{}, decrement{};
+        void compare(unsigned bit, uint64_t before, uint64_t now) {
+            if (before != now) changed |= bit;
+            if (!now) zero |= bit;
+            if (before && before - 1 == now) decrement |= bit;
+        }
+    };
     struct Observation {
         uint64_t event, services, local_services, pc, trap;
         const char* kind;
         std::optional<uint64_t> caller, sleep_us, ticks;
+        std::string_view source{"unavailable"};
+        std::optional<uint64_t> previous{};
+        Masks full{}, low{};
     };
     struct Worker {
         std::array<Observation, 32> ring{};
         uint64_t seen{}, completed{};
+        Bank bank{};
+        std::optional<uint64_t> baseline;
         Observation& latest() { return ring[(seen - 1) % ring.size()]; }
     };
     // The scheduler bounds live slots. Discard retired generations before reuse.
@@ -52,9 +67,18 @@ class ScopedValidation {
         else out << "null";
     }
 
+    static void write_masks(std::ostream& out, const Masks& m, bool comparable) {
+        out << R"({"zero":)" << m.zero << R"(,"changed":)";
+        number(out, comparable ? std::optional{m.changed} : std::nullopt);
+        out << R"(,"decrement":)";
+        number(out, comparable ? std::optional{m.decrement} : std::nullopt);
+        out << '}';
+    }
+
     void write_worker(std::ostream& out) const {
         const auto& w = *selected;
         const auto first = w.seen > w.ring.size() ? w.seen - w.ring.size() : 0;
+        out << R"(,"gpr_order":["rax","rcx","rdx","rsp","rbp","rsi","rdi","r8","r9","r11"])";
         out << R"(,"worker_evicted":)" << first << R"(,"worker_history":[)";
         for (auto i = first; i < w.seen; ++i) {
             const auto& row = w.ring[i % w.ring.size()];
@@ -67,6 +91,16 @@ class ScopedValidation {
             number(out, row.sleep_us);
             out << R"(,"ticks":)";
             number(out, row.ticks);
+            out << R"(,"gpr_source":")" << row.source << R"(","gpr":)";
+            if (row.source == "fresh") {
+                out << R"({"previous_event":)";
+                number(out, row.previous);
+                out << R"(,"u64":)";
+                write_masks(out, row.full, row.previous.has_value());
+                out << R"(,"u32":)";
+                write_masks(out, row.low, row.previous.has_value());
+                out << '}';
+            } else out << "null";
             out << '}';
         }
         out << ']';
@@ -143,15 +177,51 @@ public:
         thread.reset();
         fault.reset();
     }
-    void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services) {
+    // A timer can return a saved import after a different worker spent a
+    // quantum. Inspect only the scheduler's last owner and dispatch count
+    // through its existing visitor, without serializing or changing state.
+    static bool dispatched(auto& session, unsigned before, unsigned id) {
+        bool ran = false;
+        auto inspect = [&](const auto&, const auto&, const auto&, const auto&,
+                           const std::optional<unsigned>& owner, const cpu::Registers&,
+                           unsigned, unsigned ticks) {
+            ran = ticks != before && owner == id;
+        };
+        session.checkpoint_dispatch(inspect);
+        return ran;
+    }
+    void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services, bool dispatched) {
         thread = id;
         rip = exit.state.rip;
         trap = exit.trap_pc;
         fault = exit.fault_address;
         selected = &workers[id];
         ++selected->seen;
-        selected->latest() = {event, services, selected->completed, rip, trap,
-                              exit.reason == cpu::Reason::fault ? "fault" : "dispatch", {}, {}, {}};
+        auto& row = selected->latest();
+        row = {event, services, selected->completed, rip, trap,
+               exit.reason == cpu::Reason::fault ? "fault" : "dispatch", {}, {}, {}};
+        // Session cancellation can carry another thread's last state.
+        if (exit.reason != cpu::Reason::service && exit.reason != cpu::Reason::fault) {
+            selected->baseline.reset();
+            return;
+        }
+        if (!dispatched) {
+            row.source = "saved";
+            return;
+        }
+        // Both checked backends publish the complete exposed bank on these
+        // exits, including the lazy register overlay. No engine reads here.
+        const auto& r = exit.state;
+        const Bank now{r.rax, r.rcx, r.rdx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r11};
+        row.source = "fresh";
+        row.previous = selected->baseline;
+        for (size_t i = 0; i < now.size(); ++i) {
+            const auto before = selected->bank[i];
+            row.full.compare(1u << i, before, now[i]);
+            row.low.compare(1u << i, uint32_t(before), uint32_t(now[i]));
+        }
+        selected->bank = now;
+        selected->baseline = event;
     }
     void completed() {
         if (selected) ++selected->completed;
