@@ -10,6 +10,8 @@ def forms():
             yield prefix + opcode + '07'
             yield indexed + opcode + '444701'
     yield from ('0faef0', '0faee8', '0faef8', 'f390')
+    # PREFETCHNTA [rdi + 2*r8 + 1] crosses into unmapped space on seed 62.
+    yield '420f18444701'
     # The extra page displacement keeps each hint unmapped on every seed.
     yield from ('0f188700100000', '0f188f00100000', '0f0d8f00100000',
                 '420f188c4700100000', '420f189c4700100000', '420f0d8c4700100000')
