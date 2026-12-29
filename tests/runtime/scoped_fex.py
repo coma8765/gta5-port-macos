@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-live, fixture, generated = sys.argv[1:]
+live, fixture, generated, archives = sys.argv[1:]
 fex = "--experimental-fexcore"
 control = "--unicorn"
 # Generated live builds retain Unicorn only for checkpoint diagnostics.
@@ -87,6 +87,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for args in [(control, fex), (fex, fex), (blocks, batch)]:
         run(root, *args, reject="multiple_cpu_selectors")
     for selector in (fex, blocks, batch, "--native-arm64"):
+        if selector == fex and archives == "ON":
+            continue
         run(root, selector, "--checkpoint-load", "missing", reject="checkpoint_requires_unicorn")
         run(root, "--checkpoint-save", root / "unused", "--checkpoint-after-init", selector,
             reject="checkpoint_requires_unicorn")
@@ -116,6 +118,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert baseline[1]["event"] == 304 and baseline[1]["current"]["args"][1] == 0x46
     assert run(root, backend="fexcore") == baseline
     assert run(root, fex, backend="fexcore") == baseline
+    if archives == "ON":
+        state = Path(tmp) / "checked.ps5state"
+        saved = subprocess.run([live, root, "--execute-scoped", fex, "--checkpoint-save", state,
+                                "--checkpoint-after-calls", "150"], env=env, capture_output=True,
+                               text=True, timeout=90)
+        assert saved.returncode == 0 and "CPU_BACKEND fexcore" in saved.stderr, saved.stderr[-1000:]
+        assert json.loads(saved.stdout)["reason"] == "checkpoint_saved"
+        resumed, event = run(root, fex, "--checkpoint-load", state, backend="fexcore")
+        assert resumed == baseline[0] and event["current"] == baseline[1]["current"]
+        assert event["event"] == baseline[1]["event"]
     assert run(root, backend="fexcore", PS5_EXPERIMENT_ARM_STATIC="0") == baseline
     static_worker(root, "--auto", "--checkpoint-observe-from", "1", reject="arm_static_owner_unavailable")
     static_worker(root, "--execute-launch", PS5_EXPERIMENT_ARM_COLD="1", reject="arm_static_configuration")

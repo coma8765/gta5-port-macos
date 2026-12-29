@@ -122,12 +122,17 @@ public:
     Writer& operator=(const Writer&) = delete;
     ~Writer() { if (fd >= 0) close(fd); }
 
+    void limit() {
+        require(!pending, "invalid_capture_limit");
+        record("capture_limit");
+    }
+
     bool submit(const SubmissionCapture& capture, std::span<const Resource> extra = {},
                 std::span<const BufferRange> missing = {}, const OfflineDisplay* display = nullptr,
                 bool fresh_graphics = false) {
         require(!pending, "invalid_capture_submit");
         if (count == max_events && remaining != SIZE_MAX) {
-            record("capture_limit");
+            limit();
             return false;
         }
         require(count < max_events, "invalid_capture_submit");
@@ -136,7 +141,7 @@ public:
         auto ranges = encode_ranges(extra, missing);
         // Charge both files before creating either. Index and rejection have separate caps.
         if (bytes.size() > remaining || ranges.size() > remaining - bytes.size()) {
-            record("capture_limit");
+            limit();
             return false;
         }
         if (remaining != SIZE_MAX) remaining -= bytes.size() + ranges.size();

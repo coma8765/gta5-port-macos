@@ -153,7 +153,8 @@ IndexedCompilerJob::~IndexedCompilerJob() {
 }
 
 IndexedCompilerJob::IndexedCompilerJob(const IndexedCompilerTools& tools,
-        const gpu::SubmissionCapture& capture, std::span<const size_t> draws, std::stop_token stop)
+        const gpu::SubmissionCapture& capture, std::span<const size_t> draws, std::stop_token stop,
+        std::span<const uint32_t> link)
     : IndexedCompilerJob() {
     if (stop.stop_requested()) throw std::runtime_error("cancelled");
     for (const auto* path : {&tools.python,&tools.indexed_pack,&tools.first_draw,
@@ -179,9 +180,19 @@ IndexedCompilerJob::IndexedCompilerJob(const IndexedCompilerTools& tools,
     if (!out) throw std::runtime_error("indexed_compiler_snapshot");
 
     CompilerProcess process;
-    process.start({tools.python,"-E","-s","-B",tools.indexed_pack,frame,root(),"--sha256",hex(hash),
+    std::vector<std::string> args{tools.python,"-E","-s","-B",tools.indexed_pack,frame,root(),"--sha256",hex(hash),
                    "--first-draw",tools.first_draw,"--spirv-val",tools.spirv_val,
-                   "--translate-stage",tools.translate_stage,"--receipt-fd",std::to_string(receipt_fd)});
+                   "--translate-stage",tools.translate_stage,"--receipt-fd",std::to_string(receipt_fd)};
+    if (!link.empty()) {
+        if (link.size()!=14) throw std::runtime_error("invalid_indexed_compiler_tail");
+        const auto path = fs::path(directory) / "terminal.bin";
+        std::ofstream tail(path,std::ios::binary);
+        tail.write(reinterpret_cast<const char*>(link.data()),link.size_bytes());
+        tail.close();
+        if (!tail) throw std::runtime_error("indexed_compiler_snapshot");
+        args.insert(args.end(),{"--terminal",path});
+    }
+    process.start(std::move(args));
     // IPN1: capture SHA-256 and draw count, then one (ordinal, packet
     // offset, manifest SHA-256) per planned draw. All integers are LE u32.
     constexpr size_t header = 40, record = 40;

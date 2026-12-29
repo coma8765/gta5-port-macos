@@ -24,6 +24,7 @@ enum class ArmRuntime { none, required, unavailable };
 struct CpuCapabilities {
     bool fex{}, checked{}, automatic{}, primary_compatible{true};
     ArmRuntime arm_runtime{};
+    bool checked_archives{};
 };
 
 struct CpuRequirements {
@@ -48,6 +49,10 @@ struct CpuPlan {
 inline CpuPlan select_cpu(CpuRequest request, CpuCapabilities caps, CpuRequirements needs) {
     using enum CpuRequest;
     if (needs.checkpoints) {
+        // Never change the backend of an existing automatic archive.
+        if (request == fex && needs.checked_primary_only && caps.arm_runtime == ArmRuntime::none &&
+            caps.checked_archives && caps.checked && caps.fex && caps.primary_compatible)
+            return {Backend::fex,true};
         if (request != automatic && request != unicorn && request != plain)
             throw std::invalid_argument("checkpoint_requires_unicorn");
         return {};

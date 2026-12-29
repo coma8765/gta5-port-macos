@@ -5,7 +5,10 @@
 #include "scoped_queue.hpp"
 #include "queue_completion.hpp"
 
+#include "checkpoint/archive.hpp"
 #include <array>
+#include <cstdlib>
+#include <filesystem>
 #include <bit>
 #include <cstring>
 #include <iostream>
@@ -37,6 +40,80 @@ void table(gpu::SubmissionCapture& c, uint64_t address, std::vector<uint32_t> wo
     r.address = address;
     r.bytes.resize(words.size()*4);
     std::memcpy(r.bytes.data(),words.data(),r.bytes.size());
+}
+
+void checkpoint_history() {
+    namespace fs = std::filesystem;
+    auto path = (fs::temp_directory_path()/"indexed-cx-XXXXXX").string();
+    check(mkdtemp(path.data()) != nullptr);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir,ec); }
+    } cleanup{path};
+    auto save = [&](const char* name, auto visit) {
+        checkpoint::Archive{}.save((cleanup.dir/name).c_str(),{},visit);
+    };
+    auto load = [&](const char* name, IndexedLiveQueue& queue, uint32_t serial) {
+        checkpoint::Archive{}.load((cleanup.dir/name).c_str(),{},[&](auto& ar) {
+            queue.checkpoint(ar,serial);
+        });
+    };
+    auto invalid = [&](auto action) {
+        try { action(); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what())=="invalid_indexed_raster_checkpoint");
+            return;
+        }
+        check(false);
+    };
+    IndexedLiveQueue live(IndexedCompilerTools{},false,{});
+    IndexedLiveQueue resumed(IndexedCompilerTools{},true,{});
+    auto setup = submission(1,{0xc0016900,0x205,0x246,0xc0016900,0x81,0x80000001});
+    auto second = submission(2,{0xc0004600,0x407});
+    auto third = submission(3,{0xc0004600,0x407});
+    save("fresh",[&](auto& ar){ live.checkpoint(ar,0); });
+    load("fresh",resumed,0);
+    auto first = resumed.pending(setup,true);
+    check(first.inherited(second).at(0x205)==0x246 && first.inherited(second).at(0x81)==0x80000001);
+    live.publish(first);
+    save("known",[&](auto& ar){ live.checkpoint(ar,1); });
+    invalid([&]{ save("gap",[&](auto& ar){ live.checkpoint(ar,2); }); });
+    invalid([&]{ load("known",resumed,2); });
+    load("known",resumed,1);
+    auto successor_matches = [&] {
+        const auto pending = resumed.pending(second,true);
+        return pending.inherited(third)==first.inherited(second);
+    };
+    check(successor_matches());
+    reject("unverified_indexed_raster_queue",[&]{ (void)resumed.pending(third,true); });
+
+    // Checksummed malformed payloads must leave the current queue intact.
+    for (bool known : {false,true}) {
+        save("bad",[&](auto& ar){
+            uint32_t serial = 0;
+            std::array<uint32_t,31+initial_scissors.size()> values{};
+            values.front() = 1;
+            ar(known,serial,values);
+        });
+        invalid([&]{ load("bad",resumed,0); });
+        check(successor_matches());
+        fs::remove(cleanup.dir/"bad");
+    }
+    live.retired_other(second,false);
+    save("unknown",[&](auto& ar){ live.checkpoint(ar,2); });
+    load("unknown",resumed,2);
+    reject("unverified_indexed_raster_queue",[&]{ (void)resumed.pending(third,true); });
+    resumed.suspend(3);
+    save("reset",[&](auto& ar){ resumed.checkpoint(ar,3); });
+    load("reset",live,3);
+    auto fourth = submission(4,{0xc0004600,0x407});
+    auto fifth = submission(5,{0xc0004600,0x407});
+    const auto reset = live.pending(fourth,true);
+    const auto initial = IndexedRasterQueue::initial();
+    check(reset.inherited(fifth)==initial.inherited(setup));
+    IndexedLiveQueue disabled(std::nullopt,false,{});
+    save("legacy",[&](auto& ar){ disabled.checkpoint(ar,4); });
+    check(fs::file_size(cleanup.dir/"legacy")==64);
 }
 
 void mixed_history() {
@@ -375,6 +452,7 @@ void initial_graphics() {
 }
 
 int main() try {
+    checkpoint_history();
     initial_graphics();
     mixed_history();
     // Apply direct and indirect CX in issue order. SH and UC can name

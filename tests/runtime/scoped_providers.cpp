@@ -767,6 +767,13 @@ int main() try {
         }));
     };
     for (auto& dep : actual.native_dependencies) batch_count(dep);
+    check(std::ranges::any_of(actual.native_dependencies,[](const auto& dep) {
+        return dep.dependency=="libSceAgc.prx" && dep.library=="libSceAgc" &&
+               std::ranges::any_of(dep.exports,[](const auto& e) {
+                   return e.nid==ps5::services::Batch4::fusion_postfix && e.address>=batch_first &&
+                          e.address<batch_end && batch_imports[(e.address-batch_first)/2].group==4;
+               });
+    }),"missing shader fusion alias");
     size_t extended_stops = 0;
     for (size_t i=0; i<extended_imports.size(); ++i) {
         const auto& ext = extended_imports[i];

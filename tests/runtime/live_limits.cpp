@@ -593,6 +593,12 @@ void backend_requirements() {
                              CpuRequest::unicorn, CpuRequest::plain, CpuRequest::rosetta})
             reject(request, generated, needs);
     }
+    auto archives = full;
+    archives.checked_archives = true;
+    expect(CpuRequest::automatic, archives, checkpoint, Backend::unicorn);
+    expect(CpuRequest::fex, archives, checkpoint, Backend::fex, true);
+    archives.primary_compatible = false;
+    reject(CpuRequest::fex, archives, checkpoint);
     reject(CpuRequest::native_arm64, generated, checkpoint);
     expect(CpuRequest::automatic, generated, checkpoint, Backend::unicorn);
     const auto baseline = cpu_capabilities([](const char*) -> const char* { return nullptr; });

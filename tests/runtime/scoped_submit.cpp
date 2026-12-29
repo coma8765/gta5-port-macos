@@ -48,9 +48,11 @@ void test_suspend_point(cpu::GuestMemory& memory) {
 }
 
 #include "scoped_wave_image_test.hpp"
+#include "scoped_wave_dcc_test.hpp"
 
 int main() try {
     test_wave_image();
+    scoped_wave_dcc_test();
     runtime::live_profile::test_scoped_copy_plan();
     constexpr uint64_t page = 0x4000, slot = 0x100000, descriptor = slot + 16;
     constexpr uint64_t base = 0x9000000000, commands = base + page - 8;
@@ -1143,6 +1145,14 @@ int main() try {
             });
             rejected("closed_scoped_write_set", [&] { denied.commit(); });
         }
+        auto expired=combined;
+        ScopedWriteSet stale_fill(*engine, mappings, capture, desc, &expired);
+        stale_fill.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
+        check(!expired.munmap(slab,2*tile));
+        rejected("stale_scoped_copy_reservation", [&] { stale_fill.commit(); });
+        std::vector<uint8_t> untouched(2*tile);
+        engine->read(slab,untouched);
+        check(std::ranges::all_of(untouched, [](uint8_t b){return !b;}));
         ScopedWriteSet across(*engine, mappings, capture, desc, &combined);
         across.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
         across.commit();

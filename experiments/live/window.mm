@@ -211,13 +211,16 @@ constexpr std::array<unsigned,128> keymap = [] {
     auto i = event.keyCode;
     if (i < held.size() && held[i]) { held[i]=false; [self publish:NO]; }
 }
+- (void)resetPad {
+    held.fill(false);
+    [self publish:YES];
+}
 - (void)windowDidResignKey:(NSNotification*)notification {
-    held.fill(false); [self publish:YES];
+    [self resetPad];
 }
 - (void)windowWillClose:(NSNotification*)notification {
     state->closed = true;
-    held.fill(false);
-    [self publish:YES];
+    [self resetPad];
 }
 - (void)layoutPreview {
     // Bound preview bandwidth above the HUD. The shader fits each guest
@@ -290,6 +293,16 @@ int run_window(std::function<int(Window&)> launch) {
         win.title = @"PS5 Runner   •   Interactive Metal";
         auto view = [[LiveView alloc] initWithFrame:box];
         view->state = state;
+        __weak LiveView* weakView = view;
+        state->reset_pad = [weakView] {
+            // The guest worker waits for the sole AppKit writer to publish
+            // its neutral reset. A key still held must be released first.
+            LiveView* current = weakView;
+            if (!current) return false;
+            if ([NSThread isMainThread]) [current resetPad];
+            else dispatch_sync(dispatch_get_main_queue(), ^{ [current resetPad]; });
+            return true;
+        };
         view.wantsLayer = YES;
         view.layer.backgroundColor = NSColor.blackColor.CGColor;
         [view.layer addSublayer:state->layer];

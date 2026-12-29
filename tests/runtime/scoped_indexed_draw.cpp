@@ -577,9 +577,12 @@ void mixed_bindings(bool compiler = false, bool retained = false, bool segmented
             continue;
         }
         // First draw of the next batch selects one mapped float4.
-        // The following draw restores the split-capable vertex input.
+        // Subsequent draws use split-capable vertex inputs again.
         if (compiler && j==256) f.emit({0xc0047600,0x8c,matrix,16<<16,1,0x4dfac});
-        if (compiler && j==257) f.emit({0xc0047600,0x8c,matrix,16<<16,4,0x5204});
+        // A direct vertex pair needs all five records, even though a
+        // larger snapshot already covers this address in the first batch.
+        if (compiler && j==257) f.emit({0xc0047600,0x8c,matrix,8<<16,5,0x4022c});
+        if (compiler && j==258) f.emit({0xc0047600,0x8c,matrix,16<<16,4,0x5204});
         if (j == gpu::max_submission_resources) f.emit({0xc0036400,0xa000,0,0x80000000,1});
         const Word type = j == gpu::max_submission_resources ? 0x400u : 0x401u;
         engine.write(lists+8*j,std::bit_cast<std::array<uint8_t,8>>(std::array{0x243u,type}));
@@ -719,7 +722,8 @@ void mixed_bindings(bool compiler = false, bool retained = false, bool segmented
                 const auto it = std::ranges::find(frame.resources,address,&gpu::Resource::address);
                 return it == frame.resources.end() ? size_t{} : it->bytes.size();
             };
-            check(extent(matrix)==(ordinal==256 ? 16 : 64) && !extent(texture) && !extent(cx) && !extent(lists));
+            const size_t storage = ordinal==256 ? 16 : ordinal==257 ? 40 : 64;
+            check(extent(matrix)==storage && !extent(texture) && !extent(cx) && !extent(lists));
             check(extent(vertex_header) == 224 && extent(pixel_header) == 224 &&
                   extent(vertex_code) == 16 && extent(pixel_code) == 16);
             check(extent(metadata) == 4 && extent(buffers+16) == 16);
@@ -774,7 +778,24 @@ void mixed_bindings(bool compiler = false, bool retained = false, bool segmented
             reject_window("unverified_retained_descriptor",verify_buffer);
             direct.sh[reg]=before;
         }
+        auto pairs = bindings.prefix.at(1).passes.at(1);
+        gpu::IndexedFetchLayout storage_layout{};
+        storage_layout.direct_buffers.set(0);
+        pairs.sh[0xb] = 8;
+        for (Word i=0;i<4;++i) pairs.sh[0xc+i] = pairs.sh.at(0x8c+i);
+        auto reject_storage = [&](bool vertex) {
+            reject_window("unverified_retained_descriptor",[&] {
+                indexed_detail::project_direct(pairs,vertex,storage_layout,
+                    [](auto,auto,auto) { check(false); });
+            });
+        };
+        reject_storage(false); // The identical fragment descriptor is unsupported.
+        pairs.sh[0x8d] = 16u<<16;
+        reject_storage(true); // Two components require the matching stride.
         indexed_detail::CompilerRanges ranges(inventory,0);
+        reject_window("missing_indexed_compiler_operand",[&] {
+            ranges.select(matrix,40,IndexedOperand::Source::mapping);
+        });
         reject_window("missing_indexed_compiler_operand",[&] {
             ranges.select(matrix,16,IndexedOperand::Source::vertex_input);
         });

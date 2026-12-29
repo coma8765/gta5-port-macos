@@ -1,11 +1,8 @@
 // Included in unicorn.cpp after CheckedEngine. Never persist a uc_context:
 // it contains private translator state and references to host resources.
 void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
-    if (retire || gpu_failure || ticket || prior_ticket || worker || blocks)
+    if (executing || retirement_depth || retire || gpu_failure || ticket || prior_ticket || retained)
         throw std::runtime_error("unsupported_checkpoint_engine_state");
-#ifdef PS5_FEXCORE
-    if (shared_memory) throw std::runtime_error("unsupported_checkpoint_backend");
-#endif
     transfer_state(ar, false);
 }
 
@@ -46,7 +43,26 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
     }
 #endif
     if (load && began_execution()) throw std::runtime_error("checkpoint_requires_fresh_engine");
-    const auto version = uc_version(nullptr, nullptr);
+    auto version = uc_version(nullptr, nullptr);
+#ifdef PS5_FEXCORE
+    if (!native_owner && shared_memory) {
+        if (shared_memory->has_gpu_fences() || uma_reads || !fenced.empty())
+            throw std::runtime_error("unsupported_checkpoint_engine_state");
+#ifdef PS5_ARM_OWNER
+        if (use_hosts || admitted || preparation_started || fence_host)
+            throw std::runtime_error("unsupported_checkpoint_backend");
+#endif
+        // The built-in ARM64 instruction helpers and block cache only
+        // accelerate the checked reference path. Never persist host state.
+        if (!worker || !worker->native() || !blocks || !executor || !executor->primary_execution())
+            throw std::runtime_error("unsupported_checkpoint_backend");
+        spill_resident();
+        if (!executor->checkpoint_ready()) throw std::runtime_error("unsupported_checkpoint_backend");
+        // Keep the original Unicorn wire image and reject cross-backend loads.
+        version ^= 0x80000000u;
+    } else
+#endif
+    if (!native_owner && (worker || blocks)) throw std::runtime_error("unsupported_checkpoint_engine_state");
     auto backend = version;
     auto tail = tail_end;
     auto executed = began_execution();
@@ -121,16 +137,26 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
         // guest boundaries in CheckedMemory for access and protection checks.
         for (size_t i = 0; i < ranges.size();) {
             ar.poll();
-            const auto& [m, end, device] = ranges[i];
+            auto& [m, end, device] = ranges[i];
             const auto first = layout.upper_bound(m.start);
             if (first != layout.end() && first->second.start < end) {
+                // Legacy checkpoints encode GPU rights only. Preserve any
+                // loader-provided device backing without changing native tags.
+                if (!native_owner && m.gpu == CheckedMemory::gpu_only)
+                    device = checked.device_page(m.start);
                 ++i;
                 continue;
             }
             if (m.flags != 0 && m.flags != 4 && m.flags != 6)
                 throw std::runtime_error("checkpoint_unexpected_mapping");
+#ifdef PS5_FEXCORE
+            // Fresh checked FEX device fragments each need a separate
+            // allocation. Native archives explicitly encode the backing.
+            if (!native_owner && shared_memory && m.gpu == CheckedMemory::gpu_only)
+                device = true;
+#endif
             size_t j = i + 1;
-            while (!native_owner && j < ranges.size() && ranges[j].mapping.start == ranges[j - 1].end &&
+            while (!native_owner && !device && j < ranges.size() && ranges[j].mapping.start == ranges[j - 1].end &&
                    ranges[j].mapping.flags == m.flags &&
                    (ranges[j].mapping.gpu == CheckedMemory::gpu_only) == (m.gpu == CheckedMemory::gpu_only) &&
                    (first == layout.end() || ranges[j].end <= first->second.start)) ++j;

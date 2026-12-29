@@ -29,7 +29,11 @@ Use new directories each time. The live run can stop on an unresolved service
 or unsupported GPU command. A finalized stream can still include the failing
 submission. Inspect its `retired_at_capture` flag. A new decoder may successfully
 replay that submission offline. A killed process can leave an incomplete journal
-which the reader rejects. An empty capture means no submissions reached the hook.
+which the reader rejects. Check for a `capture_limit` record even in an empty
+stream. If an external wait defers the first compute submission, recording
+stops before that submission with `gpu_capture_incomplete=1 reason=deferred_compute`.
+The queue can still resume on the guest signal. Only the preceding synchronous
+submissions are recorded. The deferred job has no replayable retirement.
 
 The checkpoint flag is optional. A normal checkpoint-save trigger can end a capture.
 The failure-search mode runs multiple passes and cannot share a stream. The legacy

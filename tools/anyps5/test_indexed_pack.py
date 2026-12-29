@@ -75,6 +75,36 @@ class IndexedPack(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         return pair
 
+    def test_terminal_restore(self):
+        count, = struct.unpack_from("<I", self.data, 40)
+        words = list(struct.unpack_from(f"<{count}I", self.data, 44))
+        split = count - 47 - 8
+        child = 0x1000000
+        restore = [0xc00c7600, 0x240] + [0]*12 + [0xc0017600, 12, 3]
+        words[split:split] = restore
+        for j in (14, 20, 28, 31):
+            words[split+len(restore)+j] = child + 4*(len(restore)+1)
+        words[-8:-8] = [0xc0064900, 0x528, 0x60000000, 0xe000, 0, 0, 0, 0]
+        data = self.data[:40] + struct.pack(f"<I{len(words)}I", len(words), *words)
+        data += self.data[44+4*count:-4]
+        data += struct.pack("<I", zlib.crc32(data))
+        self.frame.write_bytes(data)
+        self.assertEqual(exporter.identities(data), self.draws)
+        tail = self.root / "terminal.bin"
+        for address, valid in [(child+256, False), (child, True)]:
+            tail.write_bytes(struct.pack("<14I", 0xc00c3f00, 1, 0, 0, 0, 0, 0, 0,
+                                         address, 0, len(words)-split, 0, 0, 0))
+            output = self.root / "tail"
+            result = subprocess.run([compiler, "--indexed-tail", self.frame, "1", output, tail],
+                                    env=self.env, capture_output=True)
+            self.assertEqual(result.returncode == 0, valid, result.stderr)
+            self.assertEqual(output.exists(), valid)
+        if translator and validator:
+            args = SimpleNamespace(first_draw=compiler, translate_stage=translator, spirv_val=validator,
+                                   terminal=tail, sha256=exporter.sha(data))
+            pin = exporter.build_pair(args, self.frame, self.root / "pair", self.draws[1])
+            self.assertEqual(len(pin), 32)
+
     def test_window_export(self):
         if not translator or not validator:
             self.skipTest("requires indexed export tools")

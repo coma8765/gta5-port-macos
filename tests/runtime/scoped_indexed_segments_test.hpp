@@ -28,6 +28,48 @@ void indexed_segments_test() {
         catch (const gpu::Error& e) { check(reason==e.reason); return; }
         check(false);
     };
+    // Retiring a restored barrier must update only the physical child.
+    // A stale user write invalidates all staged output before publication.
+    {
+        constexpr W scratch=child+16;
+        std::vector<W> tail{
+            0xc0017600,12,3,
+            0xc0081000,0,0,0,0,0,0,0,0,0,
+            0xc0055000,0x40000000,0,0,scratch,0,4,
+            0xc0064900,0x514,0x20000000,scratch,0,1,0,0,
+            0xc0027904,0x342,0xc8010000,scratch,
+            0xc0053c00,0x13,scratch,0,1,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000,
+            0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103e0,
+            0xc0064900,0x528,0x60000000,base+2048,0,0,0,0,
+            0xc0064900,0x528,0x40000000,base+2056,0,31,0,0};
+        auto words=link(child,tail.size());
+        words.insert(words.begin()+2,{0xc0004600,0x407,0xc0004600,0x410,
+                                      0xc0004600,0x2e,0xc0004600,0x2c});
+        write(child,tail);
+        write(packet,{base,0,W(words.size()),0});
+        services::ScopedShader shaders;
+        services::ScopedVm vm;
+        auto inventory=IndexedLiveInventory::capture(*engine,mappings,shaders,
+            {gpu::Origin::live,1,1,0x100,{base,words}},packet,vm,true,0,0,all,open(words));
+        check(inventory.chain()->address(13,47)==child+12);
+        auto read=[&] {
+            std::array<uint8_t,4> bytes{};
+            engine->read(scratch,bytes);
+            return std::bit_cast<W>(bytes);
+        };
+        ScopedWriteSet stale(*engine,mappings,inventory,packet,&vm,all);
+        stale.stage_scratch(13,scratch,1);
+        write(child+8,{4});
+        reject("stale_indexed_segment",[&]{stale.commit();});
+        check(read()==0);
+        write(child+8,{3});
+        ScopedWriteSet good(*engine,mappings,inventory,packet,&vm,all);
+        good.stage_scratch(13,scratch,1);
+        check(read()==0);
+        good.commit();
+        check(read()==1);
+    }
     check(!open({0xc0002f00,1}));
     auto fake=link(child,2);
     fake[0]=0xc00e1000; // The apparent branch is only payload.

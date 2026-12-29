@@ -135,6 +135,50 @@ def main(translator, assembler):
 
     direct = module("%result = OpSelect %u %selfP %one %zero")
     gated = module(GATE)
+    # Reuse both original masks after intersecting them. The second
+    # intersection is interleaved with extraction of a new ballot.
+    combined = module("""
+%loA = OpBitwiseAnd %u %loP %loT
+%hiA = OpBitwiseAnd %u %hiP %hiT
+%other = OpGroupNonUniformBallot %v4u %scope %selfP
+%loB = OpCompositeExtract %u %other 0
+%loC = OpBitwiseAnd %u %loA %loB
+%hiB = OpCompositeExtract %u %other 1
+%hiC = OpBitwiseAnd %u %hiA %hiB
+""" + own_bit("C") + "%result = OpSelect %u %selfC %one %zero")
+    check("intersection", combined, True)
+    check("wrong_pair", combined.replace("%hiP %hiT", "%hiT %hiP"))
+    check("wrong_half", combined.replace("%hiA %hiB", "%loA %hiB"))
+    check("mask_escape", combined.replace("%f %value", "%f %loC"))
+    check("mixed_op", combined.replace("OpBitwiseAnd %u %hiA", "OpBitwiseOr %u %hiA"))
+
+    leaf = gated.replace("%main = OpFunction", """%four = OpConstant %u 4
+%helper_type = OpTypeFunction %u
+%main = OpFunction""").replace("%active = OpSelect %u %selfP %one", """%read = OpFunctionCall %u %helper
+%active = OpSelect %u %selfP %read""") + """
+%helper = OpFunction %u None %helper_type
+%start = OpLabel
+OpBranch %head
+%head = OpLabel
+%i = OpPhi %u %zero %start %next %latch
+%more = OpULessThan %b %i %four
+OpLoopMerge %done %latch DontUnroll
+OpBranchConditional %more %work %done
+%work = OpLabel
+OpBranch %latch
+%latch = OpLabel
+%next = OpIAdd %u %i %one
+OpBranch %head
+%done = OpLabel
+OpReturnValue %i
+OpFunctionEnd
+"""
+    check("bounded_leaf", leaf, True)
+    check("no_progress", leaf.replace("%i %one", "%i %zero"))
+    check("wrong_condition", leaf.replace("%more %work", "%true %work"))
+    check("leaf_write", leaf.replace("%work = OpLabel", """%work = OpLabel
+%extra = OpCompositeConstruct %v4 %z %z %z %w
+OpStore %position %extra"""))
     check("ordinary_vertex", direct, mode="vertex")
     check("extended_vote", direct.replace("OpMemoryModel", 'OpExtension "SPV_AMD_shader_ballot"\n'
                                          '%amd = OpExtInstImport "SPV_AMD_shader_ballot"\nOpMemoryModel'))

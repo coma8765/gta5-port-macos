@@ -1,12 +1,15 @@
 #include "scoped_entry_fixture.hpp"
 #include "scoped_entry.hpp"
 #include "scoped_live.hpp"
+#include "window.hpp"
+#include "services/scoped_pad.hpp"
 #include "session_heap.hpp"
 #include "runtime/session.hpp"
 #include "services/defaults.hpp"
 #include "services/scoped_agc.hpp"
 #include "services/init_env.hpp"
 
+#include <cstring>
 #include <iostream>
 
 using namespace ps5;
@@ -121,6 +124,82 @@ void guest_clock_options() {
     parse({flag, "2", "--checkpoint-observe-from", "1"}, 0);
     for (const char* bad : {"", "0", "01", "33", "-1", "+2", " 3", "3 ", "3.0", "18446744073709551616"})
         parse({flag, bad}, 0);
+}
+
+void resumed_window_input() {
+    auto parse = [](std::vector<std::string> flags) {
+        std::vector<char*> argv(3);
+        for (auto& flag : flags) argv.push_back(flag.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()),argv.data()),"invalid checkpoint fixture");
+        check(!options.interactive_resume(false),"headless controller");
+        return options.interactive_resume(true);
+    };
+    constexpr auto load = "--checkpoint-load";
+    check(!parse({}) && parse({load,"state","--extended-mappings","--validate-runtime"}),
+          "wrong interactive continuation");
+    check(!parse({load,"state","--checkpoint-observe-from","1"}) &&
+          !parse({load,"state","--capture-submission","packet"}) &&
+          !parse({load,"state","--gpu-capture-dir","directory"}) &&
+          !parse({load,"state","--checkpoint-save","next","--checkpoint-after-submission","5"}) &&
+          !parse({load,"state","--checkpoint-save","next","--checkpoint-before-failure"}),
+          "deterministic replay accepted live input");
+
+    struct TestWindow final : Window {
+        void present(DisplayFrame,uint32_t,uint64_t,uint64_t,std::optional<uint64_t>) override {}
+    } window;
+    auto engine = cpu::unicorn();
+    constexpr uint64_t buffer = 0x10000;
+    engine->map(buffer,16384,6);
+    auto& memory = engine->memory();
+    services::ScopedPad original;
+    check(!original.dispatch(services::pad_init_nid,memory,{}) &&
+          original.dispatch(services::pad_open_nid,memory,{.rdi=services::ScopedUser::initial_user})==1,
+          "open checkpoint controller");
+    char path[] = "pad-state-XXXXXX";
+    const int fd = mkstemp(path);
+    check(fd>=0 && !close(fd) && !unlink(path),"temporary pad checkpoint");
+    checkpoint::Archive{}.save(path,{},[&](auto& ar){ar(original);});
+    window.pad->publish(window_pad_input(0x4000),false);
+    window.pad->publish(window_pad_input(0x40),false);
+    services::ScopedPad restored;
+    checkpoint::Archive{}.load(path,{},[&](auto& ar){ar(restored);});
+    check(!unlink(path) && restored.known_handle(1),"restore controller");
+    auto sample = [&](bool state, uint32_t expected, uint8_t y, bool interactive) {
+        const auto nid = state ? services::scoped_pad_nids[1] : services::pad_read_nid;
+        check(restored.dispatch(nid,memory,{.rdi=1,.rsi=buffer,.rdx=1})==(state ? 0u : 1u),
+              "controller read");
+        std::array<uint8_t,120> data{};
+        engine->read(buffer,data);
+        uint32_t buttons{};
+        uint64_t timestamp{};
+        std::memcpy(&buttons,data.data(),4);
+        std::memcpy(&timestamp,data.data()+80,8);
+        check(buttons==expected && data[4]==128 && data[5]==y && data[76]==1 &&
+              (timestamp!=0)==interactive,"wrong restored controller sample");
+    };
+    sample(false,0,128,false);
+    try {
+        restored.bind(window.resume_pad_source());
+        throw std::logic_error("accepted a missing input reset");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what())=="window_pad_reset_failed","wrong reset error");
+    }
+    sample(true,0,128,false);
+    window.reset_pad = [&] { window.pad->publish({},true); return true; };
+    restored.bind(window.resume_pad_source());
+    sample(true,0,128,true);
+    // A complete tap between two polls still reaches both read ABIs in order.
+    window.pad->publish(window_pad_input(0x10),false);
+    window.pad->publish({},false);
+    sample(false,0x10,0,true);
+    sample(true,0,128,true);
+    try {
+        checkpoint::Archive{}.save(path,{},[&](auto& ar){ar(restored);});
+        throw std::logic_error("saved external controller");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what())=="checkpoint_external_pad","wrong external controller error");
+    }
 }
 
 void heap_checkpoints() {
@@ -595,6 +674,7 @@ int main() try {
     menu_probe();
     guest_clock_options();
     mapping_options();
+    resumed_window_input();
     heap_checkpoints();
     varied_flip_options();
     scoped_flip_interval();

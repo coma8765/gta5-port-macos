@@ -46,7 +46,9 @@ CpuCapabilities cpu_capabilities(Get get) {
                                   cpu::arm_diagnostic_build() && cpu::generated_arm_available(true))};
     const bool primary = compatible("PS5_FEX_CONTINUOUS", "1") && compatible("PS5_FEX_PRIMARY", "1") &&
                          compatible("PS5_FEX_COVERAGE", "0");
-    return {cpu::fexcore_available(), checked, automatic_fex_enabled(checked, get), primary};
+    const bool archives = cpu::fexcore_checkpoint_available() && compatible("PS5_EXPERIMENT_ARM_COLD","0") &&
+                          compatible("PS5_FEX_EXPERIMENT_INVERT","0") && compatible("PS5_FEX_TRAIN_EDGES","0");
+    return {cpu::fexcore_available(), checked, automatic_fex_enabled(checked, get), primary, {}, archives};
 }
 
 struct ArmSetting {

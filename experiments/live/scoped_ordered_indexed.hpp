@@ -112,7 +112,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         boundary(offset,buffer && previous_buffer &&
                  std::ranges::binary_search(plan.buffer_continuations,offset));
         previous_buffer = false;
-        if (launch.copy || launch.move || buffer) {
+        if (launch.copy || launch.move || launch.volume || buffer) {
             if (launch.copy && launch.copy->dispatch_offset != offset)
                 throw gpu::Error{"mismatched_indexed_copy",offset};
             work.stage(engine,mappings,capture,journal,offset);
@@ -172,6 +172,10 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
             return;
         }
         const auto clear = std::ranges::find(clears,address,&Clear::address);
+        if (clear == clears.end() && target.format == IndexedAttachmentFormat::bgra8_linear) {
+            journal.stage_bgra_load(target.color,target.width,target.height,pass.draw,draw);
+            return;
+        }
         if (clear == clears.end() || clear->width != target.width || clear->height != target.height)
             throw gpu::Error{"missing_indexed_pass_clear",pass.draw};
         std::vector<uint8_t> initial(size);

@@ -1,9 +1,11 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_sync_decode.hpp"
 #include "gpu/tiled.hpp"
 #include "scoped_resources.hpp"
 #include "runtime/agc_submit.hpp"
+#include "runtime/agc_submission.hpp"
 
 #include "cpu/zero_snapshot.hpp"
 #include "gpu/dcc_sample.hpp"
@@ -44,9 +46,11 @@ class ScopedWriteSet {
     const services::ScopedMap& mappings;
     const uint64_t mapping_generation;
     const services::ScopedVm* reservations;
+    uint64_t submit_descriptor{};
     gpu::WordBuffer commands;
     std::vector<gpu::WordBuffer> parents;
     std::vector<gpu::BufferRange> immutable;
+    std::span<const SyncStep> dispatch_effects;
     // The inventory owns the bytes. Sort only views, since PS5S can skip
     // a large range and still include a later, smaller one.
     struct IndexedInputs {
@@ -95,11 +99,22 @@ class ScopedWriteSet {
     // reservations separate: they must never authorize a standard copy.
     struct SplitCopy { gpu::BufferRange slice; size_t pending_offset; };
     std::vector<SplitCopy> split_copies;
+    // One R32 store per 256-byte block. Dense tiles are exclusive, so
+    // their contiguous pending bytes cannot be superseded individually.
+    struct BlockFill {
+        gpu::BufferRange slice;
+        size_t pending_offset, first_reservation;
+        bool consumed{};
+    };
+    std::vector<BlockFill> block_fills;
+    std::map<uint64_t,size_t> scalar_fills;
     std::vector<gpu::BufferRange> split_views;
+    // Read and fill reservations cannot authorize a later split destination.
+    std::vector<gpu::BufferRange> split_reservations;
     std::vector<gpu::BufferRange> dcc_reservations;
     std::vector<gpu::DccSampleLayout> split_attachments;
-    std::vector<gpu::Resource> dcc_inputs;
-    size_t dcc_input_bytes{};
+    std::vector<gpu::Resource> observed_planes;
+    size_t observed_plane_bytes{};
     std::map<uint64_t,std::array<uint8_t,64>> split_matrices;
     std::vector<uint8_t> original, pending;
     std::vector<Surface> surfaces;
@@ -157,7 +172,14 @@ class ScopedWriteSet {
         return chain ? chain->overlaps(address,bytes) : overlaps(address,bytes,commands.address,command_bytes());
     }
 
+    void check_dispatch_labels(uint64_t address, size_t n) const {
+        for (const auto& step : dispatch_effects)
+            if (step.kind == SyncStep::release && overlaps(address,n,step.address,8))
+                throw std::runtime_error("scoped_write_input_alias");
+    }
+
     void check_input_alias(uint64_t address, size_t n) const {
+        check_dispatch_labels(address,n);
         for (const auto& [base,image] : rg16_samples)
             if (!image.output && overlaps(address,n,base,image.surface.size))
                 throw std::runtime_error("scoped_write_input_alias");
@@ -339,6 +361,7 @@ class ScopedWriteSet {
         if (!mappings.gpu_readable(engine, commands.address, command_bytes()) ||
             overlaps(commands.address, command_bytes(), descriptor, 16))
             throw std::runtime_error("invalid_scoped_write_submission");
+        submit_descriptor=descriptor;
         immutable.push_back({descriptor, 16});
         for (const auto* w : {&capture.vertex, &capture.fragment})
             if (!w->words.empty()) immutable.push_back({w->address, w->words.size() * sizeof(uint32_t)});
@@ -477,6 +500,7 @@ public:
     // A draw may discover inputs after earlier release labels were staged.
     // Reject dependencies on those writes rather than sampling stale bytes.
     void protect_draw_input(uint64_t address, size_t bytes) {
+        check_dispatch_labels(address,bytes);
         if (closed || !bytes || address > UINT64_MAX - bytes ||
             !mappings.gpu_readable(engine, address, bytes) ||
             command_alias(address,bytes))
@@ -487,7 +511,7 @@ public:
         immutable.push_back({address, bytes});
     }
 
-    // Only a validated standard tiled copy can request a split copy view.
+    // Only validated whole-tile copies can request a split copy view.
     // Check every mapping intersection of the complete view, including
     // untouched layers. Never infer write permission from coverage alone.
     void check_standard_view(gpu::BufferRange view, size_t offset) {
@@ -546,6 +570,9 @@ private:
             if (image.end - image.first > 1 &&
                 (!reservations || !reservations->contains(image.range.address,image.range.bytes)))
                 throw std::runtime_error("stale_scoped_dense_reservation");
+        for (auto r : split_reservations)
+            if (!reservations || !reservations->contains(r.address,r.bytes))
+                throw std::runtime_error("stale_scoped_copy_reservation");
         for (auto r : split_views)
             if (!reservations || !reservations->contains(r.address,r.bytes))
                 throw std::runtime_error("stale_scoped_copy_reservation");
@@ -584,6 +611,41 @@ private:
             return unchanged(*it) ? snapshot(*it) : output(*it);
         }
         return {};
+    }
+
+    // Only the checked mip-chain copy may consume these producer views.
+    // Never assemble a plane from unrelated writes or guest snapshots.
+    void read_dcc_copy_source(uint64_t address, std::span<uint8_t> data, bool keys, size_t offset) {
+        const size_t n=data.size();
+        verify_owners();
+        exclude_agc_descriptor(submit_descriptor,address,n);
+        if (closed || !address || !n || address>UINT64_MAX-n || command_alias(address,n) ||
+            !mappings.owns_virtual(address,n) || !engine.gpu_readable(address,n))
+            throw std::runtime_error("invalid_scoped_image_input");
+        if (keys) {
+            // A scalar fill can initialize a larger metadata allocation.
+            // Only its prefix is used, and only while it is the latest write.
+            auto it=scalar_fills.find(address);
+            if (it!=scalar_fills.end()) {
+                for (size_t i=writes.size();i>it->second;--i) {
+                    const auto& w=writes[i-1];
+                    if (!overlaps(address,n,w.address,w.size)) continue;
+                    if (i-1==it->second && w.size>=n) {
+                        std::memcpy(data.data(),output(w).data(),n);
+                        return;
+                    }
+                    break;
+                }
+            }
+        } else {
+            for (auto& fill:block_fills)
+                if (fill.slice.address==address && fill.slice.bytes==n) {
+                    std::memcpy(data.data(),pending.data()+fill.pending_offset,n);
+                    fill.consumed=true;
+                    return;
+                }
+        }
+        read_ordered_image(address,data,offset);
     }
 
     struct DccOwners {
@@ -636,10 +698,10 @@ private:
 public:
     std::vector<uint8_t> read_dcc_sample(const gpu::DccSampleLayout& layout) try {
         const auto [color,keys,width,height] = layout;
-        if (color.bytes > (16u<<20) - dcc_input_bytes ||
-            keys.bytes > (16u<<20) - dcc_input_bytes - color.bytes)
+        if (color.bytes > (16u<<20) - observed_plane_bytes ||
+            keys.bytes > (16u<<20) - observed_plane_bytes - color.bytes)
             throw gpu::Error{"dcc_sample_budget",0,color.address,color.bytes,"resource"};
-        dcc_input_bytes += color.bytes + keys.bytes;
+        observed_plane_bytes += color.bytes + keys.bytes;
         const auto owners = dcc_owners(layout,false);
         // Never combine the expanded output of a split attachment with
         // unrelated keys (or its published keys with an older color plane).
@@ -662,7 +724,7 @@ public:
             for (auto [address,bytes] : parts) {
                 auto dst = std::span(data).subspan(address-at,bytes);
                 if (!read_target(address,dst)) throw std::runtime_error("unreadable_scoped_copy_image");
-                dcc_inputs.push_back({address,{dst.begin(),dst.end()}});
+                observed_planes.push_back({address,{dst.begin(),dst.end()}});
             }
             return data;
         };
@@ -732,8 +794,10 @@ public:
 
     // A copy can consume an entire earlier image without publishing it to
     // guest memory. Never fill a partial dependency from a stale snapshot.
-    void read_ordered_image(uint64_t address, std::span<uint8_t> data) {
+    void read_ordered_image(uint64_t address, std::span<uint8_t> data,
+                            std::optional<size_t> copy_offset = {}) {
         const auto n = data.size();
+        exclude_agc_descriptor(submit_descriptor,address,n);
         if (closed || !address || !n || address > UINT64_MAX - n ||
             !engine.gpu_readable(address, n) || command_alias(address,n))
             throw std::runtime_error("invalid_scoped_image_input");
@@ -741,9 +805,71 @@ public:
             std::memcpy(data.data(),bytes.data(),n);
             return;
         }
+        // Retain a guest copy source until commit, just as for split
+        // slices. Multiple layers can read the same padded DCC plane.
+        if (copy_offset) {
+            for (const auto& plane : observed_planes) {
+                if (plane.address!=address || plane.bytes.size()!=n) continue;
+                std::memcpy(data.data(),plane.bytes.data(),n);
+                return;
+            }
+            if (n > (16u<<20)-observed_plane_bytes)
+                throw gpu::Error{"scoped_copy_batch_budget",*copy_offset,0,n,"source_slice"};
+        }
         immutable.push_back({address, n});
         if (!read_target(address, data))
             throw std::runtime_error("unreadable_scoped_copy_image");
+        if (copy_offset) {
+            observed_planes.push_back({address,{data.begin(),data.end()}});
+            observed_plane_bytes+=n;
+        }
+    }
+
+    // A validated uncompressed copy consumes the complete source slice,
+    // including padding. Forward a complete staged producer as usual. Never
+    // combine a partial pending write with bytes from the original mappings.
+    void read_copy_slice(uint64_t address, std::span<uint8_t> data, size_t offset) try {
+        constexpr size_t tile = 65536;
+        const size_t n = data.size();
+        if (mappings.owns_virtual(address,n) || std::ranges::any_of(writes,[&](const auto& w) {
+                return overlaps(address,n,w.address,w.size);
+            })) return read_ordered_image(address,data,offset);
+        verify_owners();
+        exclude_agc_descriptor(submit_descriptor,address,n);
+        if (closed || !address || !n || n>(4u<<20) || address%tile || n%tile ||
+            address>UINT64_MAX-n || command_alias(address,n))
+            throw std::runtime_error("invalid_scoped_image_input");
+        if (!mappings.covers_virtual(address,n))
+            throw gpu::Error{"scoped_copy_unmapped_range",offset,0,n,"source_slice"};
+        if (!reservations || !reservations->contains(address,n))
+            throw gpu::Error{"scoped_copy_split_mapping",offset,0,n,"source_slice"};
+        if (n > (16u<<20)-observed_plane_bytes)
+            throw gpu::Error{"scoped_copy_batch_budget",offset,0,n,"source_slice"};
+        for (size_t i=0; i<n; i+=tile)
+            if (!mappings.gpu_readable(engine,address+i,tile))
+                throw gpu::Error{"scoped_copy_invalid_tile_owner",offset,0,n,"source_slice"};
+        for (size_t i=0; i<n; i+=tile) {
+            auto part = data.subspan(i,tile);
+            if (!read_target(address+i,part))
+                throw std::runtime_error("unreadable_scoped_copy_image");
+            observed_planes.push_back({address+i,{part.begin(),part.end()}});
+        }
+        observed_plane_bytes += n;
+        split_reservations.push_back({address,n});
+        immutable.push_back({address,n});
+    } catch (...) { discard(); throw; }
+
+    // Labels may be overwritten by other releases in issue order. Keep the
+    // dispatch itself disjoint, even when an earlier release already retired.
+    void stage_between_releases(std::span<const SyncStep> effects, auto&& dispatch) try {
+        if (closed || !dispatch_effects.empty()) throw std::runtime_error("invalid_scoped_dispatch");
+        dispatch_effects=effects;
+        dispatch();
+        dispatch_effects={};
+    } catch (...) {
+        dispatch_effects={};
+        discard();
+        throw;
     }
 
     // Immutable SMEM and texture inputs, or a private initial image for a
@@ -772,6 +898,45 @@ public:
         append(address,result,false,true,nullptr,before);
     }
 
+private:
+    friend struct ScopedIndexedWork;
+    // A registered upload can borrow larger source images than a diagnostic
+    // capture. Keep the original bytes until the usual stale-input check.
+    std::span<const uint8_t> volume_input(gpu::BufferRange r) {
+        verify_owners();
+        exclude_agc_descriptor(submit_descriptor,r.address,r.bytes);
+        if (closed || !r.bytes || r.bytes>(8u<<20) || r.bytes>(16u<<20)-observed_plane_bytes ||
+            !mappings.gpu_readable(engine,r.address,r.bytes) || command_alias(r.address,r.bytes))
+            throw std::runtime_error("invalid_scoped_volume_input");
+        if (auto bytes=ordered_source(r.address,r.bytes); !bytes.empty()) return bytes;
+        std::vector<uint8_t> data(r.bytes);
+        if (!read_target(r.address,data)) throw std::runtime_error("unreadable_scoped_volume_input");
+        observed_plane_bytes+=r.bytes;
+        immutable.push_back({r.address,r.bytes});
+        observed_planes.push_back({r.address,std::move(data)});
+        return observed_planes.back().bytes;
+    }
+
+    friend class ScopedWaveMemory;
+    // A verified volume store owns both expanded planes. Use the shared
+    // attachment ceiling without extending ordinary dense write authority.
+    void stage_wave_dcc(uint64_t address, std::span<const uint8_t> color,
+                        std::span<const uint8_t> before, gpu::BufferRange keys,
+                        std::span<const uint8_t> metadata) {
+        begin();
+        if (!address || address%65536 || color.empty() || color.size()%65536 ||
+            color.size()>(4u<<20) || before.size()!=color.size() ||
+            !keys.address || keys.address%4096 || keys.bytes!=color.size()/256 ||
+            metadata.size()!=keys.bytes ||
+            color.size()+keys.bytes>(64u<<20)-attachment_bytes-captured_bytes)
+            throw std::runtime_error("invalid_scoped_wave_dcc_storage");
+        attachment_bytes+=color.size()+keys.bytes;
+        append(address,color,false,true,nullptr,before);
+        begin();
+        append(keys.address,std::vector<uint8_t>(keys.bytes,0xff),false,true,nullptr,metadata);
+    }
+
+public:
     // Linear images can be smaller than a tile. Keep their own exact
     // extent, but charge them against the same exclusive dense-store budget.
     void stage_wave_image(uint64_t address, std::span<const uint8_t> data) {
@@ -829,6 +994,14 @@ public:
         closed = false;
         return load;
     }
+    void stage_scalar_fill(uint64_t address, size_t records, uint32_t value) {
+        begin();
+        if (!records || records%64 || records>gpu::max_submission_bytes/4 || address%4)
+            throw std::runtime_error("invalid_scoped_fill_layout");
+        const std::vector<uint32_t> data(records,value);
+        scalar_fills[address]=writes.size();
+        append(address,{reinterpret_cast<const uint8_t*>(data.data()),records*4},false);
+    }
     // Preserve the untouched bytes of each structured record. Reuse the
     // large-store budget and exclusive overlap rules for whole tile ranges.
     void stage_strided_fill(uint64_t address, size_t records, size_t stride,
@@ -839,25 +1012,59 @@ public:
             records > (4u << 20) / stride || tile % stride || address % tile)
             throw std::runtime_error("invalid_scoped_fill_layout");
         const auto bytes = records * stride;
-        if (bytes % tile || bytes > (8u << 20) - dense_bytes)
+        if (bytes % tile)
             throw std::runtime_error("invalid_scoped_fill_layout");
         // This allowance never extends to arbitrary command or
         // attachment writes. Each tile remains independently
         // owned and is rechecked by commit before the first store.
-        if (!mappings.owns_virtual(address, bytes) &&
-            (!reservations || !reservations->contains(address, bytes) ||
-             !mappings.covers_virtual(address, bytes)))
-            throw std::runtime_error("unowned_scoped_fill");
-        std::vector<uint8_t> data(tile);
+        if (!mappings.owns_virtual(address, bytes)) {
+            if (!reservations || !reservations->contains(address, bytes) ||
+                !mappings.covers_virtual(address, bytes))
+                throw std::runtime_error("unowned_scoped_fill");
+            split_reservations.push_back({address,bytes});
+        }
+        // A completed DCC read can be followed by a fresh fill of the
+        // exact same blocks. Keep the original rollback spans and padding.
+        if (stride==256 && value.size()==4) {
+            for (auto& fill:block_fills) {
+                if (!fill.consumed || fill.slice.address!=address || fill.slice.bytes!=bytes) continue;
+                verify_owners();
+                for (size_t i=0;i<immutable.size();++i) {
+                    if (i>=fill.first_reservation && i-fill.first_reservation<bytes/tile) continue;
+                    if (overlaps(address,bytes,immutable[i].address,immutable[i].bytes))
+                        throw std::runtime_error("scoped_write_input_alias");
+                }
+                for (const auto& [base,surface]:captured)
+                    if (overlaps(address,bytes,base,surface.bytes))
+                        throw std::runtime_error("scoped_write_input_alias");
+                for (size_t off=0;off<bytes;off+=tile) check_target(address+off,tile);
+                for (size_t off=0;off<bytes;off+=stride)
+                    std::memcpy(pending.data()+fill.pending_offset+off,value.data(),value.size());
+                fill.consumed=false;
+                closed=false;
+                return;
+            }
+        }
+        if (bytes > (8u << 20) - dense_bytes)
+            throw std::runtime_error("invalid_scoped_fill_layout");
+        const auto first_reservation=immutable.size();
+        const auto start=pending.size();
+        std::vector<uint8_t> data(tile), before(tile);
         for (size_t off = 0; off < bytes; off += tile) {
             if (off) begin();
             check_target(address + off, tile);
-            if (!read_target(address + off, data))
+            if (!read_target(address + off, before))
                 throw std::runtime_error("unreadable_scoped_write_target");
+            data=before;
             for (size_t i = 0; i < tile; i += stride)
                 std::memcpy(data.data() + i, value.data(), value.size());
             dense_bytes += tile;
-            append(address + off, data, false, true);
+            append(address + off, data, false, true, nullptr, before);
+        }
+        if (stride==256 && value.size()==4) {
+            begin();
+            block_fills.push_back({{address,bytes},start,first_reservation});
+            closed=false;
         }
     }
     // One-level full-tile stores have their own aggregate allowance.
@@ -872,7 +1079,7 @@ public:
 private:
     friend void stage_scoped_compute(const gpu::SubmissionCapture&, const ScopedDispatchState&, ScopedWriteSet&);
 
-    // Called only after encode_dense_image verifies a complete dispatch.
+    // A verified dense dispatch or complete linear attachment owns this range.
     // Unlike tiled copies, this packed byte stream can be divided at VM
     // page boundaries. No intersection authorizes any other operation.
     void stage_compute_image(uint64_t address, std::span<const uint8_t> data, uint32_t rg16_width = 0,
@@ -933,6 +1140,31 @@ private:
         closed = false;
     }
 public:
+    // A linear attachment need not have a compute clear. Load its actual
+    // contents only on first use. Even a full alias with an untyped store
+    // must not bypass the producer and layout checks for pending images.
+    void stage_bgra_load(gpu::BufferRange color, uint32_t width, uint32_t height,
+                         size_t offset, auto&& draw) try {
+        const auto [address,n] = color;
+        if (!width || !height || width>16384 || height>16384 || width%64 ||
+            n!=size_t(width)*height*4 || address%65536 || n%65536 || n>(4u<<20) ||
+            n>(8u<<20)-dense_bytes)
+            throw gpu::Error{"invalid_indexed_bgra_load",offset};
+        verify_owners();
+        for (const auto& w : writes)
+            if (overlaps(address,n,w.address,w.size))
+                throw gpu::Error{"missing_indexed_pass_clear",offset};
+        std::vector<uint8_t> initial(n);
+        read_wave_range(address,initial,true);
+        // Reserve before encoding. Keep the version token local to this
+        // one load so no later draw can claim a compute clear.
+        const auto index = compute_images.size();
+        stage_compute_image(address,initial,0,initial);
+        const auto result = draw(std::span<const uint8_t>(initial));
+        if (result.size()!=n) throw gpu::Error{"invalid_indexed_pass_result",offset};
+        replace_dense_image({this,index},address,initial,result);
+    } catch (...) { discard(); throw; }
+
     // Load, render and replace one complete linear RG16 plane. No other
     // attachment, clear format or partial alias can lend its pending bytes.
     void stage_rg16_draw(gpu::BufferRange color, uint32_t width, uint32_t height, auto&& draw) try {
@@ -1157,7 +1389,7 @@ public:
         // Recheck DCC and compute ownership before reading retained planes.
         // Ordinary journals still diagnose a missing target before a
         // replacement mapping with otherwise identical permissions.
-        if (indexed || !split_matrices.empty() || !dcc_inputs.empty() || !dcc_reservations.empty() || !compute_images.empty())
+        if (indexed || !split_matrices.empty() || !observed_planes.empty() || !dcc_reservations.empty() || !compute_images.empty())
             verify_owners();
         else verify_reservations();
         for (const auto& image : compute_images) check_compute_image(image);
@@ -1206,7 +1438,7 @@ public:
                 memory.read(address,live) != cpu::CopyResult::ok || !std::ranges::equal(live,bytes))
                 throw std::runtime_error("stale_indexed_vertex_buffer");
         }
-        for (const auto& [address,bytes] : dcc_inputs) {
+        for (const auto& [address,bytes] : observed_planes) {
             if (!mappings.gpu_readable(engine,address,bytes.size()) || !matches(address,bytes,true))
                 throw std::runtime_error("stale_scoped_image_input");
         }

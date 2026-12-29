@@ -2,6 +2,14 @@
 #include "gpu/submission.hpp"
 
 namespace ps5::gpu {
+inline constexpr size_t indexed_array_limit = 4096ull * 65536;
+struct IndexedArrayUse {
+    size_t draw;
+    Word slot;
+    std::array<Word,8> descriptor;
+};
+
+
 // AnyPS5 TextureTiling.cpp GetBlockLayout, thin Standard tiles. The full
 // padded footprint of a single mip is independent of sampler filtering.
 // This is a read-only geometry proof. It grants no shader binding.

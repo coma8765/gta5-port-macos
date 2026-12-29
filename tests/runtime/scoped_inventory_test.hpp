@@ -25,6 +25,18 @@ static void indexed_inventory_test(cpu::Engine& engine, const services::ScopedMa
     auto capture = [&](const auto& root) {
         return IndexedLiveInventory::capture(engine,mappings,shaders,root,descriptor,vm,false);
     };
+    {
+        auto root = make(3,lists);
+        auto& words = root.commands.words;
+        words[6] = commands+4; // table aliases command words
+        words[11] = commands+8;
+        engine.write(commands,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        try { capture(root); check(false); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason)=="missing_indexed_dependency" && e.offset==5 &&
+                  e.operation==words[5] && e.address==commands+4 && e.bytes==8);
+        }
+    }
     // The exception belongs to two operands in one decoded sequence, never
     // to the command address itself. Include a nonzero root packet offset.
     auto scratch = [&](uint32_t slot) {

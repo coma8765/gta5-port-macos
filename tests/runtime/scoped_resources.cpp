@@ -122,6 +122,7 @@ int main() try {
             ++raw.sequence;
         }
         check(effects == 3 && !fs::exists(limited / "2"));
+        bounded->deferred_compute(); // Already limited, no second marker.
         try {
             observe_submission(bounded, "classify", &raw, [] { throw std::runtime_error("original_failure"); });
             check(false);
@@ -134,6 +135,24 @@ int main() try {
         check(records.find("retire 1\ncapture_limit\nend 1 ") != std::string::npos);
         check(fs::exists(limited / gpu::stream::rejection_name));
         for (bool combined : {false, true}) {
+            const auto deferred = fs::path(dir) / (combined ? "combined-deferred" : "deferred");
+            ScopedCapture waiting(deferred.c_str(), combined ? ScopedCapture::native_limit : SIZE_MAX);
+            waiting.stage(*engine, slot, mappings, shaders, raw, nullptr);
+            waiting.clock(42);
+            waiting.committed();
+            waiting.deferred_compute();
+            waiting.publish();
+            // Neither a producer on another queue nor the resumed job
+            // may appear as a synchronous replay of the staged submission.
+            waiting.stage(*engine, slot, mappings, shaders, raw, nullptr);
+            waiting.publish();
+            waiting.retire();
+            waiting.clock(43);
+            waiting.finish();
+            std::ifstream log(deferred / gpu::stream::index_name);
+            const std::string prefix{std::istreambuf_iterator<char>(log), {}};
+            check(prefix.starts_with("PS5GPU 1\ncapture_limit\nend 0 ") &&
+                  !fs::exists(deferred / "1") && !fs::exists(deferred / gpu::stream::rejection_name));
             const auto timeout = fs::path(dir) / (combined ? "combined-timeout" : "timeout");
             std::optional<ScopedCapture> timed(std::in_place, timeout.c_str(),
                                                combined ? ScopedCapture::native_limit : SIZE_MAX);
