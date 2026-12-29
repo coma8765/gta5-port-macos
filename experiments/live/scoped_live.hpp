@@ -27,6 +27,12 @@ struct Checkpoints {
     uint64_t seconds = 360;
     unsigned guest_clock_divisor = 1;
 
+    // Select before automatic heap defaults obscure an explicit --extended-mappings.
+    bool automatic_allocations{};
+    void select_direct_allocations() {
+        automatic_allocations = !enabled() && !extended_mappings && !large_mappings;
+    }
+
     bool valid_seconds() const {
         return seconds && seconds <= (menu.enabled() ? max_probe_seconds : max_seconds);
     }

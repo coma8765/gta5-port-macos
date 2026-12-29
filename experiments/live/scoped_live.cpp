@@ -198,6 +198,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ReservedMemory address_space(options.large_mappings, options.extended_mappings,
                                            options.automatic_direct);
     auto& [vm, direct, mappings] = address_space;
+    if (options.automatic_allocations) direct = services::ScopedDirect::large();
     ScopedBatches batches;
     auto& mapper = std::get<services::Batch4>(batches.handlers);
     const auto map_direct = [&](const cpu::Registers& args) {
