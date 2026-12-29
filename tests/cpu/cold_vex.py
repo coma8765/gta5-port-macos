@@ -24,10 +24,22 @@ def run(exe, lazy, cold):
         raise RuntimeError('unexpected cold routing')
     if cold:
         first, warm, tail = arm
-        if (first['charges'] != 28 or warm['charges'] != 129*28 or warm['checked'] or
-                frames[1][1] != 129*29 or frames[1][3] or frames[1][19] or
+        links = [dict((k, int(v)) for k, v in (item.split('=') for item in row.split()[1:]))
+                 for row in rows if row.startswith('ARM_COLD_LINKS ')]
+        if len(links) != 3:
+            raise RuntimeError('missing vector grouping counters')
+        for row, repeats in zip(links, (1, 129)):
+            if (row['vector_plans'] != 1 or row['vector_planned'] != 8 or
+                    row['vector_runs'] != repeats or row['vector_instructions'] != repeats*8 or
+                    row['invocations'] != repeats*26 or row['vector_splits'] or
+                    row['vector_lazy'] or row['vector_cuts']):
+                raise RuntimeError(f'vector run accounting {row}')
+        if not links[-1]['vector_splits']:
+            raise RuntimeError('budget cuts never split a run')
+        if (first['charges'] != 34 or warm['charges'] != 129*34 or warm['checked'] or
+                frames[1][1] != 129*35 or frames[1][3] or frames[1][19] or
                 warm['compiled'] != first['compiled'] or warm['publish_ns'] != first['publish_ns'] or
-                tail['memory'] != 2):
+                tail['memory'] != 8):
             raise RuntimeError(f'vector ownership or fault regression {arm} {frames}')
     print(f'cold={int(cold)} lazy={int(lazy)}', job.stdout, end='')
 

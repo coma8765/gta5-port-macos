@@ -30,7 +30,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
     ordered_grid_test(engine,mappings,input,descriptor,state);
     split_attachment_test(input,descriptor,plan,bindings,state);
     GeneratedPairs pack;
-    for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","source","write","atomic"}) {
+    for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","shape","abi_shape","array","source","write","atomic"}) {
         pack.write(input,bindings,fault);
         ScopedIndexedWork work;
         work.launches.push_back({state,{}});
@@ -53,7 +53,8 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
                 fault=="stage" ? "invalid_compiled_stage_entry" :
                 fault=="program" ? "indexed_pair_program_mismatch" :
                 fault=="stale" ? "compiled_draw_capture_mismatch" :
-                fault=="binding" ? "indexed_pair_binding_mismatch" : "indexed_pair_draw_mismatch"));
+                (fault=="binding" || fault=="shape" || fault=="abi_shape" || fault=="array")
+                    ? "indexed_pair_binding_mismatch" : "indexed_pair_draw_mismatch"));
         }
         pristine();
     }

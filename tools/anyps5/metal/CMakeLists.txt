@@ -22,6 +22,8 @@ if(APPLE)
   endforeach()
   if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME metal.array_shape COMMAND Python3::Interpreter -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/test_array_shape.py" $<TARGET_FILE:translate_stage>)
     add_test(NAME metal.native_barycentric COMMAND Python3::Interpreter -B
       "${CMAKE_CURRENT_SOURCE_DIR}/test_native_barycentric.py" $<TARGET_FILE:translate_stage>)
     add_test(NAME metal.composition COMMAND Python3::Interpreter -B -m unittest

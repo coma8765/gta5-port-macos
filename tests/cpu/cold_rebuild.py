@@ -4,11 +4,12 @@ import subprocess
 import sys
 
 
-def invoke(compiler, diagnose):
+def invoke(compiler, diagnose, fixture=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_PREFIX_POLLS='1',
                PS5_FEX_AOT_CACHE='', PS5_EXPERIMENT_ARM_COLD=str(int(compiler)))
-    p = subprocess.run([sys.argv[1], *(['--diagnose'] if diagnose else [])],
+    args = ['--compile-fixture'] if fixture else ['--diagnose'] if diagnose else []
+    p = subprocess.run([sys.argv[1], *args],
                        capture_output=True, env=env, text=True, timeout=8)
     if p.returncode == 77:
         sys.exit(77)
@@ -72,3 +73,20 @@ for frame, (g, c, h, (seq, count, ns, _, _), n, edges) in enumerate(
         raise RuntimeError('native compilation misattributed')
 for table in (changes, generations, checked):
     print(table[-1])
+
+# Exact values are synthetic callback counters, independent of host clocks.
+_, simulated = invoke(True, True, True)
+expected = [
+    'ARM_CHECKED_VISIT 1 first 1 1',
+    'ARM_CHECKED_VISIT 1 later 2 2',
+    'ARM_CHECKED_VISIT 1 retry 1 1',
+    'ARM_CHECKED_VISIT 1 unknown 0 0',
+    'ARM_CHECKED_COMPILE 1 mov_imm 32 reg first first entry 1 12 56',
+    'ARM_CHECKED_COMPILE 1 add_imm 32 reg first first successor 1 16 64',
+    'ARM_CHECKED_COMPILE 1 mov_imm 32 reg same retry entry 1 13 48',
+    'ARM_CHECKED_COMPILE 1 test_imm 32 reg after_clear later entry 1 10 56',
+    'ARM_CHECKED_COMPILE 1 unknown 0 unknown unresolved unknown unknown 2 17 16',
+]
+actual = [row for row in simulated if row.startswith(('ARM_CHECKED_COMPILE ', 'ARM_CHECKED_VISIT '))]
+if sorted(actual) != sorted(expected):
+    raise RuntimeError(f'incorrect compile attribution {actual}')

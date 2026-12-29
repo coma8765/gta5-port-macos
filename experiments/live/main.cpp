@@ -476,14 +476,14 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 return 2;
             }
             if (automatic) {
+                options.select_direct_allocations();
                 std::error_code ec;
                 const auto status = std::filesystem::symlink_status(argv[1], ec);
                 if (ec || !(std::filesystem::is_regular_file(status) || std::filesystem::is_directory(status))) {
                     std::cerr << "reason=invalid_source\n";
                     return 1;
                 }
-                // Keep the original archive layout and renderer identity for checkpoints.
-                if (!options.enabled() && !options.large_mappings) options.extended_mappings = true;
+                options.apply_automatic_defaults();
             }
             const auto plan = profile::select_cpu(options.request, caps,
                 profile::scoped_requirements(options.enabled()));

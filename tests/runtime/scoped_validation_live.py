@@ -156,3 +156,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert report["fault_address"] == 0 and report["current"] is None
     assert report["guest_pc"] == checked[0]["guest_pc"] != 0
     assert report["history"][-1]["status"] == "returned"
+
+    timeout = root / "timeout"
+    subprocess.run([fixture, timeout, "2000", "timeout"], check=True)
+    baseline, disabled = run(timeout)
+    checked, (report,) = run(timeout, validate)
+    assert checked == baseline and not disabled
+    assert report["fault_address"] == 0 and report["reason"] == "read_unmapped"
+    before, park, resume, after, stop = report["worker_history"][-5:]
+    assert [row["kind"] for row in (before, park, resume, after, stop)] == [
+        "read_tsc", "sleep_park", "sleep_resume", "read_tsc", "fault"]
+    assert park["sleep_us"] == resume["sleep_us"] == 2000
+    assert park["service_count"] == resume["service_count"]
+    assert park["return_pc"] == resume["return_pc"] != 0
+    assert after["ticks"] - before["ticks"] >= 1596301
+    assert stop["guest_pc"] == report["guest_pc"] == after["return_pc"] + 13
+    assert stop["return_pc"] is None and stop["ticks"] is None

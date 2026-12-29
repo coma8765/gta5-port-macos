@@ -19,7 +19,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
         QueueCompletion& completions, IndexedDispatchAudit* audit,
         IndexedLiveQueue& indexed_queue, const IndexedLiveInventory* inventory,
-        const ScopedIndexedPlan& selection) {
+        const ScopedIndexedPlan& selection, std::span<const IndexedArrayUse> arrays) {
     uint32_t width{}, height{};
     uint64_t target{};
     gpu::TiledSurface surface{};
@@ -37,7 +37,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     }
     std::optional<IndexedCompilerWindows> windows;
     const MixedIndexedBindings* mixed = nullptr;
-    if (inventory) {
+    if (inventory && selection.pre_wait_count) {
         windows.emplace(*inventory,target,width,height);
         mixed = &windows->bindings();
         if (&inventory->diagnostic() != &capture || selection.handle != mixed->plan.handle ||
@@ -58,7 +58,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     pass.dispatch = plan.offscreen_dispatch;
     std::vector<IndexedPassBindings> passes;
     const bool independent = !plan.handle && !plan.draws.empty();
-    auto next_raster = inventory ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
+    auto next_raster = mixed ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
     std::vector<ScopedIndexedDraw> ordinary;
     if (!mixed) ordinary = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
         &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr,
@@ -100,6 +100,15 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         (void)pending.update(reg, std::span(&value, 1));
     auto journal = inventory ? ScopedWriteSet(engine,mappings,*inventory,descriptor,&vm,std::ref(owned))
                              : ScopedWriteSet(engine,mappings,capture,descriptor,&vm);
+    for (const auto& use : arrays) {
+        const auto pass=std::ranges::find(passes,use.draw,&IndexedPassBindings::draw);
+        if (!independent || pass==passes.end() || use.slot>24 || use.slot%4)
+            throw gpu::Error{"unverified_indexed_array",use.draw};
+        for (uint32_t i=0; i<8; ++i)
+            if (get(pass->sh,0xc+use.slot+i)!=use.descriptor[i])
+                throw gpu::Error{"stale_indexed_array_descriptor",use.draw};
+        journal.pin_array(use,indexed_queue.cancellation());
+    }
     for (const auto& draw : draws)
         journal.protect_vertex_matrix(draw.matrix_address,draw.vertex_uniform);
     MixedDenseHandoff handoff(journal,work,plan);
@@ -151,7 +160,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         throw std::runtime_error("incomplete_indexed_work");
     const auto ticks = plan.handle ? counter() : 0;
     video.complete_graphics(completions, plan, ticks, [&] {
-        if (mixed) indexed_queue.require_active();
+        if (inventory) indexed_queue.require_active();
         journal.commit();
         registers = pending;
         indexed_queue.publish(std::move(next_raster));
@@ -170,14 +179,32 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         IndexedLiveQueue& indexed_queue) {
     // The preliminary scan only selects the capture mode. Re-plan with
     // all immutable inputs before accepting any pre-wait or display draw.
-    const auto selection = scoped_detail::scan_indexed(capture,true);
-    auto execute = [&](const auto& frame, const IndexedLiveInventory* inventory, const auto& plan) {
+    auto chain = IndexedCommandChain::capture(engine,mappings,capture,descriptor);
+    const auto selection = [&] {
+        if (!chain) return scoped_detail::scan_indexed(capture,true);
+        auto joined=capture;
+        joined.commands=chain->commands();
+        return scoped_detail::scan_indexed(joined,true,nullptr,&*chain);
+    }();
+    // Segmented display submissions use the physical inventory for all
+    // command and scratch ownership, even without a retained prefix.
+    if (chain && (!selection.handle || selection.offscreen_draw))
+        throw gpu::Error{"unsupported_indexed_segment_route",chain->root().words.size()-14};
+    auto execute = [&](const auto& frame, const IndexedLiveInventory* inventory, const auto& plan,
+                       std::span<const IndexedArrayUse> arrays = {}) {
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
-            clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan);
+            clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan,arrays);
     };
-    if (selection.handle && selection.pre_wait_count) {
+    if (selection.handle && (selection.pre_wait_count || chain)) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
-                                                             false,0,0,std::ref(owned));
+                                                             false,0,0,std::ref(owned),std::move(chain));
+        if (!selection.pre_wait_count) {
+            const auto& frame=inventory.diagnostic();
+            if (frame.resources.size()!=inventory.memory().size())
+                throw gpu::Error{"indexed_dependency_overflow",0};
+            const auto plan=plan_scoped_indexed(inventory);
+            return execute(frame,&inventory,plan);
+        }
         return execute(inventory.diagnostic(),&inventory,selection);
     }
     const bool independent_inputs = !selection.handle && !selection.draws.empty();
@@ -185,7 +212,8 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     const auto copy_offset = selection.offscreen_dispatch;
     ScopedResourceState fresh;
     resource_detail::Snapshotter inputs_snapshot(engine,mappings,capture,shaders,fresh,nullptr,nullptr,std::ref(owned));
-    auto extra = independent_inputs ? inputs_snapshot.indexed_dependencies(draw_offset,copy_offset,&vm)
+    auto extra = independent_inputs && !draw_offset && !copy_offset ? inputs_snapshot.independent_dependencies(vm)
+               : independent_inputs ? inputs_snapshot.indexed_dependencies(draw_offset,copy_offset,&vm)
                                     : inputs_snapshot.display_dependencies(vm,draw_offset,copy_offset);
     if (!extra.missing.empty()) {
         const auto& range = extra.missing.front();
@@ -196,6 +224,6 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         throw gpu::Error{"indexed_dependency_overflow", draw_offset, resource.address,
                          resource.bytes.size(), "resource"};
     }
-    return execute(capture,nullptr,plan_scoped_indexed(capture));
+    return execute(capture,nullptr,plan_scoped_indexed(capture),extra.arrays);
 }
 }

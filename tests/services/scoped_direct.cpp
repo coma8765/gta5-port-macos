@@ -1,4 +1,5 @@
 #include "services/scoped_direct.hpp"
+#include "scoped_live.hpp"
 
 using namespace ps5;
 using services::ScopedDirect;
@@ -54,6 +55,25 @@ void rejects(std::string_view reason, F call) {
     throw std::runtime_error("missing direct rejection");
 }
 
+void startup_allocations() {
+    using runtime::live_profile::Checkpoints;
+    auto selected = [](bool automatic, std::vector<std::string> flags) {
+        std::vector<char*> argv(3);
+        for (auto& flag : flags) argv.push_back(flag.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()));
+        if (automatic) options.select_direct_allocations();
+        return options.automatic_allocations;
+    };
+    check(selected(true, {}));
+    check(!selected(false, {}));
+    check(!selected(true, {"--extended-mappings"}));
+    check(!selected(true, {"--large-mappings"}));
+    check(!selected(true, {"--checkpoint-load", "previous"}));
+    check(!selected(true, {"--checkpoint-save", "next", "--checkpoint-after-init"}));
+    check(!selected(true, {"--checkpoint-observe-from", "1"}));
+}
+
 void large_allocations() {
     static_assert(ScopedDirect::max_blocks == 4096);
     constexpr uint64_t block = 4 * page, count = 8192;
@@ -67,7 +87,10 @@ void large_allocations() {
     };
     Session normal;
     fill(normal);
-    check(normal.allocate(block, block) == no_memory && normal.memory.writes == 4096);
+    // An unavailable physical interval still takes precedence over metadata.
+    check(normal.pool.allocate_range(normal.memory, {.rsi=block, .rdx=block, .r9=slot}) == exhausted);
+    check(normal.allocate(block, 0, slot, 12) == no_memory && normal.memory.writes == 4096 &&
+          normal.memory.value == 4095 * block && !normal.pool.contains(4096 * block, block));
 
     Session large{ScopedDirect::large(), {}};
     fill(large);
@@ -77,7 +100,10 @@ void large_allocations() {
     check(large.allocate(block, block) == fault && large.memory.writes == 4096 &&
           !large.pool.contains(4096 * block, block));
     large.memory.writable = true;
-    for (unsigned i = 4096; i < count; ++i)
+    check(!large.allocate(block, 0, slot, 12) && large.memory.value == 4096 * block);
+    uint32_t owner{};
+    check(large.pool.query_type(4096 * block, block, owner) && owner == 12);
+    for (unsigned i = 4097; i < count; ++i)
         check(!large.allocate(block, block) && large.memory.value == i * block);
     check(!large.pool.contains(4095 * block, 2 * block)); // adjacent allocations keep distinct owners
 
@@ -99,7 +125,7 @@ void large_allocations() {
 
     // Pinning tracks guest offsets only. No backing pages are allocated here.
     for (unsigned i = 0; i <= 4096; ++i)
-        large.pool.map(i * block, block, [i](uint32_t value) { check(value == (i < 4 ? 11 : 3)); });
+        large.pool.map(i * block, block, [i](uint32_t value) { check(value == (i < 4 ? 11 : i == 4096 ? 12 : 3)); });
     check(large.release(4096 * block, 2 * block) == busy && large.pool.contains(4097 * block, block));
     rejects("overlapping_direct_mapping", [&] { large.pool.map(4096 * block, page, [](uint32_t) {}); });
     check(!large.release(4097 * block, block) && !large.allocate(block, block) &&
@@ -108,6 +134,7 @@ void large_allocations() {
 }
 
 int main() {
+    startup_allocations();
     large_allocations();
     Session s;
     auto& m = s.memory;
