@@ -46,6 +46,27 @@ void expect_error(std::string_view reason, auto action) {
     throw std::runtime_error("expected failure: " + std::string(reason));
 }
 
+void image_formats(const fs::path& root) {
+    auto check = [](const fs::path& path, std::string_view reason) {
+        expect_error(reason, [&] { open_tree(path); });
+        expect_error(reason, [&] {
+            ImageFile(path).read([](const Bytes&) { throw std::runtime_error("unexpected_digest"); });
+        });
+    };
+    auto package = root / "package";
+    write(package, "\x7f" "FIH");
+    check(package, "unsupported_fih_package");
+    if (open_tree(root)->read("package", 0, 4) != Bytes{0x7f, 'F', 'I', 'H'})
+        throw std::runtime_error("directory_data");
+    fs::resize_file(package, snapshot_limit + 1);
+    check(package, "unsupported_fih_package");
+
+    auto other = root / "other.pkg";
+    write(other, "\x7f" "FIX");
+    fs::resize_file(other, snapshot_limit + 1);
+    check(other, "file_too_large");
+}
+
 void modules(const fs::path& root) {
     using namespace ps5::runtime;
     constexpr size_t chunk = 64u << 20, size = chunk + 1;
@@ -105,6 +126,7 @@ int main() try {
         fs::path path;
         ~Temp() { std::error_code ec; fs::remove_all(path, ec); }
     } temp{pattern};
+    image_formats(temp.path);
     modules(temp.path);
     auto image = temp.path / "image";
     write(image, "abc");
