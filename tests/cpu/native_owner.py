@@ -9,6 +9,10 @@ import tempfile
 
 BASE = 0x1900000
 ROUNDS = 31
+# Reusable S0 input. EAX=0xffffffff, EDX=1, ECX=31. The four instructions
+# retire 124 times in total, then INT3 observes EAX=0x69 and ECX=0.
+LOOP = bytes.fromhex('01d0 83f055 83e901 75f6 cc')
+CHECKED_OFFSET = 160
 
 
 def generate(header, include):
@@ -31,14 +35,16 @@ def generate(header, include):
 
     # Identical ADD EAX,EDX / XOR EAX,85 / SUB ECX,1 / JNZ loops.
     # Only the second profile omits the XOR. Both use the live INT3.
-    loop = '01d0 83f055 83e901 75f6 cc'
-    program(0, loop)
-    program(32, loop, 2, 5)
+    program(0, LOOP.hex())
+    program(32, LOOP.hex(), 2, 5)
     # Keep dirty YMM0 across the gap. LAHF sees the carry from ADD
     # on the reference path. A separate read tests a real data fault.
     program(64, 'c5fe6f07 01d0 83f055 83e901 c5fe7f06 cc', 6, 9)
     program(96, '01d0 9f 83e901 cc', 2, 3)
     program(128, '01d0 418b00 83e901 cc', 2, 5)
+    # Same work inside the admitted image, deliberately absent from the profile.
+    image.extend(b'\xcc' * (CHECKED_OFFSET - len(image)))
+    image.extend(LOOP)
     # A former launcher published a service tail outside the image.
     # Its absence in this session must not veto the generated loops.
     span(32768, bytes.fromhex('4489d8c3'))
@@ -56,17 +62,18 @@ def generate(header, include):
                         '--output', root/'combined.hpp'], check=True)
         header.write_bytes((root/'combined.hpp').read_bytes())
     include.write_text(f'constexpr uint64_t code = {BASE}, rounds = {ROUNDS};\n'
+                       f'constexpr uint64_t checked_offset = {CHECKED_OFFSET};\n'
                        'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
 
 
-def run(exe, benchmark=False, split=False):
+def run(exe, benchmark=False, reject=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
                PS5_FEX_TIMING=str(int(not benchmark)))
     cmd = [exe, '--benchmark'] if benchmark else [exe]
-    if split:
-        cmd.append('--split')
+    if reject:
+        cmd.append(reject)
     proc = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
@@ -85,20 +92,29 @@ def run(exe, benchmark=False, split=False):
         if not ok:
             raise RuntimeError(f'{why}\n{proc.stderr}')
 
-    if split:
+    if reject:
         arm, = rows('ARM_NATIVE')
+        fex, = rows('FEX_FRAME')
+        owner, = rows('ARM_OWNER')
         require(arm[2:5] == [0, 0, 0] and arm[5] == arm[6] > 0 and arm[7] == 4*ROUNDS,
-                'split image did not fall back to checked FEX')
+                f'{reject} retired generated code or lost checked work')
+        require(owner[1] == 0 and owner[2] > 0 and fex[1:3] == [4*ROUNDS+1, 4*ROUNDS]
+                and fex[3] > 0 and not fex[19], f'{reject} did not use checked FEX')
         return
 
     def deltas(tag):
         frames = rows(tag)
-        require([r[0] for r in frames] == list(range(1, 10)), tag)
+        require([r[0] for r in frames] == list(range(1, 11)), tag)
         return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
 
     arm, fex = deltas('ARM_NATIVE'), deltas('FEX_FRAME')
     owner = deltas('ARM_OWNER')
     require(owner[0][1:] == [1, 0, 0], 'checked adapter in native-only loop')
+    # FEX_FRAME.native pools both engines. The owner can run without a
+    # single generated instruction, even with a matching image.
+    require(owner[9][1:] == [1, 0, 4*ROUNDS] and arm[9][2:5] == [0, 0, 0]
+            and arm[9][7] == 4*ROUNDS and fex[9][1:3] == fex[0][1:3]
+            and fex[9][3] >= 4*ROUNDS and not fex[9][19], 'checked-only retirement')
     require(owner[1][1:] == [1, 0, ROUNDS], 'mixed ownership')
     require(owner[6][1] == 0 and owner[6][2] > 0 and owner[7][1:3] == [2, 1],
             'stale generation failed to recover after bounded refresh')
@@ -107,7 +123,7 @@ def run(exe, benchmark=False, split=False):
     for tag in ('ARM_DEADLINE', 'ARM_DUE'):
         # Both finite runs poll on quantum entry. Only the two-charge
         # refresh reaches its last-instruction adapter poll.
-        expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE')]
+        expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE'), 0]
         require([r[:2] for r in rows(tag)] == [[n, v] for n, v in enumerate(expected, 1)], tag)
 
     # A gap splits productive entries, never internal edges. The last
@@ -137,4 +153,5 @@ if __name__ == '__main__':
         run(sys.argv[1], benchmark=True)
     else:
         run(sys.argv[1])
-        run(sys.argv[1], split=True)
+        run(sys.argv[1], reject='--split')
+        run(sys.argv[1], reject='--wrong-image')
