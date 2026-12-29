@@ -42,7 +42,8 @@ class StaticProgram(unittest.TestCase):
 
     def test_checked_controls_split_native_spans(self):
         forms = {'int': 'cd03', 'int3': 'cc', 'hlt': 'f4', 'xgetbv': '0f01d0',
-                 'monitorx': '0f01fa', 'mwaitx': '0f01fb'}
+                 'monitorx': '0f01fa', 'mwaitx': '0f01fb',
+                 'sha256rnds2': '0f38cbca', 'sha256msg1': '0f38ccca', 'sha256msg2': '0f38cdca'}
         rows = [dict(pc=BASE+16*k, hex='90'+raw+'90', retired=1)
                 for k, raw in enumerate(forms.values())]
         stats = {}

@@ -34,10 +34,14 @@ def flag_graph(code, path, roots=(0,)):
 
 
 class NativeInteger(unittest.TestCase):
-    def test_masked_access_grants(self):
-        # An inactive lane can point outside mapped RAM, even on the stack.
+    def test_dynamic_access_grants(self):
+        # Neither masked lanes nor signed bit indices can use the nominal
+        # memory width for a fixed grant. Cache helpers own their probes.
         pc = 0x100000
         for code in ('c4e2752c0f c4e2752e17',       # VMASKMOVPS [rdi]
+                     'c4e2752d0f c4e2752f17',       # VMASKMOVPD [rdi]
+                     'f00fb31424 f00fab1424',       # LOCK BTR/BTS [rsp], edx
+                     '660fae3424 0fae3c24',         # CLWB/CLFLUSH [rsp]
                      'c4e2f58c4d00 c4e2f58e5500',   # VPMASKMOVQ [rbp]
                      'c4e2758c0c24 c4e2758e1424'):  # VPMASKMOVD [rsp]
             blocks, _, _ = arm_native.inventory([dict(pc=pc, hex=code, retired=1)], 1)

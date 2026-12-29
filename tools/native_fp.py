@@ -174,14 +174,12 @@ def lower(i, operand=None):
         require(len(args) == 3)
         opcode = {'vaddsd': 0x58, 'vmulsd': 0x59, 'vsubsd': 0x5c, 'vdivsd': 0x5e}[op]
         statement = f'if (!fp::scalar_sd<{opcode}>(m, {xmm(args[0])}, {xmm(args[1])}, {qword(args[2])})) return;'
-    elif op == 'vcvtss2sd' and args[2].type == X86_OP_MEM:
-        require(len(args) == 3)
-        statement = f'if (!fp::widen(m, {xmm(args[0])}, {word(args[2])}, {xmm(args[1])})) return;'
     elif op in ('vcvtss2sd', 'vcvtsd2ss'):
-        require(len(args) == 3 and args[2].type == X86_OP_REG)
-        xmm(args[1])
+        require(len(args) == 3 and (op == 'vcvtss2sd' or args[2].type == X86_OP_REG))
+        dst, merge = xmm(args[0]), xmm(args[1])
         fn, src = ('widen', word) if op == 'vcvtss2sd' else ('narrow', qword)
-        statement = f'if (!fp::{fn}(m, {xmm(args[0])}, {src(args[2])})) return;'
+        extra = f', {merge}' if args[2].type == X86_OP_MEM else ''
+        statement = f'if (!fp::{fn}(m, {dst}, {src(args[2])}{extra})) return;'
     elif op in ('vcvtsi2ss', 'vcvtsi2sd'):
         require(len(args) == 3)
         xmm(args[1])
@@ -195,20 +193,20 @@ def lower(i, operand=None):
         rounded = int(op == 'vcvtsd2si')
         require(not rounded or (bits == 32 and args[1].type == X86_OP_REG))
         statement = f'if (!fp::truncate_sd<int{bits}_t, {rounded}>(m, {gpr(args[0].reg)}, {qword(args[1])})) return;'
-    elif op in ('vroundss', 'vroundsd') and args[2].type == X86_OP_MEM:
-        require(len(args) == 4)
-        size = 4 if op == 'vroundss' else 8
-        params = f'uint{8*size}_t, false, {vex.immediate() & 15}, true'
-        statement = f'if (!fp::round_vector<{params}>(m, {xmm(args[0])}, {source(args[2], size)}, {xmm(args[1])})) return;'
     elif op in ('vroundss', 'vroundsd'):
-        # Preserve the delegated SSE register contract.
-        require(len(args) == 4 and args[2].type == X86_OP_REG)
-        xmm(args[1])
+        require(len(args) == 4)
+        dst, merge = xmm(args[0]), xmm(args[1])
         immediate = vex.immediate()
-        mode = 0 if immediate & 4 else immediate & 3
-        ty, src = ('float', word) if op == 'vroundss' else ('double', qword)
-        value = f'std::bit_cast<{ty}>({src(args[2])})'
-        statement = f'if (!fp::rounded<{mode}>(m, {xmm(args[0])}, {value})) return;'
+        if args[2].type == X86_OP_MEM:
+            size = 4 if op == 'vroundss' else 8
+            params = f'uint{8*size}_t, false, {immediate & 15}, true'
+            statement = f'if (!fp::round_vector<{params}>(m, {dst}, {source(args[2], size)}, {merge})) return;'
+        else:
+            # Preserve the delegated SSE register contract.
+            mode = 0 if immediate & 4 else immediate & 3
+            ty, src = ('float', word) if op == 'vroundss' else ('double', qword)
+            value = f'std::bit_cast<{ty}>({src(args[2])})'
+            statement = f'if (!fp::rounded<{mode}>(m, {dst}, {value})) return;'
     elif op == 'vcvttss2si':
         vex.reserved()
         require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == (8 if w else 4))

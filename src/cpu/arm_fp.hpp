@@ -81,6 +81,16 @@ inline auto lanes(const auto& m, auto src) {
     return result;
 }
 
+// VEX scalar arithmetic fills the rest of XMM from the merge register.
+// Read the active input before any destination update, even for aliases.
+template<unsigned Bytes, class Word = uint32_t>
+inline auto merged_lanes(const auto& m, auto src, unsigned merge) {
+    auto result = lanes<Bytes, Word>(m, src);
+    if constexpr (Bytes < 16)
+        std::memcpy(result.data() + Bytes / sizeof(Word), m.xmm + 16*merge + Bytes, 16 - Bytes);
+    return result;
+}
+
 template<bool Wide>
 inline bool publish(auto& m, unsigned d, const auto& result, uint32_t status) {
     load<Wide>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
@@ -339,9 +349,7 @@ template<class Word, bool Wide, unsigned Imm, bool Scalar = false>
 inline bool round_vector(auto& m, unsigned d, auto rhs, unsigned merge = 0) {
     if (!m.mxcsr || (!Scalar && !Wide && !m.scoped_ss)) return false;
     constexpr unsigned bytes = Scalar ? sizeof(Word) : Wide ? 32 : 16;
-    auto result = lanes<bytes, Word>(m, rhs);
-    if constexpr (Scalar)
-        std::memcpy(result.data() + 1, m.xmm + 16*merge + bytes, 16 - bytes);
+    auto result = merged_lanes<bytes, Word>(m, rhs, merge);
     const auto mode = Imm & 4 ? (m.mxcsr >> 13) & 3 : Imm & 3;
     uint32_t flags{};
     for (unsigned i = 0; i < bytes / sizeof(Word); ++i)
@@ -548,8 +556,7 @@ template<class Word, bool Wide, bool Scalar>
 inline bool square_root(auto& m, unsigned d, auto src, unsigned merge) {
     if ((!Wide && !std::is_pointer_v<decltype(src)> && !m.scoped_ss) || !arithmetic_mode(m)) return false;
     constexpr unsigned count = Scalar ? 1 : (Wide ? 32 : 16) / sizeof(Word);
-    auto result = lanes<count * sizeof(Word), Word>(m, src);
-    if constexpr (Scalar) std::memcpy(result.data()+1, m.xmm + 16*merge + 8, 8);
+    auto result = merged_lanes<count * sizeof(Word), Word>(m, src, merge);
     auto status = m.mxcsr;
 #if defined(__aarch64__)
     // On ordinary inputs only precision can change. When it is already
@@ -579,8 +586,7 @@ inline bool square_root(auto& m, unsigned d, auto src, unsigned merge) {
 template<bool Root, bool Scalar, bool Wide = false>
 inline void estimate(auto& m, unsigned d, auto src, unsigned merge) {
     constexpr unsigned bytes = Scalar ? 4 : Wide ? 32 : 16;
-    auto result = lanes<bytes>(m, src);
-    if constexpr (Scalar) std::memcpy(result.data()+1, m.xmm + 16*merge + 4, 12);
+    auto result = merged_lanes<bytes>(m, src, merge);
     for (unsigned i = 0; i < bytes / 4; ++i)
         result[i] = Root ? reciprocal_sqrt_estimate_bits(result[i]) : reciprocal_estimate_bits(result[i]);
     load<Wide>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
