@@ -302,6 +302,44 @@ struct Builder {
         return i;
     }
 
+    unsigned compare_memory(Block& b, std::span<const uint8_t> s) {
+        if (b.count || resident) return 0;
+        const bool half=s[0]==0x66;
+        unsigned i=half;
+        if (i==s.size()) return 0;
+        const unsigned rex=(s[i]&0xf0)==0x40 ? s[i++] : 0;
+        if (i==s.size() || (rex&8)) return 0;
+        const auto op=s[i++];
+        const bool immediate=op==0x81 || op==0x83;
+        if (!immediate && (half || (op!=0x39 && op!=0x3b))) return 0;
+        auto m=decode_address(s,i,rex,{});
+        if (!m.length) return 0;
+        m.width=half?2:4;
+        m.opcode=op;
+        m.compare=true;
+        if (immediate) {
+            const unsigned n=op==0x83?1:m.width;
+            if ((m.reg&7)!=7 || s.size()-m.length<n) return 0;
+            uint64_t value{};
+            std::memcpy(&value,s.data()+m.length,n);
+            m.length+=n; // RIP-relative addressing includes the trailing immediate.
+            if (n==1) value=integer::sext(value,8)&integer::mask(m.width*8);
+            literal(9,value);
+        } else {
+            m.inputs|=1u<<m.reg;
+            load(m.reg,op==0x3b?8:9,false);
+        }
+        // 39 and /7 subtract from memory, 3B subtracts from the register.
+        // Pass result and RHS to the usual flag helper without a GPR write.
+        word(half?0x48dffc28:op==0x3b?0x88dffc29:0x88dffc28); // LDARH W8 or LDAR W9/W8,[X1]
+        word(0x4b09010a); // SUB W10,W8,W9
+        word(0xa900244a); // STP X10,X9,[X2]
+        b.operand=m;
+        b.flags=Flags::sub;
+        b.bits=m.width*8;
+        return m.length;
+    }
+
     unsigned narrow_move(Block& b, std::span<const uint8_t> s, unsigned rex) {
         const bool half=s[0]==0x66;
         if (half) {
@@ -358,6 +396,10 @@ struct Builder {
         unsigned i = !!rex;
         if (i==s.size()) { why="truncated"; return 0; }
         const auto op = s[i++];
+        const bool compare=op==0x81 || op==0x83 || op==0x39 || op==0x3b;
+        if (s[0]==0x66 || (compare && i<s.size() && s[i]<0xc0)) {
+            if (auto length=compare_memory(b,s)) return length;
+        }
         if (s[0]==0x66 || op==0x88 || op==0x8a) return narrow_move(b,s,rex);
         const bool wide = rex&8;
         const auto bits = wide ? 64u : 32u;
@@ -950,6 +992,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
+        uint64_t compare_input;
         const auto& m=b->operand;
         if (m.length && (!b->vector || b->vector.memory)) {
             const auto addr=m.address(bank.gpr,pc);
@@ -957,7 +1000,14 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             else {
                 auto* p = access.resolve(addr, m.width, m.store);
                 if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
-                if (!b->vector && (addr & (m.width-1))) {
+                if (m.compare && (addr & (m.width-1))) {
+                    // LDAR requires alignment. Copy only the granted width.
+                    // Both paths execute the same operand order and flag code.
+                    first_guest();
+                    compare_input=0;
+                    access.unaligned(p,compare_input,m.width,false);
+                    p=reinterpret_cast<uint8_t*>(&compare_input);
+                } else if (!b->vector && (addr & (m.width-1))) {
                     first_guest();
                     auto& dst=bank.gpr[m.reg];
                     if (m.opcode==0x2b) {
