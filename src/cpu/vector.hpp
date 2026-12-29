@@ -468,7 +468,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool double_binary = map == 1 && pp == 1 &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e || opcode == 0xd0);
     const bool float_convert = map == 1 && opcode == 0x5b &&
-        ((!pp && (wide || (scoped_vdivss && !direct))) || (pp == 2 && (wide || scoped_vdivss)));
+        ((wide && pp <= 2) || (scoped_vdivss && (pp == 2 || (!pp && !direct))));
     const bool dot = map == 3 && pp == 1 && !wide && opcode == 0x40;
     const bool addsub_ps = map == 1 && pp == 3 && opcode == 0xd0;
     const bool float_binary = dot || addsub_ps || (map == 1 && !pp &&
@@ -528,9 +528,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (permute_halves && (pp != 1 || w || !wide)) return {};
     const bool lane_permute = map == 2 && (opcode == 0x0c || opcode == 0x0d);
     if (lane_permute && (pp != 1 || w)) return {};
-    const bool integer_sd = scoped_vdivss && map == 1 && pp == 3 &&
-        (opcode == 0x2c || (opcode == 0x2d && !w && direct));
-    if (integer_sd && (wide || lhs)) return {};
+    const bool integer_fp = scoped_vdivss && map == 1 &&
+        ((pp == 3 && opcode == 0x2c) || (opcode == 0x2d && !w && (pp == 2 || (pp == 3 && direct))));
+    if (integer_fp && (wide || lhs)) return {};
     const bool scoped_convert = scoped_vdivss && map == 1 && pp == 2 && !w && !wide && opcode == 0x2a;
     if ((widen || test_bits) && lhs) return {};
     const bool multiply_even = pp == 1 && ((map == 1 && opcode == 0xf4) || (map == 2 && opcode == 0x28));
@@ -620,7 +620,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((reciprocal && !pp && lhs) || (mask_move && direct) || (mask_float && w)) return {};
     if ((sib || extended_index) && !crypto && !rounding && !widen_scalar && !to_half && !from_half &&
         !square_root && !reciprocal && !mask_move &&
-        !packed_or && !sign_bytes && !paired && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
+        !packed_or && !sign_bytes && !paired && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_fp && !scoped_convert &&
         !comiss && !select_fp && !scalar_binary && !scalar_double && !fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_integer && !extract && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
@@ -680,9 +680,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         constexpr unsigned ratios[]{2, 4, 8, 2, 4, 2};
         kind = Kind::widen;
         length /= ratios[opcode & 15];
-    } else if (integer_sd) {
+    } else if (integer_fp) {
         kind = Kind::load;
-        length = 8;
+        length = pp == 2 ? 4 : 8;
     } else if (scoped_convert) {
         kind = Kind::insert;
         length = 4;
@@ -1042,6 +1042,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             if (comiss || crypto || absolute || min_position || average || saturating || paired ||
                 (word_product && (opcode == 0xd5 || opcode == 0xe4)) ||
                 dot || addsub_ps || double_binary || fma || float_convert || double_convert ||
+                (integer_fp && pp == 2) ||
                 extract || align_right || (insert_integer && length != 4) || (duplicate_float && wide) ||
                 mix_pd || merge_memory || half_store || scalar_divide || (blend_variable && opcode == 0x4c) ||
                 unpack_q || unpack_small || unpack_high || sad_bytes || rounding || widen_scalar || square_root ||
@@ -1124,13 +1125,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!commit_scalar(value.data(), half_status | half_flags, half_status)) return {};
         return {next};
     }
-    if (integer_sd) {
+    if (integer_fp) {
         uint32_t status{};
         if (!read(UC_X86_REG_MXCSR, status)) return {};
-        if ((status & ~0xe07fu) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+        if ((status & ~0xe07fu) != 0x1f80)
+            return {0, {}, pp == 2 ? "unsupported_vcvtss2si_mxcsr" : "unsupported_double_mxcsr"};
         const auto original = status;
         const auto bits = std::bit_cast<std::array<uint64_t, 4>>(rhs)[0];
-        const auto result = opcode == 0x2c ? truncate_binary64(bits, w, status) : round_binary64_to_dword(bits, status);
+        const uint64_t result = pp == 2 ? detail::round_binary32_to_dword(rhs[0], status) :
+                                opcode == 0x2c ? truncate_binary64(bits, w, status) : round_binary64_to_dword(bits, status);
         if (!write(bases[reg], result) || (status != original && !write(UC_X86_REG_MXCSR, status))) return {};
         return {next};
     }

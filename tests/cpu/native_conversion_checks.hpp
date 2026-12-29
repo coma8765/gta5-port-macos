@@ -51,8 +51,53 @@ void check_conversions() {
             throw std::runtime_error("VCVTSS2SD signaling NaN or merge");
     }
 
+    auto single = [&](uint32_t bits, uint32_t mode, uint32_t expected, uint32_t flags) {
+        for (bool scoped : {false, true}) {
+            Model m;
+            m.scoped_ss = scoped;
+            m.r[7] = data + m.bytes.size() - 4;
+            m.lo[2][0] = 0x7f80000100000000 | bits; // Inactive sNaN.
+            std::memcpy(m.bytes.end() - 4, &bits, 4);
+            for (uint8_t src : {0xc2, 0x07}) {
+                m.mxcsr = mode;
+                m.r[0] = UINT64_MAX;
+                if (!execute(m, {0xc5, 0xfa, 0x2d, src}) || m.r[0] != expected ||
+                    m.mxcsr != (mode | (scoped ? flags : 0)))
+                    throw std::runtime_error("VCVTSS2SI width, rounding or flags");
+            }
+        }
+    };
+    single(0x40200000, 0x1f84, 2, 32); // +2.5, nearest-even
+    single(0xc0200000, 0x3f80, -3u, 32);
+    single(0x40200000, 0x5f80, 3, 32);
+    single(0xc0600000, 0x7f80, -3u, 32);
+    single(1, 0x5f80, 1, 32);
+    single(1, 0x5fc0, 0, 0);
+    single(0xcf000000, 0x1f80, 0x80000000, 0); // INT_MIN is exact.
+    for (uint32_t bits : {0x4f000000u, 0xcf000001u, 0x7f800000u, 0xff800000u, 0x7fc01234u, 0x7f800001u})
+        single(bits, 0x1f80, 0x80000000, 1);
+
     Model m;
     m.scoped_ss = true;
+    // An in-place conversion reads both banks before either is overwritten.
+    m.mxcsr = 0x1f84;
+    m.lo[0][0] = 0xc060000040200000;
+    m.lo[0][1] = 0xcf0000004f000000;
+    m.hi[0][0] = 0x7fc012347f800000;
+    m.hi[0][1] = 0x4effffffbfc00000;
+    if (!execute(m, {0xc5, 0xfd, 0x5b, 0xc0}) || m.mxcsr != 0x1fa5 ||
+        m.lo[0][0] != 0xfffffffc00000002 || m.lo[0][1] != 0x8000000080000000 ||
+        m.hi[0][0] != 0x8000000080000000 || m.hi[0][1] != 0x7fffff80fffffffe)
+        throw std::runtime_error("VCVTPS2DQ lanes or sticky flags");
+    // Half subnormals stay exact under DAZ. An upper-lane sNaN quiets.
+    m.mxcsr = 0x9fc0;
+    m.lo[0][0] = 0xfc003c0080000001;
+    m.lo[0][1] = 0xc1007bff7c017e01;
+    if (!execute(m, {0xc4, 0xe2, 0x7d, 0x13, 0xc0}) || m.mxcsr != 0x9fc1 ||
+        m.lo[0][0] != 0x8000000033800000 || m.lo[0][1] != 0xff8000003f800000 ||
+        m.hi[0][0] != 0x7fc020007fc02000 || m.hi[0][1] != 0xc0200000477fe000)
+        throw std::runtime_error("VCVTPH2PS wide alias");
+
     m.mxcsr = 0x5f84; // Towards +infinity, existing sticky divide-by-zero.
     m.r[7] = data + m.bytes.size() - 16;
     constexpr int32_t ints[]{16777217, -16777217, INT32_MIN, INT32_MAX};

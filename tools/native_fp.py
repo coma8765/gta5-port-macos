@@ -19,9 +19,10 @@ FUSED = {
     for parity, operation in enumerate(('maddsub', 'msubadd'))
     for suffix in ('ps', 'pd')
 }
-CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvtdq2pd', 'vcvttps2dq', 'vcvttpd2dq'}
+CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvtdq2pd', 'vcvttps2dq', 'vcvttpd2dq', 'vcvtps2dq'}
 WIDE = ({op for op in PACKED_MATH | FUSED if op.endswith(('ps', 'pd'))} |
-        CONVERT | {'vroundps', 'vroundpd', 'vsqrtps', 'vrcpps', 'vrsqrtps', 'vcvtph2ps', 'vcvtps2ph'})
+        CONVERT | {'vroundps', 'vroundpd', 'vsqrtps', 'vsqrtpd', 'vrcpps', 'vrsqrtps',
+                   'vcvtph2ps', 'vcvtps2ph'})
 
 
 def lower(i, operand=None):
@@ -102,12 +103,18 @@ def lower(i, operand=None):
             rhs = source(args[2], size)
             params = f'{word_type}, {wide}, {size}, {opcode}, {predicate}'
             statement = f'if (!fp::select_vector<{params}>(m, {dst}, {lhs}, {rhs})) return;'
-    elif op in CONVERT and (op != 'vcvtdq2ps' or wide):
+    elif op in CONVERT:
         vex.reserved()
         require(len(args) == 2)
         dst = xmm(args[0], 16 if op in ('vcvtpd2ps', 'vcvttpd2dq') else width)
-        rhs = source(args[1], width // 2 if op in ('vcvtps2pd', 'vcvtdq2pd') else width)
-        statement = f'if (!fp::convert_vector<fp::Conversion::{op[1:]}, {wide}>(m, {dst}, {rhs})) return;'
+        if not wide and op in ('vcvtps2dq', 'vcvtdq2ps'):
+            # Preserve the delegated SSE contract for these narrow forms.
+            convert = int(op == 'vcvtps2dq')
+            rhs = xmm(args[1]) if convert else source(args[1])
+            statement = f'if (!fp::convert_ps<{convert}>(m, {dst}, {rhs})) return;'
+        else:
+            rhs = source(args[1], width // 2 if op in ('vcvtps2pd', 'vcvtdq2pd') else width)
+            statement = f'if (!fp::convert_vector<fp::Conversion::{op[1:]}, {wide}>(m, {dst}, {rhs})) return;'
     elif op == 'vcvtph2ps':
         vex.reserved()
         require(len(args) == 2 and (vex.ctrl & 3) == 1 and vex.opcode == 0x13)
@@ -130,12 +137,6 @@ def lower(i, operand=None):
         word_type = 'uint64_t' if op.endswith('d') else 'uint32_t'
         dst, rhs = xmm(args[0]), source(args[1])
         statement = f'if (!fp::round_vector<{word_type}, {wide}, {vex.immediate() & 15}>(m, {dst}, {rhs})) return;'
-    elif op in ('vcvtps2dq', 'vcvtdq2ps'):
-        vex.reserved()
-        require(len(args) == 2)
-        convert = int(op == 'vcvtps2dq')
-        rhs = xmm(args[1]) if convert else source(args[1])
-        statement = f'if (!fp::convert_ps<{convert}>(m, {xmm(args[0])}, {rhs})) return;'
     elif op in ('vaddss', 'vsubss', 'vmulss', 'vdivss'):
         require(len(args) == 3)
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), word(args[2])
@@ -207,10 +208,10 @@ def lower(i, operand=None):
             ty, src = ('float', word) if op == 'vroundss' else ('double', qword)
             value = f'std::bit_cast<{ty}>({src(args[2])})'
             statement = f'if (!fp::rounded<{mode}>(m, {dst}, {value})) return;'
-    elif op == 'vcvttss2si':
+    elif op in ('vcvttss2si', 'vcvtss2si'):
         vex.reserved()
         require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == (8 if w else 4))
-        fn = 'truncate_i64' if w else 'truncate'
+        fn = 'round_ss' if op == 'vcvtss2si' else 'truncate_i64' if w else 'truncate'
         statement = f'if (!fp::{fn}(m, {gpr(args[0].reg)}, {word(args[1])})) return;'
     elif op == 'vinsertps':
         require(len(args) == 4)

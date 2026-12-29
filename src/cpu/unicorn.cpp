@@ -903,7 +903,8 @@ private:
         switch (map) {
         case 1:
             switch (opcode) {
-            case 0x2c: case 0x2d: return (op[prefix - 1] & 3) == 3; // VCVT[T]SD2SI
+            case 0x2c: return (op[prefix - 1] & 3) == 3; // VCVTTSD2SI
+            case 0x2d: return (op[prefix - 1] & 3) >= 2; // VCVTSS2SI, VCVTSD2SI
             case 0x2f: return (op[prefix - 1] & 3) == 0; // VCOMISS
             case 0x14: case 0x15: return (op[prefix - 1] & 3) <= 1; // VUNPCKL/HPS, VUNPCKL/HPD
             case 0x6c: case 0x6d: return (op[prefix - 1] & 3) == 1; // VPUNPCKL/HQDQ

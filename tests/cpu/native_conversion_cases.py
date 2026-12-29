@@ -26,8 +26,13 @@ def forms():
     yield from ('c4a17ee6444701', 'c5f85b07', 'c4a1785b444701')
     # Rounded GPR writes zero-extend, including integer indefinite.
     yield from ('c5fb2dc2', 'c4417b2dd3', 'c5fb2dc0')
+    # VCVTSS2SI includes an address overwritten by its own result. VCVTPS2DQ
+    # includes a split-register alias and unaligned extended SIB addressing.
+    yield from ('c5fa2dc2', 'c4417a2dd3', 'c5fa2d07', 'c5fa2d3f', 'c4a17a2d444701')
+    yield from ('c5fd5bc2', 'c4417d5bd3', 'c5fd5bc0', 'c5fd5b07', 'c4a17d5b444701')
 
 
 def excluded():
     # Address/segment overrides, scalar L=1 and unsupported 64-bit result.
     yield from ('67c4e3791d1704', '64c4e2791307', 'c5ff2dc2', 'c441fb2dd3')
+    yield from ('67c5fa2d07', '64c5fd5b07', 'c5fe2dc2', 'c441fa2dd3')
