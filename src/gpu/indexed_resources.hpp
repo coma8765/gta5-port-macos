@@ -34,6 +34,10 @@ struct IndexedBindingInputs {
     IndexedStageInputs vertex, fragment;
     std::function<void(Address,std::span<uint8_t>)> read;
     std::function<IndexedSampleView()> dcc_sample;
+    // Only the independent pass binder supplies this from a checked
+    // fragment header. Direct user words and the table stay separate.
+    struct ExtendedTable { Word pointer_slot, words; IndexedFetchLayout layout; };
+    std::optional<ExtendedTable> extended_table{};
 };
 
 struct IndexedStream {
@@ -186,13 +190,46 @@ class Resolver {
         }
         for (size_t i = slots.size()*4; i < push.size(); ++i)
             require(!push[i],"unsupported_indexed_memory_offset");
-        auto match = [&](const auto& declared, std::span<const Word> value) {
+        std::vector<uint8_t> indirect;
+        IndexedFetchLayout table;
+        if (!vertex && in.extended_table) {
+            const auto& ext = *in.extended_table;
+            const auto slot = ext.pointer_slot;
+            require(slot < 31 && !(slot%2) && slot+2 <= users.size() &&
+                    available[slot] && available[slot+1] && ext.words && ext.words <= 32 &&
+                    !(ext.words%4),"invalid_indexed_extended_table");
+            table = ext.layout;
+            std::bitset<32> occupied;
+            auto claim = [&](const auto& mask, size_t width) {
+                for (size_t i=0; i<32; ++i) if (mask[i]) {
+                    require(!(i%4) && i+width<=ext.words,"invalid_indexed_extended_table");
+                    for (size_t j=i; j<i+width; ++j) {
+                        require(!occupied[j],"invalid_indexed_extended_table");
+                        occupied.set(j);
+                    }
+                }
+            };
+            claim(table.direct_buffers,4);
+            claim(table.direct_images,8);
+            claim(table.direct_samplers,4);
+            require(occupied.count()==ext.words,"invalid_indexed_extended_table");
+            available.reset(slot).reset(slot+1);
+            const auto address = Address(users[slot]) | (Address(users[slot+1])<<32);
+            require(!(address%4),"invalid_indexed_extended_pointer");
+            indirect = read(address,ext.words*4);
+        }
+        auto match = [&](const auto& declared, auto& starts, std::span<const Word> value) {
             for (size_t i = 0; i+value.size() <= users.size(); ++i) {
                 if (!declared[i] || !std::equal(value.begin(),value.end(),users.begin()+i)) continue;
                 size_t j = 0;
                 while (j < value.size() && available[i+j]) ++j;
                 if (j != value.size()) continue;
                 for (size_t k = 0; k < j; ++k) available.reset(i+k);
+                return;
+            }
+            for (size_t i=0; i+value.size()<=indirect.size()/4; i+=4) {
+                if (!starts[i] || std::memcmp(indirect.data()+4*i,value.data(),value.size_bytes())) continue;
+                starts.reset(i);
                 return;
             }
             throw Error{"indexed_descriptor_mismatch",in.draw.packet_word_offset};
@@ -205,7 +242,7 @@ class Resolver {
             const Address base = v[0] | (Address(v[1]&65535)<<32);
             const Word stride = v[1]>>16;
             if (!v[3] && stride == 16) v[3] = 0x4dfac;
-            match(layout.direct_buffers,v);
+            match(layout.direct_buffers,table.direct_buffers,v);
             const Address bytes = Address(stride)*v[2];
             const auto extent = b.buffer_extent[i], bound = b.buffer_read_bound[i];
             require(!b.buffer_written[i] && !b.buffer_atomic[i],"indexed_storage_write");
@@ -217,12 +254,15 @@ class Resolver {
             // the complete descriptor and its exact OpArrayLength size.
             buffers.push_back(read(base,bytes));
         }
+        require(table.direct_buffers.none() && (image ||
+                (table.direct_images.none() && table.direct_samplers.none())),"unused_indexed_extended_descriptor");
         require(bool(image) == bool(sampler),"incomplete_indexed_sample");
         if (image) {
-            require(layout.direct_images.count() == 1 && layout.direct_samplers.count() == 1,
+            require(layout.direct_images.count()+table.direct_images.count() == 1 &&
+                    layout.direct_samplers.count()+table.direct_samplers.count() == 1,
                     "invalid_indexed_sample");
-            match(layout.direct_images,image->guest_descriptor);
-            match(layout.direct_samplers,sampler->guest_descriptor);
+            match(layout.direct_images,table.direct_images,image->guest_descriptor);
+            match(layout.direct_samplers,table.direct_samplers,sampler->guest_descriptor);
             const auto t = std::span(image->guest_descriptor).first<8>();
             if (t[3] != 0x91b00fac) {
                 const auto view = indexed_bgra_layout(t);

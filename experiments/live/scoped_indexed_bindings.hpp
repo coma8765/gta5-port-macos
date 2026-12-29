@@ -3,10 +3,13 @@
 #include "gpu/indexed_resources.hpp"
 
 namespace ps5::runtime::live_profile {
+enum class IndexedBindingScope { direct, independent };
+
 // Borrows the authenticated draw and pass request until synchronous replay.
 // Standard tiles use the same ordered, snapshot-checked read as buffers.
 // Only the separately guarded DCC planes can be outside the capture.
-inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, const gpu::CompiledDraw& draw) {
+inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, const gpu::CompiledDraw& draw,
+        IndexedBindingScope scope = IndexedBindingScope::direct) {
     const auto& capture = request.capture;
     const auto& pass = request.bindings;
     auto get = [&](gpu::Word reg) { return indexed_detail::get(pass.sh,reg); };
@@ -16,21 +19,27 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
     require(draw.queue == capture.queue_id && draw.sequence == capture.sequence &&
             draw.packet_word_offset == pass.draw && indexed_detail::get(pass.uc,0x242) == 4 &&
             (!pass.uc.contains(0x24b) || !pass.uc.at(0x24b)));
+    std::optional<gpu::IndexedBindingInputs::ExtendedTable> extended;
+    std::vector<gpu::Snapshot> snapshots;
+    for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
     auto stage = [&](bool vertex) {
         const auto allocation = indexed_detail::program(capture,pass.sh,vertex,pass.draw);
         const auto reg = vertex ? 0xc8 : 8;
-        auto layout = gpu::indexed_fetch_layout(allocation.header,reg,get(reg),get(reg+1));
+        auto layout = gpu::indexed_capture_layout(allocation.header,reg,get(reg),get(reg+1));
         const auto start = vertex ? 0x8c : 0xc;
         const auto control = get(start-1);
         const auto count = ((control>>1)&31) | (((control>>27)&1)<<5);
         require(layout && count <= 32 && !(control>>28) &&
                 allocation.entry == (vertex ? draw.vertex : draw.fragment).guest_entry);
-        gpu::IndexedStageInputs result{std::move(*layout),{}};
+        gpu::IndexedStageInputs result{std::move(layout->direct),{}};
         for (gpu::Word i = 0; i < count; ++i) result.users.push_back(get(start+i));
+        if (layout->extended_words) {
+            require(!vertex && scope == IndexedBindingScope::independent);
+            (void)gpu::indexed_extended_table(*layout,result.users,snapshots,pass.draw);
+            extended.emplace(layout->pointer_slot,layout->extended_words,std::move(layout->extended));
+        }
         return result;
     };
-    std::vector<gpu::Snapshot> snapshots;
-    for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
     return {draw,pass.index,indexed_detail::get(pass.uc,0x24a),stage(true),stage(false),
         [&request,snapshots=std::move(snapshots)](gpu::Address address, std::span<uint8_t> data) {
             const auto expected = gpu::resource_range(address,data.size(),snapshots);
@@ -42,6 +51,6 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
             if (!request.bind_dcc_sample) throw gpu::Error{"missing_indexed_sample",request.bindings.draw};
             const auto result = request.bind_dcc_sample(draw);
             return gpu::IndexedSampleView{result.layout,result.tiles};
-        }};
+        },extended};
 }
 }

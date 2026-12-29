@@ -53,7 +53,7 @@ struct IndexedMetalFactory {
             [queue,raster=std::move(raster)](const IndexedPassRequest& r, const gpu::IndexedPair& pair) {
                 @autoreleasepool {
                     const auto state = indexed_pass_raster(r.bindings,r.target,raster.inherited(r.capture));
-                    const auto inputs = indexed_binding_inputs(r,pair.draw);
+                    const auto inputs = indexed_binding_inputs(r,pair.draw,IndexedBindingScope::independent);
                     const auto functions = gpu::indexed_pair_functions(queue.device,pair);
                     gpu::IndexedBatchItem item{functions.vertex,functions.fragment,nil,functions.fragment_abi,
                         state.target_mask,state.shader_mask,state.export_formats,state.blend,

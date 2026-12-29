@@ -109,8 +109,8 @@ inline std::span<const uint8_t> indexed_extended_table(const IndexedCaptureLayou
     return table;
 }
 
-// Existing execution, projection and compiler paths accept only direct
-// layouts until all indirect descriptors can be authenticated there too.
+// Direct-only consumers, including retained projections, must never drop
+// the declared table and accept a partial layout.
 inline std::optional<IndexedFetchLayout> indexed_fetch_layout(
         const Resource& header, Word reg, Word lo, Word hi) {
     auto result = indexed_capture_layout(header,reg,lo,hi);

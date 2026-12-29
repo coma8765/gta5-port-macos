@@ -116,6 +116,34 @@ struct Fixture {
             return IndexedSampleView{rgb10a2_dcc_layout(0x10000,0x20000,2,1),tiles};
         };
     }
+    void indirect_uv(bool sample=false) {
+        // Move one V# and optionally the T# and S# into a table. Slots 16:17
+        // now contain the table pointer, never the V# itself.
+        for (auto& r : capture.resources) if (r.address==0x4000) {
+            auto set = [&](size_t i, Word value) { std::memcpy(r.bytes.data()+4*i,&value,4); };
+            set(42,sample?16:4);
+            set(48,0x0010ffff);
+            set(53,0x8020);
+            if (sample) {
+                set(52,0x80080028);
+                set(54,36);
+            }
+        }
+        const Word pointer[]{0xc000,0,0,0};
+        for (Word i=0;i<4;++i) bindings.sh[12+16+i]=pointer[i];
+        std::memcpy(draw.fragment.push_constants.data()+64,pointer,sizeof(pointer));
+        Words table{0xb000,16<<16,1,0x4dfac};
+        if (sample) {
+            for (auto offset : {12u,0u}) {
+                for (Word i=offset; i<offset+(offset?4:8); ++i) {
+                    table.push_back(bindings.sh.at(12+i));
+                    bindings.sh[12+i]=0;
+                    std::memset(draw.fragment.push_constants.data()+4*i,0,4);
+                }
+            }
+        }
+        add(0xc000,table);
+    }
     void bgra(bool srgb = false) {
         bind_dcc_sample = {};
         std::erase_if(capture.resources,[](const auto& r) { return r.address==0x4000 || r.address==0x5000; });
@@ -148,6 +176,34 @@ void reject(std::string_view reason, auto run) {
     throw std::runtime_error("accepted invalid binding");
 }
 void check_resources() {
+    {
+        Fixture f;
+        f.bgra();
+        f.indirect_uv();
+        auto run = [&] {
+            auto inputs = indexed_binding_inputs(f,f.draw,IndexedBindingScope::independent);
+            return indexed_resources::Resolver(inputs).resolve();
+        };
+        reject("invalid_indexed_binding_state",[&] { indexed_binding_inputs(f,f.draw); });
+        auto bad = indexed_binding_inputs(f,f.draw,IndexedBindingScope::independent);
+        bad.extended_table->layout.direct_samplers.set(0);
+        reject("invalid_indexed_extended_table",[&] { indexed_resources::Resolver(bad).resolve(); });
+        auto resources = run();
+        if (resources.fragment.size()!=2 || resources.fragment.front().size()!=16)
+            throw std::runtime_error("wrong extended storage binding");
+        f.memory.stale_padding=0xc000;
+        reject("changed_indexed_binding",run);
+        f.memory.stale_padding=0;
+        f.draw.fragment.push_constants[64]^=1;
+        reject("indexed_push_user_mismatch",run);
+        f.draw.fragment.push_constants[64]^=1;
+        auto& table=f.capture.resources.back().bytes;
+        table[0]^=4;
+        reject("indexed_descriptor_mismatch",run);
+        table[0]^=4;
+        table.pop_back();
+        reject("missing_indexed_extended_table",run);
+    }
     Fixture f;
     f.bgra();
     auto resolve = [&] {
@@ -424,6 +480,10 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
         ordinary.bgra(srgb);
         const auto pixels = replay_bound_indexed_batch(queue,target,initial,item,vs,
             indexed_binding_inputs(ordinary,ordinary.draw));
+        ordinary.indirect_uv(srgb);
+        const auto extended = replay_bound_indexed_batch(queue,target,initial,item,vs,
+            indexed_binding_inputs(ordinary,ordinary.draw,IndexedBindingScope::independent));
+        if (pixels!=extended) throw std::runtime_error("extended indexed BGRA mismatch");
         // Green averages black and white in linear space. Only blue changes between views.
         if (pixels.size()!=initial.size()) throw std::runtime_error("short BGRA output");
         for (size_t i=0;i<pixels.size();i+=4)
