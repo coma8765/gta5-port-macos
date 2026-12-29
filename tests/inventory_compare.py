@@ -13,6 +13,9 @@ from plan import assemble, library
 sys.path.insert(0, str(tests.parent / "tools"))
 from inventory_compare import summarize
 
+sys.path.insert(0, str(tests / "runtime"))
+from native_libraries import callback_image, library as native_library
+
 probe, llvm = sys.argv[1:]
 tool = tests.parent / "tools" / "inventory_compare.py"
 
@@ -152,6 +155,36 @@ with tempfile.TemporaryDirectory() as scratch:
     gap = startup("typed_plan", "unresolved_symbol")
     assert gap["unresolved_eager_objects"] == gap["unresolved"] == gap["deferred_slots"] == 1
     assert "ZZZZZZZZZZZ" not in str(gap) and "eboot.bin" not in str(gap)
+    libc.unlink()
+
+    # Both importers use symbol index 1, in distinct import namespaces.
+    # Missing libc blocks startup but must not hide the complete binding plan.
+    guest = source / "Media/Modules/guest.prx"
+    guest.parent.mkdir(parents=True)
+    main = callback_image("guest", "guest")
+    struct.pack_into("<QQ", main, 64 + 112 + 32, 208, 208)
+    struct.pack_into("<QQ", main, 768 + 11 * 16, 24, 0)  # DT_BIND_NOW
+    entry.write_bytes(main)
+    child = native_library(init=False)
+    struct.pack_into("<QQ", child, 768 + 13 * 16, 24, 0)
+    guest.write_bytes(child)
+    mapped = startup("native_objects", "missing_native_libc")
+    assert mapped["eager"] == mapped["eager_slots"] == mapped["functions"] == 2, mapped
+    assert mapped["unqualified_dependencies"] == mapped["startup_issues"] == mapped["unresolved"] == 0
+    # Change just the imported libc symbol, not the similarly named guest export.
+    guest.write_bytes(child.replace(b"AEJdIVZTEmo#D#C", b"hEQ2Yi4PJXA#D#C"))
+    terminal = startup("native_objects", "missing_native_libc")
+    assert terminal["terminal"] == terminal["functions"] == 1, terminal
+    guest.write_bytes(child.replace(b"AEJdIVZTEmo#D#C", b"XXXXXXXXXXX#D#C"))
+    missing = startup("native_objects", "missing_native_libc")
+    assert missing["eager"] == 2 and missing["functions"] == missing["eager_slots"] == 1
+    assert missing["unresolved"] == missing["rejected_slots"] == missing["startup_issues"] == 1
+    libc.write_bytes(valid)
+    assert startup("typed_plan", "unresolved_symbol")["unresolved"] == 1
+    guest.write_bytes(child.replace(b"libc", b"rare"))
+    dependency = startup("typed_plan", "missing_dependency")
+    assert dependency["unqualified_dependencies"] == 1, dependency
+    guest.unlink()
     libc.unlink()
 
     pair = generate(2)
