@@ -35,7 +35,7 @@ struct Result { uint64_t value, rhs; };
 // Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, logic, dec };
+enum class Flags { none, add, sub, logic, dec, sbb };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, service };
 enum class Tier { baseline, queued, optimized, declined };
 struct Block {
@@ -47,7 +47,7 @@ struct Block {
     unsigned count{}, bits{}, condition{16};
     Flags flags{};
     Edge edge{};
-    bool backedge{};
+    bool backedge{}, reads_carry{};
     Tier tier{};
     unsigned taken{};
     // Direct edges use fixed taken/fallthrough slots. An indirect site
@@ -232,8 +232,30 @@ struct Builder {
         const bool test=op==0x85;
         if (!imm && !test && !(op<=0x3b && (op&5)==1)) return 0;
         const unsigned kind=imm ? ((modrm>>3)&7) : test ? 4 : op>>3;
-        // ADD, OR, AND, SUB, XOR, CMP. ADC/SBB consume earlier flags.
-        constexpr uint32_t alu[]{0x0b09010a,0x2a09010a,0,0,0x0a09010a,0x4b09010a,0x4a09010a,0x4b09010a};
+        if (kind==3 && op==0x83 && !wide && i<s.size()) {
+            // SBCS needs C = !CF. SUBS and SBCS already leave that sense.
+            if (b.flags==Flags::none || b.flags==Flags::dec) {
+                b.reads_carry=true;
+                word(0x6b0103ff); // CMP WZR,W1 (entry CF)
+            } else if (b.flags==Flags::add) {
+                word(0x1a9f37eb); // CSET W11,CS
+                word(0x6b0b03ff); // CMP WZR,W11
+            } else if (b.flags==Flags::logic) {
+                word(0x6b1f03ff); // CMP WZR,WZR (no borrow)
+            }
+            load(rm,8,false);
+            const auto y=uint32_t(integer::sext(immediate(1),8));
+            word(y>>31 ? 0x12800009 | (~y<<5) : 0x52800009 | (y<<5)); // MOVN/MOVZ W9
+            word(0x7a09010a); // SBCS W10,W8,W9
+            store(rm,10);
+            word(0xaa088129); // ORR X9,X9,X8,LSL #32 (original operands)
+            if (!resident) word(0xa900244a);
+            b.flags=Flags::sbb;
+            b.bits=32;
+            return i;
+        }
+        // ADDS, OR, AND, SUBS, XOR, CMP. Preserve native carry for a later SBB.
+        constexpr uint32_t alu[]{0x2b09010a,0x2a09010a,0,0,0x0a09010a,0x6b09010a,0x4a09010a,0x6b09010a};
         const auto n=op==0x83 ? 1u : 4u;
         if (!alu[kind] || (imm && s.size()-i<n)) return 0;
         const bool reverse=!imm && (op&2);
@@ -274,7 +296,8 @@ struct Builder {
         }
         // A register-only loop can consume its own ZF from the final
         // arithmetic result in X10. Never cross a stop or a budget cut.
-        if (b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
+        // An imported CF must be refreshed by the owner on every iteration.
+        if (!b.reads_carry && b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
             ((b.condition==4 || b.condition==5) && b.flags!=Flags::none))) {
             b.backedge=true;
             if (b.condition!=16)
@@ -657,7 +680,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 if (vectors->request) return false;
             }
         }
-        uint64_t operand{};
+        uint64_t operand=b->reads_carry ? bank.flags&1 : 0; // Register-only SBB imports CF in W1.
         const bool push=b->edge==Edge::call || b->edge==Edge::call_reg;
         if (push || b->edge==Edge::ret) {
             const auto addr=bank.gpr[4]-(push?8:0);
@@ -696,7 +719,13 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             bank.gpr[4]+=8;
         }
         if (b->flags==Flags::logic) integer::logic(bank.flags,result.value,b->bits);
-        else if (b->flags!=Flags::none) {
+        else if (b->flags==Flags::sbb) {
+            const uint32_t x=result.rhs>>32, y=result.rhs, v=result.value;
+            integer::logic(bank.flags,v,32);
+            // Equal operands give zero or -1 depending on the incoming borrow.
+            bank.flags |= (x<y || (x==y && v)) | ((x^y^v)&16) |
+                          (((x^y)&(x^v))>>31<<11);
+        } else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
             integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
