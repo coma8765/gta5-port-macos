@@ -28,6 +28,10 @@ struct ScopedIndexedPlan {
     std::vector<SyncStep> effects;
     ScopedSyncResult sync;
     std::vector<size_t> buffer_continuations; // Grids sharing a final partial flush and acquire.
+
+    // Without a display wait all independent draws count toward the prefix.
+    // A larger resource inventory does not imply a display suffix.
+    bool mixed_display() const { return handle && pre_wait_count; }
 };
 
 // Structural planning only. The caller must prove the register bindings,

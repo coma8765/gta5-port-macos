@@ -681,7 +681,7 @@ int main() try {
             return input;
         };
         const auto split = plan_scoped_indexed(mixed_run(482));
-        check(split.pre_wait_count == 482 && split.draws.size() == 484 &&
+        check(split.mixed_display() && split.pre_wait_count == 482 && split.draws.size() == 484 &&
               split.draws[481] < split.render_wait && split.draws[482] > split.render_wait);
         auto input = mixed_run(4094);
         check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
@@ -847,6 +847,7 @@ int main() try {
         check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
         check(independent_inputs);
         const auto ordered = plan_scoped_indexed(input);
+        check(!ordered.mixed_display() && ordered.pre_wait_count == ordered.draws.size());
         check(!ordered.handle && !ordered.sync.interrupt && !ordered.offscreen_draw &&
               ordered.draws == std::vector<size_t>{first,second} &&
               ordered.dispatches == std::vector<size_t>{grid} &&
