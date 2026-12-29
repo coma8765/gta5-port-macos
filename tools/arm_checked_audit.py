@@ -4,7 +4,7 @@ from collections import Counter
 import json
 from pathlib import Path
 
-from arm_runtime_criteria import WIDTHS, dispatches, require, uint
+from arm_runtime_criteria import WIDTHS, dispatches, ownership, require, uint
 from static_coverage import identity, stage_offsets
 
 
@@ -28,6 +28,95 @@ def classifier(inventory):
                 return label
         return 'interior'
     return classify
+
+
+def ranked(lines, inventory, first, last):
+    """Reconcile the two per-return rankings. A lookup is not an exit cause."""
+    require(1 <= first <= last, 'invalid ranked window')
+    classify = classifier(inventory)
+    rows = {key: [] for key in ('ARM_NATIVE', 'ARM_OWNER', 'FEX_FRAME')}
+    sites, current = [], {}
+    by_calls, by_retired = [], []
+    tags = tuple(rows) + ('ARM_CALLSITE', 'ARM_RESIDUAL')
+    for line in lines:
+        if line.partition(' ')[0].rstrip() not in tags:
+            continue
+        tag, *fields = line.split()
+        require(line.endswith('\n'), 'partial ranked record')
+        row = tuple(map(uint, fields))
+        require(row and row[0] == len(sites)+1, 'invalid ranked sequence')
+        if tag in rows:
+            series = rows[tag]
+            require(len(row) in WIDTHS[tag] and len(series) == len(sites) and
+                    (not series or len(row) == len(series[0])), 'invalid counter sequence')
+            series.append(row)
+            if tag == 'FEX_FRAME':
+                # Each list must be the top of their union in the producer's
+                # order. A site present in both lists is charged only once.
+                require(by_calls == sorted(current, key=lambda p: (-current[p][0], p))[:32] and
+                        by_retired == sorted(current, key=lambda p: (-current[p][1], -current[p][0], p))[:12],
+                        'inconsistent rankings')
+                sites.append(current)
+                current, by_calls, by_retired = {}, [], []
+            continue
+        callsite = tag == 'ARM_CALLSITE'
+        require(len(row) == (6 if callsite else 5), 'invalid ranked row')
+        _, pc, calls, *empty, retired, public = row
+        order = by_calls if callsite else by_retired
+        require(calls and public == (classify(pc) == 'public') and pc not in order and
+                len(order) < (32 if callsite else 12), 'invalid ranked site')
+        order.append(pc)
+        previous = current.get(pc, (calls, retired, None))
+        require(previous[:2] == (calls, retired), 'inconsistent ranked site')
+        current[pc] = calls, retired, empty[0] if callsite else previous[2]
+    require(not current and len(sites) >= last and all(len(r) == len(sites) for r in rows.values()),
+            'incomplete ranked log')
+    frames = list(dispatches(rows))
+    ownership(dict(rows, ARM_DISPATCH_TRACE=[]), frames)
+
+    totals, locations, residuals = Counter(), {}, []
+    prior = (0, 0, 0, 0)
+    for owner, frame, group in zip(rows['ARM_OWNER'], frames, sites, strict=True):
+        seq, entries, calls, charges, retired, _ = frame
+        adapter, requests = owner[2]-prior[2], owner[3]-prior[3]
+        prior = owner
+
+        def add(label, n, r, empty=None):
+            # Owner attempts retire at most one instruction. An adapter may
+            # retire several, so retain bounds unless ARM_CALLSITE measured it.
+            lo, hi = max(0, n-r), n-int(bool(r))
+            if not adapter:
+                hi = n-r
+            require(n >= 0 and r >= 0 and lo <= hi and
+                    (empty is None or lo <= empty <= hi), 'inconsistent ranked counts')
+            if first <= seq <= last:
+                if empty is not None:
+                    lo = hi = empty
+                counts = dict(calls=n, retired=r, empty_min=lo, empty_max=hi)
+                locations.setdefault(label, Counter()).update(counts)
+                totals.update(counts)
+
+        left, work = calls, retired
+        for pc, (n, r, empty) in group.items():
+            add(classify(pc), n, r, empty)
+            left -= n
+            work -= r
+        if left:
+            require(len(group) >= 32, 'missing uncapped sites')
+            # Every unseen site had at least one call and retired at most
+            # as much as the last row in the retirement ranking.
+            require(work <= left * sorted(r for _, r, _ in group.values())[-12],
+                    'retirements exceed ranking cutoff')
+        add('unknown', left, work)
+        if first <= seq <= last:
+            totals.update(entries=entries, charges=charges, requests=requests)
+            # PC zero pools overflow. Neither it nor the unseen tail has a
+            # recoverable inventory location. Keep the two amounts separate.
+            pooled, pooled_work, _ = group.get(0, (0, 0, None))
+            residuals.append(dict(frame=seq, calls=left, retired=work,
+                                  pooled_calls=pooled, pooled_retired=pooled_work))
+    return dict(first=first, last=last, returns=last-first+1, totals=totals,
+                locations=locations, residuals=residuals)
 
 
 def validate_drain(events, stats, final):
@@ -238,10 +327,13 @@ def main():
     cli.add_argument('inventory', type=Path)
     cli.add_argument('--first', type=int, required=True)
     cli.add_argument('--last', type=int, required=True)
+    cli.add_argument('--ranked', action='store_true',
+                     help='use capped timing rankings instead of ARM_AUDIT events (allows --first 1)')
     args = cli.parse_args()
     try:
         with args.log.open() as lines:
-            result = analyze(lines, json.loads(args.inventory.read_bytes()), args.first, args.last)
+            reduce_log = ranked if args.ranked else analyze
+            result = reduce_log(lines, json.loads(args.inventory.read_bytes()), args.first, args.last)
     except (OSError, ValueError, KeyError, TypeError):
         cli.error('inconsistent or incomplete private audit inputs')
     print(json.dumps(result, indent=2))

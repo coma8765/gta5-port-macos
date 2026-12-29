@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from arm_checked_audit import analyze, classifier
+from arm_checked_audit import analyze, classifier, ranked
 
 
 IMAGE = dict(base=100, size=40, sha256='aa'*32, discovered=[100, 102, 104, 106, 108],
@@ -28,6 +28,69 @@ START = counters(1, 1, 0, 1, 0, 0)
 TRACE = (START + events('N 100 102 1 refused', 'P 102 missing', 'C 102 102 0 0 10 memory',
                        'C 102 104 1 1 10 retired', 'P 104 missing', 'C 104 100 1 0 10 retired',
                        'N 100 100 2 dynamic') + counters(2, 3, 3, 4, 2, 2))
+
+
+def rankings(seq, sites):
+    work = sorted(sites, key=lambda s: (-s[2], -s[1], s[0]))[:12]
+    calls = sorted(sites, key=lambda s: (-s[1], s[0]))[:32]
+    return ([f'ARM_RESIDUAL {seq} {pc} {n} {r} {int(pc == 100)}\n' for pc, n, r, _ in work] +
+            [f'ARM_CALLSITE {seq} {pc} {n} {e} {r} {int(pc == 100)}\n' for pc, n, r, e in calls])
+
+
+class RankedAudit(unittest.TestCase):
+    def test_first_and_subwindow(self):
+        sites = [(100, 4, 3, 1), (102, 2, 1, 1), (108, 2, 2, 0),
+                 (99999991, 1, 0, 1), (0, 3, 2, 1)]
+        log = (rankings(1, sites) + counters(1, 2, 12, 8, 8, 9) +
+               rankings(2, [(100, 3, 0, 3)]) + counters(2, 3, 15, 10, 8, 11) +
+               counters(3, 4, 15, 11, 8, 11))
+        first = ranked(iter(['ARM_NATIVE_THREADS count=3\n'] + log), IMAGE, 1, 1)
+        self.assertEqual(first['totals'], dict(entries=2, charges=8, requests=9, calls=12,
+                                               retired=8, empty_min=4, empty_max=4))
+        self.assertEqual({k: v['calls'] for k, v in first['locations'].items()},
+                         dict(public=4, interior=2, unsupported=2, outside=1, unknown=3))
+        self.assertEqual(first['residuals'], [dict(frame=1, calls=0, retired=0, pooled_calls=3, pooled_retired=2)])
+        self.assertNotIn('99999991', str(first))
+        tail = ranked(log, IMAGE, 2, 3)
+        self.assertEqual(tail['totals'], dict(entries=2, charges=3, requests=2, calls=3,
+                                              retired=0, empty_min=3, empty_max=3))
+        self.assertEqual([r['frame'] for r in tail['residuals']], [2, 3])
+
+    def test_capped_union_and_unseen_tail(self):
+        # The only productive site does not rank by calls.
+        sites = [(500+i, 2, 0, 2) for i in range(32)] + [(108, 1, 1, 0)]
+        log = rankings(1, sites) + counters(1, 1, 68, 1, 1, 38)
+        result = ranked(log, IMAGE, 1, 1)
+        self.assertEqual(result['locations']['unsupported']['retired'], 1)
+        self.assertEqual(result['locations']['unknown'], dict(calls=3, retired=0, empty_min=3, empty_max=3))
+        self.assertEqual(result['residuals'][0]['calls'], 3)
+        self.assertEqual(result['totals']['empty_min'], 67)
+        # No hidden site could retire here because the twelfth row has none.
+        with self.assertRaises(ValueError):
+            ranked(rankings(1, sites) + counters(1, 1, 68, 1, 2, 38), IMAGE, 1, 1)
+
+    def test_adapter_bounds(self):
+        sites = [(500+i, 3, 4, 2) for i in range(32)] + [(108, 2, 9, 1)]
+        rows = counters(1, 1, 99, 1, 140, 0)
+        rows[2] = 'ARM_OWNER 1 0 1 0\n'
+        result = ranked(rankings(1, sites) + rows, IMAGE, 1, 1)
+        self.assertEqual(result['locations']['unsupported'], dict(calls=2, retired=9, empty_min=0, empty_max=1))
+        self.assertEqual(result['totals']['empty_min'], 64)
+        self.assertEqual(result['totals']['empty_max'], 65)
+
+    def test_inconsistent_rankings(self):
+        sites = rankings(1, [(100, 2, 1, 1)])
+        rows = counters(1, 1, 2, 1, 1, 1)
+        log = sites + rows
+        for broken in (sites[:1] + log, sites[1:] + rows, log[:-1], log + rows,
+                       [sites[0].rstrip()] + log[1:], [sites[0]] + ['ARM_CALLSITE 1 100 2 0 1 1\n'] + rows,
+                       ['ARM_RESIDUAL 1 100 1 1 1\n'] + log[1:], ['ARM_RESIDUAL 1 100 2 1 0\n'] + log[1:],
+                       sites + counters(1, 1, 3, 1, 1, 2), sites + counters(1, 1, 1, 1, 1, 1),
+                       sites + counters(1, 1, 2, 1, 1, 0), rows, log + sites):
+            with self.assertRaises(ValueError):
+                ranked(broken, IMAGE, 1, 1)
+        with self.assertRaises(ValueError):
+            ranked(log, IMAGE, 1, 2)
 
 
 class CheckedAudit(unittest.TestCase):

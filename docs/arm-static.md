@@ -431,6 +431,30 @@ for each entry. An ordinary unsplit block requires its full length. A
 validated interior resume and its split head can each start with one
 instruction. An emitted instruction need not have a public entry.
 
+To include the first return, capture an ordinary detailed replay with
+`PS5_FEX_TIMING=1`. No event capture build is required for the rankings.
+Use the inventory from the same static build. Supply the complete log from
+launch and select any inclusive return window, for example
+
+```sh
+python3 tools/arm_checked_audit.py LOG INVENTORY --ranked --first 1 --last 1
+```
+
+The audit merges the 32 busiest call sites with the 12 sites retiring the
+most checked instructions. It counts each site once per return and checks
+the rankings against the cumulative native, owner and FEX counters.
+`locations` groups the traffic by compilation stage. `unknown` includes
+both the overflow bucket and the unlisted remainder. `residuals` reports
+the two amounts separately per return. A public entry can decline to run,
+and a site outside the image may be a host service stub. Neither observation
+identifies a specific exit cause.
+
+In an owner-only interval each checked call retires zero or one instruction.
+With adapter traffic a call may retire more. `empty_min` and `empty_max`
+preserve that uncertainty where the call ranking omits the exact count.
+Use the event audit for the actual exit sequence after the first return.
+Both reports are offline diagnostics. No log is used as compiler input.
+
 Run `python3 tools/arm_checked_audit.py LOG INVENTORY --first FIRST --last LAST`.
 The first marker establishes the baseline. Each subsequent marker closes
 one return. The reducer checks the complete counter sequence, native entries
