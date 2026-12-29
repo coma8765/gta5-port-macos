@@ -131,7 +131,11 @@ class Startup(unittest.TestCase):
         args = ['--static', rx, '--base', 4096, '--entry', 4096]
         header = self.cli(*args)
         self.assertEqual(header, self.cli(*args))
-        self.assertEqual(entries(header), {4096, 4100, 4104, 4106})
+        # Resume only at exact instruction boundaries, including both
+        # interior branches, without adding the unreachable bytes.
+        self.assertEqual(entries(header), {4096, 4098, 4100, 4102, 4104, 4106})
+        self.assertIn('{0x1002ULL, r4096}', header)
+        self.assertIn('{0x1006ULL, r4100}', header)
         self.assertEqual(spans(header), {4096: rx.read_bytes()[:11]})
         self.assertIn('#define PS5_ARM_OWNER_GRAPHS 2', header)
         self.assertIn('void graph4096(', header)

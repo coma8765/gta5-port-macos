@@ -112,7 +112,7 @@ def check_transitions(log, fex, require):
                     not counts['reentry'], 'checked-only loop')
 
 
-def run(exe, benchmark=False, reject=None, static=False, transitions=False):
+def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
@@ -122,6 +122,8 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False):
     cmd = [exe, '--benchmark'] if benchmark else [exe]
     if reject:
         cmd.append(reject)
+    if cuts:
+        cmd.append('--cuts')
     proc = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
@@ -156,6 +158,30 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False):
         require(rows('ARM_REGIONS') == [[1, 0, 0, 0]], f'{reject} executed a region')
         return
 
+    def deltas(tag, count=11):
+        frames = rows(tag)
+        require([r[0] for r in frames] == list(range(1, count+1)), tag)
+        return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
+
+    if cuts:
+        # (whole graph iterations, partial instructions, terminal INT3)
+        steps = [(0, 1, 0), (0, 1, 0), (ROUNDS-1, 2, 1)]
+        for cut in (2, 3, 4*ROUNDS-1):
+            whole, part = divmod(cut, 4)
+            steps.extend(((whole, part, 0), (ROUNDS-whole-1, 4-part, 1)))
+        arm, fex, owner, regions = (deltas(tag, len(steps)) for tag in
+                                    ('ARM_NATIVE', 'FEX_FRAME', 'ARM_OWNER', 'ARM_REGIONS'))
+        for i, (loops, instructions, trap) in enumerate(steps):
+            work = 4*loops + instructions
+            # Trained code keeps its original checked path at these cuts.
+            checked = 0 if static else instructions
+            require(arm[i][3] == work-checked and arm[i][6:8] == [0, checked] and
+                    owner[i][1:] == [1, 0, checked], 'wrong budget dispatch')
+            require(fex[i][1:4] == [work+trap, work, checked] and not fex[i][19],
+                    'lost work or unexpected fallback at cut')
+            require(regions[i][3] == (4*loops if static else 0), 'wrong graph charges at cut')
+        return
+
     if static:
         arm, = rows('ARM_NATIVE')
         fex, = rows('FEX_FRAME')
@@ -171,11 +197,6 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False):
         require(regions[0] == 1 and 0 < regions[1] <= regions[2] <= arm[4] and
                 0 < regions[3] <= arm[3], 'no executed static graph')
         return
-
-    def deltas(tag):
-        frames = rows(tag)
-        require([r[0] for r in frames] == list(range(1, 12)), tag)
-        return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
 
     arm, fex = deltas('ARM_NATIVE'), deltas('FEX_FRAME')
     owner = deltas('ARM_OWNER')
@@ -234,11 +255,13 @@ if __name__ == '__main__':
         generator(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
     elif sys.argv[2:] == ['--static']:
         run(sys.argv[1], static=True)
+        run(sys.argv[1], static=True, cuts=True)
         run(sys.argv[1], reject='--wrong-image', static=True)
     elif sys.argv[2:] == ['--benchmark']:
         run(sys.argv[1], benchmark=True)
     else:
         control = run(sys.argv[1])
+        run(sys.argv[1], cuts=True)
         if run(sys.argv[1], transitions=True) != control:
             raise RuntimeError('transition profiling changed guest work or dispatch')
         run(sys.argv[1], reject='--split')

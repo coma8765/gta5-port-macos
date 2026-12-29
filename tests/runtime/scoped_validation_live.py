@@ -121,6 +121,8 @@ with tempfile.TemporaryDirectory() as tmp:
     restored, (again,) = run(guest, "--checkpoint-load", state, validate)
     assert restored[0]["reason"] == "unresolved_call" and again["current"] == call
     assert again["history"] == []
+    assert not report["sleep_progress"]["restored"] and again["sleep_progress"]["restored"]
+    assert again["sleep_progress"]["generations"] == []
     unchecked, disabled = run(guest, "--checkpoint-load", state)
     assert unchecked == restored and not disabled
 
@@ -209,6 +211,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert resume["gpr_source"] == "saved" and resume["gpr"] is None
     assert resume["preserved"] is None
     assert after["gpr"]["previous_event"] == park["event"]
+    progress = report["sleep_progress"]
+    assert progress["native_charges"] is None and progress["checked_retirements"] is None
+    worker, = progress["generations"]
+    assert worker["generation"] == report["worker_lifecycle"][0]["generation"]
+    parked, returned = worker["samples"]
+    assert parked["sleep"] == park and returned["sleep"] == resume
+    assert not parked["completed"] and returned["completed"]
+    assert returned["next_fresh"]["event"] == after["event"]
+    assert returned["next_fresh"]["gpr"] == after["gpr"]
+    for key in ("dispatches", "budget_exits", "apr_completions", "semaphore_transitions"):
+        assert parked[key] == returned[key], key
     assert park["sleep_us"] == resume["sleep_us"] == 2000
     assert park["service_count"] == resume["service_count"]
     assert park["return_pc"] == resume["return_pc"] != 0
