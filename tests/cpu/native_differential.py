@@ -190,6 +190,8 @@ def forms():
     # No-op encodings do not access the nominal RAM operand. LZCNT
     # covers zero, overlapping registers, high GPRs and unaligned loads.
     yield from ('6690', '666690', '0f1fc0', '2e660f1f4701')
+    yield from ('400f1fc0', '410f1f00', '66430f1f440080', '4f0f1f042501000000',
+                '66'*5 + '2e4b0f1f843701000000')
     for n in range(1, 7):
         yield '66'*n + '2e0f1f843701000000'
     for prefix in ('66f3', 'f366', 'f3', 'f348'):
@@ -248,7 +250,25 @@ def forms():
     yield from add_and_bit_forms()
 
 
+def check_rex_nop_exclusions():
+    # Capstone also names nonzero extensions and redundant REX forms NOP.
+    longest = '66'*5 + '2e4b0f1f843701000000'
+    invalid = ['410f1f%02x' % (ext << 3) for ext in range(1, 8)]
+    invalid += ['40410f1f00', '41660f1f00', '4090', '66' + longest]
+    invalid += [longest[:n] for n in range(2, len(longest), 2)]
+    for encoded in invalid:
+        insn = next(decoder.disasm(bytes.fromhex(encoded), 0x100000, 1), None)
+        if insn is None:
+            continue
+        try:
+            lower(insn)
+        except Unsupported:
+            continue
+        raise ValueError('unexpected native NOP: ' + encoded)
+
+
 def generate(encodings=None):
+    check_rex_nop_exclusions()
     check_vaes_exclusions()
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms() if encodings is None else encodings):

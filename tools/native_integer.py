@@ -45,7 +45,11 @@ def lower(i, operand=None):
         # Only padding prefixes and 90 or 0F 1F /0. An encoded address
         # (including a CS override) never requires a memory grant.
         raw = bytes(i.bytes).lstrip(b'\x66\x2e')
-        require(raw == b'\x90' or (raw.startswith(b'\x0f\x1f') and not (i.modrm & 0x38)))
+        if raw != b'\x90':
+            # Only one REX, immediately before the multi-byte opcode.
+            if raw and 0x40 <= raw[0] <= 0x4f:
+                raw = raw[1:]
+            require(raw.startswith(b'\x0f\x1f') and not (i.modrm & 0x38))
         return [], [end], None
     require(i.addr_size == 8 and not i.prefix[1] and not i.prefix[3])
     require(i.prefix[2] in (0, 0x66) and all(a.size in (1, 2, 4, 8) for a in args))
