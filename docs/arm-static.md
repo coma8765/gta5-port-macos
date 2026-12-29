@@ -155,6 +155,19 @@ functions. ARM_STATIC reports aggregate discovery counts. A cap of 500,000
 decode attempts bounds exploration. A cap hit leaves partial coverage.
 Overlapping encodings and an empty native graph fail generation.
 
+The signed worker launcher also passes `arm_pointers.pointers(slots)` as a
+discovery provider. It tracks RIP-relative addresses, complete RX words and
+64-bit register copies only within a single row. A call must consume the
+pointer as its target or in the declared argument of a known callback or
+thread creation import. Stores and unknown effects clear the proof. The
+provider never changes runtime call resolution.
+
+For an offline comparison, request `--callbacks PATH` from `ps5_native_text`
+alongside the RX output. This private file pairs each absolute decimal PLT
+slot with its argument register. The launcher hashes it into the worker
+cache key. Use the same slot map and provider for generation and coverage.
+The standalone command above uses entry traversal alone.
+
 Both inputs share instruction lowering, graph bounds, legality checks,
 graph emission, offsets, state transfer, service code and the owner ABI.
 Without a trace each legal adjacency contributes one unit of connectivity.

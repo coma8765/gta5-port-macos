@@ -651,6 +651,8 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_graph_test)
             add_test(NAME cpu.native_graph COMMAND native_graph_test)
             set_tests_properties(cpu.native_graph PROPERTIES TIMEOUT 30)
+            add_test(NAME cpu.native_static_pointers COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_pointers.py")
             add_test(NAME cpu.native_static_discovery COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_static.py")
             add_test(NAME cpu.native_graph_plan COMMAND "${Python3_EXECUTABLE}" -B

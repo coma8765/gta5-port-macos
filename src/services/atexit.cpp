@@ -1,10 +1,11 @@
 #include "services/atexit.hpp"
+#include "services/callback_nids.hpp"
 #include "services/libc_binding.hpp"
 #include <bit>
 
 namespace ps5::services {
 bool atexit_binding(const loader::Binding& b, uint64_t trap) {
-    return libc_function_binding(b, trap, "8G2LB+A3rzg");
+    return libc_function_binding(b, trap, atexit_nid);
 }
 
 bool atexit_call(cpu::GuestMemory& memory, const cpu::Registers& regs, uint64_t slot,
