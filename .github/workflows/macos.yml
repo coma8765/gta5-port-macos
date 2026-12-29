@@ -318,6 +318,9 @@ jobs:
       needs.build.outputs.physical == 'true'
     runs-on: ps5-metal-m1
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       samples: ${{ steps.live.outputs.frames }}
     steps:
@@ -335,6 +338,9 @@ jobs:
       needs.build.outputs.physical == 'true'
     runs-on: ps5-metal-m1
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       samples: ${{ steps.live.outputs.frames }}
     steps:

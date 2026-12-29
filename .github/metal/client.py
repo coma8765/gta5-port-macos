@@ -45,7 +45,7 @@ def identify():
                 if any(p['number'] == pr['number'] for p in build['pull_requests']))
 
 
-def request():
+def request(lines):
     build = identify()
     path = '/actions/runs/' + str(build['id'])
     lines.append(f"[CI build {build['id']}](https://github.com/{repo}{path})")
@@ -82,7 +82,7 @@ def wait_for_host(key, result):
 
 
 if mode in ('frames', 'baseline'):
-    key, info = request()
+    key, info = request([])
     print(info['message'])
     expected = pr['base']['sha'] if mode == 'baseline' else sha
     if not info['ok'] or info.get('revision') != expected:
@@ -98,7 +98,7 @@ marker = '<!-- ps5-m1-' + mode + ' -->'
 lines = [marker, f'### Metal {mode} · Apple M1 Pro · [`{sha[:10]}`](https://github.com/{repo}{run})']
 ok = False
 try:
-    key, info = request()
+    key, info = request(lines)
     # The Linux VM and macOS host clocks can differ by tens of milliseconds.
     overhead = time.monotonic() - start - info['seconds']
     lines.append(f"CI download and bridge overhead {overhead:.2f} s. Host work {info['seconds']:.2f} s.")
