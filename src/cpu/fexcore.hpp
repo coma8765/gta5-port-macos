@@ -34,6 +34,9 @@ public:
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
         arm_native::ScalarRun* scalar{};
+#ifdef PS5_ARM_NATIVE_HEADER
+        uint64_t resumed_service{};
+#endif
     };
     void enable_scoped_ss();
     bool enable_lazy_state();
