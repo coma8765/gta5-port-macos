@@ -302,7 +302,7 @@ struct Builder {
         if (modrm<0xc0) {
             // A data operand is a separate block. A failed proof cannot
             // skip a prior register change or replay a completed store.
-            if (b.count || (op!=0x8b && op!=0x89 && op!=0x8d)) return 0;
+            if (b.count || (op!=0x8b && op!=0x89 && op!=0x8d && op!=0x63)) return 0;
             auto m=decode_operand(s);
             if (!m.length || (m.width!=4 && m.width!=8)) return 0;
             b.operand=m;
@@ -311,7 +311,11 @@ struct Builder {
                 word(wide?0xc89ffc28:0x889ffc28); // STLR X8/W8,[X1]
             } else {
                 if (m.lea) word(wide?0xaa0103e8:0x2a0103e8); // MOV X8/W8,X1/W1
-                else word(wide?0xc8dffc28:0x88dffc28); // LDAR X8/W8,[X1]
+                else {
+                    // REX.W MOVSXD has a 64-bit result but reads exactly four bytes.
+                    word(m.width==8?0xc8dffc28:0x88dffc28); // LDAR X8/W8,[X1]
+                    if (op==0x63) word(0x93407d08); // SXTW X8,W8
+                }
                 store(m.reg,8);
             }
             return m.length;
@@ -818,6 +822,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 if (!b->vector && (addr & (m.width-1))) {
                     first_guest();
                     access.unaligned(p, bank.gpr[m.reg], m.width, m.store);
+                    if (m.opcode==0x63) bank.gpr[m.reg]=integer::sext(bank.gpr[m.reg],32);
                     bank.pc = b->end;
                     --bank.left;
                     ++s.charges;
