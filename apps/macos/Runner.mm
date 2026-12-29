@@ -1,16 +1,63 @@
 #import "Runner.h"
 #include "macos/runtime_channel.hpp"
+#include "runtime/selected_executable.hpp"
 #include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
 #include <unistd.h>
 
 using namespace ps5::macos;
+
+static NSTask *workerTask(NSString *executable, NSArray<NSString *> *arguments, NSString *selected) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:executable];
+    task.arguments = arguments;
+    // Finder launches do not inherit a shell's CMake search path. Qualification
+    // invokes ctest by name, so prefer the copy from this build.
+    NSMutableDictionary *environment = NSProcessInfo.processInfo.environment.mutableCopy;
+    environment[@"PATH"] = [@CTEST_DIRECTORY stringByAppendingFormat:@":%@", environment[@"PATH"] ?: @"/usr/bin:/bin"];
+    // Never inherit a previous selection or mutate the app's environment.
+    environment[@"PS5_SELECTED_EXECUTABLE_SHA256"] = selected;
+    task.environment = environment;
+    task.standardOutput = [NSPipe pipe];
+    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    // ps5_live writes qualification logs to stderr. Only stdout is a report.
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    return task;
+}
 
 @implementation PS5Runner {
     std::shared_ptr<GuestKeyboard> _keyboard;
     std::shared_ptr<RuntimeChannel> _runtime;
     NSTask *_active;
+    NSTask *_standby;
+    NSFileHandle *_request;
     BOOL _stopRequested;
+}
+
+- (void)preload {
+#if defined(STATIC_PYTHON) && defined(STATIC_PREBUILD) && defined(STATIC_BUILD)
+    if (_standby || !ps5::runtime::static_selection_enabled()) return;
+    NSTask *task = workerTask(@STATIC_PYTHON, @[@"-B", @STATIC_PREBUILD, @"--build-dir",
+                                                @STATIC_BUILD, @"--standby"], nil);
+    NSPipe *input = [NSPipe pipe];
+    task.standardInput = input;
+    // An import failure or a concurrent Stop can close the reader before us.
+    if (fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 ||
+        ![task launchAndReturnError:nil]) return;
+    _standby = task;
+    _request = input.fileHandleForWriting;
+#endif
+}
+
+- (instancetype)init {
+    if ((self = [super init])) [self preload];
+    return self;
+}
+
+- (void)dealloc {
+    // EOF without a selection releases an unused standby.
+    [_request closeFile];
 }
 
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
@@ -48,19 +95,31 @@ using namespace ps5::macos;
         return;
     }
 
-    NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:executable];
-    task.arguments = arguments;
-    // Finder launches do not inherit a shell's CMake search path. Qualification
-    // invokes ctest by name, so prefer the copy from this build.
-    NSMutableDictionary *environment = NSProcessInfo.processInfo.environment.mutableCopy;
-    environment[@"PATH"] = [@CTEST_DIRECTORY stringByAppendingFormat:@":%@", environment[@"PATH"] ?: @"/usr/bin:/bin"];
-    // Never inherit a previous selection or mutate the app's environment.
-    environment[@"PS5_SELECTED_EXECUTABLE_SHA256"] = executableSHA256;
-    task.environment = environment;
-    NSPipe *output = [NSPipe pipe];
-    task.standardOutput = output;
-    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    NSTask *task;
+    NSFileHandle *request = nil;
+    NSData *selection = nil;
+    if (arguments.count == 3 && [arguments[0] isEqual:@"--window"] &&
+        [arguments[2] isEqual:@"--auto"] && ps5::runtime::static_selection_enabled()) {
+        if (!keyboard && !runtime && [arguments[1] hasPrefix:@"/"] && executableSHA256.length == 64)
+            selection = [NSJSONSerialization dataWithJSONObject:@{@"source": arguments[1],
+                                                                   @"selected": executableSHA256}
+                                                        options:0 error:nil];
+        if (!selection.length || selection.length > 32768 || !_standby) {
+            NSString *reason = _standby ? @"invalid_selection" : @"static_preparation_unavailable";
+            [self preload];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, reason, NO); });
+            return;
+        }
+        // The helper execs the signed worker in place. Stop, pause and report
+        // draining all follow this single task across preparation and play.
+        task = _standby;
+        request = _request;
+        _standby = nil;
+        _request = nil;
+    } else {
+        task = workerTask(executable, arguments, executableSHA256);
+    }
+    NSPipe *output = task.standardOutput;
     std::shared_ptr<RuntimeChannel> session;
     if (keyboard || runtime) {
         std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
@@ -88,9 +147,7 @@ using namespace ps5::macos;
             });
         }
     }
-    // ps5_live writes qualification logs to stderr. Only stdout is a report.
-    task.standardError = NSFileHandle.fileHandleWithNullDevice;
-    if (![task launchAndReturnError:nil]) {
+    if (!request && ![task launchAndReturnError:nil]) {
         [self detachKeyboard];
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"launch_failed", NO); });
         return;
@@ -102,6 +159,10 @@ using namespace ps5::macos;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableData *data = [NSMutableData data];
         NSString *error = nil;
+        // Keep pipe backpressure off the main queue. Drain stdout even
+        // if the helper exited during its imports and rejected the write.
+        const BOOL sent = !request || [request writeData:selection error:nil];
+        [request closeFile];
         char bytes[16384];
         int fd = output.fileHandleForReading.fileDescriptor;
         for (;;) {
@@ -125,6 +186,7 @@ using namespace ps5::macos;
             if (task.terminationReason != NSTaskTerminationReasonExit) error = @"worker_signal";
             else if (task.terminationStatus)
                 error = [NSString stringWithFormat:@"worker_exit_%d", task.terminationStatus];
+            else if (!sent) error = @"static_preparation_unavailable";
             else if (!report) error = @"invalid_report";
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -132,6 +194,7 @@ using namespace ps5::macos;
             self->_runtime.reset();
             self->_paused = NO;
             self->_active = nil;
+            if (request) [self preload];
             // Stop can race delivery of a completed report, including integrity failures.
             BOOL stopped = self->_stopRequested;
             completion(report, stopped && !report ? @"cancelled" : error, stopped);
