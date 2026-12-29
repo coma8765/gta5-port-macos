@@ -251,6 +251,41 @@ struct Builder {
         }
     }
 
+    unsigned narrow_move(Block& b, std::span<const uint8_t> s, unsigned rex) {
+        if (b.count || resident) return 0;
+        const bool half=s[0]==0x66;
+        FexOperand m;
+        bool high=false;
+        if (half) {
+            m=decode_operand(s);
+            if (!m.length || !m.word_move || m.width!=2) return 0;
+        } else {
+            const unsigned opcode_index=!!rex;
+            m=decode_address(s,opcode_index+1,rex,{});
+            if (!m.length) return 0;
+            m.width=1;
+            m.opcode=s[opcode_index];
+            m.store=m.opcode==0x88;
+            // Any REX prefix, even 0x40, suppresses AH/CH/DH/BH.
+            high=!rex && m.reg>=4;
+            if (high) m.reg-=4;
+            m.inputs|=1u<<m.reg;
+        }
+        b.operand=m;
+        // X1 holds the already proved operand. Select only the requested
+        // byte(s) of the little-endian GPR bank so loads preserve every
+        // other bit, including when the destination formed the address.
+        const unsigned offset=((8*m.reg+high)/m.width)<<10;
+        if (m.store) {
+            word((half?0x79400008:0x39400008)|offset); // LDRH/B W8,[X0,#offset]
+            word(half?0x489ffc28:0x089ffc28); // STLRH/B W8,[X1]
+        } else {
+            word(half?0x48dffc28:0x08dffc28); // LDARH/B W8,[X1]
+            word((half?0x79000008:0x39000008)|offset); // STRH/B W8,[X0,#offset]
+        }
+        return m.length;
+    }
+
     unsigned instruction(Block& b, std::span<const uint8_t> s) {
         if (s.empty()) { why="fetch"; return 0; }
         if (s[0]==0xc4 || s[0]==0xc5) {
@@ -266,6 +301,7 @@ struct Builder {
         unsigned i = !!rex;
         if (i==s.size()) { why="truncated"; return 0; }
         const auto op = s[i++];
+        if (s[0]==0x66 || op==0x88 || op==0x8a) return narrow_move(b,s,rex);
         const bool wide = rex&8;
         const auto bits = wide ? 64u : 32u;
         auto immediate = [&](unsigned n) {
