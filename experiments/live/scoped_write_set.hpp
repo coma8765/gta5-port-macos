@@ -95,6 +95,15 @@ class ScopedWriteSet {
     // reservations separate: they must never authorize a standard copy.
     struct SplitCopy { gpu::BufferRange slice; size_t pending_offset; };
     std::vector<SplitCopy> split_copies;
+    // One R32 store per 256-byte block. Dense tiles are exclusive, so
+    // their contiguous pending bytes cannot be superseded individually.
+    struct BlockFill {
+        gpu::BufferRange slice;
+        size_t pending_offset, first_reservation;
+        bool consumed{};
+    };
+    std::vector<BlockFill> block_fills;
+    std::map<uint64_t,size_t> scalar_fills;
     std::vector<gpu::BufferRange> split_views;
     // Read evidence cannot authorize a later split destination.
     std::vector<gpu::BufferRange> split_sources;
@@ -591,6 +600,40 @@ private:
         return {};
     }
 
+    // Only the checked mip-chain copy may consume these producer views.
+    // Never assemble a plane from unrelated writes or guest snapshots.
+    void read_dcc_copy_source(uint64_t address, std::span<uint8_t> data, bool keys) {
+        const size_t n=data.size();
+        verify_owners();
+        if (closed || !address || !n || address>UINT64_MAX-n || command_alias(address,n) ||
+            !mappings.owns_virtual(address,n) || !engine.gpu_readable(address,n))
+            throw std::runtime_error("invalid_scoped_image_input");
+        if (keys) {
+            // A scalar fill can initialize a larger metadata allocation.
+            // Only its prefix is used, and only while it is the latest write.
+            auto it=scalar_fills.find(address);
+            if (it!=scalar_fills.end()) {
+                for (size_t i=writes.size();i>it->second;--i) {
+                    const auto& w=writes[i-1];
+                    if (!overlaps(address,n,w.address,w.size)) continue;
+                    if (i-1==it->second && w.size>=n) {
+                        std::memcpy(data.data(),output(w).data(),n);
+                        return;
+                    }
+                    break;
+                }
+            }
+        } else {
+            for (auto& fill:block_fills)
+                if (fill.slice.address==address && fill.slice.bytes==n) {
+                    std::memcpy(data.data(),pending.data()+fill.pending_offset,n);
+                    fill.consumed=true;
+                    return;
+                }
+        }
+        read_ordered_image(address,data);
+    }
+
     struct DccOwners {
         std::vector<gpu::BufferRange> color, keys;
     };
@@ -867,6 +910,14 @@ public:
         closed = false;
         return load;
     }
+    void stage_scalar_fill(uint64_t address, size_t records, uint32_t value) {
+        begin();
+        if (!records || records%64 || records>gpu::max_submission_bytes/4 || address%4)
+            throw std::runtime_error("invalid_scoped_fill_layout");
+        const std::vector<uint32_t> data(records,value);
+        scalar_fills[address]=writes.size();
+        append(address,{reinterpret_cast<const uint8_t*>(data.data()),records*4},false);
+    }
     // Preserve the untouched bytes of each structured record. Reuse the
     // large-store budget and exclusive overlap rules for whole tile ranges.
     void stage_strided_fill(uint64_t address, size_t records, size_t stride,
@@ -877,7 +928,7 @@ public:
             records > (4u << 20) / stride || tile % stride || address % tile)
             throw std::runtime_error("invalid_scoped_fill_layout");
         const auto bytes = records * stride;
-        if (bytes % tile || bytes > (8u << 20) - dense_bytes)
+        if (bytes % tile)
             throw std::runtime_error("invalid_scoped_fill_layout");
         // This allowance never extends to arbitrary command or
         // attachment writes. Each tile remains independently
@@ -886,16 +937,48 @@ public:
             (!reservations || !reservations->contains(address, bytes) ||
              !mappings.covers_virtual(address, bytes)))
             throw std::runtime_error("unowned_scoped_fill");
-        std::vector<uint8_t> data(tile);
+        // A completed DCC read can be followed by a fresh fill of the
+        // exact same blocks. Keep the original rollback spans and padding.
+        if (stride==256 && value.size()==4) {
+            for (auto& fill:block_fills) {
+                if (!fill.consumed || fill.slice.address!=address || fill.slice.bytes!=bytes) continue;
+                verify_owners();
+                for (size_t i=0;i<immutable.size();++i) {
+                    if (i>=fill.first_reservation && i-fill.first_reservation<bytes/tile) continue;
+                    if (overlaps(address,bytes,immutable[i].address,immutable[i].bytes))
+                        throw std::runtime_error("scoped_write_input_alias");
+                }
+                for (const auto& [base,surface]:captured)
+                    if (overlaps(address,bytes,base,surface.bytes))
+                        throw std::runtime_error("scoped_write_input_alias");
+                for (size_t off=0;off<bytes;off+=tile) check_target(address+off,tile);
+                for (size_t off=0;off<bytes;off+=stride)
+                    std::memcpy(pending.data()+fill.pending_offset+off,value.data(),value.size());
+                fill.consumed=false;
+                closed=false;
+                return;
+            }
+        }
+        if (bytes > (8u << 20) - dense_bytes)
+            throw std::runtime_error("invalid_scoped_fill_layout");
+        const auto first_reservation=immutable.size();
+        const auto start=pending.size();
+        std::vector<uint8_t> data(tile), before(tile);
         for (size_t off = 0; off < bytes; off += tile) {
             if (off) begin();
             check_target(address + off, tile);
-            if (!read_target(address + off, data))
+            if (!read_target(address + off, before))
                 throw std::runtime_error("unreadable_scoped_write_target");
+            data=before;
             for (size_t i = 0; i < tile; i += stride)
                 std::memcpy(data.data() + i, value.data(), value.size());
             dense_bytes += tile;
-            append(address + off, data, false, true);
+            append(address + off, data, false, true, nullptr, before);
+        }
+        if (stride==256 && value.size()==4) {
+            begin();
+            block_fills.push_back({{address,bytes},start,first_reservation});
+            closed=false;
         }
     }
     // One-level full-tile stores have their own aggregate allowance.

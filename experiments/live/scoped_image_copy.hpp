@@ -76,7 +76,7 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
         require_copy_mapping(mappings, r, offset, stage);
         std::vector<uint8_t> data(r.bytes);
         if (output) journal.read_wave_range(r.address, data, true);
-        else journal.read_ordered_image(r.address, data);
+        else journal.read_dcc_copy_source(r.address, data, r.address==op.source.keys.address);
         return data;
     };
     const auto source = read(op.source.color, false, "dcc_source_color");
@@ -112,12 +112,24 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
         journal.closed=false;
         return;
     }
-    auto target = read(op.target.color, true, "dcc_target_color");
-    auto metadata = read(op.target.keys, true, "dcc_target_keys");
+    const auto initial = read(op.target.color, true, "dcc_target_color");
+    const auto initial_keys = read(op.target.keys, true, "dcc_target_keys");
+    auto target = initial;
+    auto metadata = initial_keys;
     apply_dcc_copy(op, source, keys, target, metadata);
     const auto first=journal.writes.size();
-    journal.stage_dense_image(op.target.color.address, target);
-    journal.stage_wave_image(op.target.keys.address, metadata);
+    // Retained array outputs share the journal's attachment ceiling.
+    // Keep the independent batch copy limit, including both planes, and
+    // leave the dense compute allowance for producers and their refills.
+    if (target.empty() || target.size()>(4u<<20) || target.size()%65536 ||
+        op.target.color.address%65536 || metadata.empty() || metadata.size()>(4u<<20) ||
+        op.target.keys.address%256 || bytes>(64u<<20)-journal.attachment_bytes-journal.captured_bytes)
+        throw std::runtime_error("invalid_scoped_attachment");
+    journal.attachment_bytes+=bytes;
+    journal.begin();
+    journal.append(op.target.color.address,target,false,true,nullptr,initial);
+    journal.begin();
+    journal.append(op.target.keys.address,metadata,false,true,nullptr,initial_keys);
     journal.dcc_transfers.emplace(op.target.color.address,ScopedWriteSet::DccTransfer{
         first,first+1,op.mip_offset,op.mip_bytes,op.slice_bytes});
     budget-=bytes;

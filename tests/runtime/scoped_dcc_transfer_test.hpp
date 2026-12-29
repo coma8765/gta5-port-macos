@@ -13,7 +13,7 @@ void dcc_transfer_test() {
     engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(base));
     services::ScopedMap mappings;
     auto all=[](auto,auto){return true;};
-    check(!mappings.map(*engine,{.rdi=slot,.rsi=8<<20,.rdx=0x32,.rcx=0x10},all,all));
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=20<<20,.rdx=0x32,.rcx=0x10},all,all));
     gpu::SubmissionCapture capture{gpu::Origin::live,1,1,0x100,{base,{0x80000000}},{},{},{}};
     engine->write(base,std::bit_cast<std::array<uint8_t,4>>(0x80000000u));
     engine->write(source,std::vector<uint8_t>(slice,0x39));
@@ -76,6 +76,71 @@ void dcc_transfer_test() {
             journal.commit();
             check(read(target+mip)==0x72 && read(target+bytes-1)==0x39 && read(metadata)==0xff);
         }
+    }
+    // Multiple retained arrays coexist with a dense producer. Reusing a
+    // pair costs nothing extra, while a fourth pair exceeds the copy cap.
+    for (bool overflow:{true,false}) {
+        ScopedWriteSet journal(*engine,mappings,capture,base+16);
+        size_t budget=8u<<20;
+        constexpr uint64_t dense=base+(16u<<20);
+        journal.stage_dense_image(dense,std::vector<uint8_t>(4u<<20,0x35));
+        for (size_t i=0;i<4;++i) {
+            auto op=plan(0);
+            op.target.color.address=base+(5u<<20)+i*bytes;
+            op.target.keys.address=metadata+(i+1)*65536;
+            if (i==3) {
+                if (overflow) {
+                    try { stage_dcc_copy(journal,mappings,op,budget,15); check(false); }
+                    catch (const gpu::Error& e) { check(std::string_view(e.reason)=="scoped_copy_batch_budget"); }
+                    check(!read(dense) && !read(base+(5u<<20)+mip));
+                } else {
+                    journal.commit();
+                    check(read(dense)==0x35 && read(base+(5u<<20)+mip)==0x39);
+                }
+                break;
+            }
+            stage_dcc_copy(journal,mappings,op,budget,15);
+            stage_dcc_copy(journal,mappings,op,budget,20);
+            check(budget==(8u<<20)-(i+1)*(bytes+bytes/256));
+        }
+    }
+    // One physical R32 per color block, and a larger scalar metadata
+    // allocation. No early writeback, even across multiple array layers.
+    enum Fill { unrelated, overwritten, incomplete, invalid_key, changed, success };
+    for (auto mode:{unrelated,overwritten,incomplete,invalid_key,changed,success}) {
+        ScopedWriteSet journal(*engine,mappings,capture,base+16);
+        size_t budget=bytes+bytes/256;
+        constexpr size_t allocation=12288;
+        if (mode!=unrelated)
+            journal.stage_scalar_fill(keys,allocation/4,mode==invalid_key ? 0x44444444 : 0x10101010);
+        if (mode==unrelated || mode==overwritten)
+            journal.stage(keys,std::vector<uint8_t>(allocation,0x10));
+        const std::array<uint8_t,4> sample{1,2,3,4};
+        journal.stage_strided_fill(source,(mode==incomplete ? mip : slice)/256,256,sample);
+        try {
+            stage_dcc_copy(journal,mappings,plan(0),budget,15);
+            journal.stage_scalar_fill(keys,allocation/4,0x10101010);
+            journal.stage_strided_fill(source,slice/256,256,std::array<uint8_t,4>{5,6,7,8});
+            stage_dcc_copy(journal,mappings,plan(5),budget,20);
+            check(!budget && (mode==success || mode==changed));
+        } catch (const std::runtime_error& e) {
+            if (mode==success || mode==changed) throw;
+            check(std::string_view(e.what())==(mode==invalid_key ?
+                "unsupported_scoped_copy_dcc_keys":"partial_scoped_image_dependency"));
+            check(read(target+mip)==0x72 && read(keys)==0xff);
+            continue;
+        }
+        check(read(target+mip)==0x72 && read(keys)==0xff && read(source)==0x39);
+        if (mode==changed) {
+            engine->write(keys+allocation-1,std::array<uint8_t,1>{9});
+            try { journal.commit(); check(false); }
+            catch (const std::runtime_error& e) { check(std::string_view(e.what())=="stale_scoped_write_target"); }
+            check(read(target+mip)==0x72 && read(source)==0x39);
+            continue;
+        }
+        journal.commit();
+        check(read(source)==5 && read(source+4)==0x39 && read(keys+allocation-1)==0x10);
+        check(read(target+mip)==1 && read(target+mip+4)==1 && read(target+bytes-1)==8);
     }
 }
 }
