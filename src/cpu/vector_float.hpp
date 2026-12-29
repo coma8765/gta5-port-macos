@@ -224,7 +224,7 @@ inline uint32_t scoped_divide_bits(uint32_t lhs, uint32_t rhs, uint32_t& mxcsr) 
     return sign | (tiny ? rounded : (uint32_t(exponent + 126) << 23) + rounded);
 }
 
-// VCMPPS uses four mutually exclusive relations. Predicate bit 4
+// VCOMISS and VCMP use four mutually exclusive relations. Predicate bit 4
 // reverses quiet/signaling behavior without changing the result mask.
 template<class Word>
 inline Word compare_binary(Word a, Word b, unsigned opcode, uint32_t& status, unsigned predicate) {
@@ -254,6 +254,8 @@ inline Word compare_binary(Word a, Word b, unsigned opcode, uint32_t& status, un
             relation = smaller ? less : greater;
         }
     }
+    if (opcode == 0x2f) // COMISS produces ZF, PF and CF instead of a vector mask.
+        return relation == unordered ? 0x45u : relation == less ? 1u : relation == equal ? 0x40u : 0u;
     // MIN and MAX forward the second operand on unordered or equal
     // inputs, preserving its NaN payload, signaling bit and sign of zero.
     if (opcode == 0x5d) return relation == less ? a : b;

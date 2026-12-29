@@ -9,6 +9,7 @@
 #include "native_insertq.hpp"
 #include "guest_integer.hpp"
 #include "native_reference.hpp"
+#include "native_string.hpp"
 #include <cstdio>
 #include <initializer_list>
 #include <random>
@@ -74,6 +75,7 @@ const Op& fp_op(std::initializer_list<uint8_t> bytes) {
 #include "native_arithmetic_checks.hpp"
 #include "native_conversion_checks.hpp"
 #include "native_fma_checks.hpp"
+#include "native_predicate.hpp"
 #include "native_sqrt_checks.hpp"
 static_assert(std::size(ops)*32 <= code_size);
 // Compare the shared VEX operation against Unicorn's independent legacy
@@ -236,6 +238,7 @@ int main() try {
     check_packed_math();
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
+    check_predicates();
     check(uc_mem_map(u,code,code_size+6*4096,5));
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u,data,4096};
@@ -261,6 +264,7 @@ int main() try {
             // against the checked correction path at the actual split.
             const auto pc = address(i);
             const auto& op = ops[i];
+            check_strings<Model>(op);
             if (std::strncmp(op.name,"vdivss ",7) == 0) {
                 Model m;
                 auto scoped_rng = rng;

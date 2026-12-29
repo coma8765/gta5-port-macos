@@ -13,11 +13,8 @@ FUSED = {
     for operation, signs in (('madd', 0), ('msub', 2), ('nmadd', 4), ('nmsub', 6))
     for suffix in ('ps', 'pd', 'ss', 'sd')
 }
-SELECT = {'vminsd': (0x5d, 0), 'vminps': (0x5d, 0), 'vminpd': (0x5d, 0), 'vmaxps': (0x5f, 0),
-          'vcmpltsd': (0xc2, 1), 'vcmpltps': (0xc2, 1), 'vcmpeqpd': (0xc2, 0),
-          'vcmpnltps': (0xc2, 5), 'vcmpnltpd': (0xc2, 5)}
 CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvtdq2pd', 'vcvttps2dq', 'vcvttpd2dq'}
-WIDE = ({op for op in PACKED_MATH | FUSED | SELECT if op.endswith(('ps', 'pd'))} |
+WIDE = ({op for op in PACKED_MATH | FUSED if op.endswith(('ps', 'pd'))} |
         CONVERT | {'vroundps', 'vroundpd', 'vsqrtps', 'vcvtph2ps', 'vcvtps2ph'})
 
 
@@ -26,7 +23,9 @@ def lower(i, operand=None):
     vex = Vex(i, operand)
     wide, width, w = vex.wide, vex.width, vex.w
     xmm, gpr, mem, source = vex.vector, vex.gpr, vex.mem, vex.source
-    require(not wide or op in WIDE)
+    pp = vex.ctrl & 3
+    select = vex.table == 1 and vex.opcode in (0x5d, 0x5f, 0xc2)
+    require(not wide or op in WIDE or (select and pp < 2))
     require(not w or op in FUSED or op in ('vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vcvttss2si'))
     if op in FUSED or op == 'vcvtph2ps':
         map_id = 2
@@ -79,16 +78,24 @@ def lower(i, operand=None):
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), source(args[2], size)
         word_type = 'uint64_t' if w else 'uint32_t'
         statement = f'if (!fp::fused<{word_type}, {wide}, {FUSED[op]}>(m, {dst}, {lhs}, {rhs})) return;'
-    elif op in SELECT:
+    elif select:
+        # Capstone folds the predicate into the mnemonic for all 32 named
+        # forms. The encoding determines precision, lane count and relation.
         require(len(args) == 3)
-        opcode, predicate = SELECT[op]
-        if opcode == 0xc2:
-            require(i.bytes[-1] == predicate)
-        word_type = 'uint64_t' if op.endswith('d') else 'uint32_t'
-        size = 8 if op.endswith('sd') else width
-        dst, lhs, rhs = xmm(args[0]), xmm(args[1]), source(args[2], size)
-        params = f'{word_type}, {wide}, {size}, {opcode}, {predicate}'
-        statement = f'if (!fp::select_vector<{params}>(m, {dst}, {lhs}, {rhs})) return;'
+        opcode = vex.opcode
+        predicate = i.bytes[-1] if opcode == 0xc2 else 0
+        require(predicate < 32 and i.imm_size == int(opcode == 0xc2))
+        dst, lhs = xmm(args[0]), xmm(args[1])
+        if pp == 2 and (opcode != 0xc2 or predicate in (1, 2)):
+            # These four older forms also support the unscoped SSE path.
+            inclusive = int(predicate == 2)
+            statement = f'if (!fp::select_ss<{opcode}, {inclusive}>(m, {dst}, {word(args[2])}, {lhs})) return;'
+        else:
+            word_type = 'uint64_t' if pp & 1 else 'uint32_t'
+            size = (width, width, 4, 8)[pp]
+            rhs = source(args[2], size)
+            params = f'{word_type}, {wide}, {size}, {opcode}, {predicate}'
+            statement = f'if (!fp::select_vector<{params}>(m, {dst}, {lhs}, {rhs})) return;'
     elif op in CONVERT and (op != 'vcvtdq2ps' or wide):
         vex.reserved()
         require(len(args) == 2)
@@ -150,11 +157,12 @@ def lower(i, operand=None):
         require(len(args) == 3)
         xmm(args[1])  # Unused legacy merge input.
         statement = f'if (!fp::root(m, {xmm(args[0])}, {word(args[2])})) return;'
-    elif op in ('vucomiss', 'vucomisd'):
+    elif op in ('vucomiss', 'vucomisd', 'vcomiss'):
         vex.reserved()
         require(len(args) == 2)
-        fetch = word if op == 'vucomiss' else qword
-        statement = f'if (!fp::compare(m, {fetch(args[0])}, {fetch(args[1])})) return;'
+        fetch = qword if op == 'vucomisd' else word
+        ordered = ', true' if op == 'vcomiss' else ''
+        statement = f'if (!fp::compare(m, {fetch(args[0])}, {fetch(args[1])}{ordered})) return;'
     elif op in ('vaddsd', 'vmulsd', 'vsubsd', 'vdivsd'):
         require(len(args) == 3)
         opcode = {'vaddsd': 0x58, 'vmulsd': 0x59, 'vsubsd': 0x5c, 'vdivsd': 0x5e}[op]
@@ -187,14 +195,6 @@ def lower(i, operand=None):
         ty, src = ('float', word) if op == 'vroundss' else ('double', qword)
         value = f'std::bit_cast<{ty}>({src(args[2])})'
         statement = f'if (!fp::rounded<{mode}>(m, {xmm(args[0])}, {value})) return;'
-    elif op in ('vminss', 'vmaxss', 'vcmpltss', 'vcmpless'):
-        require(len(args) == 3)
-        lhs = xmm(args[1])
-        if op in ('vcmpltss', 'vcmpless'):
-            require(i.bytes[-1] == (2 if op == 'vcmpless' else 1))
-        opcode = {'vminss': 0x5d, 'vmaxss': 0x5f}.get(op, 0xc2)
-        inclusive = int(op == 'vcmpless')
-        statement = f'if (!fp::select_ss<{opcode}, {inclusive}>(m, {xmm(args[0])}, {word(args[2])}, {lhs})) return;'
     elif op == 'vcvttss2si':
         vex.reserved()
         require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == (8 if w else 4))

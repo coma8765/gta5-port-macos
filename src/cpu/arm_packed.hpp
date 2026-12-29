@@ -1,5 +1,6 @@
 #pragma once
 #include "arm_fp.hpp"
+#include "arm_string.hpp"
 #include "vector_neon.hpp"
 #include "vector_crypto.hpp"
 #include <algorithm>
@@ -154,11 +155,47 @@ inline uint8x16_t vpackusdw(uint8x16_t a, uint8x16_t b) {
     const auto lo = vqmovun_s32(vreinterpretq_s32_u8(a));
     return vreinterpretq_u8_u16(vqmovun_high_s32(lo, vreinterpretq_s32_u8(b)));
 }
+inline uint8x16_t vpminub(uint8x16_t a, uint8x16_t b) {
+    return vminq_u8(a, b);
+}
+inline uint8x16_t vpmaxub(uint8x16_t a, uint8x16_t b) {
+    return vmaxq_u8(a, b);
+}
+inline uint8x16_t vpminsb(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_s8(vminq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
+}
+inline uint8x16_t vpmaxsb(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_s8(vmaxq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
+}
+inline uint8x16_t vpminuw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vminq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+inline uint8x16_t vpmaxuw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vmaxq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+inline uint8x16_t vpminsw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_s16(vminq_s16(vreinterpretq_s16_u8(a), vreinterpretq_s16_u8(b)));
+}
+inline uint8x16_t vpmaxsw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_s16(vmaxq_s16(vreinterpretq_s16_u8(a), vreinterpretq_s16_u8(b)));
+}
 inline uint8x16_t vpminsd(uint8x16_t a, uint8x16_t b) {
     return vreinterpretq_u8_s32(vminq_s32(vreinterpretq_s32_u8(a), vreinterpretq_s32_u8(b)));
 }
+inline uint8x16_t vpmaxsd(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_s32(vmaxq_s32(vreinterpretq_s32_u8(a), vreinterpretq_s32_u8(b)));
+}
 inline uint8x16_t vpcmpgtb(uint8x16_t a, uint8x16_t b) {
     return vcgtq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b));
+}
+inline uint8x16_t vpcmpgtw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vcgtq_s16(vreinterpretq_s16_u8(a), vreinterpretq_s16_u8(b)));
+}
+inline uint8x16_t vpcmpgtd(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u32(vcgtq_s32(vreinterpretq_s32_u8(a), vreinterpretq_s32_u8(b)));
+}
+inline uint8x16_t vpcmpgtq(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u64(vcgtq_s64(vreinterpretq_s64_u8(a), vreinterpretq_s64_u8(b)));
 }
 inline uint8x16_t vpunpcklqdq(uint8x16_t a, uint8x16_t b) {
     return vcombine_u8(vget_low_u8(a), vget_low_u8(b));
@@ -277,6 +314,21 @@ inline void blend_mask(auto& m, unsigned d, unsigned l, auto r, unsigned mask) {
 
 template<bool Wide, unsigned Bytes>
 inline unsigned move_mask(const auto& m, unsigned s) {
+    if constexpr (Bytes == 1) {
+        // Pairwise sums pack each group of eight byte signs into one byte.
+        // The first reduction joins the low and high banks in guest order.
+        auto weighted = [&](const uint8_t* bank) {
+            constexpr uint8x16_t weights{1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+            const auto signs = vcltzq_s8(vreinterpretq_s8_u8(vld1q_u8(bank + 16*s)));
+            return vandq_u8(signs, weights);
+        };
+        const auto lo = weighted(m.xmm);
+        const auto pairs = vpaddq_u8(lo, Wide ? weighted(m.high) : lo);
+        const auto fours = vpaddq_u8(pairs, pairs);
+        const auto eights = vpaddq_u8(fours, fours);
+        if constexpr (Wide) return vgetq_lane_u32(vreinterpretq_u32_u8(eights), 0);
+        else return vgetq_lane_u16(vreinterpretq_u16_u8(eights), 0);
+    }
     auto extract = [&](const uint8_t* bank) {
         unsigned result = 0;
         for (unsigned i = 0; i < 16 / Bytes; ++i)
@@ -288,10 +340,24 @@ inline unsigned move_mask(const auto& m, unsigned s) {
     return result;
 }
 
-inline uint32_t vptest(const auto& m, unsigned l, unsigned r, uint32_t flags) {
-    const auto a = vld1q_u8(m.xmm + 16*l), b = vld1q_u8(m.xmm + 16*r);
-    return (flags & ~0x8d5u) | (vmaxvq_u8(vandq_u8(a, b)) ? 0u : 64u)
-                            | (vmaxvq_u8(vbicq_u8(b, a)) ? 0u : 1u);
+// VPTEST uses every bit. VTESTPS/PD use only the sign of each lane.
+template<bool Wide, unsigned SignBytes>
+inline uint32_t vtest(const auto& m, unsigned l, auto r, uint32_t flags) {
+    static_assert(SignBytes == 0 || SignBytes == 4 || SignBytes == 8);
+    uint8x16_t both{}, right_only{};
+    auto test = [&](const uint8_t* bank, unsigned high) {
+        const auto a = vld1q_u8(bank + 16*l), b = bank_operand(bank, high, r);
+        both = vorrq_u8(both, vandq_u8(a, b));
+        right_only = vorrq_u8(right_only, vbicq_u8(b, a));
+    };
+    test(m.xmm, 0);
+    if constexpr (Wide) test(m.high, 1);
+    auto any = [](uint8x16_t bits) -> bool {
+        if constexpr (SignBytes == 4) return vmaxvq_u32(vreinterpretq_u32_u8(bits)) >> 31;
+        if constexpr (SignBytes == 8) return vmaxv_u32(vshrn_n_u64(vreinterpretq_u64_u8(bits), 32)) >> 31;
+        return vmaxvq_u8(bits);
+    };
+    return (flags & ~0x8d5u) | (any(both) ? 0u : 64u) | (any(right_only) ? 0u : 1u);
 }
 }
 #endif

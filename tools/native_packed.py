@@ -23,9 +23,12 @@ OPS = {
     'vpsraw': (1, 1, 0xe1), 'vpsrad': (1, 1, 0xe2),
     'vpsllvd': (2, 1, 0x47), 'vpsrlvd': (2, 1, 0x45), 'vpsravd': (2, 1, 0x46),
     'vpsllvq': (2, 1, 0x47), 'vpsrlvq': (2, 1, 0x45),
-    'vpmaxuw': (2, 1, 0x3e), 'vpmaxud': (2, 1, 0x3f), 'vpminsd': (2, 1, 0x39),
+    'vpminub': (1, 1, 0xda), 'vpmaxub': (1, 1, 0xde), 'vpminsw': (1, 1, 0xea), 'vpmaxsw': (1, 1, 0xee),
+    'vpminsb': (2, 1, 0x38), 'vpminsd': (2, 1, 0x39), 'vpminuw': (2, 1, 0x3a), 'vpminud': (2, 1, 0x3b),
+    'vpmaxsb': (2, 1, 0x3c), 'vpmaxsd': (2, 1, 0x3d), 'vpmaxuw': (2, 1, 0x3e), 'vpmaxud': (2, 1, 0x3f),
     'vpcmpeqb': (1, 1, 0x74), 'vpcmpeqw': (1, 1, 0x75), 'vpcmpeqd': (1, 1, 0x76),
     'vpcmpeqq': (2, 1, 0x29), 'vpcmpgtb': (1, 1, 0x64),
+    'vpcmpgtw': (1, 1, 0x65), 'vpcmpgtd': (1, 1, 0x66), 'vpcmpgtq': (2, 1, 0x37),
     'vpaddb': (1, 1, 0xfc), 'vpaddw': (1, 1, 0xfd), 'vpaddd': (1, 1, 0xfe),
     'vpaddq': (1, 1, 0xd4), 'vpsubw': (1, 1, 0xf9), 'vpsubd': (1, 1, 0xfa),
     'vpsubb': (1, 1, 0xf8), 'vpsubq': (1, 1, 0xfb),
@@ -36,8 +39,9 @@ OPS = {
     'vphaddd': (2, 1, 0x02), 'vpsadbw': (1, 1, 0xf6), 'vphminposuw': (2, 1, 0x41),
     'vpabsb': (2, 1, 0x1c), 'vpabsw': (2, 1, 0x1d), 'vpabsd': (2, 1, 0x1e),
     'vpmaddwd': (1, 1, 0xf5), 'vpmulhw': (1, 1, 0xe5),
-    'vpermq': (3, 1, 0x00), 'vpermpd': (3, 1, 0x01), 'vpminud': (2, 1, 0x3b),
+    'vpermq': (3, 1, 0x00), 'vpermpd': (3, 1, 0x01),
     'vpermps': (2, 1, 0x16), 'vpermd': (2, 1, 0x36),
+    'vpcmpestri': (3, 1, 0x61), 'vpcmpistrm': (3, 1, 0x62), 'vpcmpistri': (3, 1, 0x63),
     **WIDEN,
     'vpackssdw': (1, 1, 0x6b), 'vpacksswb': (1, 1, 0x63),
     'vpackuswb': (1, 1, 0x67), 'vpackusdw': (2, 1, 0x2b),
@@ -61,7 +65,8 @@ OPS = {
     'vxorps': (1, 0, 0x57), 'vxorpd': (1, 1, 0x57),
     'vorps': (1, 0, 0x56), 'vorpd': (1, 1, 0x56),
     'vmovmskps': (1, 0, 0x50), 'vmovmskpd': (1, 1, 0x50),
-    'vpmovmskb': (1, 1, 0xd7), 'vptest': (2, 1, 0x17),
+    'vpmovmskb': (1, 1, 0xd7),
+    'vptest': (2, 1, 0x17), 'vtestps': (2, 1, 0x0e), 'vtestpd': (2, 1, 0x0f),
     **CRYPTO,
 }
 
@@ -90,6 +95,8 @@ MASKS = {'vblendvps': 32, 'vblendvpd': 64, 'vpblendvb': 8}
 BLENDS = {'vpblendw': 16, 'vpblendd': 32, 'vblendps': 32, 'vblendpd': 64}
 DUPLICATES = {'vmovshdup': 0xf5, 'vmovsldup': 0xa0}
 PERMUTES = ('vpshufd', 'vpermilps', 'vpermilpd')
+MOVE_MASKS = {'vpmovmskb': 1, 'vmovmskps': 4, 'vmovmskpd': 8}
+TESTS = {'vptest': 0, 'vtestps': 4, 'vtestpd': 8}
 
 
 def crypto(vex, op, args):
@@ -134,8 +141,17 @@ def lower(i, operand=None):
     require(op in WIDEN or vex.w == (op in ('vpermq', 'vpermpd', 'vpsllvq', 'vpsrlvq')))
     if op in CRYPTO:
         return crypto(vex, op, args)
-    if op in WIDEN or op in ABS or op in DUPLICATES or op in (
-            'vphminposuw', 'vpmovmskb', 'vmovmskps', 'vmovmskpd', 'vptest'):
+    if op in ('vpcmpestri', 'vpcmpistrm', 'vpcmpistri'):
+        require(not wide and len(args) == 3)
+        vex.reserved()
+        lhs, rhs = vector(args[0]), vector(args[1])
+        lengths = ', uint32_t(m.r[0]), uint32_t(m.r[2])' if op == 'vpcmpestri' else ''
+        vex.body.append(f'const auto cmp = fp::string_compare<{vex.immediate()}>(m, {lhs}, {rhs}, m.flags{lengths});')
+        vex.body.append('m.flags = cmp.flags;')
+        return vex.finish('fp::load<false>(m, 0, cmp.mask().data());' if op == 'vpcmpistrm' else 'm.r[1] = cmp.index();')
+
+    if (op in WIDEN or op in ABS or op in DUPLICATES or op in MOVE_MASKS or
+            op in TESTS or op == 'vphminposuw'):
         require(len(args) == 2)
         vex.reserved()
     elif op in MASKS or op in BLENDS or op in ('vshufps', 'vshufpd', 'vperm2i128', 'vperm2f128', 'vpalignr'):
@@ -145,20 +161,14 @@ def lower(i, operand=None):
         if unary or op in ('vpermq', 'vpermpd', 'vpshufhw', 'vpshuflw'):
             vex.reserved()
 
-    if op in ('vpmovmskb', 'vmovmskps', 'vmovmskpd'):
+    if op in MOVE_MASKS:
         dst, src = args
         require(dst.type == X86_OP_REG and dst.size == 4)
-        if op == 'vpmovmskb':
-            require(not wide)
-            fn = 'vpmovmskb'
-        else:
-            fn = f'move_mask<{wide}, {8 if op == "vmovmskpd" else 4}>'
-        return vex.finish(f'{vex.gpr(dst.reg)} = fp::{fn}(m, {vector(src)});')
+        return vex.finish(f'{vex.gpr(dst.reg)} = fp::move_mask<{wide}, {MOVE_MASKS[op]}>(m, {vector(src)});')
 
     dst = vector(args[0])
-    if op == 'vptest':
-        require(not wide)
-        line = f'm.flags = fp::vptest(m, {dst}, {vector(args[1])}, m.flags);'
+    if op in TESTS:
+        line = f'm.flags = fp::vtest<{wide}, {TESTS[op]}>(m, {dst}, {source(args[1])}, m.flags);'
     elif op in ABS:
         line = f'fp::absolute<{wide}, {ABS[op]}>(m, {dst}, {source(args[1])});'
     elif op == 'vphminposuw':
@@ -217,11 +227,9 @@ def lower(i, operand=None):
         elif op in BLENDS:
             line = f'fp::blend_imm<{wide}, {BLENDS[op]}>({values}, {vex.immediate()});'
         else:
-            if op == 'vpminud':
-                require(wide and args[2].type == X86_OP_REG)
-            if op in ('vpackssdw', 'vpacksswb', 'vpackuswb', 'vpmaxuw', 'vpcmpeqw'):
+            if op in ('vpackssdw', 'vpacksswb', 'vpackuswb'):
                 require(args[2].type == X86_OP_REG)
-            if op in ('vpcmpgtb', 'vmovlhps'):
+            if op == 'vmovlhps':
                 require(not wide)
             if op in NEON:
                 line = f'fp::neon_binary<{wide}, detail::VectorKind::{NEON[op]}>({values});'

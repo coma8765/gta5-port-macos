@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "arm_string.hpp"
 #include "vector_neon.hpp"
 #include "vector_crypto.hpp"
 #include <unicorn/unicorn.h>
@@ -325,6 +326,11 @@ inline void select_lanes(unsigned opcode, unsigned predicate, Word* dst, const W
     }
 }
 
+inline uint32_t comiss_flags(uint32_t left, uint32_t right, uint32_t flags, uint32_t& status) {
+    select_lanes(0x2f, 0, &left, &right, 1, status);
+    return (flags & ~0x8d5u) | left;
+}
+
 inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0,
                               bool accelerated=false, bool scoped_vdivss=false) {
     using Vector = std::array<uint32_t, 8>;
@@ -381,6 +387,33 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool direct = mod == 3;
     const bool extended_index = vex3 && !(op[1] & 64);
     const bool sib = !direct && low == 4;
+    // Unicorn leaves YMMH0 stale on VPCMPISTRM and misses ordered prefix
+    // matches at the register boundary. Handle the three register forms.
+    if (map == 3 && pp == 1 && opcode >= 0x61 && opcode <= 0x63 && direct && !w) {
+        if (wide || lhs) return {};
+        constexpr unsigned size = 6;
+        if (decoded_size && decoded_size != size) return delegate;
+        if (!fetch(size)) return {};
+        alignas(uint64_t) Vector a{}, b{};
+        uint32_t flags{};
+        if (!read(UC_X86_REG_XMM0 + reg, a) || !read(UC_X86_REG_XMM0 + rm, b) ||
+            !read(UC_X86_REG_EFLAGS, flags)) return {};
+        detail::StringResult cmp;
+        if (opcode == 0x61) {
+            uint32_t na{}, nb{};
+            if (!read(UC_X86_REG_EAX, na) || !read(UC_X86_REG_EDX, nb)) return {};
+            cmp = detail::string_compare<true>(op[5], a.data(), b.data(), flags, na, nb);
+        } else {
+            cmp = detail::string_compare(op[5], a.data(), b.data(), flags);
+        }
+        if (opcode == 0x62) {
+            alignas(uint64_t) Vector value{};
+            std::memcpy(value.data(), cmp.mask().data(), 16);
+            if (!write(UC_X86_REG_YMM0, value)) return {};
+        } else if (!write(UC_X86_REG_RCX, uint64_t(cmp.index()))) return {};
+        if (!write(UC_X86_REG_EFLAGS, cmp.flags)) return {};
+        return {pc + size};
+    }
     // The checked register round instructions keep their legacy SSE
     // contract. Memory rounds use the explicit VEX first source.
     const bool imc = map == 2 && opcode == 0xdb;
@@ -405,6 +438,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_YMM0 + destination, merged)) return {};
         return {pc + prefix + 2};
     }
+    const bool comiss = map == 1 && !pp && opcode == 0x2f;
+    if (comiss && (lhs || wide)) return {};
     // The unscoped XMM path retains the pinned SSE compatibility contract.
     const bool select_fp = scoped_vdivss && map == 1 && (pp == 1 || (pp >= 2 && !wide)) &&
                            (opcode == 0x5d || opcode == 0x5f || opcode == 0xc2);
@@ -577,7 +612,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((reciprocal && !pp && lhs) || (mask_move && direct) || (mask_float && w)) return {};
     if ((sib || extended_index) && !crypto && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
-        !select_fp && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
+        !comiss && !select_fp && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_integer && !extract && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !absolute && !min_position && !average && !saturating &&
@@ -670,6 +705,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (crypto || absolute || min_position || average || saturating || align_right || round_packed ||
                reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
+    } else if (comiss) {
+        kind = Kind::load;
+        length = 4;
     } else if (scalar_binary || scalar_double || select_fp) {
         kind = Kind::float_lanes;
         if (pp >= 2) length = pp == 3 ? 8 : 4;
@@ -1016,7 +1054,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands. VPINSRD
             // retains the original m32 address, like VMOVD.
-            if (crypto || absolute || min_position || average || saturating || (word_product && opcode == 0xd5) ||
+            if (comiss || crypto || absolute || min_position || average || saturating || (word_product && opcode == 0xd5) ||
                 dot || addsub_ps || double_binary || scalar_fma || packed_fma || float_convert || double_convert ||
                 extract || align_right || (insert_integer && length != 4) || (duplicate_float && wide) ||
                 mix_pd || merge_memory || half_store || scalar_divide || (blend_variable && opcode == 0x4c) ||
@@ -1181,6 +1219,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < (pp == 2 ? 1 : length / 4); ++i)
             value[i] = opcode == 0x52 ? reciprocal_sqrt_estimate_bits(rhs[i]) : reciprocal_estimate_bits(rhs[i]);
         if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+        return {next};
+    }
+    if (comiss) {
+        uint32_t status{}, flags{};
+        if (!read(UC_X86_REG_XMM0 + reg, value) || !read(UC_X86_REG_MXCSR, status) ||
+            !read(UC_X86_REG_EFLAGS, flags)) return {};
+        if ((status & 0x1f80u) != 0x1f80u) return {0, {}, "unsupported_comiss_mxcsr"};
+        const auto prior = status;
+        flags = comiss_flags(value[0], rhs[0], flags, status);
+        if ((prior != status && !write(UC_X86_REG_MXCSR, status)) || !write(UC_X86_REG_EFLAGS, flags))
+            return {};
         return {next};
     }
     if (select_fp) {

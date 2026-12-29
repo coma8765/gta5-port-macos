@@ -19,10 +19,21 @@ def forms():
         yield opcode + 'c0'
     yield from ('c5f35e07', 'c5f1584701')
 
-    # Scalar UCOMI changes flags only. Compare masks retain the VEX merge source.
-    yield from ('c5f92ec2', 'c5f92e07', 'c5f92ec0', 'c5f35dc2', 'c5f3c2c201',
-                'c5f05dc2', 'c5f45fc0', 'c5f15dc2', 'c5f0c2c205', 'c5f1c2c205',
-                'c5f0c2c201', 'c5f1c2c200', 'c5f2c20701')
+    # Flag-only compares, extrema, and overlapping scalar merge operands.
+    yield from ('c5f92ec2', 'c5f92e07', 'c5f92ec0', 'c5f82fc2', 'c5f82f07',
+                'c5f82fc0', 'c4a1782f444701', 'c5f35dc2', 'c5f05dc2', 'c5f45fc0',
+                'c5f15dc2', 'c5f35fc2', 'c5f35f07', 'c4a1735f444701', 'c5f15fc2',
+                'c5f15f07', 'c5f2c2c004', 'c5f3c2c103')
+    # All VCMP relations and signaling modes. Exercise the common predicates
+    # on PS, PD, SS, SD, YMM PS and YMM PD, including unaligned memory.
+    for mode in range(6):
+        for predicate in range(32 if mode == 0 else 8):
+            yield f'c5{0xf0 + mode:02x}c2c2{predicate:02x}'
+            if predicate < 8 or (mode == 0 and predicate == 12):
+                yield f'c5{0xf0 + mode:02x}c207{predicate:02x}'
+    for ctrl in ('70', '72', '73', '74'):
+        yield f'c4a1{ctrl}c244470104'
+    yield 'c4a172c244470100'
 
     # Widen, narrow, and truncate with nonzero old destination lanes.
     for opcode in ('c5fa5b', 'c5fe5b', 'c5f9e6', 'c5fde6', 'c5f85a', 'c5fc5a',
@@ -40,6 +51,7 @@ def forms():
 def excluded():
     yield from ('67c4e3714007ff', '64c5f15907', 'c4a37140c2ff', 'c4e37540c2ff')
     # Address and segment overrides, X bit without memory, L=1 scalar,
-    # and unsupported compare predicates.
+    # and reserved high bits of the compare immediate.
     yield from ('67c5f35e07', '64c5f92e07', 'c4a271abc2',
-                'c5f75ec2', 'c5f1c2c203')
+                'c5f75ec2', 'c5f6c2c202', 'c5fc2fc2', '67c5f0c20703',
+                '64c5f82f07', 'c5f1c2c220')
