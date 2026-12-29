@@ -41,6 +41,7 @@ struct Checkpoints {
 
     bool enabled() const { return load || save || observe; }
     bool automatic_direct{};
+    bool expanded_shader_registry() const { return automatic_direct || large_mappings; }
     services::AprReadBudget apr_read_budget() const {
         if (automatic_direct) return services::AprReadBudget::automatic;
         return large_mappings ? services::AprReadBudget::large : services::AprReadBudget::ordinary;

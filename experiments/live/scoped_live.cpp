@@ -252,7 +252,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedAv av;
     services::ScopedGuestDialogs guest_dialogs;
     services::ScopedAgc agc;
-    services::ScopedShader shaders(options.large_mappings);
+    services::ScopedShader shaders(options.expanded_shader_registry());
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
