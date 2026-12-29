@@ -37,6 +37,21 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(build.call_args.args[:4], ('a'*32, '12', '34', 'c'*64))
             run.assert_not_called()
 
+    def test_published_frames(self):
+        with patch.object(host, 'measure', return_value=[[963, 10, 20, 30]]) as capture:
+            reply = host.serve('a'*32, 'frames', '12', '34', 'c'*64, str(int(time.time())+265))
+            self.assertEqual(reply['revision'], 'c'*64)
+            self.assertEqual(reply['frames'][0][0], 963)
+            host.prepare.assert_called_once()
+            capture.assert_called_once()
+
+    def test_master_frames(self):
+        with patch.object(host, 'build', return_value='d'*64), patch.object(host, 'unpack'), \
+                patch.object(host.sp, 'run'), patch.object(host, 'measure', return_value=[]):
+            reply = host.serve('a'*32, 'baseline', '12', '34', 'c'*64, str(int(time.time())+265))
+            self.assertEqual(reply['revision'], 'd'*64)
+            host.prepare.assert_not_called()
+
     def test_expired_build_cannot_start(self):
         with patch.object(host, 'build') as build:
             result = host.serve('a'*32, 'build', '12', '34', 'c'*64, '1000000000')

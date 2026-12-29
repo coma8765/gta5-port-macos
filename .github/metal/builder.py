@@ -1,7 +1,10 @@
 """Compile only the verified owner PR. The caller supplies no source or commands."""
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
+import tarfile
 import subprocess as sp
 import tempfile
 import time
@@ -29,12 +32,19 @@ def compile_release(deadline):
                 raise
 
 
-def build(key, run_id, number, sha, deadline):
+def build(key, run_id, number, sha, deadline, baseline=None):
     start = time.monotonic()
     metadata = trusted_build(run_id, number, sha)
     if (metadata['status'] != 'in_progress' or WORK.is_symlink()
             or WORK.stat().st_uid != os.getuid() or WORK.stat().st_mode & 0o077):
         raise ValueError('Inactive run or invalid workspace')
+
+    if baseline is not None:
+        # Pin the GitHub run's base, never accept a caller-selected ref.
+        sha = next(pr['base']['sha'] for pr in metadata['pull_requests']
+                   if pr['number'] == int(number) and pr['base']['ref'] == 'master')
+        if not re.fullmatch('[a-f0-9]{40}|[a-f0-9]{64}', sha):
+            raise ValueError('Invalid master revision')
 
     def run(*args, **kwargs):
         sp.run(args, check=True, timeout=max(0, deadline-time.monotonic()), **kwargs)
@@ -53,6 +63,17 @@ def build(key, run_id, number, sha, deadline):
     products.unlink(missing_ok=True)
     compile_release(deadline)
     done = time.monotonic()
+    if products.is_symlink() or not products.is_file():
+        raise ValueError('Invalid build output')
+    if baseline is not None:
+        with tarfile.open(products, 'r:') as bundle:
+            item = bundle.getmember('ps5-cli-macos-arm64.zip')
+            if not item.isfile() or not 0 < item.size <= 100 << 20:
+                raise ValueError('Invalid baseline package')
+            with baseline.open('xb') as output:
+                shutil.copyfileobj(bundle.extractfile(item), output)
+        products.unlink()
+        return sha
     with products.open('rb') as data:
         run(PODMAN, 'exec', '-i', 'ps5-metal', 'tar', '-xf', '-', '-C', f'/tmp/{key}.out', stdin=data)
     products.unlink()

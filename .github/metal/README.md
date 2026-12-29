@@ -23,6 +23,32 @@ Benchmark stays on macos-26 and measures synthetic FEX startup
 using the published CLI. Its queue and the build are outside the timed
 session. The physical Metal job downloads the published probes after Build.
 
+## PR measurements
+
+After test archive publication, the M1 runs the published PR CLI and a
+separate CI build of the exact master SHA from the run. Both use neutral
+offscreen Animal Well sessions with Unicorn and native ARM64 blocks.
+The measured window is frames 963–980. The first frame is sampled outside
+that window for correctness qualification. Only numeric timings leave the
+private sandbox. Neither package contains the game or private shaders.
+
+The frame report shows engine time (CPU runtime), elapsed guest execution
+including services (CPU full) and GPU command-buffer time. CPU full excludes
+the renderer. These intervals may overlap. Do not add them to estimate FPS.
+The report shows signed PR minus master changes. Missing measurements stay
+blank on failure. When a matching master workflow exists, successful jobs
+on matching runner labels also get queue and execution deltas.
+
+The hosted coverage job runs after Test. It builds master and the PR
+separately with LLVM instrumentation and PGO disabled. Both use the same
+single-worker selection logic as Test. A mapped production line counts as
+covered if any instrumented binary executed it. Changed coverage includes
+only mapped lines added or modified in the PR tree relative to master.
+The coverage artifact lists missed lines per changed file. Failed instrumented
+tests keep the job red and mark any available counts partial.
+
+## Preview requests
+
 For same-repository owner PRs into master, apply one label at a time.
 
 | Label | Request |

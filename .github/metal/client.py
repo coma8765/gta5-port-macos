@@ -20,6 +20,8 @@ pr = event['pull_request']
 sha = pr['head']['sha']
 label = event['label']['name'] if event['action'] == 'labeled' else ''
 mode = {'metal-photo': 'photo', 'metal-video': 'video'}.get(label, 'check')
+if len(sys.argv) == 2 and sys.argv[1] in ('frames', 'baseline') and not label:
+    mode = sys.argv[1]
 run = '/actions/runs/' + env['GITHUB_RUN_ID']
 issue = '/issues/' + str(pr['number'])
 start = time.monotonic()
@@ -47,8 +49,10 @@ def request():
     build = identify()
     path = '/actions/runs/' + str(build['id'])
     lines.append(f"[CI build {build['id']}](https://github.com/{repo}{path})")
-    items = api(path + '/artifacts')['artifacts']
-    files = select(build, items, pr['number'], sha, mode != 'check')
+    files = []
+    if mode != 'baseline':
+        items = api(path + '/artifacts')['artifacts']
+        files = select(build, items, pr['number'], sha, mode != 'check')
     key = secrets.token_hex(16)
     result = Path('/tmp/' + key)
     directory = Path('/tmp/' + key + '.artifacts')
@@ -75,6 +79,19 @@ def wait_for_host(key, result):
     info = json.loads(result.read_text())
     result.unlink()
     return key, info
+
+
+if mode in ('frames', 'baseline'):
+    key, info = request()
+    print(info['message'])
+    expected = pr['base']['sha'] if mode == 'baseline' else sha
+    if not info['ok'] or info.get('revision') != expected:
+        sys.exit('Missing measurement or revision mismatch')
+    rows = json.dumps(info['frames'], separators=(',', ':'))
+    print('Frame, engine, guest plus services, Metal GPU (microseconds)', rows)
+    with open(env['GITHUB_OUTPUT'], 'a') as out:
+        print('frames=' + rows, file=out)
+    sys.exit(0)
 
 
 marker = '<!-- ps5-m1-' + mode + ' -->'
