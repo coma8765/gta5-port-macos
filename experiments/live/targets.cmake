@@ -9,6 +9,7 @@ if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_T
 endif()
 
 if(APPLE AND BUILD_TESTING)
+    add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
     add_library(live_indexed_compiler STATIC experiments/live/scoped_indexed_compiler.cpp)
     target_link_libraries(live_indexed_compiler PUBLIC ps5_gpu)
     add_executable(indexed_compiler_test tests/live/indexed_compiler.cpp)
@@ -114,7 +115,6 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         target_include_directories(${name}_test PRIVATE experiments/live src include)
         add_test(NAME runtime.${name} COMMAND ${name}_test)
     endforeach()
-    add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
     add_test(NAME runtime.arm_startup COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tools/test_arm_startup.py")
     add_test(NAME runtime.arm_qualification COMMAND "${Python3_EXECUTABLE}" -B
@@ -436,6 +436,16 @@ endif()
 add_executable(ps5_inventory_probe experiments/live/inventory.cpp)
 target_include_directories(ps5_inventory_probe PRIVATE experiments/live)
 target_link_libraries(ps5_inventory_probe PRIVATE ps5_runtime)
+add_executable(ps5_import_probe tools/import_probe.cpp)
+target_include_directories(ps5_import_probe PRIVATE experiments/live)
+target_link_libraries(ps5_import_probe PRIVATE ps5_runtime)
+add_dependencies(ps5_import_probe ps5_inventory_probe)
+if(TARGET scoped_validation_fixture)
+    add_test(NAME runtime.analyze_imports COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/test_analyze_imports.py"
+        "$<TARGET_FILE_DIR:ps5_import_probe>" "$<TARGET_FILE:scoped_validation_fixture>")
+    set_tests_properties(runtime.analyze_imports PROPERTIES TIMEOUT 60)
+endif()
 if(BUILD_TESTING)
     add_test(NAME runtime.inventory COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory.py")
@@ -443,7 +453,7 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}")
 endif()
 
-if(TARGET scoped_validation_fixture AND PS5_FEXCORE AND PS5_FEX_CHECKED_IR)
+if(TARGET ps5_live AND TARGET scoped_validation_fixture AND PS5_FEXCORE AND PS5_FEX_CHECKED_IR)
     add_test(NAME runtime.scoped_archive COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_archive.py"
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")

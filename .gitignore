@@ -6,6 +6,7 @@
 *.ps5g
 /reports/
 eboot-report/
+import-report/
 .eboot-audit-*/
 /assets/
 *.ffpfsc
