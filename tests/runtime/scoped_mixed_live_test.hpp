@@ -32,7 +32,7 @@ inline Words generated_tiled_store(cpu::Engine& engine,services::ScopedShader& r
 // and stages a marker. The registered display suffix uses real Metal.
 void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const services::ScopedVm& vm,
         services::ScopedShader& registry, gpu::SubmissionCapture root, Word output,
-        size_t nop, size_t wait, Word label) {
+        size_t nop, size_t wait, Word label, bool segmented) {
     constexpr Word image = 0x50000, tile = 65536, marker = 0x39000;
     constexpr Word header = 0x21000, code = 0x22000, args = 0x23000, config = 0x25000;
     const auto descriptor = output+16;
@@ -122,6 +122,24 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     }
     engine.write(root.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),4*words.size()});
     write(descriptor,packet);
+    constexpr Word child=0x3000000;
+    Word first_word=0;
+    if (segmented) {
+        // Split between a user-bank update and a later draw. Keep the
+        // descriptor on the parent and all scratch references in the child.
+        const auto first=scoped_detail::scan_indexed(root,true).draws.at(101);
+        const auto count=words.size()-first;
+        check(count<=tile/4 && first < nop+launch.size());
+        map(child,tile);
+        first_word=words[first];
+        for (auto j : {14,20,28,31})
+            words[nop+launch.size()+j]=child+4*(nop+launch.size()+1-first);
+        engine.write(child,{reinterpret_cast<const uint8_t*>(words.data()+first),4*count});
+        words.resize(first);
+        words.insert(words.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,Word(count),0,0,0});
+        engine.write(root.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),4*words.size()});
+        write(descriptor,std::array<Word,4>{Word(root.commands.address),0,Word(words.size()),0});
+    }
     ScopedQueueRegisters registers;
     QueueCompletion completion(gpu::video_slot_count);
     IndexedDispatchAudit audit;
@@ -154,6 +172,9 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
         producer(image,tile,128,128,0xd1b00f2e,"invalid_mixed_dense_producer");
         run.journal.replace_tiled_image(token,gpu::rgba_tiles(image,128,128),pixels,std::vector<uint8_t>(tile,0x47));
         run.journal.stage(mode == "alias" ? predicate : marker,std::array<uint8_t,8>{7});
+        check(bool(run.inventory.chain())==segmented);
+        if (mode=="child_alias") run.journal.stage(child,std::array<uint8_t,4>{});
+        if (mode=="child_stale") write(child,Word(0));
         if (mode == "descriptor") write(descriptor,uint64_t(root.commands.address+4));
         if (mode == "stale") write(controls,Word(0));
         return run.offsets.size() - (mode == "short");
@@ -183,12 +204,17 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     reject("short","incomplete_indexed_prefix");
     reject("alias","scoped_write_input_alias");
     reject("descriptor","stale_indexed_descriptor");
-    write(descriptor,packet);
+    write(descriptor,std::array<Word,4>{Word(root.commands.address),0,Word(words.size()),0});
+    if (segmented) {
+        reject("child_alias","scoped_write_command_alias");
+        reject("child_stale","stale_indexed_segment");
+        write(child,first_word);
+    }
     reject("stale","stale_indexed_dependency");
     write(controls,0x02020202u);
     mode = "success";
     const auto result = execute(bound);
-    check(result.handle == port && result.index == slot && callbacks == 5 &&
+    check(result.handle == port && result.index == slot && callbacks == (segmented ? 7u : 5u) &&
           video.retired_surface_sequence(slot) == 1 && video.last_flip_ticks() == 29 &&
           completion.reserve(slot).slot_ticket == 2 && audit.shared_flips == 1 && !audit.specialized_attempts);
     check(registers.vertex_present[0] && registers.vertex[0] == matrix &&
@@ -211,7 +237,23 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     // This stream has no prefix UC update to restore BASE_VERTEX.
     write(uc+12,0u);
     Fixture display;
-    display.emit({0xc0064900,0x528,0x42000000,label+24,0,61,0,0});
+    // Restore all three persistent banks after the marker. The child
+    // carries the last flush event, its own scratch and the only interrupt.
+    Words tail{0xc0027600,0x240,71,72,0xc0017600,0xc,73,0xc0017600,0x8c,74,0xc0004600,0x2c};
+    const auto scratch=child+Word(4*(tail.size()+1));
+    if (segmented) {
+        tail.insert(tail.end(),{0xc0081000,0,0,0,0,0,0,0,0,0,
+            0xc0055000,0x40000000,0,0,scratch,0,4,
+            0xc0064900,0x514,0x20000000,scratch,0,1,0,0,
+            0xc0027904,0x342,0xc8010000,scratch,
+            0xc0053c00,0x13,scratch,0,1,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000,
+            0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103e0,
+            0xc0064900,0x528,0x42000000,label+24,0,61,0,0});
+        engine.write(child,{reinterpret_cast<const uint8_t*>(tail.data()),tail.size()*4});
+        display.emit({0xc0004600,0x407,0xc0004600,0x410,0xc0004600,0x2e,
+                      0xc00c3f00,1,0,0,0,0,0,0,child,0,Word(tail.size()),0,0,0});
+    } else display.emit({0xc0064900,0x528,0x42000000,label+24,0,61,0,0});
     auto& single = display.capture;
     single.origin = gpu::Origin::live;
     single.resources.clear();
@@ -222,8 +264,34 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     write(descriptor,std::array<Word,4>{Word(single.commands.address),0,Word(single.commands.words.size()),0});
     IndexedLiveQueue ordinary(std::nullopt,false,{});
     QueueCompletion slots(gpu::video_slot_count);
+    if (segmented) {
+        const auto before=registers;
+        auto fail=[&](bool stale) {
+            try {
+                execute_scoped_indexed(engine,mappings,registry,ordinary_video,registers,single,descriptor,
+                    [] { return 1ull; },owned,[&] {
+                        if (stale) write(child+8,Word(99));
+                        return 2ull;
+                    },nullptr,vm,slots,&audit,ordinary);
+                check(false);
+            } catch (const gpu::Error& e) {
+                if (std::string_view(e.reason)!=(stale ? "stale_indexed_segment" :
+                        "unsupported_scoped_indexed_submission")) throw;
+            }
+            check(!load(label+24) && !load(scratch) && ordinary_video.fresh_graphics() &&
+                  audit.shared_flips==1 && before.words==registers.words && before.vertex==registers.vertex &&
+                  before.pixel==registers.pixel);
+        };
+        write(child+4,Word(0x24f)); // two words cross the bank
+        fail(false);
+        write(child+4,Word(0x240));
+        fail(true);
+        write(child+8,Word(71));
+    }
     const auto done = execute_scoped_indexed(engine,mappings,registry,ordinary_video,registers,single,descriptor,
         [] { return 1ull; },owned,[] { return 2ull; },nullptr,vm,slots,&audit,ordinary);
+    if (segmented) check(load(scratch)==1 && registers.words[0]==71 && registers.words[1]==72 &&
+                         registers.pixel[0]==73 && registers.vertex[0]==74);
     check(done.handle == port && ordinary_video.last_flip_ticks() == 2 && load(label+24) == 61 &&
-          audit.shared_flips == 2 && !audit.specialized_attempts && callbacks == 5);
+          audit.shared_flips == 2 && !audit.specialized_attempts && callbacks == (segmented ? 7u : 5u));
 }

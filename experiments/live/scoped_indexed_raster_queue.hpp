@@ -240,7 +240,9 @@ private:
                         require(std::ranges::all_of(predicate,[](auto byte) { return !byte; }));
                     } else {
                         // Validate the whole scratch barrier as one unit.
-                        (void)decode_scoped_graphics_sync(tail.first(count),capture.commands.address+4*at);
+                        const auto base = inventory && inventory->chain() ? inventory->chain()->address(at,count) :
+                                          capture.commands.address+4*at;
+                        (void)decode_scoped_graphics_sync(tail.first(count),base);
                     }
                 } catch (const std::runtime_error&) {
                     throw gpu::Error{"unsupported_indexed_raster_history",at};

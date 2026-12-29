@@ -59,6 +59,7 @@ void exercise(Engine& cpu) {
     constexpr uint64_t data=base+0x10000, page=4096;
     constexpr uint8_t cross[]{0x48,0x83,0xc0,0xff,0x9f,0x83,0xc0,3,0xcc};
     constexpr uint8_t invalid[]{0x83,0xc0,1,0x0f,0x0b,0xcc};
+    constexpr uint8_t missing[]{0xe9,0xbb,0x1e,0,0}; // From +320 to unmapped +8192.
     constexpr uint8_t ram[]{0x48,0x8b,7,0x48,0x83,0xc0,3,0x48,0x89,6,0xcc};
     constexpr uint8_t simd[]{0xf3,15,0x6f,7,0x83,0xc0,1,0xf3,15,0x7f,6,0xcc};
     constexpr uint8_t mixed[]{0x49,0x89,0xc0,0x49,0x31,0xc8,0x49,0x83,0xe8,0xff,0x4d,0x8d,0x48,8,
@@ -79,6 +80,7 @@ void exercise(Engine& cpu) {
         engine->write(base+128,mixed);
         engine->write(base+192,std::array<uint8_t,2>{0xeb,0xfe});
         engine->write(base+256,calls);
+        engine->write(base+320,missing);
     }
     auto compare = [&](unsigned offset, Reason expected, uint64_t src=data, uint64_t dst=data+32) {
         auto run = [&](Engine& engine) {
@@ -95,9 +97,14 @@ void exercise(Engine& cpu) {
         };
         if (run(*ref)!=run(cpu)) throw std::runtime_error("cold differential "+std::to_string(offset));
     };
-    compare(page-2,Reason::service);
-    compare(32,Reason::fault);
-    compare(64,Reason::service);
+    // Reach the same fixed successors cold then warm. Checked LAHF, UD2,
+    // service and bad fetch must preserve the exact resume or fault state.
+    for (unsigned i=0;i<2;++i) {
+        compare(page-2,Reason::service);
+        compare(32,Reason::fault);
+        compare(64,Reason::service);
+        compare(320,Reason::fault);
+    }
     compare(64,Reason::fault,data+page);
     compare(64,Reason::fault,data,data+page);
     compare(96,Reason::service);

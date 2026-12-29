@@ -3,6 +3,7 @@
 #include "prt_detach.hpp"
 #include "uma_reads.hpp"
 #include "gpu_lease.hpp"
+#include "fex_operand.hpp"
 #ifdef PS5_ARM_CAPTURE_REFRESH
 #include "arm_capture_refresh.hpp"
 #endif
@@ -602,6 +603,7 @@ private:
     // threads own their saved context, and the allocation survives switches.
     uc_context* resident{};
     bool resident_dispatch{};
+    bool executing{};
     bool scoped_vdivss{};
 #ifdef PS5_NATIVE_CHECKED_RET
     const bool ret_diagnostics = [] {
@@ -786,6 +788,48 @@ private:
     }
     enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
 
+    // REX + C7 + ModRM + SIB + disp32 + imm32. A byte store cannot
+    // split. A possible prefix at the page edge needs a complete fetch.
+    static constexpr unsigned store_max_size = 12;
+    static bool possible_store(const uint8_t* op, size_t available) {
+        if (!op) return true;
+        unsigned i = op[0] == 0x66;
+        if (i < available && (op[i] & 0xf0) == 0x40) ++i;
+        return i >= available || op[i] == 0xc7;
+    }
+
+    // Unicorn may commit the mapped bytes before reporting a fault on
+    // the next page. Only intercept a denied suffix. Valid stores keep
+    // the ordinary TCG path, including GPU callbacks and watches.
+    [[gnu::noinline]] static bool split_store_fault(uc_engine* uc, CheckedEngine& self,
+                                                   uint64_t pc, uint32_t size, const uint8_t* op) {
+        std::array<uint8_t,store_max_size> copy;
+        if (!op || size > 4096 - pc%4096) {
+            if (self.checked.fetch(pc,std::span(copy).first(size)) != CopyResult::ok) return false;
+            op = copy.data();
+        }
+        const auto m = decode_store_imm({op,size});
+        if (m.length != size || m.width == 1) return false;
+        constexpr int regs[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+                             UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+                             UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+                             UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+        uint64_t values[16]{};
+        for (unsigned reg : {m.base,m.index})
+            if (reg != FexOperand::none) check(uc_reg_read(uc,regs[reg],&values[reg]));
+        const auto address = m.address(values,pc);
+        const auto first = 4096 - address%4096;
+        if (first >= m.width || self.checked.probe_write(address,first) != CopyResult::ok) return false;
+        const auto denied = address + first;
+        const auto status = self.checked.probe_write(denied,m.width-first);
+        if (status == CopyResult::ok) return false;
+        const bool protected_page = status == CopyResult::protected_access || self.checked.device_page(denied);
+        const auto fault = self.tail_fault({0,denied,protected_page ? "write_protected" : "write_unmapped"});
+        self.fault_address = fault.fault;
+        self.halt(Reason::fault,fault.detail);
+        return true;
+    }
+
 #ifdef PS5_NATIVE_CHECKED_GUARD
 #ifdef UC_X86_CHECKED_REGISTER_REUSE
     // Translation-time filter for the sole code hook. These forms cannot
@@ -934,14 +978,14 @@ private:
     }
 
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
+        if (size >= 5 && size <= store_max_size && possible_store(op,size) &&
+            decode_store_imm({op,size}).length == size) return false;
         if (size < 3 || size > checked_vex_max_size) return true;
         // Wide moves, including stack SIB operands, need checked 32-byte
         // transfers even when Unicorn reports a complete SSE translation.
         if (op[0] == 0xc5 && size >= 4) {
-            // VMOVLPD m64,xmm already delegates to Unicorn. Only qualify
-            // the reserved vvvv=1111, L=0 memory encoding. VMOVLPS (pp=0)
-            // still needs the checked store in vector_step.
-            if (op[2] == 0x13 && (op[1] & 0x7f) == 0x79 && op[3] < 0xc0) return true;
+            // Leave VMOVLPS/LPD to vector_step. Unicorn can commit the
+            // mapped prefix of a low-lane store before a split-page fault.
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
                 if (pp >= 2) return op[3] < 0xc0 || (op[1] & 4);
@@ -1080,8 +1124,10 @@ private:
             }
             return;
         }
-        if (size < 3 || size > checked_vex_max_size) return;
+        if (size < 3 || size > store_max_size) return;
         const auto* op = self.checked.cached_text(pc);
+        if (size >= 5 && possible_store(op,4096-pc%4096) && split_store_fault(uc,self,pc,size,op)) return;
+        if (size > checked_vex_max_size) return;
         // Cache only a static rejection. Stops, cancellation and accounting
         // have already run and a failed dynamic fast path is never cached.
         // Only the copy/fill classifiers depend on the distance to a
@@ -1953,6 +1999,25 @@ public:
         write_register(context, UC_X86_REG_RAX, &value);
     }
 
+    std::optional<PreservedGprs> observe_preserved_gprs(unsigned thread) const override {
+        if (executing || retirement_depth || gpu_failure || thread >= threads.size()) return std::nullopt;
+        auto* context = threads[thread].saved.get();
+        if (!context) return std::nullopt;
+        PreservedGprs out;
+        // Only the resident can own pending writes. read_register would
+        // materialize them and change the next dispatch.
+#ifdef PS5_FEXCORE
+        if (context == resident && lazy && lazy->pending_preserved_gprs(out)) return out;
+#endif
+        constexpr int ids[]{UC_X86_REG_RBX, UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+        void* values[]{&out.rbx, &out.r12, &out.r13, &out.r14, &out.r15};
+        const auto status = context == resident
+            ? uc_reg_read_batch(engine.get(), ids, values, std::size(ids))
+            : uc_context_reg_read_batch(context, ids, values, std::size(ids));
+        if (status != UC_ERR_OK) return std::nullopt;
+        return out;
+    }
+
     JumpState jump_state(unsigned thread) override {
         auto* context = threads.at(thread).saved.get();
         JumpState state{};
@@ -2279,6 +2344,7 @@ public:
             if (deadline_expired(limit)) return {Reason::cancelled, state(), "deadline"};
         }
 #endif
+        executing = true;
         deadline = limit;
         checkpoint = stop;
         service_stop = t.service_stop;
@@ -2459,6 +2525,7 @@ public:
                             result == UC_ERR_WRITE_PROT))
             write(tail_end - saved_tail(), std::span(saved).first(saved_tail()));
         if (resident != context) check(uc_context_save(engine.get(), context));
+        executing = false;
         const auto regs = state();
 #ifdef PS5_TEST_DEADLINE_POLLS
         check(uc_reg_read(engine.get(), UC_X86_REG_EFLAGS, &observed_flags));

@@ -22,6 +22,9 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
     std::vector<ScopedDispatchState> states;
     ScopedDispatchState state{};
     std::optional<Pair> program;
+    // The block move uses four descriptors. Require one complete direct
+    // bank after the last program selection, including on repeated grids.
+    bool direct_bank = false;
     auto write = [&](Word reg, Word value) {
         require(reg < 0x400);
         // Full-image stores require a zero group origin on all axes.
@@ -30,6 +33,7 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
         if (reg == 0x213) state.resource2 = value;
         if (reg >= 0x207 && reg <= 0x209) state.threads[reg - 0x207] = value;
         if (reg >= 0x240 && reg < 0x240 + state.user.size()) {
+            direct_bank = false;
             state.user[reg - 0x240] = value;
             state.present[reg - 0x240] = true;
         }
@@ -46,6 +50,7 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
             require(++i < count);
             const auto [hi, high] = pair(i);
             require(hi == 0x20d);
+            direct_bank = false;
             program = Pair{reg, value, hi, high};
         }
     };
@@ -61,6 +66,9 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                     program && p[1] && p[2] && p[3] && p[4] == 0x41 &&
                     state.resource2 && std::ranges::all_of(state.threads, [](Word v) { return v != 0; }) &&
                     std::ranges::all_of(std::span(state.present).first(state.resource2 == 0x90 ? 8 : 12), [](bool v) { return v; }));
+            if (state.resource2 == block_move_resource2 && !direct_bank)
+                throw gpu::Error{"incomplete_block_move_bank",at,0,0,"packet",p[0]};
+            direct_bank = false;
             state.offset = at;
             state.code = verified_prefix(*program);
             states.push_back(state);
@@ -69,6 +77,7 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
             if ((p[0] & 0xffff) == 0x7600) {
                 require(n >= 3 && p[1] < 0x400 && n - 2 <= 0x400 - p[1]);
                 apply(n - 2, [&](size_t i) { return std::pair{p[1] + Word(i), p[2 + i]}; });
+                if (p[0] == 0xc0107600 && p[1] == 0x240) direct_bank = true;
             } else if (p[0] == 0xc0036300) {
                 const auto base = p[1] | (uint64_t(p[2]) << 32);
                 require(base && !(base % 4) && p[3] == 0x80000000 &&

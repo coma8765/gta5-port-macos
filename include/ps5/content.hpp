@@ -24,6 +24,12 @@ struct Tree {
     virtual std::optional<Entry> stat(std::string_view path) const = 0;
     virtual Bytes read(std::string_view path, uint64_t offset, size_t length) const = 0;
 };
+// Stage a whole file in bounded reads. Directory identity is checked after
+// the final progress notification and before returning any bytes.
+inline constexpr uint64_t snapshot_limit = 256u << 20;
+Bytes read_snapshot(const Tree&, std::string_view path, uint64_t size,
+                    const std::function<void(size_t)>& progress = {});
+
 // Ordinary app directories take precedence. For a split install, open
 // its parent to expose source/{eboot.bin,sce_module} alongside app0/*.
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&);

@@ -1,5 +1,6 @@
 #pragma once
 #include "services/guest_clock.hpp"
+#include "services/semaphore_evidence.hpp"
 #include "ps5/cpu.hpp"
 #include "services/counter.hpp"
 #include "services/fallback_rtc.hpp"
@@ -128,7 +129,9 @@ struct Batch1 {
     std::array<std::array<uint8_t, 256>, 16> strings{};
     std::vector<uint8_t> debug;
     Counter standalone;
+    SemaphoreEvidence* evidence{};
     template<class A> void checkpoint(A& ar) {
+        if (evidence && ar.loading()) *evidence = {};
         ar(semas, waits, next, skip, manual, power_ticks, handler, data_type, strings, debug, standalone);
         if (waits.size() > 65 || semas.size() > 4096 || debug.size() > 65536)
             throw std::runtime_error("invalid_kernel_batch_state");
@@ -161,6 +164,11 @@ struct Batch1 {
     // A parked call has no guest return value yet. Keep its queue position
     // and original deadline across retries, including checkpoint recovery.
     std::optional<uint32_t> try_semaphore(Id id, Memory& m, const Regs& r, int32_t priority) {
+        if (evidence) return evidence->observe(*this, id, r, [&] { return apply_semaphore(id, m, r, priority); });
+        return apply_semaphore(id, m, r, priority);
+    }
+
+    std::optional<uint32_t> apply_semaphore(Id id, Memory& m, const Regs& r, int32_t priority) {
         const auto handle = r.rdi;
         if (id == "188x57JYp0g") {
             const auto attr = uint32_t(r.rdx);

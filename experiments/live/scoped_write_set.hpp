@@ -59,6 +59,7 @@ class ScopedWriteSet {
         }
     };
     std::unique_ptr<IndexedInputs> indexed;
+    std::unique_ptr<IndexedArrayInputs> arrays;
     std::vector<Write> writes;
     // One verified dispatch, one contiguous pending image, possibly several
     // independently checked snapshot and rollback entries.
@@ -68,6 +69,8 @@ class ScopedWriteSet {
         bool replaced{};
         // Only a checked R64KB_X BGRA8 dispatch may bind a tiled target.
         std::optional<gpu::TiledSurface> tiled;
+        uint32_t rg16_width{};
+        bool rendered{};
     };
     std::vector<ComputeImage> compute_images;
     // A split store is still one logical image for forwarding. Keep DCC
@@ -128,7 +131,13 @@ class ScopedWriteSet {
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return n && m && (a >= b ? a - b < m : b - a < n);
     }
-    size_t command_bytes() const { return commands.words.size() * sizeof(uint32_t); }
+    const IndexedCommandChain* chain{};
+    size_t command_bytes() const {
+        return (chain ? chain->root() : commands).words.size() * sizeof(uint32_t);
+    }
+    bool command_alias(uint64_t address,size_t bytes) const {
+        return chain ? chain->overlaps(address,bytes) : overlaps(address,bytes,commands.address,command_bytes());
+    }
 
     void check_input_alias(uint64_t address, size_t n) const {
         for (const auto& r : immutable)
@@ -232,9 +241,10 @@ class ScopedWriteSet {
                 i += count;
             }
         }
-        if (offset >= words.size() || !scratch_nops[offset] || address < commands.address ||
-            address % 4 || (address - commands.address) / 4 <= offset ||
-            (address - commands.address) / 4 >= offset + 10)
+        if (offset >= words.size() || !scratch_nops[offset])
+            throw std::runtime_error("invalid_scoped_scratch_target");
+        const auto start = chain ? chain->address(offset,10) : commands.address+offset*4;
+        if (address<=start || address%4 || address-start>=40)
             throw std::runtime_error("invalid_scoped_scratch_target");
     }
 
@@ -248,7 +258,7 @@ class ScopedWriteSet {
         if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes - bytes())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
-        if (!scratch && overlaps(address, n, commands.address, command_bytes()))
+        if (!scratch && command_alias(address,n))
             throw std::runtime_error("scoped_write_command_alias");
         check_input_alias(address,n);
 
@@ -331,8 +341,9 @@ public:
         if (!vm || descriptor != inventory.descriptor())
             throw std::runtime_error("invalid_scoped_write_submission");
         verify_owners();
+        chain=inventory.chain();
         bind_commands(inventory.diagnostic(),descriptor);
-        validate_agc_submission(engine,inventory.diagnostic(),descriptor);
+        if (!chain) validate_agc_submission(engine,inventory.diagnostic(),descriptor);
         indexed = std::make_unique<IndexedInputs>(inventory,std::move(owned));
         std::vector<uint8_t> scratch;
         verify_indexed(scratch);
@@ -347,10 +358,30 @@ public:
     // memory. Protect them before staging any sync or image outputs.
     void protect_image(uint64_t address, size_t bytes) {
         if (closed || !writes.empty() || !bytes || !mappings.gpu_readable(engine, address, bytes) ||
-            overlaps(address, bytes, commands.address, command_bytes()))
+            command_alias(address,bytes))
             throw std::runtime_error("invalid_scoped_image_input");
         immutable.push_back({address, bytes});
     }
+
+    void pin_array(const IndexedArrayUse& use, std::stop_token stop) try {
+        if (closed || !writes.empty()) throw std::runtime_error("invalid_scoped_image_input");
+        if (!arrays) arrays=std::make_unique<IndexedArrayInputs>();
+        verify_owners();
+        arrays->pin(use,stop,[&](uint64_t address,size_t bytes) {
+            check_input_alias(address,bytes);
+            protect_image(address,bytes);
+        },[&](auto a,auto data){return read_target(a,data);});
+        verify_owners();
+    } catch (...) { discard(); throw; }
+
+    void stream_array(const IndexedArrayUse& use, auto&& upload) try {
+        if (!arrays) throw gpu::Error{"unverified_indexed_array",use.draw};
+        begin();
+        verify_owners();
+        arrays->stream(use,[&](auto a,auto data){return read_target(a,data);},upload);
+        verify_owners();
+        closed=false;
+    } catch (...) { discard(); throw; }
 
     // A resolved chain retains the actual address of each command buffer.
     // Revalidate each parent at commit just like the terminal command span.
@@ -366,7 +397,7 @@ public:
     void protect_draw_input(uint64_t address, size_t bytes) {
         if (closed || !bytes || address > UINT64_MAX - bytes ||
             !mappings.gpu_readable(engine, address, bytes) ||
-            overlaps(address, bytes, commands.address, command_bytes()))
+            command_alias(address,bytes))
             throw std::runtime_error("invalid_scoped_draw_input");
         for (const auto& write : writes)
             if (overlaps(address, bytes, write.address, write.size))
@@ -488,7 +519,7 @@ private:
             throw std::runtime_error(invalid);
         auto owners = [&](gpu::BufferRange plane, size_t alignment) {
             const auto [at,n] = plane;
-            if (overlaps(at,n,commands.address,command_bytes()))
+            if (command_alias(at,n))
                 throw std::runtime_error(invalid);
             std::vector<gpu::BufferRange> parts;
             for (const auto& m : mappings.query_mappings()) {
@@ -606,7 +637,7 @@ public:
         if (mappings.owns_virtual(address,64)) return;
         begin();
         verify_owners();
-        if (expected.size() != 64 || !writes.empty() || overlaps(address,64,commands.address,command_bytes()))
+        if (expected.size() != 64 || !writes.empty() || command_alias(address,64))
             throw std::runtime_error("invalid_scoped_draw_input");
         if (auto error = vertex_matrix_error(engine,mappings,reservations,address))
             throw std::runtime_error(error);
@@ -622,7 +653,7 @@ public:
     void read_ordered_image(uint64_t address, std::span<uint8_t> data) {
         const auto n = data.size();
         if (closed || !address || !n || address > UINT64_MAX - n ||
-            !engine.gpu_readable(address, n) || overlaps(address, n, commands.address, command_bytes()))
+            !engine.gpu_readable(address, n) || command_alias(address,n))
             throw std::runtime_error("invalid_scoped_image_input");
         if (auto bytes = ordered_source(address,n); !bytes.empty()) {
             std::memcpy(data.data(),bytes.data(),n);
@@ -638,7 +669,7 @@ public:
     void read_wave_range(uint64_t address, std::span<uint8_t> data, bool output) {
         if (output) {
             check_target(address, data.size());
-            if (closed || overlaps(address, data.size(), commands.address, command_bytes()))
+            if (closed || command_alias(address,data.size()))
                 throw std::runtime_error("invalid_scoped_wave_output");
             check_input_alias(address,data.size());
             for (const auto& w : writes)
@@ -647,6 +678,16 @@ public:
         } else protect_draw_input(address, data.size());
         if (!read_target(address, data))
             throw std::runtime_error("unreadable_scoped_wave_range");
+    }
+
+    // A scattered store may leave gaps. Keep the original full buffer
+    // used to initialize Metal as the stale check and rollback snapshot.
+    void stage_record_buffer(uint64_t address, std::span<const uint8_t> before,
+                             std::span<const uint8_t> result) {
+        begin();
+        if (result.empty() || result.size()!=before.size() || result.size()%16 || address%4)
+            throw std::runtime_error("invalid_record_buffer");
+        append(address,result,false,true,nullptr,before);
     }
 
     // Linear images can be smaller than a tile. Keep their own exact
@@ -696,7 +737,7 @@ public:
             const auto size = capture->second.bytes;
             // Prove isolation before rendering. The eventual dense stage
             // repeats these checks against any intervening operations.
-            if (overlaps(display, size, commands.address, command_bytes()))
+            if (command_alias(display,size))
                 throw std::runtime_error("scoped_write_command_alias");
             check_input_alias(display,size);
             for (const auto& w : prior)
@@ -752,10 +793,24 @@ private:
     // Called only after encode_dense_image verifies a complete dispatch.
     // Unlike tiled copies, this packed byte stream can be divided at VM
     // page boundaries. No intersection authorizes any other operation.
-    void stage_compute_image(uint64_t address, std::span<const uint8_t> data) {
+    void stage_compute_image(uint64_t address, std::span<const uint8_t> data, uint32_t rg16_width = 0,
+                             std::span<const uint8_t> observed = {}) {
         begin();
         verify_owners();
         const auto n = data.size();
+        // Only a complete RG16 clear can supersede a rendered RG16 plane.
+        // The first allocation still owns the snapshot and rollback slots.
+        if (rg16_width && observed.empty()) {
+            for (auto& image : compute_images) {
+                if (!image.rendered || image.rg16_width != rg16_width ||
+                    image.range.address != address || image.range.bytes != n) continue;
+                check_compute_image(image);
+                std::memcpy(pending.data()+writes[image.first].offset,data.data(),n);
+                image.rendered = false;
+                closed = false;
+                return;
+            }
+        }
         if (!address || !n || n > (4u<<20) || n > (8u<<20) - dense_bytes ||
             address % 65536 || n % 65536 || address > UINT64_MAX-n)
             throw std::runtime_error("invalid_scoped_dense_image");
@@ -788,13 +843,47 @@ private:
         const auto first = writes.size();
         dense_bytes += n;
         for (auto [at,len] : parts) {
-            append(at,data.subspan(at-address,len),false,true);
+            const auto raw = observed.empty() ? observed : observed.subspan(at-address,len);
+            append(at,data.subspan(at-address,len),false,true,nullptr,raw);
             begin();
         }
-        compute_images.push_back({{address,n},first,writes.size()});
+        compute_images.push_back({{address,n},first,writes.size(),false,{},rg16_width});
         closed = false;
     }
 public:
+    // Load, render and replace one complete linear RG16 plane. No other
+    // attachment, clear format or partial alias can lend its pending bytes.
+    void stage_rg16_draw(gpu::BufferRange color, uint32_t width, uint32_t height, auto&& draw) try {
+        const auto [address,n] = color;
+        if (closed || !width || !height || width>16384 || height>16384 ||
+            width%128 || height%128 || address%65536 || n!=size_t(width)*height*4 || n>(4u<<20))
+            throw std::runtime_error("invalid_rg16_attachment");
+        verify_owners();
+        std::vector<uint8_t> initial(n);
+        size_t index = 0;
+        while (index<compute_images.size() && compute_images[index].range.address!=address) ++index;
+        if (index==compute_images.size()) {
+            read_wave_range(address,initial,true);
+            stage_compute_image(address,initial,width,initial);
+        } else {
+            const auto& plane = compute_images[index];
+            if (plane.rg16_width!=width || plane.range.bytes!=n)
+                throw std::runtime_error("mismatched_rg16_attachment");
+            read_ordered_image(address,initial);
+        }
+        const auto result = draw(std::span<const uint8_t>(initial));
+        begin();
+        verify_owners();
+        auto& plane = compute_images.at(index);
+        check_compute_image(plane);
+        auto pixels = std::span(pending).subspan(writes[plane.first].offset,n);
+        if (result.size()!=n || !std::ranges::equal(pixels,initial))
+            throw std::runtime_error("invalid_rg16_version");
+        std::memcpy(pixels.data(),result.data(),n);
+        plane.rendered = true;
+        closed = false;
+    } catch (...) { discard(); throw; }
+
     // Only the queue owner wrapping one verified dense compute dispatch
     // obtains a producer. Ordinary feedback, copy and attachment stores
     // do not grant permission to replace their output.
@@ -886,7 +975,7 @@ private:
             throw std::runtime_error("invalid_scoped_image_producer");
         auto& image = compute_images[producer.index];
         const auto n = image.range.bytes;
-        if (image.replaced || image.tiled != tiled || image.range.address != address ||
+        if (image.replaced || image.rg16_width || image.tiled != tiled || image.range.address != address ||
             n != result.size() || consumed.size() != n)
             throw std::runtime_error("invalid_scoped_image_producer");
         verify_owners();
@@ -1001,8 +1090,12 @@ public:
                 throw std::runtime_error("stale_scoped_commands");
         };
         for (const auto& parent : parents) verify(parent);
-        verify(commands);
+        if (!chain) verify(commands); // verify_indexed checks every physical segment.
         if (indexed) verify_indexed(live);
+        if (arrays) {
+            verify_owners();
+            arrays->verify([&](auto a,auto data){return read_target(a,data);});
+        }
         // No guest store until every snapshot, including the original
         // compressed inputs, has compared equal.
         auto matches = [&](uint64_t address, std::span<const uint8_t> before, bool stream) {

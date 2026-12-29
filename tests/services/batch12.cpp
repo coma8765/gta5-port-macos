@@ -433,6 +433,34 @@ void large_fill() {
     check(fill(UINT64_MAX, 1, 0) == UINT64_MAX);
     check(fill(dst - 1, 0x1a5, n + 2) == dst - 1);
     verify(dst - 1, n + 2, 0xa5);
+
+    loader::Mapping image{};
+    image.bias = base - 0x4000;
+    image.module.segments.push_back({0, 0x4000, dst - base, dst - base + n, 6});
+    auto& segment = image.module.segments.front();
+    auto zero = [&](uint64_t address, uint64_t count, uint64_t byte = 0) {
+        return scoped_memory(memset_nid, heap, memory, {.rdi = address, .rsi = byte, .rdx = count},
+                             false, &image);
+    };
+    rejects("memset_limit", [&] { zero(dst - 1, n); });
+    rejects("memset_limit", [&] { zero(dst + 1, n); });
+    rejects("memset_limit", [&] { zero(dst, n, 1); });
+    rejects("invalid_scoped_memory_range", [&] { zero(UINT64_MAX - n + 2, n); });
+    for (auto flags : {4, 5, 7}) {
+        segment.flags = flags;
+        rejects("memset_limit", [&] { zero(dst, n); });
+    }
+    segment.flags = 6;
+    segment.memsz = 9 * mb;
+    rejects("memset_limit", [&] { zero(dst, 8 * mb + 1); });
+    verify(dst - 1, n + 2, 0xa5);
+    segment.memsz = dst - base + n;
+    check(zero(dst, n) == dst);
+    verify(dst, n, 0);
+    verify(dst - 1, 1, 0xa5);
+    verify(dst + n, 1, 0xa5);
+
+    check(fill(dst, 0xa5, n) == dst);
     check(fill(dst, 0, n) == dst);
     verify(dst, n, 0);
     verify(dst - 1, 1, 0xa5);
@@ -442,10 +470,15 @@ void large_fill() {
     constexpr auto end = base + 3 * mb;
     rejects("memset_write_denied", [&] { fill(end - n + 1, 1, n); });
     verify(end - n + 1, 1, 0);
+    segment.memsz = 3 * mb + 1;
+    check(fill(end - n + 1, 0x5a, n - 1) == end - n + 1);
+    rejects("memset_write_denied", [&] { zero(end - n + 1, n); });
+    verify(end - n + 1, n - 1, 0x5a);
     engine->map(end, 4096, 4);
+    rejects("memset_write_denied", [&] { zero(end - n + 1, n); });
+    verify(end - n + 1, n - 1, 0x5a);
     rejects("memset_write_denied", [&] { fill(end - n + 1, 1, n); });
-    verify(end - n + 1, 1, 0);
-    verify(dst + n, 1, 0xa5);
+    verify(end - n + 1, n - 1, 0x5a);
     check(memory.fill(UINT64_MAX - 15, 1, 32) == cpu::CopyResult::overflow);
     auto allocation = heap.malloc(n - 1);
     rejects("invalid_scoped_memory_range", [&] { fill(allocation, 0, n); });

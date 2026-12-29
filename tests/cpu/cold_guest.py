@@ -40,6 +40,10 @@ def run(exe, *args, enabled=True):
             require(warm['invocations']-first['invocations'] == 31 and
                     warm['direct_hits']-first['direct_hits'] == 31*8191,
                     'self loop did not stay in generated code')
+            faults = links[2]
+            require(faults['direct_negative_hits']-warm['direct_negative_hits'] == 2 and
+                    faults['direct_service_hits'] > warm['direct_service_hits'],
+                    'checked or service boundary was not linked precisely')
         for row, frame in zip(rows, fex):
             require(row['frame'] == frame[0] and row['checked'] == frame[3] and not row['full'],
                     'unattributed checked call or exhausted slab')

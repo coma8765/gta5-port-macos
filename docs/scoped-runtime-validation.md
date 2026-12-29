@@ -55,6 +55,24 @@ error is context, not proof of causation. Busy locks and timeouts can be normal.
   order across guest threads. `no_direct_return` covers parked calls, guest
   callbacks and thread exits. These have no made-up result. A retry is a
   separate attempt. Internal scheduler events are excluded from the ring.
+* When a worker is selected, `worker_history` holds its last 32 dispatches
+  including the current exit. `worker_evicted` counts older dispatches dropped
+  for that worker. Each row samples global `service_count` and the worker's
+  completed services (`worker_services`) before dispatch. Subtract the change
+  in worker completions from the change in global completions to count other
+  threads' completed services between rows. Reusing a thread slot starts a new
+  history. A restored pass has no observations from before the checkpoint.
+* `sleep_park` records a suspended microsecond request. `sleep_resume` marks
+  dispatch of the saved import when it returns, not the exact timer expiry.
+  `sleep_immediate` records a zero request. Compare `ticks` from successive
+  `read_tsc` or successive `process_counter` returns with `sleep_us` using
+  the corresponding counter frequency. Missing samples and unavailable
+  return PCs are null. Zero is a valid sample or fault address.
+* In the generated timeout example, two TSC samples bracket a sleep. The
+  guest checks for one millisecond of elapsed ticks before reading address
+  zero. The fault PC identifies that read in the known fixture. In general,
+  exit PCs and saved return addresses do not reveal intermediate branches,
+  shared values, countdowns or the cause of a fault.
 * Calls include the NID, requested module (up to 64 bytes), optional known
   service name, thread, guest PC, trap PC, validated stack return address when
   readable, and the six raw integer argument registers in SysV order
@@ -88,7 +106,7 @@ CLI usage errors happen before scoped execution and retain their usual output.
 ## Measure local overhead
 
 With validation disabled there is no history allocation. When enabled the
-runtime allocates a fixed ring once, copies metadata on import dispatch and
+runtime allocates a global ring and a fixed ring per live worker and
 formats JSON only on failure. Timing-sensitive guests may still schedule
 differently. To measure the local cost with generated guests, run
 
