@@ -6,8 +6,10 @@ import os
 import time
 from bisect import bisect_right
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
+from sys import intern
 
 from capstone import CS_GRP_BRANCH_RELATIVE
 from capstone.x86_const import X86_OP_IMM
@@ -125,37 +127,63 @@ def candidates(rows, count, *, image=None):
     return base, result
 
 
+@dataclass(frozen=True, slots=True)
+class Instruction:
+    """Keep only immutable decode inputs and common control-flow fields."""
+    address: int
+    bytes: bytes
+    mnemonic: str
+
+    @property
+    def size(self):
+        return len(self.bytes)
+
+    # Emission revisits operands several times within a 64-instruction
+    # block. Key on the full snapshot so separate images can reuse PCs.
+    @lru_cache(maxsize=64)
+    def detail(self):
+        insn = next(decoder.disasm(self.bytes, self.address, 1), None)
+        if not insn or insn.size != self.size or insn.mnemonic != self.mnemonic:
+            raise ValueError('inconsistent instruction decode')
+        return insn
+
+    def __getattr__(self, name):
+        return getattr(self.detail(), name)
+
+
 def inventory(rows, count, *, allow_empty=False, image=None):
     base, shapes = candidates(rows, count, image=image)
     code, starts, observed = {}, set(), set()
     # Decode each publication separately so a short tail cannot borrow
     # bytes from a gap. Checked instructions reserve their boundaries too.
-    decoded = {}
+    sizes, targets = {}, set()
     for shape in shapes:
-        pc = base + shape.offset
-        observed.add(pc)
+        entry = base + shape.offset
+        observed.add(entry)
         if shape.weight is None:
-            starts.add(pc)
-        for i in decoder.disasm(shape.data, pc):
-            decoded.setdefault(i.address, i)
-    boundaries = observed | decoded.keys()
-    for pc, i in decoded.items():
-        if CS_GRP_BRANCH_RELATIVE in i.groups:
-            args = i.operands
-            if len(args) == 1 and args[0].type == X86_OP_IMM:
-                boundaries.add(args[0].imm)
-    if any(pc+j in boundaries for pc, i in decoded.items() for j in range(1, i.size)):
+            starts.add(entry)
+        for i in decoder.disasm(shape.data, entry):
+            pc = i.address
+            if pc in sizes:
+                continue
+            sizes[pc] = i.size
+            if CS_GRP_BRANCH_RELATIVE in i.groups:
+                args = i.operands
+                if len(args) == 1 and args[0].type == X86_OP_IMM:
+                    targets.add(args[0].imm)
+            try:
+                body, edges, cc = lower(i)
+            except Unsupported:
+                starts.add(pc+i.size)
+                continue
+            code[pc] = (Instruction(pc, bytes(i.bytes), intern(i.mnemonic)), body, edges, cc)
+            if edges != [pc+i.size] or i.mnemonic == 'jmp':
+                starts.update(edges)
+                starts.add(pc+i.size)
+    targets.update(observed)
+    if any(pc+j in sizes or pc+j in targets for pc, size in sizes.items() for j in range(1, size)):
         raise ValueError('overlapping instructions')
-    for pc, i in decoded.items():
-        try:
-            body, edges, cc = lower(i)
-        except Unsupported:
-            starts.add(pc+i.size)
-            continue
-        code[pc] = (i, body, edges, cc)
-        if edges != [pc+i.size] or i.mnemonic == 'jmp':
-            starts.update(edges)
-            starts.add(pc+i.size)
+    del sizes, targets, shapes
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
