@@ -42,7 +42,7 @@ struct Result { uint64_t value, rhs; };
 // Only vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, dec, logic, imul, shift_left, shift_right };
+enum class Flags { none, add, sub, dec, logic, imul, shift_left, shift_right, sbb };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
@@ -701,8 +701,8 @@ struct Builder {
         }
         if (op==0x63 && wide) return widen(b,s,rex,i);
         auto arithmetic=[&](unsigned kind,unsigned dst,unsigned src,unsigned n,bool test=false) -> unsigned {
-            // ADD, OR, AND, SUB, XOR, CMP. ADC/SBB consume earlier flags.
-            constexpr uint32_t alu[]{0x0b09010a,0x2a09010a,0,0,0x0a09010a,0x4b09010a,0x4a09010a,0x4b09010a};
+            // ADDS and SUBS leave native carry for a subsequent SBB.
+            constexpr uint32_t alu[]{0x2b09010a,0x2a09010a,0,0,0x0a09010a,0x6b09010a,0x4a09010a,0x6b09010a};
             if (!alu[kind] || s.size()-i<n) return 0;
             load(dst,8,wide);
             if (n) signed_rhs(immediate(n),n*8);
@@ -788,11 +788,38 @@ struct Builder {
             // NEG is 0 minus the original operand. Keep that operand in
             // X9 so both the final flag reconstruction and C9 see it.
             load(rm,9,wide);
-            word(wide?0xcb0903ea:0x4b0903ea); // SUB X10/W10,XZR/WZR,X9/W9
+            word(wide?0xeb0903ea:0x6b0903ea); // SUBS X10/W10,XZR/WZR,X9/W9
             store(rm,10);
             if (!resident) word(0xa900244a);
             b.flags=Flags::sub;
             b.bits=bits;
+            return i;
+        }
+        if (op==0x83 && (reg&7)==3 && !wide && i<s.size()) {
+            // SBCS needs C = !CF. SUBS and SBCS already leave that sense.
+            if (b.flags==Flags::none || b.flags==Flags::dec) {
+                // Reuse the entry predicate for CF, including loop refresh.
+                if (resident || (b.predicate!=16 && b.predicate!=2)) return 0;
+                b.predicate=2;
+                word(0x6b0103ff); // CMP WZR,W1 (entry CF)
+            } else if (b.flags==Flags::add) {
+                word(0x1a9f37eb); // CSET W11,CS
+                word(0x6b0b03ff); // CMP WZR,W11
+            } else if (b.flags==Flags::logic) {
+                word(0x6b1f03ff); // CMP WZR,WZR (no borrow)
+            } else if (b.flags!=Flags::sub && b.flags!=Flags::sbb) {
+                // Shifts and IMUL reconstruct CF at the owner boundary.
+                return 0;
+            }
+            load(rm,8,false);
+            const auto y=uint32_t(integer::sext(immediate(1),8));
+            word(y>>31 ? 0x12800009 | (~y<<5) : 0x52800009 | (y<<5)); // MOVN/MOVZ W9
+            word(0x7a09010a); // SBCS W10,W8,W9
+            store(rm,10);
+            word(0xaa088129); // ORR X9,X9,X8,LSL #32 (original operands)
+            if (!resident) word(0xa900244a);
+            b.flags=Flags::sbb;
+            b.bits=32;
             return i;
         }
         if (op==0x83 || op==0x81) return arithmetic(reg&7,rm,0,op==0x83?1:4);
@@ -864,7 +891,8 @@ struct Builder {
         while (tail.count<max_insns) {
             const unsigned at=used;
             const auto n=instruction(tail,fetch.at(mem,tail.end));
-            if (!n) { used=at; break; }
+            // A load owns X1. End its suffix before any entry predicate.
+            if (!n || tail.predicate!=16) { used=at; break; }
             // A register suffix already ends at its direct branch. Keep
             // the same exit and never decode through to either successor.
             // Bare branches already elide their calls. Leave backward
@@ -1530,6 +1558,12 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 bank.flags|=carry | (((result.rhs^result.value)>>sign)<<11);
             } else if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
                 bank.flags|=0x801;
+        } else if (b->flags==Flags::sbb) {
+            const uint32_t x=result.rhs>>32, y=result.rhs, v=result.value;
+            integer::logic(bank.flags,v,32);
+            // Equal operands give zero or -1 depending on the incoming borrow.
+            bank.flags |= (x<y || (x==y && v)) | ((x^y^v)&16) |
+                          (((x^y)&(x^v))>>31<<11);
         } else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;

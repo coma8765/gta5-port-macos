@@ -131,7 +131,7 @@ def lower(i, operand=None):
     if op == 'sbb':
         require(len(args) == 2 and a.type == X86_OP_REG and not i.prefix[2])
         b = args[1]
-        require((bits == 32 and b.type == X86_OP_IMM and i.imm_size == 4) or
+        require((bits == 32 and b.type == X86_OP_IMM and i.imm_size in (1, 4)) or
                 (bits == 64 and b.type == X86_OP_REG and b.size == 8))
         emit(f'const uint64_t x = {read(a)}, y = uint{bits}_t({read(b)});')
         emit('const unsigned borrow = m.flags & 1;')

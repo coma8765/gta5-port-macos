@@ -3,6 +3,7 @@
 #include "cpu/fex_memory.hpp"
 #include "cpu/native_threads.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -140,6 +141,80 @@ void stack_guards() {
     bank.pc=first+8;
     check(c.run(f.memory,bank,0,0,cancel) && bank.pc==first+8 && bank.left==1 &&
           regs[4]==sp,"RET advanced on missing stack");
+}
+
+void sbb() {
+    Fixture f(0);
+    cold::Compiler c;
+    uint8_t cancel{};
+    auto install=[&](std::initializer_list<uint8_t> bytes) {
+        std::copy(bytes.begin(),bytes.end(),f.text);
+        f.memory.bump_text_epoch();
+    };
+    for (int imm : {-128,-1,0,1,127}) {
+        install({0x41,0x83,0xd8,uint8_t(imm),0xcc}); // SBB R8D,imm8
+        for (uint32_t x : {0u,1u,15u,16u,0x7fffffffu,0x80000000u,0xffffff80u,0xffffffffu})
+            for (unsigned cf : {0u,1u}) {
+                uint64_t regs[16]{};
+                regs[8]=0xffffffff00000000ull|x;
+                arm_native::Bank b{regs,nullptr,nullptr,code,2,0,0xad6u|cf,0,false};
+                const auto before=c.links().invocations;
+                check(!c.run(f.memory,b,0,0,cancel) && c.links().invocations==before+1 &&
+                      b.pc==code+4 && b.left==1,"SBB native retirement");
+                const int64_t diff=int64_t(x)-uint32_t(imm)-cf;
+                const int64_t signed_diff=int64_t(int32_t(x))-imm-cf;
+                const auto v=uint32_t(diff);
+                const unsigned flags=0x202 | (diff<0) | ((std::popcount(uint8_t(v))%2==0)<<2) |
+                    (((x&15)<(uint32_t(imm)&15)+cf)<<4) | ((!v)<<6) | ((v>>31)<<7) |
+                    ((signed_diff<INT32_MIN || signed_diff>INT32_MAX)<<11);
+                check(regs[8]==v && b.flags==flags,"SBB result or flags");
+            }
+    }
+    // Verify in-leaf carry forwarding and owner boundaries independently.
+    auto pair=[&](std::initializer_list<uint8_t> bytes, uint32_t x, unsigned cf, unsigned borrow, unsigned calls=1) {
+        install(bytes);
+        uint64_t regs[16]{x,1};
+        arm_native::Bank b{regs,nullptr,nullptr,code,3,0,2u|cf,0,false};
+        const auto before=c.links().invocations;
+        check(!c.run(f.memory,b,0,0,cancel) && c.links().invocations==before+calls &&
+              b.pc==code+bytes.size()-1 && b.left==1 && regs[1]==1-borrow &&
+              b.flags==(borrow?0x46u:2u),"SBB block carry");
+    };
+    pair({0x83,0xc0,1,0x83,0xd9,0,0xcc},UINT32_MAX,0,1);
+    pair({0x83,0xf8,1,0x83,0xd9,0,0xcc},0,0,1);
+    pair({0x83,0xe8,1,0x83,0xd9,0,0xcc},1,1,0);
+    pair({0x31,0xc0,0x83,0xd9,0,0xcc},0,1,0);
+    pair({0xff,0xc8,0x83,0xd9,0,0xcc},1,1,1);
+    pair({0x83,0xd8,1,0x83,0xd9,0,0xcc},0,0,1);
+
+    pair({0xf7,0xd8,0x83,0xd9,0,0xcc},1,0,1); // NEG EAX
+    pair({0xd1,0xe8,0x83,0xd9,0,0xcc},1,0,1,2); // SHR EAX,1
+    pair({0x48,0x6b,0xc0,0,0x83,0xd9,0,0xcc},1,1,0,2); // IMUL RAX,RAX,0
+    pair({0x0f,0x94,0xc0,0x83,0xd9,0,0xcc},0,1,1,2); // SETZ AL, CF differs from ZF
+    pair({0x8b,0x00,0x83,0xd9,0,0xcc},stack,1,1,2); // X1 holds a load address
+
+    uint64_t regs[16]{};
+    arm_native::Bank b{regs,nullptr,nullptr,code,1,0,2,0,false};
+    install({0x83,0xd8,1,0x83,0xd8,0,0xcc});
+    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+3 &&
+          regs[0]==UINT32_MAX && b.flags==0x97,"SBB budget cut");
+    // First iteration borrows, second must consume that borrow.
+    install({0x83,0xd8,1,0xeb,0xfb});
+    regs[0]=0;
+    b.pc=code;
+    b.left=4;
+    b.flags=2;
+    check(!c.run(f.memory,b,0,0,cancel) && b.pc==code && !b.left &&
+          regs[0]==0xfffffffdu && b.flags==0x82,"SBB loop carry");
+    install({0x83,0x18,1,0x48,0x83,0xd8,1,0x66,0x83,0xd8,1,0x81,0xd8,1,0,0,0});
+    f.text[4094]=0x83;
+    f.text[4095]=0xd8;
+    for (unsigned offset : {0,3,7,11,4094}) {
+        b.pc=code+offset;
+        b.left=1;
+        check(c.run(f.memory,b,0,0,cancel) && b.pc==code+offset && b.left==1 &&
+              regs[0]==0xfffffffdu && b.flags==0x82,"SBB refusal");
+    }
 }
 
 void fixed_boundaries() {
@@ -292,6 +367,7 @@ int main(int argc,char** argv) try {
     stack_guards();
     fixed_boundaries();
     empty_branches();
+    sbb();
 } catch (const std::exception& e) {
     std::fprintf(stderr,"cold_links %s\n",e.what());
     return 1;
