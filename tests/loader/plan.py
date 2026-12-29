@@ -226,6 +226,28 @@ def make_native(root, llvm):
         variant = multi.copy()
         struct.pack_into("<" + fmt, variant, pos, value)
         (root / name).write_bytes(variant)
+    # Reuse the two library strings and module string with local export
+    # IDs independent of the caller. There is deliberately no DT_SONAME.
+    provider = multi.copy()
+    struct.pack_into("<H", provider, 16, 0xfe18)
+    struct.pack_into("<Q", provider, needed[0], 0x60000003)
+    for slot, tag, key in ((1, 0x61000043, 0), (2, 0x61000047, 63), (5, 0x61000047, 3)):
+        struct.pack_into("<Q", provider, needed[slot], tag)
+        struct.pack_into("<H", provider, needed[slot] + 14, key)
+    (root / "provider").write_bytes(provider)
+    for name, slot, offset, fmt, value in (
+            ("duplicate", 3, 0, "Q", 0x61000043),
+            ("legacy", 3, 0, "Q", 0x61000013),
+            ("missing", 1, 0, "Q", 0x60000004),
+            ("id", 1, 14, "H", 1),
+            ("wide", 2, 14, "H", 64),
+            ("collision", 2, 14, "H", 3),
+            ("alias", 2, 8, "I", struct.unpack_from("<I", provider, needed[5] + 8)[0]),
+            ("offset", 5, 8, "I", 0xffffffff)):
+        variant = provider.copy()
+        struct.pack_into("<" + fmt, variant, needed[slot] + offset, value)
+        (root / ("provider-" + name)).write_bytes(variant)
+    (root / "provider-unsafe").write_bytes(provider.replace(b"AudioModule", b"Audio/odule"))
     # The lazy call is the second PLT slot.
     pos = multi.index(struct.pack("<Q", 0x3598) + b"\x07\0\0\0")
     struct.pack_into("<q", multi, pos + 16, 1)

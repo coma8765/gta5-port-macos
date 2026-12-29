@@ -636,6 +636,24 @@ static void check_scoped_native(const fs::path& root) {
     check(missing.stateless_dependencies.empty() &&
           missing.blockers.at(0) == "eboot.bin:unsupported_library_type:sce_module/audio.prx");
     for (const auto& b : missing.bindings) check(!b.selected && b.deferred == (b.type == 7));
+    auto provider = [&](const char* name) {
+        auto graph = files;
+        graph.at("sce_module/audio.prx") = load(root / name);
+        auto plan = build(graph, empty);
+        check(plan.modules.size() == 1 && plan.blockers == missing.blockers);
+        const auto& candidate = plan.modules.front().module.candidates.at(0);
+        check(candidate.soname.empty() && candidate.reason == "unsupported_library_type");
+        return candidate.native_exports;
+    };
+    auto tags = provider("provider");
+    check(tags && tags->module.name == "AudioModule" && tags->module.version == 0x102);
+    check(tags->libraries.size() == 2 && tags->libraries.at(3).name == "AudioLibrary" &&
+          tags->libraries.at(3).version == 7 && tags->libraries.at(63).name == "TimeLibrary" &&
+          tags->libraries.at(63).version == 9);
+    for (auto name : {"provider-duplicate", "provider-legacy", "provider-missing", "provider-id",
+                      "provider-wide", "provider-collision", "provider-alias", "provider-offset",
+                      "provider-unsafe"})
+        check(!provider(name));
     files["sce_module/audio.prx"][8] ^= 1;
     check(build(files, full).blockers.at(0) == "abi_mismatch");
     files["sce_module/audio.prx"][8] ^= 1;
