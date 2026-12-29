@@ -1,4 +1,5 @@
 #include "services/scoped_apr.hpp"
+#include "scoped_validation.hpp"
 #include "services/batch4.hpp"
 
 #include <algorithm>
@@ -246,11 +247,38 @@ void large_reads() {
         return session.dispatch(with_id,memory,{.rdi=object,.rdx=ticket});
     };
     auto status=[&] {return expanded.dispatch(wait,memory,{.rdi=memory.get(ticket)});};
+    auto refused = [&](ScopedApr& session, std::string_view expected) {
+        const auto before = memory.data;
+        try { issue(session); }
+        catch (const AprReadBudgetError& error) {
+            check(std::string_view(error.what()) == "apr_read_budget");
+            check(memory.data == before && !source.consumed && !memory.writes);
+            runtime::live_profile::ScopedValidation validation;
+            validation.apr_read_budget = error;
+            std::ostringstream report;
+            validation.report(report, error.what(), 1, 0);
+            check(report.str().find(expected) != std::string::npos);
+            std::ostringstream replaced;
+            validation.report(replaced, "source_changed", 1, 0);
+            check(replaced.str().find("apr_read_budget") == std::string::npos);
+            return;
+        }
+        throw std::logic_error("APR unexpectedly accepted");
+    };
     install(request);
-    rejects([&] {issue(ordinary);},"apr_read_budget");
+    refused(ordinary, R"("apr_read_budget":{"ordinal":1,"requested_bytes":67108897,"remaining_bytes":67108864,"limit_bytes":67108864})");
     install(128*mib,128*mib+1);
-    rejects([&] {issue(expanded);},"apr_read_budget");
-    check(!source.consumed && !memory.writes && memory.get(ticket)==0xabababab);
+    refused(expanded, R"("apr_read_budget":{"ordinal":2,"requested_bytes":134217729,"remaining_bytes":134217728,"limit_bytes":268435456})");
+    // A preceding write neither counts as a read nor commits on refusal.
+    // The largest encoded read expands to 4 GiB, even in a short packet.
+    const std::array<uint32_t,13> mixed{
+        2,32,512,0,42,0,0,0,
+        0x428,UINT32_MAX,0,uint32_t(destination),uint32_t(destination>>32)};
+    memory.put(object,uint64_t(sizeof(mixed))<<32);
+    memory.put(object+8,uint64_t(sizeof(mixed))<<32);
+    std::memcpy(memory.data.data()+commands,mixed.data(),sizeof(mixed));
+    refused(ordinary, R"("apr_read_budget":{"ordinal":1,"requested_bytes":4294967296,"remaining_bytes":67108864,"limit_bytes":67108864})");
+    check(memory.get(ticket)==0xabababab);
     // Invalid file IDs exercise exact aggregate caps without a large allocation.
     install(64*mib,0,1);
     check(!issue(ordinary) && memory.get(ticket)==1);

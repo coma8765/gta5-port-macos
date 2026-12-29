@@ -1,5 +1,6 @@
 #pragma once
 
+#include "services/apr_read_budget.hpp"
 #include "services/archive_probe.hpp"
 
 #include "content/internal.hpp"
@@ -172,7 +173,12 @@ class ScopedApr {
             constexpr uint64_t limit = 0xf00000000000ull;
             if (destination > limit || size > limit - destination)
                 throw std::runtime_error("invalid_apr_read_range");
-            if (size > budget) throw std::runtime_error("apr_read_budget");
+            if (size > budget) {
+                const auto prior = std::count_if(ops.begin(), ops.end(), [](const Operation& op) {
+                    return std::holds_alternative<Read>(op);
+                });
+                throw AprReadBudgetError(prior + 1, size, budget, read_budget);
+            }
             budget -= size;
             const uint64_t offset = (uint64_t(high) << 32) | (packed & 0xfffc0000u) | (first >> 12);
             ops.emplace_back(Read{file, destination, size, offset});

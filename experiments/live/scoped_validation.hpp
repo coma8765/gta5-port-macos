@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_validation_class.hpp"
+#include "services/apr_read_budget.hpp"
 #include "gpu/commands.hpp"
 #include "runtime/worker_evidence.hpp"
 #include "ps5/cpu.hpp"
@@ -191,6 +192,8 @@ class ScopedValidation {
     }
 public:
     WorkerEvidence lifecycle;
+    std::optional<services::AprReadBudgetError> apr_read_budget;
+
     // A park, guest callback or thread exit may leave without a direct
     // return. Keep the attempt, without inventing an RAX value.
     void boundary() {
@@ -323,6 +326,13 @@ public:
         if (thread) out << R"(,"thread":)" << *thread << R"(,"guest_pc":)" << rip << R"(,"trap_pc":)" << trap;
         if (fault) out << R"(,"fault_address":)" << *fault;
         if (selected) write_worker(out);
+        if (apr_read_budget && reason == apr_read_budget->what()) {
+            const auto& read = *apr_read_budget;
+            out << R"(,"apr_read_budget":{"ordinal":)" << read.ordinal
+                << R"(,"requested_bytes":)" << read.requested
+                << R"(,"remaining_bytes":)" << read.remaining
+                << R"(,"limit_bytes":)" << read.limit << '}';
+        }
         if (gpu_error) {
             out << R"(,"gpu":{"offset":)" << gpu_error->offset << R"(,"address":)" << gpu_error->address
                 << R"(,"bytes":)" << gpu_error->bytes;
