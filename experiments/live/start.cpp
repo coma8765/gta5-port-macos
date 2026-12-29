@@ -1,5 +1,9 @@
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "cpu/cold_trace.hpp"
+#endif
 #include "provider_catalog.hpp"
 #include "runtime/module_read.hpp"
+#include "runtime/selected_executable.hpp"
 #include "runtime/direct_service_calls.hpp"
 #include "live.hpp"
 #include "live_reuse.hpp"
@@ -19,11 +23,10 @@
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
-#include "cpu/native_session.hpp"
+#include "fex_defaults.hpp"
 #include "ps5/content.hpp"
 #include "ps5/cpu.hpp"
 
-#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -45,25 +48,13 @@ void require(bool condition, const char* reason) {
 struct Preparation {
     Limits limits;
     Clock::time_point deadline;
+    std::string_view selected;
 
     void check() const {
         require(!limits.cancel.stop_requested(), "cancelled");
         require(Clock::now() < deadline, "deadline");
     }
 };
-
-std::string hash(const auto& bytes) {
-    std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
-    require(bytes.size() <= UINT32_MAX, "image_limit");
-    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
-    constexpr char digits[] = "0123456789abcdef";
-    std::string result;
-    for (auto b : digest) {
-        result += digits[b >> 4];
-        result += digits[b & 15];
-    }
-    return result;
-}
 
 // Use only a file-backed constant from the pinned image. Its defining
 // library is evidence, never an executable mapping or a source of code.
@@ -169,7 +160,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     uint64_t remaining_bytes = module_read_budget;
     auto main_file = read_planned_module(tree, result.module, remaining_bytes);
     require(main_file.has_value(), "missing_entry");
+#ifdef PS5_ARM_OUTER_CLOCK
+    if (auto now = cpu::cold::trace_now()) cpu::cold::trace_interval("image", now, now);
+#endif
     const auto& file = *main_file;
+    verify_selected_executable(file, prep.selected);
     auto reader = [&](std::string_view name) -> std::optional<content::Bytes> {
         prep.check();
         if (name == result.module) return file;
@@ -1116,8 +1111,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                 std::array<uint8_t, 246> consumer{};
                                                 cpu.read(base + 0x5ea0, code);
                                                 cpu.read(base + 0x2ec2, consumer);
-                                                return hash(code) == "b1b44358a476adadc1fb5c160416c0b2adce4b84b2cdc1200e8763790b4f38b0" &&
-                                                       hash(consumer) == "31aaaad83572be0c9ec6d4702db5da672286531d506b73b2e902cedc98f576fb";
+                                                return source_sha256(code) == "b1b44358a476adadc1fb5c160416c0b2adce4b84b2cdc1200e8763790b4f38b0" &&
+                                                       source_sha256(consumer) == "31aaaad83572be0c9ec6d4702db5da672286531d506b73b2e902cedc98f576fb";
                                             }};
                                     };
                                     startup.main_call->decoder = std::array{
@@ -1167,12 +1162,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         std::array<uint8_t, 103> code{};
                                         if (pc >= text_end || code.size() > text_end - pc) return false;
                                         cpu.read(pc, code);
-                                        return hash(code) == "19b7c9bf6296e8aebcb0f52b13f0bc788fec811dff073849999a8d7ee5cdf93b";
+                                        return source_sha256(code) == "19b7c9bf6296e8aebcb0f52b13f0bc788fec811dff073849999a8d7ee5cdf93b";
                                     }
                                     std::array<uint8_t, 85> code{};
                                     if (pc >= text_end || code.size() > text_end - pc) return false;
                                     cpu.read(pc, code);
-                                    return hash(code) == "96a9c158c713105ab0b7f8b077f195da4f650a37d85a7eee44812f95127d9719";
+                                    return source_sha256(code) == "96a9c158c713105ab0b7f8b077f195da4f650a37d85a7eee44812f95127d9719";
                                 };
                                 activate(Through::launch, "JrwFIMzKNr0");
                                 activate(Through::launch, "rtV7-jWC6Yg");
@@ -1251,10 +1246,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         clockless_live_launch(clockless_mode, mode, prep.limits, cpu::arm_native_active(*engine));
     // A native-capable engine may still decline the loaded text. Keep the
     // original preparation limit and cancellation through image validation.
-    if (clockless) {
+    const bool static_worker = static_selection_enabled();
+    if (clockless || static_worker) {
         std::stop_callback cancel(prep.limits.cancel, [&] { engine->cancel(); });
-        clockless = cpu::prepare_arm_session(*engine, prep.deadline);
+        const bool prepared = cpu::prepare_arm_session(*engine, prep.deadline);
         prep.check();
+        if (static_worker) require_static_owner(*engine, prepared);
+        clockless = clockless && prepared;
     }
     run_prepared(*engine, startup, result, prep.limits, clockless ? Clock::time_point::max() : prep.deadline);
     if (through == Through::launch)
@@ -1599,18 +1597,18 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
 // Never use this precondition to select a session.
 static constexpr std::string_view staged_image_digest = "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3";
 
-LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits) {
+LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits, std::string_view selected) {
     auto start = Clock::now();
     const auto limit = mode == LiveMode::launch && limits.dynamic_agc && limits.continue_submission
         ? milliseconds(8000) : milliseconds(5000);
-    const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(), limit)};
+    const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(), limit), selected};
     LiveReport report;
     auto& result = report.result;
     try {
         prep.check();
         content::ImageFile file(source);
         std::string before;
-        auto image = file.read([&](const auto& bytes) { before = hash(bytes); });
+        auto image = file.read([&](const auto& bytes) { before = source_sha256(bytes); });
         try {
             prep.check();
             require(before == staged_image_digest,
@@ -1626,13 +1624,13 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
                 auto remaining = limits;
                 remaining.max_dispatches = budget;
                 remaining.upload_slices = current == LiveMode::launch && count == 1;
-                attempt(next, *tree, current, {remaining, prep.deadline});
+                attempt(next, *tree, current, {remaining, prep.deadline, prep.selected});
             });
         } catch (const std::exception& error) {
             result.reason = error.what();
         }
         // Once pinned, always recheck after teardown, even on interruption.
-        file.read([&](const auto& bytes) { report.unchanged = hash(bytes) == before; });
+        file.read([&](const auto& bytes) { report.unchanged = source_sha256(bytes) == before; });
         require(report.unchanged.value_or(false), "source_changed");
         if (preparation_only(mode) && result.reason == "prepared") prep.check();
     } catch (const std::exception& error) {

@@ -11,6 +11,11 @@ if(BUILD_TESTING AND PS5_CPU)
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_runtime_criteria.py")
         add_test(NAME cpu.arm_inventory COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_inventory.py")
+        add_test(NAME cpu.static_coverage COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_static_coverage.py")
+        add_test(NAME cpu.static_coverage_n0 COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_static_coverage_n0.py")
+        set_tests_properties(cpu.static_coverage_n0 PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     add_test(NAME cpu_serialized_report COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/cpu/test_serialized.py")
@@ -57,6 +62,9 @@ endfunction()
 include("${CMAKE_CURRENT_LIST_DIR}/train.cmake")
 
 if(BUILD_TESTING)
+    add_executable(cold_cache_test tests/cpu/cold_cache.cpp src/cpu/cold_cache.cpp)
+    target_include_directories(cold_cache_test PRIVATE src)
+    add_test(NAME cpu.cold_cache COMMAND cold_cache_test)
     add_executable(cpu_checkpoint_test tests/cpu/checkpoint.cpp)
     target_link_libraries(cpu_checkpoint_test PRIVATE ps5_cpu)
     target_include_directories(cpu_checkpoint_test PRIVATE src)
@@ -174,6 +182,17 @@ if(PS5_ARM_SERVICE_PROBE AND NOT PS5_FEXCORE)
 endif()
 option(PS5_ARM_WINDOW_REPLAY "Measure sampled native window hits in memory" OFF)
 set(PS5_ARM_NATIVE_HEADER "" CACHE FILEPATH "Trusted private generated ARM64 program")
+option(PS5_ARM_STATIC_LAUNCH "Prepare signed, selection-specific ARM workers in a local Release build" OFF)
+if(PS5_ARM_STATIC_LAUNCH)
+    if(NOT PS5_FEXCORE OR NOT PS5_FEX_CHECKED_IR OR NOT BUILD_TESTING
+       OR NOT CMAKE_GENERATOR STREQUAL "Unix Makefiles" OR NOT CMAKE_BUILD_TYPE STREQUAL "Release"
+       OR PS5_ARM_NATIVE_HEADER OR PS5_ARM_NATIVE_HEADERS OR PS5_ARM_WARM_HEADERS OR PS5_ARM_NATIVE_FIXTURE
+       OR PS5_FEX_STATIC_HEADER OR PS5_FEX_REGIONS_FIXTURE OR PS5_SSH_BENCH OR PS5_CPU_AUTO_PGO)
+        message(FATAL_ERROR "Static launch requires a clean Release Unix Makefiles build with checked FEX and automatic PGO disabled")
+    endif()
+    set(PS5_ARM_NATIVE_HEADER "${PROJECT_SOURCE_DIR}/src/cpu/static_unbound.hpp")
+    set_property(TARGET ps5_cpu PROPERTY EXPORT_COMPILE_COMMANDS ON)
+endif()
 # Peek only at the generated preamble. Keep standalone, fixture and diagnostic
 # builds unchanged and let an explicit CMake cache setting win.
 set(arm_combined_default OFF)
@@ -185,11 +204,17 @@ if(PS5_FEXCORE AND PS5_ARM_NATIVE_HEADER AND EXISTS "${PS5_ARM_NATIVE_HEADER}"
         set(arm_combined_default ON)
     endif()
 endif()
+if(PS5_ARM_STATIC_LAUNCH)
+    set(arm_combined_default ON)
+endif()
 option(PS5_ARM_SERVICE_RESUME "Reuse checked resident controls after a native service" ${arm_combined_default})
 if(PS5_ARM_SERVICE_RESUME AND NOT PS5_FEXCORE)
     message(FATAL_ERROR "Service resume requires checked FEX")
 endif()
 option(PS5_ARM_FIXED_PAGES "Share proved fixed read pages within a native dispatch" ${arm_combined_default})
+if(PS5_ARM_STATIC_LAUNCH AND (NOT PS5_ARM_FIXED_PAGES OR NOT PS5_ARM_SERVICE_RESUME))
+    message(FATAL_ERROR "Static launch requires fixed pages and service resume")
+endif()
 if(PS5_ARM_MEMORY_SAMPLE AND (NOT PS5_FEXCORE OR NOT PS5_ARM_PC_SAMPLE OR
                             PS5_ARM_MEMORY_STATS OR PS5_ARM_FIXED_PAGES OR PS5_ARM_WINDOW_REPLAY))
     message(FATAL_ERROR "ARM memory sampling requires checked FEX and PC sampling without counters, fixed pages or window replay")
@@ -206,6 +231,11 @@ if(NOT "${PS5_ARM_TRACE_FRAME}" STREQUAL "OFF")
        PS5_ARM_TRACE_FRAME GREATER 4294967295)
         message(FATAL_ERROR "PS5_ARM_TRACE_FRAME requires checked FEX and a positive 32-bit frame number")
     endif()
+endif()
+set(PS5_ARM_WARM_HEADERS "" CACHE STRING "Experimental data-only warm modules from trusted generated owner headers")
+if(PS5_ARM_WARM_HEADERS AND (NOT PS5_FEXCORE OR PS5_ARM_NATIVE_HEADER OR PS5_ARM_NATIVE_HEADERS
+   OR PS5_ARM_NATIVE_FIXTURE OR NOT PS5_ARM_FIXED_PAGES OR NOT PS5_ARM_SERVICE_RESUME))
+    message(FATAL_ERROR "Warm modules need checked FEX with fixed pages, service resume and no linked selection")
 endif()
 set(PS5_ARM_NATIVE_HEADERS "" CACHE STRING "Semicolon-separated trusted generated ARM64 headers")
 if(PS5_ARM_NATIVE_HEADERS AND NOT PS5_FEXCORE)
@@ -231,6 +261,10 @@ if(PS5_FEXCORE)
         add_custom_target(static_fixture DEPENDS "${PS5_FEX_STATIC_HEADER}")
     endif()
     include("${CMAKE_CURRENT_LIST_DIR}/native_programs.cmake")
+    if(PS5_ARM_WARM_HEADERS)
+        set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/arm_modules.hpp")
+        ps5_warm_packages(arm_modules "${PS5_ARM_NATIVE_HEADER}" ${PS5_ARM_WARM_HEADERS})
+    endif()
     if(PS5_ARM_NATIVE_HEADERS)
         if(PS5_ARM_NATIVE_HEADER OR PS5_ARM_FIXED_PAGES)
             message(FATAL_ERROR "PS5_ARM_NATIVE_HEADERS excludes the single header and fixed-page specialization")
@@ -325,6 +359,11 @@ if(PS5_FEXCORE)
             target_compile_definitions(${adapter} PRIVATE PS5_FEXCORE)
             if(PS5_ARM_NATIVE_HEADER)
                 target_sources(${adapter} PRIVATE src/cpu/arm_native.cpp)
+                if(PS5_ARM_WARM_HEADERS)
+                    add_dependencies(${adapter} arm_modules)
+                    target_sources(${adapter} PRIVATE src/cpu/native_module.cpp)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_WARM_MODULES)
+                endif()
                 if(PS5_ARM_MEMORY_SAMPLE)
                     target_compile_definitions(${adapter} PRIVATE PS5_ARM_MEMORY_SAMPLE)
                 endif()
@@ -377,6 +416,14 @@ if(PS5_FEXCORE)
             endif()
             if(PS5_FEX_CHECKED_IR)
                 target_compile_definitions(${adapter} PRIVATE PS5_FEX_CHECKED_IR)
+                if(NOT PS5_ARM_NATIVE_HEADER AND NOT PS5_FEX_STATIC_HEADER)
+                    target_sources(${adapter} PRIVATE src/cpu/cold_compiler.cpp
+                        src/cpu/cold_cache.cpp src/cpu/cold_recipe_session.cpp)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_COLD_OWNER INTERFACE PS5_ARM_NATIVE_SERVICES)
+                    if(PS5_ARM_MEMORY_STATS)
+                        target_compile_definitions(${adapter} PUBLIC PS5_ARM_MEMORY_STATS)
+                    endif()
+                endif()
             endif()
             target_include_directories(${adapter} SYSTEM PRIVATE "${FEX_ROOT}/include" "${FEX_ROOT}/generated")
             target_link_libraries(${adapter} PRIVATE "${FEX_ROOT}/lib/libFEXCore.a")
@@ -398,6 +445,24 @@ if(PS5_FEXCORE)
             target_compile_definitions(native_window_replay_test PRIVATE PS5_ARM_WINDOW_REPLAY PS5_ARM_NATIVE_HEADER="native_trace.hpp")
             target_include_directories(native_window_replay_test PRIVATE include src/cpu tests/cpu "${CPU_INCLUDE}")
             add_test(NAME cpu.native_window_replay COMMAND native_window_replay_test)
+        endif()
+        if(PS5_ARM_NATIVE_FIXTURE OR PS5_ARM_WARM_HEADERS)
+            set(warm_test_header "${CMAKE_CURRENT_BINARY_DIR}/warm_fixture.hpp")
+            add_custom_command(OUTPUT "${warm_test_header}"
+                "${CMAKE_CURRENT_BINARY_DIR}/warm_1.hpp" "${CMAKE_CURRENT_BINARY_DIR}/warm_2.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/warm_fixture-0.bin" "${CMAKE_CURRENT_BINARY_DIR}/warm_fixture-1.bin"
+                "${CMAKE_CURRENT_BINARY_DIR}/warm_invalid.hpp" "${CMAKE_CURRENT_BINARY_DIR}/warm_invalid.bin"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_modules.py" "${CMAKE_CURRENT_BINARY_DIR}"
+                DEPENDS tests/cpu/native_modules.py tools/arm_modules.py tools/arm_native.py tools/native_graph.py
+                    tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py tools/graph_state.py
+                    tools/graph_scalar.py tools/graph_flags.py tools/graph_flag_flow.py tools/fex_regions_aot.py VERBATIM)
+            add_executable(native_modules_test tests/cpu/native_modules.cpp src/cpu/fex_memory.cpp
+                           src/cpu/native_module.cpp "${warm_test_header}")
+            target_compile_definitions(native_modules_test PRIVATE PS5_ARM_NATIVE_HEADER="${warm_test_header}"
+                                       PS5_ARM_WARM_MODULES PS5_ARM_SERVICE_RESUME PS5_ARM_FIXED_PAGES)
+            target_include_directories(native_modules_test PRIVATE include src "${CPU_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}")
+            ps5_sign_cpu(native_modules_test)
+            add_test(NAME cpu.native_modules COMMAND native_modules_test)
         endif()
         add_executable(native_memory_stats_test tests/cpu/native_memory_stats.cpp src/cpu/fex_memory.cpp)
         target_compile_definitions(native_memory_stats_test PRIVATE PS5_ARM_MEMORY_STATS PS5_ARM_NATIVE_HEADER="native_trace.hpp")
@@ -586,6 +651,12 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_graph_test)
             add_test(NAME cpu.native_graph COMMAND native_graph_test)
             set_tests_properties(cpu.native_graph PROPERTIES TIMEOUT 30)
+            add_test(NAME cpu.native_static_pointers COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_pointers.py")
+            add_test(NAME cpu.native_static_tables COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_tables.py")
+            add_test(NAME cpu.native_static_discovery COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_static.py")
             add_test(NAME cpu.native_graph_plan COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_graph.py")
             add_test(NAME cpu.native_graph_prefix COMMAND "${Python3_EXECUTABLE}" -B
@@ -622,23 +693,35 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_differential COMMAND native_differential_test)
             # Substitute only the fixture's compiled program. Exercise the
             # real checked adapter and engine from the production CPU archive.
-            set(owner_header "${CMAKE_CURRENT_BINARY_DIR}/native_owner.hpp")
-            set(owner_image "${CMAKE_CURRENT_BINARY_DIR}/native_owner.inc")
-            add_custom_command(OUTPUT "${owner_header}" "${owner_image}"
-                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
-                        --generate "${owner_header}" "${owner_image}"
-                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py
-                    tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tools/native_graph.py
-                    tools/native_warm.py tests/cpu/native_owner.py VERBATIM)
-            add_executable(native_owner_test tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
-                "${owner_header}" "${owner_image}")
-            target_compile_definitions(native_owner_test PRIVATE PS5_ARM_NATIVE_HEADER="${owner_header}")
-            target_include_directories(native_owner_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
-            target_link_libraries(native_owner_test PRIVATE ps5_cpu)
-            ps5_sign_cpu(native_owner_test)
-            add_test(NAME cpu.native_owner COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:native_owner_test>")
-            set_tests_properties(cpu.native_owner PROPERTIES TIMEOUT 30)
+            foreach(program IN ITEMS owner static)
+                set(owner_target native_${program}_test)
+                set(owner_header "${CMAKE_CURRENT_BINARY_DIR}/native_${program}.hpp")
+                set(owner_image "${CMAKE_CURRENT_BINARY_DIR}/native_${program}.inc")
+                set(owner_generate --generate)
+                set(owner_mode "")
+                if(program STREQUAL "static")
+                    set(owner_generate --generate-static)
+                    set(owner_mode --static)
+                endif()
+                add_custom_command(OUTPUT "${owner_header}" "${owner_image}"
+                    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
+                            ${owner_generate} "${owner_header}" "${owner_image}" ${dispatch_args}
+                    DEPENDS tools/arm_native.py tools/arm_static.py tools/native_region.py tools/native_frame.py
+                        tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                        tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
+                        tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
+                        tools/native_warm.py tests/cpu/native_owner.py VERBATIM)
+                add_executable(${owner_target} tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
+                    "${owner_header}" "${owner_image}")
+                target_compile_definitions(${owner_target} PRIVATE PS5_ARM_NATIVE_HEADER="${owner_header}"
+                    PS5_TEST_OWNER_IMAGE="${owner_image}")
+                target_include_directories(${owner_target} PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+                target_link_libraries(${owner_target} PRIVATE ps5_cpu)
+                ps5_sign_cpu(${owner_target})
+                add_test(NAME cpu.native_${program} COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:${owner_target}>" ${owner_mode})
+                set_tests_properties(cpu.native_${program} PROPERTIES TIMEOUT 30)
+            endforeach()
             add_executable(arm_warm_test tests/cpu/arm_warm.cpp)
             target_link_libraries(arm_warm_test PRIVATE ps5_cpu)
             ps5_sign_cpu(arm_warm_test)
@@ -689,6 +772,41 @@ if(PS5_FEXCORE)
         file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" frontend
             REGEX "^#define FEXCORE_CHECKED_FRONTEND_V1 ")
         if(frontend)
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" checked_metrics
+                REGEX "^#define FEXCORE_CHECKED_METRICS_V1 ")
+            if(checked_metrics AND PS5_FEX_CHECKED_IR AND NOT PS5_ARM_NATIVE_HEADER AND NOT PS5_FEX_STATIC_HEADER)
+                add_executable(cold_backend_test tests/cpu/cold_backend.cpp)
+                target_include_directories(cold_backend_test PRIVATE src "${CPU_INCLUDE}")
+                target_link_libraries(cold_backend_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_backend_test)
+                add_test(NAME cpu.cold_backend COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_backend.py" "$<TARGET_FILE:cold_backend_test>")
+                set_tests_properties(cpu.cold_backend PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                add_executable(cold_links_test tests/cpu/cold_links.cpp)
+                target_include_directories(cold_links_test PRIVATE src)
+                target_link_libraries(cold_links_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_links_test)
+                add_test(NAME cpu.cold_links COMMAND cold_links_test)
+                set_tests_properties(cpu.cold_links PROPERTIES TIMEOUT 30)
+                add_executable(cold_recipes_test tests/cpu/cold_recipes.cpp)
+                target_include_directories(cold_recipes_test PRIVATE src)
+                target_link_libraries(cold_recipes_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_recipes_test)
+                add_test(NAME cpu.cold_recipes COMMAND cold_recipes_test)
+                set_tests_properties(cpu.cold_recipes PROPERTIES TIMEOUT 30)
+                add_test(NAME cpu.cold_recipe_session COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_recipes.py" "$<TARGET_FILE:cold_recipes_test>")
+                set_tests_properties(cpu.cold_recipe_session PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+                add_executable(cold_optimizer_test tests/cpu/cold_optimizer.cpp)
+                target_include_directories(cold_optimizer_test PRIVATE src)
+                target_link_libraries(cold_optimizer_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_optimizer_test)
+                add_test(NAME cpu.cold_optimizer COMMAND cold_optimizer_test)
+                set_tests_properties(cpu.cold_optimizer PROPERTIES TIMEOUT 30)
+                # Background-QoS publication deadlines can expire under concurrent JIT tests.
+                set_tests_properties(cpu.cold_recipes cpu.cold_recipe_session cpu.cold_optimizer
+                    PROPERTIES RUN_SERIAL TRUE)
+            endif()
             function(ps5_continuous_case case)
                 add_executable(${case}_test tests/cpu/${case}.cpp)
                 target_link_libraries(${case}_test PRIVATE ps5_cpu)
@@ -952,5 +1070,118 @@ if(PS5_FEXCORE)
             set_tests_properties(cpu.${case} PROPERTIES TIMEOUT 30 ENVIRONMENT "PS5_FEX_AOT_CACHE=")
         endforeach()
         target_include_directories(fex_memory_test PRIVATE "${CPU_INCLUDE}")
+        if(frontend AND PS5_FEX_CHECKED_IR AND NOT PS5_ARM_NATIVE_HEADER AND NOT PS5_FEX_STATIC_HEADER)
+            add_executable(cold_guest_test tests/cpu/cold_guest.cpp)
+            target_link_libraries(cold_guest_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(cold_guest_test)
+            add_test(NAME cpu.cold_guest COMMAND cold_guest_test)
+            set_tests_properties(cpu.cold_guest PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77 ENVIRONMENT
+                "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_EXPERIMENT_ARM_COLD=0")
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" checked_vectors
+                REGEX "^#define FEXCORE_CHECKED_VEX_V1 ")
+            if(checked_vectors)
+                add_executable(cold_capability_test tests/cpu/cold_capability.cpp)
+                # Resolve the same compiler from a fixture-only object with JIT support vetoed.
+                add_executable(cold_unavailable_test tests/cpu/cold_capability.cpp src/cpu/cold_compiler.cpp)
+                target_compile_definitions(cold_unavailable_test PRIVATE PS5_TEST_COLD_NO_JIT
+                    "$<TARGET_PROPERTY:ps5_cpu,COMPILE_DEFINITIONS>")
+                foreach(probe IN ITEMS cold_capability_test cold_unavailable_test)
+                    target_include_directories(${probe} PRIVATE src)
+                    target_link_libraries(${probe} PRIVATE ps5_cpu)
+                    ps5_sign_cpu(${probe})
+                endforeach()
+                add_dependencies(cold_capability_test cold_unavailable_test)
+                add_test(NAME cpu.cold_capability COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_capability.py"
+                    "$<TARGET_FILE:cold_capability_test>" "$<TARGET_FILE:cold_unavailable_test>")
+                set_tests_properties(cpu.cold_capability PROPERTIES TIMEOUT 30)
+                add_executable(cold_movsxd_test tests/cpu/cold_movsxd.cpp)
+                target_include_directories(cold_movsxd_test PRIVATE src)
+                target_link_libraries(cold_movsxd_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_movsxd_test)
+                add_test(NAME cpu.cold_movsxd COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_movsxd.py" "$<TARGET_FILE:cold_movsxd_test>")
+                set_tests_properties(cpu.cold_movsxd PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                add_executable(cold_aligned_test tests/cpu/cold_aligned.cpp)
+                target_include_directories(cold_aligned_test PRIVATE src)
+                target_link_libraries(cold_aligned_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_aligned_test)
+                add_test(NAME cpu.cold_aligned COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_aligned.py" "$<TARGET_FILE:cold_aligned_test>")
+                set_tests_properties(cpu.cold_aligned PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                add_executable(cold_forms_test tests/cpu/cold_forms.cpp)
+                target_include_directories(cold_forms_test PRIVATE src "${PROJECT_SOURCE_DIR}")
+                target_link_libraries(cold_forms_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_forms_test)
+                add_test(NAME cpu.cold_forms COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_forms.py" "$<TARGET_FILE:cold_forms_test>")
+                set_tests_properties(cpu.cold_forms PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                if(NOT PS5_FEX_REPLAY AND EXISTS "${CPU_INCLUDE}/unicorn/x86-checked-ret.h")
+                    set(service_image "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.bin")
+                    set(service_include "${CMAKE_CURRENT_BINARY_DIR}/service_fixture.inc")
+                    add_custom_command(OUTPUT "${service_include}"
+                        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regions_aot.py"
+                                --service-fixture "${service_image}" --include "${service_include}"
+                        DEPENDS tests/cpu/fex_regions_aot.py VERBATIM)
+                    add_custom_target(cold_service_image DEPENDS "${service_include}")
+                    add_executable(cold_owner_test tests/cpu/cold_owner.cpp)
+                    add_dependencies(cold_owner_test cold_service_image)
+                    add_executable(cold_vex_test tests/cpu/cold_vex.cpp)
+                    add_dependencies(cold_vex_test cold_service_image)
+                    target_include_directories(cold_vex_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+                    target_link_libraries(cold_vex_test PRIVATE ps5_cpu)
+                    ps5_sign_cpu(cold_vex_test)
+                    add_test(NAME cpu.cold_vex COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/cold_vex.py" "$<TARGET_FILE:cold_vex_test>")
+                    set_tests_properties(cpu.cold_vex PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                    add_executable(cold_threads_test tests/cpu/native_threads.cpp)
+                    target_compile_definitions(cold_threads_test PRIVATE PS5_TEST_COLD_THREADS)
+                    foreach(case IN ITEMS cold_owner cold_threads)
+                        target_include_directories(${case}_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+                        target_link_libraries(${case}_test PRIVATE ps5_cpu)
+                        ps5_sign_cpu(${case}_test)
+                        add_test(NAME cpu.${case} COMMAND ${case}_test)
+                        set_tests_properties(cpu.${case} PROPERTIES TIMEOUT 30 ENVIRONMENT
+                            "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_EXPERIMENT_ARM_COLD=1")
+                    endforeach()
+                endif()
+                foreach(case IN ITEMS cold_rebuild cold_admission cold_movzx cold_narrow cold_widen cold_byte_logic cold_grants cold_store_imm)
+                    add_executable(${case}_test tests/cpu/${case}.cpp)
+                    target_include_directories(${case}_test PRIVATE src)
+                    target_link_libraries(${case}_test PRIVATE ps5_cpu)
+                    ps5_sign_cpu(${case}_test)
+                    add_test(NAME cpu.${case} COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/${case}.py" "$<TARGET_FILE:${case}_test>")
+                    set_tests_properties(cpu.${case} PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+                endforeach()
+                foreach(case IN ITEMS cold_load_tail cold_stack cold_sub32 cold_compare cold_shift cold_imul cold_neg cold_insertps cold_condition)
+                    add_executable(${case}_test tests/cpu/${case}.cpp)
+                    target_include_directories(${case}_test PRIVATE src)
+                    target_link_libraries(${case}_test PRIVATE ps5_cpu)
+                    ps5_sign_cpu(${case}_test)
+                    add_test(NAME cpu.${case} COMMAND ${case}_test)
+                    set_tests_properties(cpu.${case} PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT
+                        "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_PREFIX_POLLS=1;PS5_EXPERIMENT_ARM_COLD=1")
+                endforeach()
+                # Reuse the signed full-engine Unicorn differential, including
+                # protected memory declines and observing flags after INT3.
+                add_dependencies(cold_shift_test fex_shift_test)
+                add_dependencies(cold_insertps_test fex_insert_test)
+                add_test(NAME cpu.cold_shift_oracle COMMAND fex_shift_test)
+                add_test(NAME cpu.cold_insertps_oracle COMMAND fex_insert_test)
+                set_tests_properties(cpu.cold_shift_oracle cpu.cold_insertps_oracle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT
+                    "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_PREFIX_POLLS=1;PS5_EXPERIMENT_ARM_COLD=1")
+                add_dependencies(cold_condition_test fex_cmov_test fex_setcc_test fex_cmovram_test)
+                foreach(case IN ITEMS cmov setcc cmovram)
+                    add_test(NAME cpu.cold_${case}_oracle COMMAND fex_${case}_test)
+                    set_tests_properties(cpu.cold_${case}_oracle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT
+                        "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_PREFIX_POLLS=1;PS5_EXPERIMENT_ARM_COLD=1")
+                endforeach()
+                add_test(NAME cpu.cold_first_touch COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_guest.py" "$<TARGET_FILE:cold_guest_test>"
+                    "$<TARGET_FILE:fex_frontend_chain_test>")
+                set_tests_properties(cpu.cold_first_touch PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+            endif()
+        endif()
     endif()
 endif()

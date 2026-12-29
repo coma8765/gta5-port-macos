@@ -184,6 +184,9 @@ def forms():
     # DIV refunds zero divisors and overflows before writing either output.
     yield from """f6f1 f6f3 f637 f7f1 f7f3 f737 0fb6c4 0fb6d5 0fb6d6 0fb6c7
         660fb6cc 83d000 83d0ff 11d0 11c0 1307 98 660f1f440000 0f1f00""".split()
+    # ADC sign extension (including implicit RAX), SBB directions and aliases.
+    yield from ('4983d080', '4883d0ff', '4981d0ffffff7f', '481500000080',
+                '19c0', '4519c8', '451bc1', '1bc9')
     # No-op encodings do not access the nominal RAM operand. LZCNT
     # covers zero, overlapping registers, high GPRs and unaligned loads.
     yield from ('6690', '666690', '0f1fc0', '2e660f1f4701')

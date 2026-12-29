@@ -124,6 +124,12 @@ with tempfile.TemporaryDirectory() as tmp:
     unchecked, disabled = run(guest, "--checkpoint-load", state)
     assert unchecked == restored and not disabled
 
+    pending = root / "pending.ps5state"
+    run(guest, "--checkpoint-before-import", "BBBBBBBBBBB", "--checkpoint-save", pending, status=0)
+    _, (replayed,) = run(guest, "--checkpoint-load", pending, validate)
+    saved, = replayed["worker_history"]
+    assert saved["gpr_source"] == "saved" and saved["gpr"] is None
+
     # Same guest layout, but call an implemented provider with a bad callback.
     invalid = root / "invalid"
     subprocess.run([fixture, invalid, "1", "invalid"], check=True)
@@ -148,7 +154,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # A fault between imports must not be attributed to the last provider.
     fault = root / "fault"
-    subprocess.run([fixture, fault, "1", "fault"], check=True)
+    subprocess.run([fixture, fault, "3", "fault"], check=True)
     baseline, disabled = run(fault)
     checked, (report,) = run(fault, validate)
     assert checked == baseline and not disabled
@@ -156,3 +162,56 @@ with tempfile.TemporaryDirectory() as tmp:
     assert report["fault_address"] == 0 and report["current"] is None
     assert report["guest_pc"] == checked[0]["guest_pc"] != 0
     assert report["history"][-1]["status"] == "returned"
+
+    order = report["gpr_order"]
+    assert order == ["rax", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r11"]
+    first, continuing, last, terminal = report["worker_history"][-4:]
+    mirrored = 1023 ^ (1 << order.index("rsp")) ^ (1 << order.index("rdi"))
+    for width in ("u64", "u32"):
+        for prev, row in ((first, continuing), (continuing, last)):
+            assert row["gpr"]["previous_event"] == prev["event"]
+            masks = row["gpr"][width]
+            assert masks == {"zero": 1 << order.index("rdi"), "changed": mirrored,
+                             "decrement": mirrored}, masks
+        masks = terminal["gpr"][width]
+        assert terminal["kind"] == "fault" and terminal["gpr"]["previous_event"] == last["event"]
+        assert masks == {"zero": mirrored, "changed": 1023, "decrement": mirrored}, masks
+
+    # The selected backend and the eager checkpoint pass must agree on the countdown.
+    preserved = root / "preserved"
+    subprocess.run([fixture, preserved, "3", "preserved"], check=True)
+    baseline, disabled = run(preserved)
+    checked, (observed,) = run(preserved, validate)
+    assert checked == baseline and not disabled and observed["fault_address"] == 0
+    assert observed["preserved_order"] == ["rbx", "r12", "r13", "r14", "r15"]
+    _, (eager,) = run(preserved, validate, "--checkpoint-before-failure",
+                      "--checkpoint-save", root / "preserved.ps5state", status=0)
+    for evidence in (observed, eager):
+        first, continuing, last, terminal = evidence["worker_history"][-4:]
+        assert terminal["kind"] == "fault"
+        for width in ("u64", "u32"):
+            for before, row in ((first, continuing), (continuing, last), (last, terminal)):
+                bank = row["preserved"]
+                assert bank["previous_event"] == before["event"]
+                assert bank[width] == {"changed": 31, "decrement": 31,
+                                       "zero": 31 if row is terminal else 0}, bank
+            assert continuing["gpr"][width]["changed"] == last["gpr"][width]["changed"] == 0
+
+    timeout = root / "timeout"
+    subprocess.run([fixture, timeout, "2000", "timeout"], check=True)
+    baseline, disabled = run(timeout)
+    checked, (report,) = run(timeout, validate)
+    assert checked == baseline and not disabled
+    assert report["fault_address"] == 0 and report["reason"] == "read_unmapped"
+    before, park, resume, after, stop = report["worker_history"][-5:]
+    assert [row["kind"] for row in (before, park, resume, after, stop)] == [
+        "read_tsc", "sleep_park", "sleep_resume", "read_tsc", "fault"]
+    assert resume["gpr_source"] == "saved" and resume["gpr"] is None
+    assert resume["preserved"] is None
+    assert after["gpr"]["previous_event"] == park["event"]
+    assert park["sleep_us"] == resume["sleep_us"] == 2000
+    assert park["service_count"] == resume["service_count"]
+    assert park["return_pc"] == resume["return_pc"] != 0
+    assert after["ticks"] - before["ticks"] >= 1596301
+    assert stop["guest_pc"] == report["guest_pc"] == after["return_pc"] + 13
+    assert stop["return_pc"] is None and stop["ticks"] is None

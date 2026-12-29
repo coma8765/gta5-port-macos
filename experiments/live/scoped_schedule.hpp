@@ -29,6 +29,11 @@ public:
         c.bridge.inherit_slots(initial);
         c.error_slot = error_slot;
     }
+    void observe(WorkerEvidence& evidence, bool restored) {
+        for (const auto& [id, c] : contexts)
+            if (!c.result) evidence.start(id, restored, !session.runnable_thread(id));
+        session.worker_evidence = &evidence;
+    }
     template<class A> void checkpoint(A& ar) {
         session.checkpoint_dispatch(ar);
         const auto main = contexts.begin()->first;
@@ -121,6 +126,7 @@ public:
         c.bridge.inherit_slots(initial);
         c.error_slot = base + (contexts.size() - 1) * 4;
         session.enqueue(worker.thread);
+        if (session.worker_evidence) session.worker_evidence->start(worker.thread);
     }
     // Retirement removes the thread from the runnable queue. Only detached
     // exits and consumed joins are eligible. A pending join owns its result
@@ -170,6 +176,7 @@ public:
         kernel.retire_thread(c.worker.fs);
         session.retire(thread);
         c.result = value;
+        if (session.worker_evidence) session.worker_evidence->retire(thread);
         if (c.joining_fs)
             session.waits.notify_sleepers([&](uint64_t fs) { return fs == *c.joining_fs; });
         session.waits.wake();

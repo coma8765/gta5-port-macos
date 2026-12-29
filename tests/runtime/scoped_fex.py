@@ -25,6 +25,7 @@ def run(root, *flags, backend="unicorn", reject=None, timing=False, **settings):
     p = subprocess.run([live, root, "--execute-scoped", "--validate-runtime", *flags],
                        text=True, capture_output=True, timeout=180, env={**env, **settings})
     lines = p.stderr.splitlines()
+    assert "ARM_STATIC_OWNER " not in p.stderr
     markers = [line for line in lines if line.startswith("SCOPED_CPU")]
     if not timing and markers:
         raise AssertionError("unexpected scoped CPU record")
@@ -62,12 +63,30 @@ def run(root, *flags, backend="unicorn", reject=None, timing=False, **settings):
     return json.loads(p.stdout), validation
 
 
+def static_worker(root, mode, *flags, reject=None, **settings):
+    p = subprocess.run([live, root, mode, *flags], text=True, capture_output=True, timeout=180,
+                       env={**env, "PS5_EXPERIMENT_ARM_STATIC": "1", **settings})
+    assert not any(line.startswith(("ARM_STATIC_OWNER ", "ARM_NATIVE ", "FEX_FRAME "))
+                   for line in p.stderr.splitlines()), p.stderr[-2000:]
+    if reject or p.returncode == 2:
+        # Standalone diagnostic headers are also missing a generated owner.
+        reason = reject or "arm_static_owner_unavailable"
+        assert p.returncode == 2 and f"reason={reason}" in p.stderr.splitlines(), p.stderr[-2000:]
+        assert not p.stdout and "CPU_BACKEND " not in p.stderr
+        return
+    assert generated == "ON" and p.returncode == 1, (p.stdout, p.stderr[-2000:])
+    info = json.loads(p.stdout)
+    assert info["reason"] == "arm_program_not_admitted" and not info["executed"], info
+    assert not info["service_count"] and not info["workers_started"], info
+    assert "matched=0" in p.stderr and "ARM_WARM " in p.stderr, p.stderr[-2000:]
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp) / "guest"
     subprocess.run([fixture, root, "300", "fallback"], check=True)
     for args in [(control, fex), (fex, fex), (blocks, batch)]:
         run(root, *args, reject="multiple_cpu_selectors")
-    for selector in (fex, blocks, batch):
+    for selector in (fex, blocks, batch, "--native-arm64"):
         run(root, selector, "--checkpoint-load", "missing", reject="checkpoint_requires_unicorn")
         run(root, "--checkpoint-save", root / "unused", "--checkpoint-after-init", selector,
             reject="checkpoint_requires_unicorn")
@@ -85,6 +104,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 run(root, *args, reject=f"arm_runtime_configuration option={key} expected={1-int(value)}",
                     **{key: value})
     else:
+        run(root, "--native-arm64", reject="arm_runtime_unavailable")
         run(root, "--experimental-fexcore-aot", reject="scoped_fex_aot_unsupported")
         run(root, "--experimental-rosetta", reject="scoped_rosetta_unsupported")
         for key, value in (("PS5_FEX_CONTINUOUS", "0"), ("PS5_FEX_PRIMARY", "0"),
@@ -96,6 +116,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert baseline[1]["event"] == 304 and baseline[1]["current"]["args"][1] == 0x46
     assert run(root, backend="fexcore") == baseline
     assert run(root, fex, backend="fexcore") == baseline
+    assert run(root, backend="fexcore", PS5_EXPERIMENT_ARM_STATIC="0") == baseline
+    static_worker(root, "--auto", "--checkpoint-observe-from", "1", reject="arm_static_owner_unavailable")
+    static_worker(root, "--execute-launch", PS5_EXPERIMENT_ARM_COLD="1", reject="arm_static_configuration")
+    plan = Path(tmp) / "unused.plan"
+    static_worker(root, "--execute-session", PS5_FEX_CHECKED_PLAN=str(plan), reject="arm_static_configuration")
+    assert not plan.exists()
+    # Change padding in the file-backed RX page, leaving all instructions
+    # intact. A worker built for this fixture still has to reject the image.
+    wrong = Path(tmp) / "wrong"
+    subprocess.run([fixture, wrong, "300", "fallback"], check=True)
+    image = wrong / "eboot.bin"
+    content = bytearray(image.read_bytes())
+    content[0x1fff] ^= 1
+    image.write_bytes(content)
+    static_worker(wrong, "--execute-session", "--validate-runtime", "--extended-mappings",
+                  "--skip-draw-flips", "2")
     if generated != "ON":
         assert run(root, PS5_FEX_AUTO="0") == baseline
         assert run(root, blocks) == baseline

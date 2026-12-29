@@ -1,6 +1,6 @@
 include(scene.cmake)
 
-add_library(ui_runner STATIC Runner.mm Diagnostics.mm)
+add_library(ui_runner STATIC Runner.mm Diagnostics.mm SourceSession.mm)
 target_include_directories(ui_runner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 include(tone.cmake)
 target_compile_options(ui_runner PRIVATE -fobjc-arc)
@@ -24,6 +24,15 @@ add_dependencies(ps5_ui ps5run)
 target_compile_definitions(ps5_ui PRIVATE STATIC_RUNNER="$<TARGET_FILE:ps5run>")
 if(TARGET ps5_live AND TARGET generated_frames)
     add_dependencies(ps5_ui ps5_live)
+    if(PS5_ARM_STATIC_LAUNCH)
+        if(PS5_PACKAGED_UI)
+            message(FATAL_ERROR "Static compilation requires the local toolchain and Release build tree")
+        endif()
+        add_dependencies(ps5_ui ps5_native_text)
+        target_compile_definitions(ui_runner PRIVATE
+            STATIC_PYTHON="${Python3_EXECUTABLE}" STATIC_BUILD="${CMAKE_BINARY_DIR}"
+            STATIC_PREBUILD="${PROJECT_SOURCE_DIR}/tools/arm_prebuild.py")
+    endif()
     target_compile_definitions(ps5_ui PRIVATE LIVE_RUNNER="$<TARGET_FILE:ps5_live>"
         DRAW_DIRECTORY="${CMAKE_BINARY_DIR}/draw")
     target_link_libraries(ps5_ui PRIVATE generated_frames)
@@ -42,10 +51,28 @@ if(BUILD_TESTING)
     target_link_libraries(ui_replay_test PRIVATE ui_replay)
     add_test(NAME macos.replay COMMAND ui_replay_test)
 
+    add_executable(ui_display_drain_test ../../tests/macos/display_drain.mm RuntimeDisplay.mm)
+    target_compile_options(ui_display_drain_test PRIVATE -fobjc-arc)
+    target_link_libraries(ui_display_drain_test PRIVATE ui_scene ps5_viewport)
+    add_test(NAME macos.display_drain COMMAND ui_display_drain_test)
+    set_tests_properties(macos.display_drain PROPERTIES ENVIRONMENT "PS5_EXPERIMENT_ARM_COLD=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+    add_executable(ui_selection_test ../../tests/macos/selection.mm)
+    target_compile_options(ui_selection_test PRIVATE -fobjc-arc)
+    target_link_libraries(ui_selection_test PRIVATE ui_runner ps5_content ps5_gpu)
+    add_dependencies(ui_selection_test ps5run fixtures)
+    add_test(NAME macos.selection COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/macos/selection.py" "$<TARGET_FILE:ui_selection_test>"
+        "$<TARGET_FILE:ps5run>" "${FIXTURE_DIR}")
+    set_tests_properties(macos.selection PROPERTIES TIMEOUT 30)
+
     add_executable(ui_runner_test ../../tests/macos/runner.mm)
     target_compile_options(ui_runner_test PRIVATE -fobjc-arc)
     target_link_libraries(ui_runner_test PRIVATE ui_runner ps5_gpu)
     if(TARGET ps5_live)
+        add_dependencies(ui_selection_test ps5_live)
+        target_compile_definitions(ui_selection_test PRIVATE TEST_LIVE_RUNNER="$<TARGET_FILE:ps5_live>")
         add_dependencies(ui_runner_test ps5_live)
         target_compile_definitions(ui_runner_test PRIVATE TEST_LIVE_RUNNER="$<TARGET_FILE:ps5_live>")
     endif()

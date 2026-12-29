@@ -39,7 +39,13 @@ class ScopedMap : public SessionMapping<ScopedMap> {
     };
     std::vector<Mapping> mappings;
     uint64_t used{};
-    uint64_t active_budget = budget;
+    // Charge each fresh physical run once. Sparse views and reuse add no backing.
+    uint64_t backing_budget = budget;
+    bool large_profile{};
+
+    uint64_t remaining_backing() const {
+        return backing_budget - std::min(used, backing_budget);
+    }
 #if PS5_TRACE_SCOPED_MAP
     unsigned traced_failures{};
 #endif
@@ -62,13 +68,19 @@ public:
     static constexpr uint64_t large_budget = 8ull << 30;
     static_assert(large_budget <= ScopedDirect::capacity);
     static ScopedMap large() {
+        auto result = automatic();
+        result.large_profile = true;
+        return result;
+    }
+
+    static ScopedMap automatic() {
         ScopedMap result;
-        result.active_budget = large_budget;
+        result.backing_budget = large_budget;
         return result;
     }
 
     ScopedMap() = default;
-    explicit ScopedMap(bool extended) : active_budget(extended ? extended_budget : budget) {}
+    explicit ScopedMap(bool extended) : backing_budget(extended ? extended_budget : budget) {}
 
     // AnyPS5 7251c7a8 DirectMemory/Export.cpp:673-678. A zero length
     // succeeds even for invalid arguments. Type 10 is reserved.
@@ -86,15 +98,15 @@ public:
     // Keep the vector wire format (count, records, used) while checking the
     // host-selected limit before allocating any records on restore.
     template<class A> void checkpoint(A& ar) {
-        if (active_budget == large_budget) throw std::runtime_error("checkpoint_large_mappings");
+        if (backing_budget == large_budget) throw std::runtime_error("checkpoint_large_mappings");
         uint64_t count = mappings.size(), total = 0, recorded = used;
         ar(count);
-        if (count > active_budget / page) throw std::runtime_error("checkpoint_map_limit");
+        if (count > backing_budget / page) throw std::runtime_error("checkpoint_map_limit");
         std::vector<Mapping> staged;
         if (ar.loading()) staged.resize(count);
         for (auto& m : ar.loading() ? staged : mappings) {
             ar(m);
-            if (!m.size || m.size % page || m.size > active_budget - total)
+            if (!m.size || m.size % page || m.size > backing_budget - total)
                 throw std::runtime_error("checkpoint_map_limit");
             if (m.type_override != UINT32_MAX &&
                 (mtype_error(m.size, m.type_override, m.protection) ||
@@ -172,7 +184,7 @@ public:
     uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
         if (size > fill_limit || !covers_virtual(start, size))
             throw std::runtime_error("unowned_direct_fill");
-        if (active_budget == large_budget) {
+        if (large_profile) {
             if (memory.fill(start, static_cast<uint8_t>(value), size) != cpu::CopyResult::ok)
                 throw std::runtime_error("memset_write_denied");
             return start;
@@ -286,7 +298,7 @@ public:
                     "SCOPED_MAP_FAILURE reason=%s result=%08x slot=%" PRIx64 " address=%" PRIx64
                     " physical=%" PRIx64 " size=%" PRIu64 " alignment=%" PRIu64
                     " prot=%x flags=%x used=%" PRIu64 " budget=%" PRIu64 "\n",
-                    reason, code, slot, address, physical, length, alignment, prot, flags, used, active_budget);
+                    reason, code, slot, address, physical, length, alignment, prot, flags, used, backing_budget);
                 if (std::string_view(reason) == "physical_overlap") {
                     for (const auto& m : mappings) {
                         if (!overlaps(physical, length, m.physical, m.size)) continue;
@@ -310,7 +322,7 @@ public:
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
             return PS5_MAP_REJECT(invalid, "arguments");
-        if (used > active_budget || length > active_budget - used) return PS5_MAP_REJECT(exhausted, "budget");
+        if (length > remaining_backing()) return PS5_MAP_REJECT(exhausted, "budget");
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
@@ -330,7 +342,7 @@ public:
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
-                mappings.reserve(std::min<size_t>(active_budget / page, 2 * mappings.size() + 1));
+                mappings.reserve(std::min<size_t>(backing_budget / page, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
                 return PS5_MAP_REJECT(exhausted, "metadata", address);
             }
@@ -352,9 +364,9 @@ struct ReservedMemory {
     ScopedDirect direct;
     ScopedMap mappings;
 
-    ReservedMemory(bool large, bool extended)
+    ReservedMemory(bool large, bool extended, bool automatic_direct = false)
         : direct(large ? ScopedDirect::large() : ScopedDirect{}),
-          mappings(large ? ScopedMap::large() : ScopedMap(extended)) {}
+          mappings(large ? ScopedMap::large() : automatic_direct ? ScopedMap::automatic() : ScopedMap(extended)) {}
 
     uint32_t map(cpu::Engine& engine, const cpu::Registers& args, const auto& amm) {
         return mappings.map(engine, args,

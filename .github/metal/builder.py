@@ -1,0 +1,60 @@
+"""Compile only the verified owner PR. The caller supplies no source or commands."""
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import tempfile
+import time
+
+from artifact import REPO
+from receive import PODMAN, trusted_build
+
+WORK = Path('/private/tmp/ps5-m1-ci')
+SCRIPTS = Path(__file__).resolve().parent
+
+
+def compile_release(deadline):
+    dev = Path(sp.check_output(['/usr/bin/xcode-select', '-p'], text=True).strip())
+    temp = Path(sp.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip())
+    args = ['/usr/bin/sandbox-exec', '-D', f'WORK={WORK}', '-D', f'DEVELOPER={dev.parent}',
+            '-D', f'XCRUN={temp.resolve()}/xcrun_db', '-f', SCRIPTS/'build.sb', '/bin/bash', '-s']
+    with (SCRIPTS/'build.sh').open() as script, (WORK/'build.log').open('w') as log:
+        with sp.Popen(args, cwd=WORK, env=dict(DEVELOPER_DIR=str(dev), PATH='/usr/bin:/bin'),
+                      stdin=script, stdout=log, stderr=sp.STDOUT, start_new_session=True) as proc:
+            try:
+                if proc.wait(timeout=max(0, deadline-time.monotonic())):
+                    raise RuntimeError('see build.log')
+            except sp.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                raise
+
+
+def build(key, run_id, number, sha, deadline):
+    start = time.monotonic()
+    metadata = trusted_build(run_id, number, sha)
+    if (metadata['status'] != 'in_progress' or WORK.is_symlink()
+            or WORK.stat().st_uid != os.getuid() or WORK.stat().st_mode & 0o077):
+        raise ValueError('Inactive run or invalid workspace')
+
+    def run(*args, **kwargs):
+        sp.run(args, check=True, timeout=max(0, deadline-time.monotonic()), **kwargs)
+
+    with tempfile.TemporaryDirectory(dir=WORK) as folder:
+        archive = Path(folder)/'source.tar.gz'
+        source = Path(folder)/'src'
+        source.mkdir()
+        run('/usr/bin/curl', '-fsSL', '--proto', '=https', '--max-time', '30',
+            f'https://codeload.github.com/{REPO}/tar.gz/{sha}', '-o', archive)
+        run('/usr/bin/tar', '-xzf', archive, '--strip-components=1', '-C', source)
+        # Preserve timestamps of unchanged inputs for Ninja, including across PRs.
+        run('/usr/bin/rsync', '-rcpl', '--delete', str(source) + '/', WORK/'src')
+    ready = time.monotonic()
+    products = WORK/'products.tar'
+    products.unlink(missing_ok=True)
+    compile_release(deadline)
+    done = time.monotonic()
+    with products.open('rb') as data:
+        run(PODMAN, 'exec', '-i', 'ps5-metal', 'tar', '-xf', '-', '-C', f'/tmp/{key}.out', stdin=data)
+    products.unlink()
+    return (f'M1 Pro · PR head {sha[:12]} · verify and fetch {ready-start:.2f} s · '
+            f'build and package {done-ready:.2f} s · transfer {time.monotonic()-done:.2f} s')

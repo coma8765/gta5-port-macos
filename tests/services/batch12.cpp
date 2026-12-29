@@ -2,6 +2,7 @@
 #include "scoped_qsort.hpp"
 #include "scoped_json_init.hpp"
 #include "scoped_providers.hpp"
+#include "services/batch11.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_memory.hpp"
 #include <chrono>
@@ -10,6 +11,7 @@ using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
 namespace {
+using Limit = services::ScopedSort::Limit;
 void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::logic_error("batch12 line " + std::to_string(line));
 }
@@ -94,7 +96,7 @@ void sort_records() {
     // Signed guest comparison by the final dword, not the leading payload.
     constexpr uint8_t offset = (Words-1)*4;
     e.write(compare, std::array<uint8_t,7>{0x8b,0x47,offset,0x2b,0x46,offset,0xc3});
-    ScopedQsort sort(Count > 4096);
+    ScopedQsort sort(Count > 4096 ? Limit::live : Limit::standard);
     sort.install(e, stub);
     using Record = std::array<int32_t,Words>;
     using Table = std::array<Record,Count>;
@@ -155,7 +157,7 @@ void sort_records() {
           std::bit_cast<Table>(result) == expected);
 }
 
-enum class ComparatorCase { exact, modified, truncated, writable, disabled, no_image };
+enum class ComparatorCase { exact, modified, truncated, writable, disabled, automatic, no_image };
 
 template<size_t Count>
 void verified_records(ComparatorCase mode, bool execute_only = false) {
@@ -196,7 +198,8 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     // Unaligned guest records, with 64-bit addresses and distinct duplicate payloads.
     constexpr auto base = top + 11;
     e.write(base, std::bit_cast<Bytes>(source));
-    ScopedQsort sort(mode != ComparatorCase::disabled);
+    ScopedQsort sort(mode == ComparatorCase::automatic ? Limit::automatic :
+                     mode == ComparatorCase::disabled ? Limit::standard : Limit::live);
     sort.install(e, stub);
     constexpr uint64_t saved = 0x123456789abcdef0;
     const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=base,
@@ -208,6 +211,14 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
         return x.state;
     };
     const auto r = run(service);
+    if (mode == ComparatorCase::automatic) {
+        auto narrow = r;
+        narrow.rdx = 4;
+        narrow.rsi = 4096;
+        check(services::verified_sort_u32(e.memory(), narrow));
+        ++narrow.rsi;
+        check(!services::verified_sort_u32(e.memory(), narrow));
+    }
     const auto completed = sort.begin(e,t,r,code+5,data,top,stub,
                                       mode == ComparatorCase::no_image ? nullptr : &image);
     check(completed == (mode == ComparatorCase::exact));
@@ -225,18 +236,18 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     check(done.rsp == top && done.rax == saved && std::bit_cast<Table>(result) == expected);
 }
 
-void live_sort_limits() {
+void sort_limits(Limit limit, size_t width) {
     using Sort = services::ScopedSort;
-    constexpr size_t count = 65536, width = 128;
+    constexpr size_t count = 65536;
     auto engine = cpu::unicorn();
     engine->map(data, count * width, 6);
     auto& memory = engine->memory();
     Sort sort;
     cpu::Registers args{.rdi=data, .rsi=count, .rdx=width, .rcx=compare};
     rejects("invalid_sort_extent", [&] { sort.begin(memory, args); });
-    auto begin = [&] { sort.begin(memory, args, Sort::Limit::live); };
+    auto begin = [&] { sort.begin(memory, args, limit); };
     args.rsi = 3;
-    args.rdx = (count * width + 1) / 3;
+    args.rdx = count * width / 3 + 1;
     rejects("invalid_sort_extent", begin);
     args.rsi = count + 1;
     args.rdx = 1;
@@ -263,6 +274,8 @@ void live_sort_limits() {
         std::memcpy(&id, bytes.data() + i * width, sizeof(id));
         check(id == count - i - 1);
     }
+
+    if (limit == Limit::automatic) return;
 
     // A wide payload exceeds the ordinary byte limit even at a small count.
     args.rsi = 2341;
@@ -433,6 +446,34 @@ void large_fill() {
     check(fill(UINT64_MAX, 1, 0) == UINT64_MAX);
     check(fill(dst - 1, 0x1a5, n + 2) == dst - 1);
     verify(dst - 1, n + 2, 0xa5);
+
+    loader::Mapping image{};
+    image.bias = base - 0x4000;
+    image.module.segments.push_back({0, 0x4000, dst - base, dst - base + n, 6});
+    auto& segment = image.module.segments.front();
+    auto zero = [&](uint64_t address, uint64_t count, uint64_t byte = 0) {
+        return scoped_memory(memset_nid, heap, memory, {.rdi = address, .rsi = byte, .rdx = count},
+                             false, &image);
+    };
+    rejects("memset_limit", [&] { zero(dst - 1, n); });
+    rejects("memset_limit", [&] { zero(dst + 1, n); });
+    rejects("memset_limit", [&] { zero(dst, n, 1); });
+    rejects("invalid_scoped_memory_range", [&] { zero(UINT64_MAX - n + 2, n); });
+    for (auto flags : {4, 5, 7}) {
+        segment.flags = flags;
+        rejects("memset_limit", [&] { zero(dst, n); });
+    }
+    segment.flags = 6;
+    segment.memsz = 9 * mb;
+    rejects("memset_limit", [&] { zero(dst, 8 * mb + 1); });
+    verify(dst - 1, n + 2, 0xa5);
+    segment.memsz = dst - base + n;
+    check(zero(dst, n) == dst);
+    verify(dst, n, 0);
+    verify(dst - 1, 1, 0xa5);
+    verify(dst + n, 1, 0xa5);
+
+    check(fill(dst, 0xa5, n) == dst);
     check(fill(dst, 0, n) == dst);
     verify(dst, n, 0);
     verify(dst - 1, 1, 0xa5);
@@ -442,10 +483,15 @@ void large_fill() {
     constexpr auto end = base + 3 * mb;
     rejects("memset_write_denied", [&] { fill(end - n + 1, 1, n); });
     verify(end - n + 1, 1, 0);
+    segment.memsz = 3 * mb + 1;
+    check(fill(end - n + 1, 0x5a, n - 1) == end - n + 1);
+    rejects("memset_write_denied", [&] { zero(end - n + 1, n); });
+    verify(end - n + 1, n - 1, 0x5a);
     engine->map(end, 4096, 4);
+    rejects("memset_write_denied", [&] { zero(end - n + 1, n); });
+    verify(end - n + 1, n - 1, 0x5a);
     rejects("memset_write_denied", [&] { fill(end - n + 1, 1, n); });
-    verify(end - n + 1, 1, 0);
-    verify(dst + n, 1, 0xa5);
+    verify(end - n + 1, n - 1, 0x5a);
     check(memory.fill(UINT64_MAX - 15, 1, 32) == cpu::CopyResult::overflow);
     auto allocation = heap.malloc(n - 1);
     rejects("invalid_scoped_memory_range", [&] { fill(allocation, 0, n); });
@@ -521,7 +567,9 @@ int main() try {
     search();
     sort_records<48,4>();
     sort_records<4990,2>();
-    live_sort_limits();
+    sort_limits(Limit::automatic, 16);
+    sort_limits(Limit::live, 128);
+    verified_records<4097>(ComparatorCase::automatic);
     verified_records<4990>(ComparatorCase::exact);
     verified_records<4990>(ComparatorCase::exact, true);
     verified_records<12>(ComparatorCase::modified, true);

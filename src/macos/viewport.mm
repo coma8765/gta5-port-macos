@@ -12,6 +12,7 @@ using namespace std::chrono_literals;
 @implementation PS5Viewport {
     id<MTLCommandQueue> _queue;
     dispatch_queue_t _worker;
+    dispatch_group_t _work;
     dispatch_source_t _timeout;
     id<MTLTexture> _texture;
     std::shared_ptr<ps5::macos::TextureCopy> _copy;
@@ -69,6 +70,7 @@ using namespace std::chrono_literals;
     if (_attempt) _attempt->cancelled.store(true);
     _attempt.reset();
     _texture = nil;
+    _work = nil;
     if (_timeout) dispatch_source_cancel(_timeout);
     _timeout = nil;
 }
@@ -123,6 +125,11 @@ using namespace std::chrono_literals;
 }
 
 - (void)presentTexture:(id<MTLTexture>)texture completion:(void (^)(NSString *))completion {
+    [self presentTexture:texture work:nil completion:completion];
+}
+
+- (void)presentTexture:(id<MTLTexture>)texture work:(dispatch_group_t)work
+            completion:(void (^)(NSString *))completion {
     if (_completion) return completion(@"presentation_busy");
     if (!_queue) return completion(@"no_command_queue");
     if (self.device != _queue.device ||
@@ -130,6 +137,7 @@ using namespace std::chrono_literals;
         return completion(@"unsupported_presentation_texture");
     _lastGood = nil;
     _texture = texture;
+    _work = work;
     _completion = [completion copy];
     _deadline = Clock::now() + 5s;
     const CGSize extent = CGSizeMake(texture.width, texture.height);
@@ -197,7 +205,8 @@ using namespace std::chrono_literals;
     auto queue = _queue;
     auto source = _texture;
     auto converter = _copy;
-    dispatch_async(_worker, ^{
+    auto work = _work;
+    auto copy = ^{
         @autoreleasepool {
             if (attempt->cancelled.load()) return;
             auto drawable = [layer nextDrawable];
@@ -216,15 +225,19 @@ using namespace std::chrono_literals;
                 return notify(false, 0, @"presentation_encoder");
             [command addCompletedHandler:^(id<MTLCommandBuffer> result) {
                 notify(true, 0, result.status == MTLCommandBufferStatusCompleted ? nil : @"presentation_command");
+                if (work) dispatch_group_leave(work);
             }];
             [drawable addPresentedHandler:^(id<MTLDrawable> result) {
                 notify(false, result.presentedTime, nil);
             }];
             if (attempt->cancelled.load()) return;
+            if (work) dispatch_group_enter(work);
             [command presentDrawable:drawable];
             [command commit];
         }
-    });
+    };
+    if (work) dispatch_group_async(work, _worker, copy);
+    else dispatch_async(_worker, copy);
 }
 
 - (void)poll {

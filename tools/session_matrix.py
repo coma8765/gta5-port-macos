@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -142,8 +143,49 @@ def launch(live, library, source, targets, expected, directory, warm, *, require
     return dict(counts, **{key: report[key] for key in routes})
 
 
+def arm_case(argv):
+    # This probe cannot reuse the menu matrix. CPU qualification and a
+    # title-code cache are independent, and the probe must never run a guest.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from arm_startup import CASES, preflight
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--arm-case', required=True, choices=CASES)
+    parser.add_argument('--build', type=Path, required=True)
+    parser.add_argument('--source', type=Path)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--cache-root', type=Path)
+    parser.add_argument('--replay', type=Path)
+    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--first', type=int)
+    parser.add_argument('--last', type=int)
+    args = parser.parse_args(argv)
+    if args.arm_case == 'optimized':
+        if (not args.replay or not args.reference or args.first is None or args.last is None or
+                args.source or args.output or args.cache_root):
+            parser.error('optimized needs --replay DIR --reference DIR --first N --last N')
+        from arm_runtime_criteria import main as criteria
+        return criteria([str(args.replay / 'stderr.log'), '--arm-case', 'optimized', '--build', str(args.build),
+                         '--reference', str(args.reference), '--first', str(args.first), '--last', str(args.last)])
+    if (not args.source or not args.output or args.replay or args.reference or
+            args.first is not None or args.last is not None):
+        parser.error('preflight needs --source IMAGE --output NEW_DIR')
+    if args.arm_case == 'warm' and not args.cache_root:
+        parser.error('warm needs --cache-root DIR')
+    try:
+        report = preflight(args.build, args.source, args.output, args.arm_case, args.cache_root)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc) if type(exc) is ValueError else 'preflight failed'
+        report = dict(status='unverified', reason=reason)
+    print(json.dumps(report, sort_keys=True))
+    return 1 if report['status'] == 'unsupported' else 2
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    if any(x == '--arm-case' or x.startswith('--arm-case=') for x in argv):
+        return arm_case(argv)
+    parser = argparse.ArgumentParser(description=__doc__,
+        epilog='For ARM preflight and replay controls see --arm-case cold --help.')
     for key in ("build", "shader-library", "animal", "pathless", "animal-reference", "pathless-reference", "output"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--session-seconds", type=session_seconds, default=1800,
@@ -186,4 +228,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

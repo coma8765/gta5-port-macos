@@ -83,14 +83,19 @@ def _edges(seq, continuations):
     raise ValueError('inconsistent graph terminator')
 
 
-def _partition(edges):
-    # Merge the hottest neighboring pair. PC order breaks every tie.
+def _partition(edges, *, entry=None):
+    # Merge the highest-weight neighboring pair. PC order breaks every tie.
     adj = defaultdict(Counter)
     for (u, v), weight in edges.items():
         if u != v:
             adj[u][v] += weight
             adj[v][u] += weight
     groups = {u: {u} for u in adj}
+    if entry is not None:
+        # A verified self-loop can form a complete static graph on its own.
+        for u, v in edges:
+            if u == v and u not in groups:
+                groups[u] = {u}
     heap = [(-w, u, v) for u in adj for v, w in adj[u].items() if u < v]
     heapify(heap)
     while heap:
@@ -113,8 +118,8 @@ def _partition(edges):
     for (u, v), weight in edges.items():
         if u in owner and owner[u] == owner.get(v):
             gain[owner[u]] += weight
-    order = sorted(gain, key=lambda k: (-gain[k], k))
-    return [groups[k] for k in order if len(groups[k]) >= 2][:MAX_GRAPHS]
+    order = sorted(gain, key=lambda k: (entry not in groups[k], -gain[k], k))
+    return [groups[k] for k in order if entry is not None or len(groups[k]) >= 2][:MAX_GRAPHS]
 
 
 def _size(pc, seq, starts, spans):
@@ -151,21 +156,50 @@ def select(blocks, spans, words, continuations, *, weights=None):
     hot = {edge: n for edge, n in hits.items() if n >= 2}
     if weights is not None:
         weights.update(hot)
+    return _graphs(blocks, spans, legal, hot, visits=visits)
+
+
+def select_static(blocks, spans, continuations, entry):
+    """Partition verified adjacencies without collecting or inventing visits."""
+    if type(entry) is not int or not 0 < entry < LIMIT:
+        raise ValueError('invalid static graph entry')
+    legal = {pc: _edges(seq, continuations) for pc, seq in blocks.items()}
+    # Each distinct legal adjacency contributes one unit of connectivity.
+    edges = {(u, v): 1 for u, (_, targets) in legal.items() for v in targets if v in blocks}
+    return _graphs(blocks, spans, legal, edges, entry=entry)
+
+
+def _graphs(blocks, spans, legal, edges, *, visits=None, entry=None):
     starts = [pc for pc, _ in spans]
+    groups = _partition(edges, entry=entry)
+    if visits is None:
+        owner = {u: k for k, group in enumerate(groups) for u in group}
+        external = {entry} | {v for u, v in edges if owner.get(u) != owner.get(v)}
     graphs = []
-    for group in _partition(hot):
-        incoming = {u: visits[u] for u in group}
+    for group in groups:
         targets = {}
         for u in group:
             kind, permitted = legal[u]
-            choices = {v for v in permitted if v in group and (u, v) in hot}
+            choices = {v for v in permitted if v in group and (u, v) in edges}
             if kind == 'ret':
-                choices = sorted(choices, key=lambda v: (-hot[u, v], v))[:MAX_RETURNS]
+                choices = sorted(choices, key=lambda v: (-edges[u, v], v))[:MAX_RETURNS]
             targets[u] = sorted(choices)
+        if visits is None:
+            # Preserve external ingress and starts after a checked gap.
+            interior = {v for dests in targets.values() for v in dests}
+            candidates = (group - interior) | (group & external)
+            roots = sorted(candidates, key=lambda u: (u != entry, u))[:MAX_ROOTS]
+            if not any(targets[u] for u in roots):
+                # A closed loop can have a lower-address exit. Choose a root
+                # with a real internal edge instead of emitting only the exit.
+                roots = roots[:MAX_ROOTS-1] + [min(u for u in group if targets[u])]
+        else:
             # All remaining visits entered from outside the retained edges.
-            for v in targets[u]:
-                incoming[v] -= hot[u, v]
-        roots = sorted(group, key=lambda u: (-incoming[u], -visits[u], u))[:MAX_ROOTS]
+            incoming = {u: visits[u] for u in group}
+            for u in group:
+                for v in targets[u]:
+                    incoming[v] -= edges[u, v]
+            roots = sorted(group, key=lambda u: (-incoming[u], -visits[u], u))[:MAX_ROOTS]
         live, todo = set(roots), list(roots)
         while todo:
             for v in targets[todo.pop()]:

@@ -7,6 +7,7 @@ using LegacyServices = std::map<std::string, uint64_t>;
 bool valid_runtime_address(const Plan&, const Provider&);
 std::string qualify_native(const Plan&, const std::vector<NativeDependency>&, LinkOptions&);
 Module inspect_scoped(std::span<const uint8_t>, NativeImports&);
+void validate_writes(const Mapping&);
 std::string qualify_scoped(const Plan&, const NativeImports&, const std::vector<NativeDependency>&,
                            LinkOptions&, std::set<std::string>&);
 void link(Plan&, const LinkOptions&, const LegacyServices&, const NativeImports&);

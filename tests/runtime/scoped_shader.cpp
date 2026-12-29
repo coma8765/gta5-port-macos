@@ -1,4 +1,5 @@
 #include "scoped_image_store.hpp"
+#include "scoped_live.hpp"
 #include "checkpoint/archive.hpp"
 #include "scoped_texel.hpp"
 #include "scoped_extra_inputs.hpp"
@@ -569,17 +570,29 @@ void registry_limits(cpu::Engine& engine) {
         return (addr >= start && addr + bytes <= start + length) ||
                (addr >= program && addr + bytes <= program + span);
     };
-    for (bool extended : {false,true}) {
-        services::ScopedShader registry(extended);
+    using runtime::live_profile::Checkpoints;
+    Checkpoints automatic;
+    automatic.apply_automatic_defaults();
+    check(!automatic.large_mappings, "automatic shaders changed mapping policy");
+    for (auto options : {Checkpoints{.extended_mappings=true}, Checkpoints{.load="previous"},
+                         Checkpoints{.save="next"}, Checkpoints{.observe=1}}) {
+        options.apply_automatic_defaults();
+        check(!options.expanded_shader_registry(), "explicit extended or checkpoint shader policy");
+    }
+
+    // 4097 small headers stay below both metadata budgets, isolating the entry limit.
+    for (bool expanded : {false, true}) {
+        const auto options = expanded ? automatic : Checkpoints{};
+        services::ScopedShader registry(options.expanded_shader_registry());
         for (unsigned i=0; i<4097; ++i) {
             const auto at = start + i*sizeof(Image);
             engine.write(at, fixture());
             auto create = [&] { registry.create(memory, output, at, program + i*2048, owned); };
-            if (i == 4096 && !extended) rejects("shader_registration_limit", create);
+            if (i == 4096 && !expanded) rejects("shader_registration_limit", create);
             else create();
         }
-        check(bool(registry.lookup(start + 4096*sizeof(Image))) == extended, "shader registration limit");
-        if (!extended) continue;
+        check(bool(registry.lookup(start + 4096*sizeof(Image))) == expanded, "shader registration limit");
+        if (!expanded) continue;
 
         char path[] = "scoped-shader-XXXXXX";
         const int fd = mkstemp(path);
@@ -588,7 +601,7 @@ void registry_limits(cpu::Engine& engine) {
         check(unlink(path)==0, "reserve checkpoint path");
         struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
         checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(registry); });
-        services::ScopedShader restored(true), ordinary;
+        services::ScopedShader restored(Checkpoints{.large_mappings=true}.expanded_shader_registry()), ordinary;
         rejects("checkpoint_shader_limit", [&] {
             checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(ordinary); });
         });

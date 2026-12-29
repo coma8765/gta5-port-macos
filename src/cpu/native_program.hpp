@@ -1,0 +1,69 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <type_traits>
+
+namespace ps5::cpu::arm_native {
+
+// Versioned program metadata contains only values. Linked code and any
+// future loader bind ordinals to host symbols separately, inside the CPU.
+enum class Ownership : uint32_t { checked, standalone, owner };
+enum class Services : uint32_t { checked_scalar_v1 = 1 };
+enum class Exit : uint32_t { service, stop, yield, cancelled, invalidated, fetch, fence, unsupported };
+
+struct Image {
+    uint64_t base{}, size{};
+    std::array<uint8_t, 32> sha256{};
+};
+
+struct Relocation {
+    enum class Target : uint32_t { entry, service };
+    uint64_t code_offset;
+    Target target;
+    uint32_t ordinal;
+};
+
+struct ProgramDescriptor {
+    static constexpr uint32_t version = 1, compiler = 1;
+    static constexpr uint64_t arm64 = 1, neon = 2;
+    uint32_t abi{version}, generator{compiler};
+    uint64_t required_cpu{arm64 | neon};
+    Ownership ownership{};
+    Services services{Services::checked_scalar_v1};
+    Image image{};
+
+    constexpr bool compatible(uint64_t host) const {
+        if (abi != version || generator != compiler || !(required_cpu & arm64) || (required_cpu & ~host) ||
+            services != Services::checked_scalar_v1) return false;
+        if (ownership == Ownership::owner)
+            return image.base && image.base < (1ULL << 47) && image.size &&
+                   image.size <= (1ULL << 47) - image.base && image.size <= (64ULL << 20);
+        return (ownership == Ownership::checked || ownership == Ownership::standalone) &&
+               !image.base && !image.size;
+    }
+};
+static_assert(sizeof(ProgramDescriptor) == 72 && sizeof(Relocation) == 16);
+static_assert(std::is_trivially_copyable_v<ProgramDescriptor>);
+
+constexpr ProgramDescriptor owner_descriptor(uint32_t version, uint32_t generator, uint64_t base,
+                                              uint64_t size, std::array<uint8_t, 32> digest) {
+    return {.abi=version, .generator=generator, .ownership=Ownership::owner, .image={base, size, digest}};
+}
+
+// Session-only ABI v1. Each bank borrows 16 GPRs and the two 16x128-bit
+// halves of the owned YMM bank. Flags are compact x86 EFLAGS. Every exit
+// publishes the next PC, remaining charge and sticky vector dirty mask.
+// TLS is read-only. No pointer in this structure is persistent metadata.
+struct Bank {
+    uint64_t* gpr;
+    void* lo;
+    void* hi;
+    uint64_t pc, left, tls;
+    uint32_t flags, mxcsr;
+    bool fp_enabled;
+    uint16_t dirty{};
+};
+static_assert(std::is_standard_layout_v<Bank> && sizeof(Bank) == 64);
+
+}

@@ -209,6 +209,21 @@ std::vector<Provider> guest_exports(const Mapping& image) {
     return result;
 }
 
+static Mapping main_mapping(std::string entry, Module module) {
+    const uint64_t bias = module.elf_type == 2 ? 0 : 0x800000;
+    return {std::move(entry), std::move(module), bias, {}, {}};
+}
+
+Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImports* evidence) {
+    // Scoped inspection also rejects duplicate relocation tags and table aliasing.
+    NativeImports imports;
+    auto image = main_mapping(std::move(entry), inspect_scoped(file, imports));
+    validate(image, {});
+    validate_writes(image);
+    if (evidence) *evidence = std::move(imports);
+    return image;
+}
+
 static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
                        const LegacyServices& services) {
     Plan result;
@@ -217,8 +232,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
         auto data = read(entry);
         if (!data) throw std::runtime_error("missing_entry");
         auto module = options.scoped_native ? inspect_scoped(*data, scoped) : inspect(*data);
-        uint64_t bias = module.elf_type == 2 ? 0 : 0x800000;
-        result.modules.push_back({entry, std::move(module), bias, {}, {}});
+        result.modules.push_back(main_mapping(entry, std::move(module)));
     } catch (const std::runtime_error& error) {
         result.blockers.push_back(entry + ":" + error.what());
         return result;

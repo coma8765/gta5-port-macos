@@ -1,4 +1,4 @@
-"""Generate paired loops, then independently check real execution counters."""
+"""Compare profile-fed and static ARM programs against independent retirement counters."""
 import json
 import os
 from pathlib import Path
@@ -9,9 +9,33 @@ import tempfile
 
 BASE = 0x1900000
 ROUNDS = 31
+# Reusable S0 input. EAX=0xffffffff, EDX=1, ECX=31. The four instructions
+# retire 124 times in total, then INT3 observes EAX=0x69 and ECX=0.
+LOOP = bytes.fromhex('01d0 83f055 83e901 75f6 cc')
+CHECKED_OFFSET = 160
 
 
-def generate(header, include):
+def write_image(include, image, *, loop_only):
+    include.write_text(f'constexpr uint64_t code = {BASE}, rounds = {ROUNDS};\n'
+                       f'constexpr bool loop_only = {str(loop_only).lower()};\n'
+                       f'constexpr uint64_t checked_offset = {CHECKED_OFFSET};\n'
+                       'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
+
+
+def generate_static(header, include, flags=()):
+    # The compiler receives only the raw loop, load address and entry.
+    tool = Path(__file__).resolve().parents[2] / 'tools' / 'arm_native.py'
+    with tempfile.TemporaryDirectory() as folder:
+        rx, generated = Path(folder) / 'rx', Path(folder) / 'static.hpp'
+        rx.write_bytes(LOOP)
+        subprocess.run([sys.executable, '-B', tool, '--static', rx,
+                        '--base', str(BASE), '--entry', str(BASE), *flags,
+                        '--output', generated], check=True)
+        header.write_bytes(generated.read_bytes())
+    write_image(include, LOOP, loop_only=True)
+
+
+def generate(header, include, flags=()):
     tools = Path(__file__).resolve().parents[2] / 'tools'
     sys.path.insert(0, str(tools))
     from arm_native import decoder
@@ -31,14 +55,16 @@ def generate(header, include):
 
     # Identical ADD EAX,EDX / XOR EAX,85 / SUB ECX,1 / JNZ loops.
     # Only the second profile omits the XOR. Both use the live INT3.
-    loop = '01d0 83f055 83e901 75f6 cc'
-    program(0, loop)
-    program(32, loop, 2, 5)
+    program(0, LOOP.hex())
+    program(32, LOOP.hex(), 2, 5)
     # Keep dirty YMM0 across the gap. LAHF sees the carry from ADD
     # on the reference path. A separate read tests a real data fault.
     program(64, 'c5fe6f07 01d0 83f055 83e901 c5fe7f06 cc', 6, 9)
     program(96, '01d0 9f 83e901 cc', 2, 3)
     program(128, '01d0 418b00 83e901 cc', 2, 5)
+    # Same work inside the admitted image, deliberately absent from the profile.
+    image.extend(b'\xcc' * (CHECKED_OFFSET - len(image)))
+    image.extend(LOOP)
     # A former launcher published a service tail outside the image.
     # Its absence in this session must not veto the generated loops.
     span(32768, bytes.fromhex('4489d8c3'))
@@ -53,27 +79,29 @@ def generate(header, include):
         subprocess.run([sys.executable, '-B', tools/'arm_native.py',
                         '--profile', root, '--warm-sites', root/'sites', '--include-startup',
                         '--startup-text', str(BASE), root/'rx', '--graph-trace', root/'trace',
-                        '--output', root/'combined.hpp'], check=True)
+                        *flags, '--output', root/'combined.hpp'], check=True)
         header.write_bytes((root/'combined.hpp').read_bytes())
-    include.write_text(f'constexpr uint64_t code = {BASE}, rounds = {ROUNDS};\n'
-                       'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
+    write_image(include, image, loop_only=False)
 
 
-def run(exe, benchmark=False, split=False):
+def run(exe, benchmark=False, reject=None, static=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
                PS5_FEX_TIMING=str(int(not benchmark)))
     cmd = [exe, '--benchmark'] if benchmark else [exe]
-    if split:
-        cmd.append('--split')
+    if reject:
+        cmd.append(reject)
     proc = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
         proc.check_returncode()
     warm, = [line for line in proc.stderr.splitlines() if line.startswith('ARM_WARM ')]
-    if int(dict(item.split('=') for item in warm.split()[1:])['wall_ns']) <= 0:
+    preparation = dict(item.split('=') for item in warm.split()[1:])
+    if int(preparation['wall_ns']) <= 0:
         raise RuntimeError('missing ARM preparation time')
+    if static and (int(preparation['regions']) or 'ARM_OFFLINE ' in proc.stderr):
+        raise RuntimeError('unexpected warm hints in static fixture')
     if benchmark:
         return
 
@@ -85,20 +113,53 @@ def run(exe, benchmark=False, split=False):
         if not ok:
             raise RuntimeError(f'{why}\n{proc.stderr}')
 
-    if split:
+    if reject:
         arm, = rows('ARM_NATIVE')
+        fex, = rows('FEX_FRAME')
+        owner, = rows('ARM_OWNER')
         require(arm[2:5] == [0, 0, 0] and arm[5] == arm[6] > 0 and arm[7] == 4*ROUNDS,
-                'split image did not fall back to checked FEX')
+                f'{reject} retired generated code or lost checked work')
+        require(owner[1] == 0 and owner[2] > 0 and fex[1:3] == [4*ROUNDS+1, 4*ROUNDS]
+                and fex[3] > 0 and not fex[19], f'{reject} did not use checked FEX')
+        require(rows('ARM_REGIONS') == [[1, 0, 0, 0]], f'{reject} executed a region')
+        return
+
+    if static:
+        arm, = rows('ARM_NATIVE')
+        fex, = rows('FEX_FRAME')
+        regions, = rows('ARM_REGIONS')
+        require(rows('ARM_OWNER') == [[1, 1, 0, 0]], 'static loop left its owner')
+        require(arm[0] == fex[0] == 1 and arm[2:4] == [1, 4*ROUNDS] and
+                arm[4] > 0 and arm[5] > 0 and arm[6:8] == [0, 0],
+                'missing static program retirement')
+        require(fex[1:4] == [4*ROUNDS+1, 4*ROUNDS, 0] and not fex[19],
+                'static loop used checked execution or lost charges')
+        # A generated ordinary block could also retire the entire loop.
+        # Only executed graph nodes count toward region coverage here.
+        require(regions[0] == 1 and 0 < regions[1] <= regions[2] <= arm[4] and
+                0 < regions[3] <= arm[3], 'no executed static graph')
         return
 
     def deltas(tag):
         frames = rows(tag)
-        require([r[0] for r in frames] == list(range(1, 10)), tag)
+        require([r[0] for r in frames] == list(range(1, 11)), tag)
         return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
 
     arm, fex = deltas('ARM_NATIVE'), deltas('FEX_FRAME')
     owner = deltas('ARM_OWNER')
+    summary, = [dict(item.split('=') for item in line.split()[1:])
+                for line in proc.stderr.splitlines() if line.startswith('ARM_CHECKED_SUMMARY ')]
+    counts = {key: int(value) for key, value in summary.items()}
+    require(counts['requests'] == sum(frame[3] for frame in owner) ==
+            counts['missing'] + counts['zero'], 'incomplete owner fallback accounting')
+    require(2*ROUNDS <= counts['reentries'] <= counts['steps'] < counts['requests'],
+            'lost productive re-entry or failed recovery')
     require(owner[0][1:] == [1, 0, 0], 'checked adapter in native-only loop')
+    # FEX_FRAME.native pools both engines. The owner can run without a
+    # single generated instruction, even with a matching image.
+    require(owner[9][1:] == [1, 0, 4*ROUNDS] and arm[9][2:5] == [0, 0, 0]
+            and arm[9][7] == 4*ROUNDS and fex[9][1:3] == fex[0][1:3]
+            and fex[9][3] >= 4*ROUNDS and not fex[9][19], 'checked-only retirement')
     require(owner[1][1:] == [1, 0, ROUNDS], 'mixed ownership')
     require(owner[6][1] == 0 and owner[6][2] > 0 and owner[7][1:3] == [2, 1],
             'stale generation failed to recover after bounded refresh')
@@ -107,7 +168,7 @@ def run(exe, benchmark=False, split=False):
     for tag in ('ARM_DEADLINE', 'ARM_DUE'):
         # Both finite runs poll on quantum entry. Only the two-charge
         # refresh reaches its last-instruction adapter poll.
-        expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE')]
+        expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE'), 0]
         require([r[:2] for r in rows(tag)] == [[n, v] for n, v in enumerate(expected, 1)], tag)
 
     # A gap splits productive entries, never internal edges. The last
@@ -131,10 +192,17 @@ def run(exe, benchmark=False, split=False):
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == '--generate':
-        generate(Path(sys.argv[2]), Path(sys.argv[3]))
+    if sys.argv[1] in ('--generate', '--generate-static'):
+        if sys.argv[4:] not in ([], ['--dispatch-stats']):
+            raise SystemExit('unexpected fixture generator flags')
+        generator = generate_static if sys.argv[1] == '--generate-static' else generate
+        generator(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
+    elif sys.argv[2:] == ['--static']:
+        run(sys.argv[1], static=True)
+        run(sys.argv[1], reject='--wrong-image', static=True)
     elif sys.argv[2:] == ['--benchmark']:
         run(sys.argv[1], benchmark=True)
     else:
         run(sys.argv[1])
-        run(sys.argv[1], split=True)
+        run(sys.argv[1], reject='--split')
+        run(sys.argv[1], reject='--wrong-image')

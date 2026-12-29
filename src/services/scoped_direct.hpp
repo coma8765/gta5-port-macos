@@ -6,6 +6,10 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#if PS5_TRACE_SCOPED_MAP
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <new>
 #include <stdexcept>
 #include <string_view>
@@ -46,7 +50,7 @@ public:
     static constexpr uint64_t capacity = 13824ull << 20;
     static constexpr size_t max_blocks = 4096;
 
-    // Opt-in live sessions can track one disjoint allocation or pin per
+    // Non-checkpoint live sessions can track one disjoint allocation or pin per
     // physical page. Grow metadata on demand without increasing the pool.
     static ScopedDirect large() {
         ScopedDirect result;
@@ -195,6 +199,23 @@ private:
         });
     }
 
+    enum class MetadataFailure { ledger, reserve };
+#if PS5_TRACE_SCOPED_MAP
+    unsigned traced_failures{};
+#endif
+    uint32_t allocation_failure([[maybe_unused]] MetadataFailure cause) noexcept {
+#if PS5_TRACE_SCOPED_MAP
+        const auto* option = std::getenv("PS5_TRACE_SCOPED_MAP");
+        if (option && std::string_view(option) == "1" && traced_failures < 16) {
+            ++traced_failures;
+            std::fprintf(stderr, "SCOPED_DIRECT_FAILURE reason=%s result=%08x live=%zu limit=%zu\n",
+                         cause == MetadataFailure::ledger ? "ledger" : "reserve",
+                         no_memory, blocks.size(), block_limit);
+        }
+#endif
+        return no_memory;
+    }
+
     uint32_t allocate(cpu::GuestMemory& memory, uint64_t length, uint64_t alignment,
                       uint32_t type, uint64_t output, uint64_t lower = 0, uint64_t upper = capacity,
                       bool pooled = false) {
@@ -225,7 +246,7 @@ private:
             }
         }
         if (start > upper || length > upper - start) return exhausted;
-        if (blocks.size() >= block_limit) return no_memory;
+        if (blocks.size() >= block_limit) return allocation_failure(MetadataFailure::ledger);
         if (output > UINT64_MAX - 7) return fault;
 
         // Secure metadata space before copy-out. Inserting a trivial Block
@@ -235,7 +256,7 @@ private:
             if (blocks.size() == blocks.capacity())
                 blocks.reserve(std::min(block_limit, blocks.size() * 2 + 1));
         } catch (const std::bad_alloc&) {
-            return no_memory;
+            return allocation_failure(MetadataFailure::reserve);
         }
         static_assert(std::endian::native == std::endian::little);
         const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(start);
