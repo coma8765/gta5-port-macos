@@ -37,7 +37,7 @@ struct Result { uint64_t value, rhs; };
 // Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, logic, dec };
+enum class Flags { none, add, sub, logic, dec, imul };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
@@ -226,6 +226,36 @@ struct Builder {
         for (unsigned i=1; (value>>=16)!=0; ++i)
             word(0xf2800000 | (i<<21) | ((value & 0xffff)<<5) | dst); // MOVK
     }
+    // REX.W, ModRM register only. Read both inputs before either write,
+    // including F7 /5 where the source may itself be RAX or RDX.
+    unsigned imul(Block& b, std::span<const uint8_t> s, unsigned i, unsigned op, unsigned rex) {
+        const bool pair=op==0xf7;
+        const unsigned n=op==0x69?4:op==0x6b?1:0;
+        if (i+n>=s.size()) return 0;
+        const unsigned modrm=s[i++];
+        if (modrm<0xc0 || (pair && (modrm&0x38)!=0x28)) return 0;
+        const unsigned src=(modrm&7) | ((rex&1)<<3);
+        const unsigned dst=pair ? 0 : ((modrm>>3)&7) | ((rex&4)<<1);
+        load(src,8,true);
+        if (n) {
+            uint64_t raw{};
+            std::memcpy(&raw,s.data()+i,n);
+            const auto factor=integer::sext(raw,8*n);
+            if (factor>>63) {
+                word(0x92800009 | ((~factor&0xffff)<<5)); // MOVN X9,#imm16
+                if ((factor>>16 & 0xffff)!=0xffff)
+                    word(0xf2a00009 | ((factor>>16 & 0xffff)<<5)); // MOVK X9,#imm16,LSL #16
+            } else literal(9,factor);
+        } else load(dst,9,true);
+        word(0x9b097d0a); // MUL X10,X8,X9
+        word(0x9b497d09); // SMULH X9,X8,X9
+        store(dst,10);
+        if (pair) store(2,9);
+        if (!resident) word(0xa900244a); // STP X10,X9,[X2]
+        b.flags=Flags::imul;
+        b.bits=64;
+        return i+n;
+    }
     void push_x8() {
         word(0xc89ffc28); // STLR X8,[X1]
         load(4,8,true);
@@ -410,6 +440,9 @@ struct Builder {
             return v;
         };
         if (op==0x90 && !rex) { word(0xd503201f); return i; }
+        if (wide && (op==0x69 || op==0x6b || op==0xf7 ||
+                     (op==0x0f && i<s.size() && s[i]==0xaf)))
+            return imul(b,s,i+(op==0x0f),op,rex);
         if (op>=0xb8 && op<=0xbf) {
             if (s.size()-i < bits/8) return 0;
             literal(8,immediate(bits/8));
@@ -1077,8 +1110,14 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
             bank.gpr[4]+=8;
         }
-        if (b->flags==Flags::logic) integer::logic(bank.flags,result.value,b->bits);
-        else if (b->flags!=Flags::none) {
+        if (b->flags==Flags::logic || b->flags==Flags::imul) {
+            // Checked FEX and Unicorn derive SF/ZF/PF from the low half
+            // and clear AF. IMUL sets CF and OF if the high half differs
+            // from the sign extension of the low half.
+            integer::logic(bank.flags,result.value,b->bits);
+            if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
+                bank.flags|=0x801;
+        } else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
             integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);

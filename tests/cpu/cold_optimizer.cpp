@@ -95,6 +95,21 @@ void compare(std::span<const uint8_t> image, bool benchmark) {
     f.hot.report(0);
 }
 
+void multiply() {
+    // The odd initial RAX reaches zero after 64 doublings. The final
+    // product is -2^64, so the low half is zero and both CF and OF are set.
+    constexpr uint8_t image[]{0x48,0x0f,0xaf,0xc2,0x75,0xfa,0xcc};
+    Fixture f(image);
+    f.hot.hint_register_loop(pc,6,f.memory.text_epoch());
+    const auto expected=f.run(f.baseline,0);
+    check(!expected.regs[0] && expected.flags==0x847 && expected.next==pc+6 &&
+          expected.left==UINT64_MAX-128 && expected==f.run(f.hot,0),"IMUL backedge");
+    f.drain();
+    check(f.hot.promotions().published==1 && f.run(f.hot,0)==expected,"promoted IMUL flags");
+    for (unsigned budget=124;budget<=128;++budget)
+        check(f.run(f.hot,0,budget)==f.run(f.baseline,0,budget),"promoted IMUL budget");
+}
+
 void hint_and_remap() {
     Fixture f;
     const auto& h=f.hot.promotions();
@@ -165,6 +180,7 @@ int main(int argc,char** argv) try {
                        std::span<const uint8_t>(dec)}) compare(image,bench);
     compare(widen,false);
     hint_and_remap();
+    multiply();
     cancel();
     for (unsigned i=0;i<8;++i) {
         std::jthread other(pressure);
