@@ -128,9 +128,11 @@ def static_inventory(header, data, entry, *, seeds=(), providers=()):
         require(length and len(code) == length and code == data[offset:offset + length])
         emitted.extend(pcs(code, base + offset))
         pos += length
+    public = [base + struct.unpack_from('<I', package, pos + 8*i)[0] for i in range(entries)]
+    require(len(set(public)) == entries and set(public) <= set(emitted))
     # No bridges or trained fallback hints in a static owner.
     require(package[pos + 8 * entries:] == bytes(12))
-    return dict(base=base, size=size, sha256=digest.hex(), emitted=emitted,
+    return dict(base=base, size=size, sha256=digest.hex(), emitted=emitted, public_entries=public,
                 discovered=[pc for r in rows for pc in pcs(bytes.fromhex(r['hex']), r['pc'])],
                 lowered=[i.address for seq in blocks.values() for i, *_ in seq])
 

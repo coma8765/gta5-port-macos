@@ -293,7 +293,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
 
 
 def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
-         stack=False, offsets=None,
+         stack=False, offsets=None, call_events=False,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
          arm_runtime=False, image=None, units=None, resume_all=False):
@@ -303,6 +303,10 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         raise ValueError('data offsets require graph offsets')
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
+    if call_events:
+        if not arm_runtime or regions or units:
+            raise ValueError('call audit requires a trained graph owner')
+        yield '#define PS5_ARM_CALL_PLAN 1'
     linkage = "" if units else "static "
     # Keep the capability in the preamble, before variable-length warm data.
     if arm_runtime:
@@ -398,7 +402,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         if units:
             units.function()
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
-                                          arm_runtime=arm_runtime, ordinal=ordinal, linkage=linkage,
+                                          arm_runtime=arm_runtime, ordinal=ordinal, linkage=linkage, call_events=call_events,
                                           dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
@@ -456,7 +460,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
-        fast = native_frame.trace(seq, blocks, shortcuts, dispatch_stats=dispatch_stats, data_offsets=data_offsets)
+        fast = native_frame.trace(seq, blocks, shortcuts, call_events=call_events, dispatch_stats=dispatch_stats, data_offsets=data_offsets)
         if fast and split:
             yield '  if constexpr (!Resume) {'
         yield from fast
@@ -500,6 +504,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 # Materialize PC and remaining budget only at an edge or a
                 # guard failure. A resume path includes only its own prefix.
                 yield '    '+line.replace('m.r[', 'regs[').replace('return;', exit_at)
+            if call_events and i.mnemonic == 'call':
+                yield '    ' + native_region.call_event(edges)
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
                 if compiled_services and (call := native_region.service_call(i)):
@@ -556,6 +562,7 @@ def main(*, seeds=(), providers=(), units=None):
                           'compiled services and verified page bridges (default with graph trace and startup text)')
     cli.add_argument('--compiled-services', action='store_true',
                      help='emit guarded service calls at indirect PLT exits (requires the ARM runtime preset)')
+    cli.add_argument('--call-events', action='store_true', help='audit committed guest calls on a trained graph owner')
     cli.add_argument('--dispatch-stats', action='store_true',
                      help='instrument internal guest transfers for PS5_ARM_DISPATCH_STATS')
     cli.add_argument('--warm-sites', type=Path,
@@ -609,6 +616,8 @@ def main(*, seeds=(), providers=(), units=None):
         args.arm_runtime = True
     elif args.entry is not None:
         cli.error('--entry requires --static')
+    if args.call_events and (args.static or not args.graph_trace or not args.startup_text or args.graph_stack_ranges):
+        cli.error('--call-events requires a trained graph owner')
     if args.blocks is None:
         args.blocks = 1000
     if args.graph_trace and args.startup_text and not args.graph_stack_ranges:
@@ -784,7 +793,7 @@ def main(*, seeds=(), providers=(), units=None):
         if units:
             units.start(f, len(blocks))
         for line in emit(blocks, spans, observed, regions, graphs, compiled_services=args.compiled_services,
-                         dispatch_stats=args.dispatch_stats, stack=args.graph_stack_ranges,
+                         dispatch_stats=args.dispatch_stats, stack=args.graph_stack_ranges, call_events=args.call_events,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,

@@ -185,6 +185,52 @@ the synthetic profile. This proves retirement, not graph coverage.
    attempts divided by productive ARM entries plus checked attempts including
    zero-progress retries. Publish only aggregate evidence.
 
+## Compare the four rendered replays (#1269)
+
+Start with the [181-flip diagnostic](#require-native-execution-in-scoped-benchmarks).
+Keep it separate from the rendered replays. After a complete diagnostic,
+use the frozen protocol above and keep each private replay in its own
+`fex_bench` output directory. Save the chosen runtime settings in
+`options.json` alongside the inputs, context, load monitor and exit status.
+Use the same settings across runs except for these switches.
+
+| Setting | Timing | Dispatch diagnostic |
+| --- | --- | --- |
+| PS5_FEX_TIMING | 0 | 1 |
+| PS5_EXPERIMENT_ARM_OUTER_UPPER | 1 | unset |
+| PS5_ARM_DISPATCH_STATS (build) | OFF | ON |
+
+Set PS5_EXPERIMENT_ARM_STATIC=1 only for the static worker. Use
+PS5_EXPERIMENT_ARM_HOST_TIMING=1 in both modes. Keep the selected
+executable digest private. Do not pass profiles or warm hints to static
+generation. Compare each cache condition separately.
+
+```sh
+python3 -B tools/arm_qualification.py "$TRAINED" "$STATIC" "$TRAINED_DIAG" "$STATIC_DIAG"
+```
+
+The report compares guest state, rendered captures, service counts, worker
+counts and guest charges across all four launches. The timing pair supplies
+CPU upper bounds and GPU-adjusted host costs. The diagnostic pair supplies
+dispatch and instruction shares. The worst interval and number of misses
+remain visible even if the pooled share is below 1%. A successful command
+means the evidence was comparable. Inspect the individual thresholds.
+
+The trace buffer holds 4,194,304 events per return. The comparison lists
+saturated pre-window returns in `dispatch.counter_only_frames`. It still
+checks the counters against cumulative deltas and requires the timing and
+diagnostic runs for each owner to agree on every return. Any saturation
+inside gameplay, missing record or malformed overflow fails comparison.
+The standalone runtime criteria continue to require complete traces.
+
+Keep separate receipts for the Release configuration, cold and warm
+preparation, admission and first flip. Checked compilation excludes external
+generation and linking (#1258). Worker counts alone cannot prove thread
+identity or eliminate serialization (#1249). The synthetic
+`runtime.static_worker` test compares A → B → warm A with reference service
+and lifecycle records. Neither this fixture nor a replay comparison
+establishes the held-out coverage or the complete #1250 gameplay gate.
+
 ## Build an owner program from one RX image
 
 The compiler CLI accepts loader-confirmed file-backed bytes at their runtime
@@ -308,3 +354,22 @@ proposals and per-source counts. An omitted category contributes zero.
 Aliases retain source labels. Discovery decides which proposals survive
 instruction conflicts and the shared budget. An oversized batch falls back
 to entry traversal. No metadata is a visit count or runtime admission proof.
+
+### Held-out guest calls
+
+Generate a separate trained graph owner with `--call-events` and compile
+the owner and CPU library with `PS5_ARM_CALL_AUDIT` defined. Under the
+exclusive replay lease set `PS5_ARM_CALL_FILE` to the absolute path of
+`calls.bin` inside a fresh private replay directory. Each return from
+1881 through 1940 publishes a numbered file. Keep the inputs and all
+numbered files local. Never use this build for timing.
+
+Run `python3 -B tools/arm_call_coverage.py RUN INVENTORY RX TRAINED_HEADER`
+with the static inventory from `static_coverage.static_inventory`.
+Each committed guest CALL contributes its destination once. Jumps,
+tail transfers, returns and the initial PC contribute nothing. The reader
+requires complete boundaries, reconciled execution counts and a matching
+image. Overflow, missing files, checked retirements or ambiguous fallback
+instructions invalidate the window. The 99% set uses the same weighted
+ordering as instruction coverage. A miss at the public entry stage is an
+emitted interior. Actual runtime admission remains unknown.

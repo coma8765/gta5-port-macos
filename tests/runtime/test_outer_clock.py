@@ -33,18 +33,23 @@ def log(*samples):
     return result
 
 
+def upper_log(*samples):
+    data = []
+    for f, z, c in samples:
+        frame = dict(f, cpu_timing='upper_only', fast_service_returns=1)
+        del frame['unicorn_us']
+        clock = dict(c, checked=2, runtime_ns=c['engine_ns'] + c['dispatch_ns'] + c['other_ns'])
+        data.append('ARM_UPPER ' + ' '.join(f'{k}={clock[k]}' for k in outer.UPPER_FIELDS) + '\n')
+        data.extend(lines((frame, z)))
+    return data
+
+
 class OuterClock(unittest.TestCase):
     def test_upper_only(self):
         a = sample(lag=1, cross=True)
         b = sample(2, 1, False, a[0])
         full = outer.measure(log(a, b), 1, 2, True)
-        data = []
-        for f, z, c in (a, b):
-            frame = dict(f, cpu_timing='upper_only', fast_service_returns=1)
-            del frame['unicorn_us']
-            clock = dict(c, checked=2, runtime_ns=c['engine_ns'] + c['dispatch_ns'] + c['other_ns'])
-            data.append('ARM_UPPER ' + ' '.join(f'{k}={clock[k]}' for k in outer.UPPER_FIELDS) + '\n')
-            data.extend(lines((frame, z)))
+        data = upper_log(a, b)
         result = outer.measure(data, 1, 2, rows=True, upper_only=True)
         self.assertEqual(result['cpu_timing'], 'upper_only')
         self.assertEqual(result['totals']['checked'], 4)
