@@ -34,6 +34,11 @@ add_test(NAME gpu.analyze_shaders COMMAND "${Python3_EXECUTABLE}" -B
 add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_extract_graphics.py")
 
+add_test(NAME gpu.shader_export_worker COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+    test_export_shader_projection test_dynamic_storage_proof test_metal_pack test_metal_artifact_cache)
+set_tests_properties(gpu.shader_export_worker PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tools/anyps5" TIMEOUT 90)
+
 add_test(NAME services.trace COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/service_trace.py")
 

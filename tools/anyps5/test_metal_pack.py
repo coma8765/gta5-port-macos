@@ -42,14 +42,17 @@ class CompilerTests(unittest.TestCase):
         def identify(cached):
             return metal_pack._identify(*self.worker.tools, True, True, True, 2, cached)
 
-        tools, namespace = identify(True)
-        self.assertEqual(identify(False), (tools, None))
+        tools, namespace, resources = identify(True)
+        self.assertEqual(resources, self.resources)
+        self.assertTrue(self.worker.current())
+        self.assertEqual(identify(False), (tools, None, None))
         (self.resources / "metal_stdlib").write_text("changed")
-        updated, new_namespace = identify(True)
+        self.assertFalse(self.worker.current())
+        updated, new_namespace, _ = identify(True)
         self.assertEqual(updated, tools)
         self.assertNotEqual(new_namespace, namespace)
         self.helper.write_text("updated")
-        updated, namespace = identify(True)
+        updated, namespace, _ = identify(True)
         self.assertNotEqual(tools["translator_sha256"], updated["translator_sha256"])
         self.assertNotEqual(namespace, new_namespace)
 
@@ -80,7 +83,8 @@ class CompilerTests(unittest.TestCase):
         self.assertIsNone(build.call_args.kwargs["headers"])
         self.assertTrue(build.call_args.kwargs["single_use"])
         capture, frame, output, _ = self.request
-        verify.assert_called_once_with(output, capture, frame, self.root / "metal-nm", self.root / "air-validate", 2)
+        verify.assert_called_once_with(output, capture, frame, self.root / "metal-nm", self.root / "air-validate", 2,
+                                       expected_toolchain=self.worker.identity.toolchain)
 
     @patch("metal_pack_verify.verify_pack")
     @patch("metal_pack._pack")

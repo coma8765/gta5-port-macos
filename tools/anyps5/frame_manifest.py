@@ -7,6 +7,8 @@ import struct
 import subprocess
 import zlib
 
+PRODUCER_REVISION = "7251c7a862859da6026950850db2287ae027ba14"
+
 
 def require(valid, message):
     if not valid:
@@ -21,27 +23,44 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def capture_draws(data):
+def capture_identity(data):
     magic, version, origin, queue, sequence, pc, count = struct.unpack_from("<4sIIIIQI", data)
     require(magic == b'PS5S' and version == 1, "invalid_capture_version")
     require(zlib.crc32(data[:-4]) == struct.unpack_from('<I', data, len(data) - 4)[0], "invalid_capture_checksum")
-    _, length = struct.unpack_from("<QI", data, 32)
-    words = struct.unpack_from(f"<{length}I", data, 44)
-    ranges = []
+    return (origin, queue, sequence, pc), count
+
+
+def capture_segments(data):
+    identity, count = capture_identity(data)
+    segments = []
     cursor = 32
     for index in range(3 + count):
         base, units = struct.unpack_from("<QI", data, cursor)
         size = units * 4 if index < 3 else units
         cursor += 12
-        if index >= 3:
-            ranges.append((base, data[cursor:cursor + size]))
+        require(cursor + size <= len(data) - 4, "invalid_capture_extent")
+        segments.append((base, memoryview(data)[cursor:cursor + size]))
         cursor += size
     require(cursor + 4 == len(data), "invalid_capture_extent")
+    return identity, segments
+
+
+def capture_draws(data, *, on_draw=None):
+    identity, segments = capture_segments(data)
+    return identity, packet_draws(segments, on_draw)
+
+
+def packet_draws(segments, on_draw=None):
+    commands = segments[0][1]
+    words = struct.unpack(f"<{len(commands) // 4}I", commands)
+    ranges = segments[3:]
 
     def table(address, size):
         parts = bytearray()
         while len(parts) < size:
-            base, blob = next((base, blob) for base, blob in ranges if base <= address < base + len(blob))
+            source = next(((base, blob) for base, blob in ranges if base <= address < base + len(blob)), None)
+            require(source is not None, "missing_register_table")
+            base, blob = source
             part = blob[address - base:address - base + size - len(parts)]
             parts.extend(part)
             address += len(part)
@@ -58,6 +77,7 @@ def capture_draws(data):
         header = words[cursor]
         require(header >> 30 == 3, "unsupported_packet_type")
         end = cursor + 2 + ((header >> 16) & 0x3fff)
+        require(end <= len(words), "invalid_packet_extent")
         args = words[cursor + 1:end]
         opcode = (header >> 8) & 255
         if opcode in (0x63, 0x64):
@@ -67,10 +87,11 @@ def capture_draws(data):
             sh.update(enumerate(args[1:], args[0]))
         elif opcode == 0x2d:
             require(header == 0xc0012d00 and args[1] == 2, "unsupported_draw_packet")
+            if on_draw is not None:
+                on_draw(cursor, sh)
             draws.append((cursor, args[0], uc.get(0x24a, 0), stage(sh, 0xc8), stage(sh, 8), uc.get(0x242)))
         cursor = end
-    require(cursor == len(words), "invalid_packet_extent")
-    return (origin, queue, sequence, pc), draws
+    return draws
 
 
 def entry_point(blob, execution_model):
@@ -88,8 +109,44 @@ def entry_point(blob, execution_model):
     require(entries == [(execution_model, b'main')], "wrong_spirv_entry")
 
 
+def check_bindings(reflection, resources, diagnostics):
+    """Check the pinned ABI and static guest reads even on a Metal cache hit."""
+    require(reflection["runtime_abi_version"] == 14 and reflection["bda_abi_version"] == 0
+            and reflection["push_constant_offset_bytes"] == 0, "unsupported_live_stage_abi")
+    for binding in reflection["bindings"]:
+        count, role = binding["count"], binding["role"]
+        words = binding["guest_descriptor"]
+        if role in (0, 1, 2):  # guest buffers, images, samplers
+            kind, width = ((1, 4), (4, 8), (6, 4))[role]
+            require(count > 0 and binding["kind"] == kind and len(words) == width * count,
+                    "invalid_guest_descriptor")
+        if role != 0:
+            continue
+        require(all(len(binding[k]) == count for k in (
+            "buffer_read", "buffer_written", "buffer_atomic", "buffer_extent", "buffer_read_bound")),
+            "incomplete_guest_buffer_binding")
+        for i, read in enumerate(binding["buffer_read"]):
+            if not read:
+                continue
+            address = words[4 * i] | ((words[4 * i + 1] & 0xffff) << 32)
+            size = binding["buffer_read_bound"][i]
+            if size:
+                require(size > 0 and any(lo <= address and address + size <= hi for lo, hi in resources),
+                        "missing_guest_buffer_range")
+            else:
+                require(reflection["stage"] == "fragment" and any(
+                    d["stage"] == "fragment_static_buffer" and d["reason"] == "unbounded_buffer_read"
+                    and d["guest_address"] == address for d in diagnostics), "missing_storage_diagnostic")
+
+
 def verify(data, directory, validator, jobs=1):
-    identity, draws = capture_draws(data)
+    return verify_ordered(data, directory, validator, jobs)[0]
+
+
+def verify_ordered(data, directory, validator, jobs, *, live=False):
+    identity, segments = capture_segments(data)
+    draws = packet_draws(segments)
+    resources = [(base, base + len(blob)) for base, blob in segments[3:]]
     capture_sha = sha(data)
     manifest = json.loads((directory / "frame.json").read_bytes())
     require(manifest['version'] == 1, "invalid_manifest_version")
@@ -102,14 +159,16 @@ def verify(data, directory, validator, jobs=1):
     for ordinal, (row, draw) in enumerate(zip(manifest["draws"], draws), 1):
         offset, count, first, vs, ps, _ = draw
         require((row['ordinal'], row['packet_word_offset'], row['vertex_count'], row['first_vertex']) == (ordinal, offset, count, first), "draw_packet_mismatch")
+        diagnostics = row["missing_or_unsupported_inputs"]
+        require(isinstance(diagnostics, list), "invalid_draw_diagnostics")
         keys = []
         for model, stage, entry in [(0, "vertex", vs), (4, "fragment", ps)]:
-            if f"{stage}_guest_entry" in row:
+            if live or f"{stage}_guest_entry" in row:
                 require(row[f'{stage}_guest_entry'] == entry, "bound_stage_entry_mismatch")
             if stage not in row:
                 continue
             result = row[stage]
-            require(result['guest_entry'] == entry, "stage_entry_mismatch")
+            require(entry and result['guest_entry'] == entry, "stage_entry_mismatch")
             request = result["request_sha256"]
             require(is_digest(request), "invalid_stage_request_digest")
             attempts.add(request)
@@ -133,8 +192,9 @@ def verify(data, directory, validator, jobs=1):
             require(reflection['spirv_sha256'] == key and reflection['spirv_words'] * 4 == modules[key][0], "reflection_spirv_mismatch")
             require(reflection['capture_sha256'] == manifest['capture_sha256'], "reflection_capture_mismatch")
             require(reflection['draw'] == dict(queue=identity[1], sequence=identity[2], packet_word_offset=offset, first_vertex=first, vertex_count=count), "reflection_draw_mismatch")
+            if live:
+                check_bindings(reflection, resources, diagnostics)
             keys.append(request)
-        diagnostics = row["missing_or_unsupported_inputs"]
         with_diagnostics += bool(diagnostics)
         if len(keys) == 2:
             pair = sha((capture_sha + "".join(keys)).encode("ascii"))
@@ -154,4 +214,4 @@ def verify(data, directory, validator, jobs=1):
 
     with ThreadPoolExecutor(max_workers=jobs) as workers:
         list(workers.map(validate, modules))
-    return manifest
+    return manifest, draws

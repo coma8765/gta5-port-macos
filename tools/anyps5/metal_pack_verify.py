@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 
-from frame_manifest import sha
+from frame_manifest import require, sha
 from metal_pack import json_bytes
 
 
@@ -19,7 +19,7 @@ def check_symbols(libraries, output):
             raise ValueError(f"missing Metal entry point in {path}")
 
 
-def verify_pack(directory, capture_path, frame_path, metal_nm, validator, jobs=4):
+def verify_pack(directory, capture_path, frame_path, metal_nm, validator, jobs=4, *, expected_toolchain=None):
     if not __debug__:
         raise RuntimeError("metal_pack_verification_requires_assertions")
     capture_sha = sha(capture_path.read_bytes())
@@ -27,6 +27,13 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator, jobs=4
     frame = json.loads(frame_bytes)
     pack = json.loads((directory / "pack.json").read_bytes())
     frame_sha = sha(frame_bytes)
+    require(pack["version"] == frame["version"] == 1 and all(
+        frame[k] == pack[k] for k in ("origin", "queue", "sequence", "submit_pc", "draw_count")),
+        "pack_identity_mismatch")
+    if expected_toolchain is not None:
+        require(pack["toolchain"] == expected_toolchain, "pack_toolchain_mismatch")
+        require(pack["translated_pairs"] == frame["draw_count"] > 0 and
+                all(row["status"] == "translated" for row in pack["draws"]), "incomplete_metal_pack")
     assert frame["capture_sha256"] == pack["capture_sha256"] == capture_sha
     assert pack["source_frame_sha256"] == frame_sha
     assert pack["toolchain_sha256"] == sha(json_bytes(pack["toolchain"]))
@@ -54,7 +61,10 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator, jobs=4
             if "translation_key" in result:
                 stages.add(result["translation_key"])
             if result["status"] != "translated":
+                require(row["status"] == "unavailable", "missing_translated_stage")
                 continue
+            require(result["entry_point"] == result["binding_remap"]["entry_point"] == stage + "_main",
+                    "wrong_metal_entry_point")
             producer = source[stage]
             reflection = frame_path.parent / producer["reflection"]
             assert result["reflection_path"] == producer["reflection"]
@@ -77,6 +87,7 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator, jobs=4
         sidecar_bytes = (directory / row["metal_translation_manifest"]).read_bytes()
         assert sha(sidecar_bytes) == row["metal_translation_manifest_sha256"]
         sidecar = json.loads(sidecar_bytes)
+        require(sidecar["version"] == 1, "invalid_metal_sidecar_version")
         assert sidecar["source_frame_sha256"] == frame_sha and sidecar["capture_sha256"] == capture_sha
         assert sidecar["pair_id"] == row["pair_id"] and sidecar["toolchain_sha256"] == pack["toolchain_sha256"]
         assert sidecar["status"] == row["status"]

@@ -335,6 +335,65 @@ Generated code can grow, and the benefit depends on the input data.
 This pass applies to offline Metal packs, including those loaded by replay.
 The direct archive compiler does not run the Python pack pass.
 
+### Live compiler requests
+
+The launcher creates a private `$ROOT/exporter` for one session. Link or
+install `compiler-x86-build/first_draw`, `metal-build/translate_stage` and
+`spirv-tools-build/tools/{spirv-val,spirv-as,spirv-dis}` there from a trusted
+toolchain. Set `METAL_BIN_DIR` to the absolute directory containing `metal`,
+`metallib`, `metal-nm` and `air-validate`. The bundled alternative is
+`apple-toolchain/mounted/Metal.xctoolchain/usr/metal/current/bin` under the
+exporter, with `32023/bin` as the fallback. Keep the compiler resources
+installed alongside Metal.
+
+Launch with one end of a full-duplex Unix socket as stdin.
+
+```sh
+python3 -E -s -B tools/anyps5/live_export_worker.py "$ROOT/exporter"
+```
+
+The worker reports `RT_EXPORT_SETUP elapsed_us=...` on stderr after tool
+identification and standard header compilation. Send one request at a time
+on the socket. Each line contains the type, decimal sequence and newline.
+Both types use an immutable live-origin PS5S with the requested sequence.
+
+| Request | Directory | Launcher inputs |
+| --- | --- | --- |
+| `P12\n` | `$ROOT/projected/12` | The reduced `frame.ps5s` with the selected draw packets, program metadata and required binding resources. Omit the full registration and proof. |
+| `F12\n` | `$ROOT/12` | The original `frame.ps5s`, its matched `registration.json`, then a `ready` file containing `1\n`. |
+
+The version 1 or 2 receipt must match the SHA-256 of the capture, queue,
+sequence, submit PC, command address and word count. The worker runs
+`first_draw --frame` for each request. It validates the ordered export,
+SPIR-V, reflection, bindings and Metal pack even when it reuses stages or
+linked libraries. It needs no reference frame, prebuilt pack or helper scripts.
+
+Read a single byte from the socket. A `Y` publishes `export/frame.json` and
+`pack/pack.json` under the request directory, with the pack moved into place
+last. A full request may also publish `draw70-storage-proof.json`, the
+existing importer filename for one proof bound to the actual packet.
+On `N`, see `shader-export.log` in the request directory. Retry a declined
+projection with `F` and the same sequence in the full request directory.
+An omitted input or a required storage proof always needs the full capture.
+The renderer must still validate the returned artifacts against its live draws.
+
+The default cache is `$ROOT/exporter/artifact-cache`. To share an owner-only
+cache, write three absolute paths on separate lines in the exporter's
+`metal-cache.conf`. They are the tools directory (retained for compatibility),
+cache directory and session root. The worker imports its own adjacent Python
+modules. Tool or resource changes trigger fresh compiler identification and
+header setup. Restart the worker after changing the SDK, environment or Python
+sources. Retain published request directories for as long as the store uses them.
+
+Run the portable socket tests or exercise the real toolchain with generated
+draws in a fresh workspace. The latter checks repeated pairs, a changed
+descriptor, fallback on omitted vertex data and comparison with a fresh compiler.
+
+```sh
+python3 -B tools/anyps5/test_export_shader_projection.py
+python3 -B tools/anyps5/test_frame_export.py --worker "$TOOL_ROOT"
+```
+
 ### Verified compiler worker
 
 A long-lived Python exporter can keep the toolchain ready while accepting
