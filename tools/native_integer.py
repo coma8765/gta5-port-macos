@@ -129,8 +129,8 @@ def lower(i, operand=None):
         return out, [end], None
     # Keep ordinary low bytes on the existing lowering paths.
     # Accept only the two-byte register encodings with a legacy high lane.
-    if (op in ('test', 'or', 'not') and bits == 8 and not i.rex and i.size == 2
-            and i.modrm >= 0xc0 and i.bytes[0] in (0x84, 0x08, 0x0a, 0xf6)
+    if (op in ('test', 'or', 'xor', 'not') and bits == 8 and not i.rex and i.size == 2
+            and i.modrm >= 0xc0 and i.bytes[0] in (0x84, 0x08, 0x0a, 0x30, 0xf6)
             and any(i.reg_name(x.reg) in HIGH_BYTES for x in args if x.type == X86_OP_REG)):
         dst = byte_lane(i, a)
         lhs = byte_read(dst)
@@ -142,6 +142,10 @@ def lower(i, operand=None):
             rhs = byte_read(byte_lane(i, args[1]))
             if op == 'test':
                 emit(f'(void)m.logic({lhs} & {rhs}, 8);')
+            elif op == 'xor':
+                # The high lane must be the source, never the destination.
+                require(dst[1] == 0)
+                emit(byte_write(dst, f'm.logic({lhs} ^ {rhs}, 8)'))
             else:
                 emit(byte_write(dst, f'm.logic({lhs} | {rhs}, 8)'))
         return out, [end], None
