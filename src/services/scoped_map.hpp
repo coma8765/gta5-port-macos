@@ -39,7 +39,10 @@ class ScopedMap : public SessionMapping<ScopedMap> {
     };
     std::vector<Mapping> mappings;
     uint64_t used{};
+    // All views count against both ceilings. Only fixed direct maps may
+    // cross the extended limit in automatic sessions.
     uint64_t active_budget = budget;
+    uint64_t direct_budget = active_budget;
 #if PS5_TRACE_SCOPED_MAP
     unsigned traced_failures{};
 #endif
@@ -63,7 +66,13 @@ public:
     static_assert(large_budget <= ScopedDirect::capacity);
     static ScopedMap large() {
         ScopedMap result;
-        result.active_budget = large_budget;
+        result.active_budget = result.direct_budget = large_budget;
+        return result;
+    }
+
+    static ScopedMap automatic() {
+        ScopedMap result(true);
+        result.direct_budget = large_budget;
         return result;
     }
 
@@ -86,7 +95,7 @@ public:
     // Keep the vector wire format (count, records, used) while checking the
     // host-selected limit before allocating any records on restore.
     template<class A> void checkpoint(A& ar) {
-        if (active_budget == large_budget) throw std::runtime_error("checkpoint_large_mappings");
+        if (direct_budget == large_budget) throw std::runtime_error("checkpoint_large_mappings");
         uint64_t count = mappings.size(), total = 0, recorded = used;
         ar(count);
         if (count > active_budget / page) throw std::runtime_error("checkpoint_map_limit");
@@ -286,7 +295,7 @@ public:
                     "SCOPED_MAP_FAILURE reason=%s result=%08x slot=%" PRIx64 " address=%" PRIx64
                     " physical=%" PRIx64 " size=%" PRIu64 " alignment=%" PRIu64
                     " prot=%x flags=%x used=%" PRIu64 " budget=%" PRIu64 "\n",
-                    reason, code, slot, address, physical, length, alignment, prot, flags, used, active_budget);
+                    reason, code, slot, address, physical, length, alignment, prot, flags, used, direct_budget);
                 if (std::string_view(reason) == "physical_overlap") {
                     for (const auto& m : mappings) {
                         if (!overlaps(physical, length, m.physical, m.size)) continue;
@@ -310,7 +319,7 @@ public:
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
             return PS5_MAP_REJECT(invalid, "arguments");
-        if (used > active_budget || length > active_budget - used) return PS5_MAP_REJECT(exhausted, "budget");
+        if (used > direct_budget || length > direct_budget - used) return PS5_MAP_REJECT(exhausted, "budget");
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
@@ -330,7 +339,7 @@ public:
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
-                mappings.reserve(std::min<size_t>(active_budget / page, 2 * mappings.size() + 1));
+                mappings.reserve(std::min<size_t>(direct_budget / page, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
                 return PS5_MAP_REJECT(exhausted, "metadata", address);
             }
@@ -352,9 +361,9 @@ struct ReservedMemory {
     ScopedDirect direct;
     ScopedMap mappings;
 
-    ReservedMemory(bool large, bool extended)
+    ReservedMemory(bool large, bool extended, bool automatic_direct = false)
         : direct(large ? ScopedDirect::large() : ScopedDirect{}),
-          mappings(large ? ScopedMap::large() : ScopedMap(extended)) {}
+          mappings(large ? ScopedMap::large() : automatic_direct ? ScopedMap::automatic() : ScopedMap(extended)) {}
 
     uint32_t map(cpu::Engine& engine, const cpu::Registers& args, const auto& amm) {
         return mappings.map(engine, args,

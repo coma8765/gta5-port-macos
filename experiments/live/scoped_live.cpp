@@ -195,7 +195,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ++progress.calls;
         if (timing) timing->completed();
     };
-    services::ReservedMemory address_space(options.large_mappings, options.extended_mappings);
+    services::ReservedMemory address_space(options.large_mappings, options.extended_mappings,
+                                           options.automatic_direct);
     auto& [vm, direct, mappings] = address_space;
     ScopedBatches batches;
     auto& mapper = std::get<services::Batch4>(batches.handlers);
@@ -1607,7 +1608,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         }
         if (!options.valid_seconds())
             throw std::runtime_error("invalid_scoped_seconds");
-        if (options.large_mappings && (options.enabled() || options.extended_mappings))
+        if ((options.large_mappings && (options.enabled() || options.extended_mappings)) ||
+            (options.automatic_direct && (options.enabled() || !options.extended_mappings)))
             throw std::runtime_error("invalid_large_mapping_options");
         if (options.guest_clock_divisor != 1 && options.enabled())
             throw std::runtime_error("invalid_guest_clock_checkpoint");
