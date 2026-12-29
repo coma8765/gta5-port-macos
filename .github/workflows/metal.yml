@@ -1,0 +1,28 @@
+name: Physical Metal
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize, labeled]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+jobs:
+  metal:
+    if: >-
+      github.repository == 'coma8765/gta5-port-macos' &&
+      github.actor == github.repository_owner &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["metal-check","metal-photo","metal-video"]'), github.event.label.name))
+    concurrency:
+      group: ps5-metal-m1
+      cancel-in-progress: false
+    runs-on: ps5-metal-m1
+    timeout-minutes: 5
+    steps:
+      - name: Run staged Metal checks and report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -I /opt/metal/client.py
