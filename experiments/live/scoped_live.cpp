@@ -1082,7 +1082,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
                         } else if constexpr (std::is_same_v<Provider, services::Batch4>) {
-                            if (nid == Provider::imports[Provider::Fuse].nid) {
+                            if (Provider::index(nid) == Provider::Fuse) {
                                 check(agc.initialized(), "invalid_agc_setup");
                                 services::ScopedFusionStorage storage{engine, vm, direct, mappings, shaders};
                                 const auto status = services::fuse_shader(memory, r, shaders,

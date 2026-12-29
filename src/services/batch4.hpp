@@ -121,7 +121,11 @@ struct Batch4 {
             if (imports[i].service != i) return false;
         return true;
     }());
+    // AnyPS5 7251c7a8, libSceAgc/Misc/src/ShaderFusion.cpp. The postfix
+    // export forwards all four arguments to the same 0200 implementation.
+    static constexpr std::string_view fusion_postfix = "nApJjpKNBl4";
     static bool accepts(std::string_view module, std::string_view library, std::string_view nid) noexcept {
+        if (nid==fusion_postfix) nid=imports[Fuse].nid;
         for (auto& i : imports)
             if (nid == i.nid) return module == i.module && library == i.library;
         return false;
@@ -534,6 +538,7 @@ struct Batch4 {
     }
 
     static Service index(std::string_view n) {
+        if (n==fusion_postfix) return Fuse;
         for (size_t i = 0; i < std::size(imports); ++i)
             if (imports[i].nid == n) return imports[i].service;
         throw std::runtime_error("unknown_batch4_service");
