@@ -1,5 +1,5 @@
 #include "scoped_entry_fixture.hpp"
-#include "provider_catalog.hpp"
+#include "scoped_entry.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/startup.hpp"
 #include "runtime/tls_resolver.hpp"
@@ -132,6 +132,41 @@ int main() try {
     rejects("native_dependency_startup_unverified", [&] {
         verify_native_process(plan, files.at("eboot.bin"), {.tls_resolver = scoped_tls_trap});
     });
+    auto verify = [&](const NativeDependencies& deps) {
+        verify_native_process(plan, files.at("eboot.bin"), {.tls_resolver = scoped_tls_trap}, &deps);
+    };
+    auto deps = files;
+    deps.erase("Media/Modules/second.prx");
+    rejects("native_dependency_startup_unverified", [&] { verify(deps); });
+    deps = files;
+    deps.at("Media/Modules/second.prx")[0] = 0;
+    rejects("native_image_mismatch", [&] { verify(deps); });
+
+    // A dependency must precede the importer and be reachable from main.
+    auto graph = plan;
+    graph.modules.front().module.init = entry + 0x100;
+    auto order = [&] { return loader::initializer_plan(graph, entry + 0x100, true); };
+    check(order().back().owner == loader::InitializerOwner::entry, "wrong CRT owner");
+    std::swap(graph.initialization.front(), graph.initialization.back());
+    rejects("invalid_initialization_order", order);
+    std::swap(graph.initialization.front(), graph.initialization.back());
+    graph.modules.front().module.candidates.clear();
+    graph.modules.front().module.dependencies.clear();
+    rejects("native_dependency_startup_unverified", order);
+
+    const auto libc = scoped_fixture::libc_image(true);
+    const services::NativeObjects objects(libc.bytes, object_base);
+    check(scoped_detail::verified_traps(plan, objects) == std::set<uint64_t>{scoped_tls_trap},
+          "unexpected shared traps");
+    auto forged = plan;
+    auto guest = std::ranges::find(forged.bindings, "TlsAccessor#B#B", &loader::Binding::symbol);
+    check(guest != forged.bindings.end() && guest->selected, "missing guest import");
+    auto reject_guest = [&] { scoped_detail::verified_traps(forged, objects); };
+    guest->provider = "Media/Modules/second.prx";
+    rejects("invalid_scoped_guest_provider", reject_guest);
+    guest->provider = "Media/Modules/first.prx";
+    guest->value = ++guest->selected->address;
+    rejects("invalid_scoped_guest_provider", reject_guest);
     mutate([](auto& p) { p.modules[1].module.tls.reset(); });
     mutate([](auto& p) { p.modules[2].module.tls->align = 3; });
     mutate([](auto& p) { ++p.modules[0].module.tls->offset; });

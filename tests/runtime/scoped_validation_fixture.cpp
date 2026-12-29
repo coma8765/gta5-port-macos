@@ -10,6 +10,102 @@
 namespace {
 using scoped_fixture::Elf;
 
+// A transitive chain, eboot -> outer -> inner. Keep the file small while
+// placing both libraries beyond the heap and control pages at their biases.
+Elf dependency(bool outer, bool overlap = false) {
+    Elf elf(0xfe18);
+    const uint64_t va = overlap ? 0 : 0x1800000;
+    constexpr uint64_t function = 0x1100, init = 0x1200, array_init = 0x1240;
+    constexpr uint64_t state = 0x4100, array = 0x4200, index = 0x4300;
+    auto segment = [&](uint32_t kind, uint32_t flags, uint64_t at, uint64_t bytes, uint64_t memory) {
+        const auto ph = 64 + elf.bytes[56] * 56;
+        elf.segment(kind, flags, at, bytes, memory);
+        elf.put(ph + 16, va + at);
+    };
+    segment(1, 5, 0x1000, 4096, 4096);
+    segment(1, 6, 0x4000, 4096, 4096);
+    segment(1, 4, 0x7000, 0x4000, 0x4000);
+    uint32_t length = 1;
+    auto text = [&](std::string s) {
+        const auto offset = length;
+        std::memcpy(elf.bytes.data() + 0x7000 + length, s.c_str(), s.size() + 1);
+        length += s.size() + 1;
+        return offset;
+    };
+    const auto name = text(outer ? "outer" : "inner");
+    std::vector<uint64_t> tags{
+        0x61000043, (257ull << 32) + name, 0x61000047, (1ull << 32) + name, 12, va + init,
+        7, va + 0x8800, 8, 24, 9, 24};
+    elf.put(0x7418, text(outer ? "AccessOuter#A#A" : "AccessInner#A#A"));
+    elf.put(0x741c, 0x10012u); // defined global function
+    elf.put(0x7420, va + function);
+    elf.put(0x7800, 1u);
+    elf.put(0x7804, outer ? 5u : 2u);
+
+    auto pc = init;
+    auto emit = [&](std::initializer_list<uint8_t> code) {
+        std::copy(code.begin(), code.end(), elf.bytes.begin() + pc);
+        pc += code.size();
+    };
+    auto rip = [&](std::initializer_list<uint8_t> code, uint64_t target) {
+        emit(code);
+        elf.put(pc, int32_t(target) - int32_t(pc + 4));
+        pc += 4;
+    };
+    if (outer) {
+        auto request = [&](uint64_t id, std::string module, std::string symbol) {
+            const auto offset = text(module);
+            tags.insert(tags.end(), {1, text(module + ".prx"), 0x61000045, (id << 48) + (257ull << 32) + offset,
+                                     0x61000049, (id << 48) + (1ull << 32) + offset});
+            elf.put(0x7400 + (id + 1) * 24, text(symbol));
+            elf.bytes[0x7404 + (id + 1) * 24] = 0x12;
+            elf.put(0x9000 + (id - 1) * 24, va + 0x4000 + (id - 1) * 8);
+            elf.put(0x9008 + (id - 1) * 24, ((id + 1) << 32) | 7);
+        };
+        request(1, "inner", "AccessInner#B#B");
+        request(2, "libc", "8G2LB+A3rzg#C#C");
+        request(3, "libkernel", "vNe1w4diLCs#D#D");
+        tags.insert(tags.end(), {23, va + 0x9000, 2, 72, 20, 7});
+        segment(7, 4, 0x4400, 8, 16);
+        elf.put(0x4400, 19ull);
+        elf.put(0x4408, 99ull); // outside the template
+        elf.put(0x8800, std::array<uint64_t, 3>{va + index, 16, 0});
+
+        // Snapshot inner's export during outer's DT_INIT, once.
+        emit({0x53});
+        rip({0x48, 0x8d, 0x3d}, index);
+        rip({0xff, 0x15}, 0x4010); // resolve outer TLS before the main CRT
+        rip({0xff, 0x15}, 0x4000);
+        rip({0x01, 0x05}, state); // add [state],eax
+        emit({0x5b, 0x31, 0xc0, 0xc3});
+        pc = function;
+        emit({0x53, 0x31, 0xff});
+        rip({0xff, 0x15}, 0x4008); // atexit(nullptr) from a PRX
+        rip({0x48, 0x8d, 0x3d}, index);
+        rip({0xff, 0x15}, 0x4010); // __tls_get_addr
+        emit({0x48, 0x8b, 0x10, 0x48, 0x8b, 0x48, 8, 0x5b}); // rdx=tdata, rcx=tbss
+    } else {
+        tags.insert(tags.end(), {25, va + array, 27, 8});
+        elf.put(0x8800, std::array<uint64_t, 3>{va + array, 8, va + array_init});
+        // Only DT_INIT followed by the relocated array entry produces 12.
+        rip({0xff, 0x05}, state); // inc [state]
+        emit({0x31, 0xc0, 0xc3});
+        pc = array_init;
+        rip({0x8b, 0x05}, state);
+        emit({0x6b, 0xc0, 10, 0x83, 0xc0, 2}); // eax = eax * 10 + 2
+        rip({0x89, 0x05}, state);
+        emit({0x31, 0xc0, 0xc3});
+        pc = function;
+    }
+    rip({0x8b, 0x05}, state);
+    emit({0xc3});
+    tags.insert(tags.end(), {5, va + 0x7000, 10, length, 6, va + 0x7400, 11, 24, 4, va + 0x7800, 0, 0});
+    const auto size = tags.size() * sizeof(uint64_t);
+    std::memcpy(elf.bytes.data() + 0x8000, tags.data(), size);
+    segment(2, 0, 0x8000, size, size);
+    return elf;
+}
+
 // Use the same CRT shape as scoped_entry.cpp but leave the native import
 // resolution, loader checks and provider traps to the real command line.
 Elf app(uint32_t iterations, std::string_view mode) {
@@ -51,9 +147,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto missing = import(3, "BBBBBBBBBBB");
     const auto create = import(4, "6UgtwV+0zb4", true);
     const bool archive = mode == "archive";
-    const bool tls = mode == "tls";
-    const bool recycle = mode == "recycle" || tls;
+    const bool dependencies = mode == "dependencies";
+    const bool tls = mode == "tls" || dependencies;
+    const bool recycle = mode == "recycle" || mode == "tls";
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
+    const auto access = dependencies ? bind(5, "AccessOuter#E#C") : 0;
     const auto tls_get_addr = tls ? import(6, "vNe1w4diLCs", true) : 0;
     const bool clock = mode == "clock" || mode == "timeout";
     const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
@@ -80,6 +178,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
         1, text("libkernel.prx"), 0x61000045, (0x10101ull << 32) + kernel, 0x61000049, (0x20001ull << 32) + kernel,
     };
     constexpr uint64_t tls_index = 0x4300;
+    if (dependencies) {
+        const auto outer = text("outer");
+        tags.insert(tags.end(), {1, text("outer.prx"), 0x61000045, (0x20101ull << 32) + outer,
+                                  0x61000049, (0x40001ull << 32) + outer});
+    }
     if (tls) {
         elf.segment(7, 4, 0x4400, 16, 24);
         elf.put(0x4408, 42ull);
@@ -261,6 +364,15 @@ Elf app(uint32_t iterations, std::string_view mode) {
         call(missing);
         return elf;
     }
+    if (dependencies) {
+        emit({0x48, 0x8d, 0x3d}); displacement(tls_index);
+        call(tls_get_addr);
+        emit({0x49, 0x89, 0xc5, 0xc6, 0x00, 77}); // save and dirty main TLS
+        call(access);
+        emit({0x89, 0xc7, 0x49, 0x8b, 0x75, 0}); // edi=init result, rsi=main TLS
+        call(missing);
+        return elf;
+    }
     if (recycle) {
         // Repeatedly create a joinable worker and verify its return value
         // inside the guest before issuing the next request. The child uses
@@ -389,8 +501,11 @@ void write_image(const std::filesystem::path& path, const Elf& image) {
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
+    const bool overlap = mode == "dependency-overlap";
+    if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" &&
+        mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();
@@ -402,6 +517,12 @@ int main(int argc, char** argv) try {
     std::filesystem::create_directory(root / "sce_sys");
     if (!(std::ofstream(root / "sce_sys/param.json") << "{}")) return 1;
     write_image(root / "sce_module/libc.prx", scoped_fixture::libc_image(true));
+    if (mode == "dependencies") {
+        const auto modules = root / "Media/Modules";
+        std::filesystem::create_directories(modules);
+        write_image(modules / "outer.prx", dependency(true, overlap));
+        write_image(modules / "inner.prx", dependency(false));
+    }
     write_image(root / "eboot.bin", app(iterations, mode));
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

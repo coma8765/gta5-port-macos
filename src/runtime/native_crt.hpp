@@ -44,6 +44,7 @@ struct Entry {
     uint64_t callback_operand;
     bool indirect_environment{};
     unsigned argc_reg{}, argv_reg{}, frame_bytes{};
+    std::vector<loader::ModuleStartup> initializers;
 };
 // Additional ABI forms require support from the caller's service and TLS setup.
 struct Capabilities {
@@ -100,7 +101,8 @@ struct Cursor {
     }
 };
 
-inline Entry decode(const loader::Plan& plan, std::span<const uint8_t> file, Capabilities capabilities) {
+inline Entry decode(const loader::Plan& plan, std::span<const uint8_t> file, Capabilities capabilities,
+                    bool native_dependencies = false) {
     const auto& m = plan.modules.front().module;
     // Even the shortest four calls need twenty bytes.
     Cursor code{text(m, file, m.entry, 4 * 5), m.entry, "native_entry_unverified"};
@@ -161,8 +163,8 @@ inline Entry decode(const loader::Plan& plan, std::span<const uint8_t> file, Cap
     entry.init = code.call();
 
     const auto init = entry.init.target;
-    if ((init >= m.entry && init < code.pc) ||
-        loader::initializer_plan(plan, init).front().owner != loader::InitializerOwner::entry)
+    entry.initializers = loader::initializer_plan(plan, init, native_dependencies);
+    if ((init >= m.entry && init < code.pc) || entry.initializers.back().owner != loader::InitializerOwner::entry)
         throw std::runtime_error("native_init_owner_unverified");
     text(m, file, init, 1);
     auto check_call = [&](uint64_t target) {

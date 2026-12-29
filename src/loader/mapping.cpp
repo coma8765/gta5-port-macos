@@ -199,7 +199,8 @@ void initialize(Plan& plan) {
 }
 }
 
-std::vector<ModuleStartup> initializer_plan(const Plan& plan, std::optional<uint64_t> entry_call) {
+std::vector<ModuleStartup> initializer_plan(const Plan& plan, std::optional<uint64_t> entry_call,
+                                            bool native_dependencies) {
     if (plan.modules.empty() || plan.initialization.size() != plan.modules.size())
         throw std::runtime_error("incomplete_initialization");
     std::map<std::string_view, size_t> indices;
@@ -207,34 +208,57 @@ std::vector<ModuleStartup> initializer_plan(const Plan& plan, std::optional<uint
         if (!indices.emplace(plan.modules[i].name, i).second)
             throw std::runtime_error("ambiguous_initializer_module");
 
+    const bool scoped = entry_call && plan.modules.size() > 1;
+    if (scoped && !native_dependencies) throw std::runtime_error("native_init_owner_unverified");
     std::vector<ModuleStartup> steps;
-    std::set<std::string_view> ready;
+    std::set<std::string_view> ready, selected;
     for (const auto& name : plan.initialization) {
         auto it = indices.find(name);
         if (it == indices.end()) throw std::runtime_error("unknown_initializer_module");
         const auto index = it->second;
         const auto& m = plan.modules[index].module;
-        for (const auto& candidate : m.candidates)
-            if (candidate.reason.empty() && !ready.contains(candidate.path))
-                throw std::runtime_error("invalid_initialization_order");
+        std::set<std::string_view> needed;
+        if (scoped)
+            for (const auto& dep : m.dependencies)
+                if (!plan.stateless_dependencies.contains(dep)) needed.insert(dep);
+        for (const auto& c : m.candidates) {
+            if (!c.reason.empty()) continue;
+            if (!ready.contains(c.path)) throw std::runtime_error("invalid_initialization_order");
+            if (scoped) {
+                if (!needed.erase(c.dependency) || !c.dependency.ends_with(".prx") ||
+                    c.path != "Media/Modules/" + c.dependency)
+                    throw std::runtime_error("native_dependency_startup_unverified");
+                selected.insert(c.path);
+            }
+        }
+        if (!needed.empty()) throw std::runtime_error("native_dependency_startup_unverified");
         if (!ready.insert(name).second) throw std::runtime_error("duplicate_initializer_module");
         if (m.unsupported_preinit) throw std::runtime_error("unsupported_preinit_array");
-        if (entry_call) {
-            if (index || plan.modules.size() != 1 || m.elf_type != 0xfe10 || m.abi != 0x209 ||
+        if (entry_call && index == 0) {
+            if (m.elf_type != 0xfe10 || m.abi != 0x209 ||
                 m.init != entry_call || m.init_array || m.init_array_size || m.entry == *entry_call)
                 throw std::runtime_error("native_init_owner_unverified");
             steps.push_back({index, InitializerOwner::entry});
         } else {
-            if (m.module_kind != "elf" || (m.elf_type != 2 && m.elf_type != 3) || m.abi)
+            if (scoped ? (m.elf_type != 0xfe18 || m.abi != 0x209)
+                       : (m.module_kind != "elf" || (m.elf_type != 2 && m.elf_type != 3) || m.abi))
                 throw std::runtime_error("unsupported_startup_abi");
             if (m.init_array.has_value() != bool(m.init_array_size) || m.init_array_size % 8 ||
                 m.init_array_size > 65536)
                 throw std::runtime_error("invalid_initializer_array");
+            if (scoped && m.init_array && std::ranges::none_of(m.segments, [&](const auto& s) {
+                    return (s.flags & 4) && *m.init_array >= s.vaddr && m.init_array_size <= s.memsz &&
+                           *m.init_array - s.vaddr <= s.memsz - m.init_array_size;
+                })) throw std::runtime_error("invalid_initializer_array");
             steps.push_back({index, m.init || m.init_array ? InitializerOwner::loader
                                                           : InitializerOwner::none});
         }
     }
     if (steps.back().index != 0) throw std::runtime_error("invalid_initialization_order");
+    // A topological list alone may contain disconnected images. Every PRX
+    // must have an incoming DT_NEEDED edge from a later module in that list.
+    if (scoped && selected.size() + 1 != steps.size())
+        throw std::runtime_error("native_dependency_startup_unverified");
     return steps;
 }
 

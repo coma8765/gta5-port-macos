@@ -41,6 +41,7 @@
 #include "scoped_automatic.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
+#include "scoped_initializers.hpp"
 #include "session_heap.hpp"
 #include "services/allocation_trace.hpp"
 #include "services/scoped_batch.hpp"
@@ -366,6 +367,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                   ScopedFinalize::stop(finalize_stub) + 1 < callbacks + page);
     ScopedFinalize::install(engine, finalize_stub);
     allowed.push_back({ScopedFinalize::stop(finalize_stub), ScopedFinalize::stop(finalize_stub) + 1});
+    static_assert(ScopedInitializers::stub > ScopedFinalize::stop(finalize_stub) + 1);
+    ScopedInitializers initializers(startup);
+    if (initializers.pending()) allowed.push_back({ScopedInitializers::stop, ScopedInitializers::stop + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -374,7 +378,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         uint64_t caller{};
     };
     std::unordered_map<unsigned, Growth> growing;
-    const auto main_thread = engine.create(startup.entry);
+    const auto main_thread = engine.create(initializers.install(engine));
     const std::array threads{main_thread};
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
@@ -403,6 +407,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto& engine_time = timing ? timing->engine : frames.engine;
     if (host || timing) session.measure_engine_time(engine_time);
     const auto& image = plan.modules.front();
+    // A service can have a different library suffix and slot in each PRX.
+    // Retain only alternatives to the canonical binding for this PC.
+    std::unordered_map<uint64_t, std::vector<const loader::Binding*>> aliases;
+    if (plan.modules.size() > 1) {
+        for (const auto& b : plan.bindings) {
+            if (b.selected && b.selected->source == loader::ProviderSource::runtime &&
+                b.selected->identity.kind == loader::SymbolKind::function &&
+                startup.targets.at(b.value)->module != b.module)
+                aliases[b.value].push_back(&b);
+        }
+    }
     ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
                             initial, scoped_errno_address);
     // Retain only the busiest caller in the last completed 4096-call
@@ -557,6 +572,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (options.native_checkpoint) slots = cpu::checkpoint_native(engine, ar);
         else engine.checkpoint_state(ar);
         ar.resume_clock();
+        initializers.checkpoint(ar);
         ar(progress, pending, initialized, workers, schedule, recent, window,
            cxx, vm);
         if (options.native_checkpoint) address_space.checkpoint_automatic(ar);
@@ -725,6 +741,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
         auto& context = schedule.select(event);
         auto& bridge = context.bridge;
+        if (pc == ScopedInitializers::stop) {
+            check(thread == main_thread && !bridge.active(), "invalid_dependency_return");
+            initializers.advance(engine, main_thread, regs);
+            continue;
+        }
         auto advance_context = [&](Growth& pending, bool resumed) {
             auto& op = pending.op;
             const auto result = op.advance(engine, resumed);
@@ -856,13 +877,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             }
             continue;
         }
-        const auto& b = *startup.targets.at(pc);
-        progress.nid = b.symbol.substr(0, 11);
+        const auto& target = *startup.targets.at(pc);
+        progress.nid = target.symbol.substr(0, 11);
+        const auto module = target.required.module ? std::string_view(*target.required.module) : std::string_view{};
         if (validation) validation->lifecycle.service(thread, progress.calls);
-        if (validation) validation->begin(progress.events, regs, progress.nid,
-                                          b.required.module ? std::string_view(*b.required.module) : std::string_view{});
-        ServiceTimer timer(progress.nid, b.required.module ? std::string_view(*b.required.module) : std::string_view{},
-                           progress.calls, progress.indexed_flips + progress.chain_flips);
+        if (validation) validation->begin(progress.events, regs, progress.nid, module);
+        ServiceTimer timer(progress.nid, module, progress.calls, progress.indexed_flips + progress.chain_flips);
         std::array<uint8_t, 8> bytes{};
         check(regs.rsp >= context.worker.bottom && regs.rsp <= context.worker.top - 8 &&
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
@@ -883,20 +903,27 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
+        const auto caller = std::ranges::find_if(plan.modules, [&](const auto& owner) {
+            return ScopedThreadExit::executable(owner, progress.caller);
+        });
         check(finalize.accepts(thread, regs, progress.caller) ||
               notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
               sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
-              growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
-              std::ranges::any_of(image.module.segments, [&](const auto& s) {
-            return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
-                   progress.caller - image.bias - s.vaddr < s.filesz;
-        })), "invalid_scoped_return");
+              growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
+              (bridge.accepts_nested_call(regs) && caller != plan.modules.end()), "invalid_scoped_return");
+        const auto& b = [&]() -> const loader::Binding& {
+            if (!aliases.empty() && caller != plan.modules.end() && caller->name != target.module)
+                if (const auto it = aliases.find(pc); it != aliases.end())
+                    for (const auto* alias : it->second)
+                        if (alias->module == caller->name) return *alias;
+            return target;
+        }();
         check(!b.deferred, "unresolved_call");
         // prepare_scoped_entry qualified the immutable catalog and binding.
         // Recheck mutable guest state before each provider has side effects.
         auto live_slot = [&](const loader::Binding& slot) {
             return slot.value == pc && slot.selected && slot.selected->address == pc &&
-                   slot.symbol == b.symbol && slot.required.module == b.required.module &&
+                   slot.module == b.module && slot.symbol == b.symbol && slot.required.module == b.required.module &&
                    engine.memory().read(slot.target, bytes) == cpu::CopyResult::ok &&
                    std::bit_cast<uint64_t>(bytes) == pc;
         };
@@ -907,7 +934,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (environment) {
             // The CRT binding comes from the image. Validate the live frame
             // and initializer lifecycle independently of the call count.
-            check(!initialized && !cxx.pending_initializer() && live_slot(b), "invalid_scoped_init_env");
+            check(!initialized && !initializers.pending() && !cxx.pending_initializer() && live_slot(b) &&
+                  (plan.modules.size() == 1 || (thread == main_thread && &b == &target &&
+                   progress.caller == startup.init_env->return_pc)), "invalid_scoped_init_env");
             if (pc == init_trap)
                 check(cxx.begin_initializer(engine.memory()) == process.initialize &&
                       cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
@@ -1773,8 +1802,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         complete_service();
         // Callbacks and parked imports can resume through their own stubs.
         // Offer only a normal image caller, after all service effects commit.
-        if (prepared && !bridge.active() &&
-            ScopedThreadExit::executable(image, progress.caller))
+        if (prepared && !bridge.active() && caller != plan.modules.end())
             cpu::offer_scoped_return(engine, thread, exit, progress.caller);
     }
     throw std::runtime_error("cancelled");
@@ -1847,11 +1875,17 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         };
         module(entry, image);
         module(path, libc);
+        NativeDependencies dependencies;
         auto plan = loader::plan_typed(entry, [&](std::string_view name) -> std::optional<content::Bytes> {
             if (name == entry) return image;
             if (name == path) return libc;
+            if (auto it = dependencies.find(name); it != dependencies.end()) return it->second;
             auto data = read_planned_module(*tree, name, remaining);
             module(name, data);
+            // Keep the exact input used for native qualification. Mapping
+            // must not reopen the source after the loader has selected it.
+            if (data && name.starts_with("Media/Modules/"))
+                return dependencies.emplace(name, std::move(*data)).first->second;
             return data;
         }, provider_catalog(session_providers(&objects)));
         if (options.enabled()) {
@@ -1887,7 +1921,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         if (backend != Backend::fex) std::cerr << "CPU_BACKEND unicorn\n";
         cpu::enable_scoped_vdivss(*engine);
         const auto layout = session_heap(options.extended_mappings, options.native_checkpoint ? nullptr : options.load, hash);
-        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas);
+        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies);
+        dependencies.clear();
         services::ScopedProcess process;
         try {
             process = services::scoped_process(plan, *image, &engine->memory());

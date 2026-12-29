@@ -9,7 +9,9 @@ struct ModuleStartup {
 };
 
 // Supply the unbiased direct CALL target only after verifying the native
-// entry instructions. Generated ELF constructors instead belong to the loader.
+// entry instructions. The scoped launcher can also own initialization of
+// its verified PRXs. Generated ELF constructors belong to the loader.
 std::vector<ModuleStartup> initializer_plan(const Plan&,
-                                           std::optional<uint64_t> entry_call = std::nullopt);
+                                           std::optional<uint64_t> entry_call = std::nullopt,
+                                           bool native_dependencies = false);
 }
