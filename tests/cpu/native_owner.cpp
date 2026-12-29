@@ -95,6 +95,37 @@ void budget_cuts(Engine& cpu) {
     }
 }
 
+void checked_exits(Engine& cpu, Engine& ref) {
+    constexpr auto start = code + 16, cpuid = start + 3, trap = cpuid + 5;
+    arm_native::Dispatcher table;
+    check(table.lookup(start) && !table.lookup(cpuid) && table.lookup(cpuid+2) &&
+          !table.lookup(trap) && !table.lookup(trap+2), "wrong checked exit coverage");
+    // Query the virtual vendor, feature words, extended and unknown leaves.
+    // Do not embed a particular Unicorn CPU model in the generated program.
+    for (auto leaf : {0u, 1u, 7u, 0x80000000u, 0xffffffffu}) {
+        auto initial = seed(start, leaf == 7 ? 1 : 0);
+        initial.rax = leaf;
+        for (auto* engine : {&ref, &cpu}) engine->reset_thread(0, initial);
+        const auto a = ref.run(0, 8, unlimited);
+        const auto b = cpu.run(0, 8, unlimited);
+        check(observe(a) == observe(b) && banks(ref) == banks(cpu), "guest CPUID or UD2 state");
+        check(b.reason == Reason::fault && b.detail == "invalid_instruction" &&
+              b.state.rip == trap && b.state.r11 == initial.r11 + 2, "UD2 retirement");
+    }
+    check(table.lookup(code+32) && table.lookup(code+64), "missing vector or REP entry");
+    for (auto offset : {32, 64}) {
+        auto initial = seed(code+offset, 4);
+        if (offset == 64) std::swap(initial.rdi, initial.rsi);
+        for (auto* engine : {&ref, &cpu}) engine->reset_thread(0, initial);
+        for (auto budget : {2, 32}) {
+            const auto a = ref.run(0, budget, unlimited);
+            const auto b = cpu.run(0, budget, unlimited);
+            check(observe(a) == observe(b) && banks(ref) == banks(cpu), "vector or REP restart state");
+            check(b.reason == (budget == 2 ? Reason::budget : Reason::service), "restart boundary");
+        }
+    }
+}
+
 void verify(Engine& cpu) {
     using arm_native::Transitions;
     Transitions profile;
@@ -122,7 +153,7 @@ void verify(Engine& cpu) {
     };
     const auto full = compare(0,rounds,Reason::service);
     check_loop(full,code);
-    if constexpr (loop_only) return;
+    if constexpr (loop_only) return checked_exits(cpu, *ref);
     const auto mixed = compare(32,rounds,Reason::service);
     check(full.state.rax == mixed.state.rax && !mixed.state.rcx, "unequal loop work");
     const auto before = compare(64,1,Reason::stopped,code+70);

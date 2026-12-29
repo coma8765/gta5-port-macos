@@ -9,7 +9,7 @@
 namespace ps5::cpu::detail {
 enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, variable_qword_shift, arithmetic_dword_shift, and_not,
                       broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, unpack_high, sad_bytes, widen,
-                      permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes,
+                      permute_qwords, minimum, pack_dwords, pack_words, shift_words, shared_word_shift, word_product, add_bytes,
                       blend_immediate, broadcast_lane, broadcast_qword, duplicate_float, extract_lane128,
                       insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
                       shuffle_pairs, unpack_qword, bit_or, greater_signed, shuffle_bytes,
@@ -18,14 +18,14 @@ enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, 
                       unpack_low_bytes, unpack_high_bytes, unpack_low_words, unpack_high_words };
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
-inline bool packed_binary(VectorKind kind) {
+inline constexpr bool packed_binary(VectorKind kind) {
     using enum VectorKind;
     switch (kind) {
     case unpack_low_bytes: case unpack_high_bytes: case unpack_low_words: case unpack_high_words:
     case unpack_low: case unpack_high: case sad_bytes:
     case xor_bits: case equal: case equal_bytes: case equal_qwords: case equal_words: case add: case minimum: case maximum:
     case add_bytes: case add_words: case add_qwords: case subtract_bytes: case subtract_words: case subtract_qwords:
-    case shift_right: case shift_left: case subtract: case bit_and: case and_not:
+    case shift_right: case shift_left: case subtract: case bit_and: case bit_or: case and_not:
         return true;
     default: return false;
     }
@@ -79,16 +79,10 @@ inline bool horizontal_ps_neon(const Packed& left, const Packed& right, Packed& 
 }
 #endif
 
-// Inputs are snapshots. The caller zero-initializes the unused upper YMM half.
-// Dispatch once for both 128-bit halves, using only non-saturating integer
-// operations so neither FPSR.QC nor floating-point exception flags change.
-inline bool packed_neon(VectorKind kind, Packed& dst, const Packed& left, const Packed& right, bool wide) {
+// Select one non-saturating kernel for both halves. The static compiler
+// supplies a constant kind and maps the same operation over split banks.
+inline bool apply_packed_neon(VectorKind kind, auto apply) {
     using enum VectorKind;
-    auto apply = [&](auto operation) {
-        for (unsigned i = 0; i < (wide ? 8u : 4u); i += 4)
-            vst1q_u32(dst.data() + i, operation(vld1q_u32(left.data() + i), vld1q_u32(right.data() + i)));
-        return true;
-    };
     // USHL interprets only the low signed byte. Clamp the full unsigned
     // count first so every overshift (even 0x100) yields zero.
     auto counts = [](uint32x4_t b) {
@@ -149,9 +143,19 @@ inline bool packed_neon(VectorKind kind, Packed& dst, const Packed& left, const 
     case shift_left: return apply([&](auto a, auto b) { return vshlq_u32(a, counts(b)); });
     case subtract:   return apply([](auto a, auto b) { return vsubq_u32(a, b); });
     case bit_and:    return apply([](auto a, auto b) { return vandq_u32(a, b); });
+    case bit_or:     return apply([](auto a, auto b) { return vorrq_u32(a, b); });
     case and_not:    return apply([](auto a, auto b) { return vbicq_u32(b, a); });
     default: return false;
     }
+}
+
+// Inputs are snapshots. The caller zero-initializes the unused upper YMM half.
+inline bool packed_neon(VectorKind kind, Packed& dst, const Packed& left, const Packed& right, bool wide) {
+    return apply_packed_neon(kind, [&](auto operation) {
+        for (unsigned i = 0; i < (wide ? 8u : 4u); i += 4)
+            vst1q_u32(dst.data() + i, operation(vld1q_u32(left.data() + i), vld1q_u32(right.data() + i)));
+        return true;
+    });
 }
 #endif
 }

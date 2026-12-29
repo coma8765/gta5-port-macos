@@ -36,12 +36,23 @@ def flag_graph(code, path, roots=(0,)):
 class NativeInteger(unittest.TestCase):
     def test_locked_cmpxchg_fusion(self):
         # A mismatch replaces RAX. The next access cannot reuse the old grant.
-        blocks, _, _ = arm_native.inventory([dict(pc=0x100000, hex='f0480fb108 488b10', retired=1)], 1)
-        self.assertEqual(len(blocks[0x100000]), 2)
-        self.assertFalse(arm_native.fuse(blocks[0x100000]))
-        for code in ('480fb10f', 'f00fb10f', '64f0480fb10f', '67f0480fb10f'):
+        for code in ('f0480fb108', 'f00fb108', '8700'):
+            blocks, _, _ = arm_native.inventory([dict(pc=0x100000, hex=code+'488b10', retired=1)], 1)
+            self.assertEqual(len(blocks[0x100000]), 2)
+            self.assertFalse(arm_native.fuse(blocks[0x100000]))
+        for code in ('480fb10f', 'f0660fb10f', '64f0480fb10f', '67f0480fb10f',
+                     '66870f', '67870f', '87c8', '64f348a5', '67f348a5', 'f3a5'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
+
+    def test_rep_restart(self):
+        pc = 0x100000
+        rows = [dict(pc=pc, hex='90f348a590', retired=1)]
+        blocks, spans, _ = arm_native.inventory(rows, 1)
+        self.assertEqual(list(blocks), [pc, pc + 1, pc + 4])
+        seq = blocks[pc + 1]
+        self.assertEqual(graph_state.block_effects(seq), (0xc2 | graph_state.FLAGS, 0xc2))
+        native_graph.select_static(blocks, spans, {}, pc)
 
     def test_legacy_byte_effects(self):
         flags = graph_state.FLAGS
@@ -121,7 +132,7 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_unsupported(self):
         # Locked memory RMW, segment base, high byte, segmented indirect, 128-bit vector,
-        # RIP-relative two-operand IMUL (different reference RIP base).
+        # unqualified 64-bit RIP-relative two-operand IMUL.
         for code in ('f066010f', 'fe07', '48d327', '640fb707', '0f94c4', '64ff10',
                      '0f28c1', '480faf0500000000', '670fb707', 'f0ff07'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
@@ -129,35 +140,34 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_bit_operations(self):
         # Uncorrected BEXTR, bit strings, LOCK, segment/addr-size override.
-        for code in ('c4e2e8f7c7', 'c4e268f707', 'c4e268f7442701', '0fa307',
-                     'c4e37bf00504000000ff', '0fba2701', 'f00fab07', '64c4e269f707', '67c4e269f707'):
+        for code in ('c4e2e8f707', 'c4e27bf6c1', 'c4e2fbf607', '0fa307', '0fbb07',
+                     'c4e37bf00504000000ff', '660fba2701', 'f00fab07', '64c4e269f707', '67c4e269f707'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
     def test_refuse_unsupported_inc_dec_btr_and_packed_add(self):
         # Locked or narrow memory updates, bit strings, immediate or narrow
-        # BTR, and packed adds with a memory source or 128-bit destination.
+        # BTR, and VPADDB with a memory source or 128-bit destination.
         for code in ('f048ff07', 'f048ff0f', 'fe0f', '480fb317', '480fbaf001',
-                     '0fb3d0', 'c5f5fc07', 'c5f5fe07', 'c5f1fcc0', 'c5f1fec0'):
+                     '0fb3d0', 'c5f5fc07', 'c5f1fcc0'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
     def test_refuse_unsupported_packed_variants(self):
         # Keep other operand widths, memory directions and register forms checked.
         for code in ('c4e3fd00071b', 'c4e27d20c1', 'c5f56b07', 'c5f564c2',
-                     'c4e379140700', 'c5fdd7c1', 'c5f567ca', 'c5f1d4ca',
-                     'c5f15cca', 'c5f17c0f', 'c5f17507', 'c4e2713e07',
-                     'c4e27d59c1', 'c4e37d390701', 'c5f162c2', 'c5fd6f07',
-                     'c5f97f07', 'c5f96fc2'):
+                     'c5fdd7c1', 'c5f567ca', 'c5f1d4ca', 'c5f17c0f', 'c5f17507',
+                     'c4e2713e07', 'c4e37d390701', '67c5fd6f07', '64c5f97f07',
+                     'c4a17d6fc2', '67c4e27d5907', 'c4e279db07', 'c4e37d181100'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
     def test_refuse_unsupported_integer_variants(self):
         for code in ('f066ff0f', '480fab17', '480fbae801', '0fabd0', 'f3480fbc07',
-                     '480fbcc1', 'c4e2e8f507', 'c4e268f5c1', '481907', '1908', '1b08',
+                     '480fbcc1', 'c4e2e8f507', '67c4e268f5c1', '481907', '1908', '1b08',
                      '6619c0', '18c0', '4811c8', '481307', '48831001',
                      '831801', '6683d801', '4883d801', '80d801',
-                     '66f7f1', '0fc8', 'c4e2f0f3d9', '48d3c1', 'f7e2', '48f727'):
+                     '66f737', '66c10703', '0fc8', 'c4e2f0f3d9', '48d3c1', 'f7e2', '48f727'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
@@ -175,20 +185,29 @@ class NativeInteger(unittest.TestCase):
     def test_generated_instructions(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            bodies = []
+            bodies = ['''
+struct AtomicMachine : Machine {
+    template<bool Write> uint8_t* ram(uint64_t address, unsigned width) {
+        static_assert(Write);
+        return memory.lookup(address, width, 6);
+    }
+};
+''']
             for code in ('486bc1ff', '0faf07', '668907', '668b07', '480fbf07',
                          '0fb707', '6683f8ff', 'ffc0', '48ffc8', '0f9507',
                          '0f4407', '48c1e002', 'd3e0', '99', 'f7f9', '48f7f9',
                          '48f7f1', '48f737', '4819c0', '81d8ffffffff', 'c4e2e8f5d1',
                          '83d8ff', '4183d880', '83d87f', '83d800',
                          '4983d0ff', '4881d000000080', '481500000000',
-                         '19c0', '451bc1'):
+                         '19c0', '451bc1', '66f7f1', 'c4e268f5c1', 'c4e2e8f7c1',
+                         'f00fb10f', '870f', 'f348a5'):
                 insn = decode(code)
                 lines, targets, cc = native_integer.lower(insn)
-                self.assertEqual(targets, [insn.address + insn.size])
+                self.assertEqual(targets, [] if code == 'f348a5' else [insn.address + insn.size])
                 self.assertIsNone(cc)
-                bodies.append(f'void op_{code}(Machine& m) {{\n' + '\n'.join(lines) +
-                              f'\nm.retire({targets[0]});\n}}')
+                machine = 'AtomicMachine' if code in ('f00fb10f', '870f') else 'Machine'
+                bodies.append(f'void op_{code}({machine}& m) {{\n' + '\n'.join(lines) +
+                              f'\nm.retire({targets[0] if targets else "target"});\n}}')
             # A synthetic table keeps the production header self-contained.
             (folder / 'fixture.hpp').write_text('\n'.join(bodies) + '''
 static constexpr Region regions[] = {{{}, op_486bc1ff}};
@@ -216,7 +235,7 @@ int main() {
     FexMemory memory;
     auto* bytes = memory.map(0x2000, 4096, 6);
     uint64_t r[16]{};
-    Machine m{memory, r, 0x100000, 32, 0, 0, 0, nullptr, nullptr};
+    AtomicMachine m{{memory, r, 0x100000, 32, 0, 0, 0, nullptr, nullptr}};
     r[7] = 0x2001;
     r[1] = 1ULL << 63;
     op_486bc1ff(m);
@@ -273,9 +292,10 @@ int main() {
     // false CMOV) must leave the faulting instruction completely unretired.
     auto refuse = [&](auto operation) {
         const auto before = std::to_array(r);
-        const auto pc = m.pc;
+        const auto pc = m.pc, left = m.left;
+        const auto flags = m.flags;
         operation(m);
-        assert(before == std::to_array(r) && pc == m.pc && m.left == 15 && m.flags == 0x845);
+        assert(before == std::to_array(r) && pc == m.pc && m.left == left && m.flags == flags);
     };
     r[1] = 0;
     refuse(op_f7f9);
@@ -296,8 +316,10 @@ int main() {
     m.flags = 0x845;
     r[1] = r[2] = 0;
     refuse(op_48f7f1);
+    refuse(op_66f7f1);
     r[1] = r[2] = 1;
     refuse(op_48f7f1);
+    refuse(op_66f7f1);
     refuse(op_48f737);
     r[0] = 1;
     r[1] = 2;
@@ -351,6 +373,81 @@ int main() {
     m.flags |= 1;
     op_451bc1(m);
     assert(r[8] == INT32_MAX && r[9] == (1ULL << 32) && m.flags == 0xa16 && !m.left);
+
+    m.left = 32;
+    r[0] = 0x11110001; r[2] = 0x22220001; r[1] = 2;
+    op_66f7f1(m);
+    assert(r[0] == 0x11118000 && r[2] == 0x22220001 && m.flags == 0xa16);
+    r[1] = UINT64_MAX; r[2] = 31;
+    op_c4e268f5c1(m);
+    assert(r[0] == 0x7fffffff && m.flags == 0x202);
+    r[2] = 32;
+    op_c4e268f5c1(m);
+    assert(r[0] == UINT32_MAX && m.flags == 0x283);
+    r[2] = 0x4000;
+    op_c4e2e8f7c1(m);
+    assert(r[0] == UINT64_MAX && m.flags == 0x282);
+    r[2] = 0;
+    op_c4e2e8f7c1(m);
+    assert(!r[0] && m.flags == 0x2c2);
+
+    // Successful CMPXCHG does not write EAX. A mismatch zero extends it.
+    auto word = [&](unsigned offset) {
+        uint64_t value;
+        std::memcpy(&value, bytes + offset, 8);
+        return value;
+    };
+    r[7] = 0x2000; r[1] = 0xaaaaaaaa80000001; r[0] = 0x1234567800000007;
+    std::memcpy(bytes, r, 8);
+    op_f00fb10f(m);
+    assert(r[0] == 0x1234567800000007 && word(0) == 0x1234567880000001 && m.flags == 0x246);
+    op_f00fb10f(m);
+    assert(r[0] == 0x80000001 && word(0) == 0x1234567880000001 && m.flags == 0xa87);
+    r[1] = 0x100000003;
+    const auto flags = m.flags;
+    op_870f(m);
+    assert(word(0) == 0x1234567800000003 && r[1] == 0x80000001 && m.flags == flags);
+    for (auto addr : {0x2001, 0x3000}) {
+        r[7] = addr;
+        refuse(op_f00fb10f);
+        refuse(op_870f);
+        assert(word(0) == 0x1234567800000003);
+    }
+    r[7] = 0x2000;
+    memory.protect(0x2000, 4096, 4);
+    refuse(op_f00fb10f);
+    refuse(op_870f);
+    memory.protect(0x2000, 4096, 6);
+    assert(word(0) == 0x1234567800000003);
+
+    // One transfer per budget step. Overlap propagates the first value
+    // instead of giving memmove semantics, in both directions.
+    for (bool backwards : {false, true}) {
+        m.flags = backwards ? 0x402 : 2;
+        const auto start = backwards ? 16 : 0;
+        const int step = backwards ? -8 : 8;
+        std::memset(bytes, 0, 24);
+        bytes[start] = 17;
+        r[1] = 2; r[6] = 0x2000 + start; r[7] = r[6] + step;
+        for (int j = 1; j <= 2; ++j) {
+            op_f348a5(m);
+            assert(m.pc == 0x100000 && r[1] == 2-j && word(start + j*step) == 17);
+            assert(r[6] == 0x2000 + start + j*step && r[7] == r[6] + step);
+        }
+        r[6] = r[7] = UINT64_MAX;
+        op_f348a5(m);
+        assert(m.pc == 0x100003 && r[6] == UINT64_MAX && r[7] == UINT64_MAX);
+    }
+    m.flags = 0x845;
+    r[1] = 2; r[6] = 0x2000; r[7] = 0x2ff8;
+    const auto left = m.left;
+    op_f348a5(m);
+    assert(r[1] == 1 && r[6] == 0x2008 && r[7] == 0x3000 && m.pc == 0x100000);
+    refuse(op_f348a5);
+    auto* next = memory.map(0x3000, 4096, 6);
+    bytes[8] = 29;
+    op_f348a5(m);
+    assert(!r[1] && next[0] == 29 && r[6] == 0x2010 && r[7] == 0x3008 && m.left == left-2);
 }
 '''
 

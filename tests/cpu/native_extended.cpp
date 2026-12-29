@@ -13,7 +13,7 @@ struct Entry {
     std::string_view op;
     uint64_t pc;
     unsigned width, length;
-    bool relative;
+    bool relative, store;
     uint8_t bytes[16];
 };
 constexpr Entry entries[] = {
@@ -91,16 +91,22 @@ int main() try {
             }
             // Last legal operand, then crossing and inaccessible addresses.
             s.r[7] = end-e.width + (k == 28 ? 1 : k == 29 ? e.width : 0);
-            const bool atomic = e.op == "lock cmpxchg";
-            const bool write = atomic || e.op == "inc" || e.op == "dec";
-            if (atomic && k%2 == 0 && k != 30) std::memcpy(s.page.data()+4088,&s.r[0],8);
-            if (write && !atomic) {
+            const bool atomic = e.op == "lock cmpxchg" || e.op == "xchg";
+            const bool aligned = e.op == "vmovdqa" || e.op == "vmovaps" || e.op == "vmovapd";
+            if (e.op == "lock cmpxchg" && k%2 == 0 && k != 30) {
+                // Unicorn clears high RAX even on success. Cover the high
+                // bits independently in test_native_integer.
+                if (e.width == 4) s.r[0] = uint32_t(s.r[0]);
+                std::memcpy(s.page.data()+4096-e.width,&s.r[0],e.width);
+            }
+            if (e.op == "inc" || e.op == "dec") {
                 const auto sign = 1ULL << (8*e.width-1);
                 const uint64_t values[]{0,1,15,16,sign-1,sign,UINT64_MAX};
                 std::memcpy(s.page.data()+4096-e.width,&values[(k/2)%7],e.width);
             }
-            const bool misaligned = k == 27 && (atomic || e.op == "vmovdqa");
-            if (misaligned) --s.r[7];
+            // For YMM, 16-byte alignment alone is insufficient.
+            const bool misaligned = k == 27 && e.width && (atomic || aligned);
+            if (misaligned) s.r[7] -= e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
             bool decline = cancel || misaligned || (e.width && !e.relative && (k == 28 || k == 29));
             if (e.op == "vsubpd" || e.op == "vhaddpd") {
@@ -130,7 +136,7 @@ int main() try {
             if (k == 30 && e.width) {
                 // Retire BSWAP RBX, refuse the protected access and resume
                 // at the second instruction after restoring permissions.
-                memory.protect(data,4096,write ? 4 : FexMemory::gpu_only);
+                memory.protect(data,4096,e.store ? 4 : FexMemory::gpu_only);
                 State prefix = s;
                 prefix.r[3] = __builtin_bswap64(s.r[3]);
                 s.pc -= 3;

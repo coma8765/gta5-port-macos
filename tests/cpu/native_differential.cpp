@@ -1,6 +1,8 @@
 // Differentially execute generated instruction bodies against the project
 // Unicorn frontend, including its VEX corrections and SSE delegation.
 #include "arm_fp.hpp"
+#include "arm_moves.hpp"
+#include "arm_packed.hpp"
 #include "guest_integer.hpp"
 #include "native_reference.hpp"
 #include <cstdio>
@@ -20,7 +22,7 @@ struct State {
     uint32_t flags{}, mxcsr{};
     uint64_t next{};
     uint16_t modified{};
-    std::array<uint8_t,128> bytes{};
+    alignas(8) std::array<uint8_t,128> bytes{};
     bool operator==(const State&) const = default;
 };
 struct Model : State {
@@ -53,7 +55,7 @@ struct Model : State {
     }
     bool cond(unsigned cc) const { return integer::cond(flags,cc); }
 };
-struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect; };
+struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect, fp_modes; };
 #include "native_differential.hpp"
 static_assert(std::size(ops)*32 <= code_size);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
@@ -209,17 +211,42 @@ int main() try {
             }
             const auto start = accepted;
             const bool bit_ops = (op.bytes[0] == 0xc4 && (op.bytes[1] & 31) == 2 &&
-                                  (op.bytes[3] == 0xf7 || op.bytes[3] == 0xf2)) ||
+                                  (op.bytes[3] == 0xf7 || op.bytes[3] == 0xf2 || op.bytes[3] == 0xf5)) ||
                                  std::strncmp(op.name,"bt ",3) == 0;
             const bool truncate64 = std::strncmp(op.name,"vcvttss2si ",11) == 0 &&
                                     op.bytes[0] == 0xc4 && (op.bytes[2] & 0x80);
             const bool vaes = std::strncmp(op.name,"vaesdec",7) == 0;
+            const bool imc = std::strncmp(op.name,"vaesimc ",8) == 0;
+            const bool shift = std::strncmp(op.name,"vps",3) == 0;
             const unsigned dst = ((op.bytes[4] >> 3) & 7) | ((~op.bytes[1] & 128) >> 4);
             const bool update = op.bytes[0] == 0x48 && op.bytes[1] == 0xff &&
                                 (op.bytes[2] == 7 || op.bytes[2] == 15);
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
+                if (op.fp_modes) {
+                    m.scoped_ss = k % 8 != 6;
+                    if (k % 8 == 3) m.mxcsr |= 0x8040; // DAZ + FTZ
+                    if (k % 8 == 5) m.mxcsr |= (k & 24) << 10; // RC
+                    check(uc_reg_write(u,UC_X86_REG_MXCSR,&m.mxcsr));
+                }
+                constexpr uint64_t counts[] = {0,1,15,16,31,32,33,63,64,65,128,255,256,1ULL<<32,UINT64_MAX};
+                if (shift && k < std::size(counts)) {
+                    m.lo[2][0] = counts[k];
+                    m.lo[2][1] = k + ((k+1ULL)<<32);
+                    check(uc_reg_write(u,UC_X86_REG_XMM2,m.lo[2]));
+                    std::memcpy(m.bytes.data()+36,m.lo[2],16);
+                    check(uc_mem_write(u,data+36,m.lo[2],16));
+                }
+                if (!k && std::strncmp(op.name,"vpmaddwd ",9) == 0) {
+                    m.lo[1][0] = m.lo[2][0] = 0x8000800080008000ULL;
+                    for (unsigned x : {1,2}) check(uc_reg_write(u,UC_X86_REG_XMM0+x,m.lo[x]));
+                }
+                if (!k && imc) {
+                    const auto src = (op.bytes[4] & 7) | ((~op.bytes[1] & 32) >> 2);
+                    m.lo[src][0] = 1;
+                    check(uc_reg_write(u,UC_X86_REG_XMM0+src,m.lo[src]));
+                }
                 if (std::strncmp(op.name,"btr ",4) == 0) {
                     constexpr uint64_t indices[] = {0,63,64,UINT64_MAX,0x87};
                     m.r[2] = indices[k % std::size(indices)];
@@ -248,11 +275,7 @@ int main() try {
                 }
                 // The binary32 grid alone often produces arbitrary exponents
                 // in a double. Exercise exact binary64 boundaries as well.
-                if (k < 48 && (std::strncmp(op.name,"vcvtsd2ss ",10) == 0 ||
-                               std::strncmp(op.name,"vcvttsd2si ",11) == 0 ||
-                               std::strncmp(op.name,"vmulsd ",7) == 0 ||
-                               std::strncmp(op.name,"vroundsd ",9) == 0 ||
-                               std::strncmp(op.name,"vfmadd213sd ",12) == 0)) {
+                if (k < 48 && (std::strstr(op.name,"sd") || std::strstr(op.name,"pd"))) {
                     constexpr uint64_t d[] = {0,0x8000000000000000,1,0x8000000000000001,
                         0x0010000000000000,0x380fffffffffffff,0x3810000000000000,0x3fe0000000000000,
                         0x3ff8000000000000,0xc004000000000000,0x41dfffffffffffff,0x41e0000000000000,
@@ -266,8 +289,20 @@ int main() try {
                     std::memcpy(m.bytes.data()+36,&m.lo[2][0],8);
                     check(uc_mem_write(u,data+36,&m.lo[2][0],8));
                 }
+                // (1+2^-23)*(1-2^-23)-1 is -2^-46 only with a fused operation.
+                const bool fused_case = !k && std::strcmp(op.name,"vfmsub213ss xmm0, xmm1, xmm2") == 0;
+                if (fused_case) {
+                    m.lo[0][0] = 0x3f800001;
+                    m.lo[1][0] = 0x3f7ffffe;
+                    m.lo[2][0] = 0x3f800000;
+                    for (unsigned x : {0,1,2}) check(uc_reg_write(u,UC_X86_REG_XMM0+x,m.lo[x]));
+                }
                 const State before = m;
                 op.run(m);
+                if (fused_case && (!m.ok || uint32_t(m.lo[0][0]) != 0xa8800000u))
+                    throw std::runtime_error("non-fused scalar result");
+                if (imc && (m.ok != has_aes || (m.ok && !k && uint32_t(m.lo[dst][0]) != 0x0b0d090eu)))
+                    throw std::runtime_error("incorrect VAESIMC column");
                 if (update && m.ok != (k < 60 || k > 62))
                     throw std::runtime_error("incorrect memory update guard");
                 if (vaes && (m.ok != (has_aes && k >= 16) ||
@@ -297,7 +332,7 @@ int main() try {
                     ++accepted;
                 }
             }
-            if (start == accepted && !(vaes && !has_aes)) throw std::runtime_error(op.name);
+            if (start == accepted && !((vaes || imc) && !has_aes)) throw std::runtime_error(op.name);
         }
     }
     check(uc_close(u));
