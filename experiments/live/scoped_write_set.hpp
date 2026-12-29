@@ -498,7 +498,7 @@ public:
         immutable.push_back({address, bytes});
     }
 
-    // Only a validated standard tiled copy can request a split copy view.
+    // Only validated whole-tile copies can request a split copy view.
     // Check every mapping intersection of the complete view, including
     // untouched layers. Never infer write permission from coverage alone.
     void check_standard_view(gpu::BufferRange view, size_t offset) {

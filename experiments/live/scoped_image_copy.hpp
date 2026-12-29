@@ -173,7 +173,13 @@ inline void stage_linear_transfer(ScopedWriteSet& journal, const ScopedCopyShade
     if (rg) {
         const auto surface=gpu::color_tiles(to,w,h,gpu::TiledPixelFormat::rg16_float);
         journal.stage_rg16_transfer(surface,feedback_tile(surface,data));
-    } else journal.stage_dense_image(to,data);
+    } else {
+        // Full linear R8 stores cover the complete aligned slice. Reuse
+        // the same reservation, tile checks and ordered forwarding as a
+        // standard copy without granting a larger destination view.
+        journal.check_standard_view({to,bytes},shader.dispatch_offset);
+        journal.stage_standard_slice(to,data);
+    }
     budget-=bytes;
 } catch (...) { journal.discard(); throw; }
 

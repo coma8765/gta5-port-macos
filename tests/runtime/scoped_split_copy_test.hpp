@@ -126,6 +126,29 @@ void split_copy_test() {
         engine->read(out,result);
         check(result==original);
         engine->write(image,std::vector<uint8_t>(extent));
+
+        // Reverse direction. The final 64 KiB now has a distinct writer.
+        std::swap(linear.source[0],dest[0]);
+        linear.user[0]=linear.source[0];
+        linear.dispatch_offset=15;
+        auto reverse = [&](auto& j) {
+            size_t remaining=extent;
+            stage_image_copy(*engine,mappings,j,linear,inputs,remaining);
+            check(!remaining);
+        };
+        auto denied=journal(&separate);
+        deny("scoped_copy_split_mapping",[&]{reverse(denied);});
+        deny("closed_scoped_write_set",[&]{denied.commit();});
+        auto pending=journal(&vm);
+        reverse(pending);
+        check(!read(image) && !read(image+3*tile));
+        std::ranges::fill(result,0);
+        pending.read_ordered_image(image,result);
+        check(result==original);
+        pending.commit();
+        engine->read(image,result);
+        check(result==original);
+        engine->write(image,std::vector<uint8_t>(extent));
     }
 
     // Two padded RGBA32_UINT layers. Only layer one crosses the cut.
