@@ -40,6 +40,21 @@ class StaticProgram(unittest.TestCase):
         self.assertEqual(blocks[BASE][0][2], [BASE+1])
         self.assertEqual(blocks[BASE+3][0][2], [BASE+4])
 
+    def test_checked_controls_split_native_spans(self):
+        forms = {'int': 'cd03', 'int3': 'cc', 'hlt': 'f4', 'xgetbv': '0f01d0',
+                 'monitorx': '0f01fa', 'mwaitx': '0f01fb'}
+        rows = [dict(pc=BASE+16*k, hex='90'+raw+'90', retired=1)
+                for k, raw in enumerate(forms.values())]
+        stats = {}
+        blocks, spans, _ = inventory(rows*2, 2*len(rows), stats=stats)
+        self.assertEqual([stats[m] for m in forms], [1]*len(forms))
+        self.assertEqual((stats['unsupported'], stats['lowered']), (0, 2*len(forms)))
+        self.assertTrue(all(data == b'\x90' for _, data in spans))
+        for row in rows:
+            pc = row['pc']
+            self.assertNotIn(pc+1, blocks)
+            self.assertIn(pc + len(row['hex'])//2 - 1, blocks)
+
     def test_providers_share_reachable_snapshot(self):
         image = bytes.fromhex('90 90 c3 cc ff e0 cc 31 c0 c3')
         seen = []
@@ -177,6 +192,20 @@ class StaticProgram(unittest.TestCase):
         blocks, _, _ = inventory(rows, len(rows))
         self.assertEqual(blocks[BASE][0][2], [BASE+8, BASE+5])
         self.assertEqual((stats['decoded'], stats['direct'], stats['continuations']), (5, 1, 1))
+
+    def test_padded_call(self):
+        # Padded rel32 CALLs use the end of the entire instruction as
+        # both the displacement base and the address pushed on the stack.
+        for disp in (-24, 0, 8):
+            raw = bytes.fromhex('666648e8') + disp.to_bytes(4, 'little', signed=True)
+            i = next(arm_native.decoder.disasm(raw, BASE))
+            body, edges, cc = arm_native.lower(i)
+            self.assertEqual((edges, cc), ([BASE+8+disp, BASE+8], None))
+            self.assertEqual(body, ['if (!m.write(m.r[4] - 8, 8, 0x1008ULL)) return;', 'm.r[4] -= 8;'])
+        for raw in ('66e800000000', '666648e900000000', '666648ffd0', '666648e8f8efffff'):
+            i = next(arm_native.decoder.disasm(bytes.fromhex(raw), BASE))
+            with self.subTest(raw=raw), self.assertRaises(arm_native.Unsupported):
+                arm_native.lower(i)
 
     def test_indirect_call_only_has_continuation(self):
         stats = {}

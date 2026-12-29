@@ -37,16 +37,26 @@ outside the discovered graph may incur checked fallback.
 ## Instruction coverage
 
 The generator's `ARM_STATIC` record counts distinct instruction starts in
-each image. Reconcile `decoded = lowered + cpuid + ud2 + unsupported`.
+each image. Reconcile `decoded` by adding `lowered`, `unsupported` and the
+individual checked exit counts. The record always includes `cpuid` and
+`ud2`. It includes `int`, `int3`, `hlt`, `xgetbv`, `monitorx` and `mwaitx`
+when present.
 `lowered` means a native body exists. Memory permissions, alignment, CPU
 features and floating-point controls can still require checked execution.
 Use the runtime counters below to measure actual fallback.
 
-CPUID exits at the instruction so the checked guest CPU model answers
-the requested leaf and subleaf, including unknown leaves. Generated code
-never substitutes host features. UD2 ends discovery and faults at its own
-RIP after the preceding instructions retire. Both stay outside generated
-spans. Only the remaining unhandled instructions count as `unsupported`.
+The checked guest CPU model answers CPUID and XGETBV and controls MONITORX
+and MWAITX. UD2 faults at its own RIP. The checked engine distinguishes
+the single-byte INT3 service from INT with an immediate vector, including
+vector 3. It also handles HLT and the resulting resume PC. All these sites
+stay outside generated spans.
+
+Locked memory updates require a complete writable RAM grant and natural
+alignment of both guest and host addresses, including 16 bytes for
+CMPXCHG16B. A comparison mismatch still orders memory. Repeated MOVSQ,
+STOSB/Q and CMPSB/Q return to the dispatcher after each element. A denied
+element leaves its pointers and remaining count unchanged for retry. A zero
+count advances RIP without probing memory.
 
 ### Audit one executable offline
 
@@ -65,9 +75,10 @@ the loader. Add `--extended` to retry capped images with a larger decode
 budget. The extra pass can use several GB of RAM on large images.
 
 Compare `default_totals` and `totals` in `summary.json`. For the same
-discovered sites, `accepted` matches `lowered` and `rejected` includes
-`unsupported`, `cpuid` and `ud2`. The `non_trap_rejections` count still
-includes CPUID. Decode failures are counted separately.
+discovered sites, `accepted` matches `lowered`. Add `unsupported_sites` and
+the counts in `checked_exits` to obtain `rejected`. The separate `trap_sites`
+breakdown overlaps the checked exits. The `non_trap_rejections` count still
+includes feature queries. Decode failures are counted separately.
 
 Start with `forms.csv` for operand classes and compiler rejection locations,
 then use `sites.csv` for offsets relative to each executable region. Rows

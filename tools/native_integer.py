@@ -1,4 +1,6 @@
 """Scalar x86-64 extensions for the experimental native dispatcher."""
+import native_atomic
+import native_strings
 from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
 from fex_regions_aot import COND, REG, Unsupported, literal, lower as base_lower, require
 
@@ -52,7 +54,7 @@ def lower(i, operand=None):
             require(raw.startswith(b'\x0f\x1f') and not (i.modrm & 0x38))
         return [], [end], None
     require(i.addr_size == 8 and not i.prefix[1] and not i.prefix[3])
-    require(i.prefix[2] in (0, 0x66) and all(a.size in (1, 2, 4, 8) for a in args))
+    require(i.prefix[2] in (0, 0x66))
 
     def reg(r):
         name = i.reg_name(r)
@@ -69,40 +71,11 @@ def lower(i, operand=None):
             terms.append(f'{reg(x.index)} * {x.scale}')
         return operand or ' + '.join(terms)
 
-    if op == 'rep movsq':
-        require(i.bytes == b'\xf3\x48\xa5' and operand is None)
-        # Mirror checked single stepping. Each successful transfer returns
-        # to this PC, so a budget cut or fault resumes at the next element.
-        # The zero-count step advances RIP without touching either address.
-        emit(f'const uint64_t target = m.r[1] ? {literal(i.address)} : {literal(end)};')
-        emit('if (m.r[1]) {')
-        emit('    uint64_t word;')
-        emit('    if (!m.read(m.r[6], 8, word) || !m.write(m.r[7], 8, word)) return;')
-        emit('    const uint64_t step = (m.flags & 0x400) ? -8ULL : 8ULL;')
-        emit('    m.r[6] += step; m.r[7] += step; m.r[1] -= 1;')
-        emit('}')
-        return out, [], None
-    if op in ('lock cmpxchg', 'xchg'):
-        require(len(args) == 2 and not i.prefix[2])
-        dst, src = args
-        require(dst.type == X86_OP_MEM and src.type == X86_OP_REG and src.size == dst.size)
-        width = dst.size
-        grant = f'uint64_t(addr), m.ram<true>(addr, {width})'
-        rhs = reg(src.reg)
-        emit(f'const auto addr = {address(dst)};')
-        if op == 'lock cmpxchg':
-            require(width in (4, 8) and i.bytes[0] == 0xf0 and i.modrm_offset == 3 + bool(i.rex))
-            emit(f'uint{8*width}_t observed = m.r[0];')
-            emit(f'if (!integer::locked_cmpxchg({grant}, observed, {rhs})) return;')
-            emit(f'm.add(m.r[0], observed, {8*width}, true);')
-            # EAX is written (and therefore zero-extended) only on failure.
-            emit('if (!(m.flags & 64)) m.r[0] = observed;')
-        else:
-            require(width == 4 and not i.prefix[0] and i.modrm_offset == 1 + bool(i.rex))
-            emit(f'uint32_t observed = {rhs};')
-            emit(f'if (!integer::locked_xchg({grant}, observed)) return;')
-            emit(f'{rhs} = observed;')
-        return out, [end], None
+    if op in native_strings.OPS:
+        return native_strings.lower(i, operand)
+    if op in native_atomic.OPS:
+        return native_atomic.lower(i, address, reg)
+    require(all(a.size in (1, 2, 4, 8) for a in args))
     require(not i.prefix[0])
 
     def read(a):
@@ -123,6 +96,18 @@ def lower(i, operand=None):
         high = f'({dst} & ~mask({bits})) | ' if bits < 32 else ''
         emit(f'{dst} = {high}(({expr}) & mask({bits}));')
 
+    if op in ('mfence', 'lfence', 'sfence'):
+        require(not args and i.size == 3)
+        order = {'mfence': 'SEQ_CST', 'lfence': 'ACQUIRE', 'sfence': 'RELEASE'}[op]
+        return [f'__atomic_thread_fence(__ATOMIC_{order});'], [end], None
+    if op == 'pause':
+        require(i.bytes == b'\xf3\x90')
+        return ['__builtin_arm_yield();'], [end], None
+    if op in ('prefetchnta', 'prefetcht0', 'prefetcht2', 'prefetchw'):
+        # A cache hint retires even for an unmapped guest address.
+        require(len(args) == 1 and args[0].type == X86_OP_MEM and args[0].size == 1)
+        require(i.modrm_offset == 2 + bool(i.rex))
+        return [], [end], None
     if op == 'cwde':
         require(not args and not i.prefix[2])
         return ['m.r[0] = uint32_t(sext(m.r[0], 16));'], [end], None
@@ -182,9 +167,14 @@ def lower(i, operand=None):
         require(not i.rex and bits in (16, 32))
         write(a, f'uint8_t(m.r[{HIGH_BYTES.index(name)}] >> 8)')
         return out, [end], None
-    if op == 'bswap':
-        require(len(args) == 1 and bits == 64 and a.type == X86_OP_REG and not i.prefix[2])
-        write(a, f'__builtin_bswap64({read(a)})')
+    if op in ('bswap', 'movbe'):
+        if op == 'bswap':
+            require(len(args) == 1 and bits in (32, 64) and a.type == X86_OP_REG and not i.prefix[2])
+        else:
+            require(len(args) == 2 and bits in (16, 32, 64) and args[1].size == a.size)
+            require({a.type, args[1].type} == {X86_OP_REG, X86_OP_MEM})
+            require(i.modrm_offset == 3 + bool(i.rex) + (bits == 16))
+        write(a, f'__builtin_bswap{bits}({read(args[-1])})')
         return out, [end], None
     if op == 'div':
         require(len(args) == 1 and (bits != 16 or a.type == X86_OP_REG))

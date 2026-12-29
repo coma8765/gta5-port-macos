@@ -13,6 +13,16 @@ ROUNDS = 31
 # retire 124 times in total, then INT3 observes EAX=0x69 and ECX=0.
 LOOP = bytes.fromhex('01d0 83f055 83e901 75f6 cc')
 CHECKED_OFFSET = 160
+CONTROLS = ('cd03', 'cd80', 'cc', 'f4', '0f01d0', '0f01fa', '0f01fb')
+
+
+def static_seeds():
+    # Independently seed each continuation, including after terminal traps.
+    seeds = [16, 32, 64, 80]
+    for k, raw in enumerate(CONTROLS):
+        pc = 112 + 8*k
+        seeds.extend((pc, pc + len(raw)//2))
+    return [(offset, 'symbol') for offset in seeds]
 
 
 def write_image(include, image, *, loop_only):
@@ -31,6 +41,12 @@ def static_image():
     image = image.ljust(32, b'\xcc') + bytes.fromhex(
         'c4e27d5907 c5fd72f01f c5fdfe07 c5fd7f06 83e901 75e9 cc')
     image = image.ljust(64, b'\xcc') + bytes.fromhex('f348a5 cc')
+    # A padded CALL pushes the full eight-byte continuation. The callee
+    # increments R11 and returns into a checked service boundary.
+    image = image.ljust(80, b'\xcc') + bytes.fromhex('666648e8 08000000 cc')
+    image = image.ljust(96, b'\xcc') + bytes.fromhex('49ffc3 c3')
+    for k, raw in enumerate(CONTROLS):
+        image = image.ljust(112 + 8*k, b'\xcc') + bytes.fromhex(raw + ' 49ffc3 cc')
     return image
 
 
@@ -46,7 +62,7 @@ def generate_static(header, include, flags=()):
         argv = [arm_native.__file__, '--static', str(rx), '--base', str(BASE),
                 '--entry', str(BASE), *flags, '--output', str(generated)]
         with patch.object(sys, 'argv', argv):
-            arm_native.main(seeds=[(offset, 'symbol') for offset in (16, 32, 64)])
+            arm_native.main(seeds=static_seeds())
         header.write_bytes(generated.read_bytes())
     write_image(include, image, loop_only=True)
 
@@ -63,7 +79,7 @@ def generate_units(header, include, flags=()):
         rx.write_bytes(image)
         empty.touch()
         parts = arm_prebuild.generate(rx, BASE, BASE, root / 'program.hpp', '--dispatch-stats' in flags,
-                                     empty, empty, seeds=[(offset, 'symbol') for offset in (16, 32, 64)], timings={})
+                                     empty, empty, seeds=static_seeds(), timings={})
         # Combine the tiny units for one fixture translation unit.
         source = (root / 'shared.hpp').read_text()
         for part in parts:
@@ -221,10 +237,11 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
         return
 
     if static:
-        arm, = rows('ARM_NATIVE')
-        fex, = rows('FEX_FRAME')
-        regions, = rows('ARM_REGIONS')
-        require(rows('ARM_OWNER') == [[1, 1, 0, 0]], 'static loop left its owner')
+        arm, *controls = deltas('ARM_NATIVE', 1 + 2*len(CONTROLS))
+        require(all(frame[3] == 0 for frame in controls[::2]), 'checked controls retired natively')
+        fex = rows('FEX_FRAME')[0]
+        regions = rows('ARM_REGIONS')[0]
+        require(rows('ARM_OWNER')[0] == [1, 1, 0, 0], 'static loop left its owner')
         require(arm[0] == fex[0] == 1 and arm[2:4] == [1, 4*ROUNDS] and
                 arm[4] > 0 and arm[5] > 0 and arm[6:8] == [0, 0],
                 'missing static program retirement')

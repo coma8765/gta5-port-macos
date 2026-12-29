@@ -51,7 +51,7 @@ def effects(i, body, out, cc):
     uses, defs = gpr_effects(i, body)
     text = '\n'.join(body)
     if cc is not None or any(x in text for x in ('m.flags', 'm.cond(')) or i.mnemonic in (
-            'inc', 'dec', 'shl', 'shr', 'sar'):
+            'inc', 'dec', 'lock inc', 'lock dec', 'shl', 'shr', 'sar'):
         uses |= FLAGS
     if i.mnemonic.startswith('v'):
         reads, writes = vector_effects(i, body)

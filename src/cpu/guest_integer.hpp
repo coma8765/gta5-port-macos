@@ -1,37 +1,51 @@
 #pragma once
 #include <bit>
 #include <cstdint>
+#include <type_traits>
 
 namespace ps5::cpu::integer {
-template<class Word>
-inline Word* atomic_word(uint64_t address, uint8_t* host) {
-    if (!__atomic_always_lock_free(sizeof(Word), nullptr) || !host ||
-        ((address | reinterpret_cast<uintptr_t>(host)) & (sizeof(Word) - 1))) return nullptr;
-    return reinterpret_cast<Word*>(host);
+// The grant must cover the entire writable operand, even on CAS mismatch.
+// Keep both fences there too, since the failed CAS itself is only a load.
+template<class Word, class Update>
+inline bool locked_update(uint64_t address, uint8_t* host, Word& value, Update update) {
+    if constexpr (__atomic_always_lock_free(sizeof(Word), nullptr)) {
+        if (!host || ((address | reinterpret_cast<uintptr_t>(host)) & (sizeof(Word) - 1))) return false;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        value = update(reinterpret_cast<Word*>(host), value);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return true;
+    }
+    return false;
 }
 
-// The caller supplies a full writable RAM grant, including on mismatch.
-// A false return means refusal. Otherwise expected holds the old memory
-// value, whether the comparison succeeded or failed.
+// A true return reports completion. The old memory value in expected
+// distinguishes a match from a mismatch, including both halves of CMPXCHG16B.
 template<class Word>
-inline bool locked_cmpxchg(uint64_t address, uint8_t* host, Word& expected, uint64_t desired) {
-    auto* p = atomic_word<Word>(address, host);
-    if (!p) return false;
-    // LOCK is a full barrier even on mismatch, where CAS is only a load.
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    __atomic_compare_exchange_n(p, &expected, Word(desired), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    return true;
+inline bool locked_cmpxchg(uint64_t address, uint8_t* host, Word& expected, std::type_identity_t<Word> desired) {
+    return locked_update(address, host, expected, [desired](Word* p, Word old) {
+        __atomic_compare_exchange_n(p, &old, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return old;
+    });
 }
 
 // A memory XCHG is locked even without an explicit LOCK prefix.
-inline bool locked_xchg(uint64_t address, uint8_t* host, uint32_t& value) {
-    auto* p = atomic_word<uint32_t>(address, host);
-    if (!p) return false;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    value = __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    return true;
+template<class Word>
+inline bool locked_xchg(uint64_t address, uint8_t* host, Word& value) {
+    return locked_update(address, host, value, [](Word* p, Word rhs) {
+        return __atomic_exchange_n(p, rhs, __ATOMIC_SEQ_CST);
+    });
+}
+
+enum class Fetch { add, sub, bit_and, bit_or };
+
+template<Fetch op, class Word>
+inline bool locked_fetch(uint64_t address, uint8_t* host, Word& value) {
+    return locked_update(address, host, value, [](Word* p, Word rhs) {
+        if constexpr (op == Fetch::add) return __atomic_fetch_add(p, rhs, __ATOMIC_SEQ_CST);
+        if constexpr (op == Fetch::sub) return __atomic_fetch_sub(p, rhs, __ATOMIC_SEQ_CST);
+        if constexpr (op == Fetch::bit_and) return __atomic_fetch_and(p, rhs, __ATOMIC_SEQ_CST);
+        if constexpr (op == Fetch::bit_or) return __atomic_fetch_or(p, rhs, __ATOMIC_SEQ_CST);
+    });
 }
 
 constexpr uint64_t mask(unsigned bits) { return UINT64_MAX >> (64 - bits); }

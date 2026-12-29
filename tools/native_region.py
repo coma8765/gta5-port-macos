@@ -8,17 +8,19 @@ from collections import Counter
 import re
 import sys
 import native_masked
+import native_strings
 from fex_regions_aot import LIMIT, REG, literal, X86_OP_MEM, X86_OP_REG, X86_OP_IMM
 
 
 def fixed_access(op):
-    # Masked loads and stores grant individual active lanes at execution.
-    # A full-width probe could reject an inactive lane on another page.
-    return op not in ('lea', 'nop') and op not in native_masked.MASKED
+    # Hints never require RAM. Masked and repeated operands can be
+    # inactive, so their helpers must decide whether to access memory.
+    return (op not in ('lea', 'nop') and not op.startswith('prefetch')
+            and op not in native_masked.MASKED and op not in native_strings.REPEATED)
 
 
 def inventory_marker(i, graph=0, resume_only=False):
-    if i.mnemonic in ('lea', 'nop'):
+    if i.mnemonic in ('lea', 'nop') or i.mnemonic.startswith('prefetch'):
         return
     src = next((a for a in i.operands if a.type == X86_OP_MEM), None)
     stack = i.mnemonic in ('call', 'push', 'pop', 'ret')
