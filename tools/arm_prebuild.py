@@ -281,6 +281,7 @@ def main():
     cli.add_argument('--launch', nargs=argparse.REMAINDER,
                      help='exec the selected worker with these live arguments (default --auto)')
     opts = cli.parse_args()
+    detail = {}
     if opts.standby and opts.launch is not None:
         cli.error('--launch requires --source')
     os.umask(0o077)
@@ -288,7 +289,6 @@ def main():
     os.environ.pop('PS5_EXPERIMENT_ARM_COLD', None)
     os.environ['PS5_EXPERIMENT_ARM_STATIC'] = '1'
     result = dict(cache_hit=False, emit_ms=0, compile_ms=0, link_ms=0, sign_ms=0)
-    detail = {}
     try:
         if opts.standby:
             # This process receives a single selection, then execs the signed
