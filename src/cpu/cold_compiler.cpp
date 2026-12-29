@@ -251,9 +251,66 @@ struct Builder {
         }
     }
 
+    // i points at ModRM after a recognized widening opcode. All source
+    // bits are read before the destination is updated, including AH -> AX.
+    unsigned widen(Block& b, std::span<const uint8_t> s, unsigned rex, unsigned i,
+                   bool partial=false) {
+        if (i>=s.size()) return 0;
+        const auto op=s[i-1];
+        const bool sign=op==0x63 || op==0xbe || op==0xbf;
+        const unsigned width=op==0x63 ? 4 : 1+(op&1);
+        const unsigned modrm=s[i], dst=((modrm>>3)&7) | ((rex&4)<<1);
+        if (modrm<0xc0) {
+            if (b.count || resident) return 0;
+            // Use the full offset including any 66 and REX prefixes so
+            // RIP-relative operands are based on the next instruction.
+            auto m=decode_address(s,i,rex,{.width=width,.wide=bool(rex&8),
+                                          .extended=op!=0x63,.opcode=op});
+            if (!m.length) return 0;
+            if (partial) m.inputs|=1u<<dst;
+            b.operand=m;
+            word(width==1?0x08dffc28:width==2?0x48dffc28:0x88dffc28); // LDARB/H/W W8,[X1]
+            if (sign) {
+                const auto extend=rex&8?0x93400108u:0x13000108u; // SXTB/H/W X8/W8,W8
+                word(extend | ((width*8-1)<<10));
+            }
+            i=m.length;
+        } else {
+            unsigned src=(modrm&7) | ((rex&1)<<3);
+            const bool high=width==1 && !rex && src>=4;
+            if (high) src-=4;
+            if (resident) {
+                // SBFX X8/W8 or UBFX W8. W8 always clears the upper half.
+                const auto extract=sign ? (rex&8?0x93400008u:0x13000008u) : 0x53000008u;
+                const unsigned shift=high?8:0;
+                word(extract | (shift<<16) | ((shift+width*8-1)<<10) | (resident->map(src)<<5));
+            } else {
+                // Combine extraction and extension in one bank load:
+                // LDRB/H W8, LDRSB/H W8 or X8, or LDRSW X8.
+                const auto opc=!sign ? 1u : rex&8 ? 2u : 3u;
+                const auto size=width==1 ? 0u : width==2 ? 1u : 2u;
+                word(0x39000008 | (size<<30) | (opc<<22) | (((8*src+high)/width)<<10));
+            }
+            ++i;
+        }
+        if (!partial) store(dst,8);
+        else if (!resident) word(0x79000008 | (dst<<12)); // STRH W8,[X0,#8*dst]
+        else {
+            word(0xb3403d00 | resident->map(dst)); // BFXIL Xdst,X8,#0,#16
+            resident->dirty |= 1u<<dst;
+        }
+        return i;
+    }
+
     unsigned narrow_move(Block& b, std::span<const uint8_t> s, unsigned rex) {
-        if (b.count || resident) return 0;
         const bool half=s[0]==0x66;
+        if (half) {
+            unsigned i=1;
+            if (i<s.size() && (s[i]&0xf0)==0x40) rex=s[i++];
+            if (!(rex&8) && i+1<s.size() && s[i]==0x0f && (s[i+1]==0xb6 || s[i+1]==0xbe))
+                return widen(b,s,rex,i+2,true);
+        }
+        if (b.count || resident) return 0;
         FexOperand m;
         bool high=false;
         if (half) {
@@ -357,11 +414,15 @@ struct Builder {
             if (op!=0xeb && op!=0xe9) b.condition=cc&15;
             return i;
         }
-        if (op==0x0f) why="extended";
+        if (op==0x0f) {
+            why="extended";
+            if (i<s.size() && (s[i]==0xb6 || s[i]==0xb7 || s[i]==0xbe || s[i]==0xbf))
+                return widen(b,s,rex,i+1);
+            return 0;
+        }
+        if (op==0x63 && wide) return widen(b,s,rex,i);
         if (op==0xe8 || op==0xc3 || op==0xff) why="control";
-        const bool movzx=op==0x0f && i<s.size() && s[i]==0xb6;
-        if (movzx) ++i;
-        if (i>=s.size() || (movzx && s[i]>=0xc0)) return 0;
+        if (i>=s.size()) return 0;
         const unsigned modrm=s[i++];
         const unsigned rm=(modrm&7) | ((rex&1)<<3), reg=((modrm>>3)&7) | ((rex&4)<<1);
         // SUB r32,m32 only. Resolve the address from the original bank
@@ -383,23 +444,16 @@ struct Builder {
         if (modrm<0xc0) {
             // A data operand is a separate block. A failed proof cannot
             // skip a prior register change or replay a completed store.
-            if (b.count || (!movzx && op!=0x8b && op!=0x89 && op!=0x8d && op!=0x63)) return 0;
+            if (b.count || (op!=0x8b && op!=0x89 && op!=0x8d)) return 0;
             auto m=decode_operand(s);
-            if (!m.length || (movzx ? m.width!=1 : m.width!=4 && m.width!=8)) return 0;
+            if (!m.length || (m.width!=4 && m.width!=8)) return 0;
             b.operand=m;
             if (m.store) {
                 load(m.reg,8,wide);
                 word(wide?0xc89ffc28:0x889ffc28); // STLR X8/W8,[X1]
             } else {
                 if (m.lea) word(wide?0xaa0103e8:0x2a0103e8); // MOV X8/W8,X1/W1
-                // LDARB reads one byte and clears the upper bits for
-                // either destination width without changing flags.
-                else if (movzx) word(0x08dffc28); // LDARB W8,[X1]
-                else {
-                    // REX.W MOVSXD has a 64-bit result but reads exactly four bytes.
-                    word(m.width==8?0xc8dffc28:0x88dffc28); // LDAR X8/W8,[X1]
-                    if (op==0x63) word(0x93407d08); // SXTW X8,W8
-                }
+                else word(wide?0xc8dffc28:0x88dffc28); // LDAR X8/W8,[X1]
                 store(m.reg,8);
             }
             return m.length;
@@ -913,6 +967,11 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     } else {
                         access.unaligned(p,dst,m.width,m.store);
                         if (m.opcode==0x63) dst=integer::sext(dst,32);
+                        else if (m.extended) {
+                            // Only word sources can reach this extension path.
+                            dst=m.opcode==0xbf ? integer::sext(dst,16) : uint16_t(dst);
+                            if (!m.wide) dst=uint32_t(dst);
+                        }
                     }
                     bank.pc = b->end;
                     --bank.left;
