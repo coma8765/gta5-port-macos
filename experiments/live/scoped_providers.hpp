@@ -247,6 +247,9 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             dep.exports.insert(dep.exports.end(), objects->exports().begin(), objects->exports().end());
         }
         if (dep.dependency == "libc.prx") {
+            install_group(std::array{services::cxa_finalize_nid}, 0x110);
+            if (objects && objects->supports_bad_cast_d1())
+                install_group(std::array{services::bad_cast_d1_nid}, 0x112);
             // Each callable slot can hold an entire checked callback trampoline.
             uint64_t next = traps + 3 * page;
             auto install = [&](std::string_view nid) {

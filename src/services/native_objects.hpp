@@ -34,6 +34,18 @@ public:
     const std::vector<uint64_t>& addresses() const { return verified; }
     const std::map<uint64_t, Stop>& traps() const { return stops; }
 
+    // The complete (D1) bad_cast destructor delegates to std::exception
+    // with no owned members, vptr rewrite or deallocation. Only the verified
+    // address point supports that contract. D0 and other virtuals stay traps.
+    bool supports_bad_cast_d1() const { return bad_cast_vptr != 0; }
+    void destroy_bad_cast(cpu::GuestMemory& memory, uint64_t self) const {
+        std::array<uint8_t, 8> value{};
+        if (!bad_cast_vptr || !self || self % 8 || self >= (1ull << 47) ||
+            memory.read(self, value) != cpu::CopyResult::ok ||
+            std::bit_cast<uint64_t>(value) != bad_cast_vptr)
+            throw std::runtime_error("invalid_bad_cast_destructor");
+    }
+
     bool contains(uint64_t address, int64_t addend) const {
         const auto it = sizes.find(address);
         return it != sizes.end() && addend >= 0 && uint64_t(addend) < it->second;
@@ -51,7 +63,7 @@ public:
 
 private:
     static constexpr uint64_t page = 4096;
-    uint64_t base_;
+    uint64_t base_, bad_cast_vptr{};
     std::array<uint8_t, extent> bytes{};
     std::vector<loader::NativeExport> objects;
     std::vector<uint64_t> verified;
@@ -290,6 +302,23 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
         if (auto addr = definition(nid, 24, true)) {
             check(pointer(*addr) == single + 16, "invalid_native_rtti");
             publish(nid, 24, typeinfo(typeinfo, *addr, 0));
+            if (std::string_view(nid) != "qOD-ksTkE08" || !source.contains("tVHE+C8vGXk")) continue;
+            // Require the exported complete destructor in the first callable
+            // slot and the exact single-inheritance RTTI chain.
+            const auto table = source.at("tVHE+C8vGXk");
+            const auto parent = pointer(*addr + 16);
+            auto named = [&](uint64_t info, const auto& name) {
+                auto at = segment(pointer(info + 8), sizeof(name), 4);
+                return !std::memcmp(file.data() + at, name, sizeof(name));
+            };
+            constexpr auto d1 = "47RvLSo2HN8#D#A";
+            const auto it = std::ranges::find(m.symbols, d1, &loader::Symbol::name);
+            if (it != m.symbols.end() && std::ranges::count(m.symbols, d1, &loader::Symbol::name) == 1 &&
+                (it->info == 0x12 || it->info == 0x22) && it->section && it->section < 0xff00 &&
+                it->visibility == 3 && it->size && it->value == pointer(table + 16) &&
+                pointer(table + 8) == *addr && pointer(parent) == plain + 16 &&
+                named(*addr, "St8bad_cast") && named(parent, "St9exception"))
+                bad_cast_vptr = base + mapped.at(table) + 16;
         }
     }
 }
