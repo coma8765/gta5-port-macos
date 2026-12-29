@@ -28,17 +28,25 @@ struct VerifiedShaderPack {
     };
     SubmissionCapture capture;
     std::vector<Draw> draws;
+    ArtifactReadSet inputs;
+    std::filesystem::path proof;
+    bool current() const;
 };
 
 class VerifiedShaderPacks {
     struct State;
     std::unique_ptr<State> state;
 public:
-    VerifiedShaderPacks();
+    explicit VerifiedShaderPacks(std::string expected_toolchain = {});
     ~VerifiedShaderPacks();
     std::shared_ptr<const VerifiedShaderPack> restore(const std::filesystem::path& directory,
                                                        const std::string& pack_digest);
 };
+
+// Scope retained results to this Metal device, OS and replay ABI.
+std::string realtime_shader_host();
+std::string realtime_shader_digest(std::span<const uint8_t>);
+bool realtime_shader_proof_matches(const OrderedReplayArtifact&, const SubmissionCapture&, const CommandEvent&);
 
 // Experimental cache of validated offline shader translations. A lookup uses
 // the current draw's compiler inputs and fails if its variant is absent.
@@ -54,7 +62,8 @@ public:
     explicit RealtimeShaderCache(const std::filesystem::path& directory,
                                  Bootstrap = Bootstrap::require_index, bool optimized = false,
                                  Capacity = Capacity::standard,
-                                 std::function<void(bool)> loading = {}, bool reuse_ranges = false);
+                                 std::function<void(bool)> loading = {}, bool reuse_ranges = false,
+                                 std::string expected_toolchain = {});
     uint64_t range_hits() const;
     bool has_spare_capacity() const;
     ~RealtimeShaderCache();
@@ -69,7 +78,8 @@ public:
         const SubmissionCapture& capture;
         std::vector<Snapshot> snapshots;
         RealtimeShaderKeys keys;
-        std::pair<std::string, std::string> alias;
+        CompiledDrawBindings bindings;
+        struct RangeHit { std::string target, source, pack; } alias;
 
     public:
         Frame(const RealtimeShaderCache&, const SubmissionCapture&);

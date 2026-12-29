@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "compiled_artifact.hpp"
+#include "realtime_shader_key.hpp"
 #include "../live/uma_transaction.hpp"
 #include "indexed_batch.hpp"
 #include "indexed_array_texture.hpp"
@@ -73,6 +74,7 @@ auto content_hash(std::span<const uint8_t> bytes) {
 }
 
 std::vector<uint8_t> read(const char* path) {
+    if (!std::filesystem::is_regular_file(path)) fail("compiled_artifact_unavailable");
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) fail("compiled_artifact_unavailable");
     const auto size = file.tellg();
@@ -310,7 +312,7 @@ template<size_t Count> struct StageStorage {
 using StageResources = StageStorage<2>;
 
 StageResources stage_resources(const CompiledModule& module, const CompiledBinding& storage,
-                               std::span<const Snapshot> snapshots, const FillBatch& fills,
+                               std::span<const Snapshot> snapshots, const FillBatch* fills,
                                const std::array<Float4Buffer,2>& guest_buffers, std::size_t offset,
                                const metal::ReplayWrites* writes = nullptr) {
     const auto checked_reads = [](const std::vector<bool>& flags) {
@@ -336,8 +338,8 @@ StageResources stage_resources(const CompiledModule& module, const CompiledBindi
         const auto extent = storage.buffer_extent[i];
         if (!extent || extent % 4 || extent > Address(d[2]) * 16 || storage.buffer_read_bound[i] != extent)
             throw Error{"unsupported_compiled_storage_extent", offset, address, extent, "resource"};
-        for (size_t slot = 0; slot < fills.destinations(); ++slot)
-            if (fill_overlaps(fills.extent(slot), address, extent))
+        for (size_t slot = 0; fills && slot < fills->destinations(); ++slot)
+            if (fill_overlaps(fills->extent(slot), address, extent))
                 throw Error{"compiled_storage_fill_alias", offset, address, extent, "resource"};
         if (writes) writes->require_unchanged(address, extent, offset);
         try {
@@ -607,6 +609,38 @@ struct ReplayCache {
     }
 };
 
+void check_realtime_abi(const CompiledDraw& compiled, const CommandEvent& draw) {
+    const auto reject = [&](const char* reason) { return Error{reason, draw.offset, 0, 0, "renderer"}; };
+    if (compiled.vertex.stage != CompiledStage::vertex || compiled.fragment.stage != CompiledStage::fragment)
+        throw reject("invalid_compiled_stage_entry");
+    if (compiled.vertex.physical_addresses || compiled.fragment.physical_addresses ||
+        compiled.vertex.physical_address_abi || compiled.fragment.physical_address_abi)
+        throw reject("unsupported_metal_physical_address_abi");
+    if (compiled.vertex.runtime_abi != 14 || compiled.fragment.runtime_abi != 14)
+        throw reject("unsupported_metal_compiled_runtime_abi");
+    if (!compiled.vertex.specialization.empty() || !compiled.fragment.specialization.empty())
+        throw reject("unsupported_metal_compiled_specialization");
+    if (compiled.vertex.bindings.size() != 1)
+        throw reject("unsupported_metal_compiled_binding_layout");
+}
+
+BufferView checked_vertex_layout(const CompiledDraw& compiled, const CommandEvent& draw,
+                                 const PrimitiveViews& views, std::span<const Snapshot> snapshots) {
+    const auto reject = [&](const char* reason) { return Error{reason, draw.offset, 0, 0, "renderer"}; };
+    const auto vertices = views.checked_vertices();
+    const auto descriptors = resource_range(views.vertex_descriptor_address(), 32, snapshots);
+    const auto& attributes = compiled.vertex.vertex_attributes;
+    if (attributes.size() != 2 || attributes[0].location == attributes[1].location)
+        throw reject("unsupported_metal_compiled_vertex_layout");
+    for (const auto& attr : attributes) {
+        if (attr.location > 1 || attr.components != 4 || attr.format_components != 4 ||
+            attr.fetch_index || attr.guest_descriptor.size() != 4 ||
+            std::memcmp(descriptors.data() + attr.location * 16, attr.guest_descriptor.data(), 16) != 0)
+            throw reject("compiled_vertex_layout_mismatch");
+    }
+    return vertices;
+}
+
 PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& compiled, const CommandEvent& draw,
                                   Word reset_state, TiledSurface target, const PrimitiveViews& views,
                                   std::span<const Snapshot> snapshots, std::span<const uint8_t> lib,
@@ -646,18 +680,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     const auto write_mask = variant == PipelineVariant::alpha_only ? 8u : target_mask & shader_mask &
         (target.format == TiledPixelFormat::rg16_float ? 3u : 15u);
     if (!write_mask) throw reject("unsupported_compiled_color_mask");
-    const auto vertices = views.checked_vertices();
-    const auto descriptors = resource_range(views.vertex_descriptor_address(), 32, snapshots);
-    const auto& attributes = compiled.vertex.vertex_attributes;
-    if (attributes.size() != 2 || attributes[0].location == attributes[1].location)
-        throw reject("unsupported_metal_compiled_vertex_layout");
-    for (const auto& attr : attributes) {
-        if (attr.location > 1 || attr.components != 4 || attr.format_components != 4 ||
-            attr.fetch_index || attr.guest_descriptor.size() != 4 ||
-            std::memcmp(descriptors.data() + attr.location * 16, attr.guest_descriptor.data(), 16) != 0)
-            throw reject("compiled_vertex_layout_mismatch");
-    }
-
+    const auto vertices = checked_vertex_layout(compiled, draw, views, snapshots);
     const auto format = metal::metal_tiled_format(target.format);
     // Byte-identical linked libraries can have distinct input modules.
     // Keep composition pipelines scoped to the exact terminal fragment.
@@ -711,7 +734,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     }
     if (!library) throw reject("compiled_metal_library_failed");
     auto vertex_descriptor = [MTLVertexDescriptor vertexDescriptor];
-    for (const auto& attr : attributes) {
+    for (const auto& attr : compiled.vertex.vertex_attributes) {
         auto attribute = vertex_descriptor.attributes[attr.location];
         attribute.format = attr.location ? MTLVertexFormatUChar4Normalized : MTLVertexFormatFloat4;
         attribute.offset = attr.location * 16;
@@ -893,8 +916,10 @@ CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEv
                     throw Error{"unsupported_compiled_null_image_operation", draw.offset, 0, 0, "renderer"};
                 null_sampling_verified = true;
             }
-        } else if (image[3] == 0xd0000facu && linear_images) {
+        } else if (image[3] == 0xd0000facu && (linear_images || writes)) {
             const auto image_layout = linear_image_layout(image, draw.offset);
+            // Cache admission has the descriptor. Replay also requires live backing.
+            if (!linear_images) continue;
             const auto found = linear_images->find(image_layout.address);
             if (found == linear_images->end())
                 throw Error{"missing_linear_sampled_backing", draw.offset, image_layout.address, image_layout.size, "resource"};
@@ -914,8 +939,26 @@ struct StorageProof {
     NSString* fragment_spirv_hash;
 };
 
+// The sidecar proves the original packet only. Re-establish the guard,
+// direct descriptor and exact host extent for the current packet. The
+// subsequent resource lookup also checks read-only flags and live bytes.
+StorageProof live_storage_proof(const CompiledModule& module, const CommandEvent& packet,
+                                OrderedStorageRange range, auto verify_guard) {
+    const auto [element, bytes] = range;
+    const auto& ssbo = binding(module, CompiledBindingKind::storage_buffer,
+                               CompiledBindingRole::guest_buffers, 65, packet.offset);
+    if (element >= ssbo.count || ssbo.count > 2 || ssbo.guest_descriptor.size() != ssbo.count * 4ull ||
+        ssbo.buffer_read_bound.size() != ssbo.count || ssbo.buffer_read_bound[element] ||
+        !bytes || Address(ssbo.guest_descriptor[element * 4 + 2]) * 16 != bytes || !verify_guard(element))
+        throw Error{"compiled_storage_proof_binding_mismatch", packet.offset, 0, 0, "renderer"};
+    const auto* d = ssbo.guest_descriptor.data() + element * 4;
+    if (!live_descriptor(packet, std::array<Word, 4>{d[0], d[1], d[2], 0x4dfac}))
+        throw Error{"compiled_storage_proof_descriptor_mismatch", packet.offset, 0, 0, "renderer"};
+    return {Word(packet.offset), element, bytes, nil, nil};
+}
+
 StageResources ordered_fragment_resources(const CompiledModule& fragment, const CommandEvent& draw,
-                                          std::span<const Snapshot> snapshots, const FillBatch& fills,
+                                          std::span<const Snapshot> snapshots, const FillBatch* fills,
                                           const metal::ReplayWrites& writes, const StorageProof* proof) {
     StageResources result{};
     const auto data = std::ranges::find(fragment.bindings, CompiledBindingRole::shader_data, &CompiledBinding::role);
@@ -976,8 +1019,8 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
         }
         if (!size || size % 4 || size > Address(guest.records()) * 16)
             throw Error{"unsupported_compiled_storage_extent", draw.offset, guest.address(), size, "resource"};
-        for (size_t slot = 0; slot < fills.destinations(); ++slot)
-            if (fill_overlaps(fills.extent(slot), guest.address(), size))
+        for (size_t slot = 0; fills && slot < fills->destinations(); ++slot)
+            if (fill_overlaps(fills->extent(slot), guest.address(), size))
                 throw Error{"compiled_storage_fill_alias", draw.offset, guest.address(), size, "resource"};
         writes.require_unchanged(guest.address(), size, draw.offset);
         result.sizes[result.storage_base + element] = static_cast<Word>(size);
@@ -1116,10 +1159,10 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         const FillBatch fills(capture, FillScope::initial, FramePolicy::generic);
         const auto vertex_resources = stage_resources(compiled.vertex,
             binding(compiled.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
-            snapshots, fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset);
+            snapshots, &fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset);
         const auto fragment_resources = stage_resources(compiled.fragment,
             binding(compiled.fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset),
-            snapshots, fills, {parameter_buffer(draw), phase_buffer(draw)}, draw.offset);
+            snapshots, &fills, {parameter_buffer(draw), phase_buffer(draw)}, draw.offset);
 
         const auto sampling = compiled_samples(compiled.fragment, draw);
         const auto& samples = sampling.images;
@@ -1985,21 +2028,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         for (size_t i = 0; i < plan.draws.size(); ++i) {
             const auto& draw = plan.draws[i].packet;
             const auto& compiled = artifacts[i].modules();
-            if (compiled.vertex.physical_addresses || compiled.fragment.physical_addresses ||
-                compiled.vertex.physical_address_abi || compiled.fragment.physical_address_abi)
-                throw reject("unsupported_metal_physical_address_abi", draw.offset);
-            if (compiled.vertex.runtime_abi != 14 || compiled.fragment.runtime_abi != 14)
-                throw reject("unsupported_metal_compiled_runtime_abi", draw.offset);
-            if (!compiled.vertex.specialization.empty() || !compiled.fragment.specialization.empty())
-                throw reject("unsupported_metal_compiled_specialization", draw.offset);
-            if (compiled.vertex.bindings.size() != 1)
-                throw reject("unsupported_metal_compiled_binding_layout", draw.offset);
+            check_realtime_abi(compiled, draw);
             const PrimitiveViews views(draw, snapshots, FramePolicy::generic);
             const auto vertex = stage_resources(compiled.vertex,
                 binding(compiled.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
-                snapshots, plan.fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &plan.writes);
+                snapshots, &plan.fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &plan.writes);
             const auto& proof = artifacts[i].storage_proof;
-            const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes,
+            const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, &plan.fills, plan.writes,
                                                              proof ? &*proof : nullptr);
             auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                              views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library,
@@ -2600,9 +2635,9 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 writes.require_unchanged(vertices.address, vertices.bytes.size(), draw.offset);
                 (void)stage_resources(pair.vertex,
                     binding(pair.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
-                    snapshots, fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &writes);
+                    snapshots, &fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &writes);
                 if (proof) artifact.storage_proof = *proof;
-                (void)ordered_fragment_resources(pair.fragment, draw, snapshots, fills, writes,
+                (void)ordered_fragment_resources(pair.fragment, draw, snapshots, &fills, writes,
                                                    artifact.storage_proof ? &*artifact.storage_proof : nullptr);
                 // Only a proof for this row's sole storage diagnostic may clear its block.
                 if (blocked && !artifact.storage_proof)
@@ -2797,16 +2832,9 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
                                                        &state->cache, artifact.library);
                 std::optional<StorageProof> proof;
                 if (artifact.storage) {
-                    const auto [element, bytes] = *artifact.storage;
-                    const auto& module = compiled.fragment;
-                    const auto& ssbo = binding(module, CompiledBindingKind::storage_buffer,
-                                               CompiledBindingRole::guest_buffers, 65, packet.offset);
-                    if (element >= ssbo.count || ssbo.guest_descriptor.size() != ssbo.count * 4ull ||
-                        ssbo.buffer_read_bound.size() != ssbo.count || ssbo.buffer_read_bound[element] ||
-                        !bytes || Address(ssbo.guest_descriptor[element * 4 + 2]) * 16 != bytes ||
-                        !state->cache.verify_storage_guard(artifact.library, module.spirv, element))
-                        throw Error{"compiled_storage_proof_binding_mismatch", packet.offset, 0, 0, "renderer"};
-                    proof = StorageProof{static_cast<Word>(packet.offset), element, bytes, nil, nil};
+                    proof = live_storage_proof(compiled.fragment, packet, *artifact.storage, [&](Word element) {
+                        return state->cache.verify_storage_guard(artifact.library, compiled.fragment.spirv, element);
+                    });
                 }
                 artifacts.push_back({std::move(artifact.draw), {}, sampled.sampler, proof,
                                      sampled.linear, std::move(artifact.library), std::move(artifact.shared_draw)});
@@ -2846,11 +2874,84 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
 }
 
 namespace ps5::gpu {
+void validate_realtime_shader_inputs(const CompiledDraw& compiled, const CommandEvent& draw,
+                                     std::span<const Snapshot> memory,
+                                     const std::optional<OrderedStorageRange>& storage) {
+    check_realtime_abi(compiled, draw);
+    const PrimitiveViews views(draw, memory, FramePolicy::generic);
+    (void)checked_vertex_layout(compiled, draw, views, memory);
+    // No upload or retained guest spans. Replay repeats these checks with
+    // actual fills, ordered writes and the submitted texture backings.
+    const metal::ReplayWrites writes;
+    (void)stage_resources(compiled.vertex,
+        binding(compiled.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
+        memory, nullptr, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset);
+    std::optional<StorageProof> proof;
+    if (storage) {
+        proof = live_storage_proof(compiled.fragment, draw, *storage, [&](Word element) {
+            return guarded_storage_load_count(compiled.fragment.spirv, 0, 65, element, 0);
+        });
+    }
+    (void)ordered_fragment_resources(compiled.fragment, draw, memory, nullptr, writes, proof ? &*proof : nullptr);
+    (void)compiled_samples(compiled.fragment, draw, memory, &writes);
+}
+
 bool ArtifactReadSet::current() const {
     if (files.empty()) return false;
     for (const auto& [path, hash] : files)
         if (content_hash(read(path.c_str())) != hash) return false;
     return true;
+}
+
+namespace {
+NSString* text_digest(const std::string& text) {
+    return digest({reinterpret_cast<const uint8_t*>(text.data()), text.size()});
+}
+
+// metal_pack.json_bytes writes a sorted, indented dictionary of ASCII
+// tool names, flags, versions and binary digests, with a trailing newline.
+NSString* checked_toolchain(NSDictionary* pack) {
+    const auto tools = object(pack[@"toolchain"]);
+    if (!tools.count || tools.count > 64) fail("invalid_realtime_shader_toolchain");
+    const auto quote = [](id field) -> std::string {
+        if (![field isKindOfClass:NSString.class] || ![field length] ||
+            ![field canBeConvertedToEncoding:NSASCIIStringEncoding])
+            fail("invalid_realtime_shader_toolchain");
+        auto bytes = [NSJSONSerialization dataWithJSONObject:field
+            options:NSJSONWritingFragmentsAllowed | NSJSONWritingWithoutEscapingSlashes error:nil];
+        if (!bytes) fail("invalid_realtime_shader_toolchain");
+        return {static_cast<const char*>(bytes.bytes), bytes.length};
+    };
+    std::string json = "{";
+    for (NSString* name in [tools.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        if (json.size() > 1) json += ",";
+        json += "\n  " + quote(name) + ": " + quote(tools[name]);
+    }
+    const auto compiler = text_digest(json + "\n}\n");
+    if (![compiler isEqual:pack[@"toolchain_sha256"]]) fail("realtime_shader_toolchain_mismatch");
+    return compiler;
+}
+
+void check_pair(NSString* capture, NSDictionary* entry, NSDictionary* packed, const CompiledDraw& draw) {
+    if (![entry[@"metal_translation_manifest"] isEqual:packed[@"metal_translation_manifest"]])
+        fail("ordered_pack_translation_manifest_mismatch");
+    std::string identity = capture.UTF8String;
+    for (NSString* name in @[@"vertex", @"fragment"]) {
+        const auto stage = object(entry[name]), result = object(packed[name]);
+        const auto& module = [name isEqual:@"vertex"] ? draw.vertex : draw.fragment;
+        NSString* request = stage[@"request_sha256"];
+        if (![request isKindOfClass:NSString.class] || request.length != 64 || !request.UTF8String ||
+            std::strspn(request.UTF8String, "0123456789abcdef") != 64 ||
+            ![request isEqual:result[@"request_sha256"]] ||
+            ![stage[@"module_sha256"] isEqual:result[@"module_sha256"]] ||
+            ![stage[@"reflection"] isEqual:result[@"reflection_path"]] ||
+            integer(stage[@"guest_entry"], UINT64_MAX) != module.guest_entry ||
+            integer(result[@"guest_entry"], UINT64_MAX) != module.guest_entry)
+            fail("ordered_pack_stage_identity_mismatch");
+        identity += request.UTF8String;
+    }
+    if (![text_digest(identity) isEqual:entry[@"pair_id"]]) fail("ordered_pack_draw_identity_mismatch");
+}
 }
 
 std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
@@ -2865,22 +2966,32 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
         const auto manifest = json_bytes(manifest_bytes);
         const auto pack_bytes = read(pack_path);
         const auto pack = json_bytes(pack_bytes);
-        if ((expected_pack && ![digest(pack_bytes) isEqual:[NSString stringWithUTF8String:expected_pack]]) ||
-            (expected_toolchain && ![[NSString stringWithUTF8String:expected_toolchain] isEqual:pack[@"toolchain_sha256"]]))
+        if (!std::ranges::equal(encode_submission(capture), bytes))
+            fail("compiled_draw_capture_mismatch");
+        const auto pack_hash = digest(pack_bytes);
+        const auto compiler = checked_toolchain(pack);
+        if ((expected_pack && ![pack_hash isEqual:[NSString stringWithUTF8String:expected_pack]]) ||
+            (expected_toolchain && ![compiler isEqual:[NSString stringWithUTF8String:expected_toolchain]]))
             fail("realtime_prewarm_identity_mismatch");
+        // The front end is pinned separately from the Metal toolchain.
+        if (![@"7251c7a862859da6026950850db2287ae027ba14" isEqual:manifest[@"compiler_revision"]] ||
+            ![@"vulkan1.1" isEqual:manifest[@"spirv_target"]])
+            fail("realtime_shader_compiler_mismatch");
         const auto manifest_hash = digest(manifest_bytes);
         const auto capture_hash = digest(bytes);
         // The input bytes are immutable for the whole import. Use the very
         // same capture hash already checked against both manifests.
         const auto current = [&](NSDictionary* document) {
             return word(document[@"version"]) == 1 && word(document[@"queue"]) == capture.queue_id &&
-                word(document[@"sequence"]) == capture.sequence &&
+                word(document[@"sequence"]) == capture.sequence && word(document[@"origin"]) == Word(Origin::live) &&
+                capture.origin == Origin::live && integer(document[@"submit_pc"], UINT64_MAX) == capture.submit_pc &&
                 [capture_hash isEqual:document[@"capture_sha256"]];
         };
         const auto entries = array(manifest[@"draws"], 128);
         const auto packed = array(pack[@"draws"], 128);
         if (!current(manifest) || !current(pack) || ![manifest_hash isEqual:pack[@"source_frame_sha256"]] ||
-            entries.count != packed.count)
+            !entries.count || entries.count != packed.count || word(manifest[@"draw_count"]) != entries.count ||
+            word(pack[@"draw_count"]) != entries.count)
             fail("ordered_metal_pack_capture_mismatch");
 
         std::optional<StorageProof> proof;
@@ -2891,6 +3002,7 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
         for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
         const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
                                                           capture.commands.address, FramePolicy::generic);
+        RealtimeShaderKeys keys(capture, snapshots);
         std::vector<OrderedReplayArtifact> result;
         size_t budget = 64u * 1024 * 1024;
         for (const auto& event : frame.events) {
@@ -2916,6 +3028,7 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
             if (![digest(draw.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
                 ![digest(draw.fragment.spirv) isEqual:fragment[@"module_sha256"]])
                 fail("ordered_frame_artifact_identity_mismatch");
+            check_pair(capture_hash, entry, object(packed[i]), draw);
             bool reusable = false;
             std::optional<Word> basis;
             auto library = load_pack_library(pack_root, pack, object(packed[i]), entry, root, draw, range_proof, &reusable,
@@ -2925,8 +3038,13 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
             budget -= code_bytes + library.size();
             std::optional<OrderedStorageRange> storage;
             if (range_proof) storage = OrderedStorageRange{range_proof->array_element, range_proof->bytes};
-            result.push_back({std::move(draw), std::make_shared<const std::vector<uint8_t>>(std::move(library)),
-                              storage, {}, reusable, basis});
+            validate_realtime_shader_inputs(draw, *packet, snapshots, storage);
+            auto code = std::make_shared<const std::vector<uint8_t>>(std::move(library));
+            auto imported = std::make_shared<const RealtimeShaderImport>(RealtimeShaderImport{
+                *packet, keys.key(*packet), pack_hash.UTF8String, compiler.UTF8String, capture_hash.UTF8String,
+                [vertex[@"module_sha256"] UTF8String], [fragment[@"module_sha256"] UTF8String],
+                code, storage, reusable, basis});
+            result.push_back({std::move(draw), std::move(code), storage, {}, reusable, basis, false, std::move(imported)});
         }
         if (result.size() != entries.count) fail("extra_ordered_draw_artifact");
         return result;

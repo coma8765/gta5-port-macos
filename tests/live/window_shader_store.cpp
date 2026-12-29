@@ -1,5 +1,10 @@
 #include <algorithm>
 #include <array>
+#include <spawn.h>
+#include <crt_externs.h>
+#include <sys/wait.h>
+#include <source_location>
+#include "../gpu/realtime_shader_fixture.hpp"
 #include "../../experiments/live/window_shader_store.hpp"
 
 using namespace ps5;
@@ -21,8 +26,8 @@ struct Scratch {
     }
 };
 
-void check(bool condition) {
-    if (!condition) throw std::runtime_error("window shader store regression");
+void check(bool condition, std::source_location site = std::source_location::current()) {
+    if (!condition) throw std::runtime_error("window shader store regression at " + std::to_string(site.line()));
 }
 
 void reject(const fs::path& path) {
@@ -32,6 +37,212 @@ void reject(const fs::path& path) {
         return;
     }
     check(false);
+}
+
+namespace fixture = shader_fixture;
+
+std::string contents(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
+// A fixed synthetic pipeline consumes the linked pair and the current
+// vertex bytes. These are work counts, not Metal timings or rendered pixels.
+struct Session {
+    fs::path root;
+    Cache cache;
+    Store store;
+    fixture::Compiler worker;
+    std::set<std::string> pipelines;
+    size_t restored{}, resident{};
+
+    explicit Session(const fs::path& path)
+        : root(path), cache(root, Cache::Bootstrap::on_demand, true, Cache::Capacity::extended, {}, true,
+                            fixture::toolchain), store(root / "store", fixture::toolchain) {}
+
+    std::string run(const gpu::SubmissionCapture& input) {
+        const auto draw = fixture::draw(input);
+        Cache::Frame frame(cache, input);
+        gpu::OrderedReplayArtifact bound;
+        try {
+            bound = frame.bind(draw);
+            ++resident;
+        } catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "realtime_shader_cache_miss");
+            if (store.restore(cache, input, draw)) {
+                ++restored;
+            } else {
+                const auto dir = root / ("request-" + std::to_string(worker.pairs.size()));
+                const auto digest = worker.write_pack(input, dir);
+                gpu::VerifiedShaderPacks packs(fixture::toolchain);
+                const auto pack = packs.restore(dir, digest);
+                cache.remember(input, draw, pack->draws.at(0).artifact);
+                check(store.remember(dir, input, draw));
+            }
+            bound = frame.bind(draw);
+        }
+        gpu::validate_compiled_draw(bound.draw, input, draw);
+        const auto memory = fixture::snapshots(input);
+        const auto vertices = gpu::PrimitiveViews(draw, memory, gpu::FramePolicy::generic).checked_vertices();
+        const auto pipeline = pipelines.emplace(fixture::binary(*bound.library)).first;
+        return fixture::hash(*pipeline + std::string(fixture::binary(vertices.bytes)));
+    }
+
+    void counts(const char* label, size_t stages, size_t pairs, size_t created, size_t disk, size_t reused) const {
+        std::cout << label << " stages=" << worker.stages.size() << " links=" << worker.pairs.size()
+                  << " pipelines=" << pipelines.size() << " restored=" << restored
+                  << " resident=" << resident << std::endl;
+        check(worker.stages.size() == stages && worker.pairs.size() == pairs && pipelines.size() == created &&
+              restored == disk && resident == reused);
+    }
+};
+
+void restart(char* executable, const fs::path& root) {
+    Session session(root);
+    const auto input = fixture::capture();
+    auto expected = session.run(input);
+    session.counts("cold", 2, 1, 1, 0, 0);
+    auto changed = input;
+    fixture::resource(changed, fixture::vertices).bytes[16] ^= 1;
+    auto current = session.run(changed);
+    check(current != expected);
+    session.counts("mutable", 2, 1, 1, 0, 1);
+
+    // Exec resets all cache, pack, pipeline and simulated compiler state.
+    auto directory = root.string();
+    char mode[] = "--restore";
+    char* args[]{executable, mode, directory.data(), expected.data(), current.data(), nullptr};
+    pid_t pid;
+    check(posix_spawn(&pid, executable, nullptr, nullptr, args, *_NSGetEnviron()) == 0);
+    int status{};
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // An independent input at the very same sequence needs only a new PS.
+    changed = input;
+    fixture::resource(changed, fixture::fragment).bytes.back() ^= 1;
+    check(session.run(changed) != expected);
+    session.counts("new-fragment", 3, 2, 2, 0, 1);
+}
+
+void warm(const fs::path& root, const char* expected, const char* current) {
+    Session session(root);
+    auto input = fixture::capture();
+    check(session.run(input) == expected);
+    session.counts("restart", 0, 0, 1, 1, 0);
+    fixture::resource(input, fixture::vertices).bytes[16] ^= 1;
+    ++input.sequence;
+    check(session.run(input) == current);
+    session.counts("warm-mutable", 0, 0, 1, 1, 1);
+}
+
+void test_publication(const fs::path& root) {
+    const auto input = fixture::capture();
+    const auto draw = fixture::draw(input);
+    const auto key = gpu::realtime_shader_key(input, draw, fixture::snapshots(input));
+    const auto dir = root / "completed", markers = root / "markers";
+    Store store(markers, fixture::toolchain);
+    const auto hash = fixture::write_pack(input, dir);
+    const auto marker = markers / key, pin = markers / ("host-" + hash);
+    check(store.remember(dir, input, draw));
+    const auto record = contents(marker);
+    const auto host = contents(pin);
+    check(record == hash + "\n" + fs::canonical(dir).string() && host == gpu::realtime_shader_host());
+
+    auto other = input;
+    fixture::resource(other, fixture::vertices).bytes[16] ^= 1;
+    // Same key and sequence, but this is a different compiler request.
+    check(!store.remember(dir, other, fixture::draw(other)));
+    const auto bad = root / "incomplete";
+    fixture::write_pack(input, bad);
+    fs::remove(bad / "export/fragment.spv");
+    check(!store.remember(bad, input, draw));
+    fixture::write_pack(input, bad, fixture::other_toolchain);
+    check(!store.remember(bad, input, draw));
+    // The declared digest alone cannot attest to the actual producer.
+    const auto pack_file = bad / "pack/pack.json";
+    auto forged = contents(pack_file);
+    forged.replace(forged.find(fixture::version2), fixture::version2.size(), fixture::version1);
+    const auto forged_digest = fixture::save(pack_file, forged);
+    try {
+        gpu::VerifiedShaderPacks{}.restore(bad, forged_digest);
+        check(false);
+    } catch (const gpu::Error& e) {
+        check(std::string_view(e.reason) == "realtime_shader_toolchain_mismatch");
+    }
+    check(contents(marker) == record && contents(pin) == host);
+
+    const auto miss = [&](Store& reader, std::string_view expected) {
+        Cache cache(root, Cache::Bootstrap::on_demand, true);
+        std::string_view reason;
+        check(!reader.restore(cache, input, draw, &reason));
+        check(reason == expected);
+        try { Cache::Frame(cache, input).bind(draw); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "realtime_shader_cache_miss");
+            return;
+        }
+        check(false);
+    };
+    Store incompatible(markers, fixture::other_toolchain);
+    miss(incompatible, "realtime_prewarm_identity_mismatch");
+    fixture::save(pin, std::string(64, '0'));
+    miss(store, "shader_store_host_mismatch");
+    fs::remove(pin);
+    miss(store, "shader_store_file");
+    fixture::save(pin, host);
+    const auto library = dir / "pack/pair.metallib";
+    const auto original = contents(library);
+    fixture::save(library, "partial");
+    miss(store, "ordered_pack_library_hash_mismatch");
+    fixture::save(library, original);
+    // Stale alias sources cannot be resurrected through a resident source.
+    const auto moved = fixture::capture(9, 0x23000);
+    const auto moved_draw = fixture::draw(moved);
+    Cache fresh(root, Cache::Bootstrap::on_demand, true, Cache::Capacity::extended, {}, true);
+    auto source = gpu::VerifiedShaderPacks{}.restore(dir, hash);
+    fresh.remember(input, draw, source->draws.front().artifact);
+    Cache::Frame current(fresh, moved);
+    current.bind_for_replay(moved_draw);
+    const auto alias = markers / ("alias-" + gpu::realtime_shader_key(moved, moved_draw, fixture::snapshots(moved)));
+    // A different pack may own the same exact source key by publication time.
+    fixture::write_pack(other, bad);
+    check(store.remember(bad, other, fixture::draw(other)));
+    store.remember_alias(current);
+    check(!fs::exists(alias));
+    check(store.remember(dir, input, draw));
+    store.remember_alias(current);
+    check(fs::is_regular_file(alias));
+    Cache preloaded(root, Cache::Bootstrap::on_demand, true, Cache::Capacity::extended, {}, true);
+    check(store.restore(preloaded, input, draw));
+    fs::remove(library);
+    check(!store.restore(preloaded, moved, moved_draw));
+    fixture::save(library, original);
+    check(store.restore(preloaded, moved, moved_draw));
+    fs::create_symlink("missing", dir / "draw70-storage-proof.json");
+    miss(store, "compiled_artifact_unavailable");
+    fs::remove(dir / "draw70-storage-proof.json");
+    fs::rename(marker, markers / ".publish-pending");
+    fs::create_symlink(".publish-pending", marker);
+    miss(store, "shader_store_file");
+    fs::remove(marker);
+    miss(store, "shader_store_miss");
+    fs::rename(markers / ".publish-pending", marker);
+    Cache cache(root, Cache::Bootstrap::on_demand, true);
+    check(store.restore(cache, other, fixture::draw(other)));
+    check(Cache::Frame(cache, other).bind(fixture::draw(other)).library != nullptr);
+
+    auto full = input;
+    full.commands.words.insert(full.commands.words.end(), {0xc0012d00, 9, 2});
+    const auto last = fixture::draw(full);
+    const auto projected = runtime::live_profile::project_shaders(full, std::array<size_t, 1>{1});
+    fixture::write_pack(projected, root / "projected");
+    const gpu::CommandEvent* both[]{&last, &draw};
+    const auto last_key = gpu::realtime_shader_key(full, last, fixture::snapshots(full));
+    check(!store.remember_batch(root / "projected", full, both));
+    check(!fs::exists(markers / last_key) && contents(marker) == record);
+    check(store.remember(root / "projected", full, last));
+    check(store.restore(cache, full, last));
+    gpu::validate_compiled_draw(Cache::Frame(cache, full).bind(last).draw, full, last);
 }
 
 // Time the actual store and per-frame bind paths using a private completed
@@ -53,8 +264,8 @@ void measure(const fs::path& dir, const fs::path& root) {
             const auto* draw = std::get_if<gpu::CommandEvent>(&event);
             if (!draw || draw->kind != gpu::CommandKind::draw) continue;
             draws.push_back(draw);
-            writer.remember(dir, capture, *draw);
         }
+        check(writer.remember_batch(dir, capture, draws));
     }
     check(!draws.empty());
     Store reader(index);
@@ -195,7 +406,7 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
         {
             Cache cache(root, Cache::Bootstrap::on_demand, true, Cache::Capacity::extended, {}, true);
             const auto source = gpu::realtime_shader_key(capture, *first, resources);
-            const auto pack = std::string(64, 'a');
+            const auto pack = artifacts.front().imported->pack;
             check(cache.remember_persisted(capture, *first, artifacts.front(), pack));
             check(!cache.restore_alias(target, changed, source, std::string(64, 'b')));
             std::string family;
@@ -220,7 +431,7 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
             auto unsafe = artifacts.front();
             unsafe.range_independent = false;
             unsafe.basis_offset.reset();
-            const auto pack = std::string(64, 'a');
+            const auto pack = artifacts.front().imported->pack;
             check(cache.remember_persisted(capture, *first, unsafe, pack));
             check(!cache.restore_alias(target, changed, gpu::realtime_shader_key(capture, *first, resources), pack));
         }
@@ -307,7 +518,11 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
 }
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
+    if (argc == 5 && std::string_view(argv[1]) == "--restore") {
+        warm(argv[2], argv[3], argv[4]);
+        return 0;
+    }
     gpu::RealtimeShaderCacheEntries entries;
     check(entries.has_spare_capacity());
     gpu::RealtimeShaderCacheEntries reserved;
@@ -348,6 +563,17 @@ int main(int argc, char** argv) {
     enabled.preload();
     enabled.preload();
     check(!enabled.prewarm(empty) && !enabled.drain(empty));
+    if (argc == 1) {
+        restart(argv[0], root);
+        test_publication(root);
+        roundtrip(root / "request-0", root);
+    }
     if (argc == 2) roundtrip(argv[1], root);
     if (argc == 3 && std::string_view(argv[1]) == "--measure") measure(argv[2], root);
+} catch (const gpu::Error& e) {
+    std::cerr << e.reason << " at " << e.offset << '\n';
+    return 1;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
 }

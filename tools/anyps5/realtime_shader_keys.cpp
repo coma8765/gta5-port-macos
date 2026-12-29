@@ -1,10 +1,15 @@
-#include "realtime_shader_key.hpp"
+#include "realtime_shader_cache.hpp"
 
 #include <fstream>
 #include <iostream>
 
-int main() {
+int main(int argc, char** argv) {
     using namespace ps5::gpu;
+    if (argc == 2 && std::string_view(argv[1]) == "--host") {
+        std::cout << realtime_shader_host() << '\n';
+        return 0;
+    }
+    if (argc != 1) return 2;
     std::string path;
     while (std::getline(std::cin, path)) {
         try {

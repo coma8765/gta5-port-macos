@@ -28,9 +28,13 @@ def seed(keys, index, requests, store):
                if p.name.isdecimal() and (p / "frame.ps5s").is_file()
                and (p / "pack/pack.json").is_file() and (p / "export/frame.json").is_file()]
     sources.sort(key=lambda p: int(p.name))
+    sources = [p.resolve(strict=True) for p in sources]
     if not sources or any("\n" in str(p) or "\r" in str(p) for p in sources):
         raise ValueError("expected completed request directories")
     frames = {str(p / "frame.ps5s"): p for p in sources}
+    host = subprocess.check_output([keys, "--host"]).strip()
+    if len(host) != 64 or set(host) - set(b"abcdef0123456789"):
+        raise ValueError("invalid shader host identity")
     rows = subprocess.run([keys], input="".join(f"{p}\n" for p in frames),
                           text=True, capture_output=True, check=True).stdout.splitlines()
     record = None
@@ -39,12 +43,16 @@ def seed(keys, index, requests, store):
         if row.startswith("frame "):
             path = frames.pop(row[6:])
             digest = hashlib.sha256((path / "pack/pack.json").read_bytes()).hexdigest()
+            pinned = False
             record = f"{digest}\n{path}".encode()
         else:
             _, key = row.split()
             if record is None or len(key) != 64 or set(key) - set("abcdef0123456789"):
                 raise ValueError("invalid shader key")
             if key not in seen:
+                if not pinned:
+                    publish(store, "host-" + digest, host)
+                    pinned = True
                 publish(store, key, record)
                 seen.add(key)
                 count += 1

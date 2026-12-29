@@ -28,6 +28,18 @@ int replay_ordered_frame(const SubmissionCapture&, std::span<const uint8_t> byte
 
 struct OrderedStorageRange {
     Word array_element, bytes;
+    bool operator==(const OrderedStorageRange&) const = default;
+};
+
+// Issued only by the verified importer. The guest key is independent of
+// producer and host identity so prepared v2 indexes remain readable.
+struct RealtimeShaderImport {
+    CommandEvent packet;
+    std::string key, pack, toolchain, capture, vertex, fragment;
+    std::weak_ptr<const std::vector<uint8_t>> library;
+    std::optional<OrderedStorageRange> storage;
+    bool range_independent;
+    std::optional<Word> basis_offset;
 };
 
 struct OrderedReplayArtifact {
@@ -45,6 +57,7 @@ struct OrderedReplayArtifact {
 
     // Set only by the cache after matching the verified range family.
     bool rebound_range{};
+    std::shared_ptr<const RealtimeShaderImport> imported{};
 
     bool shared_range_matches() const {
         return shared_draw &&
@@ -61,6 +74,11 @@ struct OrderedReplayArtifact {
                count <= INT32_MAX - first && first >= *basis_offset && (first - *basis_offset) % 3 == 0;
     }
 };
+
+// Resolve the current inputs without retaining borrowed guest memory.
+// Fill, write and texture-backing checks remain mandatory at replay.
+void validate_realtime_shader_inputs(const CompiledDraw&, const CommandEvent&,
+                                     std::span<const Snapshot>, const std::optional<OrderedStorageRange>&);
 
 // Exact files consumed by a successful import. A cache hit must recheck
 // every recorded digest. Capture bytes are supplied separately by the caller.
