@@ -128,6 +128,21 @@ class SchedulingTests(unittest.TestCase):
 
 
 class AbiTests(unittest.TestCase):
+    def test_array_shape_against_producer(self):
+        row = dict(type="sampled_image", set=0, binding=69, count=1, shape="2d_array", sample_scalar="float")
+        binding = dict(kind=4, set=0, binding=69, count=1, image_shape=2)
+        abi = dict(resources=[row], push_constant=None, function_constant_indices=[])
+        reflection = dict(bindings=[binding], push_constants=[], specialization=[])
+        metal_pack.check_reflection("fragment", abi, reflection)
+        for obj, key, value in ((row, "shape", "2d"), (row, "shape", "3d"), (row, "sample_scalar", "int"),
+                                (binding, "image_shape", 1), (binding, "image_shape", True)):
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                with self.assertRaisesRegex(ValueError, "descriptor_image_shape_disagrees_with_producer"):
+                    metal_pack.check_reflection("fragment", abi, reflection)
+        row["shape"] = "2d"
+        binding["image_shape"] = 1
+        metal_pack.check_reflection("fragment", abi, reflection)
+
     fields = {"variable": "pc", "member": "words", "struct_type": "Push", "dwords": 32}
     support = "struct Push { uint words[32]; };"
 
