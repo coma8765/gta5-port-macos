@@ -322,29 +322,35 @@ struct Builder {
                 word(0xf2a00009 | ((value>>16 & 0xffff)<<5)); // MOVK X9,#imm16,LSL #16
         } else literal(9,value);
     }
-    // REX.W, ModRM register only. Read both inputs before either write,
+    // 32/64-bit ModRM register only. Read both inputs before either write,
     // including F7 /5 where the source may itself be RAX or RDX.
     unsigned imul(Block& b, std::span<const uint8_t> s, unsigned i, unsigned op, unsigned rex) {
-        const bool pair=op==0xf7;
+        const bool pair=op==0xf7, wide=rex&8;
         const unsigned n=op==0x69?4:op==0x6b?1:0;
         if (i+n>=s.size()) return 0;
         const unsigned modrm=s[i++];
-        if (modrm<0xc0 || (pair && (modrm&0x38)!=0x28)) return 0;
+        if (modrm<0xc0) return 0;
         const unsigned src=(modrm&7) | ((rex&1)<<3);
         const unsigned dst=pair ? 0 : ((modrm>>3)&7) | ((rex&4)<<1);
-        load(src,8,true);
+        load(src,8,wide);
         if (n) {
             uint64_t raw{};
             std::memcpy(&raw,s.data()+i,n);
             signed_rhs(raw,n*8);
-        } else load(dst,9,true);
-        word(0x9b097d0a); // MUL X10,X8,X9
-        word(0x9b497d09); // SMULH X9,X8,X9
+        } else load(dst,9,wide);
+        if (wide) {
+            word(0x9b097d0a); // MUL X10,X8,X9
+            word(0x9b497d09); // SMULH X9,X8,X9
+        } else {
+            word(0x9b297d0a); // SMULL X10,W8,W9
+            word(0xd360fd49); // LSR X9,X10,#32
+            word(0x2a0a03ea); // MOV W10,W10 (also clears high bits for CBZ)
+        }
         store(dst,10);
         if (pair) store(2,9);
         if (!resident) word(0xa900244a); // STP X10,X9,[X2]
         b.flags=Flags::imul;
-        b.bits=64;
+        b.bits=wide?64:32;
         return i+n;
     }
     void push_x8() {
@@ -645,8 +651,7 @@ struct Builder {
         };
         if (op==0x90 && !rex) { word(0xd503201f); return i; }
         if (op==0xc1 || op==0xd1) return shift(b,s,i,op,rex);
-        if (wide && (op==0x69 || op==0x6b ||
-                     (op==0x0f && i<s.size() && s[i]==0xaf)))
+        if (op==0x69 || op==0x6b || (op==0x0f && i<s.size() && s[i]==0xaf))
             return imul(b,s,i+(op==0x0f),op,rex);
         if (op>=0xb8 && op<=0xbf) {
             if (s.size()-i < bits/8) return 0;
@@ -783,7 +788,7 @@ struct Builder {
         }
         if (op==0xf7) {
             const unsigned group=reg&7; // REX.R does not extend opcode fields.
-            if (group==5 && wide) return imul(b,s,i-1,op,rex);
+            if (group==5) return imul(b,s,i-1,op,rex);
             if (!group) return arithmetic(4,rm,0,4,true);
             if (group!=3) return 0;
             // NEG is 0 minus the original operand. Keep that operand in
@@ -1609,8 +1614,10 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 const auto sign=b->bits-1;
                 const auto carry=b->flags==Flags::shift_left ? result.rhs>>sign : result.rhs&1;
                 bank.flags|=carry | (((result.rhs^result.value)>>sign)<<11);
-            } else if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
-                bank.flags|=0x801;
+            } else if (b->flags==Flags::imul) {
+                const auto high=result.value>>(b->bits-1) ? integer::mask(b->bits) : 0;
+                if (result.rhs!=high) bank.flags|=0x801;
+            }
         } else if (b->flags==Flags::sbb) {
             const uint32_t x=result.rhs>>32, y=result.rhs, v=result.value;
             integer::logic(bank.flags,v,32);
