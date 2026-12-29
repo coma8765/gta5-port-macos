@@ -4,9 +4,10 @@ In the opt-in cold owner a linked MOV, MOVZX, MOVSX or MOVSXD from RAM
 can share a generated call with the following straight-line register
 instructions. The normal scalar decoder emits the suffix. Another
 memory operation, stack operation or vector instruction still needs a
-separate entry. If decoding reaches a direct branch or the instruction
-cap, the owner keeps the original split to preserve complete register
-loops. The unlinked control and single-step paths retain their old layout.
+separate entry. A register suffix may end at a forward direct Jcc or JMP.
+Backward or interior edges and the instruction cap retain the original
+split to preserve complete register loops. The unlinked control and
+single-step paths retain their old layout.
 
 The owner proves the original load before any effects. Address calculation
 uses the pre-load bank and the original instruction length. An unaligned
@@ -59,3 +60,47 @@ the load. Each was 262,144 here. Partial cancellation increments only
 the normal invocation, charge and entry counters. For unaligned reads
 the prior owner handled the load in C++, so a completed fusion need
 not reduce the generated invocation count.
+
+## Forward direct branches
+
+A suffix can end with one short or near Jcc or JMP with nonnegative
+displacement. At least one register instruction must precede the branch.
+A branch immediately after a load already has an empty call that the
+linked owner can skip. The emitter stops at the branch, keeps the original
+target, fallthrough and condition, and leaves successor selection to the
+owner after flag reconstruction. A suffix that leaves flags untouched
+uses the original incoming flags. `ARM_COLD_LINKS.load_jcc` and `load_jmp`
+count completed fused exits of each kind, including untaken conditions.
+Both counters are subsets of `load_tails` and their branches contribute
+to `tail_instructions`.
+
+The direct fixture checks splits at the arithmetic and branch PCs,
+truncated near branches, aliased addresses, an unaligned read crossing
+a fenced page, and cancellation followed by a resume with the original
+load inaccessible. The Unicorn comparison covers all 16 short conditions,
+near JNE and both jump encodings.
+
+Repeat the command above with `--benchmark-forward`. Each iteration
+conditionally adds an indexed word, then XORs a byte and jumps over a
+failure instruction before storing the result. Alternating sign bits
+force both conditional outcomes. Each batch makes 4,096 opportunities
+of each kind. The backward loop branch stays separate.
+
+| Forward scan in serial run order | Median µs | p95 µs | Generated calls | Emitted bytes |
+|---|---:|---:|---:|---:|
+| Prior | 319.542 | 326.500 | 851,968 | 156 |
+| Fused | 226.958 | 234.458 | 589,824 | 172 |
+| Fused | 225.917 | 230.542 | 589,824 | 172 |
+| Prior | 316.209 | 323.209 | 851,968 | 156 |
+
+Both versions retired 1,245,184 instructions with zero checked handoffs.
+Each fused run recorded 131,072 Jcc and 131,072 JMP exits. Together they
+account for the reduction of 262,144 calls. The cancellation checks added
+16 bytes across the two sites.
+
+The original straight-line control kept 524,288 calls, 917,504 charges and
+148 emitted bytes. Neither new branch counter incremented. Its medians
+in the same order were 193.584 / 193.958 / 200.125 / 194.584 µs, with a
+small increase in the second fused run. The forward scan deliberately
+makes both loads eligible. The earlier application trace did not count
+these opportunities separately. Measure their frequency in a new replay.

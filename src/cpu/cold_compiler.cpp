@@ -762,14 +762,18 @@ struct Builder {
             const unsigned at=used;
             const auto n=instruction(tail,fetch.at(mem,tail.end));
             if (!n) { used=at; break; }
-            // Leave control-flow blocks intact, including hot register
-            // backedges. Never make a RAM read part of an emitted loop.
-            if (tail.edge!=Edge::fallthrough || tail.operand.length || tail.vector) {
+            // A register suffix already ends at its direct branch. Keep
+            // the same exit and never decode through to either successor.
+            // Bare branches already elide their calls. Leave backward
+            // and interior edges intact, including hot register loops.
+            const bool forward=tail.edge==Edge::branch && tail.count>1 && tail.target>=tail.end+n;
+            if ((tail.edge!=Edge::fallthrough && !forward) || tail.operand.length || tail.vector) {
                 used=start;
                 return;
             }
             ++tail.count;
             tail.end+=n;
+            if (forward) break;
         }
         if (tail.count==1 || tail.count==max_insns) { used=start; return; }
         b.load_tail=true;
@@ -777,6 +781,9 @@ struct Builder {
         b.count=tail.count;
         b.flags=tail.flags;
         b.bits=tail.bits;
+        b.edge=tail.edge;
+        b.target=tail.target;
+        b.condition=tail.condition;
     }
 
     void build(Block& b, FexMemory& mem, uint64_t pc, bool single, bool linking) {
@@ -1379,17 +1386,22 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
             integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
         }
-        if (b->edge==Edge::branch && m.compare) {
-            // Keep the original observation point between the two
-            // instructions. The flags commit even if the Jcc is cancelled.
-            if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
-                bank.pc=pc+m.length;
-                --bank.left;
-                ++s.charges;
-                ++s.entries;
-                break;
+        if (b->edge==Edge::branch && m.length) {
+            if (m.compare) {
+                // Keep the original observation point between the two
+                // instructions. The flags commit even if the Jcc is cancelled.
+                if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
+                    bank.pc=pc+m.length;
+                    --bank.left;
+                    ++s.charges;
+                    ++s.entries;
+                    break;
+                }
+                ++s.links.cmp_jcc;
+            } else if (b->load_tail) {
+                if (b->condition==16) ++s.links.load_jmp;
+                else ++s.links.load_jcc;
             }
-            ++s.links.cmp_jcc;
         }
         bank.pc=b->end;
         if (b->indirect()) bank.pc=result.value;
@@ -1450,10 +1462,10 @@ void Compiler::report(uint64_t sequence) const {
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
                  "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
                  "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu cmp_jcc=%llu "
-                 "load_tails=%llu tail_instructions=%llu\n",
+                 "load_tails=%llu tail_instructions=%llu load_jcc=%llu load_jmp=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
                  l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
                  l.direct_negative_hits,l.direct_service_hits,l.branch_elided,l.cmp_jcc,
-                 l.load_tails,l.tail_instructions);
+                 l.load_tails,l.tail_instructions,l.load_jcc,l.load_jmp);
 }
 }
