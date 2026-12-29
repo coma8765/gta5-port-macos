@@ -28,7 +28,8 @@ void contention() {
     using namespace ps5::cpu::integer;
     FexMemory memory;
     auto* p = memory.map(base, page, 6);
-    std::memset(p, 0, 12);
+    std::memset(p, 0, 48);
+    std::memset(p + 36, 0xff, 4);
     uint32_t probe = 1;
     check(!locked_fetch<Fetch::add>(base, p+1, probe) &&
           !locked_fetch<Fetch::add>(base+1, p, probe) && probe == 1, "unaligned host or guest");
@@ -41,6 +42,7 @@ void contention() {
     std::atomic<unsigned> progress[2][3]{};
     uint32_t returned[2][3]{};
     std::atomic<unsigned> ready{}, published[2]{};
+    uint32_t seen_set[2]{}, seen_clear[2]{}, seen_flip[2]{};
     auto increment = [&] {
         uint64_t observed = 0;
         const unsigned self = ready++;
@@ -69,6 +71,22 @@ void contention() {
             const unsigned peer = uint16_t(bits >> (16*(1-self)));
             check(mine == (1u << i) - 1 && !(peer & (peer+1)), "dword OR old bits");
             record(2, std::popcount(bits));
+        }
+        // Both workers touch each bit once. Exactly one must see it set
+        // in the returned old word, used by BTS and BTR to compute CF.
+        for (unsigned i = 0; i < 32; ++i) {
+            const uint32_t bit = 1u << i;
+            uint32_t set = bit, clear = ~bit, flip = bit;
+            check(locked_fetch<Fetch::bit_or>(base+32, p+32, set) &&
+                  locked_fetch<Fetch::bit_and>(base+36, p+36, clear) &&
+                  locked_fetch<Fetch::bit_xor>(base+40, p+40, flip), "locked bits");
+            seen_set[self] |= set & bit;
+            seen_clear[self] |= clear & bit;
+            seen_flip[self] |= flip & bit;
+            uint8_t byte = 1;
+            uint16_t word = 1;
+            check(locked_fetch<Fetch::add>(base+44, p+44, byte) &&
+                  locked_fetch<Fetch::sub>(base+46, p+46, word), "narrow locked arithmetic");
         }
         for (unsigned i = 0; i < 1024;) {
             const auto old = observed;
@@ -104,6 +122,14 @@ void contention() {
     std::memcpy(&total, p, 8);
     std::memcpy(&tickets, p+8, 4);
     check(total == 2048 && tickets == 2048, "lost atomic update");
+    for (auto* seen : {seen_set, seen_clear, seen_flip})
+        check((seen[0] ^ seen[1]) == UINT32_MAX, "incorrect atomic old value");
+    uint32_t words[3];
+    std::memcpy(words, p+32, sizeof(words));
+    check(words[0] == UINT32_MAX && !words[1] && !words[2], "lost bit update");
+    uint16_t word;
+    std::memcpy(&word, p+46, sizeof(word));
+    check(p[44] == 64 && !p[45] && word == uint16_t(-64), "narrow update or neighbor");
 }
 
 void boundaries() {

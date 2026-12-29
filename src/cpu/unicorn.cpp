@@ -502,6 +502,7 @@ public:
         return result;
     }
 
+    CopyResult probe_read(uint64_t address, size_t size) const { return validate(address, size, 4); }
     CopyResult probe_write(uint64_t address, size_t size) const { return validate(address, size, 2); }
 
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
@@ -920,10 +921,10 @@ private:
             case 0x54: case 0x55: case 0x56:
                 return (op[prefix - 1] & 3) <= 1; // VAND, VANDN and VOR PS/PD
             case 0xe6: return (op[prefix - 1] & 3) == 1 || (op[prefix - 1] & 3) == 2;
-            case 0xc4: case 0xe5: case 0xf5: // VPINSRW, VPMULHW, VPMADDWD
+            case 0xc4: case 0xe4: case 0xe5: case 0xf5: // VPINSRW, VPMULH[U]W, VPMADDWD
             case 0xd1: case 0xd3: case 0xe1: case 0xe2: case 0xf1: case 0xf3: // Shared shifts
                 return (op[prefix - 1] & 3) == 1;
-            case 0x5a: return (op[prefix - 1] & 3) <= 1; // VCVTPS2PD / VCVTPD2PS
+            case 0x5a: return (op[prefix - 1] & 3) <= 2; // VCVTPS2PD / VCVTPD2PS / VCVTSS2SD
             case 0x5c:
                 if ((op[prefix - 1] & 7) == 3) return true; // VSUBSD
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
@@ -953,7 +954,7 @@ private:
             }
         case 2:
             switch (opcode) {
-            case 0xf3: return !(op[2] & 3) && (op[4] & 0xf8) == 0xd8; // BLSI register
+            case 0xf3: return !(op[2] & 3) && (op[4] & 0x38) == 0x18; // BLSI r/m
             case 0xf5: return !(op[2] & 3); // BZHI
             case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf: return (op[2] & 3) == 1; // VAES
             case 0x1c: case 0x1d: case 0x1e: case 0x41: // VPABSB/W/D, VPHMINPOSUW
@@ -963,7 +964,8 @@ private:
             case 0x00: case 0x0c: case 0x0d: case 0x0e: case 0x0f: case 0x13: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x29: case 0x2a: case 0x2b:
             case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
             case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
-            case 0x02: case 0x40: // VPHADDD / VPMULLD
+            case 0x01: case 0x02: case 0x06: // VPHADDW/D, VPHSUBD
+            case 0x04: case 0x08: case 0x40: // VPMADDUBSW, VPSIGNB, VPMULLD
             case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d: case 0x3e: case 0x3f:
             case 0x36: case 0x37: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x5a: case 0x78: case 0x79:
                 return true;
@@ -973,7 +975,7 @@ private:
         case 3:
             if (opcode == 0x44 || opcode == 0xdf) return (op[2] & 3) == 1; // VPCLMULQDQ / VAESKEYGENASSIST
             if (opcode == 0x40) return (op[2] & 7) == 1; // VDPPS XMM
-            if (opcode == 0x08 || opcode == 0x09) return true; // VROUNDPS/PD
+            if (opcode >= 0x08 && opcode <= 0x0b) return true; // VROUNDPS/PD/SS/SD
             if (opcode >= 0x61 && opcode <= 0x63) return op[2] == 0x79 && (op[4] & 0xc0) == 0xc0;
             return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
                    opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
@@ -995,7 +997,7 @@ private:
     }
 
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
-        if (x87::candidate(op, size)) return false;
+        if (x87::candidate(op, size) || possible_cache(op, size)) return false;
         if (size >= 5 && size <= store_max_size && possible_store(op,size) &&
             decode_store_imm({op,size}).length == size) return false;
         if (size < 3 || size > checked_vex_max_size) return true;
@@ -1030,6 +1032,7 @@ private:
     static Correction correction(const CheckedEngine& self, uint64_t pc, uint32_t size, const uint8_t* op) {
         const auto offset = pc % 4096;
         if (!op || (op[0] & 0xfe) == 0xc4 || possible_insertq(op, size, 4096 - offset) ||
+            possible_cache(op, std::min<uint64_t>(size, 4096 - offset)) ||
             x87::candidate(op, std::min<uint64_t>(size, 4096 - offset)))
             return Correction::vex;
         if (self.service_stop) return Correction::none;
@@ -2347,26 +2350,6 @@ public:
     }
 #endif
 
-    // AMD CLZERO implicitly addresses the cache line containing RAX (EAX
-    // with address-size override). Do not read the line or modify flags.
-    VectorStep clzero_step(uint64_t pc) {
-        std::array<uint8_t, 4> op{};
-        if (checked.fetch(pc, std::span(op).first(3)) != CopyResult::ok) return {};
-        const bool addr32 = op[0] == 0x67;
-        if (addr32 && checked.fetch(pc, op) != CopyResult::ok) return {};
-        const unsigned size = addr32 ? 4 : 3;
-        if (op[size - 3] != 0x0f || op[size - 2] != 0x01 || op[size - 1] != 0xfc ||
-            pc > UINT64_MAX - size) return {};
-        uint64_t rax{};
-        check(uc_reg_read(engine.get(), UC_X86_REG_RAX, &rax));
-        static constexpr std::array<uint8_t, 64> zero{};
-        const uint64_t line = (addr32 ? uint32_t(rax) : rax) & ~uint64_t{63};
-        const auto status = checked.write(line, zero);
-        if (status != CopyResult::ok)
-            return {0, line, status == CopyResult::protected_access ? "write_protected" : "write_unmapped"};
-        return {pc + size};
-    }
-
     // Both adapters own saved uc_contexts for runtime interoperability.
     // Select the primary dispatcher once at the quantum boundary.
     template<bool PrimaryFex>
@@ -2609,7 +2592,7 @@ public:
             if (!step.next && !step.detail)
                 step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
-            if (!step.next && !step.detail) step = clzero_step(pc);
+            if (!step.next && !step.detail) step = cache_step(engine.get(), checked, pc);
             if (!step.next) {
                 if (step.detail && std::string_view(step.detail) != "invalid_instruction") {
                     step = tail_fault(step);

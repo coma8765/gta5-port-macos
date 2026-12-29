@@ -1,5 +1,6 @@
 """Scalar x86-64 extensions for the experimental native dispatcher."""
 import native_atomic
+import native_cache
 import native_strings
 from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
 from fex_regions_aot import COND, REG, Unsupported, literal, lower as base_lower, require
@@ -96,11 +97,15 @@ def lower(i, operand=None):
             require(dst.size == 4 and src.type == X86_OP_IMM and i.imm_size == 4)
             emit(f'if (!m.write({slot}, 4, {literal(src.imm)})) return;')
         return out, [end], None
+    if op in native_cache.OPS:
+        require(operand is None)
+        return native_cache.lower(i, address)
     require(i.addr_size == 8 and not i.prefix[1] and not i.prefix[3])
     require(i.prefix[2] in (0, 0x66))
     if op in native_strings.OPS:
         return native_strings.lower(i, operand)
     if op in native_atomic.OPS:
+        require(operand is None or op not in native_atomic.BIT_STRINGS)
         return native_atomic.lower(i, address, reg)
     require(all(a.size in (1, 2, 4, 8) for a in args))
     require(not i.prefix[0])
@@ -110,7 +115,7 @@ def lower(i, operand=None):
             return literal(a.imm)
         if a.type == X86_OP_REG:
             if i.reg_name(a.reg) in HIGH_BYTES:
-                require(op in ('mov', 'movzx', 'cmp', 'adc', 'sbb', 'mul'))
+                require(op in ('mov', 'movzx', 'cmp', 'adc', 'sbb', 'mul', 'idiv'))
                 return byte_read(byte_lane(i, a))
             return f'({reg(a.reg)} & mask({8*a.size}))'
         require(a.type == X86_OP_MEM)
@@ -150,14 +155,12 @@ def lower(i, operand=None):
     if op == 'pause':
         require(i.bytes == b'\xf3\x90')
         return ['__builtin_arm_yield();'], [end], None
-    if op in ('prefetchnta', 'prefetcht0', 'prefetcht2', 'prefetchw'):
-        # A cache hint retires even for an unmapped guest address.
-        require(len(args) == 1 and args[0].type == X86_OP_MEM and args[0].size == 1)
-        require(i.modrm_offset == 2 + bool(i.rex))
-        return [], [end], None
     if op == 'cwde':
         require(not args and not i.prefix[2])
         return ['m.r[0] = uint32_t(sext(m.r[0], 16));'], [end], None
+    if op == 'cwd':
+        require(i.bytes == b'\x66\x99')
+        return ['m.r[2] = (m.r[2] & ~mask(16)) | (m.r[0] & 0x8000 ? mask(16) : 0);'], [end], None
     if op in ('cdq', 'cqo', 'cdqe'):
         require(not args and not i.prefix[2])
         if op == 'cdqe':
@@ -178,12 +181,13 @@ def lower(i, operand=None):
         # separate from the count instructions even with a REX prefix.
         prefix = bytes(i.bytes[:i.modrm_offset-2-int(bool(i.rex))])
         if op in ('bsf', 'bsr'):
-            require(not prefix and bits == 32 and src.type == X86_OP_REG)
-            emit(f'const auto src = uint32_t({read(src)});')
-            # On zero the checked CPU writes back the old low dword.
-            index = 'std::countr_zero(src)' if op == 'bsf' else '31 - std::countl_zero(src)'
+            require(not prefix and src.type == X86_OP_REG and
+                    (bits == 32 or (bits == 64 and op == 'bsr')))
+            emit(f'const auto src = uint{bits}_t({read(src)});')
+            # On zero the checked CPU writes back the old destination.
+            index = 'std::countr_zero(src)' if op == 'bsf' else f'{bits-1} - std::countl_zero(src)'
             write(a, f'src ? {index} : {read(a)}')
-            emit('(void)m.logic(src, 32);')
+            emit(f'(void)m.logic(src, {bits});')
             return out, [end], None
         if op == 'popcnt':
             require(prefix == b'\xf3' and bits in (32, 64))
@@ -193,7 +197,7 @@ def lower(i, operand=None):
             return out, [end], None
         require(prefix in (b'\xf3', b'\x66\xf3', b'\xf3\x66'))
         if op == 'tzcnt':
-            require(prefix == b'\xf3' and (bits == 32 or (bits == 64 and src.type == X86_OP_REG)))
+            require(prefix == b'\xf3' and bits in (32, 64))
         count = 'countr_zero' if op == 'tzcnt' else 'countl_zero'
         emit(f'const auto zeros = std::{count}(uint{bits}_t({read(src)}));')
         write(a, 'zeros')
@@ -255,13 +259,15 @@ def lower(i, operand=None):
                 high = f'(m.r[{regno}] & ~mask(16)) | ' if bits == 16 else ''
                 emit(f'm.r[{regno}] = {high}(dividend {symbol} divisor);')
         return out, [end], None
-    if op == 'adcx':
-        require(len(args) == 2 and all(x.type == X86_OP_REG and x.size == 4 for x in args))
-        require(i.prefix[2] == 0x66 and i.modrm_offset == 4 + bool(i.rex))
-        # Both masked reads are uint64_t. Snapshot them before writing an alias.
-        emit(f'const auto sum = {read(a)} + {read(args[1])} + (m.flags & 1);')
-        write(a, 'sum')
-        emit('m.flags = (m.flags & ~1u) | unsigned(sum >> 32);')
+    if op in ('adcx', 'adox'):
+        require(len(args) == 2 and a.type == args[1].type == X86_OP_REG and bits in (32, 64))
+        require(i.modrm_offset == 4 + bool(i.rex) and i.bytes[0] == (0x66 if op == 'adcx' else 0xf3))
+        # Both chains use unsigned carry. Only the selected flag changes.
+        shift = 0 if op == 'adcx' else 11
+        wide = '__uint128_t' if bits == 64 else 'uint64_t'
+        emit(f'const auto sum = {wide}({read(a)}) + {read(args[1])} + ((m.flags >> {shift}) & 1);')
+        emit(f'm.flags = (m.flags & ~{1 << shift}u) | (uint32_t(sum >> {bits}) << {shift});')
+        write(a, 'uint64_t(sum)')
         return out, [end], None
     if op in ('adc', 'sbb'):
         require(len(args) == 2 and a.type in (X86_OP_REG, X86_OP_MEM))
@@ -334,7 +340,7 @@ def lower(i, operand=None):
         require(len(args) == 2 and bits in (32, 64) and a.type == X86_OP_REG)
         src = args[1]
         require(src.size == a.size and (src.type == X86_OP_REG or
-                (op == 'blsr' and bits == 32 and src.type == X86_OP_MEM)))
+                (src.type == X86_OP_MEM and (op == 'blsi' or (op == 'blsr' and bits == 32)))))
         require(i.bytes[0] == 0xc4 and (i.bytes[1] & 0x9f) == 0x82
                 and (i.bytes[2] & 0x87) == (0x80 if bits == 64 else 0))
         emit(f'const auto src = uint{bits}_t({read(src)});')
@@ -356,16 +362,19 @@ def lower(i, operand=None):
             write(args[1], 'uint64_t(product)')
         write(a, 'uint64_t(product >> 64)')
         return out, [end], None
-    if op in ('shlx', 'shrx', 'sarx', 'andn', 'bextr', 'bzhi', 'rorx'):
+    if op in ('shlx', 'shrx', 'sarx', 'andn', 'bextr', 'bzhi', 'rorx', 'pext'):
         # VEX.L=0. BMI data and shift counts are GPRs, not XMM registers.
         require(len(args) == 3 and a.type == X86_OP_REG and bits in (32, 64))
         require(i.bytes[0] == 0xc4 and not any(i.prefix))
         ctrl = i.bytes[2]
         require((i.bytes[1] & 31) == (3 if op == 'rorx' else 2))
-        require((ctrl & 7) == {'shlx': 1, 'sarx': 2, 'shrx': 3, 'rorx': 3}.get(op, 0))
+        require((ctrl & 7) == {'shlx': 1, 'sarx': 2, 'shrx': 3, 'rorx': 3, 'pext': 2}.get(op, 0))
         require(bool(ctrl & 128) == (bits == 64))
         src, sel = args[1:]
-        if op == 'andn':
+        if op == 'pext':
+            require(bits == 64 and src.type == sel.type == X86_OP_REG and i.bytes[1] & 0x40)
+            write(a, f'integer::pext({read(src)}, {read(sel)})')
+        elif op == 'andn':
             require(src.type == X86_OP_REG and sel.type in (X86_OP_REG, X86_OP_MEM))
             require(src.size == sel.size == a.size)
             x, y = read(src), read(sel)
@@ -411,8 +420,8 @@ def lower(i, operand=None):
         require(a.type == X86_OP_REG or (op == 'bt' and a.type == X86_OP_MEM and
                 args[1].type == X86_OP_IMM and bits in (32, 64)))
         if op != 'bt':
-            require(bits in (32, 64) and not i.prefix[2] and
-                    args[1].type == X86_OP_REG and args[1].size == a.size)
+            require(bits in (32, 64) and not i.prefix[2])
+            require(args[1].size == (1 if args[1].type == X86_OP_IMM else a.size))
         emit(f'const unsigned bit = {read(args[1])} & {bits-1};')
         emit(f'm.flags = (m.flags & ~1u) | (({read(a)} >> bit) & 1);')
         if op == 'btr':
@@ -493,28 +502,44 @@ def lower(i, operand=None):
         write(a, f'm.logic(uint64_t(product), {bits})')
         emit('m.flags |= overflow ? 0x801u : 0u;')
     elif op == 'idiv':
-        require(len(args) == 1 and bits in (32, 64))
+        require(len(args) == 1 and (bits >= 32 or a.type == X86_OP_REG))
         emit(f'const int64_t divisor = int{bits}_t({read(a)});')
-        if bits == 32:
-            emit('const int64_t dividend = int64_t((m.r[2] << 32) | uint32_t(m.r[0]));')
+        if bits == 8:
+            emit('const int64_t dividend = int16_t(m.r[0]);')
+        elif bits < 64:
+            emit(f'const int64_t dividend = int{2*bits}_t((m.r[2] << {bits}) | uint{bits}_t(m.r[0]));')
         else:
             # Keep fast signed 64-bit division. A true 128-bit dividend exits.
             emit('const int64_t dividend = int64_t(m.r[0]);')
             emit('if (m.r[2] != uint64_t(dividend >> 63)) return;')
         emit('if (!divisor || (dividend == INT64_MIN && divisor == -1)) return;')
         emit('const int64_t quotient = dividend / divisor;')
-        if bits == 32:
-            emit('if (quotient != int32_t(quotient)) return;')
-        emit(f'm.r[0] = uint{bits}_t(quotient);')
-        emit(f'm.r[2] = uint{bits}_t(dividend % divisor);')
-    elif op in ('rol', 'ror', 'shl', 'shr', 'sar', 'shrd'):
-        require(len(args) == (3 if op == 'shrd' else 2))
+        if bits < 64:
+            emit(f'if (quotient != int{bits}_t(quotient)) return;')
+        if bits == 8:
+            emit('m.r[0] = (m.r[0] & ~mask(16)) | uint8_t(quotient) | (uint8_t(dividend % divisor) << 8);')
+        else:
+            for regno, expr in ((0, 'quotient'), (2, 'dividend % divisor')):
+                high = f'(m.r[{regno}] & ~mask(16)) | ' if bits == 16 else ''
+                emit(f'm.r[{regno}] = {high}uint{bits}_t({expr});')
+    elif op in ('rol', 'ror', 'shl', 'shr', 'sar', 'shld', 'shrd'):
+        double = op in ('shld', 'shrd')
+        require(len(args) == (3 if double else 2))
         b = args[-1]
         require(b.type == X86_OP_IMM or (b.type == X86_OP_REG and i.reg_name(b.reg) == 'cl'))
-        if op == 'shrd':
-            require(bits == 32 and a.type == args[1].type == X86_OP_REG and b.type == X86_OP_IMM)
+        count_mask = 63 if bits == 64 else 31
         lane = None
-        if a.type == X86_OP_MEM:
+        if double:
+            require(bits >= 16 and a.type == args[1].type == X86_OP_REG and b.type == X86_OP_IMM)
+            src, incoming = read(a), read(args[1])
+            count = b.imm & count_mask
+            # For undefined 16-bit counts > 16 the checked CPU continues
+            # rotating the pair. Swap the words after one full-width shift.
+            if count > bits:
+                src, incoming = incoming, src
+                count -= bits
+            emit(f'const unsigned count = {count};')
+        elif a.type == X86_OP_MEM:
             require(bits >= 32 or (op == 'shl' and bits == 16) or
                     (op == 'shr' and bits == 8 and b.type == X86_OP_IMM and not i.prefix[2]))
             src = rmw(a)
@@ -523,7 +548,8 @@ def lower(i, operand=None):
             src = byte_read(lane) if lane else read(a)
         # Snapshot CL before writing an alias. Implicit one is an immediate
         # without an encoded byte. Only a masked count of zero preserves flags.
-        emit(f'const unsigned count = {read(b)} & {63 if bits == 64 else 31};')
+        if not double:
+            emit(f'const unsigned count = {read(b)} & {count_mask};')
         if op in ('rol', 'ror'):
             rotate = 'rotl' if op == 'rol' else 'rotr'
             emit(f'const auto result = std::{rotate}(uint{bits}_t({src}), count);')
@@ -533,12 +559,8 @@ def lower(i, operand=None):
             emit(f'    const unsigned carry = {carry};')
             emit(f'    m.flags = (m.flags & ~0x801u) | carry | ((({other}) ^ carry) << 11);')
         else:
-            # SHRD shifts the concatenated source and destination. A zero
-            # count still writes the low dword and clears its high half.
-            if op == 'shrd':
-                src = f'({read(args[1])} << 32) | {src}'
             emit(f'const uint64_t old = {src};')
-            if op == 'shl':
+            if op in ('shl', 'shld'):
                 result, carry = 'old << count', f'(old >> (({bits} - count) & 63)) & 1'
                 prior = 'carry'
             else:
@@ -547,6 +569,10 @@ def lower(i, operand=None):
                 carry = f'({source} >> ((count - 1) & 63)) & 1'
                 # The last right shift moved the prior sign one bit lower.
                 prior = f'((result >> {bits-2}) & 1)'
+            if double and count:
+                # Never shift by 64 when the masked immediate is zero.
+                opposite = '>>' if op == 'shld' else '<<'
+                result = f'({result}) | ({incoming} {opposite} {bits-count})'
             emit(f'const uint64_t result = {result};')
             emit('if (count) {')
             emit(f'    m.logic(result, {bits});')

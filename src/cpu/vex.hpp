@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arm_cache.hpp"
 #include "bmi.hpp"
 #include "x87_step.hpp"
 
@@ -110,10 +111,10 @@ struct VexMemory {
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) { return memory.write(address, bytes); }
 };
 
-// F2 [REX] 0F 78 /r ib ib. A cached text pointer may cover only the
-// first page. Defer a possible split opcode to a checked full fetch.
+// SSE4a immediate bit fields use F2 (INSERTQ) or 66 (EXTRQ) before
+// [REX] 0F 78. Defer a possible split opcode to a checked full fetch.
 inline bool possible_insertq(const uint8_t* op, size_t size, size_t available) {
-    if ((size != 6 && size != 7) || op[0] != 0xf2) return false;
+    if ((size != 6 && size != 7) || (op[0] != 0xf2 && op[0] != 0x66)) return false;
     if (available < 4) return true;
     const auto rex = size - 6;
     return (!rex || (op[1] & 0xf0) == 0x40) && op[1 + rex] == 0x0f &&
@@ -128,8 +129,8 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
     constexpr VectorStep delegate{0, {}, nullptr};
     std::array<uint8_t, 4> op{};
     if (memory.fetch(pc, std::span(op).first(std::min<size_t>(size, op.size()))) != CopyResult::ok) return {};
-    // Unicorn 2.1.4 executes immediate INSERTQ but reads the destination
-    // as both operands. Correct only defined forms without changing CPUID.
+    // Unicorn 2.1.4 uses ModRM.reg for both INSERTQ inputs and for the
+    // EXTRQ /0 destination. Correct defined fields without changing CPUID.
     if (possible_insertq(op.data(), size, op.size())) {
         std::array<uint8_t, 7> bytes;
         if (memory.fetch(pc, std::span(bytes).first(size)) != CopyResult::ok) return {};
@@ -140,20 +141,33 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         auto length = bytes[size - 2] & 63;
         if (!length) length = 64;
         if (start + length > 64) return delegate;
-        const int dst = UC_X86_REG_XMM0 + ((modrm >> 3) & 7) + ((rex & 4) << 1);
-        const int src = UC_X86_REG_XMM0 + (modrm & 7) + ((rex & 1) << 3);
-        uint64_t result[2], input[2];
-        if (uc_reg_read(uc, dst, result) != UC_ERR_OK || uc_reg_read(uc, src, input) != UC_ERR_OK) return {};
-        const auto mask = (UINT64_MAX >> (64 - length)) << start;
-        result[0] = (result[0] & ~mask) | ((input[0] << start) & mask);
+        const bool extract = bytes[0] == 0x66;
+        if (extract && (modrm & 0x38)) return delegate;
+        const int rm = UC_X86_REG_XMM0 + (modrm & 7) + ((rex & 1) << 3);
+        const int dst = extract ? rm : UC_X86_REG_XMM0 + ((modrm >> 3) & 7) + ((rex & 4) << 1);
+        uint64_t result[2];
+        if (uc_reg_read(uc, dst, result) != UC_ERR_OK) return {};
+        const auto field = UINT64_MAX >> (64 - length);
+        if (extract) {
+            result[0] = (result[0] >> start) & field;
+        } else {
+            uint64_t input[2];
+            if (uc_reg_read(uc, rm, input) != UC_ERR_OK) return {};
+            const auto mask = field << start;
+            result[0] = (result[0] & ~mask) | ((input[0] << start) & mask);
+        }
         if (uc_reg_write(uc, dst, result) != UC_ERR_OK) return {};
         return {pc + size};
+    }
+    if (possible_cache(op.data(), std::min<size_t>(size, op.size()))) {
+        auto step = cache_step(uc, memory, pc, size);
+        if (step.next || step.detail) return step;
     }
     if (x87::candidate(op.data(), std::min<size_t>(size, op.size()))) {
         auto step = x87::checked_step(uc, memory, pc, size);
         if (step.next || step.detail) return step;
     }
-    if (op[0] == 0x66 && (size == 5 || size == 6)) return bmi_step(uc, memory, pc, size);
+    if ((op[0] == 0x66 || op[0] == 0xf3) && (size == 5 || size == 6)) return bmi_step(uc, memory, pc, size);
     if (op[0] != 0xc5 && op[0] != 0xc4) return delegate;
     if (size == 4 && op[0] == 0xc5 && (op[1] & 7) == 2 && op[3] >= 0xc0 &&
         (op[2] == 0x5e || op[2] == 0x58)) {

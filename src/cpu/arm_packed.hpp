@@ -143,8 +143,38 @@ inline void vphminposuw(auto& m, unsigned d, auto s) {
     put_xmm(m, d, vreinterpretq_u8_u16(uint16x8_t{minimum, first}));
 }
 
-template<bool Add>
+inline uint8x16_t vpsignb(uint8x16_t a, uint8x16_t b) {
+    // Subtracting the two sign masks yields -1, 0 or 1 per byte.
+    // Byte multiplication wraps, so negating 0x80 returns 0x80.
+    const auto signs = vreinterpretq_s8_u8(b);
+    return vmulq_u8(a, vsubq_u8(vcltzq_s8(signs), vcgtzq_s8(signs)));
+}
+inline uint8x16_t vphaddw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vpaddq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+inline uint8x16_t vphsubd(uint8x16_t a, uint8x16_t b) {
+    const auto x = vreinterpretq_u32_u8(a), y = vreinterpretq_u32_u8(b);
+    return vreinterpretq_u8_u32(vsubq_u32(vuzp1q_u32(x, y), vuzp2q_u32(x, y)));
+}
+
+inline uint8x16_t pmaddubsw(uint8x16_t a, uint8x16_t b) {
+    // Each unsigned-by-signed byte product fits a signed word. Saturate
+    // only the pairwise sums, keeping even and odd products in lane order.
+    const auto y = vreinterpretq_s8_u8(b);
+    const auto lo = vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(a))), vmovl_s8(vget_low_s8(y)));
+    const auto hi = vmulq_s16(vreinterpretq_s16_u16(vmovl_high_u8(a)), vmovl_high_s8(y));
+    return vreinterpretq_u8_s16(vqaddq_s16(vuzp1q_s16(lo, hi), vuzp2q_s16(lo, hi)));
+}
+
+template<bool Add, bool Unsigned = false>
 inline uint8x16_t word_product(uint8x16_t a, uint8x16_t b) {
+    if constexpr (Unsigned) {
+        static_assert(!Add);
+        const auto x = vreinterpretq_u16_u8(a), y = vreinterpretq_u16_u8(b);
+        const auto lo = vmull_u16(vget_low_u16(x), vget_low_u16(y));
+        const auto hi = vmull_high_u16(x, y);
+        return vreinterpretq_u8_u16(vuzp2q_u16(vreinterpretq_u16_u32(lo), vreinterpretq_u16_u32(hi)));
+    }
     const auto x = vreinterpretq_s16_u8(a), y = vreinterpretq_s16_u8(b);
     const auto lo = vmull_s16(vget_low_s16(x), vget_low_s16(y));
     const auto hi = vmull_high_s16(x, y);

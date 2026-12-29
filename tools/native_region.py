@@ -7,10 +7,11 @@ from array import array
 from collections import Counter
 import re
 import sys
+import native_atomic
 import native_masked
 import native_strings
 import native_x87
-from fex_regions_aot import LIMIT, REG, literal, X86_OP_MEM, X86_OP_REG, X86_OP_IMM
+from fex_regions_aot import LIMIT, REG, RETURNS, literal, X86_OP_MEM, X86_OP_REG, X86_OP_IMM
 
 
 def address_only(op):
@@ -22,6 +23,7 @@ def fixed_access(op):
     # Hints never require RAM. Masked and repeated operands can be
     # inactive, so their helpers must decide whether to access memory.
     return (not address_only(op)
+            and op not in native_atomic.BIT_STRINGS and op not in ('clflush', 'clwb')
             and op not in native_x87.OPS and op not in native_masked.MASKED and op not in native_strings.REPEATED)
 
 
@@ -29,7 +31,7 @@ def inventory_marker(i, graph=0, resume_only=False):
     if address_only(i.mnemonic):
         return
     src = next((a for a in i.operands if a.type == X86_OP_MEM), None)
-    stack = i.mnemonic in ('call', 'push', 'pop', 'ret')
+    stack = i.mnemonic in ('call', 'push', 'pop') or i.mnemonic in RETURNS
     if src is None:
         if not stack:
             return
@@ -139,7 +141,7 @@ def stack_delta(i):
     """Known implicit adjustment for lowered 64-bit stack instructions."""
     if i.mnemonic in ('push', 'call'):
         return -8
-    if i.mnemonic == 'ret' or (i.mnemonic == 'pop' and i.reg_name(i.operands[0].reg) != 'rsp'):
+    if i.mnemonic in RETURNS or (i.mnemonic == 'pop' and i.reg_name(i.operands[0].reg) != 'rsp'):
         return 8
     # POP RSP replaces the stack base with an arbitrary value.
     return None
@@ -269,7 +271,7 @@ def emit(path, blocks, bind, lower, fuse, *, compiled_services=False, dispatch_s
             for line in body:
                 if 'fp::compare(' in line:
                     put('    m.flags = flags;')
-                if i.mnemonic == 'ret' and index+1 < len(path):
+                if i.mnemonic in RETURNS and index+1 < len(path):
                     expected = literal(path[index+1])
                     line = line.replace('!m.memory.text(target)', f'(target != {expected} && !m.memory.text(target))')
                 put('    '+local(line).replace('return;', refusal))

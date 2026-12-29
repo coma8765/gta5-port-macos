@@ -7,7 +7,7 @@ def forms():
         for modrm in ('c2', 'c0', 'ca', '07'):
             yield 'c4e37140' + modrm + mask
     yield from ('c4a37140444701f3', 'c4a17159444701')
-    for opcode in ('c5f159', 'c5f559', 'c5f15e', 'c5f55e', 'c5f37c', 'c5f77c',
+    for opcode in ('c5f159', 'c5f559', 'c5f15e', 'c5f55e', 'c5f37c', 'c5f77c', 'c5f37d', 'c5f77d',
                    'c5f3d0', 'c5f7d0', 'c5f1d0', 'c5f5d0'):
         for modrm in ('c2', 'c0', 'ca', '07'):
             yield opcode + modrm
@@ -35,6 +35,8 @@ def forms():
         yield f'c4a1{ctrl}c244470104'
     for ctrl in ('70', '72', '74'):
         yield f'c4a1{ctrl}c244470100'
+    yield from ('c5f4c2c211', 'c5f4c2c20c', 'c5f2c2c20c',
+                'c4a170c244470102', 'c4a174c244470102', 'c4a170c244470106')
 
     # Widen, narrow, and truncate with nonzero old destination lanes.
     for opcode in ('c5fa5b', 'c5fe5b', 'c5f9e6', 'c5fde6', 'c5f85a', 'c5fc5a',

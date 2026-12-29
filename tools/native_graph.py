@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 
-from fex_regions_aot import COND, LIMIT, X86_OP_IMM
+from fex_regions_aot import COND, LIMIT, RETURNS, TRANSFERS, X86_OP_IMM
 from native_strings import REPEATED
 
 MAX_NODES = 64
@@ -65,7 +65,7 @@ def _edges(seq, continuations):
     """Cross-check the lowered terminator against its decoded operands."""
     i, _, out, cc = seq[-1]
     op, end = i.mnemonic, i.address + i.size
-    if op == 'ret' and not out and cc is None:
+    if op in RETURNS and not out and cc is None:
         return 'ret', continuations.get(i.address, ())
     if op in REPEATED and not out and cc is None and i.bytes == REPEATED[op]:
         # Each iteration exits to a fresh budget/permission check at RIP.
@@ -82,7 +82,7 @@ def _edges(seq, continuations):
             elif cc is None and out == ([arg.imm, end] if op == 'call' else [arg.imm]):
                 # The second CALL edge is a continuation, not an immediate jump.
                 return ('call' if op == 'call' else 'direct'), out[:1]
-    elif op != 'ret' and cc is None and out == [end]:
+    elif op not in RETURNS and cc is None and out == [end]:
         return 'direct', out
     raise ValueError('inconsistent graph terminator')
 
@@ -139,7 +139,7 @@ def _size(pc, seq, starts, spans):
             raise ValueError('unvalidated graph bytes')
         end += i.size
         if j+1 < len(seq) and (cc is not None or out != [end] or
-                              i.mnemonic in ('call', 'ret', 'jmp') or i.mnemonic in COND):
+                              i.mnemonic in TRANSFERS or i.mnemonic in COND):
             raise ValueError('interior graph terminator')
     return end - pc
 

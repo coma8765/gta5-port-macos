@@ -22,4 +22,4 @@ def forms():
 def excluded():
     # Address and segment overrides, unused VEX.X, W=1 immediate, SSE, EVEX.
     yield from ('67c5f5f307', '64c4e2f14507', 'c4a2f545c2', 'c4e1f573d200',
-                '660f73f03f', '62f1f50873d201')
+                '62f1f50873d201')

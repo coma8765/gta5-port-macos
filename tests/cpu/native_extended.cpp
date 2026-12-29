@@ -19,7 +19,8 @@ struct Entry {
     unsigned scale;
     int mask;
     uint8_t bytes[16];
-    bool masked_dwords() const { return mask >= 0 && !store && width == 32 && op != "vpmaskmovq"; }
+    unsigned mask_stride() const { return op == "vpmaskmovq" || op == "vmaskmovpd" ? 8 : 4; }
+    bool masked_dwords() const { return mask >= 0 && !store && width == 32 && mask_stride() == 4; }
     bool scoped() const { return op.starts_with("vcmp") || op == "vmaxsd" || op == "vcomiss"; }
 };
 constexpr Entry entries[] = {
@@ -102,7 +103,7 @@ constexpr unsigned masks[]{0,0xa5,0xff};
 
 // The mask may alias YMM2. Include a late fault after a legal lane.
 std::optional<uint64_t> mask_boundary(State& s, const Entry& e, unsigned k) {
-    const unsigned stride = e.op == "vpmaskmovq" ? 8 : 4;
+    const unsigned stride = e.mask_stride();
     auto enable = [&](unsigned offset) {
         auto* bank = offset < 16 ? s.lo[e.mask] : s.hi[e.mask];
         reinterpret_cast<uint8_t*>(bank)[offset % 16 + stride - 1] |= 0x80;
@@ -192,12 +193,6 @@ int main() try {
             s.fs = address - 32; // FS:[32] follows the same boundary cases as [RDI].
             const bool compare = e.width && (e.op.starts_with("vcmp") || e.op.starts_with("vpcmp") ||
                                              e.op.starts_with("vpmin") || e.op.starts_with("vpmax"));
-            if (e.scale) {
-                // Reach the same boundary at every SIB scale. Omitting the
-                // index would turn a crossing access into a legal one.
-                s.r[8] = 4;
-                s.r[7] -= 2*e.scale;
-            }
             if (compare && e.width >= 16 && k < 2) {
                 // Include equal lanes in both halves, +/-0, NaNs and signed
                 // byte, word and dword boundaries in both operand orders.
@@ -238,6 +233,12 @@ int main() try {
             bool decline = cancel || (unaligned && needs_alignment) || beyond;
             std::optional<uint64_t> fault;
             if (masked) fault = mask_boundary(s,e,k);
+            if (e.scale) {
+                // Reach the same boundary at every SIB scale. Omitting the
+                // index would turn a crossing access into a legal one.
+                s.r[8] = 4;
+                s.r[7] -= 2*e.scale;
+            }
             if (streaming && decline && !cancel) fault = s.r[7];
             // Checked reads retain each family's split-fault contract. The
             // denied instruction must leave both vector banks and RIP intact.
@@ -249,9 +250,14 @@ int main() try {
                     e.op == "vcvtdq2pd" || e.op == "vcvtps2ph" || e.op == "vcvtph2ps" ||
                     e.op.starts_with("vtest") || e.op == "vcomiss" ||
                     e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
+                    e.op == "vpmulhuw" || e.op == "vpmaddubsw" || e.op == "vphaddw" || e.op == "vphsubd" ||
+                    e.op == "vhsubps" || e.op.starts_with("vsqrt") || e.op.starts_with("vround") ||
+                    e.op == "vcvtss2sd" || e.op == "vrcpss" || e.op == "vrsqrtss" ||
                     e.op == "vpsubusw" || e.op == "vpaddusb" || e.op == "vpavgw" || e.op == "vphminposuw")
                     fault = end;
                 else if (e.scoped() || compare || e.transfer || e.op == "vptest" ||
+                    e.op == "vpackuswb" || e.op == "vpackssdw" || e.op == "vpsignb" ||
+                    e.op == "vrcpps" || e.op == "vrsqrtps" ||
                          e.op.starts_with("vpmov") || e.op == "vpaddq" || e.op == "vpmulld" ||
                          e.op == "vpsrlvq" || e.op == "vpsravd" || e.op == "vpsrlq")
                     fault = address;

@@ -49,6 +49,7 @@ void check_packed_math() {
         }
     };
     trial({0xc5, 0xf3, 0x7c, 0xc2}, Single{1,2,4,8}, Single{3,6,9,12}, Single{3,12,9,21});
+    trial({0xc5, 0xf3, 0x7d, 0xc2}, Single{1,2,4,8}, Single{3,6,9,12}, Single{-1,-4,-3,-3});
     trial({0xc5, 0xf3, 0xd0, 0xc2}, Single{1,2,4,8}, Single{3,6,9,12}, Single{-2,8,-5,20});
     trial({0xc5, 0xf1, 0xd0, 0xc2}, Double{1,2}, Double{3,6}, Double{-2,8});
     trial({0xc5, 0xf1, 0x59, 0xc2}, Double{2,0}, Double{3,-2}, Double{6,-0.0});

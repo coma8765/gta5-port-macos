@@ -15,6 +15,18 @@ struct LegacyXmm {
     }
 };
 
+template<vex128::Op Op>
+inline bool legacy_crypto(auto& m, unsigned d, auto rhs, unsigned imm) {
+#if defined(__ARM_FEATURE_AES)
+    if (!vex128::guest.supports(Op)) return false;
+    const auto a = vld1q_u8(m.xmm + 16*d);
+    legacy_put(m, d, vex128::apply(Op, a, bank_operand(m.xmm, 0, rhs), imm));
+    return true;
+#else
+    return false;
+#endif
+}
+
 inline uint8x16_t psubusb(uint8x16_t a, uint8x16_t b) { return vqsubq_u8(a, b); }
 inline uint8x16_t pmaxub(uint8x16_t a, uint8x16_t b) { return vmaxq_u8(a, b); }
 inline uint8x16_t paddsb(uint8x16_t a, uint8x16_t b) {
@@ -25,15 +37,6 @@ inline uint8x16_t paddsw(uint8x16_t a, uint8x16_t b) {
 }
 inline uint8x16_t psubsb(uint8x16_t a, uint8x16_t b) {
     return vreinterpretq_u8_s8(vqsubq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
-}
-
-inline uint8x16_t pmaddubsw(uint8x16_t a, uint8x16_t b) {
-    // Each unsigned-by-signed byte product fits a signed word. Saturate
-    // only the pairwise sums, keeping even and odd products in lane order.
-    const auto y = vreinterpretq_s8_u8(b);
-    const auto lo = vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(a))), vmovl_s8(vget_low_s8(y)));
-    const auto hi = vmulq_s16(vreinterpretq_s16_u16(vmovl_high_u8(a)), vmovl_high_s8(y));
-    return vreinterpretq_u8_s16(vqaddq_s16(vuzp1q_s16(lo, hi), vuzp2q_s16(lo, hi)));
 }
 }
 #endif

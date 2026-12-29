@@ -25,6 +25,32 @@ void check_conversions() {
     rounded(0x1p-1074, 0x5fc0, 0, 0);
     rounded(0x1p-1074, 0x5f80, 1, 32);
 
+    // Last four accessible bytes. A scalar input never consumes the
+    // remaining source lanes. Only the explicit merge operand supplies them.
+    {
+        Model s;
+        s.r[7] = data + s.bytes.size() - 4;
+        s.lo[1][0] = 0x1234567800000000;
+        s.lo[1][1] = 0x7ff0000000000001;
+        s.hi[0][1] = UINT64_MAX;
+        s.mxcsr = 0x5f80;
+        uint32_t bits = 0xbe800000; // -0.25 rounds to -0 towards +infinity.
+        std::memcpy(s.bytes.end()-4, &bits, 4);
+        if (!execute(s, {0xc4,0xe3,0x71,0x0a,0x07,4}) || s.mxcsr != 0x5fa0 ||
+            s.lo[0][0] != 0x1234567880000000 || s.lo[0][1] != s.lo[1][1] || s.hi[0][1])
+            throw std::runtime_error("VROUNDSS directed signed zero or merge");
+        bits = 0x7f800001; // Signaling NaN, including the low payload bit.
+        std::memcpy(s.bytes.end()-4, &bits, 4);
+        s.mxcsr = 0x1f00;
+        const State before = s;
+        if (execute(s, {0xc5,0xf2,0x5a,0x07}) || !(s == before))
+            throw std::runtime_error("VCVTSS2SD unmasked invalid");
+        s.mxcsr = 0x1f80;
+        if (!execute(s, {0xc5,0xf2,0x5a,0x07}) || s.mxcsr != 0x1f81 ||
+            s.lo[0][0] != 0x7ff8000020000000 || s.lo[0][1] != s.lo[1][1])
+            throw std::runtime_error("VCVTSS2SD signaling NaN or merge");
+    }
+
     Model m;
     m.scoped_ss = true;
     m.mxcsr = 0x5f84; // Towards +infinity, existing sticky divide-by-zero.

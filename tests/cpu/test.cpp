@@ -65,6 +65,10 @@ static void clzero(Engine& cpu) {
     cpu.write(code + 32, std::array<uint8_t, 10>{
         0x67, 0x0f, 0x01, 0xfc, 0xcc, 0xf0, 0x0f, 0x01, 0xfc, 0xcc});
     cpu.write(code + 64, loop);
+    // CLWB [RDI] and CLFLUSH [RDI + RCX*2]. Each must validate the
+    // addressed byte, even when Unicorn would retire it as a no-op.
+    cpu.write(code + 96, std::array<uint8_t, 9>{
+        0x66, 0x0f, 0xae, 0x37, 0x0f, 0xae, 0x3c, 0x4f, 0xcc});
     std::array<uint8_t, page> dirty, after{};
     dirty.fill(0xa5);
     cpu.write(ro, dirty);
@@ -105,6 +109,16 @@ static void clzero(Engine& cpu) {
     }
     cpu.read(ro, after);
     expect(after == dirty, "clzero_protection");
+    for (auto at : {ro + page - 3, ro + page - 2, ro + page}) {
+        const auto id = cpu.create({.rip=code + 96, .rdi=at, .rcx=1});
+        const auto step = cpu.run(id, 3, Clock::now() + 1s);
+        if (at + 2 < ro + page) expect(step.reason == Reason::service, "cache_read_only");
+        else expect(step.reason == Reason::fault && step.fault_address == ro + page &&
+                    step.detail == "read_unmapped" && step.state.rip == code + (at == ro + page ? 96 : 100),
+                    "cache_maintenance_fault");
+    }
+    cpu.read(ro, after);
+    expect(after == dirty, "cache_maintenance_wrote_memory");
     cpu.write(data, dirty);
     const auto repeat = cpu.create({.rip=code + 64, .rax=data, .rcx=page / 64});
     const auto done = cpu.run(repeat, 4 * (page / 64) + 1, Clock::now() + 1s);

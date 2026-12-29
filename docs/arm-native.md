@@ -1057,10 +1057,10 @@ ordinary4 and ordinary8. The checked retry appears in arbitrary.
 
 ### Scalar carry and memory shifts
 
-Register ADCX reads both low dwords and the incoming carry before replacing
-the destination. It clears the upper dword and updates only CF. The checked
-frontend handles this form on an invalid-instruction retry because the pinned
-Unicorn model rejects it. Guest CPUID responses are unchanged.
+Register ADCX and ADOX read both inputs before replacing the destination.
+ADCX consumes and updates CF. ADOX uses OF as an independent unsigned carry.
+Dword writes clear the upper dword. The checked frontend handles both
+instructions on an invalid-instruction retry. Guest CPUID responses are unchanged.
 
 Memory shifts require read and write access to the full operand even when
 the masked count is zero. The D0 and D1 encodings supply a count of one
@@ -1077,8 +1077,17 @@ the auxiliary carry flag undefined. If the writable range is unavailable
 or a wider atomic operand is misaligned, the instruction stays pending
 for checked execution with its guest state unchanged.
 
-`PREFETCHNTA` consumes one instruction of guest credit and falls through.
-It requests no memory access, even when its indexed target is unmapped.
+Locked BTS and BTR use the previous bit from the atomic update for CF.
+A signed register index can select a different dword on either side of
+the nominal address. The compiler checks the adjusted word at execution
+time. An immediate index selects a bit within the nominal word.
+
+Prefetch hints consume one instruction of guest credit without accessing
+memory, even when their indexed target is unmapped. CLZERO checks the
+entire aligned 64-byte line containing RAX (EAX with the address-size
+override) before clearing it. CLFLUSH and CLWB check read permission on
+the addressed byte and order memory operations. Serialized guest RAM has
+no separate data cache or persistent storage to write back.
 
 ### Loading vector operands
 
@@ -1101,6 +1110,8 @@ lanes of the old destination. VEX.128 results clear the high YMM bank.
 When the MXCSR precision flag is already set and all active inputs pass
 the exponent checks, the compiler can emit packed ARM64 fused instructions.
 Otherwise the shared lane helper computes the result and exception flags.
+VFMADDSUB subtracts the addend in even lanes and adds it in odd lanes.
+VFMSUBADD reverses that pattern. Both keep one rounding per lane.
 
 Packed floating-point equality, less-than, less-than-or-equal and extrema
 use vector comparisons when every active input is zero, normal or infinite.
@@ -1116,8 +1127,10 @@ and require an already sticky precision flag. Other inputs use the checked
 lane arithmetic. A failed memory check or unsupported MXCSR mode leaves
 the instruction pending with its inputs and status intact.
 
-Scoped execution enables the XMM square-root corrections and the memory
-form of `VCVTDQ2PS`. Unscoped execution retains the existing SSE behavior.
+Scoped execution enables the XMM register square-root corrections and
+the memory form of `VCVTDQ2PS`. VEX scalar memory conversions, rounding,
+roots and reciprocal estimates read only the selected element. They merge
+the rest of XMM from the first source and clear the high YMM bank.
 F16C memory operands use 8 bytes for four halves or 16 bytes for eight.
 Run `cpu.native_differential` for arithmetic and conversion edge cases and
 `cpu.native_extended` for dispatcher exits and memory boundaries.
@@ -1128,15 +1141,25 @@ Packed integer widening reads only the source bytes consumed by the selected lan
 
 The checked CPU model supplies AES and PCLMULQDQ in CPUID leaf 1. The emulator provides VEX execution through split AVX banks independently of the checked CPU's AVX bit. The differential test checks the two family bits against the pinned CPU and compares individual operations with legacy XMM instructions. Guest CPUID responses are unchanged.
 
-Memory VAESENC, VAESENCLAST, VAESDEC and VAESDECLAST read the explicit first source and a checked 16-byte operand. VAESIMC also accepts a 16-byte memory source. Register VAESKEYGENASSIST and VPCLMULQDQ consume one immediate byte. All publish one XMM result and clear the upper half after successful input checks.
+Guest CPUID leaf 7, subleaf 0 has EBX bit 29 clear. The checked CPU raises
+an invalid-instruction exception for SHA256RNDS2, SHA256MSG1 and SHA256MSG2.
+These three forms remain checked exits at their original instruction pointers.
+The differential fixture verifies the feature bit, exception and unchanged
+destination.
+
+VAESENC and VAESENCLAST read both explicit inputs, including register aliases.
+Memory VAESDEC, VAESDECLAST and VAESIMC read a checked 16-byte operand.
+Register VAESKEYGENASSIST and register or memory VPCLMULQDQ consume one
+immediate byte. All publish one XMM result and clear the upper half after
+successful input checks.
 
 For register VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler requires the first source to equal the destination and the upper destination to be zero. A failed guard or unavailable host feature leaves guest state unchanged. Each accepted instruction still costs one guest charge.
 
 ### Legacy SSE and MMX
 
-Legacy SSE reads the old destination for destructive operations and preserves the high YMM half on every XMM write. A graph publishes any pending scalar before a legacy helper can read or replace it. Packed operations and MOVDQA require aligned memory in the native path. MOVDQU and the narrow transfers use their exact operand widths without an alignment requirement. A failed grant or alignment check returns to the checked engine at the instruction.
+Legacy SSE reads the old destination for destructive operations and preserves the high YMM half on every XMM write. A graph publishes any pending scalar before a legacy helper can read or replace it. Packed arithmetic, MOVAPS and MOVDQA require aligned memory in the native path. MOVUPS, MOVDQU and the narrow transfers use their exact operand widths without an alignment requirement. A failed grant or alignment check returns to the checked engine at the instruction.
 
-The immediate INSERTQ correction reads the two explicitly encoded registers. It keeps the unused high qword and ignores the upper two bits of each selector. Undefined bit ranges stay with the checked engine. The correction does not change CPUID. Scalar conversions use the supplied guest rounding mode. The dispatcher can withhold MXCSR when the floating-point environment is unavailable, and arithmetic outside the supported mode stays checked.
+The immediate EXTRQ correction selects the destination in ModRM.r/m. The INSERTQ correction reads both explicitly encoded registers. It keeps the unused high qword and ignores the upper two bits of each selector. Undefined bit ranges stay with the checked engine. The correction does not change CPUID. Scalar conversions use the supplied guest rounding mode. The dispatcher can withhold MXCSR when the floating-point environment is unavailable, and arithmetic outside the supported mode stays checked.
 
 MMX borrows the physical x87 registers through a dispatch-local X87Bank. Its first use imports the checked thread's ten-byte FP registers, status and tags after any memory grant. The register index is independent of TOP. The adapter matches the checked engine's low-64-bit writes and retains the two remaining bytes. MMX entry resets TOP and marks all slots nonempty. The checked PMADDUBSW helper leaves TOP and tags alone, so that form requires an already active MMX state for native execution.
 

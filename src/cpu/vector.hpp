@@ -251,11 +251,15 @@ namespace ps5::cpu {
 // VEX3 + opcode + ModRM + SIB + disp32 + imm8.
 inline constexpr unsigned checked_vex_max_size = 11;
 
-// In the 0F38 map, bits 2:1 select the signs and bit 0 selects a scalar.
-// The hook also needs to catch candidates with an invalid prefix or length.
+// In each FMA3 order, low nibbles 6 and 7 alternate the addend sign.
+// Nibbles 8..F encode fixed signs in bits 2:1 and scalar width in bit 0.
 inline constexpr bool is_fma3_opcode(uint8_t opcode) {
-    const auto group = opcode & 0xf8;
-    return group == 0x98 || group == 0xa8 || group == 0xb8;
+    return opcode >= 0x96 && opcode <= 0xbf && (opcode & 15) >= 6;
+}
+inline constexpr bool scalar_fma(unsigned op) { return (op & 9) == 9; }
+inline constexpr bool negate_product(unsigned op) { return (op & 12) == 12; }
+inline constexpr bool subtract_addend(unsigned op, unsigned lane) {
+    return op & 8 ? (op & 2) != 0 : ((op ^ lane) & 1) == 0;
 }
 
 template<class Word>
@@ -295,11 +299,11 @@ template<class Word>
 inline bool fused_lanes(unsigned opcode, Word* dst, const Word* a, const Word* b,
                         unsigned count, uint32_t& mxcsr, bool accelerated, bool modes) {
     constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
-    const Word product_sign_flip = opcode & 4 ? sign : 0;
-    const Word addend_sign_flip = opcode & 2 ? sign : 0;
+    const Word product_sign_flip = negate_product(opcode) ? sign : 0;
     const auto [first, second, addend] = fma_operands(opcode, dst, a, b);
     for (unsigned i = 0; i < count; ++i) {
         Word x = second[i], y = first[i], z = addend[i];
+        const Word addend_sign_flip = subtract_addend(opcode, i) ? sign : 0;
         const auto prior = mxcsr;
         prepare_scoped_fp(modes, mxcsr, x, y, z);
         if (!fma213_nonfinite(x, y, z, mxcsr, product_sign_flip, addend_sign_flip)) {
@@ -413,13 +417,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_EFLAGS, cmp.flags)) return {};
         return {pc + size};
     }
-    // The checked register round instructions keep their legacy SSE
-    // contract. Memory rounds use the explicit VEX first source.
+    // Only direct decrypt rounds retain the checked SSE contract.
+    // Encryption and memory rounds read the explicit VEX first source.
     const bool imc = map == 2 && opcode == 0xdb;
     const bool assist = map == 3 && opcode == 0xdf && direct;
-    const bool clmul = map == 3 && opcode == 0x44 && direct;
+    const bool clmul = map == 3 && opcode == 0x44;
     const bool crypto = pp == 1 && (imc || assist || clmul ||
-        (map == 2 && opcode >= 0xdc && opcode <= 0xdf && !direct));
+        (map == 2 && opcode >= 0xdc && opcode <= (direct ? 0xdd : 0xdf)));
     const auto crypto_op = vex128::Op((map << 8) | opcode);
     if (crypto && (wide || w || ((imc || assist) && lhs) || !vex128::guest.supports(crypto_op))) return {};
     if (crypto && !vex128::available) return delegate;
@@ -447,9 +451,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool scalar_divide = scoped_vdivss && map == 1 && pp == 2 && !wide && opcode == 0x5e;
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
         (opcode == 0x5c || scalar_divide || ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
-    const bool fma = map == 2 && pp == 1 && is_fma3_opcode(opcode) && (!wide || !(opcode & 1));
+    const bool fma = map == 2 && pp == 1 && is_fma3_opcode(opcode) && (!wide || !scalar_fma(opcode));
     const bool round_packed = map == 3 && (wide || scoped_vdivss) && (opcode == 0x08 || opcode == 0x09);
     if (round_packed && (pp != 1 || lhs)) return {};
+    // Delegated register forms keep their pinned SSE behavior. Memory
+    // forms must read only the low element and merge from VEX.vvvv.
+    const bool round_scalar = !direct && !wide && map == 3 && pp == 1 && (opcode == 0x0a || opcode == 0x0b);
+    const bool widen_scalar = !direct && !wide && map == 1 && pp == 2 && opcode == 0x5a;
+    const bool rounding = round_packed || round_scalar;
     const bool to_half = map == 3 && opcode == 0x1d;
     const bool from_half = map == 2 && opcode == 0x13;
     if ((to_half || from_half) && (pp != 1 || w || lhs)) return {};
@@ -508,6 +517,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool sad_bytes = map == 1 && pp == 1 && opcode == 0xf6;
     const bool packed_or = map == 1 && ((pp <= 1 && opcode == 0x56) || (pp == 1 && opcode == 0xeb));
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
+    const bool paired = map == 2 && pp == 1 && (opcode == 0x01 || opcode == 0x04 || opcode == 0x06);
     const bool test_signs = map == 2 && (opcode == 0x0e || opcode == 0x0f);
     if (test_signs && (pp != 1 || w)) return {};
     const bool test_bits = test_signs || (map == 2 && pp == 1 && opcode == 0x17);
@@ -529,7 +539,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool shared_shift = map == 1 && pp == 1 &&
         ((opcode >= 0xd1 && opcode <= 0xd3) || opcode == 0xe1 || opcode == 0xe2 ||
          (opcode >= 0xf1 && opcode <= 0xf3));
-    const bool word_product = map == 1 && pp == 1 && (opcode == 0xd5 || opcode == 0xe5 || opcode == 0xf5);
+    const bool word_product = map == 1 && pp == 1 &&
+        (opcode == 0xd5 || opcode == 0xe4 || opcode == 0xe5 || opcode == 0xf5);
     const bool byte_shift = map == 1 && pp == 1 && direct && opcode == 0x73 &&
         ((reg & 7) == 3 || (reg & 7) == 7);
     const bool packed_shuffle = map == 1 && opcode == 0x70;
@@ -599,14 +610,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VBROADCASTF128 and VBROADCASTI128 duplicate the same checked m128 bits.
     const bool broadcast_half = map == 2 && (opcode == 0x1a || opcode == 0x5a);
     if (broadcast_half && (pp != 1 || w || !wide || direct || lhs)) return {};
-    const bool reciprocal = map == 1 && (!pp || (pp == 2 && direct && !wide)) &&
+    const bool square_root = map == 1 && opcode == 0x51 && pp != 2 && (!direct || wide || scoped_vdivss);
+    if (square_root && (pp == 3 ? wide : lhs != 0)) return {};
+    const bool reciprocal = map == 1 && (!pp || (pp == 2 && !wide)) &&
                             (opcode == 0x52 || opcode == 0x53);
     // VMASKMOVPS/PD encode lane width in the opcode, VPMASKMOVD/Q in W.
     const bool mask_float = map == 2 && pp == 1 && opcode >= 0x2c && opcode <= 0x2f;
     const bool mask_move = mask_float || (map == 2 && pp == 1 && (opcode == 0x8c || opcode == 0x8e));
     if ((reciprocal && !pp && lhs) || (mask_move && direct) || (mask_float && w)) return {};
-    if ((sib || extended_index) && !crypto && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
-        !packed_or && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
+    if ((sib || extended_index) && !crypto && !rounding && !widen_scalar && !to_half && !from_half &&
+        !square_root && !reciprocal && !mask_move &&
+        !packed_or && !sign_bytes && !paired && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
         !comiss && !select_fp && !scalar_binary && !scalar_double && !fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_integer && !extract && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
@@ -627,29 +641,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         void* values[]{&mxcsr, lanes};
         return uc_reg_write_batch(uc, outputs, values, 2) == UC_ERR_OK;
     };
-    // Unscoped XMM roots keep the pinned SSE contract. VSQRTSS also has
-    // its own legacy path. VSQRTSD merges the upper qword from VEX.vvvv.
-    if (direct && map == 1 && opcode == 0x51 && pp != 2 && (wide || scoped_vdivss)) {
-        if (pp == 3 ? wide : lhs != 0) return {};
-        if (decoded_size && decoded_size != prefix + 2) return delegate;
-        auto apply = [&]<class Word>() -> VectorStep {
-            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> result{};
-            uint32_t status{};
-            if (!read((wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0) + rm, result) ||
-                !read(UC_X86_REG_MXCSR, status)) return {};
-            if (pp == 3) {
-                std::array<uint64_t, 2> merge{};
-                if (!read(UC_X86_REG_XMM0 + lhs, merge)) return {};
-                result[1] = merge[1];
-            }
-            const auto original = status;
-            const unsigned count = pp == 3 ? 1 : (wide ? 32 : 16) / sizeof(Word);
-            if (!sqrt_lanes(result.data(), count, status)) return {0, {}, "unsupported_sqrt_mxcsr"};
-            if (!commit_scalar(result.data(), status, original)) return {};
-            return {pc + prefix + 2};
-        };
-        return pp ? apply.template operator()<uint64_t>() : apply.template operator()<uint32_t>();
-    }
     // Unicorn treats these register forms as destructive SSE. Snapshot both
     // operands before writing, including when the destination is the RHS.
     if (!vex3 && (pp == 2 || pp == 3) && !wide && direct && opcode == 0x59) {
@@ -697,8 +688,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 4;
     } else if (packed_or) {
         kind = Kind::bit_or;
+    } else if (round_scalar || widen_scalar || square_root || reciprocal) {
+        kind = Kind::load;
+        if (round_scalar) length = opcode == 0x0b ? 8 : 4;
+        else if (pp >= 2) length = pp == 3 ? 8 : 4;
     } else if (crypto || absolute || min_position || average || saturating || align_right || round_packed ||
-               reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
+               mask_move || sign_bytes || paired || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
     } else if (comiss) {
         kind = Kind::load;
@@ -708,7 +703,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (pp >= 2) length = pp == 3 ? 8 : 4;
     } else if (fma) {
         kind = Kind::float_lanes;
-        if (opcode & 1) length = w ? 8 : 4;
+        if (scalar_fma(opcode)) length = w ? 8 : 4;
     } else if (double_convert || double_binary) {
         if (double_convert && lhs) return {};
         if ((opcode == 0xe6 && !truncate_pd) || widen_ps) length /= 2;
@@ -868,7 +863,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto operand = op[prefix + 2];
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = (crypto && map == 3) || align_right || dot || round_packed || to_half ||
+    const bool immediate = (crypto && map == 3) || align_right || dot || rounding || to_half ||
                            ((float_binary || select_fp) && opcode == 0xc2) || extract_small ||
                            insert_integer || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
@@ -1044,11 +1039,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands. VPINSRD
             // retains the original m32 address, like VMOVD.
-            if (comiss || crypto || absolute || min_position || average || saturating || (word_product && opcode == 0xd5) ||
+            if (comiss || crypto || absolute || min_position || average || saturating || paired ||
+                (word_product && (opcode == 0xd5 || opcode == 0xe4)) ||
                 dot || addsub_ps || double_binary || fma || float_convert || double_convert ||
                 extract || align_right || (insert_integer && length != 4) || (duplicate_float && wide) ||
                 mix_pd || merge_memory || half_store || scalar_divide || (blend_variable && opcode == 0x4c) ||
-                unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move ||
+                unpack_q || unpack_small || unpack_high || sad_bytes || rounding || widen_scalar || square_root ||
+                (reciprocal && pp == 2) || scalar_memory_move ||
                 test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
@@ -1078,18 +1075,42 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
         return {next};
     }
-    if (round_packed) {
+    if (square_root) {
+        auto apply = [&]<class Word>() -> VectorStep {
+            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> result{};
+            uint32_t status{};
+            if (!read(UC_X86_REG_MXCSR, status)) return {};
+            if (pp == 3 && !read(UC_X86_REG_XMM0 + lhs, result)) return {};
+            std::memcpy(result.data(), rhs.data(), length);
+            const auto original = status;
+            if (!sqrt_lanes(result.data(), length / sizeof(Word), status)) return {0, {}, "unsupported_sqrt_mxcsr"};
+            if (!commit_scalar(result.data(), status, original)) return {};
+            return {next};
+        };
+        return pp ? apply.template operator()<uint64_t>() : apply.template operator()<uint32_t>();
+    }
+    if (widen_scalar) {
         uint32_t status{}, flags{};
+        if (!read(UC_X86_REG_MXCSR, status) || !read(UC_X86_REG_XMM0 + lhs, value)) return {};
+        const auto bits = detail::widen_binary32(rhs[0], status & 0x40, flags);
+        if (flags & ~(status >> 7)) return {0, {}, "unsupported_cvtss2sd_mxcsr"};
+        std::memcpy(value.data(), &bits, sizeof(bits));
+        if (!commit_scalar(value.data(), status | flags, status)) return {};
+        return {next};
+    }
+    if (rounding) {
+        uint32_t status{}, flags{};
+        if (round_scalar && !read(UC_X86_REG_XMM0 + lhs, value)) return {};
         if (!read(UC_X86_REG_MXCSR, status)) return {};
         const unsigned mode = (selector & 4) ? (status >> 13) & 3 : selector & 3;
         auto apply = [&]<class Word>() {
-            std::array<Word, 32 / sizeof(Word)> lanes{};
+            auto lanes = std::bit_cast<std::array<Word, 32 / sizeof(Word)>>(value);
             std::memcpy(lanes.data(), rhs.data(), length);
             for (unsigned i = 0; i < length / sizeof(Word); ++i)
                 lanes[i] = detail::round_integral(lanes[i], mode, status & 0x40, selector & 8, flags);
             return std::bit_cast<Vector>(lanes);
         };
-        value = opcode == 0x08 ? apply.template operator()<uint32_t>() : apply.template operator()<uint64_t>();
+        value = opcode & 1 ? apply.template operator()<uint64_t>() : apply.template operator()<uint32_t>();
         if (flags & ~(status >> 7)) return {0, {}, "unsupported_round_mxcsr"};
         if (!commit_scalar(value.data(), status | flags, status)) return {};
         return {next};
@@ -1449,13 +1470,48 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         case 0x3a: value = select.template operator()<uint16_t>(); break;
         default: return {};
         }
+    } else if (paired) {
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        if (opcode == 0x04) {
+            // VPMADDUBSW saturates the pair sum, after multiplying
+            // unsigned bytes from the left by signed bytes from the right.
+            const auto a = std::bit_cast<std::array<uint8_t, 32>>(left);
+            const auto b = std::bit_cast<std::array<int8_t, 32>>(rhs);
+            std::array<int16_t, 16> out{};
+            for (unsigned i = 0; i < length; i += 2) {
+                const int sum = a[i] * b[i] + a[i + 1] * b[i + 1];
+                out[i / 2] = int16_t(std::clamp(sum, -32768, 32767));
+            }
+            value = std::bit_cast<Vector>(out);
+        } else {
+            // VPHADDW and VPHSUBD wrap within each 128-bit half. Each
+            // source supplies half of the output elements in that lane.
+            auto pairs = [&]<class Word>() {
+                constexpr unsigned n = 16 / sizeof(Word);
+                using Lanes = std::array<Word, 2 * n>;
+                const auto a = std::bit_cast<Lanes>(left), b = std::bit_cast<Lanes>(rhs);
+                Lanes out{};
+                for (unsigned lane = 0; lane < length / sizeof(Word); lane += n) {
+                    for (unsigned i = 0; i < n; ++i) {
+                        const auto& src = i < n / 2 ? a : b;
+                        const auto j = lane + 2 * (i % (n / 2));
+                        if constexpr (sizeof(Word) == 2) out[lane + i] = Word(src[j] + src[j + 1]);
+                        else out[lane + i] = src[j] - src[j + 1];
+                    }
+                }
+                return std::bit_cast<Vector>(out);
+            };
+            value = opcode == 0x01 ? pairs.template operator()<uint16_t>() : pairs.template operator()<uint32_t>();
+        }
     } else if (kind == Kind::word_product) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         using Words = std::array<int16_t, 16>;
         const auto a = std::bit_cast<Words>(left), b = std::bit_cast<Words>(rhs);
         for (unsigned i = 0; i < length / 2; ++i) {
-            const auto product = uint32_t(int32_t(a[i]) * b[i]);
+            const auto product = opcode == 0xe4 ? uint32_t(uint16_t(a[i])) * uint16_t(b[i])
+                                                : uint32_t(int32_t(a[i]) * b[i]);
             // PMADDWD wraps when both products are 0x40000000.
             if (opcode == 0xf5) value[i / 2] += product;
             else {

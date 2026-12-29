@@ -48,6 +48,6 @@ def forms():
 
 def excluded():
     # Segment and address overrides, noncanonical X on register sources,
-    # invalid VBLENDPS.W, and legacy PALIGNR.
+    # invalid VBLENDPS.W, and address-size override on legacy PALIGNR.
     yield from ('64c4e3750c0700', '67c4e2753607', 'c4a3fd01c21b',
-                'c4a3750fc201', 'c4e3f50cc201', '660f3a0fc201')
+                'c4a3750fc201', 'c4e3f50cc201', '67660f3a0f0701')

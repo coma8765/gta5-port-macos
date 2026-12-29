@@ -44,6 +44,17 @@ void check_fma() {
         const Float a = 1 + eps, b = 1 - eps;
         // In lane i the product and residual both scale exactly by 8^i.
         const auto x = scaled(a, 2), y = scaled(b, 4);
+        // Alternate exact cancellation in both directions. Opcode bit 0
+        // changes the first lane from subtract to add, not the vector width.
+        for (unsigned parity : {0u, 1u}) {
+            auto z = scaled(Float{1}, 8);
+            for (unsigned i = 0; i < z.size(); ++i)
+                if ((i & 1) != parity) z[i] = -z[i];
+            const auto expected = scaled(-eps * eps, 8);
+            trial(0x96 + parity, x, z, y, expected);
+            trial(0xa6 + parity, y, x, z, expected);
+            trial(0xb6 + parity, z, x, y, expected);
+        }
         for (unsigned signs : {0u, 2u, 4u, 6u}) {
             // (1+eps)*(1-eps) rounds to 1 separately. The fused result
             // after exact cancellation is +/-eps^2 in either precision.

@@ -25,6 +25,18 @@ def forms():
         yield from ('c5f1' + op + src for src in ('c2', 'c0'))
     yield from '''c5f1f507 c5f1f5c9 c5f17407 c5f17607 c4e2712bc2 c4e2712bc0
         c4e2713fc2 c4e2713f07 c4e2753fc2 c4e27529c2 c4e27139c2'''.split()
+    # Byte signs, saturating byte pair products, horizontal sums and
+    # differences. Alias each input and keep YMM halves independent.
+    for ctrl in ('71', '75'):
+        for op in ('08', '04', '01', '06'):
+            yield from ('c4e2' + ctrl + op + rm for rm in ('c2', 'c0', 'ca', '07'))
+            yield 'c4a2' + ctrl + op + '444701'
+        # Unsigned high products and lane-local packing from unaligned RAM.
+        yield from ('c4e1' + ctrl + 'e4' + rm for rm in ('c2', 'c0', 'ca'))
+        for op in ('e4', '67', '6b', '63'):
+            yield 'c4e1' + ctrl + op + '07'
+            yield 'c4a1' + ctrl + op + '444701'
+    yield from ('c4422908d3', 'c4422d04d3', 'c44129e4d3')
 
     # Independent lane selectors, zeroing and ignored nibbles. Blend
     # masks overlap each source and the destination in turn.
@@ -55,12 +67,13 @@ def comparison_forms():
                 for rhs in ('c2', 'c0', '07'):
                     yield 'c4' + table + ctrl + op + rhs
         # Extended SIB with R8 as the scaled index.
-        for table, opcodes in (('a1', '66 75 ea ee'), ('a2', '3c 3d 3e')):
+        for table, opcodes in (('a1', '66 75 da de ea ee'), ('a2', '3c 3d 3e')):
             for op in opcodes.split():
                 yield 'c4' + table + ctrl + op + '444701'
         for op in ('0e', '0f', '17'):
             for rhs in ('ca', 'c9', '0f'):
                 yield 'c4e2' + reserved + op + rhs
+        yield 'c4a2' + reserved + '174c4701'
     yield from ('c5fdd7c2', 'c4417dd7d3')
 
 
@@ -68,7 +81,7 @@ def excluded():
     # String memory inputs, VPCMPESTRM and a noncanonical register X bit.
     yield from ('c4e379620700', 'c4e379610700', 'c4e379630700', 'c4e37960ca00', 'c4a37963ca00')
     # Address/segment overrides, W=1 on a dword shift, W=1 on mask/test,
-    # noncanonical register X bit, a permute with a variable control, SSE.
+    # noncanonical register X bit, a permute with a variable control.
     yield from '''67c5f5f207 64c5f5d207 c4e1f572f101 c4e1f950c2 c4e2f917ca
-        c4a27547c2 c4e2710dc2 660f72f101 c4a2790eca c4a2790fca 67c4e27d170f
-        64c4e2753707 67c5f1ee07'''.split()
+        c4a27547c2 c4e2710dc2 c4a2790eca c4a2790fca 67c4e27d170f
+        64c4e2753707 67c5f1ee07 67c5f16707 64c5f16b07 67c4e2710807 c4a27104c2'''.split()

@@ -37,6 +37,19 @@ void carry_chain() {
     if (last.reason != Reason::service || last.state.rax != UINT32_MAX ||
         (last.state.rcx & 0x8d5) != 0x844 || last.state.rsp != data+128)
         throw std::runtime_error("ADCX carry chain or preserved flags");
+
+    // CF and OF start set. ADCX wraps, ADOX consumes OF and leaves CF set.
+    constexpr uint8_t adx[]{
+        0xb1,0x80, 0x80,0xc1,0x80,
+        0x66,0x48,0x0f,0x38,0xf6,0xc1, // ADCX RAX,RCX
+        0xf3,0x48,0x0f,0x38,0xf6,0xd0, // ADOX RDX,RAX
+        0x9c,0x59,0xcc
+    };
+    cpu->write(code, adx);
+    const auto chains = cpu->create({.rip=code, .rsp=data+128, .rax=UINT64_MAX, .rdx=41});
+    const auto done = cpu->run(chains, 7, std::chrono::steady_clock::now() + 1s);
+    if (done.reason != Reason::service || done.state.rax || done.state.rdx != 42 ||
+        (done.state.rcx & 0x8d5) != 0x45) throw std::runtime_error("independent carry chains");
 }
 
 // Intel SDM vol. 2 BEXTR. The low two control bytes are start and

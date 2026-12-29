@@ -85,6 +85,8 @@ const Op& fp_op(std::initializer_list<uint8_t> bytes) {
 }
 
 #include "native_arithmetic_checks.hpp"
+#include "native_cache.hpp"
+#include "native_packed_checks.hpp"
 #include "native_conversion_checks.hpp"
 #include "native_fma_checks.hpp"
 #include "native_predicate.hpp"
@@ -109,6 +111,30 @@ void check_crypto(uc_engine* u) {
     check(uc_reg_read(u,UC_X86_REG_RCX,&ecx));
     if ((ecx & (aes | pclmul)) != guest.leaf1_ecx)
         throw std::runtime_error("checked CPU instruction features changed");
+
+    uint64_t ebx{};
+    leaf = 7;
+    ecx = 0;
+    check(uc_reg_write(u,UC_X86_REG_RAX,&leaf));
+    check(uc_reg_write(u,UC_X86_REG_RCX,&ecx));
+    check(uc_emu_start(u,pc,0,0,1));
+    check(uc_reg_read(u,UC_X86_REG_RBX,&ebx));
+    if (ebx & (1u << 29)) throw std::runtime_error("guest advertises SHA");
+    for (uint8_t opcode : {0xcb, 0xcc, 0xcd}) {
+        pc += 8;
+        const uint8_t raw[]{0x0f,0x38,opcode,0xca};
+        const std::array<uint64_t,4> before{1,2,3,4};
+        std::array<uint64_t,4> after{};
+        uint64_t rip{};
+        check(uc_mem_write(u,pc,raw,sizeof(raw)));
+        check(uc_reg_write(u,UC_X86_REG_YMM1,before.data()));
+        if (uc_emu_start(u,pc,0,0,1) != UC_ERR_INSN_INVALID)
+            throw std::runtime_error("SHA instruction must trap");
+        check(uc_reg_read(u,UC_X86_REG_RIP,&rip));
+        check(uc_reg_read(u,UC_X86_REG_YMM1,after.data()));
+        if (rip != pc || before != after) throw std::runtime_error("SHA trap modified state");
+    }
+    pc += 8;
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
     const uint64_t a[]{0x9182736455463728,0x0102030405060708};
@@ -229,7 +255,6 @@ void seed_integer(const Op& op, Model& m, uc_engine* u, unsigned k) {
     }
     if (j < std::size(values)) {
         m.r[0] = m.r[1] = m.r[10] = values[j];
-        if (name.starts_with("adcx ")) m.r[1] = ~m.r[0];
         m.r[2] = 0xdeadbeefabcd0000ULL | controls[j % std::size(controls)];
         const uint64_t value = name.starts_with("bextr ") || name.starts_with("bzhi ") ?
             UINT64_MAX : values[j];
@@ -241,6 +266,16 @@ void seed_integer(const Op& op, Model& m, uc_engine* u, unsigned k) {
         std::memcpy(m.bytes.data()+offset,&divisor,2);
         m.r[2] = (m.r[2] & ~0xffffULL) | (k == 1 ? 7 : 6);
         if (k == 2) m.r[0] |= 0xffff;
+    }
+    if (name.starts_with("adcx ") || name.starts_with("adox ")) {
+        m.flags = (m.flags & ~0x800u) | ((k & 2) << 10);
+        if (k & 4) m.r[1] = ~m.r[0];
+    }
+    if ((name == "idiv cl" || name == "idiv cx") && k < 3) {
+        // Zero, signed quotient overflow, then the largest legal quotient.
+        m.r[1] = k ? UINT64_MAX : 0;
+        m.r[0] = uint64_t(name == "idiv cl" ? -128 : -32768) + (k == 2);
+        m.r[2] = UINT64_MAX;
     }
     m.r[6] = 2;
     m.fs = data + 64 + (k == 62 ? 4096 : 0);
@@ -270,7 +305,7 @@ void check_integer_retry(const Op& op, const Model& m, uc_engine* u, unsigned k,
         return;
     }
     uc_err expected;
-    if (name.starts_with("div ") && k < 2) expected = UC_ERR_EXCEPTION;
+    if ((name.starts_with("div ") || name == "idiv cl" || name == "idiv cx") && k < 2) expected = UC_ERR_EXCEPTION;
     else if (k == 62 && (name == "pop rsp" || name.starts_with("div ") || name.find("fs:") != name.npos))
         expected = name.starts_with("mov dword ptr") ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED;
     else return;
@@ -399,6 +434,7 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
 int main() try {
     check_permutations();
     check_fma();
+    check_byte_pairs();
     check_sqrt();
     check_conversions();
     check_dot();
@@ -480,14 +516,15 @@ int main() try {
                                  std::strncmp(op.name,"bt ",3) == 0;
             const bool truncate64 = std::strncmp(op.name,"vcvttss2si ",11) == 0 &&
                                     op.bytes[0] == 0xc4 && (op.bytes[2] & 0x80);
-            const bool crypto = std::strncmp(op.name,"vaes",4) == 0 || std::strncmp(op.name,"vpclmul",7) == 0;
+            const std::string_view name = op.name;
+            const bool crypto = name.starts_with("vaes") || name.starts_with("vpclmul") ||
+                                name.starts_with("aes") || name.starts_with("pclmul");
             const bool vaes = op.bytes[4] >= 0xc0 && std::strncmp(op.name,"vaesdec",7) == 0;
             const bool imc = op.bytes[4] >= 0xc0 && std::strncmp(op.name,"vaesimc ",8) == 0;
             const bool shift = std::strncmp(op.name,"vps",3) == 0;
             const unsigned dst = ((op.bytes[4] >> 3) & 7) | ((~op.bytes[1] & 128) >> 4);
             const bool update = op.bytes[0] == 0x48 && op.bytes[1] == 0xff &&
                                 (op.bytes[2] == 7 || op.bytes[2] == 15);
-            const std::string_view name = op.name;
             const bool atomic = name.starts_with("lock ") || name.starts_with("xchg ");
             const bool byte_update = name.starts_with("lock inc byte") || name.starts_with("lock dec byte");
             const bool locked_or = name.starts_with("lock or ");
@@ -498,6 +535,11 @@ int main() try {
                 if (op.integer) seed_integer(op,m,u,k);
                 if (op.legacy) seed_sse(op,m,u,k);
                 if (atomic && k != 62) {
+                    if (name.starts_with("lock bt") && name.ends_with(", edx")) {
+                        constexpr int indices[]{-1, -32, -33, 0, 31, 32, 63, 64};
+                        m.r[2] = 0xdeadbeef00000000ULL | uint32_t(indices[k % std::size(indices)]);
+                        check(uc_reg_write(u,UC_X86_REG_RDX,&m.r[2]));
+                    }
                     // Align both RDI and RDI+R8*8 for the widest update.
                     m.r[7] = data + 32;
                     if (locked_width) seed_locked(m,u,k,locked_width,name.find("r8") != name.npos);
@@ -574,8 +616,10 @@ int main() try {
                     check(uc_mem_write(u,data+36,&m.lo[2][0],8));
                 }
                 seed_comparisons(m,u,op,k);
+                seed_cache(op,m,u,k);
                 const State before = m;
                 op.run(m);
+                check_cache(op,m,before,mem,pc,k);
                 if (op.integer) check_integer_retry(op,m,u,k,pc);
                 if (k < 32 && std::string_view(op.name) == "vpmovmskb eax, ymm2" &&
                     (!m.ok || m.r[0] != (1ULL << k))) throw std::runtime_error("byte sign order");

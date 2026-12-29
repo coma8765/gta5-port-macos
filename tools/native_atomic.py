@@ -3,8 +3,10 @@ from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 from fex_regions_aot import literal, require
 
 
-OPS = frozenset(('xchg', 'lock xchg', 'lock cmpxchg', 'lock cmpxchg16b', 'lock xadd',
-                 'lock inc', 'lock dec', 'lock add', 'lock sub', 'lock and', 'lock or'))
+BIT_STRINGS = frozenset(('lock btr', 'lock bts'))
+LOGIC = {'and': '&', 'or': '|', 'xor': '^'}
+OPS = BIT_STRINGS | frozenset(('xchg', 'lock xchg', 'lock cmpxchg', 'lock cmpxchg16b', 'lock xadd',
+                              'lock inc', 'lock dec', 'lock add', 'lock sub', 'lock and', 'lock or', 'lock xor'))
 
 
 def lower(i, address, reg):
@@ -29,13 +31,37 @@ def lower(i, address, reg):
     require(dst.type == X86_OP_MEM)
     lock = b'' if i.mnemonic == 'xchg' else b'\xf0'
     word = b'\x66' if width == 2 else b''
-    opcode = 2 if op in ('cmpxchg', 'cmpxchg16b', 'xadd') else 1
+    bit_string = i.mnemonic in BIT_STRINGS
+    opcode = 2 if bit_string or op in ('cmpxchg', 'cmpxchg16b', 'xadd') else 1
     prefix = bytes(i.bytes[:i.modrm_offset - opcode - bool(i.rex)])
     require(prefix in (lock + word, word + lock))
-    out = [f'const auto addr = {address(dst)};']
+    out = []
     emit = out.append
     grant = f'uint64_t(addr), m.ram<true>(addr, {width})'
+    addr = address(dst)
+    if bit_string:
+        require(bits == 32)
+        src = args[1]
+        if src.type == X86_OP_REG:
+            # Signed bit strings can select a word before the nominal base.
+            # Shift first so even INT32_MIN and negative remainders are exact.
+            require(src.size == width)
+            emit(f'const int32_t index = int32_t({reg(src.reg)});')
+            addr += ' + uint64_t((index >> 5) * 4)'
+            bit = 'uint32_t(index) & 31'
+        else:
+            # Unlike a register offset, imm8 selects only within this word.
+            require(src.type == X86_OP_IMM and i.imm_size == 1)
+            bit = src.imm & 31
+        fetch, operand = ('bit_or', 'bit') if op == 'bts' else ('bit_and', '~bit')
+        emit(f'const auto addr = {addr};')
+        emit(f'const uint32_t bit = 1u << ({bit});')
+        emit(f'uint32_t observed = {operand};')
+        emit(f'if (!integer::locked_fetch<integer::Fetch::{fetch}>({grant}, observed)) return;')
+        emit('m.flags = (m.flags & ~1u) | ((observed & bit) != 0);')
+        return out, [end], None
 
+    emit(f'const auto addr = {addr};')
     if op == 'cmpxchg16b':
         require(width == 16)
         emit('const auto expected = (__uint128_t(m.r[2]) << 64) | m.r[0];')
@@ -61,11 +87,8 @@ def lower(i, address, reg):
     else:
         src = args[1]
         require(src.size == width)
-        arithmetic = op in ('add', 'sub', 'and', 'or')
-        if arithmetic:
-            require(bits in (32, 64))
         if src.type == X86_OP_IMM:
-            require(arithmetic and i.imm_size in (1, 4))
+            require((op in ('add', 'sub') or op in LOGIC) and i.imm_size in (1, min(width, 4)))
             rhs = f'uint{bits}_t(sext({literal(src.imm)}, {8*i.imm_size}))'
         else:
             require(src.type == X86_OP_REG)
@@ -88,13 +111,12 @@ def lower(i, address, reg):
     else:
         # Derive all flags from the exact value returned by the atomic RMW.
         # XADD writes its input register only after capturing the address and sum.
-        fetch = {'inc': 'add', 'xadd': 'add', 'dec': 'sub', 'and': 'bit_and', 'or': 'bit_or'}.get(op, op)
+        fetch = f'bit_{op}' if op in LOGIC else {'inc': 'add', 'xadd': 'add', 'dec': 'sub'}.get(op, op)
         emit(f'const uint{bits}_t rhs = {rhs};')
         emit('auto observed = rhs;')
         emit(f'if (!integer::locked_fetch<integer::Fetch::{fetch}>({grant}, observed)) return;')
-        if op in ('and', 'or'):
-            symbol = '&' if op == 'and' else '|'
-            emit(f'm.logic(observed {symbol} rhs, {bits});')
+        if op in LOGIC:
+            emit(f'm.logic(observed {LOGIC[op]} rhs, {bits});')
         else:
             emit(f'm.add(observed, rhs, {bits}, {int(fetch == "sub")}, {int(unary)});')
         if op == 'xadd':
