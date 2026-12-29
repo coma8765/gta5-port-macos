@@ -95,9 +95,13 @@ void readback_evidence() {
     memory.guest = {12,23,34,0, 12,23,34,1, 0,0,0,0};
     live::ScopedReadback cache;
     unsigned records{}, saves{};
-    auto capture = [&](uint64_t sequence) {
+    auto capture = [&](uint64_t sequence, bool changes_only = true, bool fail = false) {
         std::string result;
-        cache.capture(display, 4, sequence, "session", true, memory, [&](auto ppm, const auto& metadata) {
+        cache.capture(display, 4, sequence, "session", changes_only, memory, [&](auto ppm, const auto& metadata) {
+            if (fail) {
+                check(!ppm.empty() && !metadata.empty());
+                throw std::runtime_error("save_failed");
+            }
             saves += !ppm.empty();
             records += !metadata.empty();
             result = metadata;
@@ -123,8 +127,30 @@ void readback_evidence() {
           !has(changed, "5f15cffb"));
     for (unsigned i = 7; i <= cache.record_limit + 4; ++i) capture(i);
     check(records == cache.record_limit && saves == 2 && memory.reads == 3);
-    ++memory.guest[1];
-    check(capture(cache.record_limit + 5).empty() && saves == 3);
+    uint64_t sequence = cache.record_limit + 4;
+    for (unsigned i = 0; i < 32; ++i) check(capture(++sequence).empty());
+    check(memory.reads == 3 && saves == 2);
+
+    // Return to the first RGB value after a long run of duplicates.
+    --memory.guest[0];
+    sequence = 1309;
+    try { capture(sequence, true, true); throw std::logic_error("save fault ignored"); }
+    catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "save_failed"); }
+    check(capture(sequence) == R"({"retired_sequence":1309,"slot":4,"handle":7,"width":2,"height":1,)"
+                               R"("mode":1,"pitch":3,"format":570425344,"frame":"flip-1309.ppm","duplicate":false,)"
+                               + identity + "}\n");
+    check(capture(++sequence).empty() && memory.reads == 5 && saves == 3);
+    ++memory.guest[3]; // Alpha alone must not spend a changed-image record.
+    check(capture(++sequence).empty() && saves == 3);
+    check(capture(++sequence, false).empty() && saves == 4);
+
+    for (unsigned i = 1; i < cache.late_change_limit; ++i) {
+        ++memory.guest[0];
+        check(!capture(++sequence).empty());
+    }
+    ++memory.guest[0];
+    check(capture(++sequence).empty());
+    check(records == cache.record_limit + cache.late_change_limit && saves == 4 + cache.late_change_limit);
 }
 
 void readback_layout() {
