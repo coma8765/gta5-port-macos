@@ -9,10 +9,12 @@ def check(ok, why):
         raise RuntimeError(why)
 
 
-def run(trace, mode=''):
+def run(trace, mode='', grants=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_PREFIX_POLLS='1',
                PS5_FEX_AOT_CACHE='', PS5_EXPERIMENT_ARM_COLD='1')
+    if grants:
+        env['PS5_ARM_COLD_GRANTS'] = '1'
     if mode:
         env['PS5_ARM_COLD_CYCLES'] = mode
     cmd = [sys.argv[1]] + (['--trace'] if trace else [])
@@ -46,7 +48,8 @@ def run(trace, mode=''):
         check(memory[0]['proofs'] == 1 and memory[0]['reuse'] == 256 and
               memory[1]['proofs'] == 258 and memory[1]['reuse'] == 256, 'grant survived handoff')
     admission, shapes, weight = map(rows, ('ARM_COLD_ADMISSION', 'ARM_COLD_SHAPES', 'ARM_COLD_WEIGHT'))
-    check(len(admission) == len(shapes) == len(weight) == len(rows('ARM_COLD_GRANTS')) == 14*trace,
+    check(len(admission) == len(shapes) == len(weight) == 14*trace and
+          len(rows('ARM_COLD_GRANTS')) == 14*(trace and grants),
           'diagnostic routing')
     check(('ARM_CHECKED_FORM ' in job.stderr) == trace, 'lost checked form ledger')
     expected = ['two_memory', 'checked', 'two_vector', 'many', 'condition', 'no_flags', None, 'eligible']
@@ -130,5 +133,6 @@ def run(trace, mode=''):
 
 if __name__ == '__main__':
     reference = run(False)
+    check(reference == run(True, 'full', grants=True), 'combined diagnostics changed execution')
     for trace, mode in ((True, ''), (False, 'full'), (True, 'full'), (True, 'sampled')):
         check(reference == run(trace, mode), 'tracing changed execution')

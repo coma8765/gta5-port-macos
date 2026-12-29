@@ -155,7 +155,12 @@ bypasses when detailed timing is enabled. Finite limits still apply.
 
 ### Counting cold RAM checks
 
-Use the existing cold trace with `PS5_ARM_MEMORY_STATS=OFF`. Each
+Set `PS5_ARM_COLD_GRANTS=1` in a separate C8 diagnostic run with
+`PS5_ARM_MEMORY_STATS=OFF`. The cold owner reads this setting once at
+construction. It counts grants only with an active C8 observer and the
+exact value `1`. Leave it unset during normal timing. The observer then
+keeps its compiler and admission counters without recording each RAM
+resolution. This setting never changes which accesses are granted. Each
 `ARM_COLD_GRANTS` row contains cumulative counters. Subtract the previous
 return for one frame, or subtract frame 1821 from 1940 for the 119-frame
 gameplay window. A missing row means the measurement is unavailable.
@@ -213,15 +218,17 @@ execution, including revocation, alignment, slot fencing, admitted and
 declined helper callbacks and the resumed stack load. With detailed
 clocks enabled it independently reconciles the two counter sets.
 
-Run `cold_grants_test --bench` and `cold_grants_test --trace --bench`.
-Both cases perform 4,096 loads on one page in a single owner run or
-4,096 separate runs. Across the warm-up and 31 timed batches both had
+Compare `cold_grants_test --bench`, `cold_grants_test --trace --bench`
+and `PS5_ARM_COLD_GRANTS=1 cold_grants_test --trace --bench`.
+The writable source cases perform 4,096 loads on one page in one owner
+run or 4,096 separate runs. Across the warm-up and 31 timed batches both had
 exactly one window refill. The single-run case had 32 proofs and
 131,040 local reuses. The split case had 131,072 proofs and no reuse.
 
 These shared-host Release measurements give median thread CPU µs per
 batch. The same fixture ran in six pairs with reversed launch order.
 The comparison owner at `266dfcf3` already supported the cold trace.
+The traced runs below include grant accounting on the updated build.
 Per-proof timers were disabled.
 
 | Owner and trace | One run | Split runs |
@@ -234,6 +241,13 @@ Per-proof timers were disabled.
 A separate process with both diagnostics enabled measured 919.6 µs
 for split runs. This illustrates why proof clocks belong in a separate
 diagnostic. The count-only trace also has overhead.
+
+With grant accounting isolated, six paired launches alternating order
+compared the same signed Release binary with the C8 observer always
+enabled. For writable-source loads, the median of the six batch medians
+was 101.4 µs by default and 102.3 µs with grants. The split case measured
+167.2 and 175.2 µs respectively. This shared-host fixture cannot attribute
+variation in application replay times.
 
 ### Read-only local grants
 
@@ -392,8 +406,9 @@ is unchanged. Gameplay attribution requires a new instrumented replay.
 
 ### Choose a cycle diagnostic (#1169)
 
-Leave `PS5_ARM_COLD_CYCLES` unset for ordinary C8 timing. This keeps the
-compiler, checked-form, admission and grant ledgers. Only the exact values
+Leave `PS5_ARM_COLD_CYCLES` and `PS5_ARM_COLD_GRANTS` unset for ordinary
+C8 timing. This keeps the compiler, checked-form and admission ledgers.
+For `PS5_ARM_COLD_CYCLES`, only the exact values
 `sampled` and `full` select extra work, read once when constructing the
 owner. Both require the existing C8 observer. Compare diagnostic runs
 separately from performance runs.

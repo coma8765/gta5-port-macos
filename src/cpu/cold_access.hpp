@@ -12,7 +12,7 @@ struct AccessStats {
     uint64_t proofs{}, reuse{}, slow{}, unaligned{}, mapping_ns{}, calls{}, declined{}, pending{};
 };
 
-// Only the existing cold trace collects this ledger. A proof probes the
+// Only an explicit cold trace diagnostic counts grants. A proof probes the
 // epoch-checked window. Only a refill enters the backing/rights lookup.
 struct GrantTrace {
     enum Source { scalar, vector, stack, service, count };

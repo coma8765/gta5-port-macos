@@ -1,10 +1,14 @@
 """Reconcile resolution paths with independent guest effects and denial totals."""
+import os
 import subprocess
 import sys
 
-def run(trace):
+def run(trace, mode=None):
     cmd = [sys.argv[1]] + (['--trace'] if trace else [])
-    result = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
+    if mode is not None:
+        env['PS5_ARM_COLD_GRANTS'] = mode
+    result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=10)
     if result.returncode:
         sys.stderr.write(result.stderr)
         result.check_returncode()
@@ -17,7 +21,8 @@ def run(trace):
     grants = rows('ARM_COLD_GRANTS')
     services = rows('ARM_COLD_SERVICES')
     clocks = rows('ARM_COLD_MEMORY')
-    if len(cpu) != 13 or len(services) != 13 or len(grants) != 13*trace:
+    if (len(cpu) != 13 or len(services) != 13 or len(rows('ARM_COLD_ADMISSION')) != 13*trace
+            or len(grants) != 13*(trace and mode == '1')):
         raise RuntimeError('missing owner or wrong trace mode')
     for i, g in enumerate(grants):
         if g['frame'] != i+1:
@@ -34,12 +39,13 @@ def run(trace):
                 ('reuse', total('reuse')), ('proofs', total('proofs')),
                 ('slow', total('denied')), ('unaligned', g['unaligned']))):
             raise RuntimeError('detailed diagnostic mismatch')
-    return [(row['charges'], row['entries'], row['memory']) for row in cpu], grants
+    return ([(row['charges'], row['entries'], row['memory']) for row in cpu], services), grants
 
-quiet, _ = run(False)
-active, g = run(True)
-if quiet != active:
-    raise RuntimeError('observer changed execution')
+active, g = run(True, '1')
+for trace, mode in ((False, None), (False, '1'), (True, None), (True, '0'), (True, '01')):
+    other, _ = run(trace, mode)
+    if other != active:
+        raise RuntimeError('grant selection changed execution')
 
 def expect(frame, **delta):
     for key, value in delta.items():

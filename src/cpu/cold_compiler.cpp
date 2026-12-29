@@ -956,12 +956,14 @@ struct Compiler::Impl {
     std::unordered_map<uint64_t,Hint> hints;
     uint64_t probes{}, entries{}, charges{}, misses{}, compiled{}, bytes{}, setup_ns{},
              compile_ns{}, publish_ns{}, unsupported{}, denied{}, invalidations{}, full{};
-    GrantTrace grants;
+    std::unique_ptr<GrantTrace> grants;
 
     explicit Impl(bool enable, bool promote) : linking(enable), optimize(enable && promote) {
         if (profile) {
-            // Ordinary C8 diagnostics keep their compiler, admission and
-            // memory ledgers without paying for per-leaf path histories.
+            // Ordinary C8 skips grant counters and per-leaf path histories.
+            const auto* ledger=std::getenv("PS5_ARM_COLD_GRANTS");
+            if (ledger && !std::strcmp(ledger,"1"))
+                grants=std::make_unique<GrantTrace>();
             const auto* mode=std::getenv("PS5_ARM_COLD_CYCLES");
             if (mode && !std::strcmp(mode,"full"))
                 cycles=std::make_unique<CycleProfile>(threshold,max_insns);
@@ -1231,7 +1233,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     if (s.optimizer && !std::atomic_ref(cancel).load(std::memory_order_relaxed)) s.install(mem);
     Block* previous=nullptr;
     const bool diagnose=trace_enabled();
-    Access access(mem, s.windows, s.access, diagnose ? &s.grants : nullptr);
+    auto* grants=diagnose?s.grants.get():nullptr;
+    Access access(mem, s.windows, s.access, grants);
     auto* cycles=diagnose?s.cycles.get():nullptr;
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
@@ -1272,7 +1275,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             // The checked path reports the alignment fault before any
             // page probe. No lazy source import is needed for a fault.
             if (data_operand && !m.unaligned && (addr & (m.width-1))) {
-                if (diagnose) ++s.grants.vector_guard;
+                if (grants) ++grants->vector_guard;
                 ++s.denied;
                 return checked(CheckedProfile::alignment);
             }
@@ -1288,7 +1291,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             const auto addr=bank.gpr[4]-(push?8:0);
             if (addr<limit && !(addr&7))
                 operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push, GrantTrace::stack));
-            else if (diagnose) ++s.grants.stack_guard;
+            else if (grants) ++grants->stack_guard;
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
         uint64_t aligned_input;
@@ -1430,7 +1433,7 @@ void Compiler::report(uint64_t sequence) const {
                  sequence,h.hinted,h.queued,h.coalesced,h.deferred,h.stale,h.declined,h.published,h.invocations,
                  h.queue_ns,h.cpu_ns,h.publish_ns,h.peak_publish_ns,h.peak_schedule_ns,h.bytes);
     const auto& a = s.access;
-    if (trace_enabled()) s.grants.report(sequence);
+    if (s.grants && trace_enabled()) s.grants->report(sequence);
     std::fprintf(stderr,"ARM_COLD_SERVICES frame=%llu calls=%llu declined=%llu pending=%llu\n",
                  sequence, a.calls, a.declined, a.pending);
 #ifdef PS5_ARM_MEMORY_STATS
