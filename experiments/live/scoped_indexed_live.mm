@@ -23,6 +23,44 @@ IndexedMetalProvider live_indexed_provider(const IndexedCompilerJob& job, const 
     }
 }
 
+std::unique_ptr<gpu::metal::OrderedRuns> IndexedLiveQueue::display(
+        const IndexedLiveInventory& inventory, const MixedIndexedBindings& bindings,
+        ScopedWriteSet& journal, gpu::TiledSurface surface, gpu::metal::InitialColor8 initial,
+        Projection project) const {
+    @autoreleasepool {
+        require_active();
+        const auto& plan = bindings.plan;
+        const auto first = plan.pre_wait_count;
+        if (!tools || !plan.handle || first>=plan.draws.size() || bindings.suffix.empty() ||
+            bindings.suffix.front().first_ordinal!=first || bindings.display.empty() ||
+            plan.draws[first]<=plan.render_wait || !project)
+            throw std::runtime_error("invalid_indexed_display");
+        const auto& draw = bindings.display.front();
+        const gpu::IndexedAttachment target{gpu::IndexedAttachmentFormat::bgra8_tiled,
+            {surface.address,surface.size},{draw.mask_address,draw.mask_bytes},
+            surface.width,surface.height,surface.row_bytes()};
+        const auto& inherited = raster.inherited(inventory.diagnostic());
+        std::vector<IndexedPassRaster> states;
+        for (const auto& batch : bindings.suffix)
+            for (const auto& pass : batch.passes)
+                states.push_back(indexed_pass_raster(pass,target,inherited));
+        struct DisplayRun {
+            const MixedIndexedBindings& bindings;
+            const IndexedLiveInventory& inventory;
+            std::span<const size_t> offsets;
+            ScopedWriteSet& journal;
+            std::stop_token stop;
+            Projection project;
+        } run{bindings,inventory,std::span(plan.draws).subspan(first),journal,stop,std::move(project)};
+        const auto device = MTLCreateSystemDefaultDevice();
+        if (!device.hasUnifiedMemory) throw std::runtime_error("invalid_indexed_device_or_stage");
+        auto queue = [device newCommandQueue];
+        auto layers = retained_detail::prepare_layers(queue,run,target,bindings.suffix,states,
+            retained_detail::compiler(run,*tools,first));
+        return gpu::prepare_compiled_display(queue,layers,initial);
+    }
+}
+
 MixedIndexedRenderer live_mixed_renderer(const std::optional<IndexedCompilerTools>& config) {
     if (!config) return {};
     return [tools=*config](const MixedIndexedRun& run) -> size_t {

@@ -52,6 +52,7 @@ inline IndexedPassBindings decode_indexed_context(const gpu::SubmissionCapture& 
     // requested ordinal or a search for opcodes in arbitrary payloads.
     gpu::DrawState state{.instances=0};
     size_t count=0;
+    uint32_t handle=0, slot=0;
     std::span<const uint32_t> words(capture.commands.words);
     for (size_t at=0;at<words.size();) {
         const auto op=words[at];
@@ -59,7 +60,15 @@ inline IndexedPassBindings decode_indexed_context(const gpu::SubmissionCapture& 
         require(op>>30==3 && n<=words.size()-at);
         const auto p=words.subspan(at,n);
         if (op==0xc0021018) {
-            require(count>ordinal && pass.index.count);
+            require(!handle && p[1] && p[2]<gpu::video_slot_count && !p[3]);
+            if (count>ordinal) {
+                require(pass.index.count);
+                return pass;
+            }
+            handle=p[1];
+            slot=p[2];
+        } else if (op==0xc004105c) {
+            require(handle && p[1]==handle && p[2]==slot && p[3]==1 && pass.index.count);
             return pass;
         }
         if (op==0xc0033500 || op==0xc0042700) {

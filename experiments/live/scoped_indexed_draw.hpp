@@ -130,7 +130,7 @@ struct IndexedBindingBatch {
 
 struct MixedIndexedBindings {
     ScopedIndexedPlan plan;
-    std::vector<IndexedBindingBatch> prefix;
+    std::vector<IndexedBindingBatch> prefix, suffix;
     // ShaderAllocation borrows Resource objects. The inventory exposes
     // overflow as spans, so retain the exact registered shader allocations
     // separately. All remaining display spans borrow the live inventory.
@@ -143,6 +143,7 @@ namespace indexed_detail {
 struct MixedReduction {
     const IndexedLiveInventory& inventory;
     MixedIndexedBindings& result;
+    bool compile_display{};
     size_t ordinal{};
     size_t remaining = 1u << 20; // Aggregate register entries, like Snapshotter::fork_budget.
 
@@ -150,7 +151,7 @@ struct MixedReduction {
         const auto entries = cx.size() + sh.size() + uc.size();
         if (entries > remaining) throw gpu::Error{"indexed_binding_limit",offset};
         remaining -= entries;
-        auto& batches = result.prefix;
+        auto& batches = ordinal < result.plan.pre_wait_count ? result.prefix : result.suffix;
         if (batches.empty() || batches.back().passes.size() == gpu::max_submission_resources)
             batches.push_back({ordinal,{}});
         batches.back().passes.push_back({offset,index,cx,sh,uc});
@@ -322,7 +323,6 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
                     mixed->append(i,packet,cx,sh,uc);
                     break;
                 }
-                ++mixed->ordinal;
             }
             if (passes) {
                 require(!waited && passes->size() < gpu::max_submission_resources);
@@ -375,6 +375,20 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             disjoint(draw.mask_address, draw.mask_bytes);
             require(draw.mask_address >= target + surface.size || draw.mask_address + draw.mask_bytes <= target);
             require(draws.empty() || draws.front().mask_address == draw.mask_address);
+            if (mixed) {
+                // Pre-metadata primitives have no declared fetch layout.
+                // Never downgrade a malformed declaration to a legacy draw.
+                const bool translated = mixed->compile_display &&
+                    gpu::program_detail::read_field(draw.vertex.header,8,8);
+                require(draws.empty() || translated == !mixed->result.suffix.empty());
+                if (translated) {
+                    gpu::resource_range(packet.address,packet.bytes,memory);
+                    mixed->append(i,packet,cx,sh,uc);
+                    draws.push_back(std::move(draw));
+                    break;
+                }
+                ++mixed->ordinal;
+            }
             const W ps_resource = get(sh,0xb);
             require(get(sh,0x8b) == 0x30010 && !(ps_resource & ~0x3eu));
             const W ps_end = 12 + (ps_resource >> 1);
@@ -438,9 +452,10 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
                 draw.fragment_uniform = uniform(24,2);
             } else {
                 // One 8x8 standard-256 block, 1x1 RGBA8 image and clamp sampler.
-                const std::array<W,11> image{0x03800000,0,0x90100fac,0,0x700000,0,0,
-                                             0x92,0xfff000,0x6500000,0};
-                for (W j = 0; j < image.size(); ++j) require(get(sh,13+j) == image[j]);
+                std::array<W,8> image{};
+                for (W j = 0; j < image.size(); ++j) image[j] = get(sh,12+j);
+                require(gpu::indexed_unit_image(image) && get(sh,20)==0x92 && get(sh,21)==0xfff000 &&
+                        get(sh,22)==0x6500000 && !get(sh,23));
                 draw.texture = fetch(A(get(sh,12)) << 8, 256).first(4);
                 draw.fragment_uniform = uniform(24,1);
             }
@@ -475,10 +490,11 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
 // The caller still owns display registration and ordered memory validation.
 namespace indexed_detail {
 inline MixedIndexedBindings inventory_draws(const IndexedLiveInventory& inventory,
-        uint64_t target, uint32_t width, uint32_t height) {
+        uint64_t target, uint32_t width, uint32_t height, bool compile_display=false) {
     MixedIndexedBindings result{plan_scoped_indexed(inventory)};
     const auto& plan = result.plan;
-    indexed_detail::require(plan.handle && (plan.pre_wait_count || inventory.chain()) && plan.pre_wait_count < plan.draws.size() &&
+    indexed_detail::require(plan.handle && (compile_display || plan.pre_wait_count || inventory.chain()) &&
+                            plan.pre_wait_count < plan.draws.size() &&
                             !plan.offscreen_draw && !plan.offscreen_dispatch);
     auto programs = std::make_unique<gpu::SubmissionCapture>();
     size_t available = gpu::max_submission_bytes;
@@ -492,7 +508,7 @@ inline MixedIndexedBindings inventory_draws(const IndexedLiveInventory& inventor
         programs->resources.push_back({address,{bytes.begin(),bytes.end()}});
     }
     result.programs = std::move(programs);
-    indexed_detail::MixedReduction mixed{inventory,result};
+    indexed_detail::MixedReduction mixed{inventory,result,compile_display};
     result.display = indexed_detail::reduce_draws(inventory.diagnostic(),plan.handle,plan.index,target,
         width,height,&result.final_sh,plan.dispatches,nullptr,nullptr,&mixed);
     indexed_detail::require(mixed.ordinal == plan.draws.size() &&
@@ -501,12 +517,12 @@ inline MixedIndexedBindings inventory_draws(const IndexedLiveInventory& inventor
 }
 } // namespace indexed_detail
 inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventory& inventory,
-        uint64_t target, uint32_t width, uint32_t height) {
-    auto result = indexed_detail::inventory_draws(inventory,target,width,height);
-    indexed_detail::require(result.plan.pre_wait_count);
+        uint64_t target, uint32_t width, uint32_t height, bool compile_display=false) {
+    auto result = indexed_detail::inventory_draws(inventory,target,width,height,compile_display);
+    indexed_detail::require(compile_display || result.plan.pre_wait_count);
     return result;
 }
 // The display spans must never outlive a temporary inventory.
 inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventory&&,
-        uint64_t, uint32_t, uint32_t) = delete;
+        uint64_t, uint32_t, uint32_t, bool=false) = delete;
 } // namespace ps5::runtime::live_profile
