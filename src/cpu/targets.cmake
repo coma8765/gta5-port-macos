@@ -11,6 +11,11 @@ if(BUILD_TESTING AND PS5_CPU)
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_runtime_criteria.py")
         add_test(NAME cpu.arm_inventory COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_inventory.py")
+        add_test(NAME cpu.static_coverage COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_static_coverage.py")
+        add_test(NAME cpu.static_coverage_n0 COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_static_coverage_n0.py")
+        set_tests_properties(cpu.static_coverage_n0 PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     add_test(NAME cpu_serialized_report COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/cpu/test_serialized.py")
