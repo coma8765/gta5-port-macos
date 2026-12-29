@@ -162,7 +162,23 @@ public:
     explicit Archive(bool extended, std::function<void()> poll = {})
         : extended(extended), check(std::move(poll)) {}
     void poll() const { if (check) check(); }
-    uint64_t mapping_limit() const { return (extended ? 4ull : 2ull) << 30; }
+    // The automatic owner can additionally cover the 8 GiB direct pool.
+    // Keep the old total-byte ceiling for chunks actually stored in the file.
+    struct MappingBudget {
+        uint64_t coverage, payload;
+        void map(uint64_t bytes) {
+            if (bytes > coverage) throw std::runtime_error("checkpoint_mapping_range");
+            coverage -= bytes;
+        }
+        void store(uint64_t bytes) {
+            if (bytes > payload) throw std::runtime_error("checkpoint_mapping_payload");
+            payload -= bytes;
+        }
+    };
+    MappingBudget mapping_budget(bool native_owner) const {
+        const auto bytes = (extended ? 4ull : 2ull) << 30;
+        return {extended && native_owner ? 12ull << 30 : bytes, bytes};
+    }
     uint64_t mapping_count_limit() const { return extended ? 262144ull : 131072ull; }
     Archive(const Archive&) = delete;
     Archive& operator=(const Archive&) = delete;

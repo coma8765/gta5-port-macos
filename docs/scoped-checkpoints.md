@@ -70,14 +70,42 @@ instruction recovery. Worker hosts and translation caches are rebuilt.
 Use private, regular files owned by the current user. Keep the source and
 shader inputs unchanged. The existing checksum protects against accidental
 damage only. The automatic 8 GiB direct allocation policy stays in effect,
-with a separate snapshot cap of 4 GiB mapped, 262144 mapping records,
-65 CPU contexts and 5 GiB on disk. Fragmented allocations, merged backing
+with a separate native snapshot cap of 12 GiB mapped (8 GiB direct plus
+4 GiB headroom), 262144 mapping records, 65 CPU contexts and 5 GiB on
+disk. At most 4 GiB of mapping payload may be present. Each nonzero
+64 KiB chunk counts in full, including the actual length of a short tail.
+Zero markers still consume coverage and archive space. Restore borrows
+payload from the verified archive and skips absent data on fresh native
+backing. Existing data is cleared where needed and all code is compared.
+The limits bound guest bytes, not peak RSS. Host page rounding, mapping
+metadata, the verified file and restored service state also consume memory.
+
+Fragmented allocations, merged backing
 views, outstanding graphics or callback work without a representation,
 external input, explicit mapping/CPU overrides, single-submission capture and
 pre-dispatch triggers are unsupported. Retired slot counters, register
 history, suspension and known indexed raster state survive. Missing raster
 history remains unknown. Ordinary checkpoints below retain their original
 identity, triggers and stop-on-save behavior.
+
+### Generated iteration control
+
+From the source directory, use a private Release build with static launch
+and the generated validation fixture. Repeat on each revision.
+
+```sh
+python3 -B tests/runtime/native_checkpoint_iteration.py . "$BUILD" early
+python3 -B tests/runtime/native_checkpoint_iteration.py . "$BUILD" late
+```
+
+The early run saves after six calls, the late run after retirement one.
+Each warms the signed worker, saves once and alternates four pairs through
+the same failed import after retirement two. Wall time includes launcher
+verification and process exit. Transfer times are truncated milliseconds
+within those totals. Break-even assumes a needed cold run already pays for
+startup and uses the median paired saving per reuse. A null result means
+no positive saving. Exclude build and checkout wait time. The tiny fixture
+checks skipped dispatches and effects, not real startup performance.
 
 ## Selecting the boundary
 
