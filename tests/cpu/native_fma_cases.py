@@ -17,9 +17,12 @@ def forms():
             yield f'c4422d{op:02x}d2'
 
     yield from ('c4e2f1abc0', 'c4e2f1a8c0', 'c4e271b8c0', 'c4e275a8c0', 'c4e2f1a807', 'c44229abd3')
-    # [rdi] and [rdi + r8*2 + 1]. Scalar sources read just four or eight bytes.
-    for control, opcodes in (('71', '98 99 9a 9b 9d 9f bb bd bf'),
-                             ('f1', '98 99 9c 9d ad b9 bb')):
+    # [rdi] and unaligned [rdi + r8*2 + 1]. Odd opcodes read just one
+    # element. VEX.L selects a full 32-byte read for the packed forms.
+    for control, opcodes in (('71', '98 99 9a 9b 9d 9e 9f ac ae af ba bb bd be bf'),
+                             ('f1', '98 99 9c 9d 9f ad af b9 bb bf'),
+                             ('75', '98 ba bc'),
+                             ('f5', '98 b8')):
         for opcode in opcodes.split():
             yield f'c4e2{control}{opcode}07'
             yield f'c4a2{control}{opcode}444701'
