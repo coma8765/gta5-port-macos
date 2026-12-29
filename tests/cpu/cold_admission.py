@@ -123,7 +123,7 @@ def run(trace, mode=''):
               groups['live_flags']['live'] == 255, 'wrong cycle traits')
         c = groups['checked']
         check(c['charges'] == 1275 and c['native'] == 510 and c['checked'] == 255 and
-              forms == [['ARM_CHECKED_CYCLE_FORM','1821','neg','32','reg','semantics',
+              forms == [['ARM_CHECKED_CYCLE_FORM','1821','test','8','reg','semantics',
                          '255','255',str(c['checked_ns'])]], 'checked cycle form or timing')
     return [[row[k] for k in ('charges', 'entries', 'checked', 'compiled', 'invalidations')] for row in cpu]
 

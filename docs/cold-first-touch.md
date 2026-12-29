@@ -491,7 +491,7 @@ memory-safety decision.
 In `cpu.cold_admission`, 65 independent backward jumps made a static edge
 hot and contributed zero confirmed laps. A 257-trip RAM loop confirmed
 255 repeats with 510 native visits, 193 after the warmup threshold. LAHF
-produced 257 zero-work checked attempts and no confirmed laps. NEG
+produced 257 zero-work checked attempts and no confirmed laps. TEST AL,AL
 retired 257 times under checked execution, including 255 in credited laps.
 The test compares trace on and off against Unicorn and verifies the depth
 bound, service cuts and retry accounting. With tracing off, four serial

@@ -47,7 +47,7 @@ def run(name, *, timed=True, trace=True):
                 'first checked start lost')
         if name == 'rewrite':
             second, = compilation['gameplay']['forms']
-            require(second['family'] == 'test_imm' and second['start'] == 'after_clear' and
+            require(second['family'] == 'test' and second['start'] == 'after_clear' and
                     second['trigger'] == 'later' and second['relation'] == 'entry',
                     'stale compiled form after mutation')
         else:
@@ -63,7 +63,7 @@ if __name__ == '__main__':
         'perm': ('vpermilps', 128, 'reg', 'semantics'),
         'aligned': ('vmovaps_load', 256, 'base', 'alignment'),
         'mov': ('mov_imm', 32, 'reg', 'semantics'),
-        'test': ('test_imm', 32, 'reg', 'semantics'),
+        'test': ('test', 8, 'reg', 'semantics'),
         'byte': ('add_imm', 8, 'reg', 'semantics'),
         'prefix': ('mov_load', 32, 'segment', 'prefix'),
         'vex': ('vaddss', 32, 'reg', 'semantics'),
@@ -86,7 +86,7 @@ if __name__ == '__main__':
             continue
         raise RuntimeError('accepted incomplete compiler ledger '+tag)
     last, = changed['gameplay']['forms']
-    require(last['family'] == 'test_imm' and last['after_invalidation'] == 1 and
+    require(last['family'] == 'test' and last['after_invalidation'] == 1 and
             len(changed['through_1940']['forms']) == 2, 'stale classification')
     for tag in ('ARM_CHECKED_FORM 1940', 'ARM_CHECKED_TOTAL 1 ', 'ARM_CHECKED_TOTAL 1821', 'FEX_FRAME 1 '):
         try:

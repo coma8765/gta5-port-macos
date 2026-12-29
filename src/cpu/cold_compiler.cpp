@@ -279,6 +279,15 @@ struct Builder {
         b.bits=bits;
         return i;
     }
+    // Sign-extended imm8/imm32 takes at most two words, including -1.
+    void signed_rhs(uint64_t raw, unsigned bits) {
+        const auto value=integer::sext(raw,bits);
+        if (value>>63) {
+            word(0x92800009 | ((~value&0xffff)<<5)); // MOVN X9,#imm16
+            if ((value>>16 & 0xffff)!=0xffff)
+                word(0xf2a00009 | ((value>>16 & 0xffff)<<5)); // MOVK X9,#imm16,LSL #16
+        } else literal(9,value);
+    }
     // REX.W, ModRM register only. Read both inputs before either write,
     // including F7 /5 where the source may itself be RAX or RDX.
     unsigned imul(Block& b, std::span<const uint8_t> s, unsigned i, unsigned op, unsigned rex) {
@@ -293,12 +302,7 @@ struct Builder {
         if (n) {
             uint64_t raw{};
             std::memcpy(&raw,s.data()+i,n);
-            const auto factor=integer::sext(raw,8*n);
-            if (factor>>63) {
-                word(0x92800009 | ((~factor&0xffff)<<5)); // MOVN X9,#imm16
-                if ((factor>>16 & 0xffff)!=0xffff)
-                    word(0xf2a00009 | ((factor>>16 & 0xffff)<<5)); // MOVK X9,#imm16,LSL #16
-            } else literal(9,factor);
+            signed_rhs(raw,n*8);
         } else load(dst,9,true);
         word(0x9b097d0a); // MUL X10,X8,X9
         word(0x9b497d09); // SMULH X9,X8,X9
@@ -579,7 +583,7 @@ struct Builder {
         };
         if (op==0x90 && !rex) { word(0xd503201f); return i; }
         if (op==0xc1 || op==0xd1) return shift(b,s,i,op,rex);
-        if (wide && (op==0x69 || op==0x6b || op==0xf7 ||
+        if (wide && (op==0x69 || op==0x6b ||
                      (op==0x0f && i<s.size() && s[i]==0xaf)))
             return imul(b,s,i+(op==0x0f),op,rex);
         if (op>=0xb8 && op<=0xbf) {
@@ -635,6 +639,23 @@ struct Builder {
             return 0;
         }
         if (op==0x63 && wide) return widen(b,s,rex,i);
+        auto arithmetic=[&](unsigned kind,unsigned dst,unsigned src,unsigned n,bool test=false) -> unsigned {
+            // ADD, OR, AND, SUB, XOR, CMP. ADC/SBB consume earlier flags.
+            constexpr uint32_t alu[]{0x0b09010a,0x2a09010a,0,0,0x0a09010a,0x4b09010a,0x4a09010a,0x4b09010a};
+            if (!alu[kind] || s.size()-i<n) return 0;
+            load(dst,8,wide);
+            if (n) signed_rhs(immediate(n),n*8);
+            else load(src,9,wide);
+            word(alu[kind] | (wide?0x80000000:0)); // ALU X10/W10,X8/W8,X9/W9
+            if (!test && kind!=7) store(dst,10);
+            if (!resident) word(0xa900244a); // STP X10,X9,[X2] for the last arithmetic flags
+            b.flags=kind==0 ? Flags::add : kind==5 || kind==7 ? Flags::sub : Flags::logic;
+            b.bits=bits;
+            return i;
+        };
+        // Accumulator immediates have no ModRM. Only REX.W affects them.
+        if (op==0xa9) return arithmetic(4,0,0,4,true);
+        if (op<=0x3d && (op&7)==5) return arithmetic(op>>3,0,0,4);
         if (op==0xe8 || op==0xc3 || op==0xff) why="control";
         if (i>=s.size()) return 0;
         const unsigned modrm=s[i++];
@@ -698,25 +719,25 @@ struct Builder {
             store(op==0x89?rm:reg,8);
             return i;
         }
-        const bool imm=op==0x83 || op==0x81;
-        const bool test=op==0x85;
-        if (!imm && !test && !(op<=0x3b && (op&5)==1)) return 0;
-        const unsigned kind=imm ? ((modrm>>3)&7) : test ? 4 : op>>3;
-        // ADD, OR, AND, SUB, XOR, CMP. ADC/SBB consume earlier flags.
-        constexpr uint32_t alu[]{0x0b09010a,0x2a09010a,0,0,0x0a09010a,0x4b09010a,0x4a09010a,0x4b09010a};
-        const auto n=op==0x83 ? 1u : 4u;
-        if (!alu[kind] || (imm && s.size()-i<n)) return 0;
-        const bool reverse=!imm && (op&2);
-        const auto dst=reverse?reg:rm;
-        load(dst,8,wide);
-        if (imm) literal(9,integer::sext(immediate(n),n*8));
-        else load(reverse?rm:reg,9,wide);
-        word(alu[kind] | (wide?0x80000000:0)); // ALU X10/W10,X8/W8,X9/W9
-        if (!test && kind!=7) store(dst,10);
-        if (!resident) word(0xa900244a); // STP X10,X9,[X2] for the last arithmetic flags
-        b.flags=kind==0 ? Flags::add : kind==5 || kind==7 ? Flags::sub : Flags::logic;
-        b.bits=bits;
-        return i;
+        if (op==0xf7) {
+            const unsigned group=reg&7; // REX.R does not extend opcode fields.
+            if (group==5 && wide) return imul(b,s,i-1,op,rex);
+            if (!group) return arithmetic(4,rm,0,4,true);
+            if (group!=3) return 0;
+            // NEG is 0 minus the original operand. Keep that operand in
+            // X9 so both the final flag reconstruction and C9 see it.
+            load(rm,9,wide);
+            word(wide?0xcb0903ea:0x4b0903ea); // SUB X10/W10,XZR/WZR,X9/W9
+            store(rm,10);
+            if (!resident) word(0xa900244a);
+            b.flags=Flags::sub;
+            b.bits=bits;
+            return i;
+        }
+        if (op==0x83 || op==0x81) return arithmetic(reg&7,rm,0,op==0x83?1:4);
+        if (op==0x85) return arithmetic(4,rm,reg,0,true);
+        if (op>0x3b || (op&5)!=1) return 0;
+        return (op&2) ? arithmetic(op>>3,reg,rm,0) : arithmetic(op>>3,rm,reg,0);
     }
 
     void register_tail(Block& b, FexMemory& mem, Fetch& fetch) {

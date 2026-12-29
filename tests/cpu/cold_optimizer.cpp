@@ -202,6 +202,10 @@ int main(int argc,char** argv) try {
                        std::span<const uint8_t>(dec)}) compare(image,bench);
     compare(widen,false);
     compare(lanes,false);
+    // AND RAX,imm32 / NEG ECX twice. The final NEG defines ZF and the
+    // immediate must sign-extend without clobbering the resident count.
+    constexpr uint8_t neg[]{0x83,0xe9,1,0x48,0x25,0,0xff,0,0x80,0xf7,0xd9,0xf7,0xd9,0x75,0xf1,0xcc};
+    compare(neg,false);
     hint_and_remap();
     multiply();
     shift();
