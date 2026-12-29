@@ -126,16 +126,23 @@ struct Fixture {
             vtable("tVHE+C8vGXk", 48, 0x3a40);
             // Shared with the first, required table and with the new tables.
             symbol("sBCTjFk7Gi4", 0x3800, 24);
+            std::memcpy(file.data() + 0x2050, "St9exception", 13);
             uint64_t addr = 0x3a00, label = 0x2100;
             for (auto nid : {"bLPn1gfqSW8", "qOD-ksTkE08", "BJCgW9-OxLA"}) {
                 symbol(nid, addr, 24);
                 ptr(addr, 0x4090);
                 ptr(addr + 8, label);
                 ptr(addr + 16, 0x3900);
-                file[label] = 'Z';
-                label += 2;
+                if (addr == 0x3a40) std::memcpy(file.data() + label, "St8bad_cast", 12);
+                else file[label] = 'Z';
+                label += 16;
                 addr += 0x40;
             }
+        }
+        if (rtti) {
+            const auto function = 0x7400 + symbols * 24;
+            symbol("47RvLSo2HN8", 0x1010, 1);
+            file[function + 4] = 0x12;
         }
         const auto libc = text("libc");
         tag(0x61000043, (257ull << 32) + libc);
@@ -225,6 +232,25 @@ void verify(uint64_t address) {
         require(objects.contains(addr, 16) && !word(addr) && word(addr + 16) == pc &&
                 memory.write(addr, byte) == cpu::CopyResult::protected_access, "vtable backing");
     }
+    require(objects.supports_bad_cast_d1() && !original.supports_bad_cast_d1(), "bad_cast contract");
+    const auto self = find("5PfqUBaQf4g");
+    auto reject_d1 = [&](uint64_t at) {
+        try { objects.destroy_bad_cast(memory, at); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "invalid_bad_cast_destructor") return;
+            throw;
+        }
+        throw std::runtime_error("accepted unsupported bad_cast object");
+    };
+    reject_d1(0);
+    reject_d1(self);
+    reject_d1(self + 1);
+    reject_d1(address + NativeObjects::extent);
+    auto vptr = find("tVHE+C8vGXk") + 16;
+    engine->write(self, std::bit_cast<std::array<uint8_t, 8>>(vptr));
+    objects.destroy_bad_cast(memory, self);
+    require(word(self) == vptr, "complete destructor changed object");
+    engine->write(self, std::array<uint8_t, 8>{});
     auto bss = find("VmqsS6auJzo");
     require(!word(bss) && objects.contains(bss, 7) && !objects.contains(bss, 8) &&
             memory.write(bss, byte) == cpu::CopyResult::ok && word(bss) == 42, "optional BSS object");
@@ -267,6 +293,9 @@ int main() try {
         f = Fixture{true, true};
         f.put(f.extended_symbol + 6 * 24 + 8, uint64_t{0x3900});
     }, "invalid_native_rtti");
+    Fixture mismatch{true, true};
+    mismatch.file[0x2110] = 'X';
+    require(!NativeObjects(mismatch.file, base).supports_bad_cast_d1(), "accepted wrong RTTI");
     verify(base);
     verify(base + 0x800000);
 } catch (const std::runtime_error& e) {
