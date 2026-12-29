@@ -192,6 +192,13 @@ if(PS5_ARM_STATIC_LAUNCH)
        OR PS5_FEX_STATIC_HEADER OR PS5_FEX_REGIONS_FIXTURE OR PS5_SSH_BENCH OR PS5_CPU_AUTO_PGO)
         message(FATAL_ERROR "Static launch requires a clean Release Unix Makefiles build with checked FEX and automatic PGO disabled")
     endif()
+    if(NOT EXISTS "${CPU_INCLUDE}/unicorn/x86-checked-ret.h")
+        message(FATAL_ERROR "Static launch requires unicorn/x86-checked-ret.h for service resume. "
+            "Enable PS5_OPTIMIZED_UNICORN with PS5_UNICORN_ARCHIVE or set UNICORN_ROOT to a checked prefix.")
+    endif()
+    add_test(NAME cpu.static_configure COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/cpu/static_configure.py" "${CMAKE_COMMAND}"
+        "-DFEX_ROOT=${FEX_ROOT}" "-DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}" "-DFIXTURE_LLVM=${FIXTURE_LLVM}")
     set(PS5_ARM_NATIVE_HEADER "${PROJECT_SOURCE_DIR}/src/cpu/static_unbound.hpp")
     set_property(TARGET ps5_cpu PROPERTY EXPORT_COMPILE_COMMANDS ON)
 endif()
