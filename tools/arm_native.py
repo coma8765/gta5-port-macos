@@ -474,8 +474,11 @@ def main():
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument('--profile', type=Path)
     source.add_argument('--raw', type=Path)
+    source.add_argument('--static', type=Path, metavar='RX',
+                        help='build an owner from a file-backed RX image without a profile')
+    cli.add_argument('--entry', type=lambda x: int(x, 0), help='static guest entry address')
     cli.add_argument('--base', type=lambda x: int(x, 0))
-    cli.add_argument('--blocks', type=int, default=1000)
+    cli.add_argument('--blocks', type=int, help='profile or raw row limit (default 1000)')
     cli.add_argument('--arm-runtime', action='store_true',
                      help='build native-owner graphs with frame/data proofs, state transfer, '
                           'compiled services and verified page bridges (default with graph trace and startup text)')
@@ -522,14 +525,27 @@ def main():
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.static:
+        if args.base is None or args.entry is None:
+            cli.error('--static requires --base and --entry')
+        if (args.graph_trace or args.region_trace or args.warm_sites or args.startup_text
+                or args.fallback_log or args.graph_prefix_study is not None or args.graph_prefix_replay
+                or args.include_startup or args.page_bridges or args.blocks is not None):
+            cli.error('--static cannot consume profile, trace, startup or ranked block inputs')
+        args.arm_runtime = True
+    elif args.entry is not None:
+        cli.error('--entry requires --static')
+    if args.blocks is None:
+        args.blocks = 1000
     if args.graph_trace and args.startup_text and not args.graph_stack_ranges:
         args.arm_runtime = True
     if args.arm_runtime:
-        if not args.graph_trace or not args.startup_text:
+        if not args.static and (not args.graph_trace or not args.startup_text):
             cli.error('--arm-runtime requires --graph-trace and --startup-text')
         if args.graph_stack_ranges:
             cli.error('--arm-runtime uses graph offsets, not --graph-stack-ranges')
-        args.graph_offsets = args.compiled_services = args.page_bridges = True
+        args.graph_offsets = args.compiled_services = True
+        args.page_bridges = not args.static
         args.graph_frame_offsets = args.graph_data_offsets = args.graph_state_transfer = True
     if args.fallback_log and not args.arm_runtime:
         cli.error('--fallback-log requires combined generation')
@@ -541,11 +557,12 @@ def main():
         cli.error('--startup-text requires --include-startup')
     if args.page_bridges and not args.startup_text:
         cli.error('--page-bridges requires --startup-text')
-    if args.graph_lazy_flags and not args.graph_trace:
+    has_graph = args.graph_trace or args.static
+    if args.graph_lazy_flags and not has_graph:
         cli.error('--graph-lazy-flags requires --graph-trace')
-    if args.graph_flag_flow and not args.graph_trace:
+    if args.graph_flag_flow and not has_graph:
         cli.error('--graph-flag-flow requires --graph-trace')
-    if args.graph_edge_accounting and not args.graph_trace:
+    if args.graph_edge_accounting and not has_graph:
         cli.error('--graph-edge-accounting requires --graph-trace')
     if args.graph_state_transfer and not args.graph_offsets:
         cli.error('--graph-state-transfer requires --graph-offsets')
@@ -553,7 +570,7 @@ def main():
         cli.error('--graph-data-offsets requires --graph-offsets')
     if args.graph_frame_offsets and not args.graph_offsets:
         cli.error('--graph-frame-offsets requires --graph-offsets')
-    if args.graph_offsets and not args.graph_trace:
+    if args.graph_offsets and not has_graph:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
         cli.error('--graph-stack-ranges requires --graph-trace')
@@ -562,15 +579,24 @@ def main():
             cli.error('--graph-prefix-study requires --graph-offsets and a limit from 1 to 512')
     elif args.graph_prefix_replay:
         cli.error('--graph-prefix-replay requires --graph-prefix-study')
-    if args.blocks < 1 or bool(args.raw) != (args.base is not None):
-        cli.error('positive block count required, --base is for raw input only')
-    if args.raw:
+    if args.blocks < 1 or bool(args.raw or args.static) != (args.base is not None):
+        cli.error('positive block count required, --base is for raw or static input only')
+    text = None
+    if args.static:
+        import arm_static
+        import native_warm
+        text = native_warm.StartupText(str(args.base), args.static)
+        stats = {}
+        rows = arm_static.discover(text.data, text.base, args.entry, stats=stats)
+        # Static rows have no measured frequency. Keep every discovered row.
+        args.blocks = len(rows)
+        print('ARM_STATIC', json.dumps(stats, sort_keys=True))
+    elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
     else:
         with (args.profile/'blocks.jsonl').open() as f:
             rows = [json.loads(line) for line in f]
     warm = None
-    text = None
     startup = [] if args.include_startup else None
     if args.warm_sites:
         if not args.profile:
@@ -579,7 +605,7 @@ def main():
         if args.startup_text:
             text = native_warm.StartupText(*args.startup_text)
         warm = native_warm.hints(args.warm_sites, rows, startup=startup, text=text)
-    if args.arm_runtime:
+    if args.arm_runtime and not args.static:
         # Validate the entire N0 inventory above, including unselected rows.
         # Session-generated services can differ between launchers. They are
         # checked exits, never part of this file-backed image or its hints.
@@ -617,7 +643,8 @@ def main():
             raise ValueError('invalid page bridges')
         bridges = sorted(extra.items())
         print('page bridges', len(bridges))
-    added = text.fallthroughs(blocks, lower) if text else []
+    # Profile-specific gaps have no publication evidence in a static input.
+    added = text.fallthroughs(blocks, lower) if text and not args.static else []
     if text and not added and not bridges and not args.arm_runtime:
         cli.error('no verified startup fallthroughs')
     if added:
@@ -647,10 +674,15 @@ def main():
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
-    if args.graph_trace:
+    if has_graph:
         import native_graph
-        words = native_region.trace_words(args.graph_trace)
-        graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
+        if args.static:
+            graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry)
+            if not graphs:
+                cli.error('no reachable native graph in static image')
+        else:
+            words = native_region.trace_words(args.graph_trace)
+            graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
         if args.arm_runtime:
             import graph_offsets
@@ -663,7 +695,8 @@ def main():
             # Additional traces may score the frozen plan but cannot select edges.
             study['replays'] = [graph_prefix.replay(graphs, native_region.trace_words(p), paths)
                                 for p in args.graph_prefix_replay]
-        del words
+        if args.graph_trace:
+            del words
     if args.region_trace:
         if not 1 <= args.regions <= 512:
             cli.error('--regions must be between 1 and 512')

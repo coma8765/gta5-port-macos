@@ -13,7 +13,7 @@
 
 using namespace ps5::cpu;
 namespace {
-#include "native_owner.inc"
+#include PS5_TEST_OWNER_IMAGE
 using Clock = std::chrono::steady_clock;
 constexpr auto unlimited = Clock::time_point::max();
 constexpr uint64_t data = code+16384, output = data+128, hole = data+32768;
@@ -74,6 +74,7 @@ void verify(Engine& cpu) {
     };
     const auto full = compare(0,rounds,Reason::service);
     check_loop(full,code);
+    if constexpr (loop_only) return;
     const auto mixed = compare(32,rounds,Reason::service);
     check(full.state.rax == mixed.state.rax && !mixed.state.rcx, "unequal loop work");
     const auto before = compare(64,1,Reason::stopped,code+70);
@@ -141,6 +142,7 @@ int main(int argc, char** argv) try {
     enable_native_instruction_guard(*cpu);
     const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
     const bool wrong = argc == 2 && std::string_view(argv[1]) == "--wrong-image";
+    if (loop_only && argc != 1 && !wrong) return 2;
     setup(*cpu,split);
     if (wrong) cpu->write(code,std::array<uint8_t,1>{0x29}); // SUB replaces ADD before admission.
     check(arm_native_active(*cpu), "missing generated dispatcher");

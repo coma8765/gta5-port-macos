@@ -1,4 +1,4 @@
-"""Generate paired loops, then independently check real execution counters."""
+"""Compare profile-fed and static ARM programs against independent retirement counters."""
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,27 @@ LOOP = bytes.fromhex('01d0 83f055 83e901 75f6 cc')
 CHECKED_OFFSET = 160
 
 
-def generate(header, include):
+def write_image(include, image, *, loop_only):
+    include.write_text(f'constexpr uint64_t code = {BASE}, rounds = {ROUNDS};\n'
+                       f'constexpr bool loop_only = {str(loop_only).lower()};\n'
+                       f'constexpr uint64_t checked_offset = {CHECKED_OFFSET};\n'
+                       'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
+
+
+def generate_static(header, include, flags=()):
+    # The compiler receives only the raw loop, load address and entry.
+    tool = Path(__file__).resolve().parents[2] / 'tools' / 'arm_native.py'
+    with tempfile.TemporaryDirectory() as folder:
+        rx, generated = Path(folder) / 'rx', Path(folder) / 'static.hpp'
+        rx.write_bytes(LOOP)
+        subprocess.run([sys.executable, '-B', tool, '--static', rx,
+                        '--base', str(BASE), '--entry', str(BASE), *flags,
+                        '--output', generated], check=True)
+        header.write_bytes(generated.read_bytes())
+    write_image(include, LOOP, loop_only=True)
+
+
+def generate(header, include, flags=()):
     tools = Path(__file__).resolve().parents[2] / 'tools'
     sys.path.insert(0, str(tools))
     from arm_native import decoder
@@ -59,14 +79,12 @@ def generate(header, include):
         subprocess.run([sys.executable, '-B', tools/'arm_native.py',
                         '--profile', root, '--warm-sites', root/'sites', '--include-startup',
                         '--startup-text', str(BASE), root/'rx', '--graph-trace', root/'trace',
-                        '--output', root/'combined.hpp'], check=True)
+                        *flags, '--output', root/'combined.hpp'], check=True)
         header.write_bytes((root/'combined.hpp').read_bytes())
-    include.write_text(f'constexpr uint64_t code = {BASE}, rounds = {ROUNDS};\n'
-                       f'constexpr uint64_t checked_offset = {CHECKED_OFFSET};\n'
-                       'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
+    write_image(include, image, loop_only=False)
 
 
-def run(exe, benchmark=False, reject=None):
+def run(exe, benchmark=False, reject=None, static=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
@@ -79,8 +97,11 @@ def run(exe, benchmark=False, reject=None):
         sys.stderr.write(proc.stderr)
         proc.check_returncode()
     warm, = [line for line in proc.stderr.splitlines() if line.startswith('ARM_WARM ')]
-    if int(dict(item.split('=') for item in warm.split()[1:])['wall_ns']) <= 0:
+    preparation = dict(item.split('=') for item in warm.split()[1:])
+    if int(preparation['wall_ns']) <= 0:
         raise RuntimeError('missing ARM preparation time')
+    if static and (int(preparation['regions']) or 'ARM_OFFLINE ' in proc.stderr):
+        raise RuntimeError('unexpected warm hints in static fixture')
     if benchmark:
         return
 
@@ -100,6 +121,23 @@ def run(exe, benchmark=False, reject=None):
                 f'{reject} retired generated code or lost checked work')
         require(owner[1] == 0 and owner[2] > 0 and fex[1:3] == [4*ROUNDS+1, 4*ROUNDS]
                 and fex[3] > 0 and not fex[19], f'{reject} did not use checked FEX')
+        require(rows('ARM_REGIONS') == [[1, 0, 0, 0]], f'{reject} executed a region')
+        return
+
+    if static:
+        arm, = rows('ARM_NATIVE')
+        fex, = rows('FEX_FRAME')
+        regions, = rows('ARM_REGIONS')
+        require(rows('ARM_OWNER') == [[1, 1, 0, 0]], 'static loop left its owner')
+        require(arm[0] == fex[0] == 1 and arm[2:4] == [1, 4*ROUNDS] and
+                arm[4] > 0 and arm[5] > 0 and arm[6:8] == [0, 0],
+                'missing static program retirement')
+        require(fex[1:4] == [4*ROUNDS+1, 4*ROUNDS, 0] and not fex[19],
+                'static loop used checked execution or lost charges')
+        # A generated ordinary block could also retire the entire loop.
+        # Only executed graph nodes count toward region coverage here.
+        require(regions[0] == 1 and 0 < regions[1] <= regions[2] <= arm[4] and
+                0 < regions[3] <= arm[3], 'no executed static graph')
         return
 
     def deltas(tag):
@@ -147,8 +185,14 @@ def run(exe, benchmark=False, reject=None):
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == '--generate':
-        generate(Path(sys.argv[2]), Path(sys.argv[3]))
+    if sys.argv[1] in ('--generate', '--generate-static'):
+        if sys.argv[4:] not in ([], ['--dispatch-stats']):
+            raise SystemExit('unexpected fixture generator flags')
+        generator = generate_static if sys.argv[1] == '--generate-static' else generate
+        generator(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
+    elif sys.argv[2:] == ['--static']:
+        run(sys.argv[1], static=True)
+        run(sys.argv[1], reject='--wrong-image', static=True)
     elif sys.argv[2:] == ['--benchmark']:
         run(sys.argv[1], benchmark=True)
     else:

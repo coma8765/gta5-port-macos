@@ -69,3 +69,41 @@ the synthetic profile. This proves retirement, not graph coverage.
    ARM_REGIONS and ARM_DISPATCH. Use tools/arm_runtime_criteria.py for checked
    attempts divided by productive ARM entries plus checked attempts including
    zero-progress retries. Publish only aggregate evidence.
+
+## Build an owner program from one RX image
+
+The compiler CLI accepts loader-confirmed file-backed bytes at their runtime
+base and an entry address within that range. It does not take a package
+path. Selection, signing and loading after launch are separate stages.
+
+```sh
+umask 077
+python3 -B tools/arm_native.py --static "$RX_TEXT" --base "$RX_BASE" \
+  --entry "$ENTRY" --output "$PRIVATE/combined.hpp"
+```
+
+Use this header in the [same generated build](arm-native.md#default-combined-runtime)
+as trained input. Do not supply N0 rows, warm sites, traces or fallback logs.
+The compiler checks the complete image even though only a subset of bytes
+enters the instruction inventory.
+
+The worklist starts at the entry, follows direct targets, both conditional
+successors and known call continuations. It stops at returns, traps, indirect
+jumps and invalid decodes. It never scans unreachable bytes for apparent
+functions. ARM_STATIC reports aggregate discovery counts. A cap of 500,000
+decode attempts bounds exploration. A cap hit leaves partial coverage.
+Overlapping encodings and an empty native graph fail generation.
+
+Both inputs share instruction lowering, graph bounds, legality checks,
+graph emission, offsets, state transfer, service code and the owner ABI.
+Without a trace each legal adjacency contributes one unit of connectivity.
+Entry and external destinations take priority as roots. No measured weights
+are supplied to memory and register optimizations. N0 publication-based
+page bridges and warm hints are absent. Unresolved targets retain the
+ordinary native lookup and checked fallback.
+
+Build native_static_test alongside native_owner_test. Run the signed
+cpu.native_static and cpu.native_owner controls and the cpu.native_static_discovery,
+cpu.native_graph_plan and cpu.native_startup tests. The static loop requires
+positive ARM_REGIONS charges in addition to native retirement. The wrong-image
+control must execute zero generated instructions.

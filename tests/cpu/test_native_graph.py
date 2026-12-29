@@ -32,6 +32,70 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_static_self_loop(self):
+        from native_owner import LOOP
+        blocks, spans = inventory([(0, LOOP.hex())])
+        graph, = native_graph.select_static(blocks, spans, arm.continuations(blocks), BASE)
+        self.assertEqual(graph, native_graph.Graph((0,), (
+            native_graph.Block(BASE, 4, 10, 'branch', (0,)),)))
+        text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], offsets={},
+                                  flag_flow=True, edge_accounting=True))
+        self.assertIn(f'return graph{BASE}(m);', text)
+        self.assertIn('if (credit < 4)', text)
+        self.assertIn('std::atomic_ref(m.cancel)', text)
+        self.assertIn('credit -= 4; visits += 1; goto L0;', text)
+        # The trained planner still rejects singleton graphs and counts
+        # only measured transitions, including cutoff markers.
+        weights = {}
+        self.assertEqual(choose(blocks, spans, [0, 0, None, 0, 0], weights=weights), [])
+        self.assertEqual(weights, {(BASE, BASE): 2})
+        with self.assertRaisesRegex(ValueError, 'unvalidated graph bytes'):
+            native_graph.select_static(blocks, [(BASE, bytes(len(LOOP)))], {}, BASE)
+
+    def test_static_edges(self):
+        # A direct CALL enters its target. Only the checked RET can take
+        # the continuation. Conditional arms end at an indirect side exit.
+        blocks, spans = inventory([(0, 'e803000000 ffc0 c3 ffc2 c3'),
+                                   (32, '7502 eb02 eb00 ffe0')])
+        def plan(b):
+            return native_graph.select_static(b, spans, arm.continuations(b), BASE)
+        call, branch = plan(blocks)
+        self.assertEqual(plan(dict(reversed(blocks.items()))), [call, branch])
+        self.assertEqual(call.roots, (0,))
+        self.assertEqual([n.successors for n in call.nodes], [(2,), (), (1,)])
+        self.assertEqual([n.successors for n in branch.nodes], [(1, 2), (3,), (3,), ()])
+        self.assertEqual(branch.nodes[-1].kind, 'indirect')
+        i, body, _, cc = blocks[BASE][0]
+        blocks[BASE][0] = i, body, [BASE+5, BASE+8], cc
+        with self.assertRaisesRegex(ValueError, 'inconsistent graph terminator'):
+            plan(blocks)
+
+    def test_static_boundaries(self):
+        # A partition boundary inside the ring is also an external entry.
+        ring = 'eb00'*71 + 'e9' + (-147).to_bytes(4, 'little', signed=True).hex()
+        blocks, spans = inventory([(0, ring)])
+        entry = BASE+140
+        graphs = native_graph.select_static(blocks, spans, {}, entry)
+        self.assertEqual(len(graphs), 2)
+        roots = [{g.nodes[k].pc for k in g.roots} for g in graphs]
+        self.assertIn(entry, roots[0])
+        self.assertEqual({n.pc for g in graphs for n in g.nodes}, set(blocks))
+        for graph, ingress in zip(graphs, roots):
+            members = {n.pc for n in graph.nodes}
+            self.assertLessEqual(len(members), native_graph.MAX_NODES)
+            for pc, seq in blocks.items():
+                target, = seq[-1][2]
+                if pc not in members and target in members:
+                    self.assertIn(target, ingress)
+        # Missing targets and indirect jumps create no speculative edges.
+        blocks, spans = inventory([(0, 'eb06 ffe0')])
+        self.assertEqual(native_graph.select_static(blocks, spans, {}, BASE), [])
+        # The lowest PC in the second component is an indirect exit.
+        blocks, spans = inventory([(0, 'ffe0'), (8, '75f6 ebfc'), (32, 'ebfe')])
+        _, loop = native_graph.select_static(blocks, spans, {}, BASE+32)
+        self.assertEqual(loop.roots, (1,))
+        self.assertEqual([n.successors for n in loop.nodes], [(), (0, 2), (1,)])
+
     def test_inventory_markers(self):
         blocks, spans = inventory([(0, '488b4608 488b348e 488b36 488b0d00000000 ff36 488d06')])
         def render(data):
