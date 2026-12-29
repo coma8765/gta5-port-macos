@@ -14,7 +14,9 @@ struct ScopedIndexedWork {
     };
     std::vector<Launch> launches;
     std::vector<gpu::Snapshot> memory;
-    size_t next{}, budget = 8u << 20;
+    // Enforce both the aggregate block-move traffic limit and the
+    // capacity remaining alongside earlier retained copy destinations.
+    size_t next{}, budget = 8u << 20, move_budget = 8u << 20;
 
     // Like the journal, borrow only the same paused inventory. Scalar
     // instructions use exact operand-sized inputs, even in a merged view.
@@ -31,7 +33,7 @@ struct ScopedIndexedWork {
         else if (launch.move) {
             try {
                 const auto& op=*launch.move;
-                if (op.bytes>budget) throw gpu::Error{"block_move_budget",offset};
+                if (op.bytes>budget || op.bytes>move_budget || op.buffers[2].bytes>op.bytes) throw gpu::Error{"block_move_budget",offset};
                 for (const auto& r : op.buffers)
                     if (!mappings.owns_virtual(r.address,r.bytes))
                         throw gpu::Error{"unmapped_block_move_buffer",offset,r.address,r.bytes,"resource"};
@@ -49,7 +51,10 @@ struct ScopedIndexedWork {
                 auto result=before;
                 metal_block_move(offset,op.lanes,cb,table,source,result);
                 journal.stage_record_buffer(dst.address,before,result);
-                budget-=op.bytes;
+                // The synchronous encoder has consumed the table, constants
+                // and source. Only the full destination stays in the journal.
+                move_budget-=op.bytes;
+                budget-=dst.bytes;
             } catch (...) { journal.discard(); throw; }
         }
         else stage_scoped_compute(scalar_inputs ? *scalar_inputs : capture, launch.state, journal);
