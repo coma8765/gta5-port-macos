@@ -227,7 +227,11 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             // delayed grid. A bank restore alone grants no launch authority.
             require((!plan.handle || p[0] == 0xc0107600) && p[1] == 0x240);
             if (after_sh) {
-                if (const auto grid = delayed_grid(words.subspan(at-5))) {
+                const auto binding = words.subspan(at-5);
+                if (const auto first = leading_grid(binding)) {
+                    require(!plan.handle && delayed == SIZE_MAX);
+                    delayed = at - 5 + first;
+                } else if (const auto grid = delayed_grid(binding)) {
                     barrier(n);
                     delayed = at - 5 + grid;
                 }

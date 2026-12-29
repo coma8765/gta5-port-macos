@@ -224,6 +224,8 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             pairs_left -= p[4];
             if (const auto grid = scoped_detail::delayed_grid(words.subspan(i)))
                 delayed = i + grid;
+            else if (const auto first = scoped_detail::leading_grid(words.subspan(i)))
+                delayed = i + first;
             auto& bank = op == 0xc0039f00 ? cx : op == 0xc0036300 ? sh : uc;
             const auto base = A(p[1]) | (A(p[2]) << 32);
             require(base && !(base % 4));

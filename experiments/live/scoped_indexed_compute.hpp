@@ -87,7 +87,8 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                 // A delayed launch must carry its own compute program,
                 // resource controls and workgroup shape. A graphics restore
                 // cannot reuse stale compute state across an acquire.
-                const auto delayed = delayed_grid(p);
+                const auto first = leading_grid(p);
+                const auto delayed = first ? first : delayed_grid(p);
                 constexpr std::array<Word,6> required{0x207,0x208,0x209,0x20c,0x212,0x213};
                 std::array<bool,required.size()> found{};
                 apply(p[4], [&](size_t i) {
