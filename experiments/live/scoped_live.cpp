@@ -77,6 +77,7 @@ struct Progress {
     std::optional<ScopedCapture> stream;
     // Diagnostic state belongs to this host pass only, never to the archive.
     std::unique_ptr<ScopedValidation> validation;
+    std::unique_ptr<services::SemaphoreEvidence> semaphores;
     MenuProbe menu;
     IndexedDispatchAudit indexed_audit;
     const char* capture_path{};
@@ -126,6 +127,7 @@ struct Progress {
         constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
         if (reason.empty() || reason.size() > 96 || reason.find_first_not_of(safe) != reason.npos)
             reason = "scoped_execution_error";
+        if (semaphores && reason != "checkpoint_saved") semaphores->report(std::cerr);
         if (validation && reason != "checkpoint_saved")
             validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
@@ -993,6 +995,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         auto& memory = engine.memory();
                         using Provider = std::remove_cvref_t<decltype(h)>;
                         if constexpr (std::is_same_v<Provider, services::Batch1>) {
+                            if (validation) {
+                                if (!progress.semaphores) progress.semaphores = std::make_unique<services::SemaphoreEvidence>();
+                                h.evidence = progress.semaphores.get();
+                                h.evidence->thread = thread;
+                                h.evidence->event = progress.events;
+                                h.evidence->services = progress.calls;
+                            }
                             if (nid == services::Batch1::wait_sema_nid)
                                 return h.wait_sema(memory, r, kernel);
                             if (nid == services::Batch1::mtypeprotect_nid)
