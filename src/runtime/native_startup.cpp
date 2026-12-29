@@ -19,8 +19,37 @@ void require(bool valid, const char* reason) {
     if (!valid) throw std::runtime_error(reason);
 }
 
-void verify_layout(const loader::Plan& plan, crt::Capabilities capabilities) {
-    require(plan.modules.size() == 1, "native_dependency_startup_unverified");
+void verify_header(const loader::Module& m, std::span<const uint8_t> file, uint16_t type) {
+    require(m.elf_type == type && m.abi == 0x209, "native_abi_unverified");
+    require(loader::native_image(m) && m.elf_offset <= file.size() && file.size() - m.elf_offset >= 64,
+            "native_image_mismatch");
+    const auto header = file.data() + m.elf_offset;
+    require(!std::memcmp(header, "\x7f" "ELF", 4) &&
+            !std::memcmp(header + 7, &m.abi, 2) && !std::memcmp(header + 16, &m.elf_type, 2) &&
+            !std::memcmp(header + 24, &m.entry, 8), "native_image_mismatch");
+    if (type == 0xfe18) {
+        constexpr uint16_t amd64 = 62;
+        require(file.size() == m.entry_size && !std::memcmp(header + 4, "\x02\x01\x01", 3) &&
+                !std::memcmp(header + 18, &amd64, 2) &&
+                !std::memcmp(header + 56, &m.program_headers, 2), "native_image_mismatch");
+    }
+}
+
+void verify_layout(const loader::Plan& plan, crt::Capabilities capabilities,
+                   const NativeDependencies* dependencies) {
+    require(!plan.modules.empty() && (plan.modules.size() == 1 || dependencies),
+            "native_dependency_startup_unverified");
+    for (const auto& image : std::span(plan.modules).subspan(1)) {
+        const auto& prx = image.module;
+        const auto found = dependencies->find(image.name);
+        require(found != dependencies->end() && image.native_imports.valid &&
+                image.native_imports.abi == prx.abi && prx.native_exports &&
+                (prx.soname.empty() || image.name == "Media/Modules/" + prx.soname),
+                "native_dependency_startup_unverified");
+        verify_header(prx, found->second, 0xfe18);
+        require(!prx.tls || capabilities.tls_resolver, "native_tls_template_unverified");
+        if (prx.init) crt::text(prx, found->second, *prx.init, 1);
+    }
     const auto& m = plan.modules.front().module;
     require(!m.tls || capabilities.tls_resolver, "native_tls_template_unverified");
     require(m.init && !m.unsupported_preinit && !m.init_array_size,
@@ -64,32 +93,27 @@ static NativePrefix import_call(const loader::Plan& plan, std::span<const uint8_
 }
 
 static crt::Entry native_crt(const loader::Plan& plan, std::span<const uint8_t> file,
-                             crt::Capabilities capabilities = {}) {
-    verify_layout(plan, capabilities);
+                             crt::Capabilities capabilities = {},
+                             const NativeDependencies* dependencies = nullptr) {
+    verify_layout(plan, capabilities, dependencies);
     const auto& image = plan.modules.front();
     const auto& m = image.module;
-    require(m.elf_type == 0xfe10 && m.abi == 0x209, "native_abi_unverified");
-    require(loader::native_image(m) && m.elf_offset <= file.size() && file.size() - m.elf_offset >= 64,
-            "native_image_mismatch");
-    const auto header = file.data() + m.elf_offset;
-    require(!std::memcmp(header, "\x7f" "ELF", 4) &&
-            !std::memcmp(header + 7, &m.abi, 2) && !std::memcmp(header + 16, &m.elf_type, 2) &&
-            !std::memcmp(header + 24, &m.entry, 8), "native_image_mismatch");
-    const auto entry = crt::decode(plan, file, capabilities);
+    verify_header(m, file, 0xfe10);
+    auto entry = crt::decode(plan, file, capabilities, dependencies != nullptr);
     require(m.entry_size == file.size(), "native_image_mismatch");
     return entry;
 }
 
 NativeProcess verify_native_process(const loader::Plan& plan, std::span<const uint8_t> file,
-                                    crt::Capabilities capabilities) {
+                                    crt::Capabilities capabilities, const NativeDependencies* dependencies) {
     if (auto blockers = startup_blockers(plan, capabilities.tls_resolver); !blockers.empty())
         throw std::runtime_error(blockers.front());
-    const auto entry = native_crt(plan, file, capabilities);
+    auto entry = native_crt(plan, file, capabilities, dependencies);
     const auto& image = plan.modules.front();
     const auto prefix = import_call(plan, file, entry.environment, entry.indirect_environment,
                                     capabilities.eager_environment);
-    return {image, prefix, image.bias + image.module.entry, image.bias + entry.init.resume,
-            native_tls_layout(image, main_thread_fs), entry.frame_bytes};
+    return {plan.modules, prefix, image.bias + image.module.entry, image.bias + entry.init.resume,
+            native_tls_layout(plan.modules, main_thread_fs), entry.frame_bytes, std::move(entry.initializers)};
 }
 
 NativePrefix verify_callback_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
@@ -151,12 +175,12 @@ MainCall verify_main_call(const loader::Plan& plan, std::span<const uint8_t> fil
 
 void install_native_process(cpu::Engine& engine, const NativeProcess& process,
                             uint64_t top, uint64_t size, uint64_t callbacks, PreparedStartup& startup) {
-    const auto& image = process.image;
+    const auto& image = process.images.front();
     require(size >= 2 * page && size <= top && !(size % page), "native_stack_invalid");
     engine.map(callbacks, page, 5);
     engine.write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
     engine.map(top - size, size, 6);
-    const auto fs = install_native_tls(engine, image, main_thread_fs, process.tls);
+    const auto fs = install_native_tls(engine, process.images, main_thread_fs, process.tls);
     startup.entry = native_entry(engine, process, std::span(&image.name, 1), top, fs,
                                  callbacks, callbacks + 1, &startup.argument_record);
 }

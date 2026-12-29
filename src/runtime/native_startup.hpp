@@ -11,27 +11,31 @@
 #include "runtime/agc_post_sampler_uc_profile.hpp"
 #include "runtime/agc_viewport.hpp"
 #include <functional>
+#include <map>
 
 namespace ps5::runtime {
-// Each verifier qualifies a specific prefix of the entry stub. DT_INIT
+// Each verifier qualifies a specific prefix of the entry stub. Main DT_INIT
 // belongs to the entry stub, never to the runtime's constructor dispatch.
 struct NativePrefix {
     uint64_t slot;      // Absolute guest address of the selected import slot.
     uint64_t resume_pc; // Caller return address, distinct from INT3 resume RIP.
 };
 
-// Borrows the validated mapping through relocation and thread setup.
+// Borrow the same mappings through relocation and initial thread setup.
 struct NativeProcess {
-    const loader::Mapping& image;
+    std::span<const loader::Mapping> images;
     NativePrefix environment;
     uint64_t entry_pc, init_return;
     NativeTls tls;
     unsigned frame_bytes; // Stack consumed before a CRT call.
+    std::vector<loader::ModuleStartup> initializers; // Dependency-first, entry-owned main last.
 };
 
-// Validate against the immutable image before mapping. DT_INIT is guest-owned.
+// Only the scoped startup path supplies the original PRX bytes retained at
+// planning time. Other launchers keep the single-image contract.
+using NativeDependencies = std::map<std::string, std::vector<uint8_t>, std::less<>>;
 NativeProcess verify_native_process(const loader::Plan&, std::span<const uint8_t> file,
-                                    crt::Capabilities = {});
+                                    crt::Capabilities = {}, const NativeDependencies* = nullptr);
 
 // Require the callback forwarding call to use its own lazy import.
 NativePrefix verify_callback_prefix(const loader::Plan&, std::span<const uint8_t> file);

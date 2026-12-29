@@ -4,6 +4,7 @@
 #include "services/scoped_equeue.hpp"
 #include <functional>
 #include "ps5/loader.hpp"
+#include <set>
 
 namespace ps5::content { struct Tree; }
 
@@ -12,6 +13,10 @@ struct Constructor {
     uint64_t address;
     std::string_view owner;
 };
+
+// Resolve the loader-owned steps against relocated, file-backed guest code.
+std::vector<Constructor> startup_constructors(cpu::Engine&, const loader::Plan&,
+                                              std::span<const loader::ModuleStartup>);
 
 // The owner verifies the call site, reserves the byte following the trap
 // and writes RET there. Omission retains stop-before-handler behavior.
@@ -75,12 +80,14 @@ struct PreparedStartup {
 
 // Apply a checked plan to already mapped modules. The owner must separately
 // verify backing storage and ABI for every runtime data provider it admits.
+// Only the scoped launcher can certify shared, importer-independent traps.
 void relocate(cpu::Engine&, const loader::Plan&, PreparedStartup&,
-              std::span<const uint64_t> verified_data = {}, uint64_t tls_resolver = 0);
+              std::span<const uint64_t> verified_data = {}, uint64_t tls_resolver = 0,
+              const std::set<uint64_t>* scoped_traps = nullptr);
 
 // Generated ELF qualification only. Supply a fresh engine and immutable inputs.
 // Discard the engine on failure. No private ABI or service emulation.
-using GeneratedImages = std::map<std::string, std::vector<uint8_t>, std::less<>>;
+using GeneratedImages = NativeDependencies;
 PreparedStartup prepare_generated(cpu::Engine&, const loader::Plan&, const GeneratedImages&,
                                   std::span<const std::string> argv);
 unsigned start_generated(cpu::Engine&, const GeneratedImages&, std::span<const std::string> argv,

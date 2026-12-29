@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_layout.hpp"
+#include "loader/internal.hpp"
 #include "services/runtime_object.hpp"
 #include "services/protection.hpp"
 #include "runtime/generated_startup.hpp"
@@ -35,18 +36,56 @@ inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, con
     return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
 }
 
-// Only an offer from the active catalog can grant a return instruction.
-// A deferred slot, terminal service or object callback stays a stop.
-inline std::set<uint64_t> callable(const loader::Plan& plan, const services::NativeObjects& objects) {
+inline bool same_identity(const loader::SymbolIdentity& a, const loader::SymbolIdentity& b) {
+    return a.module == b.module && a.abi == b.abi && a.version == b.version &&
+           a.identifier == b.identifier && a.kind == b.kind;
+}
+
+// The loader translates each importer's suffix to a specific guest export.
+// Guest code retains its original mapping and never receives a runtime RET.
+inline bool guest_value(const loader::Binding& b, const loader::ScopedOffers& offers) {
+    const auto found = offers.guest.find(b.symbol);
+    if (found == offers.guest.end()) return false;
+    const auto& [owner, offered] = found->second;
+    return offered.identity.kind == loader::SymbolKind::function && owner->name == b.provider &&
+           same_identity(b.selected->identity, offered.identity) &&
+           b.selected->address == offered.address && !b.addend && b.value == offered.address &&
+           std::ranges::any_of(owner->module.segments, [&](const auto& s) {
+               const auto start = owner->bias + s.vaddr;
+               return (s.flags & 3) == 1 && b.value >= start && b.value - start < s.filesz;
+           });
+}
+
+inline bool runtime_offer(const loader::Binding& b, const loader::LinkOptions& catalog,
+                          const loader::ScopedOffers* offers) {
+    const auto& provider = *b.selected;
+    const auto& id = provider.identity;
+    if (offers) {
+        return b.provider == "runtime" && std::ranges::any_of(offers->runtime.providers, [&](const auto& p) {
+            return p.address == provider.address && same_identity(id, p.identity);
+        });
+    }
+    return std::ranges::any_of(catalog.native_dependencies, [&](const auto& dep) {
+        return dep.dependency == id.module && dep.abi == id.abi &&
+               id.version == std::to_string(dep.module_bits) + "/" + std::to_string(dep.library_bits) &&
+               std::ranges::any_of(dep.exports, [&](const auto& e) {
+                   return e.address == provider.address && e.kind == id.kind &&
+                          std::string_view(b.symbol).substr(0, 11) == e.nid;
+               });
+    });
+}
+
+inline void check_imports(const loader::Mapping& image, std::span<const loader::Binding> bindings,
+                          const services::NativeObjects& objects, const loader::LinkOptions& catalog,
+                          const loader::ScopedOffers* offers, std::set<uint64_t>& writes,
+                          std::set<uint64_t>& result) {
     using namespace loader;
-    const auto& image = plan.modules.front();
     const auto& m = image.module;
-    const auto catalog = provider_catalog(session_providers(&objects));
-    std::set<uint64_t> result, writes;
-    for (size_t i = 0; i < plan.bindings.size(); ++i) {
-        const auto& b = plan.bindings[i];
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const auto& b = bindings[i];
         const auto& r = m.relocations[i];
-        check(b.target == image.bias + r.vaddr && b.addend == r.addend && b.symbol_index == r.symbol &&
+        check(b.module == image.name && b.target == image.bias + r.vaddr &&
+              b.addend == r.addend && b.symbol_index == r.symbol &&
               std::ranges::any_of(m.segments, [&](const auto& s) {
                   return s.flags == 6 && s.memsz >= 8 && r.vaddr >= s.vaddr &&
                          r.vaddr - s.vaddr <= s.memsz - 8;
@@ -64,34 +103,60 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
         }
         check((r.type == 1 || r.type == 6 || r.type == 7) && (r.type == 7) == r.plt &&
               (r.type == 1 || !r.addend) && r.symbol && r.symbol < m.symbols.size() &&
-              m.symbols[r.symbol].name == b.symbol, "invalid_scoped_symbol");
+              !m.symbols[r.symbol].section && m.symbols[r.symbol].name == b.symbol, "invalid_scoped_symbol");
         if (b.deferred) {
             check(!b.selected, "invalid_deferred_call");
             continue;
         }
-        check(b.decision == BindingDecision::bound && scoped_value(b, &objects), "invalid_scoped_value");
+        check(b.decision == BindingDecision::bound && b.selected, "invalid_scoped_value");
         const auto& provider = *b.selected;
         const auto& id = provider.identity;
         check(id.identifier == b.symbol && b.symbol.size() == 15 && b.symbol[11] == '#' && b.symbol[13] == '#' &&
-              id.abi == m.abi && id.version && !id.version->empty() && id.module == b.required.module &&
-              id.abi == b.required.abi && id.identifier == b.required.identifier &&
-              id.kind == b.required.kind && id.version == b.required.version &&
-              std::ranges::any_of(catalog.native_dependencies, [&](const auto& dep) {
-                  return dep.dependency == id.module && dep.abi == id.abi &&
-                      id.version == std::to_string(dep.module_bits) + "/" + std::to_string(dep.library_bits) &&
-                      std::ranges::any_of(dep.exports, [&](const auto& e) {
-                          return e.address == provider.address && e.kind == id.kind &&
-                                 std::string_view(b.symbol).substr(0, 11) == e.nid;
-                      });
-              }), "invalid_scoped_provider");
-        if (id.kind == SymbolKind::data) {
-            check(!r.plt, "invalid_scoped_data");
+              id.abi == m.abi && id.version && !id.version->empty() && same_identity(id, b.required),
+              "invalid_scoped_provider");
+        if (id.kind == SymbolKind::data) check(!r.plt, "invalid_scoped_data");
+        if (provider.source == ProviderSource::guest) {
+            check(offers && guest_value(b, *offers), "invalid_scoped_guest_provider");
             continue;
         }
-        if (!extended_terminal(b.value) &&
-            std::ranges::none_of(scoped_calls, [&](auto c) { return c.pc == b.value && c.terminal; }))
-            result.insert(b.value);
+        check(scoped_value(b, &objects), "invalid_scoped_value");
+        check(runtime_offer(b, catalog, offers), "invalid_scoped_provider");
+        if (id.kind == SymbolKind::function) result.insert(b.value);
     }
+}
+
+// Two images may import the same terminal service. They share a verified
+// trap but must never receive a return instruction.
+inline bool returning(uint64_t pc) {
+    return !extended_terminal(pc) &&
+           std::ranges::none_of(scoped_calls, [pc](auto c) { return c.pc == pc && c.terminal; });
+}
+
+inline std::set<uint64_t> verified_traps(const loader::Plan& plan, const services::NativeObjects& objects) {
+    using namespace loader;
+    const auto catalog = provider_catalog(session_providers(&objects));
+    std::set<uint64_t> result, writes;
+    std::map<uint64_t, const NativeExport*> addresses;
+    std::span<const Binding> remaining = plan.bindings;
+    const bool multi = plan.modules.size() > 1;
+    for (const auto& image : plan.modules) {
+        // Each ELF has its own local IDs. Require the same qualified catalog
+        // export across images before allowing them to share a trap.
+        ScopedOffers offers;
+        if (multi) {
+            const auto& tags = image.native_imports;
+            for (const auto& ref : tags.symbols)
+                check(tags.modules.contains(ref.module) && tags.libraries.contains(ref.library) &&
+                      ref.symbol_index < image.module.symbols.size(), "invalid_native_tags");
+            check(qualify_scoped(plan, image, tags, catalog, offers, addresses).empty(),
+                  "invalid_scoped_provider");
+        }
+        const auto n = image.module.relocations.size();
+        check(n <= remaining.size(), "incomplete_bindings");
+        check_imports(image, remaining.first(n), objects, catalog, multi ? &offers : nullptr, writes, result);
+        remaining = remaining.subspan(n);
+    }
+    check(remaining.empty(), "binding_mismatch");
     return result;
 }
 }
@@ -101,15 +166,14 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
 inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::Plan& plan,
                                            std::span<const uint8_t> elf,
                                            const services::NativeObjects& objects,
-                                           StartupHeap arenas = StartupHeap::extended) {
+                                           StartupHeap arenas = StartupHeap::extended,
+                                           const NativeDependencies* dependencies = nullptr) {
     using scoped_detail::check;
     const auto process = verify_native_process(plan, elf, {
         .indirect_environment = true, .eager_environment = true,
-        .callback_load = true, .tls_resolver = scoped_tls_trap});
+        .callback_load = true, .tls_resolver = scoped_tls_trap}, dependencies);
     const auto& image = plan.modules.front();
-    const auto& m = image.module;
     constexpr uint64_t limit = 1ull << 47;
-    check(image.bias < limit && m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
     check(!image.name.empty() && image.name.size() <= page - 64 && image.name.find('\0') == image.name.npos,
           "native_argument_invalid");
     check(!objects.traps().empty() && objects.traps().begin()->first == object_base + 3 * page,
@@ -124,41 +188,52 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     };
     const bool needs_locale = scoped_detail::needs_locale(plan);
     scoped_detail::reserve_runtime(arenas, process.tls.pages, needs_locale, reserve);
+    // Check all pages against a single budget and reservation map before
+    // installing any of them. Partial writable tails are local to each ELF.
+    struct Load {
+        const loader::Segment& segment;
+        std::span<const uint8_t> file;
+        uint64_t start, extent;
+    };
+    std::vector<Load> loads;
     uint64_t budget = 256u << 20;
-    uint64_t tail = 0;
-    for (const auto& s : m.segments) {
-        if (!s.memsz) continue;
-        check(s.vaddr < limit - image.bias && s.memsz <= limit - image.bias - s.vaddr &&
-              s.filesz <= s.memsz && s.offset <= elf.size() && s.filesz <= elf.size() - s.offset &&
-              (!s.align || (std::has_single_bit(s.align) && !(image.bias % s.align))), "invalid_scoped_segment");
-        const auto start = image.bias + s.vaddr, end = start + s.memsz;
-        if (!s.flags) {
+    for (const auto& module : process.images) {
+        const auto& m = module.module;
+        check(module.bias < limit && m.symbol_error.empty() && !m.versioned, "unsupported_scoped_image");
+        const auto file = &module == &image ? elf : std::span<const uint8_t>(dependencies->at(module.name));
+        uint64_t tail = 0;
+        for (const auto& s : m.segments) {
+            if (!s.memsz) continue;
+            check(s.vaddr < limit - module.bias && s.memsz <= limit - module.bias - s.vaddr &&
+                  s.filesz <= s.memsz && s.offset <= file.size() && s.filesz <= file.size() - s.offset &&
+                  (!s.align || (std::has_single_bit(s.align) && !(module.bias % s.align))), "invalid_scoped_segment");
+            const auto start = module.bias + s.vaddr;
+            if (!s.flags) {
+                reserve(start, start + s.memsz);
+                continue;
+            }
+            check(!(start % page) && (s.flags == 1 || s.flags == 4 || s.flags == 5 || s.flags == 6),
+                  "unsupported_scoped_permissions");
+            const auto end = scoped_detail::segment_end(module, s, tail);
+            check(end - start <= budget, "scoped_mapping_limit");
+            budget -= end - start;
             reserve(start, end);
-            continue;
+            loads.push_back({s, file, start, end - start});
         }
-        check(!(start % page) && (s.flags == 1 || s.flags == 4 || s.flags == 5 || s.flags == 6),
-              "unsupported_scoped_permissions");
-        const auto rounded = scoped_detail::segment_end(image, s, tail);
-        check(rounded - start <= budget, "scoped_mapping_limit");
-        budget -= rounded - start;
-        reserve(start, rounded);
     }
     const auto prefix = process.environment;
-    const auto returns = scoped_detail::callable(plan, objects);
+    const auto service_traps = scoped_detail::verified_traps(plan, objects);
     const auto init = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     check(init != plan.bindings.end() && (init->type == 7 || init->type == 6) &&
           !init->deferred && init->required.module == "libc.prx" && init->symbol.starts_with("bzQExy189ZI#") &&
-          init->required.kind == loader::SymbolKind::function && returns.contains(init->value),
+          init->required.kind == loader::SymbolKind::function && service_traps.contains(init->value) &&
+          scoped_detail::returning(init->value),
           "invalid_scoped_init_env");
     const bool needs_defaults = std::ranges::any_of(scoped_detail::defaults_traps,
-        [&](auto trap) { return returns.contains(trap); });
+        [&](auto trap) { return service_traps.contains(trap) && scoped_detail::returning(trap); });
     if (needs_defaults) scoped_detail::reserve_defaults(reserve);
-    for (const auto& s : m.segments) {
-        if (!s.flags || !s.memsz) continue;
-        const auto start = image.bias + s.vaddr, end = start + s.memsz;
-        const auto extent = (end == tail ? end : (end + page - 1) & ~(page - 1)) - start;
-        map_startup_segment(engine, start, s, elf, extent);
-    }
+    for (const auto& load : loads)
+        map_startup_segment(engine, load.start, load.segment, load.file, load.extent);
 
     objects.map(engine);
     if (needs_locale) map_locale_tables(engine);
@@ -173,13 +248,18 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     startup.origin = gpu::Origin::live;
     auto verified = objects.addresses();
     verified.push_back(guard);
-    relocate(engine, plan, startup, verified, scoped_tls_trap);
+    relocate(engine, plan, startup, verified, scoped_tls_trap, &service_traps);
     services::verify_runtime_objects(engine.memory(), plan);
+    // The last step is the main CRT's own DT_INIT.
+    if (process.initializers.size() > 1)
+        startup.constructors = startup_constructors(engine, plan,
+            std::span(process.initializers).first(process.initializers.size() - 1));
     // Multiple slots may share one trap. Keep the exact CRT slot for the
     // first-call check even when another alias appears later in the plan.
     startup.targets.at(init->value) = &*init;
     startup.init_env = InitEnv{init->value, prefix.resume_pc};
-    for (const auto pc : returns) {
+    for (const auto pc : service_traps) {
+        if (!scoped_detail::returning(pc)) continue;
         check(startup.targets.contains(pc) && !startup.targets.contains(pc + 1) && pc % page != page - 1,
               "scoped_trap_collision");
         engine.write(pc + 1, std::array<uint8_t, 1>{0xc3});

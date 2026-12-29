@@ -12,7 +12,7 @@ validate = "--validate-runtime"
 timing_option = "PS5_EXPERIMENT_SCOPED_CPU_TIMING"
 
 
-def run(image, *options, status=1, slice_trace=None, timing=None):
+def run(image, *options, status=1, slice_trace=None, timing=None, prepare=False):
     env = os.environ.copy()
     env.pop(timing_option, None)
     if timing is not None:
@@ -20,7 +20,8 @@ def run(image, *options, status=1, slice_trace=None, timing=None):
     env.pop("PS5_TRACE_SCOPED_SLICES", None)
     if slice_trace is not None:
         env["PS5_TRACE_SCOPED_SLICES"] = "1"
-    result = subprocess.run([live, image, "--execute-scoped", *options],
+    mode = "--prepare-session" if prepare else "--execute-scoped"
+    result = subprocess.run([live, image, mode, *options],
                             capture_output=True, text=True, timeout=180, env=env)
     outputs = [json.loads(line) for line in result.stdout.splitlines()]
     if outputs and outputs[0].get("reason") == "backend_unqualified":
@@ -168,6 +169,55 @@ with tempfile.TemporaryDirectory() as tmp:
     assert worker["thread"] != main["thread"] and worker["result"] != main["result"]
     address = 0x60000000 - 24 + 8  # main FS minus TLS extent plus index offset
     assert main["result"] == address and report["current"]["args"][:4] == [address, address, 77, 0]
+
+    # Both libraries must finish initialization before main can read the
+    # snapshot from outer. The two importers use different local suffixes.
+    linked = root / "linked"
+    subprocess.run([fixture, linked, "1", "dependencies"], check=True)
+    (prepared,), _ = run(linked, prepare=True, status=0)
+    assert prepared["reason"] == "prepared" and not prepared["executed"] and not prepared["service_count"], prepared
+    (done,), (report,) = run(linked, validate)
+    assert done["executed"] and done["reason"] == "unresolved_call", done
+    assert report["current"]["nid"] == "BBBBBBBBBBB" and report["current"]["args"][:4] == [12, 77, 19, 0], report
+    exits = [r for r in report["history"] if r["nid"] == "8G2LB+A3rzg"]
+    assert len(exits) == 3 and exits[0]["trap_pc"] == exits[2]["trap_pc"] and exits[2]["result"] == 0
+    early, main, outer = [r for r in report["history"] if r.get("service") == "__tls_get_addr"]
+    assert early == report["history"][0] and early["result"] == outer["result"]
+    assert main["result"] != outer["result"] and main["trap_pc"] == outer["trap_pc"]
+    assert outer["return_pc"] // 4096 == exits[2]["return_pc"] // 4096 != main["return_pc"] // 4096
+
+    # Resume inside outer's initializer with inner already initialized.
+    state = root / "linked.ps5state"
+    run(linked, "--checkpoint-save", state, "--checkpoint-after-calls", "1", status=0)
+    (resumed,), (replayed,) = run(linked, "--checkpoint-load", state, validate)
+    assert resumed["reason"] == done["reason"] and replayed["current"]["args"] == report["current"]["args"]
+
+    # A valid dependency graph can still collide with the scoped heap.
+    conflict = root / "conflict"
+    subprocess.run([fixture, conflict, "1", "dependency-overlap"], check=True)
+    (bad,), _ = run(conflict, prepare=True)
+    assert bad["reason"] == "scoped_mapping_overlap" and not bad["executed"] and not bad["service_count"], bad
+
+    # Main passed the TLS pointer in RAX. Replace outer's push rbx and
+    # CALL with push rax and JMP, leaving a data address as the return PC.
+    library = linked / "Media/Modules/outer.prx"
+    original = library.read_bytes()
+    malformed = bytearray(original)
+    assert malformed[0x1100:0x1105] == bytes.fromhex("53 31 ff ff 15")
+    malformed[0x1100:0x1105] = bytes.fromhex("50 31 ff ff 25")
+    library.write_bytes(malformed)
+    (bad,), (trace,) = run(linked, validate)
+    assert bad["reason"] == "invalid_scoped_return" and trace["current"]["return_pc"] == main["result"], bad
+    library.write_bytes(original)
+
+    # Point the relocated initializer at its own writable slot. Preparation
+    # must reject the transitive dependency without running any guest code.
+    inner = linked / "Media/Modules/inner.prx"
+    malformed = bytearray(inner.read_bytes())
+    malformed[0x8810:0x8818] = malformed[0x8800:0x8808]
+    inner.write_bytes(malformed)
+    (bad,), _ = run(linked, prepare=True)
+    assert bad["reason"] == "invalid_initializer" and not bad["executed"] and not bad["service_count"], bad
 
     # A fault between imports must not be attributed to the last provider.
     fault = root / "fault"

@@ -118,8 +118,10 @@ uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv, uint6
     return sp;
 }
 
-std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& plan,
-                                      std::span<const loader::ModuleStartup> steps) {
+}
+
+std::vector<Constructor> startup_constructors(cpu::Engine& engine, const loader::Plan& plan,
+                                              std::span<const loader::ModuleStartup> steps) {
     std::map<std::string_view, const loader::Mapping*> images;
     std::map<uint64_t, const loader::Binding*> writes;
     for (const auto& image : plan.modules) images.emplace(image.name, &image);
@@ -196,11 +198,10 @@ std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& p
     }
     return calls;
 }
-}
-
 
 void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& startup,
-              std::span<const uint64_t> verified_data, uint64_t tls_resolver) {
+              std::span<const uint64_t> verified_data, uint64_t tls_resolver,
+              const std::set<uint64_t>* scoped_traps) {
     if (auto blockers = startup_blockers(plan, tls_resolver); !blockers.empty())
         throw std::runtime_error(blockers.front());
     // Compact validation and rollback must also leave service metadata intact.
@@ -216,8 +217,9 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
     auto& targets = compact ? staged_targets : startup.targets;
     auto& slots = compact ? staged_slots : startup.function_slots;
     // Reserve all typed targets first so lazy placement is independent of
-    // relocation order. Only the verified TLS resolver is importer-independent.
+    // relocation order. Never share a trap inherited from an earlier plan.
     const bool share_tls = tls_resolver && !targets.contains(tls_resolver);
+    const bool scoped = scoped_traps && startup.origin == gpu::Origin::live && targets.empty();
     for (const auto& b : plan.bindings) {
         if (!b.selected || b.selected->source != loader::ProviderSource::runtime) continue;
         const auto& provider = *b.selected;
@@ -232,10 +234,13 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
         auto [it, added] = targets.emplace(provider.address, &b);
         if (!added) {
             const auto& prior = it->second->selected->identity;
-            // startup_blockers checked each local suffix against the same
-            // libkernel export. The calling thread and index select the block.
+            // Scoped imports encode library and module IDs local to each ELF.
+            // The catalog has independently qualified both suffixes and PCs.
             const bool same = it->second->module == b.module && id.identifier == prior.identifier;
-            require((same || (share_tls && provider.address == tls_resolver)) &&
+            const bool alias = scoped && scoped_traps->contains(provider.address) &&
+                it->second->module != b.module && id.identifier.size() == 15 && prior.identifier.size() == 15 &&
+                id.identifier.compare(0, 11, prior.identifier, 0, 11) == 0;
+            require((same || alias || (share_tls && provider.address == tls_resolver)) &&
                     id.module == prior.module && id.abi == prior.abi &&
                     id.version == prior.version && id.kind == prior.kind,
                     "ambiguous_trap");
@@ -339,7 +344,7 @@ PreparedStartup prepare_generated(cpu::Engine& engine, const loader::Plan& plan,
     }
     const auto stack = layout.reserve(0x7fff0000 - 2 * page, 2 * page);
     const auto sp = arguments(engine, argv, stack + 2 * page);
-    startup.constructors = constructors(engine, plan, steps);
+    startup.constructors = startup_constructors(engine, plan, steps);
     if (!startup.constructors.empty()) {
         startup.landing = layout.reserve(0x70000000, page);
         engine.map(startup.landing, page, rx);
