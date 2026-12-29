@@ -13,6 +13,7 @@ using integer::mask;
 using integer::sext;
 namespace {
 constexpr uint64_t code = 0x100000, data = 0x200000;
+constexpr uint64_t code_size = 64 * 1024;
 using namespace native_reference;
 struct State {
     uint64_t lo[16][2]{}, hi[16][2]{}, r[16]{};
@@ -26,7 +27,7 @@ struct Model : State {
     uint8_t* xmm = reinterpret_cast<uint8_t*>(lo);
     uint8_t* high = reinterpret_cast<uint8_t*>(hi);
     struct {
-        bool text(uint64_t pc) const { return pc-code < 32768; }
+        bool text(uint64_t pc) const { return pc-code < code_size; }
     } memory;
     bool ok{}, scoped_ss{}, readonly{};
     template<bool Write> uint8_t* ram(uint64_t a, unsigned n) {
@@ -54,7 +55,7 @@ struct Model : State {
 };
 struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect; };
 #include "native_differential.hpp"
-static_assert(std::size(ops)*32 <= 32768);
+static_assert(std::size(ops)*32 <= code_size);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
 constexpr bool has_aes = true;
 #else
@@ -142,12 +143,12 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
 int main() try {
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
-    check(uc_mem_map(u,code,32768+6*4096,5));
+    check(uc_mem_map(u,code,code_size+6*4096,5));
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u,data,4096};
     // Unicorn may translate past a single-step stop. Populate adjacent
     // instructions before allowing any translated blocks to be cached.
-    auto address = [](unsigned i) { return i < 3 ? code+32768+i*8192+4095 : code+i*32; };
+    auto address = [](unsigned i) { return i < 3 ? code+code_size+i*8192+4095 : code+i*32; };
     for (unsigned i = 0; i < std::size(ops); ++i)
         check(uc_mem_write(u,address(i),ops[i].bytes,ops[i].length));
     unsigned accepted = 0, declined = 0;
