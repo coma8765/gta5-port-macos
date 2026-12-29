@@ -447,6 +447,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, librar
     return worker
 
 
+# https://github.com/coma8765/gta5-port-macos/blob/master/docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md#worker-cache
 def prepare(build, source, result):
     args = recipe(build)
     directory = build / '.arm-static'

@@ -1,0 +1,275 @@
+# Static ARM64 recompilation
+
+The local macOS launcher can compile x86-64 guest code **after selection and
+before execution**. The result is a signed build of `ps5_live` with ARM64 code
+for the selected executable and eligible application libraries. The generic
+build supplies the emulator. The compiler adds generated C++ for guest
+instructions and uses the build's Clang commands to produce native objects.
+
+Static compilation covers the instruction paths the compiler can discover
+and lower. The worker can still use checked FEX at runtime, including JIT
+compilation, and Unicorn for reference execution. Metal shader compilation
+has a [separate cache](../../experiments/live/window_shader_store.hpp).
+
+```mermaid
+flowchart TD
+    S["Picker or CLI"] --> X["Extract executable ranges and metadata"]
+    X --> K{"Valid cached worker?"}
+    K -->|Miss| G["Discover x86-64 instructions and emit C++"]
+    G --> B["Compile, link, sign and publish"]
+    K -->|Hit| P{"Launch requested?"}
+    B --> P
+    P -->|No| T["Print worker path"]
+    P -->|Yes| W["Launch signed worker"]
+    W --> A{"Does the loaded image match?"}
+    A -->|No| R["Stop before guest execution"]
+    A -->|Yes| D["Dispatch at the guest PC"]
+    D -->|Eligible entry| N["Run generated ARM64 code"]
+    D -->|Missing entry or no progress| F["Request checked execution"]
+    N -->|Continue| D
+    F -->|Progress| D
+```
+
+## Selection and launch
+
+[Static launch is opt-in][config]. Use a clean macOS arm64 Release build
+with Unix Makefiles, testing, `PS5_CPU`, `PS5_FEXCORE`, `PS5_FEX_CHECKED_IR`
+and `PS5_ARM_STATIC_LAUNCH` enabled. Disable `PS5_CPU_AUTO_PGO`. Keep the
+checked Unicorn return interface, fixed pages and service resume enabled.
+The generator uses Capstone 5. The [CI build recipe][ci] shows the worker
+flags. The [local picker][local] needs the build tree and compiler available.
+
+The initial build links an [empty program registry][unbound]. Two entry
+points feed the same [preparation helper][main].
+
+| Entry point | What happens |
+| --- | --- |
+| Picker with `PS5_EXPERIMENT_ARM_STATIC=1` | [Inspection][inspect] records the entry file's SHA-256. The [preloaded helper][standby] receives [one request][request] with the source path and digest, then replaces itself with `ps5_live --window SOURCE --auto`. Stop continues to address the same process. |
+| `tools/arm_prebuild.py --build-dir BUILD --source SOURCE` | Without `--launch`, the helper prepares the worker and prints its path. With `--launch`, it inspects the entry if no digest was supplied and replaces itself with the worker. The default arguments are `SOURCE --auto` for headless execution. |
+
+Use `--launch` to let the helper set `PS5_EXPERIMENT_ARM_STATIC=1` in the
+worker process. Printing a worker path leaves the calling shell unchanged.
+A digest mismatch during extraction stops the helper with `static_image_failed`,
+the [general error for a failed extractor process][extract-error].
+The [worker consumes the selection digest][pin] before qualification
+and [checks the entry again][verify] when loading the session. A mismatch
+at that stage reports `selected_executable_changed`.
+
+## Extraction
+
+[Every preparation][prepare] calls [`ps5_native_text`][extract], even on
+a cache hit. It takes a bounded snapshot, checks any supplied entry digest
+and asks the loader for the guest address layout. Each image needs
+[one file-backed executable range][ranges] containing its entry. The
+extractor records the range's guest base, bytes and entry address.
+It also writes callback slots, eligible read-only table data and
+[candidate instruction starts][seeds] from initialization, function
+symbols, relative relocations and unwind information.
+
+For a supported main executable with packaged dependencies, the loader
+[follows application libraries][libs] under `Media/Modules/`.
+The [manifest reader][manifest] checks the ordered indices,
+entry bounds and disjoint executable ranges. Each image gets its own
+discovery budget. All images share one worker.
+
+## Worker cache
+
+The helper computes the key before spending time on instruction discovery.
+Three checks answer different questions.
+
+| Question | Evidence |
+| --- | --- |
+| Did the user select this entry file? | The optional selection digest covers the entire main executable. |
+| Can this build reuse an existing worker? | The [build fingerprint][fingerprint] covers the recipe, selected tool and source inputs, Python version and build artifacts. The [cache key][prepare] adds the main base and entry, digests of the executable range, callbacks, tables and seeds, and ordered [library identities][library-id]. Each library contributes both whole-file and executable-range digests. |
+| Does the worker match the current mappings? | [Runtime admission](#runtime-admission) checks mapped bytes, including gaps without generated code. |
+
+Under a per-key lock, [`valid`][valid] checks ownership and permissions,
+the executable, the manifest key and binary digest, and the code signature.
+A hit skips generation, compilation, linking and signing. Extraction,
+verification, CPU qualification, admission and guest startup still take
+time. A changed build or input can cause a miss at the same source path.
+
+On a miss the helper builds in a private temporary directory. It checks
+the build fingerprint again and publishes `ps5_live` and `manifest.json`
+in `BUILD/.arm-static/<key>/`. The temporary extracted files and generated
+units are discarded. Treat this directory and the toolchain as trusted
+local inputs. Keep generated workers out of source control.
+
+## From guest instructions to ARM64
+
+1. **Discover reachable instructions.** [`discover`][discover] starts at
+   the entry, follows direct branch targets and keeps known continuations,
+   including the return PC of an indirect call. It then considers metadata
+   seeds and [callback and jump-table targets][providers]. Mandatory paths
+   take priority over optional proposals. The work has a limit of five
+   million decode attempts per image. Unvisited bytes can remain gaps.
+2. **Lower and group.** [`inventory`][inventory] checks instruction
+   boundaries and calls the [instruction lowerers][lower]. Supported
+   instructions become C++ operations. Deliberate checked exits such as
+   `CPUID` and unsupported forms leave gaps. Contiguous bytes become spans,
+   and blocks split at entry points, discontinuities or 64 instructions.
+3. **Select graphs and emit code.** [`select_static`][graphs] groups legal
+   edges without a training trace. The [main image needs a graph][required].
+   A library can remain [entirely checked][library-rule]. Graphs optimize a
+   subset of blocks. Other lowered blocks keep [ordinary or shared entry
+   points][entries]. The [emitter][units] distributes graphs and blocks
+   across 2 to 24 ordinary compilation units per image. When needed, an
+   [extra unit][resume-unit] contains [shared resume code][resume] for short
+   budgets and entry inside a block at an exact instruction start.
+   The [owner unit][combined] combines the images' address tables and
+   descriptors into a single program.
+4. **Build the worker.** [`compile_worker`][compile] reuses the CMake
+   compile command for `arm_native.cpp`, substituting each generated
+   header for `PS5_ARM_NATIVE_HEADER`. It links the resulting objects
+   ahead of the unbound archive member, applies an ad hoc signature with
+   the project entitlements and verifies the signature.
+
+## Runtime admission
+
+The [launcher][launch] validates the requested CPU configuration and
+qualifies the backend. In a static Automatic session, [the session
+setup][admission] requires a validated native program before the first
+guest instruction or checkpoint restore. The project calls the admitted
+program the **owner** because its dispatcher controls guest execution.
+
+[`Dispatcher::validate_generation`][validation] compares generated spans
+with guest memory. It also checks that each complete executable range is
+immutable and its SHA-256 matches the program descriptor. This includes
+the main image and every compiled-in library, even one with no generated
+blocks. Ambiguous matches fail. If the executable mappings change, the
+dispatcher invalidates the old authorization. [`admit`][admit] can only
+resume the originally admitted program. Failure of the required [initial
+check][require] stops the launch with `arm_program_not_admitted`.
+
+## Dispatch and checked execution
+
+[`FexExecutor::run_native`][run] passes guest registers, flags, the program
+counter (PC) and remaining instruction budget to [`Dispatcher::run`][dispatch].
+The dispatcher checks the mapping generation, fetch address, stop and
+service boundaries, budget, cancellation and GPU fences before looking up
+an entry by PC.
+
+* A generated block commits completed work and the next PC. If a guard
+  stops it partway through, the next lookup starts at the unexecuted
+  instruction.
+* A missing entry or zero progress can trigger a [checked FEX step][step].
+  A refill consumes no guest instruction. After progress, dispatch can
+  resume native execution at the new PC. If checked execution declines,
+  the [outer CPU loop][reference] can resume Unicorn with the guest state.
+* For some bounded slices the checked adapter handles the whole slice
+  or its last instruction. The adapter can also use generated code.
+
+For example, a block ending before `CPUID` can run natively. Checked code
+answers the guest CPU query. If the following PC has a usable generated
+entry, the dispatcher can return to ARM64 without building a new worker.
+
+## Verification
+
+From the repository root, set `BUILD` to the configured static build.
+The following checks use generated guests and need no game files.
+
+```sh
+cmake --build "$BUILD" --target ps5_live ps5run ps5_native_text scoped_validation_fixture
+ctest --test-dir "$BUILD" -R '^runtime\.(native_text|native_libraries|native_seeds|static_worker)$' --output-on-failure
+```
+
+[`runtime.static_worker`][test] compares service behavior with Unicorn,
+prepares the same input concurrently, switches A → B → A, rejects an
+incorrect worker, repairs a damaged manifest and checks that a change
+inside an uncompiled library gap changes the cache key.
+
+### Trace a generated guest twice
+
+Use the same Python environment as the build. This example asks the
+[generated guest][fixture] for one graphics submission. Validation triggers
+a [startup counter sample][submission] before rendering, so expect
+`submission_ready` and no flip. On the second run, look for
+`"cache_hit": true` and zero compile time in `ARM_PREBUILD`. Positive native
+charges show that generated code actually ran.
+
+```sh
+scratch="$(mktemp -d)"
+"$BUILD/scoped_validation_fixture" "$scratch/guest" 1 graphics
+for run in 1 2; do
+  PS5_ARM_LAUNCH_TIMING=1 python3 -B tools/arm_prebuild.py \
+    --build-dir "$BUILD" --source "$scratch/guest" --launch --auto \
+    --stop-after-first-submission --validate-runtime
+done
+```
+
+The temporary guest can be deleted after the check. The reusable worker
+is in the build directory. For an ordinary headless launch, set `SOURCE`
+to an authorized package or directory and run the helper without the
+submission stop.
+
+```sh
+PS5_ARM_LAUNCH_TIMING=1 python3 -B tools/arm_prebuild.py \
+  --build-dir "$BUILD" --source "$SOURCE" --launch --auto
+```
+
+| Signal | What it confirms |
+| --- | --- |
+| [`ARM_STATIC`][library-rule] | Per-image counts of decoded and lowered sites. The inventory records deliberate checked exits by mnemonic separately from `unsupported`. A site can execute many times or never run. |
+| [`ARM_PREBUILD`][main] | `cache_hit` and preparation timings. `emit_ms` includes discovery and generation. Parallel unit times overlap. `total_ms` ends before worker execution. |
+| [`ARM_STATIC_OWNER admitted=1`][require] | The program passed admission. Execution may still require checked work. |
+| [`ARM_OWNER` and `ARM_NATIVE`][counters] | At profiling boundaries, compare changes in cumulative owner runs and fallback requests with native charges and checked retirement. `ARM_NATIVE` starts with the sequence, probes, entries and native charges. The adapter can also run generated code. |
+| [`ARM_CHECKED_SUMMARY`][summary] | At [worker teardown][teardown] with detailed timing and at least one owner run, check `owners`, `native_charges`, `requests` and `checked_retired`. A fallback request need not retire any checked instructions. |
+| [`ARM_LAUNCH`][timing] | Worker entry, admission and first completed surface flip when reached. For a window, [`WINDOW first_presented=1`][presented] separately confirms presentation. |
+
+The [picker forwards][forward] the preparation and launch records when
+timing is enabled. Use the command line for detailed worker diagnostics.
+An Automatic session may never reach a profiling report. Setting
+[`PS5_FEX_TIMING=0`][detail] suppresses `ARM_OWNER` and `ARM_CHECKED_SUMMARY`.
+
+[config]: ../../src/cpu/targets.cmake#L191-L229
+[ci]: ../../.github/static-build.sh#L7-L20
+[local]: ../../apps/macos/CMakeLists.txt#L23-L34
+[unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
+[main]: ../../tools/arm_prebuild.py#L498-L582
+[inspect]: ../../apps/macos/SourceSession.mm#L47-L64
+[standby]: ../../apps/macos/Runner.mm#L74-L99
+[request]: ../../apps/macos/Runner.mm#L150-L172
+[pin]: ../../src/runtime/selected_executable.hpp#L35-L50
+[extract-error]: ../../tools/arm_prebuild.py#L46-L55
+[verify]: ../../experiments/live/scoped_live.cpp#L1828-L1836
+[prepare]: ../../tools/arm_prebuild.py#L451-L495
+[extract]: ../../src/cli/native_text.cpp#L88-L107
+[ranges]: ../../src/runtime/native_text.hpp#L23-L102
+[seeds]: ../../src/runtime/native_seeds.hpp#L13-L66
+[libs]: ../../src/runtime/native_text.hpp#L106-L139
+[manifest]: ../../tools/arm_prebuild.py#L140-L178
+[fingerprint]: ../../tools/arm_prebuild.py#L75-L108
+[library-id]: ../../tools/arm_prebuild.py#L125-L137
+[valid]: ../../tools/arm_prebuild.py#L323-L335
+[discover]: ../../tools/arm_static.py#L59-L215
+[providers]: ../../tools/arm_prebuild.py#L245-L267
+[inventory]: ../../tools/arm_native.py#L144-L209
+[lower]: ../../tools/arm_native.py#L32-L54
+[graphs]: ../../tools/native_graph.py#L166-L176
+[required]: ../../tools/arm_native.py#L855-L865
+[library-rule]: ../../tools/arm_native.py#L794-L803
+[units]: ../../tools/arm_prebuild.py#L204-L242
+[entries]: ../../tools/arm_native.py#L388-L399
+[resume-unit]: ../../tools/arm_native.py#L611-L622
+[resume]: ../../tools/arm_resume.py#L125-L207
+[combined]: ../../tools/arm_prebuild.py#L277-L320
+[compile]: ../../tools/arm_prebuild.py#L410-L447
+[launch]: ../../experiments/live/main.cpp#L442-L477
+[admission]: ../../experiments/live/scoped_live.cpp#L627-L639
+[validation]: ../../src/cpu/arm_native.cpp#L888-L958
+[admit]: ../../src/cpu/arm_native.cpp#L960-L969
+[require]: ../../experiments/live/fex_defaults.hpp#L26-L32
+[run]: ../../src/cpu/fexcore.cpp#L3078-L3178
+[dispatch]: ../../src/cpu/arm_native.cpp#L981-L1068
+[step]: ../../src/cpu/fexcore.cpp#L3187-L3234
+[reference]: ../../src/cpu/unicorn.cpp#L2441-L2534
+[test]: ../../tests/runtime/static_worker.py#L15-L135
+[fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L355-L372
+[submission]: ../../experiments/live/scoped_live.cpp#L948-L956
+[counters]: ../../src/cpu/fexcore.cpp#L2699-L2736
+[summary]: ../../src/cpu/fexcore.cpp#L770-L777
+[teardown]: ../../src/cpu/fexcore.cpp#L2246-L2249
+[detail]: ../../src/cpu/fexcore.cpp#L2156-L2166
+[timing]: ../../experiments/live/launch_timing.hpp#L32-L61
+[presented]: ../../experiments/live/window.mm#L123-L130
+[forward]: ../../apps/macos/Runner.mm#L39-L64

@@ -70,6 +70,7 @@ static void forwardTimings(NSPipe *pipe) {
     BOOL _stopRequested;
 }
 
+// https://github.com/coma8765/gta5-port-macos/blob/master/docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md#selection-and-launch
 - (void)preload {
 #if defined(STATIC_PYTHON) && defined(STATIC_PREBUILD) && defined(STATIC_BUILD)
     if (_standby || !ps5::runtime::static_selection_enabled()) return;
