@@ -8,7 +8,7 @@ After building with Unicorn, run `python3 tests/cpu/serialized.py build` for the
 * `build/ps5_serialized bench-pair` splits the same total work between two contexts with independent stacks and TLS. Each budget yield or service exit gives the other runnable context a turn. The switch count covers changes of guest context within ticks, summed across each 1,000-tick batch.
 * `build/ps5_serialized 42` replays scheduling seed 42. The full run covers seeds 0 through 99 and measures cancellation after both contexts have resumed and made progress.
 
-The diagnostic benchmark uses 16,384-instruction slices. The separate A/B session test deliberately uses two-instruction slices to force yields in tiny programs. See [integration evidence](../../docs/plan/ps5-macos-platform/STEP2.md) for the measured results.
+The diagnostic benchmark uses 16,384-instruction slices. The separate A/B session test deliberately uses two-instruction slices to force yields in tiny programs. See [integration evidence](../../docs/legacy/plan/ps5-macos-platform/STEP2.md) for the measured results.
 
 ## Step 1B CPU comparison
 
@@ -101,4 +101,4 @@ Rosetta cold p50/p95 were 7.80/10.25 ms and maximum cancellation 6.51 ms.
 The tick measures a synthetic subset. AVX, game cadence, real software speed,
 complete guest isolation and the guest service ABI remain unverified here.
 
-For the isolated data-only loop accelerator, see [experimental Rosetta CPU usage and results](../../docs/rosetta-cpu.md). The direct native probe above remains synthetic-only.
+For the isolated data-only loop accelerator, see [experimental Rosetta CPU usage and results](../../docs/legacy/rosetta-cpu.md). The direct native probe above remains synthetic-only.

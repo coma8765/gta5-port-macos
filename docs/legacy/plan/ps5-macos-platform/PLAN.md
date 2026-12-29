@@ -23,8 +23,8 @@ Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private
 | [Loader and providers](STEP5AB.md) | The main module has 3,223 relocations. The opt-in startup profile supplies the five eager writes | The unmodified static check still reports its own blockers. Compare counts within a named profile |
 | [CPU and bounded execution](STEP5C.md) | Generated isolation and scheduling tests gate private startup. The upload run took 4.707 seconds | Single-run timing varies. Sustained game performance is unknown |
 | [Application services](STEP5D.md) | The upload profile returned through 919 main services, including the virtual controller setup and graphics initialization | No confirmed guest controller sample or displayed frame |
-| [Renderer](../../../experiments/gpu/compare/README.md) | Generated workloads exercise shader translation, blending and resource reuse. Direct Metal was selected for this workload | No live workload comparison |
-| [Display and replay](../../../experiments/gpu/README.md#graphics-submission-bridge) | Generated V presents ordered flips. PS5S records a submission attempt and PS5G records generated frame history | Offline replay and generated presentation do not establish a live game frame |
+| [Renderer](../../../../experiments/gpu/compare/README.md) | Generated workloads exercise shader translation, blending and resource reuse. Direct Metal was selected for this workload | No live workload comparison |
+| [Display and replay](../../../../experiments/gpu/README.md#graphics-submission-bridge) | Generated V presents ordered flips. PS5S records a submission attempt and PS5G records generated frame history | Offline replay and generated presentation do not establish a live game frame |
 
 ## 1. Starting point and scope
 
@@ -80,7 +80,7 @@ Compile Objective-C++ display, input and audio adapters at the app boundary. Lin
 
 ### Available commands
 
-After the [Release build](../../../README.md), use a local image or application directory as `SOURCE`.
+After the [Release build](../../../../README.md), use a local image or application directory as `SOURCE`.
 
 ```sh
 build/ps5run inspect "$SOURCE" --json
@@ -137,7 +137,7 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 ### Step 2 — Open multiple content sources without modifying them
 
-**Completed for the [documented subset](../../../README.md).** Preserve the read-only directory and image implementations, bounded [zlib](https://zlib.net/manual.html) decompression, eight-block cache, nested traversal and active allocation bitmap validation. Continue testing checksums, contiguous and FAT-linked streams, UTF-16 names, traversal, truncation, overlapping allocations and cross-block reads.
+**Completed for the [documented subset](../../../../README.md).** Preserve the read-only directory and image implementations, bounded [zlib](https://zlib.net/manual.html) decompression, eight-block cache, nested traversal and active allocation bitmap validation. Continue testing checksums, contiguous and FAT-linked streams, UTF-16 names, traversal, truncation, overlapping allocations and cross-block reads.
 
 **Follow-up** — Add a missing up-case table fixture alongside the duplicate-table test. Distinguish structural validation of the [exFAT system entries](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification#72-up-case-table-directory-entry) from full Unicode case matching.
 
@@ -167,7 +167,7 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 ### Step 5 — Implement the guest process and platform services
 
-**Merged synthetic milestone.** [Fixture C](../../../tools/fixtures/C.S) calls `fixture_read` through a typed `GLOB_DAT` binding. The test stub returns to guest code, which checks the result, stack and destination bytes. Keep the two distinct payloads, short read, EOF, invalid handle, rejected copy with unchanged cursor, unregistered trap, cancellation and clean restart as regressions. Run the same handler on directory and nested image inputs.
+**Merged synthetic milestone.** [Fixture C](../../../../tools/fixtures/C.S) calls `fixture_read` through a typed `GLOB_DAT` binding. The test stub returns to guest code, which checks the result, stack and destination bytes. Keep the two distinct payloads, short read, EOF, invalid handle, rejected copy with unchanged cursor, unregistered trap, cancellation and clean restart as regressions. Run the same handler on directory and nested image inputs.
 
 #### 5A. Resolve startup imports
 
@@ -209,7 +209,7 @@ Use the [parallel service plan](../parallel-platform-services/PLAN.md) to invent
 
 ### Step 6 — Translate guest graphics and validate the first live frame
 
-**Merged offline milestone.** The [synthetic fragment test](../../../experiments/gpu/README.md#synthetic-fragment-test) interprets one decoded `V_MOV_B32` literal as an RGB multiplier in a fixed Metal shader. Keep the independent C1 inspection and headless pixel tests. The [offscreen backend comparison](../../../experiments/gpu/compare/README.md) keeps direct Metal for the synthetic workload. Both routes passed the pixel and fence checks. Live submissions remain unverified.
+**Merged offline milestone.** The [synthetic fragment test](../../../../experiments/gpu/README.md#synthetic-fragment-test) interprets one decoded `V_MOV_B32` literal as an RGB multiplier in a fixed Metal shader. Keep the independent C1 inspection and headless pixel tests. The [offscreen backend comparison](../../../../experiments/gpu/compare/README.md) keeps direct Metal for the synthetic workload. Both routes passed the pixel and fence checks. Live submissions remain unverified.
 
 #### 6A. Show a synthetic draw in a macOS window
 
@@ -222,26 +222,26 @@ Use the [parallel service plan](../parallel-platform-services/PLAN.md) to invent
 
 #### 6B. Present generated guest frames
 
-**First guest-submitted frame** — [Generated drawing variants of A and B](../../../experiments/gpu/README.md#generated-guest-frames) submit their own commands, shader literals and textures. The session checks guest ranges, snapshots the bytes for `ps5_gpu` and returns the completed fence before accepting a flip. The opt-in AppKit window presents the verified Metal readbacks. This experiment covers one synchronous submission per session.
+**First guest-submitted frame** — [Generated drawing variants of A and B](../../../../experiments/gpu/README.md#generated-guest-frames) submit their own commands, shader literals and textures. The session checks guest ranges, snapshots the bytes for `ps5_gpu` and returns the completed fence before accepting a flip. The opt-in AppKit window presents the verified Metal readbacks. This experiment covers one synchronous submission per session.
 
-**Synthetic renderer coverage** — The [shader pair and queue tests](../../../experiments/gpu/README.md#synthetic-shader-pair-and-queue) cover split register updates, translated vertex data, fragment sampling, texture versions and separate completion, flip and presentation records. A and B still submit once per session. [Generated guest M](../../../experiments/gpu/README.md#multiple-frames-in-one-synthetic-session) submits three frames in one session, changes RGB operations and reuses Metal resources across completed draws. [Synthetic capture and offline replay](../../../experiments/gpu/README.md#generated-submission-capture-and-offline-replay) record queue metadata, resource snapshots and fence events for A, B and M. Replay can run with CPU support disabled. Capture, replay and presentation from a running game remain unverified.
+**Synthetic renderer coverage** — The [shader pair and queue tests](../../../../experiments/gpu/README.md#synthetic-shader-pair-and-queue) cover split register updates, translated vertex data, fragment sampling, texture versions and separate completion, flip and presentation records. A and B still submit once per session. [Generated guest M](../../../../experiments/gpu/README.md#multiple-frames-in-one-synthetic-session) submits three frames in one session, changes RGB operations and reuses Metal resources across completed draws. [Synthetic capture and offline replay](../../../../experiments/gpu/README.md#generated-submission-capture-and-offline-replay) record queue metadata, resource snapshots and fence events for A, B and M. Replay can run with CPU support disabled. Capture, replay and presentation from a running game remain unverified.
 
 **Remaining renderer work** — Extend coverage from captured evidence while preserving the generated frame tests.
 
 1. **Decode commands.** Extend the verified packet reader in `src/gpu/commands.cpp`. Distinguish AGC library calls, command packets and display flips. Track queue order, register changes, indirect reads, address bounds, resource versions, tiling, formats and fences. Stop on unsupported operations with a packet offset. Use hand-built positive and negative cases for known fields and compare against independent recorded observations.
 2. **Translate a shader.** Use `src/gpu/shader/` to extend the existing typed vertex and fragment subset when a captured shader requires it. Check instruction lengths, operand values, lane masks, interpolation and resource bindings independently. Compare the supported subset with the [AMD ISA decoder](https://github.com/GPUOpen-Tools/isa_spec_manager) where architectures agree. Reject unsupported operations. Check a known shader result before testing rasterization.
-3. **Keep the measured backend.** Use [direct Metal for the synthetic workload](../../../experiments/gpu/compare/README.md). Repeat the MoltenVK comparison for representative larger targets, asynchronous frames or live submissions. Preserve exact clear colors, interior samples within one 8-bit level, correct fence order and the 1,000-draw warm p95 check. Retain cold setup and memory measurements.
+3. **Keep the measured backend.** Use [direct Metal for the synthetic workload](../../../../experiments/gpu/compare/README.md). Repeat the MoltenVK comparison for representative larger targets, asynchronous frames or live submissions. Preserve exact clear colors, interior samples within one 8-bit level, correct fence order and the 1,000-draw warm p95 check. Retain cold setup and memory measurements.
 4. **Integrate live presentation.** Reuse the Metal viewport. Cache pipelines by shader, state, translator version and device capabilities. Test buffer reuse, synchronization and teardown. Keep the original A and B startup regressions alongside the drawing variants.
 
 **Pass** — Both generated guests submit different frames, match independent readbacks and reach presentation. A missing resource or unsupported command stops with a precise offset before presenting a new frame.
 
 #### Step 6 Live. Present a frame from a running game
 
-**Generated video output** — [Guest V](../../../experiments/gpu/README.md#generated-video-output) opens the Step 5D virtual port, registers two 32×32 RGBA8 buffers and flips three guest-written frames through the shared Metal viewport. Tests distinguish headless completion from confirmed presentation. Registration and flips use a synthetic protocol. The game has yet to reach those calls.
+**Generated video output** — [Guest V](../../../../experiments/gpu/README.md#generated-video-output) opens the Step 5D virtual port, registers two 32×32 RGBA8 buffers and flips three guest-written frames through the shared Metal viewport. Tests distinguish headless completion from confirmed presentation. Registration and flips use a synthetic protocol. The game has yet to reach those calls.
 
-**[6 Live UI](../../../README.md#step-6-live-ui)** — The persistent macOS app runs inspection and bounded startup through the CLI workers. It shares a Metal viewport with the generated frame experiment. Sample presentations and startup reports are separate. The game frame milestone remains open.
+**[6 Live UI](../../../../README.md#step-6-live-ui)** — The persistent macOS app runs inspection and bounded startup through the CLI workers. It shares a Metal viewport with the generated frame experiment. Sample presentations and startup reports are separate. The game frame milestone remains open.
 
-**[Graphics submission bridge](../../../experiments/gpu/README.md#graphics-submission-bridge)** — The bounded runtime can snapshot a registered submission site and pass it to `ps5_gpu`. Generated tests exercise capture before decode, failure diagnostics and offline replay. The current live prefix initializes the user service and stops at `scePadInit`. No submission site has been verified there.
+**[Graphics submission bridge](../../../../experiments/gpu/README.md#graphics-submission-bridge)** — The bounded runtime can snapshot a registered submission site and pass it to `ps5_gpu`. Generated tests exercise capture before decode, failure diagnostics and offline replay. The current live prefix initializes the user service and stops at `scePadInit`. No submission site has been verified there.
 
 Use the [graphics handoff](../parallel-platform-services/PLAN.md#5-hand-off-to-graphics) after a verified submission. A graphics callback, texture upload or successful offline replay alone cannot earn presentation credit.
 

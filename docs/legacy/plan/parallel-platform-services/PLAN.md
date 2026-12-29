@@ -154,10 +154,10 @@ Snapshot of [master at 63687e6](https://github.com/coma8765/gta5-port-macos/comm
 | Profile | Deferred slots out of 406 | How to interpret the count |
 | --- | ---: | --- |
 | VideoOut, fixed inventory baseline | 396 | The #41 inventory identifies eight callable bindings and two bound diagnostic stops among the other ten slots |
-| UserService, latest merged startup mode | 395 | [Preparation checks](../../../tests/integration/live.py) include the UserService binding |
+| UserService, latest merged startup mode | 395 | [Preparation checks](../../../../tests/integration/live.py) include the UserService binding |
 | Texture layout, map and upload, branch evidence | 342 | Expected by the branch preparation tests. A bound slot may still stop, and one service may run many times |
 
-Use `profile(Through::video_out)` for the stable comparison in the [live profile](../../../experiments/live/profile.hpp). The default [static probe](../../../tests/integration/live_plan.cpp) selects a different profile. Keep the 396-identity baseline across 17 modules for ownership. Report each later profile separately. Static imports give no execution order.
+Use `profile(Through::video_out)` for the stable comparison in the [live profile](../../../../experiments/live/profile.hpp). The default [static probe](../../../../tests/integration/live_plan.cpp) selects a different profile. Keep the 396-identity baseline across 17 modules for ownership. Report each later profile separately. Static imports give no execution order.
 
 ## 1. Integrate the current branches
 
@@ -217,7 +217,7 @@ Each subsystem owns its files under `src/services/` or `src/gpu/` and its own te
 1. Select the first observed stop. Match the full typed provider, call site, argument registers, guest ranges and return frame. Keep image-specific observations in the experiment or tests.
 2. Run generated success, unsupported input, wrong binding, malformed memory, cancellation, budget exhaustion and restart cases. Verify registers, output bytes, guard bytes and session state. Rejected calls must have no unintended effects.
 3. Enable the reviewed handler in an opt-in profile. Resume through the guest return under the original deadline and dispatch budget. Preserve the previous profile for comparison. On mismatch disable that activation and retain the failing event.
-4. Test the merged candidate in separate [Release builds](../../../README.md#build-and-test) with CPU on and off. Record passed, failed and skipped tests. Include existing generated startup and replay regressions. The integrator alone performs qualified private runs with read-only input and checks the digest after teardown.
+4. Test the merged candidate in separate [Release builds](../../../../README.md#build-and-test) with CPU on and off. Record passed, failed and skipped tests. Include existing generated startup and replay regressions. The integrator alone performs qualified private runs with read-only input and checks the digest after teardown.
 5. Publish the observed return, next stop, remaining counts and evidence limits in the PR. Prioritize that next stop across the parallel backlog. Keep performance qualification separate from startup progress.
 
 **Acceptance per activation**
@@ -226,8 +226,8 @@ The expected result is consumed by guest code, previously verified milestones st
 
 ## 5. Hand off to graphics
 
-Use the merged [graphics submission bridge](../../../experiments/gpu/README.md#graphics-submission-bridge). Establish the import, trap, return PC and argument layout before registering a live site. Preserve a complete submission attempt as PS5S even if decoding fails. PS5G records retired generated draws. Keep all private captures local.
+Use the merged [graphics submission bridge](../../../../experiments/gpu/README.md#graphics-submission-bridge). Establish the import, trap, return PC and argument layout before registering a live site. Preserve a complete submission attempt as PS5S even if decoding fails. PS5G records retired generated draws. Keep all private captures local.
 
 At the first real submission, record the queue, caller, resource ranges and versions. Check whether the current format can represent them faithfully. Extend and version it if required. Replay offscreen and reduce the first failing packet, shader or resource lookup to a generated regression. Then trace a fresh draw through the registered display buffer, matching flip, completion and confirmed presentation. Only that final chain establishes a live frame.
 
-Keep [direct Metal](../../../experiments/gpu/compare/README.md) for the current workload. Repeat the comparison when real workloads, larger targets or asynchronous frames justify it. Report capture, replay, live presentation and sustained performance separately. The live milestone requires a running guest's own draw to reach the window through a verified flip.
+Keep [direct Metal](../../../../experiments/gpu/compare/README.md) for the current workload. Repeat the comparison when real workloads, larger targets or asynchronous frames justify it. Report capture, replay, live presentation and sustained performance separately. The live milestone requires a running guest's own draw to reach the window through a verified flip.

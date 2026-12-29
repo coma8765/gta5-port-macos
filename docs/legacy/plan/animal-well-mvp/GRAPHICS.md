@@ -4,7 +4,7 @@ This guide specifies proposed work for owners B, C and E in [the MVP plan](PLAN.
 
 ## B1. Define the decoder output
 
-Extend [command inspection](../../../src/gpu/commands.hpp) with a state reducer for the guest's PM4 command stream. Keep inspection available to diagnose unsupported commands. Keep synthetic triangle decoding as a separate control.
+Extend [command inspection](../../../../src/gpu/commands.hpp) with a state reducer for the guest's PM4 command stream. Keep inspection available to diagnose unsupported commands. Keep synthetic triangle decoding as a separate control.
 
 | Proposed record | Required contents | Lifetime |
 | --- | --- | --- |

@@ -142,7 +142,7 @@ Use identical explicit CMake settings, including
 on both revisions so these newer controls also appear in the older cache.
 
 Use the same three absolute paths as the [menu matrix](runtime-integration.md).
-Verify the rebuilt [indexed compiler](../tools/anyps5/README.md) supports
+Verify the rebuilt [indexed compiler](../../tools/anyps5/README.md) supports
 global windows before collecting evidence. The example uses a shell array.
 
 ```sh

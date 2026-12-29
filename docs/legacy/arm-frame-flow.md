@@ -2,7 +2,7 @@
 
 See [launch policy](arm-native.md). Generated primary launches always enable ARM native execution and the combined runtime. The live launcher prepares the image under
 a finite limit. The diagrams below describe the admitted path at GPU lag one.
-Labels in parentheses name the measured fields in [the outer clock](../tools/arm_outer_clock.py).
+Labels in parentheses name the measured fields in [the outer clock](../../tools/arm_outer_clock.py).
 
 ## Frame on the host
 

@@ -44,7 +44,7 @@ coverage must be measured separately.
    is 1822–1940 inclusive. Never add subsets, lookup counts or timer
    intervals to payloads. The timers include their own overhead and
    preemption. They do not measure removable CPU time.
-5. For [seeded sampling](../experiments/live/arm_pc_sample.md), set
+5. For [seeded sampling](../../experiments/live/arm_pc_sample.md), set
    `PS5_ARM_PC_SAMPLE=1822:1940` in the environment and vary
    `PS5_ARM_PC_ACTIVE_SEED`. Match the exact binary UUID. Classify only
    isolated window and address helpers as checks. Keep generated bodies

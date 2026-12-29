@@ -77,7 +77,7 @@ the [trusted local exporter](live-window.md). All six sessions use the same
 exporter. Each gets a fresh `shader-requests` path inside its private output
 directory, created by the renderer on first use. Keep these files local.
 
-To enable the [independent indexed compiler](../tools/anyps5/README.md#live-independent-indexed-draws),
+To enable the [independent indexed compiler](../../tools/anyps5/README.md#live-independent-indexed-draws),
 append all three flags to the matrix command with trusted absolute executable paths.
 
 ```sh

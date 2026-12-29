@@ -99,7 +99,7 @@ The launcher checks the trusted exporter's translator and Metal tools before
 opening the window. For a toolchain outside the exporter, set `METAL_BIN_DIR`
 to a stable directory containing `metal`, `metallib`, `metal-nm` and
 `air-validate`. Keep it available throughout play. If the translator rejects
-`--inline-precise --scalar-regions`, [build the current translator](../tools/anyps5/metal/compile-modules.md)
+`--inline-precise --scalar-regions`, [build the current translator](../../tools/anyps5/metal/compile-modules.md)
 with target `translate_stage` and use its build directory as `$EXPORTER/metal-build`.
 
 Supply a prepared shader library and a trusted local exporter as described
@@ -192,7 +192,7 @@ rebuildable compiler cache.
 The exact shader key retains all user registers. For the decoded plain
 vertex program and selectors `{0,1}`, compatible draws can move the vertex
 descriptor table when both records are identical. Fragment table relocation
-also requires an explicit [local instruction audit](../tools/anyps5/README.md#reviewed-fragment-tables).
+also requires an explicit [local instruction audit](../../tools/anyps5/README.md#reviewed-fragment-tables).
 All other user words, table contents and program identities still participate
 in matching. The normal range and storage-proof restrictions still apply.
 

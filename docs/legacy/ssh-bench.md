@@ -196,7 +196,7 @@ free disk space, compatible macOS and Metal, Xcode command-line tools,
 `/usr/bin/python3` (3.9+), and Rosetta 2 for the translated helper.
 Keep other CPU and GPU workloads off the server during measurement.
 
-Build locally with the [project prerequisites](../README.md#build-and-test)
+Build locally with the [project prerequisites](../../README.md#build-and-test)
 and the same dependencies used for the live workload, including the reviewed
 private collector and the matching Unicorn build. Use a dedicated, clean build
 directory. The opt-in portable launcher expects its tests beside the executable.

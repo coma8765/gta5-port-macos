@@ -8,7 +8,7 @@ profile stops before the entry stub calls `DT_INIT`.
 
 ## Identify the calls
 
-Follow each direct CALL in the [entry prefix](../../../src/runtime/native_startup.cpp)
+Follow each direct CALL in the [entry prefix](../../../../src/runtime/native_startup.cpp)
 through the corresponding PLT jump to the matching JUMP_SLOT relocation. The return
 addresses below are offsets from the relocated entry, independent of load bias.
 
@@ -50,7 +50,7 @@ oracle for the generated guest.
 
 ## Bounded result for `_init_env`
 
-Build in Release and use the [local runner](../../../README.md#step-5c-bounded-startup)
+Build in Release and use the [local runner](../../../../README.md#step-5c-bounded-startup)
 with `--execute-init-env`. The original `--execute` mode keeps its first-call stop.
 The new mode checks the protected definition, reserves the byte after its trap for
 an original RET stub and checks the second PLT slot before entry. Neither the
@@ -104,7 +104,7 @@ a synthetic guard and must stop before invoking it at exit.
 
 ### Reproduction and limits
 
-Use the [Release build](../../../README.md#build-and-test), then run
+Use the [Release build](../../../../README.md#build-and-test), then run
 `ctest --test-dir build -R 'runtime[.](bounded|native_boundary|live_backing)' --output-on-failure`.
 The original generated guest checks EAX after each registration and checks
 a memory marker before exit. With 65 distinct callbacks and no extra storage,
