@@ -115,7 +115,8 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_unsupported_integer_variants(self):
         for code in ('f066ff0f', '480fab17', '480fbae801', '0fabd0', 'f3480fbc07',
-                     '480fbcc1', 'c4e2e8f507', 'c4e268f5c1', '481907', '19c0',
+                     '480fbcc1', 'c4e2e8f507', 'c4e268f5c1', '481907', '1908', '1b08',
+                     '6619c0', '18c0', '4811c8', '481307', '48831001',
                      '831801', '6683d801', '4883d801', '80d801',
                      '66f7f1', '0fc8'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
@@ -140,7 +141,9 @@ class NativeInteger(unittest.TestCase):
                          '0fb707', '6683f8ff', 'ffc0', '48ffc8', '0f9507',
                          '0f4407', '48c1e002', 'd3e0', '99', 'f7f9', '48f7f9',
                          '48f7f1', '48f737', '4819c0', '81d8ffffffff', 'c4e2e8f5d1',
-                         '83d8ff', '4183d880', '83d87f', '83d800'):
+                         '83d8ff', '4183d880', '83d87f', '83d800',
+                         '4983d0ff', '4881d000000080', '481500000000',
+                         '19c0', '451bc1'):
                 insn = decode(code)
                 lines, targets, cc = native_integer.lower(insn)
                 self.assertEqual(targets, [insn.address + insn.size])
@@ -286,6 +289,29 @@ int main() {
     r[2] = 256;
     op_c4e2e8f5d1(m);
     assert(r[2] == 0 && m.flags == 0x40);
+
+    // Carry out when the immediate plus CF wraps, and signed overflow
+    // in both directions. Preserve the non-arithmetic flags.
+    m.left = 5;
+    r[8] = 0;
+    m.flags = 0x203;
+    op_4983d0ff(m);
+    assert(!r[8] && m.flags == 0x257);
+    r[0] = 1ULL << 63;
+    m.flags = 0x202;
+    op_4881d000000080(m);
+    assert(r[0] == 0x7fffffff80000000ULL && m.flags == 0xa07);
+    r[0] = INT64_MAX;
+    op_481500000000(m);
+    assert(r[0] == (1ULL << 63) && m.flags == 0xa96);
+
+    op_19c0(m);
+    assert(!r[0] && m.flags == 0x246);
+    r[8] = 0xffffffff80000000ULL;
+    r[9] = 1ULL << 32;
+    m.flags |= 1;
+    op_451bc1(m);
+    assert(r[8] == INT32_MAX && r[9] == (1ULL << 32) && m.flags == 0xa16 && !m.left);
 }
 '''
 
