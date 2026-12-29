@@ -714,7 +714,17 @@ int main() try {
             invalid(changed);
         };
         corrupt(33,gpu::generic_vertex_budget / 6); // unresolved UC still costs expanded indices
-        corrupt(53,0x240); // compute bank between draws
+        corrupt(53,0x240); // not a complete compute user restore
+        {
+            auto changed=input;
+            auto& pending=changed.commands.words;
+            pending.resize(55);
+            pending.insert(pending.end(),{0xc00c7600,0x240});
+            pending.resize(69);
+            invalid(changed); // restore cannot replace the pending draw
+            pending.insert(pending.end(),{0xc0031500,1,1,1,0x41});
+            invalid(changed); // no launch between the graphics bank and draw
+        }
         corrupt(55,0xc0064900); // release inside an unfinished draw run
         corrupt(wait-6,0x40000000);
         corrupt(wait,0xc0021019);

@@ -124,8 +124,11 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
         const bool graphics_user = n <= p.size() && scoped_graphics_user_write(p.first(n));
         // A new graphics bank may begin the next draw in the same pass.
-        // Only index setup and graphics user writes may precede that draw.
-        if (awaiting_draw && !graphics_user)
+        // A compute user restore may interrupt graphics setup. The draw
+        // remains mandatory and this write cannot authorize a dispatch.
+        const bool restore_compute = p[0] == 0xc00c7600 && n < p.size() &&
+                                     p[1] == 0x240 && p[n] != 0xc0031500;
+        if (awaiting_draw && !graphics_user && !restore_compute)
             require(p[0] == 0xc0036400 || p[0] == 0xc0002f00 || p[0] == 0xc0012600 ||
                     p[0] == 0xc0001300 || p[0] == 0xc0017a00 ||
                     p[0] == 0xc0033500 || p[0] == 0xc0042700);
