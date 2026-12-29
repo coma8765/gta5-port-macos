@@ -79,7 +79,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services43-np-callbacks/arm64-checked-fex-v1/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services43-np-callbacks/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -1699,6 +1699,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (thread != main_thread) ++progress.worker_calls;
         if (environment) initialized = true;
         complete_service();
+        // Callbacks and parked imports can resume through their own stubs.
+        // Offer only a normal image caller, after all service effects commit.
+        if (prepared && !bridge.active() &&
+            ScopedThreadExit::executable(image, progress.caller))
+            cpu::offer_scoped_return(engine, thread, exit, progress.caller);
     }
     throw std::runtime_error("cancelled");
 }

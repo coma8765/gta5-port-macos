@@ -203,6 +203,33 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
         for (auto id : {UC_X86_REG_FPCW, UC_X86_REG_FPSW, UC_X86_REG_FPTAG,
                         UC_X86_REG_FCS, UC_X86_REG_FDS, UC_X86_REG_FOP})
             transfer(id, 2);
+#ifdef PS5_NATIVE_SCOPED_RET
+        if (native_owner) {
+            // Preserve an unconsumed offer, never its host generation. A
+            // protection change can invalidate it even with identical code.
+            uint64_t caller = thread.service_epoch == shared_memory->text_epoch() ? thread.caller : 0;
+            ar(caller);
+            if (caller) {
+                uint64_t rip{}, rsp{};
+                check(uc_context_reg_read(thread.saved.get(), UC_X86_REG_RIP, &rip));
+                check(uc_context_reg_read(thread.saved.get(), UC_X86_REG_RSP, &rsp));
+                auto pc = thread.resumed_service, stack = thread.service_rsp;
+                ar(pc, stack);
+                const auto* trap = pc ? checked.immutable_text(engine.get(), pc - 1) : nullptr;
+                if (!trap || *trap != 0xcc || pc != rip || stack != rsp ||
+                    !checked.immutable_exec_range(caller, 1))
+                    throw std::runtime_error("checkpoint_scoped_return");
+                if (load) {
+                    // The scheduled host must still check the live C3, stack
+                    // word, caller mapping, budget and deadline at dispatch.
+                    thread.resumed_service = pc;
+                    thread.service_rsp = stack;
+                    thread.service_epoch = shared_memory->text_epoch();
+                    thread.caller = caller;
+                }
+            }
+        }
+#endif
     }
     if (load && executed) mark_started();
 }

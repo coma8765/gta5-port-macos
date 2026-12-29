@@ -7,6 +7,7 @@
 #include "queue_completion.hpp"
 #include "scoped_indexed_raster_queue.hpp"
 #include <array>
+#include <bit>
 #include <filesystem>
 #include <iostream>
 #include <tuple>
@@ -62,6 +63,70 @@ auto finish(Engine& cpu) {
     cpu.profile_frame(1);
     return std::tuple{a,b,x,y};
 }
+// Two rotated offers must survive without executing RET on the archive
+// thread. A changed stack word or stale text epoch still declines at dispatch.
+void scoped_returns(const std::string& path) {
+    constexpr auto stub = code + 0x20000;
+    constexpr auto scratch = stub + 16384;
+    auto setup = [&] {
+        auto cpu = fexcore();
+        enable_native_instruction_guard(*cpu);
+        cpu->map(code,8192,5);
+        cpu->write(code,image);
+        cpu->map(stub,4096,5);
+        cpu->write(stub,std::array<uint8_t,2>{0xcc,0xc3});
+        cpu->map(data,16384,6);
+        cpu->map(scratch,16384,6);
+        require(cpu->create(seed(0)) == 0);
+        require(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)));
+        return cpu;
+    };
+    auto slot = [](unsigned id) { return data + 4096 + id * 512; };
+    auto link = [&](Engine& cpu, unsigned id, uint64_t to) {
+        cpu.write(slot(id),std::bit_cast<std::array<uint8_t,8>>(to));
+    };
+    auto run = [](Engine& cpu, unsigned id, uint64_t budget) {
+        return cpu.run(id,budget,Clock::now()+std::chrono::seconds(5));
+    };
+    auto state = [](Engine& cpu, checkpoint::Archive& ar) {
+        require(checkpoint_native(cpu,ar) == std::vector<uint64_t>{seed(0).fs,seed(1).fs});
+    };
+    auto consume = [&](Engine& cpu, bool changed) {
+        if (changed) link(cpu,1,code);
+        for (unsigned id : {1,0}) {
+            auto e = run(cpu,id,2);
+            const auto target = changed ? code : seed(id).rip;
+            require(e.reason == Reason::budget && e.state.rip == target+2 &&
+                    e.state.rsp == slot(id)+8 && !e.state.rax);
+        }
+        cpu.profile_frame(2);
+    };
+    for (bool stale : {false,true}) {
+        auto cpu = setup();
+        require(cpu->create(seed(1)) == 1);
+        for (unsigned id : {0,1}) {
+            auto regs = seed(id);
+            regs.rip = stub;
+            regs.rsp = slot(id);
+            cpu->reset_thread(id,regs);
+            link(*cpu,id,seed(id).rip);
+            auto trap = run(*cpu,id,64);
+            require(trap.reason == Reason::service && trap.trap_pc == stub);
+            offer_scoped_return(*cpu,id,trap,seed(id).rip);
+        }
+        if (stale) cpu->protect_data(scratch,16384,4);
+        checkpoint::Archive(true).save(path.c_str(),{},[&](auto& ar){ state(*cpu,ar); });
+        consume(*cpu,false);
+        cpu.reset();
+        for (bool changed : {false,true}) {
+            auto restored = setup();
+            checkpoint::Archive(true).load(path.c_str(),{},[&](auto& ar){ state(*restored,ar); });
+            consume(*restored,changed);
+        }
+        std::filesystem::remove(path);
+    }
+}
+
 void options() {
     using namespace runtime::live_profile;
     auto parse = [](std::string flag) {
@@ -91,6 +156,11 @@ int main() try {
     struct Cleanup { std::string path; ~Cleanup(){ std::filesystem::remove_all(path); } } cleanup{root};
     using namespace runtime::live_profile;
     auto path = root + "/state";
+    if (arm_runtime_available()) {
+        std::cerr << "scoped_return_controls\n";
+        scoped_returns(path);
+        std::cerr << "scoped_return_done\n";
+    }
     checkpoint::Digest identity{};
     const auto queue_file = root + "/queue";
     {

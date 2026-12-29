@@ -50,6 +50,9 @@
 #if __has_include(<unicorn/x86-resident-dispatch.h>)
 #include <unicorn/x86-resident-dispatch.h>
 #define PS5_NATIVE_RESIDENT_DISPATCH 1
+#if defined(PS5_NATIVE_COMPILED_SERVICES) && defined(PS5_ARM_NATIVE_HEADER)
+#define PS5_NATIVE_SCOPED_RET 1
+#endif
 #endif
 
 #include <algorithm>
@@ -596,6 +599,9 @@ private:
         bool at_service{};
 #ifdef PS5_ARM_NATIVE_HEADER
         uint64_t resumed_service{};
+#ifdef PS5_NATIVE_SCOPED_RET
+        uint64_t service_epoch{}, service_rsp{}, caller{};
+#endif
 #endif
 #ifdef PS5_ARM_WORKER_SHADOW
         bool shadow_valid{};
@@ -1961,6 +1967,14 @@ private:
     }
 
 public:
+#ifdef PS5_NATIVE_SCOPED_RET
+    void offer_scoped_return(unsigned thread, const Exit& trap, uint64_t caller) {
+        auto& t = threads.at(thread);
+        if (admitted && t.resumed_service && t.resumed_service == trap.state.rip &&
+            trap.reason == Reason::service && trap.detail == "int3" && trap.trap_pc == t.resumed_service - 1)
+            t.caller = caller;
+    }
+#endif
     void reset_thread(unsigned thread, Registers regs) override {
 #ifdef PS5_ARM_WORKER_SHADOW
         discard_shadow(thread);
@@ -1970,6 +1984,9 @@ public:
         check(uc_context_save(engine.get(), slot.saved.get()));
 #ifdef PS5_ARM_NATIVE_HEADER
         slot.resumed_service = 0;
+#ifdef PS5_NATIVE_SCOPED_RET
+        slot.caller = 0;
+#endif
 #endif
         slot.service_stop = 0;
         slot.at_service = false;
@@ -2170,13 +2187,17 @@ public:
 
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
-        const auto& t = threads.at(thread);
-        const auto pc = trap.state.rip;
-        const auto rsp = trap.state.rsp;
-        constexpr auto low_canonical_end = uint64_t{1} << 47;
         if (trap.reason != Reason::service || trap.detail != "int3" ||
-            !pc || trap.trap_pc != pc - 1 || pc >= low_canonical_end) return decline_ret("trap");
-        if (!stop || stop == pc || stop == trap.trap_pc || stop >= low_canonical_end - 4111)
+            trap.trap_pc != trap.state.rip - 1) return decline_ret("trap");
+        return checked_service_ret(thread, budget, limit, stop, trap.state.rip, trap.state.rsp, false);
+    }
+
+    std::optional<Exit> checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
+                                             uint64_t stop, uint64_t pc, uint64_t rsp, bool loaded) {
+        const auto& t = threads.at(thread);
+        constexpr auto low_canonical_end = uint64_t{1} << 47;
+        if (!pc || pc >= low_canonical_end) return decline_ret("trap");
+        if (!stop || stop == pc || stop == pc - 1 || stop >= low_canonical_end - 4111)
             return decline_ret("stop");
         if (!rsp || (rsp & 7) || rsp >= low_canonical_end - 8) return decline_ret("rsp");
         if (!budget) return decline_ret("budget");
@@ -2185,7 +2206,10 @@ public:
         if (auto why = checked_return_mapping(pc, rsp, stop)) return decline_ret(why);
         uint64_t word{};
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
-        const bool read = resident == t.saved.get()
+        // A scoped quantum has already restored this thread, even when
+        // registers will be saved back to its context at every exit.
+        const bool live = loaded || resident == t.saved.get();
+        const bool read = live
             ? uc_x86_read_resident_stack_word(engine.get(), rsp, &word)
             : uc_mem_read(engine.get(), rsp, &word, sizeof(word)) == UC_ERR_OK;
 #else
@@ -2202,7 +2226,7 @@ public:
         std::array<uint64_t, 12> result;
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         auto* context = t.saved.get();
-        const bool committed = resident == context
+        const bool committed = live
             ? uc_x86_commit_resident_checked_ret(engine.get(), pc, rsp, stop, result.data())
             : uc_x86_commit_checked_ret(engine.get(), context, pc, rsp, stop, result.data());
 #else
@@ -2216,7 +2240,7 @@ public:
             const auto saved = t.saved.get();
             uint64_t rip{}, sp{};
             auto inspect = [&](int reg, uint64_t& value) {
-                return resident == saved ? uc_reg_read(engine.get(), reg, &value)
+                return (loaded || resident == saved) ? uc_reg_read(engine.get(), reg, &value)
                                          : uc_context_reg_read(saved, reg, &value);
             };
             if (inspect(UC_X86_REG_RIP, rip) != UC_ERR_OK || inspect(UC_X86_REG_RSP, sp) != UC_ERR_OK)
@@ -2332,6 +2356,11 @@ public:
                      [[maybe_unused]] arm_native::ScalarRun* scalar = nullptr) {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         auto& t = threads.at(thread);
+#ifdef PS5_NATIVE_SCOPED_RET
+        // Rotation leaves the offer on its own guest thread. Consume it
+        // before any early return, on the host selected by the scheduler.
+        const auto caller = std::exchange(t.caller, 0);
+#endif
         auto* context = t.saved.get();
 #ifdef PS5_ARM_WORKER_SHADOW
         const bool resume_shadow = worker_bank && std::exchange(t.shadow_valid, false);
@@ -2370,6 +2399,16 @@ public:
             if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
             if (deadline_expired(limit)) return {Reason::cancelled, state(), "deadline"};
         }
+#endif
+#ifdef PS5_NATIVE_SCOPED_RET
+        // Scoped execution has no stop at the caller. The validator debits
+        // remaining once on success. Restore the ordinary checkpoint below
+        // and execute the rest of this same quantum.
+        if (caller && !stop && !scalar && budget > 1 && !fence_host &&
+            t.service_epoch == shared_memory->text_epoch() &&
+            (!retire || shared_memory->has_gpu_fences()) &&
+            checked_service_ret(thread, budget, limit, caller, t.resumed_service, t.service_rsp, true))
+            executor->record_scoped_return();
 #endif
         executing = true;
         deadline = limit;
@@ -2575,8 +2614,15 @@ public:
         if (reason == Reason::stopped && !at_stop(regs.rip))
             return {Reason::fault, regs, "unexpected_halt"};
 #ifdef PS5_ARM_NATIVE_HEADER
-        if constexpr (PrimaryFex)
+        if constexpr (PrimaryFex) {
             t.resumed_service = reason == Reason::service && std::string_view(detail) == "int3" ? regs.rip : 0;
+#ifdef PS5_NATIVE_SCOPED_RET
+            if (t.resumed_service) {
+                t.service_epoch = shared_memory->text_epoch();
+                t.service_rsp = regs.rsp;
+            }
+#endif
+        }
 #endif
         t.at_service = reason == Reason::stopped && regs.rip == service_stop;
         return {reason, regs, detail,
@@ -3572,6 +3618,17 @@ std::vector<uint64_t> checkpoint_native(Engine& engine, ps5::checkpoint::Archive
     (void)ar;
 #endif
     throw std::runtime_error("checkpoint_native_owner");
+}
+
+void offer_scoped_return(Engine& engine, unsigned thread, const Exit& trap, uint64_t caller) {
+#ifdef PS5_NATIVE_SCOPED_RET
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) fex->offer_scoped_return(thread, trap, caller);
+#else
+    (void)engine;
+    (void)thread;
+    (void)trap;
+    (void)caller;
+#endif
 }
 
 bool prepare_arm_session(Engine& engine, Clock::time_point limit) {

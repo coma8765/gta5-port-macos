@@ -9,12 +9,14 @@ from capstone.x86_const import (X86_INS_JMP, X86_INS_LJMP, X86_INS_UD0, X86_INS_
 from fex_regions_aot import LIMIT, decoder
 
 
+MAX_DECODE_ATTEMPTS = 5_000_000
+
 _STOP = {CS_GRP_RET, CS_GRP_IRET, CS_GRP_INT, CS_GRP_PRIVILEGE}
 _TRAPS = {X86_INS_UD0, X86_INS_UD1, X86_INS_UD2, X86_INS_XABORT}
 _BRANCH = {CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_BRANCH_RELATIVE}
 
 
-def discover(data, base, entry, limit=500000, *, stats=None, seeds=(), providers=()):
+def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=(), providers=()):
     """Return unweighted rows for arm_native.inventory, from entry and proven seeds.
 
     A decoded instruction may still require checked execution. Leave lowering
@@ -23,7 +25,7 @@ def discover(data, base, entry, limit=500000, *, stats=None, seeds=(), providers
     if (not isinstance(data, (bytes, bytearray)) or
             any(type(v) is not int for v in (base, entry, limit)) or
             not 0 < len(data) <= 64 << 20 or not 0 < base <= entry < base + len(data) <= LIMIT or
-            not 0 < limit <= 500000):
+            not 0 < limit <= MAX_DECODE_ATTEMPTS):
         raise ValueError('invalid image range or instruction budget')
     data = bytes(data)
     end = base + len(data)

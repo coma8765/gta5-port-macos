@@ -18,7 +18,12 @@ def run(command, status, **settings):
 def owner(binary):
     result = run([binary], 0, PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1',
                  PS5_FEX_MULTIBLOCK='1', PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1')
-    rows = result.stderr.splitlines()
+    log = result.stderr
+    if 'scoped_return_controls' in log:
+        offers, log = log.split('scoped_return_done', 1)
+        admitted = [int(row.split()[2]) for row in offers.splitlines() if row.startswith('ARM_SCOPED_RET ')]
+        assert admitted == [2, 2, 1, 0, 0, 0], offers
+    rows = log.splitlines()
     counts = [[int(n) for n in row.split()[2:]] for row in rows if row.startswith('ARM_OWNER ')]
     assert len(counts) == 3 and counts[0] == counts[1], result.stderr
     native, checked, gaps = counts[-1]
