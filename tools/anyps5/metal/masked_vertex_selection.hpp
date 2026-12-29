@@ -1,6 +1,6 @@
 #pragma once
 
-#include "spirv.hpp"
+#include "vertex_read_helpers.hpp"
 #include <cstdint>
 #include <span>
 #include <unordered_map>
@@ -11,7 +11,8 @@ namespace bridge {
 // any(P) must enter the body. When P is false, skipping it is equivalent only
 // if the body has no effects and every value leaving it equals the bypass value.
 inline bool masked_vertex_selection(std::span<const uint32_t> code, uint32_t header,
-                                    uint32_t predicate, uint32_t skip) {
+                                    uint32_t predicate, uint32_t skip,
+                                    const std::unordered_set<uint32_t>& helpers) {
     using namespace spv;
     using Id = uint32_t;
     if (code.size() < 7 || code[0] != ((3u << 16) | OpSelectionMerge) ||
@@ -73,6 +74,13 @@ inline bool masked_vertex_selection(std::span<const uint32_t> code, uint32_t hea
         case OpLoad:
             if (n != 4) return false;
             break;
+        case OpFunctionCall:
+            if (n < 4 || !helpers.contains(a[3])) return false;
+            break;
+        case OpExtInst:
+            if (!pure_vertex_ext(a)) return false;
+            break;
+        case OpLogicalNot: case OpShiftLeftLogical: case OpFSub:
         case OpSelectionMerge: case OpAccessChain: case OpArrayLength:
         case OpBitFieldUExtract: case OpBitcast: case OpBitwiseAnd: case OpBitwiseOr:
         case OpBitwiseXor: case OpCompositeConstruct: case OpCompositeExtract:
