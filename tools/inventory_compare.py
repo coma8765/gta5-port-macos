@@ -10,7 +10,7 @@ The counts field covers individual decisions across mapped modules. Null means
 unknown. compact_relative_count is a separate total of ordinary RELATIVE
 records stored without individual decisions. It does not certify writes.
 entry_relocations counts raw ELF relocation types in the entry module only,
-separately for DT_RELA and DT_JMPREL (plt). The scan allows 1,048,576 records
+separately for DT_RELA and DT_JMPREL (plt). The scan allows 2,097,152 records
 combined and 256 types per table. It does not qualify targets or symbols for
 binding. A reason replaces unavailable counts. Mapping limits still apply.
 Deferred calls must stop before use. No execution or display is tested.

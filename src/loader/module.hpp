@@ -15,7 +15,8 @@ struct Segment {
     uint64_t align{};
 };
 
-inline constexpr size_t relocation_scan_limit = 1u << 20;
+// Bound both the per-image RELA + PLT scan (48 MiB) and plan-wide compact targets (32 MiB).
+inline constexpr size_t relocation_scan_limit = 1u << 21;
 
 struct Relative {
     uint64_t vaddr;

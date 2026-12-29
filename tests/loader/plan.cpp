@@ -922,23 +922,28 @@ static void check_compact(const fs::path& root) {
         check(small.blockers.empty() && !small.modules.at(0).module.compact_relative);
         check(small.bindings.size() == count && small.bindings.front().decision == BindingDecision::relative);
     }
+    constexpr size_t limit = 1u << 21;
     elf = load(root / "compact-limit");
     blocked(files, "relocation_scan_limit"); // One PLT record over the combined cap.
     put(elf, 256 + 72, 0);
+    corrupt(start + (limit - 1) * 24, UINT64_MAX, "invalid_relative");
     put(elf, start + 16, uint64_t(-0x800001));
     {
         auto full = build(files);
         check(full.blockers.empty() && full.bindings.empty());
         const auto& image = full.modules.at(0);
-        check(image.module.relative.size() == (1u << 20));
+        check(image.module.relative.size() == limit);
         check(image.module.relative.back().value(image.bias) == UINT64_MAX);
     }
     elf = load(root / "compact-main");
     files["child.so"] = load(root / "compact-child");
+    auto inventory = count_relocations(elf); // Combined scan one record above the old cap.
+    check(inventory.rela.at(8) == limit / 2 && inventory.plt.at(7) == 1);
     blocked(files, "child.so:relocation_scan_limit");
-    put(files.at("child.so"), 256 + 24, 524288 * 24);
+    put(files.at("child.so"), 256 + 24, limit / 2 * 24);
     auto pair = build(files);
     check(pair.blockers.empty() && pair.modules.size() == 2 && pair.bindings.size() == 2);
+    check(pair.modules[0].module.relative.size() + pair.modules[1].module.relative.size() == limit);
 }
 
 int main(int argc, char** argv) {
