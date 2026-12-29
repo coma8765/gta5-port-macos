@@ -191,7 +191,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     using scoped_detail::check;
     std::optional<ScopedCpuTiming> timing;
     if (options.skip_draw_flips || ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
+    auto* const validation = progress.validation.get();
     auto complete_service = [&] {
+        if (validation) validation->completed();
         ++progress.calls;
         if (timing) timing->completed();
     };
@@ -542,7 +544,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // Checkpoint replay retains its original scheduler and context lifetime.
     if (!options.enabled() && cpu::arm_native_active(engine))
         cpu::prepare_arm_session(engine, session.current_deadline());
-    auto* const validation = progress.validation.get();
     auto comparisons = ScopedCompareProgress::open();
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
@@ -590,7 +591,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& exit = event.exit;
         const auto& regs = exit.state;
         const auto pc = exit.trap_pc;
-        if (validation) validation->select(thread, exit);
+        if (validation) validation->select(thread, exit, progress.events, progress.calls);
         progress.pc = regs.rip;
         progress.trap = pc;
         progress.caller = 0;
@@ -685,6 +686,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     value, via_ret)) return;
             check(thread != main_thread, via_ret ? "scoped_main_exit" : "scoped_exit");
             schedule.finish(thread, value);
+            if (validation) validation->retired();
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
@@ -694,6 +696,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (value) {
                 check(thread != main_thread, "scoped_exit");
                 schedule.finish(thread, *value);
+                if (validation) validation->retired();
                 ++progress.workers_exited;
             }
             continue;
@@ -1357,6 +1360,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const bool fallback = pc >= fallback_base && pc < fallback_end;
                 if (fallback) checked_fallback_offer(pc, b);
                 const auto result = kernel_wait(session.waits, queues, engine.memory(), *operation, event, progress.caller);
+                if (validation && *operation == KernelWait::sleep)
+                    validation->sleep(uint32_t(regs.rdi), !result);
                 if (!result) continue;
                 value = *result;
                 if (fallback) {
