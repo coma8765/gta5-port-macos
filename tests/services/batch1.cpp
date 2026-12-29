@@ -77,10 +77,16 @@ void semaphore_evidence() {
             check(rows[5].before.count==1 && rows[5].after.count==0);
             check(evidence.busy.total==1 && evidence.busy.rows[0].repeats==1000);
         }
-        check(!b.dispatch("R1Jvn8bSCW8",m,args));
-        check(!b.dispatch("188x57JYp0g",m,create) && poll()==Batch1::missing);
+        evidence.event = 20;
+        evidence.thread = 4;
+        args.rsi = 3;
+        check(signal()==Batch1::invalid);
+        args.rsi = 1;
+        check(!b.dispatch("R1Jvn8bSCW8",m,args) && poll()==Batch1::missing);
+        b.next = handle; // Force reuse of the retired handle.
+        check(!b.dispatch("188x57JYp0g",m,create));
         if (enabled) {
-            check(evidence.transitions.rows[7].generation==2 && evidence.transitions.rows[8].generation==1);
+            check(evidence.transitions.rows[8].generation==1 && evidence.transitions.rows[9].generation==2);
             std::ostringstream out;
             evidence.report(out);
             check(out.str().find(R"("woken":1)")!=std::string::npos);
@@ -88,16 +94,63 @@ void semaphore_evidence() {
                   out.str().find("987654321")==std::string::npos);
         }
         args.rdi = m.get(384);
-        for (unsigned i=0; i<20; ++i) check(!signal() && !poll());
+        for (unsigned i=0; i<20; ++i) check(!signal() && !poll() && poll()==Batch1::busy);
+        args.rsi = 2;
+        check(!signal() && b.try_semaphore(Batch1::wait_sema_nid,m,args,700)==0);
+        check(!b.dispatch("R1Jvn8bSCW8",m,args) && signal()==Batch1::missing);
         return std::pair{m.data,m.reads};
     };
     const auto disabled = exercise(false);
     check(!evidence.transitions.total && !evidence.busy.total);
+    std::ostringstream empty;
+    evidence.report(empty);
+    check(evidence.generations.empty() && empty.str().empty());
     evidence = {};
     check(exercise(true)==disabled);
     std::ostringstream out;
     evidence.report(out);
-    check(out.str().find(R"("evicted":17)")!=std::string::npos);
+    check(out.str().find(R"("evicted":22)")!=std::string::npos);
+    check(out.str().find(R"("busy":{"evicted":5)")!=std::string::npos);
+    check(evidence.generations.size()==2);
+    const auto& first = evidence.generations[0];
+    check(first.first.operation=="create" && first.count==-1 && first.busy_polls==1000);
+    check(first.first_signal.event==10 && first.first_signal.thread==3 && first.first_signal.result==0);
+    check(first.last_signal.event==20 && first.last_signal.thread==4 && first.last_signal.result==Batch1::invalid);
+    check(first.signals==2 && first.failed_signals==1 && first.signal_units==2 && first.failures==2);
+    check(first.direct_wakes==1 && first.deferred_returns==1 && first.polls==1 && first.consumed_units==2);
+    const auto& second = evidence.generations[1];
+    check(second.signals==21 && second.busy_polls==20 && second.waits==1 && second.consumed_units==22);
+    check(second.failed_signals==1 && second.last_signal.result==Batch1::missing);
+    check(out.str().find(R"("first_signal":{"event":10,"service_count":8,"thread":3)")!=std::string::npos);
+    check(out.str().find(R"("worker_generation":null)")!=std::string::npos);
+    check(out.str().find(R"("consumptions":2,)")!=std::string::npos);
+}
+void semaphore_generation_limit() {
+    Memory m;
+    Batch1 b;
+    SemaphoreEvidence evidence;
+    b.evidence = &evidence;
+    cpu::Registers create{.rdi=384,.rsi=200,.r8=2};
+    check(!b.dispatch("188x57JYp0g",m,create));
+    cpu::Registers early{.rdi=m.get(384),.rsi=3};
+    check(b.dispatch("4czppHBiriw",m,early)==Batch1::invalid);
+    early.rsi = 1;
+    for (size_t i=0; i<SemaphoreEvidence::generation_limit; ++i) {
+        check(!b.dispatch("188x57JYp0g",m,create));
+        cpu::Registers current{.rdi=m.get(384)};
+        check(!b.dispatch("R1Jvn8bSCW8",m,current));
+    }
+    cpu::Registers unknown{.rdi=987654321,.rsi=1};
+    check(b.dispatch("4czppHBiriw",m,unknown)==Batch1::missing);
+    check(!b.dispatch("4czppHBiriw",m,early));
+    check(evidence.generations.size()==SemaphoreEvidence::generation_limit);
+    check(evidence.generations.front().first_signal.result==Batch1::invalid);
+    check(evidence.generations.front().count==1 && evidence.generations.front().signals==1);
+    std::ostringstream out;
+    evidence.report(out);
+    check(out.str().find(R"("truncated":1,"unknown_operations":1,"unknown_signals":1)")!=std::string::npos);
+    check(out.str().find("987654321")==std::string::npos);
+    check(out.str().find(R"("first_signal":null,"last_signal":null)")!=std::string::npos);
 }
 void parked_semaphores() {
     Memory m;
@@ -134,7 +187,7 @@ void parked_semaphores() {
     b.waits.clear();
     b.semas.clear();
     checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(b); });
-    check(!evidence.transitions.total);
+    check(!evidence.transitions.total && evidence.generations.empty());
     check(b.ready(81) && wait(81)==0 && b.deadline(80) && !wait(82));
     check(evidence.transitions.rows[0].operation == "resume" && evidence.transitions.rows[0].before.ready == 1);
     check(!b.dispatch("4czppHBiriw",m,signal) && b.ready(82) && wait(82)==0 && !b.ready(80));
@@ -146,6 +199,13 @@ void parked_semaphores() {
     check(timeout.operation == "resume" && timeout.outcome == "timeout" && timeout.result == Batch1::expired);
     check(!wait(81) && !b.dispatch("R1Jvn8bSCW8",m,signal));
     check(wait(81)==Batch1::base+13 && b.waits.empty() && wait(81)==Batch1::missing);
+    check(evidence.generations.size()==1);
+    const auto& loaded = evidence.generations.front();
+    check(loaded.direct_wakes==2 && loaded.deferred_returns==3 && loaded.consumed_units==2);
+    check(loaded.failures==3 && loaded.count==-1);
+    std::ostringstream out;
+    evidence.report(out);
+    check(out.str().find(R"("provenance":"loaded")")!=std::string::npos);
     const auto n = evidence.transitions.total;
     check(evidence.transitions.rows[n-3].after.deleted == 1 &&
           evidence.transitions.rows[n-2].result == Batch1::base+13 &&
@@ -158,6 +218,7 @@ struct Schedule {
 }
 int main(int argc, char**) {
     semaphore_evidence();
+    semaphore_generation_limit();
     parked_semaphores();
     Memory m;
     Batch1 b;
