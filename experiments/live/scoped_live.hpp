@@ -15,6 +15,7 @@ namespace ps5::runtime::live_profile {
 struct Checkpoints {
     const char *load{}, *save{}, *capture{}, *gpu_directory{};
     const char *shader_library{}, *shader_requests{}, *shader_exporter{}, *shader_store{};
+    std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
     std::string_view nid;
     uint64_t calls{}, submissions{}, before_event{};

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-from threading import Barrier
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -120,15 +120,56 @@ class SchedulingTests(unittest.TestCase):
             seen.append((stage, source["module"]))
             started.wait(timeout=5)
 
-        prepare_stages(draws, compile_stage, 2)
+        results = prepare_stages(draws, compile_stage, 2, lambda index, workers: index)
+        self.assertEqual(results, [0, 1])
         self.assertCountEqual(seen, [("vertex", "a.spv"), ("fragment", "b.spv")])
+
+    def test_ready_pair_links_while_unrelated_stage_runs_within_one_budget(self):
+        def module(name):
+            return {"module": name + ".spv", "module_sha256": name}
+
+        draws = [{"vertex": module("shared"), "fragment": module(fragment)}
+                 for fragment in ("slow", "fast", "last")]
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs):
+                first = Event()
+                linked = Event()
+                workers_seen = set()
+                order = []
+
+                def translate(stage, source):
+                    workers_seen.add(get_ident())
+                    name = source["module_sha256"]
+                    if name == "slow" and jobs > 1:
+                        first.set()
+                        self.assertTrue(linked.wait(timeout=5))
+                    if name == "last":
+                        self.assertTrue(linked.is_set())
+
+                def link(index):
+                    workers_seen.add(get_ident())
+                    if index == 1:
+                        if jobs > 1:
+                            self.assertTrue(first.wait(timeout=5))
+                        linked.set()
+                    return index
+
+                def prepare(index, pool):
+                    order.append(index)
+                    return pool.submit(link, index)
+
+                results = prepare_stages(draws, translate, jobs, prepare)
+                self.assertEqual([f.result() for f in results], [0, 1, 2])
+                self.assertEqual(order[0], 1 if jobs > 1 else 0)
+                self.assertEqual(len(workers_seen), jobs)
 
     def test_stage_worker_error_bubbles_up(self):
         def fail(stage, source):
             raise ValueError("translation failure")
 
         with self.assertRaisesRegex(ValueError, "translation failure"):
-            prepare_stages([{"vertex": {"module": "a.spv", "module_sha256": "a"}}], fail, 2)
+            prepare_stages([{"vertex": {"module": "a.spv", "module_sha256": "a"}}], fail, 2,
+                           lambda *_: self.fail("invalid stage reached a pair"))
 
 
 class AbiTests(unittest.TestCase):

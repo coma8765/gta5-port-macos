@@ -12,7 +12,6 @@
 #include "progression.hpp"
 #include "realtime_launch.hpp"
 #include "macos/runtime_worker.hpp"
-#include "runtime/submission_registration.hpp"
 #include "runtime/selected_executable.hpp"
 #include <fcntl.h>
 #ifdef PS5_SSH_BENCH
@@ -21,7 +20,6 @@
 #include "../gpu/diagnostics.hpp"
 #include "../gpu/save.hpp"
 
-#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <sstream>
 #include <cerrno>
@@ -130,6 +128,7 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
         } else if (option == "--shader-exporter" && options.shader_exporter.empty() &&
                    index + 1 < argc && *argv[index+1] && !std::string_view(argv[index+1]).starts_with("--")) {
             options.shader_exporter = ps5::runtime::live_profile::explicit_window_exporter(argv[++index], argv[1]);
+            options.shader_game = argv[1];
         } else if (option == "--shader-requests" && options.shader_requests.empty() &&
                    index + 1 < argc && *argv[index + 1] &&
                    !std::string_view(argv[index + 1]).starts_with("--")) {
@@ -175,53 +174,6 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
     return options;
 }
 
-}
-namespace ps5::runtime::live_profile {
-// Serialize from the same bytes written by --capture-submission. Extra
-// receipt fields remain compatible with the ordered replay registration input.
-std::string registration_receipt(const ps5::runtime::Result& result, std::span<const uint8_t> bytes) {
-    const auto& registration = result.submission_registration;
-    if (!registration) return R"({"status":"registration_not_observed"})";
-
-    std::ostringstream out;
-    try {
-        const auto& capture = *result.submission_for_file();
-        const auto decoded = ps5::runtime::decode_dynamic_frame_metadata(capture);
-        if (!decoded.frame) return R"({"status":"frame_not_decoded"})";
-        const auto& frame = *decoded.frame;
-        const auto attachment = ps5::runtime::match_registered_attachment(frame, *registration);
-        std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
-        CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
-        const bool legacy = !registration->start && registration->addresses.size() == 2;
-        out << R"({"status":"matched","version":)" << (legacy ? 1 : 2)
-            << R"(,"capture_sha256":")" << std::hex << std::setfill('0');
-        for (const auto byte : digest) out << std::setw(2) << unsigned(byte);
-        out << std::dec << R"(","queue":)" << capture.queue_id
-            << R"(,"sequence":)" << capture.sequence << R"(,"submit_pc":)" << capture.submit_pc
-            << R"(,"dcb_address":)" << capture.commands.address
-            << R"(,"dcb_words":)" << capture.commands.words.size()
-            << R"(,"handle":)" << registration->handle << R"(,"slot":)" << frame.flip.buffer;
-        if (!legacy) out << R"(,"slot_start":)" << registration->start;
-        out << R"(,"slot_addresses":[)";
-        for (size_t i = 0; i < registration->addresses.size(); ++i)
-            out << (i ? "," : "") << registration->addresses[i];
-        out << R"(],"flip_packet_word_offset":)" << frame.flip.offset
-            << R"(,"attachment_draw_word_offset":)" << attachment.draw_offset
-            << R"(,"address":)" << attachment.surface.address << R"(,"width":)" << attachment.surface.width
-            << R"(,"height":)" << attachment.surface.height
-            << R"(,"row_bytes":)" << attachment.surface.width * 4;
-        if (result.submission_suspend_after)
-            out << R"(,"queue_initial_state":"after_suspend","suspend_after_sequence":)"
-                << *result.submission_suspend_after;
-        out << '}';
-    } catch (const ps5::gpu::Error& error) {
-        out << R"({"status":"rejected","reason":)" << std::quoted(error.reason) << '}';
-    }
-    return out.str();
-}
-
-}
-namespace {
 using ps5::runtime::live_profile::registration_receipt;
 
 void print(const ps5::runtime::LiveReport& report, const char* file_status = "none",
@@ -520,19 +472,26 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 profile::RealtimeOptions shaders;
                 shaders.shader_library = options.shader_library ? std::filesystem::path(options.shader_library)
                     : std::filesystem::path(LIVE_BUILD).parent_path() / "optimized";
-                shaders.shader_exporter = profile::automatic_window_exporter(
-                    automatic, window != nullptr, options.enabled(), options.shader_library != nullptr,
-                    std::getenv("PS5_WINDOW_SHADER_EXPORTER"), std::getenv("METAL_BIN_DIR"), argv[1]);
-                if (!shaders.shader_exporter.empty())
+                shaders.shader_game = argv[1];
+                if (auto tools = profile::automatic_window_tools(
+                        automatic, window != nullptr, options.enabled(), options.shader_library != nullptr,
+                        std::getenv("PS5_WINDOW_SHADER_EXPORTER"), std::getenv("METAL_BIN_DIR"), shaders.shader_game)) {
+                    if (tools->error.empty()) shaders.shader_exporter = tools->root;
+                    else {
+                        shaders.shader_compiler_error = tools->error;
+                        std::cerr << "RT_SHADER_COMPILER reason=" << tools->error << '\n';
+                    }
                     shaders.shader_store = std::filesystem::path(LIVE_BUILD) / ".window-shader-store";
+                    shaders.prepare_shaders = true;
+                } else if (options.shader_exporter) {
+                    shaders.shader_exporter = profile::explicit_window_exporter(options.shader_exporter, shaders.shader_game);
+                    if (options.shader_store) shaders.shader_store = options.shader_store;
+                    shaders.prepare_shaders = true;
+                }
                 if (options.shader_requests) shaders.shader_requests = options.shader_requests;
-                if (options.shader_exporter)
-                    shaders.shader_exporter = profile::explicit_window_exporter(options.shader_exporter, argv[1]);
-                if (options.shader_store) shaders.shader_store = options.shader_store;
-                shaders.prepare_shaders = !shaders.shader_exporter.empty();
                 shaders.async_gpu = false;
                 shaders.window = window;
-                options.render = profile::session_renderer(std::move(shaders));
+                options.render = profile::session_renderer(std::move(shaders), &options.prepare_render);
             }
             return profile::run_live_session(argv[1], interrupted, options, plan.backend, window, selected);
         }

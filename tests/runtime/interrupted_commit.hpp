@@ -1,12 +1,13 @@
 #pragma once
 
-// Inject one failure after a partial publication. The journal must restore
+// Inject one failure or cancellation during publication. The journal must restore
 // both that surface and all preceding stores through the same guest API.
 class InterruptedCommit final : public cpu::Engine {
     struct Memory final : cpu::GuestMemory {
         cpu::GuestMemory& guest;
         unsigned calls{}, fail_at;
         uint64_t failed_address{};
+        std::stop_source* cancel{};
         Memory(cpu::GuestMemory& guest, unsigned fail_at) : guest(guest), fail_at(fail_at) {}
         cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
             return guest.read(address,bytes);
@@ -19,6 +20,11 @@ class InterruptedCommit final : public cpu::Engine {
         cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
             if (++calls != fail_at) return guest.write(address,bytes);
             failed_address = address;
+            if (cancel) {
+                const auto status = guest.write(address,bytes);
+                cancel->request_stop();
+                return status;
+            }
             check(guest.write(address,bytes.first(bytes.size()/2)) == cpu::CopyResult::ok);
             return cpu::CopyResult::protected_access;
         }
@@ -28,6 +34,8 @@ class InterruptedCommit final : public cpu::Engine {
 public:
     explicit InterruptedCommit(cpu::Engine& engine, uint64_t device=0, unsigned fail_at=3)
         : proxy(engine.memory(),fail_at), engine(engine), device(device) {}
+    InterruptedCommit(cpu::Engine& engine, std::stop_source& cancel, unsigned cancel_at)
+        : InterruptedCommit(engine, 0, cancel_at) { proxy.cancel = &cancel; }
     unsigned calls() const { return proxy.calls; }
     uint64_t failed_address() const { return proxy.failed_address; }
     cpu::GuestMemory& memory() override { return proxy; }

@@ -1,8 +1,8 @@
 #pragma once
 
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -65,18 +65,16 @@ inline WindowShaderTools window_shader_tools(
     return tools;
 }
 
-// Preserve library-only operation when a trusted compiler isn't available.
-inline std::filesystem::path automatic_window_exporter(
+// Distinguish an explicit control from an Automatic session that can still
+// use prepared or previously stored draws despite a missing compiler.
+inline std::optional<WindowShaderTools> automatic_window_tools(
         bool automatic, bool windowed, bool checkpoint, bool explicit_library,
         const char* exporter, const char* metal_bin,
         const std::filesystem::path& game = {},
         const std::filesystem::path& installed = LIVE_SHADER_ROOT) {
     if (!automatic || !windowed || checkpoint || explicit_library) return {};
-    auto tools = window_shader_tools(exporter ? std::filesystem::path(exporter) : installed,
-                                     metal_bin, LIVE_SHADER_WORKER, LIVE_PYTHON, game);
-    if (tools.error.empty()) return tools.root;
-    std::fprintf(stderr, "RT_SHADER_COMPILER reason=%s\n", tools.error.c_str());
-    return {};
+    return window_shader_tools(exporter ? std::filesystem::path(exporter) : installed,
+                               metal_bin, LIVE_SHADER_WORKER, LIVE_PYTHON, game);
 }
 
 // Diagnostic CLI arguments may be relative to the caller. Resolve once,

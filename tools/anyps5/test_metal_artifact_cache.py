@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from metal_artifact_cache import ArtifactCache
+from metal_artifact_cache import ArtifactCache, StagedCache
 
 
 class CacheTest(unittest.TestCase):
@@ -51,6 +51,17 @@ class CacheTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid_metal_cache_identity"):
                 ArtifactCache.from_namespace(root, identity)
         self.assertFalse(root.exists())
+
+    def test_session_reads_shared_but_stages_new_entries_privately(self):
+        root = StagedCache(self.root, self.tmp / "pending")
+        staged = ArtifactCache.from_namespace(root, self.initial.directory.name)
+        self.assertTrue(staged.restore(self.inputs, self.outputs))
+        key = ["link", "new"]
+        staged.store(key, self.files)
+        self.assertFalse(self.initial.restore(key, self.outputs))
+        path = self.initial.path(key)
+        (root.pending / path.parent.name / path.name).rename(path)
+        self.assertTrue(self.initial.restore(key, self.outputs))
 
     def test_parallel_header_identity(self):
         for i in range(17):

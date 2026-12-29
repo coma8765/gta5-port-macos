@@ -60,16 +60,17 @@ decimal fields, except for the end marker. Attempts include failures.
 | Record | Fields and interpretation |
 |---|---|
 | `RT_SHADER_LOOKUP` | `prepared memory restored missing` count draw lookups, including seed ranges and preloaded or aliased store entries. `lookup_us` covers preparation lookup excluding foreground store calls, or synchronous cache binds on the direct path. `restore_us` covers foreground attempts, including misses, only when a store was consulted. |
+| `RT_SHADER_RESTORE` | `draw reason` identify a rejected store entry. A compatible compiler can still resolve the miss. |
 | `RT_SHADER_QUEUE` | `new joined` count unique keys and shared futures in a started batch. `us` is enqueue to worker start. Final `RT_SHADER_STATS` supplies definitive job counts, including jobs cancelled before starting. Direct replay has no queue. |
 | `RT_SHADER_EXPORT` | `projected=1` selects a reduced submission and `0` a full one. `us` is inclusive handoff wall time through the response. `ok=0` counts an export failure. |
-| `RT_SHADER_IMPORT` | `projected us ok` describe import and validation of a returned pack. A failed projection can still trigger `RT_PROJECT_FALLBACK`. |
+| `RT_SHADER_IMPORT` | `projected us ok` describe import and validation of a returned pack. An invalid returned pack stops replay. Only a declined projection can trigger a full retry after an export request. |
 | `RT_SHADER_PIPELINE` | `draw us ok` cover one Metal pipeline creation, including archive lookup and retry. A resident pipeline emits no creation sample. A draw can require a second pipeline. |
 | `RT_SHADER_FAILURE` | `stage reason` and optional `draw` describe the first unrecovered failure. Worker exceptions propagated through futures count once. |
 | `RT_SHADER_FRAME` | `draws` counts resolved packets after successful GPU replay. `wait_us` measures blocking on the draw thread, including a synchronous request. `blocked` records whether it waited before rounding. `RT_SHADER_WAIT` times each blocking event. |
 | `RT_SHADER_END` | Renderer shutdown. No sequence or fields. |
 
-`RT_SHADER_WARMUP.import_us` measures background pack loading and
-`RT_SHADER_STARTUP.join_us` measures the startup join. `RT_SHADER_PREP.us`
+`RT_SHADER_WARMUP.import_us` measures background pack loading. Older
+logs can include a startup join in `RT_SHADER_STARTUP.join_us`. `RT_SHADER_PREP.us`
 is the successful worker batch duration. `RT_EXPORT_WORKER` reports the
 request and, where measured, process spawn or setup wait. A separate
 `RT_EXPORT_STARTUP` can report spawn and complete setup once. Worker
@@ -90,5 +91,5 @@ gameplay.
 python3 -B tools/test_shader_report.py
 python3 -B tools/anyps5/test_shader_perf.py
 ctest --test-dir build --output-on-failure \
-  -R '^(gpu\.(shader_report|shader_export_worker|shader_perf\.contract|shader\.projection|realtime\.shader_cache|arm_host_time)|live\.(window\.(export|shader_store)|shader\.queue)|integration\.animal_well\.runner)$'
+  -R '^(gpu\.(shader_report|shader_export_worker|shader_perf\.contract|shader\.projection|realtime\.shader_cache|arm_host_time)|live\.(window\.(automatic_errors|automatic_compiler|export|shader_store)|shader\.queue)|integration\.animal_well\.runner)$'
 ```

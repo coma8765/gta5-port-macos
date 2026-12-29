@@ -3,13 +3,17 @@
 #include "realtime.hpp"
 
 #include <filesystem>
+#include <functional>
+#include <stop_token>
+#include <string>
 
 namespace ps5::runtime::live_profile {
 struct Window;
 struct RealtimeOptions {
     Window* window{};
     std::filesystem::path shader_library;
-    std::filesystem::path shader_requests, shader_exporter;
+    std::filesystem::path shader_requests, shader_exporter, shader_game;
+    std::string shader_compiler_error;
     std::filesystem::path sample_directory;
     std::filesystem::path menu_trace;
     bool benchmark_neutral{};
@@ -27,6 +31,6 @@ struct RealtimeOptions {
     bool benchmark_advance{}, benchmark_record{};
 };
 
-SessionRender session_renderer(RealtimeOptions);
+SessionRender session_renderer(RealtimeOptions, std::function<void(std::stop_token)>* prepare = nullptr);
 void bind_realtime(Limits&, const RealtimeOptions&);
 }

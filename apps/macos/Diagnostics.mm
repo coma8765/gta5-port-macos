@@ -126,6 +126,11 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
     if (!report) return error ?: @"Missing report";
     NSMutableArray *lines = [NSMutableArray array];
     if (stopRequested) [lines addObject:@"Stop requested"];
+    NSString *reason = [report[@"reason"] isKindOfClass:NSString.class] ? report[@"reason"] : nil;
+    if ([reason containsString:@"_shader_tool_"] || [reason isEqual:@"realtime_shader_compiler_unavailable"])
+        [lines addObject:@"Check the shared shader tools in the build’s shader-tools directory or PS5_WINDOW_SHADER_TOOLS."];
+    if ([reason containsString:@"realtime_shader_index"])
+        [lines addObject:@"Check the prepared optimized/index.json beside the build. Repair the index or use a clean build with shared shader tools."];
     if (NSString *observed = progress(report)) [lines addObject:observed];
     NSDictionary *descriptor = report[@"descriptor"];
     for (NSString *key in @[@"title", @"title_id", @"version", @"entry"]) {

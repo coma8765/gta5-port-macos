@@ -62,10 +62,11 @@ open build/apps/macos/ps5_ui.app
 build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 ```
 
-If Automatic stops with `realtime_shader_compiler_unavailable`, a draw
-needs a translation missing from the prepared library. To compile missing
-variants and reuse verified results, [configure a trusted local exporter](docs/legacy/live-window.md#automatic-picker)
-with `PS5_WINDOW_SHADER_EXPORTER` before starting the app.
+Automatic can start with an empty shader store. Install the
+[shared compiler](docs/legacy/live-window.md#shared-shader-tools) in
+`build/shader-tools` or configure `PS5_WINDOW_SHADER_TOOLS` in CMake.
+The [picker](docs/legacy/live-window.md#automatic-picker) reuses verified
+draws across launches and reports the missing tool when a draw needs it.
 
 ### Generated interactive desktop checks
 

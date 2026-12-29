@@ -8,16 +8,16 @@ sequence and ordinal. Never fetch a new token to finish an old request.
 1. Submit immutable inputs with `queue.prepare_async(owner, request)`.
    Use exact keys covering code, specialization, layout, toolchain and
    device wherever those can vary. Give proof-bearing requests a unique
-   `submission` ID per immutable submission. The existing renderer embeds
-   the sequence in its keys and permits one outstanding submission.
+   `submission` ID per immutable submission. The renderer uses the submission
+   sequence and sets `first_draw` to the first missing ordinal.
 2. The compiler receives a stop token and the first index of each new key.
    Return one result per index. Keep staged output private and validate it
    against the original draws. Exceptions fail all joins for that batch
    and free the keys for retry.
 3. Keep the future alive while using the reference from
    `queue.wait_until(future, deadline)` (steady clock). A timeout closes
-   the originating session with `shader_queue_timeout`. The existing
-   renderer can continue to use the ordinary future waits and `get()`.
+   the originating session with `shader_queue_timeout`. Replay waits only
+   when it reaches a packet whose result is still pending.
 4. Guard cache writes, store updates, error reports and ordered frame
    completion with `queue.publish(owner, commit)` even after a wait. The queue
    runs the commit synchronously while excluding close, or returns false

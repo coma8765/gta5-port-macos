@@ -105,6 +105,7 @@ assert sys.flags.ignore_environment and sys.flags.no_user_site
 assert not (work / "runs").exists()
 (root / "metal-bin").write_text(os.environ["METAL_BIN_DIR"])
 (root / "pid").write_text(str(os.getpid()))
+print("RT_EXPORT_IDENTITY toolchain_sha256=" + "b" * 64, file=sys.stderr, flush=True)
 (root / "starting").touch()
 while (root / "pause").exists():
     time.sleep(.005)
@@ -142,7 +143,7 @@ with socket.socket(fileno=0) as channel:
     {
         WindowExport exporter(source, true, store, options);
         std::ofstream(requests / "pause");
-        exporter.prewarm(requests);
+        auto identity = exporter.prewarm(requests);
         await(requests / "starting");
         const auto worker = read(requests / "pid");
         check(read(requests / "metal-bin") == metal.string() && !std::getenv("METAL_BIN_DIR"));
@@ -174,6 +175,7 @@ with socket.socket(fileno=0) as channel:
             check(!fs::exists(previous / "request"));
         }
         check(cold.valid());
+        check(identity.wait_for(1s) == std::future_status::ready && identity.get() == std::string(64, 'b'));
         check(cold.wait_for(20ms) == std::future_status::timeout);
         fs::remove(requests / "pause");
         cold.get();
@@ -255,7 +257,17 @@ with socket.socket(fileno=0) as channel:
     }
     cleaned(cached);
 
-    fs::remove(source / "compiler-x86-build/first_draw");
+    // A tool can change between launch configuration and worker startup.
+    options.game = tmp.path / "game";
+    install(options.game / "file");
+    check(window_shader_tools(source, nullptr, options.worker, LIVE_PYTHON, options.game).error.empty());
+    const auto compiler = source / "compiler-x86-build/first_draw";
+    fs::remove(compiler);
+    fs::create_symlink(options.game / "file", compiler);
+    expect("untrusted_shader_tool_first_draw", [&] {
+        WindowExport(source, false, {}, options).run(frame(session() / "7"), {});
+    });
+    fs::remove(compiler);
     expect("missing_shader_tool_first_draw", [&] {
         WindowExport(source, false, {}, options).run(frame(session() / "7"), {});
     });

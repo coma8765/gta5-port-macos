@@ -1,7 +1,8 @@
 """Produce a private, capture-bound offline Metal translation pack."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -287,21 +288,42 @@ def constant_storage_address_space(msl, abi):
                   lambda match: "constant " if match.group(1) in structures else match.group(), msl)
 
 
-def prepare_stages(draws, translate, jobs):
-    # Every base stage is requested unconditionally below. Assign a single
-    # writer per input before dispatching, independent of draw completion
-    # order. Per-use reflection checks still run for every draw.
+def prepare_stages(draws, translate, jobs, prepare_pair):
+    # One writer per immutable module, in order of first use. A completed
+    # translation wakes every draw that needs its own reflection checks.
     unique = {}
-    for draw in draws:
+    remaining = [0] * len(draws)
+    for index, draw in enumerate(draws):
         for stage in STAGES:
             source = draw.get(stage, {})
             if "module" in source:
-                unique.setdefault((stage, source["module_sha256"]), source)
+                key = stage, source["module_sha256"]
+                unique.setdefault(key, (source, []))[1].append(index)
+                remaining[index] += 1
+
+    ready = [i for i, count in enumerate(remaining) if not count]
+    pending = iter(unique.items())
+    active = {}
+    results = [None] * len(draws)
     with ThreadPoolExecutor(max_workers=jobs) as workers:
-        futures = [workers.submit(translate, stage, source)
-                   for (stage, _), source in unique.items()]
-        for future in futures:
-            future.result()
+        while True:
+            # Submit links to this same pool before filling the free slots
+            # with later stages. Only this thread can claim a pair or recipe.
+            for index in sorted(ready):
+                results[index] = prepare_pair(index, workers)
+            ready.clear()
+            for (stage, _), (source, users) in islice(pending, jobs - len(active)):
+                active[workers.submit(translate, stage, source)] = users
+            if not active:
+                break
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()
+                for index in active.pop(future):
+                    remaining[index] -= 1
+                    if not remaining[index]:
+                        ready.append(index)
+    return results
 
 
 class CompilerIdentity(NamedTuple):
@@ -536,12 +558,13 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                     text_out.write_text(patch(text_in.read_text(), lowering))
                     run(assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", text_out, "-o", binary)
                 run(validator, "--target-env", "vulkan1.1", binary)
-                if artifact_cache and not restored:
-                    artifact_cache.store(inputs, outputs)
                 data = binary.read_bytes()
                 digest = sha(data)
                 path = f"artifacts/{digest}.spv"
                 (output / path).write_bytes(data)
+                if artifact_cache and not restored:
+                    # The scratch binary goes away before pack verification.
+                    store(inputs, {"spirv": output / path})
                 lowered[recipe] = path, digest
             return lowered[recipe]
 
@@ -560,11 +583,8 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                 store(inputs, outputs)
             return path, sha(library)
 
-        if jobs > 1:
-            prepare_stages(manifest["draws"], translate, jobs)
-
-        rows, pending = [], []
-        for draw, command in zip(manifest["draws"], commands):
+        def prepare_pair(index, workers):
+            draw, command = manifest["draws"][index], commands[index]
             row = {k: draw[k] for k in ("ordinal", "packet_word_offset", "vertex_count", "first_vertex")}
             row["source_status"] = draw["status"]
             row["input_diagnostics"] = draw["missing_or_unsupported_inputs"]
@@ -591,7 +611,8 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
             for stage in STAGES:
                 row[stage] = make_stage(stage)
                 if identity is not None and row[stage]["status"] != "translated":
-                    raise ValueError(f"draw={row['ordinal']} {stage}: {row[stage]['reason']}")
+                    row["reason"] = f"{stage}: {row[stage]['reason']}"
+                    return row, None, None
             if "pair_id" in draw:
                 row["pair_id"] = draw["pair_id"]
                 row["metal_translation_manifest"] = draw["metal_translation_manifest"]
@@ -610,29 +631,28 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                         row["barycentric_lowering"] = sidecar["barycentric_lowering"] = lowering
                         # Lowered recipes include the stage. Join both writers before
                         # advancing to another draw that may reuse either recipe.
-                        with ThreadPoolExecutor(max_workers=min(jobs, 2)) as workers:
-                            results = list(workers.map(lambda stage: make_stage(stage, lowering), STAGES))
+                        results = [workers.submit(make_stage, stage, lowering) for stage in STAGES]
+                        wait(results)
                         for stage, result in zip(STAGES, results):
-                            row[stage] = result
-                            require(result["status"] == "translated", "barycentric_stage_translation_unavailable")
+                            row[stage] = result.result()
+                            require(row[stage]["status"] == "translated", "barycentric_stage_translation_unavailable")
                     check_varyings(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
                                    reflections["fragment"]["fragment_parameters"], lowering)
                     key = tuple(row[stage]["translation_key"] for stage in STAGES)
-                    pair_cache[key] = None
+                    if key not in pair_cache:
+                        pair_cache[key] = workers.submit(link, key)
                 except (ValueError, OSError) as error:
                     sidecar["reason"] = row["reason"] = str(error)
                     key = None
-                pending.append((row, sidecar, key))
-            else:
-                row["reason"] = "source_pair_unavailable"
-            rows.append(row)
+                return row, sidecar, key
+            row["reason"] = "source_pair_unavailable"
+            return row, None, None
 
-        # Dispatch each verified pair once. Publish sidecars in capture
-        # order so duplicate IDs still require byte-identical contents.
-        with ThreadPoolExecutor(max_workers=jobs) as workers:
-            for key in pair_cache:
-                pair_cache[key] = workers.submit(link, key)
-        for row, sidecar, key in pending:
+        # Report the first failing draw and publish sidecars in capture
+        # order even when an independent pair finished sooner.
+        rows = []
+        for row, sidecar, key in prepare_stages(manifest["draws"], translate, jobs, prepare_pair):
+            rows.append(row)
             if key is not None:
                 try:
                     artifact, digest = pair_cache[key].result()
@@ -650,6 +670,8 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                     row["reason"] = str(error)
             if identity is not None and row["status"] != "translated":
                 raise ValueError(f"draw={row['ordinal']} {row['reason']}")
+            if sidecar is None:
+                continue
             path = output / row["metal_translation_manifest"]
             if path.exists():
                 require(path.read_bytes() == json_bytes(sidecar), "conflicting_pair_sidecar")

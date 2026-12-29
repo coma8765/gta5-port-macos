@@ -75,14 +75,16 @@ public:
     bool restore_alias(const SubmissionCapture&, const CommandEvent&, const std::string& source,
                        const std::string& pack_digest);
     class Frame {
+    public:
+        struct RangeHit { std::string target, source, pack; };
+    private:
         const RealtimeShaderCache& cache;
         const SubmissionCapture& capture;
         std::vector<Snapshot> snapshots;
         RealtimeShaderKeys keys;
         CompiledDrawBindings bindings;
-        struct RangeHit { std::string target, source, pack; } alias;
         Source source{};
-
+        RangeHit alias;
     public:
         Frame(const RealtimeShaderCache&, const SubmissionCapture&);
         const auto& last_range_hit() const { return alias; }

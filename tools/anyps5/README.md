@@ -277,10 +277,10 @@ With preparation disabled, lookup stays exact.
 ### Admitting and restoring live shaders
 
 1. Keep the [queue session](../../experiments/live/shader_queue.md), immutable
-   capture and draws reduced from that capture together. Pass the trusted
-   worker's `toolchain_sha256` to `RealtimeShaderCache`, `WindowShaderStore`
-   and `VerifiedShaderPacks` for the session. Omitting this pin preserves
-   compatibility with existing mixed-toolchain indexes. Only a missing
+   capture and draws reduced from that capture together. Automatic passes
+   the trusted worker's `toolchain_sha256` future to `WindowShaderStore::preload`.
+   Store candidates must match it even on a foreground restore. Prepared
+   indexes retain their own pins, including mixed-toolchain indexes. Only a missing
    `index.json` permits `Bootstrap::on_demand` to start empty. Leave a
    malformed or stale prepared library in place and report the error.
 2. On a cache miss try `WindowShaderStore::restore`. If it rejects the
@@ -293,12 +293,12 @@ With preparation disabled, lookup stays exact.
    Unsupported specialization or a mismatched storage proof rejects the pack.
 3. Before publishing, match the complete result to the requested ordinals.
    Call `validate_compiled_draw` for every original packet and compare its
-   `realtime_shader_key` with the imported key. Guard publication with
-   `queue.publish(owner, ...)`. Pass the unmodified imports to
-   `RealtimeShaderCache::remember` and retain the completed directory with
-   `WindowShaderStore::remember_batch`. This rechecks the full request or
-   its exact projection before atomically replacing each marker. A false
-   return means persistence was unsuccessful. Keep all linked files alive.
+   `realtime_shader_key` with the imported key. `WindowShaderStore::stage`
+   checks the full request or its exact projection against the same pack.
+   After successful replay and completion validation, use
+   `queue.publish(owner, ...)` to guard `RealtimeShaderCache::remember`,
+   `WindowShaderStore::publish` and promotion of the staged Metal cache.
+   Keep all linked files alive.
 4. Call `Frame::bind_for_replay` with each current draw, including after
    restore. The v2 key covers registered programs, user words, tables,
    shader context and draw range. Mutable vertex and buffer contents come
@@ -408,8 +408,12 @@ Launch with one end of a full-duplex Unix socket as stdin.
 python3 -E -s -B tools/anyps5/live_export_worker.py "$ROOT/exporter"
 ```
 
-The worker reports `RT_EXPORT_SETUP elapsed_us=...` on stderr after tool
-identification and standard header compilation. Send one request at a time
+The worker first reports `RT_EXPORT_IDENTITY toolchain_sha256=...` on stderr
+so the renderer can verify warm hits while the standard headers compile.
+`RT_EXPORT_SETUP elapsed_us=...` then signals readiness for compilation.
+Install the worker and its modules from the same revision as the launcher.
+Set `PS5_WINDOW_SHADER_JOBS` to an integer from 1 to 8 (default 8) to limit
+concurrent compiler work. Send one request at a time
 on the socket. Each line contains the type, decimal sequence and newline.
 Both types use an immutable live-origin PS5S with the requested sequence.
 
@@ -436,7 +440,10 @@ The renderer must still validate the returned artifacts against its live draws.
 The default cache is `$ROOT/exporter/artifact-cache`. To share an owner-only
 cache, write three absolute paths on separate lines in the exporter's
 `metal-cache.conf`. They are the tools directory (retained for compatibility),
-cache directory and session root. The worker imports its own adjacent Python
+cache directory and session root. With this configuration the worker reads
+shared hits and stages writes in `$ROOT/exporter/pending`. The launcher moves
+verified records into the shared cache after successful replay. The next
+request discards uncommitted records. The worker imports its own adjacent Python
 modules. Tool or resource changes trigger fresh compiler identification and
 header setup. Restart the worker after changing the SDK, environment or Python
 sources. Retain published request directories for as long as the store uses them.

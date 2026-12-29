@@ -69,6 +69,7 @@ public:
 private:
     services::Pad::Input sample_script();
 };
-std::string record_live_submission(const std::filesystem::path&, const Result&);
+std::string record_live_submission(const std::filesystem::path&, const Result&,
+                                   std::vector<uint8_t>* retained = nullptr);
 std::string registration_receipt(const Result&, std::span<const uint8_t>);
 }

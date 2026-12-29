@@ -23,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <utility>
 #include <vector>
 
@@ -1384,8 +1385,9 @@ public:
     }
 
     void discard() { closed = true; }
-    void commit() {
+    void commit(std::stop_token stop = {}) {
         begin();
+        if (stop.stop_requested()) throw std::runtime_error("cancelled");
         // Recheck DCC and compute ownership before reading retained planes.
         // Ordinary journals still diagnose a missing target before a
         // replacement mapping with otherwise identical permissions.
@@ -1453,12 +1455,16 @@ public:
         verify_owners();
         size_t attempted = 0;
         try {
+            if (stop.stop_requested()) throw std::runtime_error("cancelled");
             for (const auto& w : writes) {
                 ++attempted;
                 if (unchanged(w)) continue;
                 if (!write_target(w.address, output(w)))
                     throw std::runtime_error("scoped_write_failed");
             }
+            // The caller can retire a flip as soon as commit returns. A stop
+            // during writeback must restore labels and attachments together.
+            if (stop.stop_requested()) throw std::runtime_error("cancelled");
         } catch (...) {
             bool restored = true;
             while (attempted) {

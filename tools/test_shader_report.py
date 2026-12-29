@@ -105,6 +105,15 @@ class ShaderReportTests(unittest.TestCase):
         self.assertEqual((failed["pipeline_failures"], failed["completed_draws"]), (1, 4))
         self.assertEqual(failed["first_failure"]["sequence"], 2)
 
+    def test_automatic_tool_failure_only_on_required_miss(self):
+        for reason in ("missing_shader_tool_first_draw", "untrusted_shader_tool_spirv-val",
+                       "invalid_shader_tool_metal_bin", "missing_shader_tool_private"):
+            notice = f"RT_SHADER_COMPILER reason={reason}"
+            self.assertIsNone(summary([notice, DRAW, END])["first_failure"])
+            report = summary([notice, MISS, f"RT_SHADER_FAILURE 1 stage=queue reason={reason} draw=1", END])
+            expected = "redacted" if reason.endswith("_private") else reason
+            self.assertEqual(report["first_failure"]["reason"], expected)
+
     def test_setup_and_replay_failures_before_first_completed_draw(self):
         setup = summary(["RT_SHADER_FAILURE 0 stage=setup reason=realtime_shader_index_entry_limit"])
         self.assertEqual(setup["status"], "failed")

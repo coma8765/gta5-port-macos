@@ -38,7 +38,7 @@ int main() {
     const fs::path metal_bin = "mounted/Metal.xctoolchain/usr/metal/32023/bin";
     const auto bundled = root / "apple-toolchain" / metal_bin;
     const auto select = [&](const char* metal = nullptr) {
-        return automatic_window_exporter(true, true, false, false, root.c_str(), metal);
+        return automatic_window_tools(true, true, false, false, root.c_str(), metal).value();
     };
     for (auto name : {"compiler-x86-build/first_draw", "metal-build/translate_stage",
                       "spirv-tools-build/tools/spirv-val", "spirv-tools-build/tools/spirv-as",
@@ -58,26 +58,30 @@ int main() {
           "missing interpreter");
     check(window_shader_tools(root, nullptr, fs::relative(worker)).error == "invalid_shader_tool_worker",
           "relative worker");
-    check(automatic_window_exporter(true, true, false, false, nullptr, nullptr, {}, root) == root,
+    const auto installed = automatic_window_tools(true, true, false, false, nullptr, nullptr, {}, root);
+    check(installed && installed->error.empty() && installed->root == root && installed->metal == bundled,
           "build default without environment overrides");
-    check(select() == root && select("") == root, "bundled toolchain");
+    check(select().error.empty() && select("").error.empty(), "bundled toolchain");
     const auto current = bundled.parent_path().parent_path() / "current";
     fs::rename(bundled.parent_path(), current);
-    check(select() == root, "current toolchain without a versioned directory");
+    const auto current_tools = select();
+    check(current_tools.error.empty() && current_tools.metal == current / "bin",
+          "current toolchain without a versioned directory");
     fs::rename(current, bundled.parent_path());
-    check(automatic_window_exporter(false, true, false, false, root.c_str(), nullptr).empty(), "explicit mode");
-    check(automatic_window_exporter(true, false, false, false, root.c_str(), nullptr).empty(), "headless");
-    check(automatic_window_exporter(true, true, true, false, root.c_str(), nullptr).empty(), "checkpoint");
-    check(automatic_window_exporter(true, true, false, true, root.c_str(), nullptr).empty(), "explicit library");
-    check(automatic_window_exporter(true, true, false, false, "", nullptr, {}, root).empty(), "empty exporter");
-    check(automatic_window_exporter(true, true, false, false, fs::relative(root).c_str(), nullptr, {}, root).empty(),
-          "relative exporter");
-    check(select(fs::relative(bundled).c_str()).empty(), "relative override");
-    check(select(tmp.path.c_str()).empty(), "incomplete override");
+    check(!automatic_window_tools(false, true, false, false, root.c_str(), nullptr), "explicit mode");
+    check(!automatic_window_tools(true, false, false, false, root.c_str(), nullptr), "headless");
+    check(!automatic_window_tools(true, true, true, false, root.c_str(), nullptr), "checkpoint");
+    check(!automatic_window_tools(true, true, false, true, root.c_str(), nullptr), "explicit library");
+    for (const auto& path : {fs::path{}, fs::relative(root)})
+        check(automatic_window_tools(true, true, false, false, path.c_str(), nullptr, {}, root).value().error ==
+              "invalid_shader_tool_root", "invalid override cannot silently select installed tools");
+    check(select(fs::relative(bundled).c_str()).error == "invalid_shader_tool_metal_bin", "relative override");
+    check(select(tmp.path.c_str()).error == "missing_shader_tool_metal", "incomplete override");
 
     fs::rename(root / "apple-toolchain", tmp.path / "Metal tools");
     const auto override_bin = tmp.path / "Metal tools" / metal_bin;
-    check(select().empty() && select(override_bin.c_str()) == root, "external toolchain");
+    check(select().error == "missing_shader_tool_metal_bin" && select(override_bin.c_str()).error.empty(),
+          "external toolchain");
     check(window_shader_tools(root, override_bin.c_str()).metal == override_bin, "selected Metal bin");
     const auto game = tmp.path / "game";
     fixture(game / "shader", true);
@@ -105,8 +109,8 @@ int main() {
     check(resolve(game).error == "missing_shader_tool_first_draw", "missing compiler");
     fs::create_symlink(game / "shader", compiler);
     check(resolve(game).error == "untrusted_shader_tool_first_draw", "compiler link into game");
-    check(automatic_window_exporter(true, true, false, false, root.c_str(), override_bin.c_str(), game).empty(),
-          "game cannot supply compiler");
+    check(automatic_window_tools(true, true, false, false, nullptr, override_bin.c_str(), game, root).value().error ==
+          "untrusted_shader_tool_first_draw", "game cannot supply compiler");
     fs::remove(compiler);
     fixture(compiler, true);
     const auto tool = root / "spirv-tools-build/tools/spirv-as";

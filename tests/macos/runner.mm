@@ -230,6 +230,12 @@ int main(int argc, char **argv) {
         restart[@"graphics_source"] = @"live";
         NSString *submitted = diagnostics(restart, @"worker_exit_1", NO);
         if (![submitted hasPrefix:@"Guest graphics submission decoded"]) return 1;
+        for (NSString *reason in @[@"missing_shader_tool_spirv-val", @"untrusted_shader_tool_root",
+                                  @"invalid_realtime_shader_index"]) {
+            NSString *details = diagnostics(@{@"reason": reason}, @"worker_exit_1", NO);
+            NSString *help = [reason hasSuffix:@"index"] ? @"optimized/index.json" : @"PS5_WINDOW_SHADER_TOOLS";
+            if (![details containsString:reason] || ![details containsString:help]) return 1;
+        }
         NSString *init = diagnostics(@{@"dt_init_returned": @YES, @"constructors_returned": @144}, nil, NO);
         if (![init containsString:@"dt_init_returned  yes"] ||
             ![init containsString:@"constructors_returned  144"]) return 1;

@@ -13,9 +13,13 @@ TIMERS = ("lookup", "restore", "preload_import", "startup_join", "queue", "prepa
 STAGES = ("setup", "lookup", "restore", "queue", "project", "export", "import",
           "publish", "bind", "pipeline", "replay")
 REASONS = {
+    "invalid_shader_game_path",
+    *(f"{problem}_shader_tool_{name}" for problem in ("missing", "invalid", "untrusted")
+      for name in ("root", "worker", "python", "first_draw", "translate_stage", "spirv-val", "spirv-as",
+                   "spirv-dis", "metal_bin", "metal", "metallib", "metal-nm", "air-validate")),
     "realtime_shader_compiler_unavailable", "realtime_export_failed", "realtime_export_timeout",
     "realtime_shader_cache_miss", "compiled_metal_pipeline_failed", "compiled_metal_library_failed",
-    "shader_queue_full", "cancelled", "projection_count", "shader_draw_count",
+    "shader_queue_full", "cancelled", "projection_count", "shader_draw_count", "scoped_write_failed",
     "realtime_prepared_draw_order", "invalid_window_shader_frame", "export_send_failed",
     "export_spawn_failed", "shader_projection_count_mismatch", "shader_projection_key_mismatch",
     "realtime_shader_file_unavailable", "realtime_shader_file_read_failed", "compiled_artifact_read_failed",
@@ -39,6 +43,7 @@ REASONS = {
     "export_spawn_actions", "export_spawn_attributes",
     "invalid_realtime_shader_toolchain", "unverified_realtime_shader_artifact", "realtime_shader_input_mismatch",
     "realtime_shader_changed_during_import", "compiled_storage_proof_identity_mismatch",
+    "unsupported_compiled_fixed_function_state", "realtime_shader_toolchain_mismatch",
     "ordered_pack_library_hash_mismatch", "compiled_image_metadata_mismatch", "missing_range",
 }
 

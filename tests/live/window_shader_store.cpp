@@ -143,6 +143,7 @@ void test_publication(const fs::path& root) {
     Store store(markers, fixture::toolchain);
     const auto hash = fixture::write_pack(input, dir);
     const auto marker = markers / key, pin = markers / ("host-" + hash);
+    check(store.stage(dir, input, std::array{&draw}, std::string(64, '0')).names.empty());
     check(store.remember(dir, input, draw));
     const auto record = contents(marker);
     const auto host = contents(pin);
@@ -185,6 +186,13 @@ void test_publication(const fs::path& root) {
     };
     Store incompatible(markers, fixture::other_toolchain);
     miss(incompatible, "realtime_prewarm_identity_mismatch");
+    {
+        std::promise<std::string> identity;
+        Store reader(markers);
+        reader.preload(identity.get_future().share());
+        identity.set_value(std::string(fixture::other_toolchain));
+        miss(reader, "realtime_prewarm_identity_mismatch");
+    }
     fixture::save(pin, std::string(64, '0'));
     miss(store, "shader_store_host_mismatch");
     fs::remove(pin);
@@ -374,8 +382,12 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
             Store reader(aliases);
             Cache cache(root, Cache::Bootstrap::on_demand, true, Cache::Capacity::extended, {}, true);
             reader.preload();
-            check(reader.prewarm(cache) == 1);
-            check(!reader.prewarm(cache));
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!reader.drain(cache)) {
+                check(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            check(!reader.drain(cache));
             // A warm source alone must not bind an unobserved range.
             check(!reader.restore(cache, sibling, unseen));
             check(reader.restore(cache, target, changed));
@@ -491,7 +503,6 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
         fs::copy_file(index / key, stale);
         reader.preload();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        check(!reader.prewarm(cache, std::chrono::milliseconds(0)));
         size_t published = 0;
         for (;;) {
             published += reader.drain(cache);
@@ -548,7 +559,7 @@ int main(int argc, char** argv) try {
     Store disabled({});
     disabled.preload();
     Cache empty(root, Cache::Bootstrap::on_demand, true);
-    check(!disabled.prewarm(empty) && !disabled.drain(empty));
+    check(!disabled.drain(empty));
     Store enabled(directory);
     check(fs::is_directory(directory));
     const auto unsafe = root / "unsafe";
@@ -562,7 +573,7 @@ int main(int argc, char** argv) try {
     std::ofstream(directory / std::string(64, '2')) << std::string(64, 'f') << "\n/no-such-frame";
     enabled.preload();
     enabled.preload();
-    check(!enabled.prewarm(empty) && !enabled.drain(empty));
+    check(!enabled.drain(empty));
     if (argc == 1) {
         restart(argv[0], root);
         test_publication(root);

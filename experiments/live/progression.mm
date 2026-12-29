@@ -371,11 +371,52 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
 }
 }
 
-std::string record_live_submission(const Path& directory, const Result& result) {
+// Serialize from the same bytes written by --capture-submission. Extra
+// receipt fields remain compatible with the ordered replay registration input.
+std::string registration_receipt(const Result& result, std::span<const uint8_t> bytes) {
+    const auto& registration = result.submission_registration;
+    if (!registration) return R"({"status":"registration_not_observed"})";
+
+    std::ostringstream out;
+    try {
+        const auto& capture = *result.submission_for_file();
+        const auto decoded = decode_dynamic_frame_metadata(capture);
+        if (!decoded.frame) return R"({"status":"frame_not_decoded"})";
+        const auto& frame = *decoded.frame;
+        const auto attachment = match_registered_attachment(frame, *registration);
+        const bool legacy = !registration->start && registration->addresses.size() == 2;
+        out << R"({"status":"matched","version":)" << (legacy ? 1 : 2)
+            << R"(,"capture_sha256":")" << sha256(bytes)
+            << R"(","queue":)" << capture.queue_id
+            << R"(,"sequence":)" << capture.sequence << R"(,"submit_pc":)" << capture.submit_pc
+            << R"(,"dcb_address":)" << capture.commands.address
+            << R"(,"dcb_words":)" << capture.commands.words.size()
+            << R"(,"handle":)" << registration->handle << R"(,"slot":)" << frame.flip.buffer;
+        if (!legacy) out << R"(,"slot_start":)" << registration->start;
+        out << R"(,"slot_addresses":[)";
+        for (size_t i = 0; i < registration->addresses.size(); ++i)
+            out << (i ? "," : "") << registration->addresses[i];
+        out << R"(],"flip_packet_word_offset":)" << frame.flip.offset
+            << R"(,"attachment_draw_word_offset":)" << attachment.draw_offset
+            << R"(,"address":)" << attachment.surface.address << R"(,"width":)" << attachment.surface.width
+            << R"(,"height":)" << attachment.surface.height
+            << R"(,"row_bytes":)" << attachment.surface.width * 4;
+        if (result.submission_suspend_after)
+            out << R"(,"queue_initial_state":"after_suspend","suspend_after_sequence":)"
+                << *result.submission_suspend_after;
+        out << '}';
+    } catch (const gpu::Error& error) {
+        out << R"({"status":"rejected","reason":)" << std::quoted(error.reason) << '}';
+    }
+    return out.str();
+}
+
+std::string record_live_submission(const Path& directory, const Result& result,
+                                   std::vector<uint8_t>* retained) {
     const auto& capture = *result.submission_for_file();
     const auto frame = directory / std::to_string(capture.sequence);
     require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
-    const auto bytes = encode_submission(capture);
+    auto bytes = encode_submission(capture);
     save_capture((frame / "frame.ps5s").c_str(), bytes);
     const auto receipt = progression_receipt(result, bytes);
     if (result.draw_inputs && receipt.starts_with(R"({"status":"matched")")) {
@@ -388,6 +429,7 @@ std::string record_live_submission(const Path& directory, const Result& result) 
     }
     const auto text = receipt + "\n";
     save(frame / "registration.json", text);
+    if (retained) *retained = std::move(bytes);
     return sha256({reinterpret_cast<const uint8_t*>(text.data()), text.size()});
 }
 
