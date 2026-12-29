@@ -219,21 +219,26 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     const bool independent_inputs = !selection.handle && !selection.draws.empty();
     const auto draw_offset = selection.offscreen_draw;
     const auto copy_offset = selection.offscreen_dispatch;
-    if (independent_inputs && !draw_offset && !copy_offset && !selection.dispatches.empty() &&
-        capture.resources.empty() && capture.vertex.words.empty() && capture.fragment.words.empty()) {
-        const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
-                                                             true,0,0,std::ref(owned));
-        const auto& graphics = inventory.independent_graphics();
-        return execute(inventory.diagnostic(),&inventory,plan_scoped_indexed(inventory),&graphics);
-    }
+    const bool can_project = independent_inputs && !draw_offset && !copy_offset &&
+        !selection.dispatches.empty() && capture.resources.empty() &&
+        capture.vertex.words.empty() && capture.fragment.words.empty();
     ScopedResourceState fresh;
     resource_detail::Snapshotter inputs_snapshot(engine,mappings,capture,shaders,fresh,nullptr,nullptr,std::ref(owned));
     auto extra = independent_inputs && !draw_offset && !copy_offset ? inputs_snapshot.independent_dependencies(vm)
                : independent_inputs ? inputs_snapshot.indexed_dependencies(draw_offset,copy_offset,&vm)
                                     : inputs_snapshot.display_dependencies(vm,draw_offset,copy_offset);
-    if (!extra.missing.empty()) {
-        const auto& range = extra.missing.front();
-        throw gpu::Error{extra.first_failure, draw_offset, range.address, range.bytes, "resource"};
+    extra.require_complete();
+    if (!extra.overflow.empty() && can_project) {
+        // Preserve the existing self-contained path whenever it fits.
+        // Discard the partial projection before collecting full ownership
+        // evidence from the original command-only root, still paused.
+        // A missing operand above must never trigger a second observation.
+        capture.resources.clear();
+        extra = {};
+        const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
+                                                             true,0,0,std::ref(owned));
+        const auto& graphics = inventory.independent_graphics();
+        return execute(inventory.diagnostic(),&inventory,plan_scoped_indexed(inventory),&graphics);
     }
     if (!extra.overflow.empty()) {
         const auto& resource = extra.overflow.front();

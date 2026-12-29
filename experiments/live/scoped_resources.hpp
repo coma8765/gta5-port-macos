@@ -38,6 +38,14 @@ struct CapturedResources {
     std::vector<IndexedArrayUse> arrays;
     std::vector<IndexedArrayUse> rg16;
     std::optional<gpu::BufferRange> graphics_overflow;
+    size_t first_offset{};
+    std::optional<gpu::Word> first_operation;
+
+    void require_complete() const {
+        if (missing.empty()) return;
+        const auto& range = missing.front();
+        throw gpu::Error{first_failure,first_offset,range.address,range.bytes,"resource",first_operation};
+    }
 };
 
 // Observation only. The original packets, including unsupported ones, remain
@@ -134,9 +142,14 @@ class Snapshotter {
     size_t read_budget = read_limit;
     size_t table_budget = 1ull << 20;
 
+    size_t root_offset{};
     void missing(Address base, size_t n) {
         if (!n || !absent.emplace(base, n).second) return;
         if (absent.size() > 4096) throw gpu::Error{"capture_dependency_limit", 0, base, n};
+        if (result.missing.empty()) {
+            result.first_offset = root_offset;
+            result.first_operation = submission.commands.words.at(root_offset);
+        }
         result.missing.push_back({base, n});
     }
 
@@ -1106,6 +1119,9 @@ class Snapshotter {
             }
             const auto length = 2 + ((words.front() >> 16) & 0x3fff);
             if ((words.front() >> 30) != 3 || length > words.size()) break;
+            // Record the requesting packet before resolving its table.
+            // A nested failure remains anchored to the root indirect call.
+            if (active_buffers.empty()) root_offset = words.data()-submission.commands.words.data();
             const auto p = words.first(length);
             const auto op = (p[0] >> 8) & 255;
             if (words.size() <= after_scratch && op == 0x10)
@@ -1241,10 +1257,7 @@ class IndexedLiveInventory {
         independent_inputs = independent;
         extra = independent ? scan.independent_dependencies(vm)
                                  : scan.display_dependencies(vm,draw,dispatch);
-        if (!extra.missing.empty()) {
-            const auto& range = extra.missing.front();
-            throw gpu::Error{extra.first_failure,draw,range.address,range.bytes,"resource"};
-        }
+        extra.require_complete();
         if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
         gpu::validate_submission(frame);
         // Snapshotter already charged every read and checked ownership
