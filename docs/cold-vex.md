@@ -11,7 +11,8 @@ Use the [first-touch build](cold-first-touch.md) with
 VPXOR with identical register sources. It reuses the checked 0F-map move
 decoder for packed 128-bit and 256-bit register copies and unaligned
 VMOVUPS, VMOVUPD and VMOVDQU memory moves. VMOVSS and VMOVSD memory
-operands use exactly four or eight bytes. VMOVAPS, VMOVAPD and VMOVDQA
+operands use exactly four or eight bytes. VMOVLPS and VMOVLPD stores
+write the low eight bytes. VMOVAPS, VMOVAPD and VMOVDQA
 memory transfers require full natural alignment. Scalar register merges,
 arithmetic and non-identical XOR sources retain checked execution.
 
@@ -44,7 +45,7 @@ scalar and packed accesses. A signaling NaN is copied as raw data.
 Build `cold_vex_test` and run
 `ctest --test-dir build -R '^cpu\.cold_vex$' --repeat until-fail:2`.
 The fixture first compares all 512 bytes of sixteen YMMs, EFLAGS, MXCSR,
-integer state, traps, 32 budget cuts and denied cross-page transfers against
+integer state, traps, 34 budget cuts and denied cross-page transfers against
 the reference engine. It runs with the switch off and with both eager and
 lazy vector imports enabled separately. A direct compiler test observes
 the state before checked recovery for truncated VEX, reserved operands,
@@ -82,7 +83,7 @@ or frame-time targets.
 
 ## Scalar memory comparison (#1165)
 
-The expanded `cold_vex_test --bench` fixture executes one VMOVSS load and
+The earlier `cold_vex_test --bench` fixture executed one VMOVSS load and
 store plus one VMOVSD load and store among its 32 native instructions.
 Two scalar accesses cross guest pages. A single Release fixture object was linked
 against the library at `d9596f27` and the one with scalar memory support.
@@ -148,3 +149,33 @@ shared host, the native path was faster in all 30 comparisons. Checked
 calls fell from 1,152 to zero, reference calls from 384 to zero and
 native charges rose from 1,536 to 2,688. The measurement excludes
 deliberate faults and cannot establish an application frame-time gain.
+
+## Low-lane stores (#1165)
+
+The shared move decoder admits memory-only opcode 0x13 on map 0F with
+prefix values 0 or 1, reserved vvvv=1111 and L=0. The three-byte VEX
+encoding uses the decoder's W=0 subset. The emitter borrows the low XMM
+half, requires an eight-byte write grant and uses the ordered D0 store
+without marking any register dirty. Opcode 0x12 merge loads stay checked.
+
+The missing-last-byte control exposed a partial write in Unicorn's
+delegated VMOVLPD. The reference engine now checks all eight bytes before
+writing either low-lane form, including indexed addresses. `cpu.vector`
+checks the fault address and unchanged bytes with and without the native
+instruction guard. `cpu.cold_vex` also checks the last legal destination,
+GPU fences, read-only memory, lazy import and dirty source reuse.
+
+The 34-instruction fixture adds an aligned VMOVLPD and an indexed,
+unaligned VMOVLPS. The signed Release comparison used the same fixture
+and corrected reference on both sides, replacing only the cold compiler
+from `7c7ebb22`. Each timing mode used one warm-up pair and 15 alternating
+pairs on a shared host with eager banks.
+
+| Median thread CPU for 128 resets and runs | Before | With low-lane stores | Faster pairs |
+|---|---:|---:|---:|
+| PS5_FEX_TIMING=0 | 171.541 µs | 155.375 µs | 14/15 |
+| PS5_FEX_TIMING=1 | 177.125 µs | 170.958 µs | 10/15 |
+
+Warm checked calls fell from 256 to zero. Reference calls remained zero
+and native charges rose from 4,096 to 4,352. The timing includes work
+through the first service only. Frame impact requires a matched replay.
