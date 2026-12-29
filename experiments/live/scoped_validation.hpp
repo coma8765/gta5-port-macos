@@ -8,6 +8,8 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <deque>
+#include <vector>
 #include <map>
 #include <optional>
 #include <ostream>
@@ -65,7 +67,31 @@ class ScopedValidation {
         Relations ordinary{};
         std::optional<Relations> preserved{};
     };
+    // Preserve the prefix independently of service traffic and the rotating tail.
+    struct Sleep {
+        Observation row;
+        WorkerEvidence::Progress progress;
+        uint64_t apr, transitions;
+        bool completed{};
+        std::optional<Observation> next_fresh;
+    };
+    struct Sleeps {
+        static constexpr size_t early = 128, recent = 16;
+        std::vector<Sleep> rows;
+        uint64_t seen{};
+        size_t index(uint64_t i) const { return i < early ? i : early + (i - early) % recent; }
+        Sleep& last() { return rows[index(seen - 1)]; }
+        void append(Sleep sample) {
+            auto slot = index(seen++);
+            if (slot == rows.size()) rows.push_back(std::move(sample));
+            else rows[slot] = std::move(sample);
+        }
+    };
+    static constexpr size_t retired_window = 8;
+    std::deque<Sleeps> retired_sleeps;
+    uint64_t retired_dropped{};
     struct Worker {
+        Sleeps sleeps;
         std::array<Observation, 32> ring{};
         uint64_t seen{}, completed{};
         Bank bank{};
@@ -73,7 +99,7 @@ class ScopedValidation {
         std::optional<uint64_t> baseline;
         Observation& latest() { return ring[(seen - 1) % ring.size()]; }
     };
-    // The scheduler bounds live slots. Discard retired generations before reuse.
+    // Retire only sleep evidence. Raw comparison baselines stay in live slots.
     std::map<unsigned, Worker> workers;
     Worker* selected{};
 
@@ -100,30 +126,68 @@ class ScopedValidation {
         out << '}';
     }
 
+    static void write_observation(std::ostream& out, const Observation& row) {
+        out << R"({"event":)" << row.event << R"(,"service_count":)" << row.services
+            << R"(,"worker_services":)" << row.local_services << R"(,"kind":")" << row.kind
+            << R"(","guest_pc":)" << row.pc << R"(,"trap_pc":)" << row.trap << R"(,"return_pc":)";
+        number(out, row.caller);
+        out << R"(,"sleep_us":)";
+        number(out, row.sleep_us);
+        out << R"(,"ticks":)";
+        number(out, row.ticks);
+        out << R"(,"gpr_source":")" << row.source << R"(","gpr":)";
+        if (row.source == "fresh") write_relations(out, row.ordinary);
+        else out << "null";
+        out << R"(,"preserved":)";
+        if (row.preserved) write_relations(out, *row.preserved);
+        else out << "null";
+        out << '}';
+    }
+
+    void write_sleeps(std::ostream& out) const {
+        out << R"(,"sleep_progress":{"scope":"validation_pass","restored":)" << (restored ? "true" : "false")
+            << R"(,"retired_dropped":)" << retired_dropped
+            << R"(,"native_charges":null,"checked_retirements":null,"generations":[)";
+        bool comma = false;
+        auto write = [&](const Sleeps& h, bool retired) {
+            if (!h.seen) return;
+            if (comma) out << ',';
+            comma = true;
+            const auto omitted = h.seen - h.rows.size();
+            out << R"({"generation":)" << h.rows.front().progress.generation
+                << R"(,"retired":)" << (retired ? "true" : "false")
+                << R"(,"seen":)" << h.seen << R"(,"omitted":)" << omitted << R"(,"samples":[)";
+            for (size_t i = 0; i < h.rows.size(); ++i) {
+                const auto ordinal = i < Sleeps::early ? i : i + omitted;
+                const auto& sample = h.rows[h.index(ordinal)];
+                const auto& p = sample.progress;
+                if (i) out << ',';
+                out << R"({"ordinal":)" << ordinal + 1 << R"(,"dispatches":)" << p.dispatches
+                    << R"(,"budget_exits":)" << p.budgets << R"(,"worker_dispatches":)" << p.worker_dispatches
+                    << R"(,"worker_budget_exits":)" << p.worker_budgets
+                    << R"(,"apr_completions":)" << sample.apr << R"(,"semaphore_transitions":)" << sample.transitions
+                    << R"(,"completed":)" << (sample.completed ? "true" : "false") << R"(,"sleep":)";
+                write_observation(out, sample.row);
+                out << R"(,"next_fresh":)";
+                if (sample.next_fresh) write_observation(out, *sample.next_fresh);
+                else out << "null";
+                out << '}';
+            }
+            out << "]}";
+        };
+        for (const auto& [id, worker] : workers) write(worker.sleeps, false);
+        for (const auto& h : retired_sleeps) write(h, true);
+        out << "]}";
+    }
+
     void write_worker(std::ostream& out) const {
         const auto& w = *selected;
         const auto first = w.seen > w.ring.size() ? w.seen - w.ring.size() : 0;
-        out << R"(,"gpr_order":["rax","rcx","rdx","rsp","rbp","rsi","rdi","r8","r9","r11"])";
-        out << R"(,"preserved_order":["rbx","r12","r13","r14","r15"])";
         out << R"(,"worker_evicted":)" << first << R"(,"worker_history":[)";
         for (auto i = first; i < w.seen; ++i) {
             const auto& row = w.ring[i % w.ring.size()];
             if (i != first) out << ',';
-            out << R"({"event":)" << row.event << R"(,"service_count":)" << row.services
-                << R"(,"worker_services":)" << row.local_services << R"(,"kind":")" << row.kind
-                << R"(","guest_pc":)" << row.pc << R"(,"trap_pc":)" << row.trap << R"(,"return_pc":)";
-            number(out, row.caller);
-            out << R"(,"sleep_us":)";
-            number(out, row.sleep_us);
-            out << R"(,"ticks":)";
-            number(out, row.ticks);
-            out << R"(,"gpr_source":")" << row.source << R"(","gpr":)";
-            if (row.source == "fresh") write_relations(out, row.ordinary);
-            else out << "null";
-            out << R"(,"preserved":)";
-            if (row.preserved) write_relations(out, *row.preserved);
-            else out << "null";
-            out << '}';
+            write_observation(out, row);
         }
         out << ']';
     }
@@ -192,6 +256,7 @@ class ScopedValidation {
     }
 public:
     WorkerEvidence lifecycle;
+    bool restored{};
     std::optional<services::AprReadBudgetError> apr_read_budget;
 
     // A park, guest callback or thread exit may leave without a direct
@@ -265,19 +330,45 @@ public:
         selected->preserved = preserved;
         selected->bank = now;
         selected->baseline = event;
+        auto& h = selected->sleeps;
+        if (h.seen && h.last().completed && !h.last().next_fresh)
+            h.last().next_fresh = row; // Exit before service classification, never a saved retry.
     }
     void completed() {
-        if (selected) ++selected->completed;
+        if (!selected) return;
+        ++selected->completed;
+        auto& h = selected->sleeps;
+        if (h.seen && h.last().row.event == selected->latest().event)
+            h.last().completed = true;
     }
     void retired() {
+        if (selected->sleeps.seen) {
+            if (retired_sleeps.size() == 2 * retired_window) {
+                retired_sleeps.erase(retired_sleeps.begin() + retired_window);
+                ++retired_dropped;
+            }
+            retired_sleeps.push_back(std::move(selected->sleeps));
+        }
         selected = nullptr;
         workers.erase(*thread);
     }
-    void sleep(uint32_t us, bool parked) {
+    // Visit only the synchronous submission counter. No checkpoint bytes or guest reads.
+    struct AprCount {
+        uint32_t issued{};
+        bool loading() const { return false; }
+        void operator()(const auto&, uint32_t, uint32_t count, const auto&) { issued = count; }
+    };
+    static uint32_t apr_completions(auto& apr) {
+        AprCount inspect;
+        apr.checkpoint(inspect);
+        return inspect.issued;
+    }
+    void sleep(uint32_t us, bool parked, uint32_t apr, uint64_t transitions) {
         auto& row = selected->latest();
         row.sleep_us = us;
         // A nonzero delay returns directly only on retry of the saved import.
         row.kind = parked ? "sleep_park" : us ? "sleep_resume" : "sleep_immediate";
+        selected->sleeps.append({row, lifecycle.progress(*thread), apr, transitions, false, {}});
     }
     void begin(uint64_t event, const cpu::Registers& r, std::string_view nid, std::string_view module) {
         auto& c = calls[next];
@@ -325,7 +416,10 @@ public:
         lifecycle.report(out);
         if (thread) out << R"(,"thread":)" << *thread << R"(,"guest_pc":)" << rip << R"(,"trap_pc":)" << trap;
         if (fault) out << R"(,"fault_address":)" << *fault;
+        out << R"(,"gpr_order":["rax","rcx","rdx","rsp","rbp","rsi","rdi","r8","r9","r11"])";
+        out << R"(,"preserved_order":["rbx","r12","r13","r14","r15"])";
         if (selected) write_worker(out);
+        write_sleeps(out);
         if (apr_read_budget && reason == apr_read_budget->what()) {
             const auto& read = *apr_read_budget;
             out << R"(,"apr_read_budget":{"ordinal":)" << read.ordinal

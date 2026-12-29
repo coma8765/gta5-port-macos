@@ -93,9 +93,14 @@ int main() {
     v.boundary();
     v.select(0, service, 805, 801, true);
     v.begin(805, service.state, "QcteRwbsnV0", "libkernel.prx");
-    v.sleep(250, true);
+    v.lifecycle.start(0);
+    v.lifecycle.start(7);
+    v.lifecycle.dispatch(0, 1, false);
+    v.sleep(250, true, 3, 5);
     for (unsigned i = 806; i < 1106; ++i) {
         v.boundary();
+        v.lifecycle.dispatch(7, i, true);
+        v.lifecycle.dispatch(7, i+1, false);
         v.select(7, service, i, i-5, true);
         v.begin(i, service.state, "other", "libkernel.prx");
         v.returned(1);
@@ -103,9 +108,10 @@ int main() {
     }
     v.boundary();
     v.select(0, service, 1106, 1101, false);
-    v.sleep(250, false);
+    v.sleep(250, false, 4, 8);
+    v.completed();
     v.boundary();
-    v.select(0, exit, 1107, 1101, true);
+    v.select(0, exit, 1107, 1102, true);
     text = report("read_unmapped");
     check(has(R"("history":[{"event":850,)") && has(R"("return_pc":88,"sleep_us":null,"ticks":0)"));
     check(has(R"("service_count":801,"worker_services":1,"kind":"sleep_park")") &&
@@ -113,8 +119,13 @@ int main() {
     v.boundary();
     v.select(7, exit, 1108, 1101, true);
     text = report("read_unmapped");
-    check(has(R"("worker_evicted":1071,"worker_history":[{"event":1075,)") && !has("sleep_park"));
+    check(has(R"("worker_evicted":1071,"worker_history":[{"event":1075,)"));
+    check(has("sleep_park") && has(R"("dispatches":601,"budget_exits":300,"worker_dispatches":1,"worker_budget_exits":0)"));
+    check(has(R"("apr_completions":4,"semaphore_transitions":8,"completed":true)") &&
+          has(R"("next_fresh":{"event":1107,)"));
+    v.lifecycle.retire(7);
     v.retired();
+    v.lifecycle.start(7);
     v.boundary();
     v.select(7, exit, 1109, 1101, true);
     text = report("read_unmapped");
@@ -184,6 +195,46 @@ int main() {
     v.select(8, service, 1123, 0, true, bank);
     text = report("unresolved_call");
     check(has(R"("gpr":{"previous_event":1122,)") && !has(R"("preserved":{"previous_event":1122,)"));
+    // No other worker advances during these sleeps. Keep the first 64
+    // pairs despite continued execution and a full turn of both tails.
+    for (unsigned i = 0; i < 160; ++i) {
+        v.boundary();
+        if (!(i % 2)) v.lifecycle.dispatch(7, i, false);
+        v.select(7, service, 1200+i, 1200+i/2, !(i % 2));
+        v.sleep(1, !(i % 2), 4, 8);
+        if (i % 2) v.completed();
+    }
+    for (unsigned i = 0; i < 300; ++i) {
+        v.boundary();
+        v.select(7, service, 1360+i, 1280+i, true);
+        v.begin(1360+i, service.state, "other", "libkernel.prx");
+        v.returned(0);
+        v.completed();
+    }
+    v.boundary();
+    text = report("success");
+    check(has(R"("seen":160,"omitted":16,"samples":[{"ordinal":1,)"));
+    check(has(R"("ordinal":128,)") && !has(R"("ordinal":129,)") && !has(R"("ordinal":144,)"));
+    check(has(R"("ordinal":145,)") && has(R"("ordinal":160,)") && has(R"("next_fresh":{"event":1360,)"));
+    check(has(R"("ordinal":1,"dispatches":602,"budget_exits":300,"worker_dispatches":1,)") &&
+          has(R"("ordinal":2,"dispatches":602,"budget_exits":300,"worker_dispatches":1,)"));
+    for (unsigned i = 0; i < 18; ++i) {
+        v.select(7, service, 1700+i, 1580+i, true);
+        v.sleep(0, false, 4, 8);
+        v.completed();
+        v.lifecycle.retire(7);
+        v.retired();
+        v.boundary();
+        v.lifecycle.start(7);
+    }
+    v.select(7, service, 1800, 1598, true);
+    v.sleep(0, false, 4, 8);
+    text = report("success");
+    check(text.size() < 512 * 1024);
+    check(has(R"("retired_dropped":2,)") && has(R"("generation":3,"retired":true,"seen":161,)"));
+    check(!has(R"("generation":11,"retired":true)") && has(R"("generation":13,"retired":true)"));
+    check(has(R"("generation":21,"retired":false,"seen":1,)") &&
+          has(R"("event":1800,"service_count":1598,"worker_services":0,)"));
     const gpu::Error gpu{"unsupported_scoped_submission", 8, 123, 16, "packet", 73};
     text = report(gpu.reason, &gpu);
     check(has(R"("gpu":{"offset":8,"address":123,"bytes":16,"operation":73,"stage":"packet"})"));
