@@ -1,11 +1,17 @@
-"""Use only the staged tools, never check out or execute PR contents."""
+"""Download only matching CI artifacts. No checkout or host credentials."""
 import datetime
 import json
 import os
 from pathlib import Path
 import secrets
 import time
+import subprocess
+import sys
+import shutil
 import urllib.request
+
+sys.path.insert(0, '/opt/metal')
+from artifact import select
 
 env = os.environ
 repo = env['GITHUB_REPOSITORY']
@@ -17,6 +23,7 @@ mode = {'metal-photo': 'photo', 'metal-video': 'video'}.get(label, 'check')
 run = '/actions/runs/' + env['GITHUB_RUN_ID']
 issue = '/issues/' + str(pr['number'])
 start = time.monotonic()
+expires = int(time.time()) + 265
 
 
 def api(path, data=None, method=None):
@@ -27,13 +34,42 @@ def api(path, data=None, method=None):
         return json.loads(response.read() or b'null')
 
 
+def identify():
+    if not label:
+        return api(run)
+    # Label runs use the most recent macOS workflow run for this exact PR head.
+    runs = api('/actions/workflows/macos.yml/runs?event=pull_request&head_sha=' + sha)
+    return next(build for build in runs['workflow_runs']
+                if any(p['number'] == pr['number'] for p in build['pull_requests']))
+
+
 def request():
+    build = identify()
+    path = '/actions/runs/' + str(build['id'])
+    lines.append(f"[CI build {build['id']}](https://github.com/{repo}{path})")
+    items = api(path + '/artifacts')['artifacts']
+    files = select(build, items, pr['number'], sha, mode != 'check')
     key = secrets.token_hex(16)
     result = Path('/tmp/' + key)
-    result.write_text(key + ' ' + mode)
-    result.replace('/tmp/metal-request')
+    directory = Path('/tmp/' + key + '.artifacts')
+    try:
+        directory.mkdir(mode=0o700)
+        for item in files:
+            url = f"https://api.github.com/repos/{repo}/actions/artifacts/{item['id']}/zip"
+            subprocess.run(['curl', '--fail', '--silent', '--location', '--proto', '=https',
+                            '--max-time', '115' if item['name'].endswith('.zip') else '20', '--max-filesize', str(item['size_in_bytes']),
+                            '-H', '@-', '-o', directory / str(item['id']), url],
+                           input=('Authorization: Bearer ' + env['GH_TOKEN']).encode(), check=True)
+        result.write_text(f"{key} {mode} {build['id']} {pr['number']} {sha} {expires}")
+        result.replace('/tmp/metal-request')
+        return wait_for_host(key, result)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def wait_for_host(key, result):
     while not result.exists():
-        if time.monotonic() - start > (15 if mode == 'check' else 273):
+        if time.monotonic() - start > (65 if mode == 'check' else 273):
             raise TimeoutError
         time.sleep(.05)
     info = json.loads(result.read_text())
@@ -48,19 +84,15 @@ try:
     key, info = request()
     # The Linux VM and macOS host clocks can differ by tens of milliseconds.
     overhead = time.monotonic() - start - info['seconds']
-    lines.append(f"Bridge round trip excluding host work {overhead:.2f} s. Host work {info['seconds']:.2f} s.")
+    lines.append(f"CI download and bridge overhead {overhead:.2f} s. Host work {info['seconds']:.2f} s.")
     lines.append(info['message'])
     if info.get('file'):
         lines.append(f"Private capture on the Mac at `~/ps5-metal-ci/captures/{key}/{info['file']}`.")
     created = datetime.datetime.fromisoformat(api(run)['created_at'].replace('Z', '+00:00'))
-    lines.append(f"Run creation to host start including queue {info['start'] - created.timestamp():.1f} s.")
-    tree = api('/git/trees/' + sha + '?recursive=1')
-    actual = {i['path']: i['sha'] for i in tree['tree']}
-    pinned = json.loads(Path('/opt/metal/manifest.json').read_text())
-    changed = sum(actual.get(path) != digest for path, digest in pinned.items())
-    lines.append(f"Staged GPU binaries · {changed} of {len(pinned)} tracked source dependencies differ. "
-                 "Game captures use a fixed reference build.")
-    ok = info['ok'] and not tree['truncated'] and not changed
+    lines.append(f"Run creation to host start including build and queue {info['start'] - created.timestamp():.1f} s.")
+    ok = info['ok']
+except (ValueError, StopIteration):
+    lines.append('No valid macOS artifact for this PR head. Rerun the macOS build.')
 except Exception as exc:
     lines.append('Check incomplete. ' + type(exc).__name__)
 lines.insert(2, '**Passed**' if ok else '**Failed**')
