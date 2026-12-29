@@ -4,7 +4,8 @@ from struct import unpack_from
 from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_REG_RIP, X86_REG_RSP
 from fex_regions_aot import LIMIT, REG, decoder
 
-MAX_CASES = 256
+MAX_CASES = 1024
+MAX_VIRTUAL_SLOTS = 256
 MAX_SLOTS = 16384
 
 
@@ -41,8 +42,8 @@ def spilled_index(before, move, src):
             slot.mem.disp != value.mem.disp):
         return False
     # SUB must not change the address of the slot, even via a 32-bit alias.
-    index = REG[store.reg_name(src.reg)]
-    if index == REG[store.reg_name(base)]:
+    index = REG.get(store.reg_name(src.reg))
+    if index is None or index == REG[store.reg_name(base)]:
         return False
     if src.size == 8 and base == X86_REG_RSP:
         return saved.reg == src.reg
@@ -50,6 +51,14 @@ def spilled_index(before, move, src):
     if len(before) < 4:
         return False
     producer = before[-4]
+    if src.size < 4:
+        # The SUB guard only checks a byte or word. The entire saved
+        # register must be the zero extension of exactly that low part.
+        if producer.mnemonic != 'movzx':
+            return False
+        copy, original = producer.operands
+        return (reg(original, src.size) == src.reg and copy.size in (4, 8) and
+                reg(copy, copy.size) and REG[producer.reg_name(copy.reg)] == REG[store.reg_name(saved.reg)])
     if src.size == 8:
         # A 32-bit MOV clears the high half even when the frame spill,
         # comparison and reload all use the full 64-bit register.
@@ -73,6 +82,11 @@ def zero_extended(before, index):
     for insn in reversed(before):
         if insn.mnemonic == 'cmp':
             continue
+        if insn.mnemonic == 'add':
+            # An immediate bias to a 32-bit index also clears the high half.
+            dst, bias = insn.operands
+            return bool(reg(dst, 4) and REG.get(insn.reg_name(dst.reg)) == index and
+                        bias.type == X86_OP_IMM)
         if insn.mnemonic not in ('mov', 'lea', 'xor') and not insn.mnemonic.startswith('cmov'):
             break
         dst = insn.operands[0]
@@ -94,7 +108,9 @@ def bounds(before, copies):
     if branch.mnemonic not in ('ja', 'jae') or check.mnemonic not in ('cmp', 'sub'):
         return None
     src, limit = check.operands
-    if not reg(src, src.size) or src.size not in (4, 8) or limit.type != X86_OP_IMM:
+    if not reg(src, src.size) or src.size not in (1, 2, 4, 8) or limit.type != X86_OP_IMM:
+        return None
+    if src.size < 4 and (check.mnemonic != 'sub' or not copies):
         return None
     count = limit.imm + (branch.mnemonic == 'ja')
     if not 0 < count <= MAX_CASES:
@@ -200,7 +216,7 @@ def virtual(regions, code):
         return
     disp = slot.mem.disp
     pointer = read(regions, obj, 8)
-    if pointer and disp % 8 == 0 and 0 <= disp < MAX_CASES * 8:
+    if pointer and disp % 8 == 0 and 0 <= disp < MAX_VIRTUAL_SLOTS * 8:
         vptr = int.from_bytes(pointer, 'little')
         table = read(regions, vptr, disp + 8)
         if table:

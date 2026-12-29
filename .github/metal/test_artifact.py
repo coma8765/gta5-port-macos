@@ -37,8 +37,8 @@ class ArtifactTest(unittest.TestCase):
             select(self.build, [self.asset], 42, self.sha, True)
 
     def test_stale_commit(self):
-        with patch('receive.api', side_effect=[self.build, dict(state='open',
-                   user=dict(login='coma8765'), head=dict(sha='b'*64))]):
+        stale = dict(state='open', user=dict(login='coma8765'), head=dict(sha='b'*64))
+        with patch('receive.time.sleep'), patch('receive.api', side_effect=[self.build, stale, stale]):
             with self.assertRaises(ValueError):
                 prepare('e'*32, 'check', '1', '42', self.sha, self.work, 1)
 

@@ -357,15 +357,21 @@ For offline comparisons pass the same provider to `static_inventory` using
 The provider checks unsigned fallthrough guards and RIP-relative bases,
 then reads signed table-relative dwords or absolute runtime pointers.
 For a 32-bit comparison it requires a zero-extended index before using
-the full register. It tracks 32-bit conditional moves back to a defining
-move and recognizes matching stack spills of the pre-subtraction index.
+the full register. A 32-bit ADD with an immediate bias also clears the
+high half. The provider tracks conditional moves back to a defining write
+and recognizes matching stack spills of the pre-subtraction index.
+For a byte or word subtraction, the preceding MOVZX must copy that exact
+low register into the value saved by the full-width spill. The reload
+must use the same stack slot and the subtraction must preserve its base.
 A frame-pointer spill needs a local zero-extension proof. Interleaved
 VMOVSD, VCVTSD2SS and MOVZX instructions must target registers and
 preserve the registers used to load the table and select the destination.
 
 A virtual slot requires an immutable receiver and a constant slot in its
-immutable table. The provider examines up to 256 cases per switch and
-16,384 slots per round. Shared discovery handles boundaries and recursion.
+immutable table. Virtual slots retain their 256-entry limit. The provider
+examines up to 1,024 cases per switch and 16,384 slots per round.
+The entire switch table must fit in one immutable range.
+Shared discovery handles boundaries and recursion.
 New starts do not specialize the branch. A changed or unrecognized target
 still goes through the existing dynamic lookup and checked fallback.
 
@@ -430,6 +436,30 @@ the lowered blocks. `block_lengths` records the minimum instruction budget
 for each entry. An ordinary unsplit block requires its full length. A
 validated interior resume and its split head can each start with one
 instruction. An emitted instruction need not have a public entry.
+
+To include the first return, capture an ordinary detailed replay with
+`PS5_FEX_TIMING=1`. No event capture build is required for the rankings.
+Use the inventory from the same static build. Supply the complete log from
+launch and select any inclusive return window, for example
+
+```sh
+python3 tools/arm_checked_audit.py LOG INVENTORY --ranked --first 1 --last 1
+```
+
+The audit merges the 32 busiest call sites with the 12 sites retiring the
+most checked instructions. It counts each site once per return and checks
+the rankings against the cumulative native, owner and FEX counters.
+`locations` groups the traffic by compilation stage. `unknown` includes
+both the overflow bucket and the unlisted remainder. `residuals` reports
+the two amounts separately per return. A public entry can decline to run,
+and a site outside the image may be a host service stub. Neither observation
+identifies a specific exit cause.
+
+In an owner-only interval each checked call retires zero or one instruction.
+With adapter traffic a call may retire more. `empty_min` and `empty_max`
+preserve that uncertainty where the call ranking omits the exact count.
+Use the event audit for the actual exit sequence after the first return.
+Both reports are offline diagnostics. No log is used as compiler input.
 
 Run `python3 tools/arm_checked_audit.py LOG INVENTORY --first FIRST --last LAST`.
 The first marker establishes the baseline. Each subsequent marker closes

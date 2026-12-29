@@ -26,6 +26,23 @@ defaults:
     shell: bash
 
 jobs:
+  analysis:
+    name: Benchmark and report unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test benchmark analysis with synthetic inputs
+        run: |
+          python3 -B .github/test_pr_report.py
+          python3 -B tools/test_skip_draw.py
+          python3 -B .github/test_static_benchmark.py
+          python3 -B tools/test_cpu_bench.py
+          PYTHONPATH=. python3 -B tools/test_session_bench.py
+          # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
+
   build:
     name: Build
     # One registered runner and a single synchronous native worker share the Mac.
@@ -163,12 +180,18 @@ jobs:
         id: stage
         if: runner.os == 'Linux'
         run: |
+          # The persistent runner must never reuse an earlier test result.
+          mkdir -p evidence
+          rm -f evidence/physical.{failed,log,xml}
+          mv metal-bin/physical.* evidence/
+          mv metal-bin/gui.patch metal-bin/gui.sha256 .
           # Only this runner has the M1 label. Keep pending runs separate.
           umask 077
           mkdir -p /tmp/ps5-checks
           find /tmp/ps5-checks -type f -mtime +1 -delete
           echo "digest=$(sha256sum checks.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           mv checks.tar.zst "/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
+          cp ps5-cli-macos-arm64.zip "/tmp/ps5-checks/$GITHUB_RUN_ID-${{ github.event.pull_request.head.sha }}.zip"
       - uses: actions/upload-artifact@v7
         if: runner.os == 'macOS'
         with:
@@ -181,9 +204,22 @@ jobs:
           archive: false
           path: ps5-cli-macos-arm64.zip
       - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
         with:
           archive: false
           path: ps5-gui-macos-arm64.zip
+      - name: Publish GUI delta and physical test evidence
+        uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: m1-results
+          path: |
+            gui.patch
+            gui.sha256
+            evidence/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Publish Metal tests from this build
         if: github.event_name == 'pull_request'
@@ -194,6 +230,55 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
+
+  gui:
+    name: Publish GUI
+    needs: build
+    if: needs.build.outputs.physical == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ps5-cli-macos-arm64.zip
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: m1-results
+      - name: Restore the exact GUI archive signed on M1
+        run: |
+          zstd -d --long=27 --patch-from=ps5-cli-macos-arm64.zip gui.patch -o ps5-gui-macos-arm64.zip
+          sha256sum -c gui.sha256
+          unzip -tq ps5-gui-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: ps5-gui-macos-arm64.zip
+
+  physical-tests:
+    name: Verify M1 JIT and audio tests
+    needs: build
+    if: needs.build.outputs.physical == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      results: ${{ steps.results.outputs.result }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - uses: actions/download-artifact@v8
+        with:
+          name: m1-results
+      - id: results
+        run: python3 .github/ci-results.py evidence/physical.xml
+      - name: Require the complete native and audio suite
+        run: |
+          cat evidence/physical.log
+          python3 .github/verify-physical.py evidence/physical.xml
+          test ! -e evidence/physical.failed
 
   metal:
     needs: build
@@ -234,7 +319,7 @@ jobs:
           file="/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
           [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
           echo "$DIGEST  $file" | sha256sum -c -
-          cp "$file" checks.tar.zst
+          ln -f "$file" checks.tar.zst || cp "$file" checks.tar.zst
       - uses: actions/upload-artifact@v7
         with:
           name: checks
@@ -248,12 +333,15 @@ jobs:
 
   test:
     name: Test
-    needs: [build, publish-checks]
+    needs: [build, publish-checks, physical-tests]
     if: >-
       !cancelled() && needs.build.result == 'success' &&
       (needs.build.outputs.physical != 'true' || needs.publish-checks.result == 'success')
     runs-on: macos-26
     timeout-minutes: 30
+    outputs:
+      results: ${{ steps.results.outputs.result }}
+      logs: ${{ steps.logs.outputs.artifact-url }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -279,29 +367,128 @@ jobs:
             zstd -dc checks.tar.zst | tar -xf -
           fi
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
-      - name: Test benchmark analysis with synthetic inputs
-        run: |
-          python3 -B tools/test_skip_draw.py
-          python3 -B .github/test_static_benchmark.py
-          python3 -B tools/test_cpu_bench.py
-          PYTHONPATH=. python3 -B tools/test_session_bench.py
-          # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
       - name: Run standard, CPU and runtime checks
         run: |
-          # CTest silently ignores unknown names in --tests-from-file.
-          ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > registered.txt
-          if grep -Fxv -f registered.txt .github/macos-standard.txt; then
-            echo 'Missing expected tests'
-            exit 1
+          bash .github/select-tests.sh build
+          # Only subtract cases verified from this run's physical JUnit.
+          if [[ '${{ needs.physical-tests.result }}' == success ]]; then
+            grep -Fxv -f .github/physical-tests.txt build/selected.txt > build/hosted.txt
+            mv build/hosted.txt build/selected.txt
           fi
-          grep -E '^(cpu[._]|runtime[.]|services[.]|ps5_(rosetta|unicorn)_smoke$|synthetic_startup$|integration[.])' registered.txt > execution.txt
-          for test in cpu.fex_vectors cpu.fex_fallback ps5_unicorn_smoke synthetic_startup runtime.startup runtime.session; do
-            grep -Fx "$test" execution.txt
-          done
-          sort -u .github/macos-standard.txt execution.txt > selected.txt
-          echo "Running $(wc -l < selected.txt) tests with one CTest worker"
-          ctest --test-dir build --parallel 1 --tests-from-file "$PWD/selected.txt" \
-            --no-tests=error --output-on-failure
+          echo "Running $(wc -l < build/selected.txt) tests with one CTest worker"
+          ctest --test-dir build --parallel 1 --tests-from-file "$PWD/build/selected.txt" \
+            --no-tests=error --output-on-failure --output-junit "$PWD/ctest.xml" 2>&1 | tee ctest.log
+      - name: Count passed, failed and skipped tests
+        id: results
+        if: always() && hashFiles('ctest.xml') != ''
+        run: python3 .github/ci-results.py ctest.xml
+      - uses: actions/upload-artifact@v7
+        id: logs
+        if: always()
+        with:
+          name: ctest-results
+          path: |
+            ctest.log
+            ctest.xml
+          retention-days: 7
+
+  frames:
+    name: Animal Well frames (PR)
+    needs: [build, publish-checks]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      needs.build.outputs.physical == 'true'
+    runs-on: ps5-metal-m1
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      samples: ${{ steps.live.outputs.frames }}
+    steps:
+      - name: Measure the published CLI on the physical GPU
+        id: live
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -I /opt/metal/client.py frames
+
+  baseline:
+    name: Animal Well frames (master)
+    needs: [build, frames]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      needs.build.outputs.physical == 'true'
+    runs-on: ps5-metal-m1
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      samples: ${{ steps.live.outputs.frames }}
+    steps:
+      - name: Build the pinned master CLI and measure the same frames
+        id: live
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -I /opt/metal/client.py baseline
+
+  coverage:
+    name: Line coverage
+    needs: [build, test]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      needs.build.result == 'success' && needs.test.result != 'skipped'
+    runs-on: macos-26
+    timeout-minutes: 75
+    outputs:
+      head: ${{ steps.head.outputs.result }}
+      base: ${{ steps.base.outputs.result }}
+      logs: ${{ steps.logs.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Fetch only the pinned master commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          name: checks
+      - name: Prepare isolated trees and public dependencies
+        id: setup
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/master" "$BASE_SHA"
+          bash .github/coverage-setup.sh
+      - name: Instrument and test master
+        run: bash .github/coverage.sh "$RUNNER_TEMP/master" "$RUNNER_TEMP/build-master" "$PWD/results/master"
+      - name: Instrument and test PR
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        run: bash .github/coverage.sh "$PWD" "$RUNNER_TEMP/build-head" "$PWD/results/head" "$RUNNER_TEMP/master"
+      - name: Read master line counts
+        if: always() && hashFiles('results/master/coverage.json') != ''
+        id: base
+        run: python3 .github/ci-results.py results/master/coverage.json
+      - name: Read PR line counts
+        if: always() && hashFiles('results/head/coverage.json') != ''
+        id: head
+        run: python3 .github/ci-results.py results/head/coverage.json
+      - uses: actions/upload-artifact@v7
+        id: logs
+        if: always()
+        with:
+          name: coverage-results
+          path: |
+            results/*/coverage.json
+            results/*/ctest.log
+            results/*/llvm.log
+            results/*/capability.log
+            results/*/excluded.txt
+            results/*/tests.xml
+          retention-days: 7
 
   benchmark:
     name: Benchmark
@@ -331,7 +518,10 @@ jobs:
 
   native-benchmark:
     name: Static ARM64 (synthetic)
-    needs: build
+    needs: [build, publish-checks]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.build.outputs.physical != 'true' || needs.publish-checks.result == 'success')
     runs-on: macos-26
     timeout-minutes: 25
     steps:
@@ -379,3 +569,80 @@ jobs:
         env:
           AW_TEMPORARY_URL: ${{ secrets.AW_TEMPORARY_URL }}
         run: python3 -IB .github/static_benchmark.py
+
+  report-physical:
+    name: Report M1
+    needs: [analysis, build, gui, physical-tests, metal, publish-checks, frames, baseline]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.repository == 'coma8765/gta5-port-macos' &&
+      github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    env:
+      PHYSICAL_TESTS: ${{ needs.physical-tests.outputs.results }}
+      FRAMES: ${{ needs.frames.outputs.samples }}
+      BASE_FRAMES: ${{ needs.baseline.outputs.samples }}
+    steps: &report-steps
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          sparse-checkout: .github
+      - name: Publish job statistics, failures and baseline comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_REPORT: 'true'
+        run: python3 -I .github/pr_report.py
+
+  report-test:
+    name: Report tests
+    needs: [build, physical-tests, test, frames, baseline, report-physical]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.repository == 'coma8765/gta5-port-macos' &&
+      github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    env:
+      PHYSICAL_TESTS: ${{ needs.physical-tests.outputs.results }}
+      FRAMES: ${{ needs.frames.outputs.samples }}
+      BASE_FRAMES: ${{ needs.baseline.outputs.samples }}
+      TESTS: ${{ needs.test.outputs.results }}
+      TEST_LOGS: ${{ needs.test.outputs.logs }}
+    steps: *report-steps
+
+  report-final:
+    name: Report final
+    needs: [build, physical-tests, test, frames, baseline, report-test, coverage, benchmark, native-benchmark]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.repository == 'coma8765/gta5-port-macos' &&
+      github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    env:
+      PHYSICAL_TESTS: ${{ needs.physical-tests.outputs.results }}
+      FRAMES: ${{ needs.frames.outputs.samples }}
+      BASE_FRAMES: ${{ needs.baseline.outputs.samples }}
+      TESTS: ${{ needs.test.outputs.results }}
+      TEST_LOGS: ${{ needs.test.outputs.logs }}
+      COVERAGE: ${{ needs.coverage.outputs.head }}
+      BASE_COVERAGE: ${{ needs.coverage.outputs.base }}
+      COV_LOGS: ${{ needs.coverage.outputs.logs }}
+    steps: *report-steps
