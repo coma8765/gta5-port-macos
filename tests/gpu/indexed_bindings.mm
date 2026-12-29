@@ -23,6 +23,14 @@ fragment float4 ps(constant uint *push [[buffer(0)]], device const float4 *color
     if (sizes[1] != 32 || push[2] != 2) return float4(0);
     return colors[1]*image.sample(s,float2(0.5f,2.0f));
 }
+fragment float4 nearest3(constant uint *push [[buffer(0)]], device const float4 *colors [[buffer(1)]],
+                         constant uint *sizes [[buffer(25)]], array<texture2d<float>,3> images [[texture(3)]],
+                         array<sampler,3> samplers [[sampler(2)]]) {
+    float2 uv = float2(0.5);
+    if (push[28]!=0xc000 || sizes[1]!=32) return float4(0);
+    return float4(images[0].sample(samplers[0],uv).rg,images[1].sample(samplers[1],uv).r,
+                  images[2].sample(samplers[2],uv).g*colors[1].a);
+}
 fragment float4 ps_bgra(constant uint *push [[buffer(0)]], device const float4 *uv [[buffer(1)]],
                        device const float4 *params [[buffer(2)]], constant uint *sizes [[buffer(25)]],
                        texture2d<float> image [[texture(0)]], sampler s [[sampler(0)]]) {
@@ -44,6 +52,15 @@ struct Fixture {
         bool stale{};
         Address stale_padding{};
         mutable std::vector<Address> reads;
+        std::vector<uint8_t> read_rg16(Word slot, const std::array<Word,8>& image) const {
+            if (slot!=0 || image[0]!=0x400) throw std::runtime_error("wrong ordered RG16 slot");
+            std::vector<uint8_t> bytes(65536);
+            for (size_t i=0;i<bytes.size();i+=4) {
+                Word pixel=0x38003c00; // (1, 0.5)
+                std::memcpy(bytes.data()+i,&pixel,4);
+            }
+            return bytes;
+        }
         void read_ordered_image(Address a, std::span<uint8_t> data) const {
             for (const auto& r : capture.resources)
                 if (a >= r.address && a+data.size() <= r.address+r.bytes.size()) {
@@ -115,6 +132,42 @@ struct Fixture {
         bind_dcc_sample = [this](const CompiledDraw&) {
             return IndexedSampleView{rgb10a2_dcc_layout(0x10000,0x20000,2,1),tiles};
         };
+    }
+    void nearest_three() {
+        for (auto& r : capture.resources) if (r.address==0x4000) {
+            auto set = [&](size_t i, Word value) { std::memcpy(r.bytes.data()+4*i,&value,4); };
+            set(38,0x4000+216);
+            set(42,12);
+            set(43,11|(4<<16));
+            set(44,3<<16);
+            set(48,0x001cffff);
+            set(52,8<<16);
+            set(53,16|(0x8028u<<16));
+            set(54,24|(32<<16));
+            set(55,36);
+        }
+        Words users{0x400,0xc1d00000,0x1fc01f,0x91b0022c,0,0x700000,0,0,
+            0x100,56<<20,0,0x90100fac,0,0x700000,0,0,
+            0x101,56<<20,0,0x90100fac,0,0x700000,0,0,
+            0x92,0xfff000,0x05000000,0,0xc000,0};
+        bindings.sh[11]=60;
+        for (Word i=0;i<users.size();++i) bindings.sh[12+i]=users[i];
+        auto& ps=draw.fragment;
+        ps.bindings[1].count=3;
+        ps.bindings[1].image_samplers={1,2,4};
+        ps.bindings[1].guest_descriptor.assign(users.begin(),users.begin()+24);
+        ps.bindings[2].count=3;
+        ps.bindings[2].guest_descriptor.clear();
+        for (int i=0;i<3;++i)
+            ps.bindings[2].guest_descriptor.insert(ps.bindings[2].guest_descriptor.end(),users.begin()+24,users.begin()+28);
+        ps.memory_offset_dword=30;
+        ps.shader_data_dwords=31;
+        ps.push_constants.resize(124);
+        std::memcpy(ps.push_constants.data(),users.data(),120);
+        for (Word i=16;i<30;++i) ps.shader_data_user_words.push_back(i);
+        add(0xc000,{0x92,0xfff000,0x05000000,0,0x92,0xfff000,0x05000000,0,0xa000,16<<16,2,0x4dfac});
+        add(0x10000,Words(64,0x40));
+        add(0x10100,Words(64,0xc000));
     }
     void indirect_uv(bool sample=false) {
         // Move one V# and optionally the T# and S# into a table. Slots 16:17
@@ -471,6 +524,40 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     ps[@"buffer_size_table_index"]=@9;
     reject("invalid_indexed_size_table",run);
 
+    {
+        Fixture multiple;
+        multiple.nearest_three();
+        auto abi = [ps mutableCopy];
+        abi[@"entry_point"]=@"nearest3";
+        abi[@"buffer_size_table_index"]=@25;
+        auto rows=[resources(@1,@3,@2) mutableCopy];
+        for (int i : {1,2}) {
+            auto row=[rows[i] mutableCopy];
+            row[@"count"]=@3;
+            rows[i]=row;
+        }
+        abi[@"resources"]=rows;
+        auto multi=item;
+        multi.fragment=[library newFunctionWithName:@"nearest3"];
+        multi.fragment_abi=abi;
+        auto execute=[&] {
+            return replay_bound_indexed_batch(queue,target,initial,multi,vs,
+                indexed_binding_inputs(multiple,multiple.draw,IndexedBindingScope::independent));
+        };
+        const auto pixels=execute();
+        if (pixels.size()!=initial.size()) throw std::runtime_error("short multi-texture output");
+        for (size_t i=0;i<pixels.size();i+=4)
+            if (pixels[i]!=64 || pixels[i+1]!=128 || pixels[i+2]!=255 || pixels[i+3]!=192)
+                throw std::runtime_error("wrong ordered indexed image slots");
+        multiple.memory.stale_padding=0x10100;
+        reject("changed_indexed_binding",execute);
+        multiple.memory.stale_padding=0;
+        multiple.draw.fragment.bindings[1].image_samplers[2]=8;
+        reject("invalid_indexed_sample",execute);
+        multiple.draw.fragment.bindings[1].image_samplers[2]=4;
+        multiple.draw.fragment.bindings[2].guest_descriptor[10]^=1;
+        reject("indexed_descriptor_mismatch",execute);
+    }
     item.fragment = [library newFunctionWithName:@"ps_bgra"];
     ps[@"entry_point"]=@"ps_bgra";
     ps[@"buffer_size_table_index"]=@25;
