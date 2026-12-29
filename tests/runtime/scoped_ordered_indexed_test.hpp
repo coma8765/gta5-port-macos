@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_ordered_grid_test.hpp"
+#include "scoped_indexed_projection_test.hpp"
 #include "scoped_split_attachment_test.hpp"
 
 namespace {
@@ -27,6 +28,7 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         check(read(input.commands.address,commands.size()) == commands);
     };
 
+    indexed_projection_test(input,state);
     ordered_grid_test(engine,mappings,input,descriptor,state);
     split_attachment_test(input,descriptor,plan,bindings,state);
     GeneratedPairs pack;

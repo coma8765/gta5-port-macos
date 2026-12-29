@@ -104,16 +104,15 @@ public:
                 throw std::runtime_error("stale_scoped_compute_program");
         ScopedWriteSet journal(engine,mappings,packet,descriptor);
         journal.protect_parent({wait.address,{uint32_t(wait.value),uint32_t(wait.value>>32)}});
-        if (prefix_published)
-            for (const auto& step:plan.effects)
-                if (step.offset<wait.offset) journal.protect_image(step.address,8);
         ScopedSyncResult result;
         size_t prior=0;
         bool dispatched=false;
         for (const auto& step:plan.effects) {
             if (prefix_published && step.offset<wait.offset) continue;
             if (!dispatched && step.offset>plan.dispatch.offset) {
-                stage_chain_dispatch(packet,plan.dispatch,program,journal);
+                journal.stage_between_releases(plan.effects,[&] {
+                    stage_chain_dispatch(packet,plan.dispatch,program,journal);
+                });
                 dispatched=true;
             }
             if (step.kind==SyncStep::release) {
@@ -129,4 +128,17 @@ public:
         return result;
     }
 };
+
+// Keep the wait and its prefix publication independent of recording. Only
+// an accepted prefix can transfer the rest of the job to the pending slot.
+inline size_t defer_scoped_compute(ScopedComputeSubmission&& job, cpu::Engine& engine,
+        const services::ScopedMap& mappings, std::optional<ScopedComputeSubmission>& pending,
+        auto& stream, auto&& complete) {
+    if (pending) throw std::runtime_error("unsupported_deferred_compute_queue");
+    size_t releases{};
+    complete([&] { releases=job.defer(engine,mappings); });
+    pending.emplace(std::move(job));
+    if (stream) stream->deferred_compute();
+    return releases;
+}
 }

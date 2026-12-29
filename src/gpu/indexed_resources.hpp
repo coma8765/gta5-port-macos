@@ -304,7 +304,8 @@ class Resolver {
             }
             require(used==all,"invalid_indexed_sample");
             const auto control = image->guest_descriptor[3];
-            if (layered || image->count>1 || sampler->count>1 || control==0x91b0022c || control==0x90100fac) {
+            if (layered || image->count>1 || sampler->count>1 || control==0x91b0022c ||
+                control==0x90100fac || control==0x90100f2e) {
                 require(bool(in.read_rg16),"invalid_indexed_sample");
                 IndexedOrderedSamples samples;
                 samples.sampler_count = sampler->count;

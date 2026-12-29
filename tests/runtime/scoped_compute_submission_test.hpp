@@ -1,7 +1,11 @@
 #pragma once
 #include "scoped_compute_submission.hpp"
+#include "scoped_stream.hpp"
+#include "queue_completion.hpp"
+#include <fstream>
 
 namespace compute_queue_tests {
+#include "interrupted_commit.hpp"
 
 static void submission() {
     constexpr uint32_t slot=0x100000, base=0x1000000, desc=base+0x1000;
@@ -140,7 +144,82 @@ static void submission() {
         }
     verify();
 
-    // Suspend a second dispatch, then replace just the output page at
+    // Reuse the first timestamp both before and after the dispatch. A
+    // resumed journal must roll back to the visible prefix on a failed store.
+    auto repeated=input;
+    auto& commands=repeated.commands.words;
+    commands[35]=commands[commands.size()-5]=labels;
+    engine->write(base,{reinterpret_cast<const uint8_t*>(commands.data()),commands.size()*4});
+    const auto rendered=expected_image;
+    for (bool blocked : {false,true}) for (bool record : {false,true}) {
+        namespace fs=std::filesystem;
+        char dir[]="compute-wait-XXXXXX";
+        std::optional<ScopedCapture> capture;
+        if (record) check(mkdtemp(dir)!=nullptr);
+        const auto path=fs::path(dir)/"events";
+        expected_labels.fill(UINT64_MAX);
+        expected_image.fill(0x39);
+        store(labels,expected_labels);
+        store(image,expected_image);
+        store(signal,uint64_t(!blocked));
+        if (record) {
+            capture.emplace(path.c_str());
+            capture->stage(*engine,desc,mappings,shaders,repeated,nullptr);
+        }
+        now=300;
+        auto clock=[&] {
+            const auto stamp=ticks();
+            if (capture) capture->clock(stamp);
+            return stamp;
+        };
+        ScopedComputeSubmission job(*engine,mappings,shaders,repeated,desc,owned,clock);
+        std::optional<ScopedComputeSubmission> suspended;
+        QueueCompletion queue(1);
+        auto complete=[&](auto work) {
+            auto ticket=queue.reserve();
+            queue.publish(ticket,work);
+            if (capture) capture->committed();
+        };
+        size_t releases=0;
+        if (!job.ready(*engine,mappings)) {
+            releases=defer_scoped_compute(std::move(job),*engine,mappings,suspended,capture,complete);
+            if (capture) capture->publish();
+            check(blocked && releases==2 && !suspended->ready(*engine,mappings));
+            expected_labels[0]=301;
+            expected_labels[1]=302;
+            verify();
+            store(signal,uint64_t{1});
+            InterruptedCommit failed(*engine);
+            denied("scoped_write_failed",[&] {
+                (void)suspended->execute(failed,mappings,shaders,owned,clock);
+            });
+            check(failed.calls()==6);
+            now=302;
+        }
+        check(bool(suspended)==blocked);
+        complete([&] {
+            const auto tail=(suspended ? *suspended : job).execute(*engine,mappings,shaders,owned,clock);
+            check(tail.waits==1 && tail.acquires==1 && releases+tail.releases==6);
+        });
+        expected_labels={0,302,UINT64_MAX,0x600000005ull,304,UINT64_MAX};
+        expected_image=rendered;
+        verify();
+        if (capture) {
+            if (!blocked) capture->publish();
+            capture->retire();
+            capture->finish();
+            std::ifstream log(path/gpu::stream::index_name);
+            const std::string entries{std::istreambuf_iterator<char>(log),{}};
+            check(blocked ? entries.starts_with("PS5GPU 1\ncapture_limit\nend 0 ")
+                          : entries.find("retire 1\nend 1 ")!=std::string::npos);
+            capture.reset();
+            fs::remove_all(dir);
+        }
+    }
+    engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+    now=202;
+
+    // Suspend another dispatch, then replace just the output page at
     // the same virtual and physical address with byte-identical contents.
     store(signal,uint64_t{0});
     auto stale=prepare(input,desc);
