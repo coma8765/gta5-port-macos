@@ -53,18 +53,25 @@ void image_formats(const fs::path& root) {
             ImageFile(path).read([](const Bytes&) { throw std::runtime_error("unexpected_digest"); });
         });
     };
-    auto package = root / "package";
-    write(package, "\x7f" "FIH");
-    check(package, "unsupported_fih_package");
-    if (open_tree(root)->read("package", 0, 4) != Bytes{0x7f, 'F', 'I', 'H'})
+    auto package = [&](const char* name, const char* magic, std::string_view reason) {
+        auto path = root / name;
+        write(path, magic);
+        check(path, reason);
+        fs::resize_file(path, snapshot_limit + 1);
+        check(path, reason);
+    };
+    package("first", "\x7f" "FIH", "unsupported_fih_package");
+    package("second", "\x7f" "LIH", "unsupported_lih_package");
+    if (open_tree(root)->read("first", 0, 4) != Bytes{0x7f, 'F', 'I', 'H'})
         throw std::runtime_error("directory_data");
-    fs::resize_file(package, snapshot_limit + 1);
-    check(package, "unsupported_fih_package");
 
     auto other = root / "other.pkg";
-    write(other, "\x7f" "FIX");
-    fs::resize_file(other, snapshot_limit + 1);
-    check(other, "file_too_large");
+    for (auto magic : {"\x7f" "FIX", "\x7f" "LIX", "\x7f" "XIH"}) {
+        write(other, magic);
+        fs::resize_file(other, snapshot_limit + 1);
+        check(other, "file_too_large");
+        fs::resize_file(other, 0);
+    }
 }
 
 void modules(const fs::path& root) {
