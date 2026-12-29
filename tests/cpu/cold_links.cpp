@@ -85,6 +85,67 @@ void branches(unsigned sites, bool benchmark) {
     report(name,true,times[1]);
 }
 
+void increment() {
+    Fixture f(0);
+    cold::Compiler c(true,false);
+    uint8_t cancel{};
+    std::array<uint64_t,16> regs{};
+    arm_native::Bank b{regs.data(),nullptr,nullptr,code,1,0,2,0,false};
+    auto install=[&](std::initializer_list<uint8_t> bytes) {
+        std::copy(bytes.begin(),bytes.end(),f.text);
+        f.text[bytes.size()]=0xcc;
+        f.memory.bump_text_epoch();
+        b.pc=code;
+        b.left=1;
+    };
+    auto retire=[&](unsigned length) {
+        const auto before=c.links().invocations;
+        check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+length &&
+              c.links().invocations==before+1,"register form did not retire natively");
+    };
+    for (unsigned cf : {0,1}) {
+        for (auto [value,flags] : std::initializer_list<std::pair<uint64_t,unsigned>>{
+                {0,0}, {15,0x10}, {INT64_MAX,0x894}, {UINT64_MAX,0x54}}) {
+            install({0x49,0xff,0xc7}); // INC R15
+            b.flags=0xad6|cf;
+            regs[15]=value;
+            retire(3);
+            check(regs[15]==value+1 && b.flags==(0x202|flags|cf),"INC flags");
+        }
+        install({0xff,0xc0});
+        regs[0]=UINT64_MAX;
+        b.flags=2|cf;
+        retire(2);
+        check(!regs[0] && b.flags==(0x56|cf),"INC EAX extension");
+    }
+    // INC RAX, JNZ back to INC. The final iteration wraps to zero.
+    install({0x48,0xff,0xc0,0x75,0xfb});
+    regs[0]=UINT64_MAX-2;
+    b.flags=3;
+    b.left=6;
+    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+5 &&
+          !regs[0] && b.flags==0x57,"INC loop flags or retirement");
+
+    install({0x83,0xf8,1,0x48,0xff,0xc1}); // CMP EAX,1 sets carry before INC RCX.
+    regs[0]=0;
+    regs[1]=UINT64_MAX;
+    b.left=2;
+    b.flags=2;
+    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+6 &&
+          !regs[1] && b.flags==0x57,"INC lost preceding carry");
+
+    const auto before=regs;
+    for (auto bytes : {std::initializer_list<uint8_t>{0x48,0xff,0x00}, {0x66,0xff,0xc0}}) {
+        install(bytes);
+        check(c.run(f.memory,b,0,0,cancel) && b.pc==code && b.left==1 &&
+              regs==before && b.flags==0x57,"imprecise INC refusal");
+    }
+    install({0x48,0xff,0xc0});
+    cancel=1;
+    check(!c.run(f.memory,b,0,0,cancel) && b.pc==code && b.left==1 &&
+          regs==before && b.flags==0x57,"cancelled INC");
+}
+
 void handoff(bool benchmark) {
     Fixture f(1), remapped(1);
     cold::Compiler plain(false), linked(true,false);
@@ -147,6 +208,7 @@ int main(int argc,char** argv) try {
     const bool bench=argc==2 && std::string_view(argv[1])=="--benchmark";
     for (unsigned sites : {0,1,2,32}) branches(sites,bench);
     handoff(bench);
+    increment();
     stack_guards();
 } catch (const std::exception& e) {
     std::fprintf(stderr,"cold_links %s\n",e.what());

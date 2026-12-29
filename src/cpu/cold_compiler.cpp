@@ -37,7 +37,7 @@ struct Result { uint64_t value, rhs; };
 // Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, logic, dec };
+enum class Flags { none, add, sub, logic, inc, dec };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
@@ -404,16 +404,17 @@ struct Builder {
             }
             return m.length;
         }
-        // DEC after a scalar continuation preserves the incoming CF. If
+        // INC and DEC preserve the incoming CF. If
         // earlier arithmetic set it, publish those flags in a separate leaf.
-        if (op==0xff && ((modrm>>3)&7)==1) {
+        if (op==0xff && (reg&7)<=1) {
+            const bool dec=reg&1;
             if (b.flags!=Flags::none) return 0;
             load(rm,8,wide);
             literal(9,1);
-            word(wide?0xcb09010a:0x4b09010a); // SUB X10/W10,X8/W8,X9/W9
+            word((dec?0x4b09010a:0x0b09010a) | (wide?0x80000000:0)); // SUB/ADD
             store(rm,10);
             if (!resident) word(0xa900244a);
-            b.flags=Flags::dec;
+            b.flags=dec ? Flags::dec : Flags::inc;
             b.bits=bits;
             return i;
         }
@@ -938,7 +939,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
-            integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
+            integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::inc || b->flags==Flags::dec);
         }
         bank.pc=b->end;
         if (b->indirect()) bank.pc=result.value;
