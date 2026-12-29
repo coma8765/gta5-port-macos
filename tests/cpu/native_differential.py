@@ -306,6 +306,7 @@ def forms():
     yield from native_endian_cases.forms()
     for family in SSE_CASES:
         yield from family.forms()
+    yield from native_scalar_cases.integer_forms()
 
 
 def check_rex_nop_exclusions():
@@ -332,7 +333,7 @@ def generate(encodings=None):
                     *native_permute_cases.excluded(), *native_transfer_cases.excluded(),
                     *native_atomic_cases.excluded(), *native_endian_cases.excluded(),
                     *native_masked_cases.excluded(), *native_arithmetic_cases.excluded(),
-                    *native_shift_cases.excluded(), *native_widen_cases.excluded(),
+                    *native_shift_cases.excluded(), *native_widen_cases.excluded(), *native_scalar_cases.excluded(),
                     'c4e2f9dbc0', 'c4a279dbc1', 'c4e2f9dc07', 'c4e3f944c211', '67c4e27d5907', '64c4e3791717ff'):
         i = next(decoder.disasm(bytes.fromhex(encoded), 0x100000))
         try:
@@ -342,11 +343,12 @@ def generate(encodings=None):
         raise ValueError('unexpected instruction acceptance: ' + encoded)
     fp_forms = {e for family in FP_CASES for e in family.forms()}
     legacy = {e for family in SSE_CASES for e in family.forms()}
+    integer = set(native_scalar_cases.integer_forms())
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms() if encodings is None else encodings):
         raw = bytes.fromhex(encoded)
         pc = 0x100000 + j*32
-        if encoded in ('ff25', 'ff15', 'ff35', '0faf05', 'f00fb10d', '870d',
+        if encoded in ('ff25', 'ff15', 'ff35', '0faf05', '480faf05', 'f00fb10d', '870d',
                        'c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205'):
             raw += (0x200000 + 36 - (pc + len(raw) + 4)).to_bytes(4, 'little')
         insn = next(decoder.disasm(raw, pc))
@@ -366,11 +368,12 @@ def generate(encodings=None):
         if insn.size != len(raw) or cc is not None or edges != expected:
             raise ValueError(encoded)
         yield f'    {{"{insn.mnemonic} {insn.op_str}", [](Model& m) {{'
+        yield from ('        ' + line for line in native_scalar_cases.undefined_flags(insn))
         yield from ('        ' + line for line in body)
         if indirect:
             yield '        m.next = target;'
         yield '        m.ok = true;'
-        flags = f'{str(indirect).lower()}, {str(encoded in fp_forms).lower()}, {str(encoded in legacy).lower()}'
+        flags = ', '.join(str(v).lower() for v in (indirect, encoded in fp_forms, encoded in legacy, encoded in integer))
         yield '    }, {' + ','.join(map(str, raw)) + '}, ' + f'{len(raw)}, {flags}}},'
     yield '};'
 

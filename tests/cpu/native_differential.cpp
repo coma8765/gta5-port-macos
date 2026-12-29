@@ -40,6 +40,8 @@ struct Model : State {
         bool text(uint64_t pc) const { return pc-code < code_size; }
     } memory;
     bool ok{}, scoped_ss{}, readonly{};
+    uint64_t fs{};
+    uint32_t undefined_flags{};
     template<bool Write> uint8_t* ram(uint64_t a, unsigned n) {
         if (Write && readonly) return nullptr;
         return n <= bytes.size() && a-data <= bytes.size()-n ? bytes.data() + (a-data) : nullptr;
@@ -64,7 +66,13 @@ struct Model : State {
     bool cond(unsigned cc) const { return integer::cond(flags,cc); }
 };
 #include "native_permute.hpp"
-struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect, fp_modes, legacy; };
+struct Op {
+    const char* name;
+    void(*run)(Model&);
+    uint8_t bytes[15];
+    unsigned length;
+    bool indirect, fp_modes, legacy, integer;
+};
 #include "native_differential.hpp"
 
 const Op& fp_op(std::initializer_list<uint8_t> bytes) {
@@ -178,6 +186,71 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
     check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
 }
 
+void seed_integer(const Op& op, Model& m, uc_engine* u, unsigned k) {
+    // Run each edge with both carry inputs. Include masked CL, dirty high
+    // control bits, zero sources, sign bits and full-width extraction.
+    constexpr uint64_t values[]{0,1,7,8,15,16,31,32,33,63,64,65,127,128,255,
+        32767,32768,65535,INT32_MAX,1ULL<<31,UINT32_MAX,INT64_MAX,1ULL<<63,UINT64_MAX};
+    constexpr uint16_t controls[]{0,1,31,32,63,64,65,0x4000,0x013f,0xff00,0xffff,0x011f};
+    const std::string_view name = op.name;
+    const auto j = k / 2;
+    const auto offset = name.find("*2") == name.npos ? 36 : 41;
+    if (j < std::size(values)) {
+        m.r[0] = m.r[1] = m.r[10] = values[j];
+        m.r[2] = 0xdeadbeefabcd0000ULL | controls[j % std::size(controls)];
+        const uint64_t value = name.starts_with("bextr ") || name.starts_with("bzhi ") ?
+            UINT64_MAX : values[j];
+        std::memcpy(m.bytes.data()+offset,&value,8);
+    }
+    if (name.starts_with("div ")) {
+        // DX:AX / m16, with zero, overflow, then the largest legal quotient.
+        const uint16_t divisor = k ? 7 : 0;
+        std::memcpy(m.bytes.data()+offset,&divisor,2);
+        m.r[2] = (m.r[2] & ~0xffffULL) | (k == 1 ? 7 : 6);
+        if (k == 2) m.r[0] |= 0xffff;
+    }
+    m.r[6] = 2;
+    m.fs = data + 64 + (k == 62 ? 4096 : 0);
+    if (k == 62) m.r[4] = data + 4096;
+    m.readonly = k == 60;
+    m.flags = (m.flags & ~1u) | (k & 1);
+    for (int r : {0,1,2,4,6,10}) check(uc_reg_write(u,regs[r],&m.r[r]));
+    check(uc_reg_write(u,UC_X86_REG_FS_BASE,&m.fs));
+    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
+    check(uc_mem_write(u,data,m.bytes.data(),m.bytes.size()));
+}
+
+void check_integer_retry(const Op& op, const Model& m, uc_engine* u, unsigned k, uint64_t pc) {
+    // These are plain x86 instructions. Retry the faulting input in the
+    // checked CPU and verify precise RIP, stack and division outputs.
+    const std::string_view name = op.name;
+    uc_err expected;
+    if (name.starts_with("div ") && k < 2) expected = UC_ERR_EXCEPTION;
+    else if (k == 62 && (name == "pop rsp" || name.starts_with("div ") || name.find("fs:") != name.npos))
+        expected = name.starts_with("mov dword ptr") ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED;
+    else return;
+    // Isolate retries. Unicorn carries a pending divide exception into the
+    // next single step and would turn independent faults into a double fault.
+    uc_context* saved{};
+    check(uc_context_alloc(u,&saved));
+    check(uc_context_save(u,saved));
+    const auto actual = uc_emu_start(u,pc,0,0,1);
+    if (m.ok || actual != expected) {
+        std::fprintf(stderr,"%s case %u accepted=%d fault=%s expected=%s\n",
+                     op.name,k,m.ok,uc_strerror(actual),uc_strerror(expected));
+        throw std::runtime_error("integer fault mismatch");
+    }
+    uint64_t value{};
+    check(uc_reg_read(u,UC_X86_REG_RIP,&value));
+    if (value != pc) throw std::runtime_error("integer fault advanced RIP");
+    for (unsigned r : {0,2,4}) {
+        check(uc_reg_read(u,regs[r],&value));
+        if (value != m.r[r]) throw std::runtime_error("integer fault changed register");
+    }
+    check(uc_context_restore(u,saved));
+    check(uc_context_free(saved));
+}
+
 void seed_sse(const Op& op, Model& m, uc_engine* u, unsigned k) {
     const std::string_view name(op.name);
     if (k != 62) {
@@ -247,6 +320,7 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
     if (!mem.execute(pc,length,next,m.scoped_ss)) return false;
     State ref;
     check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.flags));
+    ref.flags ^= (ref.flags ^ m.flags) & m.undefined_flags;
     check(uc_reg_read(u,UC_X86_REG_MXCSR,&ref.mxcsr));
     check(uc_mem_read(u,data,ref.bytes.data(),ref.bytes.size()));
     for (unsigned x = 0; x < 16; ++x) {
@@ -359,6 +433,7 @@ int main() try {
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
+                if (op.integer) seed_integer(op,m,u,k);
                 if (op.legacy) seed_sse(op,m,u,k);
                 if (atomic && k != 62) {
                     // Align both RDI and RDI+R8*8 for the widest update.
@@ -392,7 +467,7 @@ int main() try {
                     m.lo[src][0] = 1;
                     check(uc_reg_write(u,UC_X86_REG_XMM0+src,m.lo[src]));
                 }
-                if (std::strncmp(op.name,"btr ",4) == 0) {
+                if (!op.integer && std::strncmp(op.name,"btr ",4) == 0) {
                     constexpr uint64_t indices[] = {0,63,64,UINT64_MAX,0x87};
                     m.r[2] = indices[k % std::size(indices)];
                     check(uc_reg_write(u,regs[2],&m.r[2]));
@@ -437,6 +512,7 @@ int main() try {
                 seed_comparisons(m,u,op.name,k);
                 const State before = m;
                 op.run(m);
+                if (op.integer) check_integer_retry(op,m,u,k,pc);
                 if (k < 32 && std::string_view(op.name) == "vpmovmskb eax, ymm2" &&
                     (!m.ok || m.r[0] != (1ULL << k))) throw std::runtime_error("byte sign order");
                 if (imc && (m.ok != vex128::available || (m.ok && !k && uint32_t(m.lo[dst][0]) != 0x0b0d090eu)))

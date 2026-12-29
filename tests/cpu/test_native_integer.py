@@ -93,12 +93,16 @@ class NativeInteger(unittest.TestCase):
                 ('08ef', 10, 8 | flags), # OR BH,CH
                 ('0aef', 10, 2 | flags), # OR CH,BH
                 ('f6d4', 1, 1),          # NOT AH
+                ('f617', 128, 0),        # NOT byte [RDI]
+                ('88e0', 1, 1),          # MOV AL,AH
+                ('883f', 136, 0),        # MOV [RDI],BH
+                ('3837', 132, flags),    # CMP [RDI],DH
                 ('40f6d4', 16, 16)):     # NOT SPL
             with self.subTest(code=code):
                 i = decode(code)
                 body, _, _ = arm_native.lower(i)
                 self.assertEqual(graph_state.gpr_effects(i, body), (uses, writes))
-        for code in ('8427', '0827', '0a27', 'f617', '6684e0', '6708e0', '64f6d4'):
+        for code in ('8427', '0827', '0a27', '6684e0', '6708e0', '64f6d4'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
@@ -163,23 +167,21 @@ class NativeInteger(unittest.TestCase):
             self.assertEqual(native_integer.lower(insn), aot.lower(insn))
 
     def test_refuse_unsupported(self):
-        # Locked memory RMW, segment base, high byte, segmented indirect, 128-bit vector,
-        # unqualified 64-bit RIP-relative two-operand IMUL.
-        for code in ('f066010f', 'fe07', '48d327', '640fb707', '0f94c4', '64ff10',
-                     '0f28c1', '480faf0500000000', '670fb707', 'f0fe07'):
+        # Locked memory RMW, segment base, high byte, segmented indirect, vector.
+        for code in ('f066010f', '640fb707', '0f94c4', '64ff10', '0f28c1', '670fb707', 'f0fe07'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
     def test_refuse_bit_operations(self):
-        # Uncorrected BEXTR, bit strings, LOCK, segment/addr-size override.
-        for code in ('c4e2e8f707', 'c4e27bf6c1', 'c4e2fbf607', '0fa307', '0fbb07',
+        # Narrow MULX, bit strings, LOCK, segment/addr-size override.
+        for code in ('c4e27bf6c1', '0fa307', '0fbb07',
                      'c4e37bf00504000000ff', '660fba2701', 'f00fab07', '64c4e269f707', '67c4e269f707'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
     def test_refuse_unsupported_inc_dec_btr(self):
-        # Narrow memory updates, bit strings, immediate or narrow BTR.
-        for code in ('f0fe0f', 'fe0f', '480fb317', '480fbaf001', '0fb3d0'):
+        # Locked byte update, bit strings and immediate BTR.
+        for code in ('f0fe0f', '480fb317', '480fbaf001'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
@@ -209,13 +211,32 @@ class NativeInteger(unittest.TestCase):
                 arm_native.lower(decode(code))
 
     def test_refuse_unsupported_integer_variants(self):
-        for code in ('480fab17', '480fbae801', '0fabd0', 'f3480fbc07',
-                     '480fbcc1', 'c4e2e8f507', '67c4e268f5c1', '481907', '1908', '1b08',
-                     '6619c0', '18c0', '4811c8', '481307', '48831001',
-                     '831801', '6683d801', '4883d801', '80d801',
-                     '66f737', '66c10703', '660fc8', 'c4e2f0f3d9', '48d3c1', 'f7e2', '48f727'):
+        for code in ('480fab17', '480fbae801', 'f3480fbc07', '480fbcc1',
+                     '67c4e268f5c1', '66c10703', '660fc8'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
+
+    def test_scalar_guard_invalidation(self):
+        # POP RSP loads an arbitrary new stack. Writes to AH change the
+        # address in RAX even though Capstone reports the byte register.
+        pc = 0x100000
+        for code in ('488b0424 5c 488b0c24', '488b08 10c4 488b10',
+                     '64488b042520000000 64c704252000000078563412'):
+            with self.subTest(code=code):
+                blocks, _, _ = arm_native.inventory([dict(pc=pc, hex=code, retired=1)], 1)
+                self.assertEqual(len(blocks[pc]), len(code.split()))
+                self.assertFalse(arm_native.fuse(blocks[pc]))
+                self.assertEqual(arm_native.native_region.grants([pc], blocks), ([], {}))
+
+    def test_scalar_carry_and_conditional_flag_effects(self):
+        flags = graph_state.FLAGS
+        for code in ('f5', '4811c8', '48831fff', '48d327', '48d3c1', '0facd001'):
+            with self.subTest(code=code):
+                i = decode(code)
+                body, edges, cc = arm_native.lower(i)
+                uses, writes = graph_state.effects(i, body, edges, cc)
+                self.assertTrue(uses & flags and writes & flags)
+                self.assertIsNone(graph_flags.producer(i, body))
 
     def test_indirect_targets(self):
         for code in ('ffd0', 'ff10', 'ff20', 'ff25f0ffffff'):

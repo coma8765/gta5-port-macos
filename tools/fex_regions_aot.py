@@ -113,9 +113,10 @@ def lower(i, operand=None):
         if op == 'push':
             push(source(args[0]))
         else:
-            require(i.reg_name(args[0].reg) != 'rsp')
             emit(f'uint64_t value; if (!m.read({pop_slot}, 8, value)) return;')
-            emit('m.r[4] += 8;')
+            # POP RSP overwrites the increment with the value read at old RSP.
+            if i.reg_name(args[0].reg) != 'rsp':
+                emit('m.r[4] += 8;')
             assign(args[0], 'value')
     elif op == 'nop':
         require(i.size == 1)

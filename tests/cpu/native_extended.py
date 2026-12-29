@@ -42,6 +42,8 @@ FORMS = """
     660f38f007 0f38f007 480f38f007 660f38f107 0f38f107 480f38f107
     81d801000080 4819c8 4819c0 48f7f1 48f737
     c4e2e8f5c1 c4e2e8f5d1 f3480fbcc1 f3480fbcc9 480fc8 480fabd0 480fabd2
+    5c 64488b042520000000 8827 3837 f5 fe07 fe0f f617 f71f 48f71f
+    481307 488317ff 831f01 66f737 c4e2f3f607 f30fb807
 """.split()
 
 # Legacy XMM2 transfers and packed inputs at [rdi]. Keep the guest widths
@@ -90,7 +92,7 @@ def generate(header, image):
         raw = bytes.fromhex(row['hex'])
         if bytes(i.bytes) != raw[:-2] or edges != [pc+i.size] or pc+i.size in blocks:
             raise ValueError('incorrect instruction or trap boundary')
-        width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 0)
+        width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 8 if i.mnemonic == 'pop' else 0)
         legacy = row.get('legacy', False)
         if 'width' in row and width != row['width']:
             raise ValueError(f'incorrect {i.mnemonic} memory width')

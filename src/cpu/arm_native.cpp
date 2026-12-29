@@ -50,6 +50,7 @@ struct Machine {
     uint32_t flags;
     uint8_t& cancel;
     bool scoped_ss;
+    uint64_t fs;
     bool data_offsets{};
     bool direct_memory{};
     uint16_t modified{};
@@ -1013,7 +1014,8 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             const auto completed = scalar ? scalar->calls.completed : 0;
             // owned_lookup above resolved this exact PC in the live epoch.
             retired = execute_resolved(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
-                                       bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar, x87);
+                                       bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar, x87,
+                                       bank.tls);
             if (bank.fp_enabled) bank.mxcsr = status;
             bank.dirty |= modified;
             if (scalar) {
@@ -1066,7 +1068,8 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                             uint64_t service, uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar, X87Bank* x87) {
+                             uint64_t service, uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar, X87Bank* x87,
+                             uint64_t fs) {
 #ifdef PS5_ARM_DISPATCH_STATS
     if (trace_links) exit = b ? "generation" : "unknown";
 #endif
@@ -1077,13 +1080,14 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     // An externally resolved entry may belong to another program.
     if ((pin || std::size(programs) > 1) && b != (owned ? owned_lookup(pc) : lookup(pc))) return 0;
     return execute_resolved(b, memory, regs, xmm, high, mxcsr, modified, flags, pc,
-                            limit, stop, service, cancel, scoped_ss, owned, scalar, x87);
+                            limit, stop, service, cancel, scoped_ss, owned, scalar, x87, fs);
 }
 
 uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                                       uint32_t& mxcsr, uint16_t& modified, uint32_t& flags, uint64_t& pc,
                                       uint64_t limit, uint64_t stop, uint64_t service,
-                                      uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar, X87Bank* x87) {
+                                      uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar, X87Bank* x87,
+                                      uint64_t fs) {
     const auto ownership = selected->descriptor.ownership;
     const bool use_offsets = data_offsets && (ownership == Ownership::standalone ||
                                               (owned && ownership == Ownership::owner));
@@ -1100,7 +1104,7 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     }
 #endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
-              mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
+              mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss, fs};
     m.scalar = scalar;
     m.x87 = x87;
     m.owned = owned;

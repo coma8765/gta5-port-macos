@@ -32,6 +32,10 @@ def bind(index, seq, slots):
 
 
 class GraphGrantsTest(unittest.TestCase):
+    def test_pop_rsp_forgets_entry_stack(self):
+        probes, slots, _ = plan((SP+'5c', (1,)), (SP, (2,)), (SP, ()))
+        self.assertEqual((probes, slots), ([], {}))
+
     def test_diamond(self):
         for adjust, agreed in [('4883ec08', True), ('4883c4f8', True),
                                 ('4883ec10', False), ('89c4', False)]:

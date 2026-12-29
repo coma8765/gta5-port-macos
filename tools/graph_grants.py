@@ -7,7 +7,7 @@ so writes through arbitrary aliases remain visible to later reads and RETs.
 from collections import deque
 
 from fex_regions_aot import REG, X86_OP_IMM, X86_OP_REG, literal
-from native_region import local, modified
+from native_region import local, modified, stack_delta
 
 _ENTRY = ((4, 0), (5, 0))
 
@@ -23,11 +23,8 @@ def _effect(i, body):
             writes |= 1 << reg
     out = [None if writes & (1 << r) else (r, 0) for r in (4, 5)]
     op, args = i.mnemonic, i.operands
-    if op in ('push', 'call', 'pop', 'ret'):
-        # The inventory rejects POP RSP, narrow pushes and RET imm16.
-        # An indirect CALL [mem] still pushes, but cannot borrow a direct
-        # operand because it also reads a distinct effective address.
-        out[0] = (4, -8 if op in ('push', 'call') else 8)
+    if (delta := stack_delta(i)) is not None:
+        out[0] = (4, delta)
     elif len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == 8:
         dst = REG.get(i.reg_name(args[0].reg))
         if dst in (4, 5):

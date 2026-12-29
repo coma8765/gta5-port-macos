@@ -953,7 +953,7 @@ private:
             }
         case 2:
             switch (opcode) {
-            case 0xf3: return !(op[2] & 0x83) && (op[4] & 0xf8) == 0xd8; // BLSI r32
+            case 0xf3: return !(op[2] & 3) && (op[4] & 0xf8) == 0xd8; // BLSI register
             case 0xf5: return !(op[2] & 3); // BZHI
             case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf: return (op[2] & 3) == 1; // VAES
             case 0x1c: case 0x1d: case 0x1e: case 0x41: // VPABSB/W/D, VPHMINPOSUW

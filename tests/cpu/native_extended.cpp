@@ -22,7 +22,7 @@ constexpr Entry entries[] = {
 #include "native_extended_image.hpp"
 };
 struct State {
-    uint64_t r[16]{}, lo[16][2]{}, hi[16][2]{}, pc{};
+    uint64_t r[16]{}, lo[16][2]{}, hi[16][2]{}, pc{}, fs{};
     uint32_t flags{}, mxcsr{0x1f80};
     std::array<uint8_t,4096> page{};
     bool operator==(const State&) const = default;
@@ -32,6 +32,7 @@ void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fa
     auto* u = mem.u;
     check(uc_mem_write(u,data,s.page.data(),s.page.size()));
     check(uc_reg_write(u,UC_X86_REG_EFLAGS,&s.flags));
+    check(uc_reg_write(u,UC_X86_REG_FS_BASE,&s.fs));
     check(uc_reg_write(u,UC_X86_REG_MXCSR,&s.mxcsr));
     for (unsigned i=0; i<16; ++i) {
         uint64_t v[]{s.lo[i][0],s.lo[i][1],s.hi[i][0],s.hi[i][1]};
@@ -148,6 +149,8 @@ int main() try {
             // [rdi + r8*2 - 4] reaches the same boundary as [rdi]. Vary
             // the index for the unaligned read so ignoring the SIB is visible.
             if (fma) s.r[8] = k == 27 ? 1 : 2;
+            if (e.op == "pop") s.r[4] = s.r[7];
+            s.fs = s.r[7] - 32; // FS:[32] follows the same boundary cases as [RDI].
             const bool atomic = e.op.starts_with("lock ") || e.op == "xchg";
             const bool streaming = e.op.starts_with("vmovnt");
             const bool masked = e.op == "vmaskmovps" || e.op == "vpmaskmovd" || e.op == "vpmaskmovq";
@@ -216,9 +219,9 @@ int main() try {
                 }
             }
             if (e.op == "div") {
-                const uint64_t divisor = k == 0 ? 0 : rng() | 1;
+                const uint64_t divisor = k == 0 ? 0 : (rng() | 1) & (e.width == 2 ? UINT16_MAX : UINT64_MAX);
                 s.r[1] = divisor;
-                if (e.width) std::memcpy(s.page.data()+4088,&divisor,8);
+                if (e.width) std::memcpy(s.page.data()+4096-e.width,&divisor,e.width);
                 s.r[2] = k == 1 ? divisor : divisor/2;
                 decline |= s.r[2] >= divisor;
             }
@@ -232,7 +235,7 @@ int main() try {
                 s.pc -= 3;
                 uint16_t dirty{};
                 auto n = dispatch.execute(dispatch.lookup(s.pc),memory,s.r,s.lo,s.hi,
-                                          s.mxcsr,dirty,s.flags,s.pc,2,0,0,cancel,e.scoped());
+                                          s.mxcsr,dirty,s.flags,s.pc,2,0,0,cancel,e.scoped(),false,nullptr,nullptr,s.fs);
                 memory.protect(data,4096,6);
                 std::memcpy(s.page.data(),page,4096);
                 if (n != 1 || s != prefix || dirty) throw std::runtime_error("imprecise restart");
@@ -242,7 +245,9 @@ int main() try {
             if (!decline || fault || mode_exit) reference(mem,e,expected,fault,mode_exit);
             if (decline && expected != s) throw std::runtime_error("checked exit published a partial result");
             uint16_t dirty{};
-            auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel,e.scoped());
+            auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel,
+                                      e.scoped(),false,nullptr,nullptr,s.fs);
+            if (!decline && e.op == "div") expected.flags ^= (expected.flags ^ s.flags) & 0x8d5;
             std::memcpy(s.page.data(),page,4096);
             const bool wrong_dirty = (fma && dirty != (decline ? 0 : 1)) ||
                 ((masked || streaming || e.legacy) && dirty != (!decline && !e.store ? 1u << 2 : 0));
