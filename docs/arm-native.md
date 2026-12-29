@@ -4,6 +4,8 @@ This is a research backend for the checked CPU runtime on Apple silicon. Automat
 
 [Cold-start probes and replay evidence](arm-cold-start.md)
 
+[Static compilation contract and signed controls](arm-static.md)
+
 ## Default combined runtime
 
 [Frame, CPU, memory and service diagrams](arm-frame-flow.md)

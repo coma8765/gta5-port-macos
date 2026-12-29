@@ -23,6 +23,11 @@ void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
 
+void check_loop(const Exit& e, uint64_t start, uint64_t eax=0x69) {
+    check(e.reason == Reason::service && e.trap_pc == start+10 && e.state.rip == start+11 &&
+          e.state.rax == eax && !e.state.rcx, "unexpected loop result");
+}
+
 Registers seed(uint64_t pc, uint64_t count) {
     return {.rip=pc, .rsp=data+8192, .fs=data+4096, .rax=0xffffffff, .rdi=data,
             .r11=0xabcdef, .rsi=output, .rdx=1, .rcx=count, .r8=hole, .r9=55, .rbp=data+1024};
@@ -68,6 +73,7 @@ void verify(Engine& cpu) {
         return b;
     };
     const auto full = compare(0,rounds,Reason::service);
+    check_loop(full,code);
     const auto mixed = compare(32,rounds,Reason::service);
     check(full.state.rax == mixed.state.rax && !mixed.state.rcx, "unequal loop work");
     const auto before = compare(64,1,Reason::stopped,code+70);
@@ -105,6 +111,7 @@ void verify(Engine& cpu) {
     check(b.reason == Reason::service && observe(a) == observe(b) && banks(*ref) == banks(cpu),
           "finite mixed continuation");
     cpu.profile_frame(++frame);
+    check_loop(compare(checked_offset,rounds,Reason::service),code+checked_offset);
 }
 
 void benchmark(Engine& cpu) {
@@ -133,16 +140,18 @@ int main(int argc, char** argv) try {
     auto cpu = fexcore();
     enable_native_instruction_guard(*cpu);
     const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
+    const bool wrong = argc == 2 && std::string_view(argv[1]) == "--wrong-image";
     setup(*cpu,split);
+    if (wrong) cpu->write(code,std::array<uint8_t,1>{0x29}); // SUB replaces ADD before admission.
     check(arm_native_active(*cpu), "missing generated dispatcher");
-    if (split) {
-        // All instruction bytes still match, but the file-backed range
-        // crosses into an unrelated allocation.
+    if (split || wrong) {
+        // Split preserves the bytes across two allocations. Wrong preserves
+        // the original contiguous extent with a different instruction.
         check(!prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
-              !arm_session_active(*cpu), "split image admitted");
+              !arm_session_active(*cpu), "incompatible image admitted");
         const auto result = cpu->run(0,512001,unlimited);
         cpu->profile_frame(1);
-        check(result.reason == Reason::service && !result.state.rcx, "checked fallback");
+        check_loop(result,code,wrong ? 0xffffffab : 0x69);
         return 0;
     }
     check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
