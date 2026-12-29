@@ -27,9 +27,14 @@ void options() {
     };
     check(!parse({}, true).automatic_direct);
     const auto defaults = automatic({});
+    using Limit = services::ScopedSort::Limit;
+    check(defaults.qsort_limit() == Limit::automatic);
+    check(automatic({extended}).qsort_limit() == Limit::standard);
+    check(automatic({large}).qsort_limit() == Limit::live);
     check(defaults.automatic_direct && defaults.extended_mappings && !defaults.large_mappings);
     check(!automatic({extended}).automatic_direct && !automatic({large}).automatic_direct);
     const auto load = automatic({"--checkpoint-load", "previous"});
+    check(load.qsort_limit() == Limit::standard);
     check(!load.automatic_direct && !load.extended_mappings);
     check(!automatic({extended, "--checkpoint-observe-from", "1"}).automatic_direct);
     check(!automatic({"--checkpoint-save", "next", "--checkpoint-after-init"}).automatic_direct);
