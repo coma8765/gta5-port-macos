@@ -40,6 +40,28 @@ public:
         return state;
     }
 
+    // Only values for the fixed register bank are transferable. Unknown
+    // history must stay unknown until the next verified reset.
+    template<class A> void checkpoint(A& ar, uint32_t sequence, uint32_t suspended) {
+        bool known = !cx.empty();
+        ar(known);
+        if (!known) {
+            if (ar.loading()) *this = {};
+            return;
+        }
+        const auto defaults = initial();
+        if (ar.loading()) cx = defaults.cx;
+        ar(serial);
+        if (serial != sequence || cx.size() != defaults.cx.size())
+            throw std::runtime_error("checkpoint_raster_sequence");
+        for (auto& [reg, value] : cx) {
+            if (!defaults.cx.contains(reg)) throw std::runtime_error("checkpoint_raster_register");
+            ar(value);
+        }
+        if (serial == suspended && cx != defaults.cx)
+            throw std::runtime_error("checkpoint_raster_reset");
+    }
+
     // Only the queue owner, after a successful scoped_suspend_point. A gap
     // in captures or an empty restore packet does not establish a suspend.
     static IndexedRasterQueue after_suspend(uint32_t suspended_serial) {

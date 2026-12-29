@@ -25,6 +25,17 @@ public:
     QueueCompletion(const QueueCompletion&) = delete;
     QueueCompletion& operator=(const QueueCompletion&) = delete;
 
+    // Only retired values are durable. A borrowed reservation or a write in
+    // progress would make the boundary ambiguous.
+    template<class A> void checkpoint(A& ar, uint64_t submissions) {
+        if (!active.expired()) throw std::runtime_error("checkpoint_queue_busy");
+        for (auto& count : retired) {
+            ar(count);
+            if (count > submissions) throw std::runtime_error("checkpoint_queue_retired");
+            submissions -= count;
+        }
+    }
+
     class Ticket {
         friend class QueueCompletion;
         std::shared_ptr<Reservation> owner;

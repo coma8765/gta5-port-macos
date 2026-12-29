@@ -2968,6 +2968,8 @@ void FexExecutor::charge_invalid() {
     if (impl->current_vex) ++impl->current_vex->instructions;
 }
 
+uint64_t FexExecutor::reference_paths() const { return impl->fallback_calls; }
+
 void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
     auto& c = *impl->current;
     ++c.calls;

@@ -1333,6 +1333,27 @@ public:
 #endif
 
     void checkpoint_state(ps5::checkpoint::Archive&) override;
+    bool checkpoint_view(uint64_t address, uint64_t size, unsigned flags,
+                         bool gpu_read, bool gpu_write) const {
+        const auto it = checked.mappings.upper_bound(address);
+        return size && it != checked.mappings.end() && it->second.start <= address &&
+               size <= it->first - address && it->second.flags == flags &&
+               CheckedMemory::gpu_allowed(it->second, false) == gpu_read &&
+               CheckedMemory::gpu_allowed(it->second, true) == gpu_write;
+    }
+protected:
+    void transfer_state(ps5::checkpoint::Archive&, bool native_owner);
+    std::vector<uint64_t> checkpoint_slots() const {
+        std::vector<uint64_t> slots(threads.size());
+        for (size_t i = 0; i < slots.size(); ++i)
+            check(uc_context_reg_read(threads[i].saved.get(), UC_X86_REG_FS_BASE, &slots[i]));
+        return slots;
+    }
+private:
+#ifdef PS5_ARM_NATIVE_HEADER
+    void validate_native_layout() const;
+#endif
+public:
     GuestMemory& memory() override { return checked; }
 
     // Check the original access before MMIO-style alignment or splitting.
@@ -3061,6 +3082,7 @@ class FexEngine final : private Backing, public CheckedEngine
 #endif
 public:
     void enable_scoped_ss() { native.enable_scoped_ss(); }
+    uint64_t reference_paths() const { return native.reference_paths(); }
 #ifdef PS5_FEX_REPLAY
     FexReplay replay;
 #endif
@@ -3132,6 +3154,25 @@ public:
         }
         return id;
     }
+#ifdef PS5_ARM_NATIVE_HEADER
+    std::vector<uint64_t> checkpoint_owner(ps5::checkpoint::Archive& ar) {
+        reject_fence_reentry();
+        if (!admitted || !use_hosts || !native.primary_execution() || !checked_gpu_pages ||
+            first_child != 1 || (ar.loading() && !hosts.empty()))
+            throw std::runtime_error("checkpoint_native_owner");
+#if defined(PS5_ARM_WORKER_SHADOW) || defined(PS5_FEX_REPLAY) || defined(PS5_ARM_SERVICE_PROBE)
+        throw std::runtime_error("checkpoint_native_instrumentation");
+#endif
+        // Scoped workers occupy consecutive CPU slots. A callback-only slot
+        // must never acquire a worker role by replaying a virtual create().
+        transfer_state(ar, true);
+        auto slots = checkpoint_slots();
+        if (hosts.size() + 1 != slots.size()) throw std::runtime_error("checkpoint_native_roles");
+        for (unsigned i = 1; i < slots.size(); ++i)
+            if (!hosts.contains(i)) throw std::runtime_error("checkpoint_native_roles");
+        return slots;
+    }
+#endif
     arm_native::Stats thread_stats() const { return stats; }
     std::thread::id host_id(unsigned thread) const {
         auto it = hosts.find(thread);
@@ -3506,6 +3547,31 @@ bool arm_session_active(const Engine& engine) {
     (void)engine;
 #endif
     return false;
+}
+
+uint64_t native_reference_paths(const Engine& engine) {
+#ifdef PS5_FEXCORE
+    if (auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->reference_paths();
+#else
+    (void)engine;
+#endif
+    return 0;
+}
+
+bool native_checkpoint_view(const Engine& engine, uint64_t address, uint64_t size,
+                            unsigned flags, bool gpu_read, bool gpu_write) {
+    const auto* owner = dynamic_cast<const CheckedEngine*>(&engine);
+    return owner && owner->checkpoint_view(address, size, flags, gpu_read, gpu_write);
+}
+
+std::vector<uint64_t> checkpoint_native(Engine& engine, ps5::checkpoint::Archive& ar) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->checkpoint_owner(ar);
+#else
+    (void)engine;
+    (void)ar;
+#endif
+    throw std::runtime_error("checkpoint_native_owner");
 }
 
 bool prepare_arm_session(Engine& engine, Clock::time_point limit) {

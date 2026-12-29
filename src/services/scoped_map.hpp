@@ -14,6 +14,7 @@
 #endif
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ps5::services {
@@ -23,6 +24,7 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 // and physical allocations. Mapped releases must go through release_direct.
 // No aliases, backing replacement, or executable pages.
 class ScopedMap : public SessionMapping<ScopedMap> {
+    friend struct ReservedMemory;
     friend class ScopedPrt;
     friend struct ScopedFusionStorage;
     // Session-owned direct pages referenced by registered fused programs.
@@ -99,6 +101,11 @@ public:
     // host-selected limit before allocating any records on restore.
     template<class A> void checkpoint(A& ar) {
         if (backing_budget == large_budget) throw std::runtime_error("checkpoint_large_mappings");
+        checkpoint_records(ar);
+    }
+
+private:
+    template<class A> void checkpoint_records(A& ar) {
         uint64_t count = mappings.size(), total = 0, recorded = used;
         ar(count);
         if (count > backing_budget / page) throw std::runtime_error("checkpoint_map_limit");
@@ -123,6 +130,7 @@ public:
         }
     }
 
+public:
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t generation() const { return revision; }
     uint64_t mapped_bytes() const { return used; }
@@ -367,6 +375,78 @@ struct ReservedMemory {
     ReservedMemory(bool large, bool extended, bool automatic_direct = false)
         : direct(large ? ScopedDirect::large() : ScopedDirect{}),
           mappings(large ? ScopedMap::large() : automatic_direct ? ScopedMap::automatic() : ScopedMap(extended)) {}
+
+    // Native automatic wire only. The caller has already checked the session
+    // identity and visits vm separately. Neither limit is read from the file.
+    template<class A> void checkpoint_automatic(A& ar) {
+        if (mappings.large_profile || mappings.backing_budget != ScopedMap::large_budget ||
+            direct.block_limit != ScopedDirect::capacity / ScopedDirect::page)
+            throw std::runtime_error("checkpoint_memory_profile");
+        vm.validate_checkpoint();
+        if (direct.installing) throw std::runtime_error("checkpoint_direct_install");
+
+        auto transfer = [&](ScopedDirect& pool, ScopedMap& views) {
+            auto records = [&](auto& entries) {
+                uint64_t count = entries.size();
+                ar(count);
+                if (count > pool.block_limit) throw std::runtime_error("checkpoint_direct_limit");
+                if (ar.loading()) entries.resize(count);
+                for (auto& entry : entries) ar(entry);
+            };
+            records(pool.blocks);
+            uint64_t end{};
+            for (const auto& b : pool.blocks) {
+                if (b.start < end || b.end <= b.start || (b.pooled && b.type) ||
+                    !ScopedDirect::valid_span(b.start, b.end - b.start))
+                    throw std::runtime_error("checkpoint_direct_range");
+                end = b.end;
+            }
+            records(pool.mapped);
+            views.checkpoint_records(ar);
+
+            // Pins are independent of virtual views. Check physical ownership
+            // and uniqueness without reordering the live mapping tables.
+            using Range = std::pair<uint64_t, uint64_t>;
+            std::vector<Range> physical, addresses;
+            for (const auto& pin : pool.mapped) {
+                if (pin.end <= pin.start || !pool.contains(pin.start, pin.end - pin.start))
+                    throw std::runtime_error("checkpoint_direct_pin");
+                physical.emplace_back(pin.start, pin.end);
+            }
+            for (const auto& m : views.mappings) {
+                if (!m.address || m.address % ScopedMap::page || m.address >= ScopedMap::limit ||
+                    m.size > ScopedMap::limit - m.address ||
+                    !(m.flags == ScopedMap::prt_flag ? pool.amm_contains(m.physical, m.size)
+                                                    : pool.contains(m.physical, m.size)))
+                    throw std::runtime_error("checkpoint_map_owner");
+                if (m.flags != ScopedMap::prt_flag && m.flags != ScopedMap::shader_flag) {
+                    const auto p = m.protection;
+                    if ((m.flags != 0x10 && m.flags != 0x400010) ||
+                        (p != 1 && p != 2 && p != 3 && p != 0xc2 && p != 0x30 &&
+                         (p & ~0xc1u) != 0x32 && !ScopedMap::shared_protection(p)) ||
+                        !vm.contains(m.address, m.size))
+                        throw std::runtime_error("checkpoint_direct_view");
+                }
+                physical.emplace_back(m.physical, m.physical + m.size);
+                addresses.emplace_back(m.address, m.address + m.size);
+            }
+            auto disjoint = [](auto& ranges) {
+                std::ranges::sort(ranges);
+                for (size_t i = 1; i < ranges.size(); ++i)
+                    if (ranges[i].first < ranges[i - 1].second)
+                        throw std::runtime_error("checkpoint_map_overlap");
+            };
+            disjoint(physical);
+            disjoint(addresses);
+        };
+        if (!ar.loading()) return transfer(direct, mappings);
+        auto pool = ScopedDirect::large();
+        auto views = ScopedMap::automatic();
+        transfer(pool, views);
+        pool.extend_prefix();
+        direct = std::move(pool);
+        mappings = std::move(views);
+    }
 
     uint32_t map(cpu::Engine& engine, const cpu::Registers& args, const auto& amm) {
         return mappings.map(engine, args,

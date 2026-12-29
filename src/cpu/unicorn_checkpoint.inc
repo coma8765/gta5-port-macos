@@ -6,7 +6,45 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
 #ifdef PS5_FEXCORE
     if (shared_memory) throw std::runtime_error("unsupported_checkpoint_backend");
 #endif
+    transfer_state(ar, false);
+}
+
+#ifdef PS5_ARM_NATIVE_HEADER
+void CheckedEngine::validate_native_layout() const {
+    uc_mem_region* raw{};
+    uint32_t n{};
+    check(uc_mem_regions(engine.get(), &raw, &n));
+    std::unique_ptr<uc_mem_region, decltype(&uc_free)> owned(raw, uc_free);
+    std::span regions(raw, n);
+    std::ranges::sort(regions, {}, &uc_mem_region::begin);
+    size_t index{};
+    for (const auto& [end, m] : checked.mappings) {
+        // Partial tails are checked-only, backed by one padded UC page.
+        const auto rights = m.gpu == CheckedMemory::gpu_only ? FexMemory::gpu_only : m.flags;
+        if (end != tail_end && !shared_memory->checkpoint_region(m.start, end, rights))
+            throw std::runtime_error("checkpoint_native_allocation");
+        if (m.device) continue;
+        const auto prot = (m.flags & 4) >> 2 | (m.flags & 2) | (m.flags & 1) << 2;
+        if (index == n || regions[index].begin != m.start ||
+            regions[index].end != ((end - 1) | 4095ull) || regions[index].perms != prot)
+            throw std::runtime_error("checkpoint_native_layout");
+        ++index;
+    }
+    if (index != n) throw std::runtime_error("checkpoint_native_layout");
+}
+#endif
+
+void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_owner) {
     const bool load = ar.loading();
+#ifdef PS5_ARM_NATIVE_HEADER
+    if (native_owner) {
+        if (executing || retirement_depth || retire || gpu_failure || ticket || prior_ticket ||
+            retained || uma_reads || !fenced.empty() || !shared_memory || shared_memory->has_gpu_fences())
+            throw std::runtime_error("checkpoint_native_busy");
+        if (!load) validate_native_layout();
+        spill_resident();
+    }
+#endif
     if (load && began_execution()) throw std::runtime_error("checkpoint_requires_fresh_engine");
     const auto version = uc_version(nullptr, nullptr);
     auto backend = version;
@@ -23,7 +61,7 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
     uint64_t count = layout.size();
     ar(count);
     if (count > ar.mapping_count_limit()) throw std::runtime_error("checkpoint_mapping_count");
-    struct Range { CheckedMemory::Mapping mapping; uint64_t end; };
+    struct Range { CheckedMemory::Mapping mapping; uint64_t end; bool device; };
     struct Chunk { uint64_t start, size; const uint8_t* data; bool executable; };
     std::vector<Range> ranges;
     std::vector<Chunk> chunks;
@@ -40,6 +78,13 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             ++cursor;
         }
         ar(m.start, end, m.flags, m.gpu);
+        bool device = m.device != nullptr;
+        if (native_owner) {
+            ar(device);
+            if ((device && m.gpu != CheckedMemory::gpu_only) ||
+                (m.gpu && ((m.start | end) % 16384)))
+                throw std::runtime_error("checkpoint_native_backing");
+        }
         if (m.start < previous || end <= m.start || end - m.start > budget ||
             m.start % 4096 || (end % 4096 && end != tail) || m.flags > 7 ||
             m.gpu > CheckedMemory::gpu_only || (m.gpu == CheckedMemory::gpu_read_only && m.flags != 6) ||
@@ -47,12 +92,12 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             throw std::runtime_error("checkpoint_mapping_range");
         previous = end;
         budget -= end - m.start;
-        if (load) ranges.push_back({m, end});
+        if (load) ranges.push_back({m, end, device});
         for (auto pos = m.start; pos < end;) {
             const auto size = std::min<uint64_t>(block.size(), end - pos);
             bool present{};
             if (!load) {
-                check(uc_mem_read(engine.get(), pos, block.data(), size));
+                checked.transfer<false>(engine.get(), pos, block.data(), size);
                 present = std::memcmp(block.data(), zeros.data(), size) != 0;
             }
             ar(present);
@@ -66,7 +111,7 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
         // contiguous, equally protected, fresh data ranges. Keep the original
         // guest boundaries in CheckedMemory for access and protection checks.
         for (size_t i = 0; i < ranges.size();) {
-            const auto& [m, end] = ranges[i];
+            const auto& [m, end, device] = ranges[i];
             const auto first = layout.upper_bound(m.start);
             if (first != layout.end() && first->second.start < end) {
                 ++i;
@@ -75,39 +120,55 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             if (m.flags != 0 && m.flags != 4 && m.flags != 6)
                 throw std::runtime_error("checkpoint_unexpected_mapping");
             size_t j = i + 1;
-            while (j < ranges.size() && ranges[j].mapping.start == ranges[j - 1].end &&
+            while (!native_owner && j < ranges.size() && ranges[j].mapping.start == ranges[j - 1].end &&
                    ranges[j].mapping.flags == m.flags &&
                    (ranges[j].mapping.gpu == CheckedMemory::gpu_only) == (m.gpu == CheckedMemory::gpu_only) &&
                    (first == layout.end() || ranges[j].end <= first->second.start)) ++j;
             // Restore GPU-only pages as fresh data before revoking R/W.
             // Existing guard pages must never qualify for protect_pages.
             const auto flags = m.gpu == CheckedMemory::gpu_only ? 6u : m.flags;
-            map(m.start, ranges[j - 1].end - m.start, flags);
+            if (device) map_gpu_only(m.start, end - m.start);
+            else map(m.start, ranges[j - 1].end - m.start, flags);
             if (j > i + 1) {
                 layout.erase(ranges[j - 1].end);
                 for (auto k = i; k < j; ++k) {
-                    const auto& [part, stop] = ranges[k];
+                    const auto& [part, stop, ignored] = ranges[k];
                     checked.record(part.start, stop - part.start, flags);
                 }
             }
             i = j;
         }
-        for (const auto& [m, end] : ranges)
-            if (m.gpu) protect_pages(m.start, end - m.start, m.flags, m.gpu);
+        for (const auto& [m, end, device] : ranges)
+            if (m.gpu && !device) protect_pages(m.start, end - m.start, m.flags, m.gpu);
         if (layout.size() != count) throw std::runtime_error("checkpoint_layout_mismatch");
-        for (const auto& [m, end] : ranges) {
+        for (const auto& [m, end, device] : ranges) {
             auto found = layout.find(end);
             if (found == layout.end() || found->second.start != m.start ||
-                found->second.flags != m.flags || found->second.gpu != m.gpu)
+                found->second.flags != m.flags || found->second.gpu != m.gpu ||
+                bool(found->second.device) != device)
                 throw std::runtime_error("checkpoint_layout_mismatch");
         }
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (native_owner) {
+            validate_native_layout();
+            checked.clear_grants();
+            executor->invalidate_jump_pages();
+            check(uc_ctl_flush_tlb(engine.get()));
+        }
+#endif
         for (const auto& [pos, size, data, executable] : chunks) {
+            ar.poll();
             if (executable) {
                 // Never replace loader code or trap stubs from a checkpoint.
                 check(uc_mem_read(engine.get(), pos, block.data(), size));
                 if (std::memcmp(data, block.data(), size))
                     throw std::runtime_error("checkpoint_code_mismatch");
-            } else check(uc_mem_write(engine.get(), pos, data, size));
+            }
+        }
+        for (const auto& chunk : chunks) {
+            ar.poll();
+            if (!chunk.executable)
+                checked.transfer<true>(engine.get(), chunk.start, chunk.data, chunk.size);
         }
         checked.invalidate_text();
         check(uc_ctl_flush_tb(engine.get()));
@@ -121,6 +182,9 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
     while (threads.size() < total) create({});
     for (auto& thread : threads) {
         ar(thread.service_stop, thread.at_service);
+        if (native_owner && ((thread.service_stop && !checked.immutable_text(engine.get(), thread.service_stop)) ||
+            (thread.at_service && !thread.service_stop)))
+            throw std::runtime_error("checkpoint_native_service");
         auto transfer = [&](int id, size_t width) {
             alignas(32) std::array<uint8_t, 32> value{};
             if (!load) check(uc_context_reg_read(thread.saved.get(), id, value.data()));
