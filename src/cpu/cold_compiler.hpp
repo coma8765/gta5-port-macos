@@ -16,7 +16,7 @@ struct VectorInputs { uint16_t live{}, request{}; };
 
 struct Links {
     uint64_t owner_runs{}, invocations{}, direct_hits{}, direct_misses{},
-             indirect_hits{}, indirect_misses{}, recompiled{}, checked{};
+             indirect_hits{}, indirect_misses{}, recompiled{}, checked{}, index_full{}, slab_full{};
 };
 struct Promotions {
     uint64_t hinted{}, queued{}, coalesced{}, deferred{}, stale{}, declined{}, published{}, invocations{},
@@ -29,6 +29,9 @@ class Compiler {
     std::unique_ptr<Impl> impl;
     bool started{};
 public:
+    // Generated pressure tests can shrink either budget independently.
+    struct Limits { size_t entries, bytes; };
+    explicit Compiler(Limits limits);
     // Only differential fixtures disable links or promotion.
     explicit Compiler(bool linking = true, bool optimize = true);
     ~Compiler();
