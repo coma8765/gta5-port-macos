@@ -13,6 +13,8 @@ if(BUILD_TESTING AND PS5_CPU)
             "${PROJECT_SOURCE_DIR}/tools/test_arm_transitions.py")
         add_test(NAME cpu.arm_inventory COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_inventory.py")
+        add_test(NAME cpu.arm_checked_audit COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_checked_audit.py")
         add_test(NAME cpu.static_coverage COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_static_coverage.py")
         add_test(NAME cpu.static_coverage_n0 COMMAND "${Python3_EXECUTABLE}" -B

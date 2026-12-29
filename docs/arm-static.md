@@ -409,3 +409,53 @@ image. Overflow, missing files, checked retirements or ambiguous fallback
 instructions invalidate the window. The 99% set uses the same weighted
 ordering as instruction coverage. A miss at the public entry stage is an
 emitted interior. Actual runtime admission remains unknown.
+
+### Attributing rendered checked work
+
+Use a separate private Release build with
+`-DCMAKE_CXX_FLAGS=-DPS5_ARM_CHECKED_AUDIT` on **all** C++ units, including
+the generated owner. This changes private dispatcher state. Keep the normal
+static compiler, inputs and launch settings. Leave `PS5_EXPERIMENT_ARM_OUTER_UPPER` unset. Set `PS5_FEX_TIMING=1` and
+`PS5_ARM_AUDIT_AFTER` to the positive return immediately before the window.
+End the replay at the last requested return. Capture stderr privately from
+launch. The diagnostic writes guest PCs and can produce large logs. Never
+score its clocks or publish the logs, worker or inventory.
+
+Generate the inventory with `static_coverage.static_inventory` using the same
+RX, entry, seeds, providers and complete owner header. For a partitioned
+build, combine shared metadata (with the fixed page array declared static)
+and the owner table for offline extraction. The extractor requires the
+ordinary static layout without bridges. It checks the public table against
+the lowered blocks. `block_lengths` records the minimum instruction budget
+for each entry. An ordinary unsplit block requires its full length. A
+validated interior resume and its split head can each start with one
+instruction. An emitted instruction need not have a public entry.
+
+Run `python3 tools/arm_checked_audit.py LOG INVENTORY --first FIRST --last LAST`.
+The first marker establishes the baseline. Each subsequent marker closes
+one return. The reducer checks the complete counter sequence, native entries
+and charges, checked calls and retirements, owner requests and scoped returns.
+On owner-only returns it also balances probes and retries. Events stream
+without a fixed-size trace ring. Missing counters or inconsistent totals
+invalidate the result.
+
+- `N` records a native attempt with its exit target, including a refusal
+  after a productive prefix. `P` records the resolved owner lookup before
+  stepping. `S` marks a service handoff or completed scoped return.
+  `C` records one actual checked call and its budget before charging.
+- `origins` ranks whole runs by first cause, inventory stage, owner lookup
+  and preceding native exit. A short budget requires an ordinary lookup
+  and fewer remaining instructions than the target block requires. This
+  includes a failed tail target after a productive prefix. A prefix alone
+  does not identify the last edge as direct or indirect.
+- `steps` independently partitions calls into initial attempts, subsequent
+  steps and retries. An empty attempt spends no instruction. A matching
+  checked successor stays in the run across budget renewals. A productive
+  native invocation, service marker, discontinuity or window end closes it.
+  `ends.reentry` requires checked progress and native retirement at the
+  expected successor. `locations` counts each call at its own site.
+
+The final snapshot can precede a service return. The reducer accepts an
+empty guarded return with an optional memory refill only when the complete
+handoff, probe, PC, budget, retry and shutdown counters agree. It reports
+these calls separately as `drain_calls`. They do not enter the window.

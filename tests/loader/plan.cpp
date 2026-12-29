@@ -984,6 +984,25 @@ int main(int argc, char** argv) {
         check(at != data.end() && from.size() == to.size());
         std::copy(to.begin(), to.end(), at);
     }
+    // Application modules share the exact-name, identity and ambiguity checks.
+    Files app{{"eboot.bin", alias.at("eboot.bin")},
+              {"Media/Modules/fixture01.sprx", alias.at("libfixture.so")},
+              {"Media/Modules/extra/fixture01.prx", alias.at("libfixture.so")}};
+    blocked(app, "missing_dependency:fixture01.prx");
+    const std::string path = "Media/Modules/fixture01.prx";
+    app[path] = files.at("libfixture.so"); // Original SONAME does not match.
+    blocked(app, "identity_mismatch:" + path);
+    app[path] = alias.at("libfixture.so");
+    auto resolved = build(app);
+    check(resolved.blockers.empty() && resolved.initialization == Names{path, "eboot.bin"});
+    app["sce_module/fixture01.prx"] = app.at(path);
+    blocked(app, "ambiguous_dependency");
+    app.erase("sce_module/fixture01.prx");
+    app.at(path)[16] = 0x18;
+    app.at(path)[17] = 0xfe;
+    blocked(app, "unsupported_library_type:" + path);
+    check(build(app).modules.size() == 1);
+
     alias["fakelib/fixture01.sprx"] = alias.at("libfixture.so");
     alias.erase("libfixture.so");
     blocked(alias, "identity_mismatch:fakelib/fixture01.sprx");

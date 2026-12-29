@@ -106,7 +106,8 @@ def static_inventory(header, data, entry, *, seeds=(), providers=()):
     import arm_static
     from fex_regions_aot import decoder
 
-    package, _, bridges = arm_modules.extract(header)
+    bindings = []
+    package, _, bridges = arm_modules.extract(header, bindings=bindings)
     layout = struct.Struct('<8sIIQIIQQ32sI')
     *_, base, size, digest, _ = layout.unpack_from(package)
     require(not bridges and size == len(data) and digest == hashlib.sha256(data).digest())
@@ -128,11 +129,23 @@ def static_inventory(header, data, entry, *, seeds=(), providers=()):
         require(length and len(code) == length and code == data[offset:offset + length])
         emitted.extend(pcs(code, base + offset))
         pos += length
-    public = [base + struct.unpack_from('<I', package, pos + 8*i)[0] for i in range(entries)]
-    require(len(set(public)) == entries and set(public) <= set(emitted))
     # No bridges or trained fallback hints in a static owner.
     require(package[pos + 8 * entries:] == bytes(12))
-    return dict(base=base, size=size, sha256=digest.hex(), emitted=emitted, public_entries=public,
+    # Split blocks can enter through their ordinary head with a short
+    # budget too. Only actual interior bindings prove this resume path.
+    names = dict(bindings)
+    require(len(names) == entries and blocks.keys() <= names.keys() <= set(emitted))
+    minimum = {}
+    for head, seq in blocks.items():
+        require(names[head] == f'b{head}')
+        minimum[head] = len(seq)
+        for insn, *_ in seq[1:]:
+            if insn.address in names:
+                require(names[insn.address] == f'r{head}')
+                minimum[head] = minimum[insn.address] = 1
+    require(minimum.keys() == names.keys())
+    return dict(base=base, size=size, sha256=digest.hex(), emitted=emitted, public_entries=list(names),
+                block_lengths=[[pc, minimum[pc]] for pc in names],
                 discovered=[pc for r in rows for pc in pcs(bytes.fromhex(r['hex']), r['pc'])],
                 lowered=[i.address for seq in blocks.values() for i, *_ in seq])
 

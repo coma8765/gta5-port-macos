@@ -10,7 +10,7 @@ def numbers(text):
     return [int(n.strip().removesuffix('ULL'), 0) for n in text.split(',') if n.strip()]
 
 
-def extract(path):
+def extract(path, *, bindings=None):
     # Parse only the emitter's small, literal-only metadata tables. Keep
     # every native function in the ordinary signed build. No dynamic linker.
     fields, tables, raw = {}, {}, {}
@@ -58,7 +58,10 @@ def extract(path):
             pc, target = row.split(', ')
             if not re.fullmatch('[br][0-9]+', target):
                 raise ValueError('Unknown ARM binding')
-            data.extend(struct.pack('<II', numbers(pc)[0] - base, ordinal))
+            address = numbers(pc)[0]
+            if bindings is not None and not prefix:
+                bindings.append((address, target))
+            data.extend(struct.pack('<II', address - base, ordinal))
     hints = [numbers(pc)[0] for pc in tables.get('warm_sites', [])]
     data.extend(struct.pack('<I', len(hints)))
     for pc in hints:
