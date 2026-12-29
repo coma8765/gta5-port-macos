@@ -12,6 +12,8 @@
 #include "arm_private_trace.hpp"
 #include "guest_integer.hpp"
 #include "arm_fp.hpp"
+#include "arm_moves.hpp"
+#include "arm_packed.hpp"
 #include <algorithm>
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -517,42 +519,24 @@ struct Machine {
         std::memcpy(xmm + 16 * dst, lanes, sizeof(lanes));
         std::memset(high + 16 * dst, 0, 16);
     }
-    // The engine has a single active owner. All YMM banks are resident.
-    // Only VEX moves use these helpers. A narrow destination clears YMMH.
-    template<unsigned Width, bool Aligned>
+    // Only VMOVSS/SD loads and scalar or low-half stores reach here.
+    template<unsigned Width>
     bool load_vec(auto addr, unsigned dst) {
-        return load_vec<Width, Aligned>(modified, addr, dst);
+        return load_vec<Width>(modified, addr, dst);
     }
-    template<unsigned Width, bool Aligned>
+    template<unsigned Width>
     bool load_vec(uint16_t& dirty, auto addr, unsigned dst) {
-        if (Aligned && (uint64_t(addr) & 15)) return false;
-        auto* p = ram<false>(addr, Width);
-        if (!p) return false;
-        auto* v = xmm + 16 * dst;
-        // Keep the guest read narrow even at the end of a checked page.
-#if defined(__aarch64__)
-        static_assert(Width == 4 || Width == 8 || Width == 16);
-        uint8x16_t value{};
-        std::memcpy(&value, p, Width);
-        std::memcpy(v, &value, sizeof(value));
-#else
-        std::memcpy(v, p, Width);
-        if constexpr (Width < 16) std::memset(v + Width, 0, 16 - Width);
-#endif
-        std::memset(high + 16 * dst, 0, 16);
+        static_assert(Width == 4 || Width == 8);
+        uint64_t value;
+        if (!read(addr, Width, value)) return false;
+        publish_scalar(dst, value);
         dirty |= 1u << dst;
         return true;
     }
-    template<unsigned Width, bool Aligned>
+    template<unsigned Width>
     bool store_vec(auto addr, unsigned src) const {
-        if (Aligned && (uint64_t(addr) & 15)) return false;
-        auto* p = ram<true>(addr, Width);
-        if (!p) return false;
-        std::memcpy(p, xmm + 16 * src, Width);
-        return true;
-    }
-    void copy_vec(unsigned dst, unsigned src) {
-        fp::copy<false>(*this, dst, src);
+        static_assert(Width == 4 || Width == 8);
+        return write(addr, Width, fp::lane<Width>(*this, src, 0));
     }
     uint64_t logic(uint64_t value, unsigned bits) {
         return integer::logic(flags, value, bits);

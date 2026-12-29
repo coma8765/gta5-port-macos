@@ -66,6 +66,9 @@ def _edges(seq, continuations):
     op, end = i.mnemonic, i.address + i.size
     if op == 'ret' and not out and cc is None:
         return 'ret', continuations.get(i.address, ())
+    if op == 'rep movsq' and not out and cc is None and i.bytes == b'\xf3\x48\xa5':
+        # Each iteration exits to a fresh budget/permission check at RIP.
+        return 'indirect', ()
     if op in ('jmp', 'call') or op in COND:
         if len(i.operands) == 1:
             arg = i.operands[0]

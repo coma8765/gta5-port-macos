@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from arm_native import X86_OP_MEM, emit, inventory
+from arm_native import X86_OP_MEM, emit, inventory, writes_memory
 
 # Packed operations, then integer operations. Include overlapping destinations,
 # cross-lane permutations, both extract lanes and shifts at/above word width.
@@ -16,8 +16,13 @@ FORMS = """
     c4e37914c800 c4e37914c8ff c5f163d2 c4e2713eca c5f167ca
     c5f1d40f c5f15c0f c5f164d2 c5f175d2 c5f171f100 c5f171f10f
     c5f171f110 c5f171f1ff c5f9d7c1 c4e2753ed2 c5f575ca c5f17cd2
+    c5fc2807 c5fc2907 c5fd2807 c5f92807 c5f92907 c5f928c2
+    c5fd6f07 c5fd7f07 c5f97f07 c5fd6fc2 c5f96fc2 c5f96fc0 c5f91007
+    c4e27d5907 c4e2795907 c4e27d1907 c4e2797807 c4e3712007ff c5f1c407ff
+    c4e3791717ff c4e379161702 c5f5f207 c5f5d207 c5f5fe07 c4e2714707
+    c4e2793107 c4e2793207 c5f95a07 c5fd5a07
     c4e270f3d9 c4e278f3da d3c1 d3c0 48f7e2 48f7e0
-    ff07 66ff07 ff0f 66ff0f f0480fb10f f0480fb107
+    ff07 66ff07 ff0f 66ff0f f0480fb10f f0480fb107 f00fb10f 870f
     81d801000080 4819c8 4819c0 48f7f1 48f737
     c4e2e8f5c1 c4e2e8f5d1 f3480fbcc1 f3480fbcc9 480fc8 480fabd0 480fabd2
 """.split()
@@ -44,9 +49,11 @@ def generate(header, image):
         if bytes(i.bytes) != raw[:-2] or edges != [pc+i.size] or pc+i.size in blocks:
             raise ValueError('incorrect instruction or trap boundary')
         width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 0)
+        store = any(a.type == X86_OP_MEM and writes_memory(i.mnemonic, k)
+                    for k, a in enumerate(i.operands))
         relative = any(a.type == X86_OP_MEM and i.reg_name(a.mem.base) == 'rip' for a in i.operands)
         raw = bytes(prefix[0].bytes) + raw
-        entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {int(relative)}, {{{",".join(map(str, raw))}}}}},')
+        entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {int(relative)}, {int(store)}, {{{",".join(map(str, raw))}}}}},')
     header.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
     image.write_text('\n'.join(entries) + '\n')
 

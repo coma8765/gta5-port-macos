@@ -23,16 +23,27 @@ def write_image(include, image, *, loop_only):
 
 
 def generate_static(header, include, flags=()):
-    # The compiler receives only the raw loop, load address and entry.
-    tool = Path(__file__).resolve().parents[2] / 'tools' / 'arm_native.py'
+    from unittest.mock import patch
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+    import arm_native
+
+    # A separate static seed reaches INC R11, CPUID, INC R11, UD2.
+    # The third increment must never be discovered or executed.
+    image = LOOP.ljust(16, b'\xcc') + bytes.fromhex('49ffc3 0fa2 49ffc3 0f0b 49ffc3 cc')
+    # Broadcast, shift, add and store both banks in a loop. A separate REP
+    # entry exercises resumption with a partially consumed guest budget.
+    image = image.ljust(32, b'\xcc') + bytes.fromhex(
+        'c4e27d5907 c5fd72f01f c5fdfe07 c5fd7f06 83e901 75e9 cc')
+    image = image.ljust(64, b'\xcc') + bytes.fromhex('f348a5 cc')
     with tempfile.TemporaryDirectory() as folder:
         rx, generated = Path(folder) / 'rx', Path(folder) / 'static.hpp'
-        rx.write_bytes(LOOP)
-        subprocess.run([sys.executable, '-B', tool, '--static', rx,
-                        '--base', str(BASE), '--entry', str(BASE), *flags,
-                        '--output', generated], check=True)
+        rx.write_bytes(image)
+        argv = [arm_native.__file__, '--static', str(rx), '--base', str(BASE),
+                '--entry', str(BASE), *flags, '--output', str(generated)]
+        with patch.object(sys, 'argv', argv):
+            arm_native.main(seeds=[(offset, 'symbol') for offset in (16, 32, 64)])
         header.write_bytes(generated.read_bytes())
-    write_image(include, LOOP, loop_only=True)
+    write_image(include, image, loop_only=True)
 
 
 def generate(header, include, flags=()):

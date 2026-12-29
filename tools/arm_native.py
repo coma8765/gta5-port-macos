@@ -18,67 +18,20 @@ from fex_regions_aot import (decoder, REG, LIMIT, valid_text_range, literal, Uns
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
+import native_moves
 import native_packed
 import native_frame
 import native_region
 
 
-def vector_move(i, operand=None):
-    # Checked VEX loads and register moves clear the high YMM bank.
-    # No broad AVX emulation. Exclude register merges, wide VEX and EVEX.
-    widths = {'vmovss': 4, 'vmovsd': 8, 'vmovlps': 8, 'vmovlpd': 8,
-              'vmovaps': 16, 'vmovups': 16, 'vmovdqa': 16}
-    require(i.mnemonic in widths and len(i.operands) == 2 and i.addr_size == 8)
-    require(i.bytes[0] in (0xc4, 0xc5) and not any(i.prefix))
-    ctrl = i.bytes[2 if i.bytes[0] == 0xc4 else 1]
-    require((ctrl & 0x7c) == 0x78)
-    width = widths[i.mnemonic]
-    dst, src = i.operands
-    if i.mnemonic == 'vmovdqa':
-        require(src.type == X86_OP_MEM)
-    if i.mnemonic in ('vmovlpd', 'vmovlps'):
-        require(dst.type == X86_OP_MEM and (i.bytes[0] != 0xc4 or not ctrl & 128))
-
-    def xmm(a):
-        require(a.type == X86_OP_REG and a.size == 16)
-        name = i.reg_name(a.reg)
-        require(name.startswith('xmm') and 0 <= int(name[3:]) < 16)
-        return int(name[3:])
-
-    def addr(a):
-        x = a.mem
-        require(a.size == width and not x.segment)
-        parts = [literal(x.disp)]
-        if x.base:
-            name = i.reg_name(x.base)
-            require(name == 'rip' or name in REG)
-            parts.append(literal(i.address+i.size) if name == 'rip' else f'm.r[{REG[name]}]')
-        if x.index:
-            name = i.reg_name(x.index)
-            require(name in REG)
-            parts.append(f'{x.scale} * m.r[{REG[name]}]')
-        return operand or ' + '.join(parts)
-
-    align = int(i.mnemonic in ('vmovaps', 'vmovdqa'))
-    if dst.type == X86_OP_MEM:
-        line = f'if (!m.store_vec<{width},{align}>({addr(dst)}, {xmm(src)})) return;'
-    elif src.type == X86_OP_MEM:
-        line = f'if (!m.load_vec<{width},{align}>({addr(src)}, {xmm(dst)})) return;'
-    else:
-        require(width == 16)
-        line = f'm.copy_vec({xmm(dst)}, {xmm(src)});'
-    return [line], [i.address+i.size], None
-
-
 def lower(i, operand=None):
     if not i.mnemonic.startswith('v'):
         return integer(i, operand)
+    if i.mnemonic in native_moves.OPS:
+        return native_moves.lower(i, operand)
     if i.mnemonic in native_packed.OPS:
         return native_packed.lower(i, operand)
-    try:
-        return vector_move(i, operand)
-    except Unsupported:
-        return floating(i, operand)
+    return floating(i, operand)
 
 
 @dataclass(frozen=True)
@@ -151,7 +104,8 @@ class Instruction:
         return getattr(self.detail(), name)
 
 
-def inventory(rows, count, *, allow_empty=False, image=None):
+def inventory(rows, count, *, allow_empty=False, image=None, stats=None):
+    ud2 = cpuid = 0
     base, shapes = candidates(rows, count, image=image)
     code, starts, observed = {}, set(), set()
     # Decode each publication separately so a short tail cannot borrow
@@ -174,15 +128,24 @@ def inventory(rows, count, *, allow_empty=False, image=None):
             try:
                 body, edges, cc = lower(i)
             except Unsupported:
+                # Deliberate exits stay outside the generated spans. UD2
+                # terminates discovery and CPUID uses the guest CPU model.
+                ud2 += i.mnemonic == 'ud2'
+                cpuid += i.mnemonic == 'cpuid'
                 starts.add(pc+i.size)
                 continue
             code[pc] = (Instruction(pc, bytes(i.bytes), intern(i.mnemonic)), body, edges, cc)
+            if i.mnemonic == 'rep movsq':
+                starts.add(pc)  # A fault or budget cut can resume the same REP.
             if edges != [pc+i.size] or i.mnemonic == 'jmp':
                 starts.update(edges)
                 starts.add(pc+i.size)
     targets.update(observed)
     if any(pc+j in sizes or pc+j in targets for pc, size in sizes.items() for j in range(1, size)):
         raise ValueError('overlapping instructions')
+    if stats is not None:
+        stats.update(lowered=len(code), ud2=ud2, cpuid=cpuid,
+                     unsupported=len(sizes)-len(code)-ud2-cpuid)
     del sizes, targets, shapes
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
@@ -225,6 +188,11 @@ def continuations(blocks):
     return targets
 
 
+def writes_memory(op, index):
+    # Capstone's access tags omit writes for some read-modify-write forms.
+    return index == 0 and op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'jmp')
+
+
 def fuse(seq, stack_singles=False, *, data_singles=False):
     """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
     # Track ordinary PUSH/POP changes algebraically. Close a group on
@@ -246,7 +214,7 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             if x.base and not x.index and not x.segment and i.addr_size == 8:
                 base = REG.get(i.reg_name(x.base))
                 disp, width = x.disp, a.size
-                write = k == 0 and op not in ('cmp', 'test', 'idiv', 'div', 'jmp')
+                write = writes_memory(op, k)
         if base is not None:
             pos = disp + (delta if base == 4 else 0)
             group = active.get(base)
@@ -732,7 +700,6 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
                                    seeds=seeds, providers=providers)
         if timings is not None:
             timings['discovery_ms'] = (time.monotonic_ns() - start) / 1e6
-        print('ARM_STATIC', json.dumps(stats, sort_keys=True))
     elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
     else:
@@ -763,7 +730,10 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     # when it contributes no native spans or entries. The main stays strict.
     library = units is not None and units.library and units.pages is not None
     image = text if args.arm_runtime else None
-    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=library or bool(startup), image=image)
+    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=library or bool(startup),
+                                        image=image, stats=stats if args.static else None)
+    if args.static:
+        print('ARM_STATIC', json.dumps(stats, sort_keys=True))
     if startup is not None:
         print('additional startup shapes', len(startup))
     if startup:

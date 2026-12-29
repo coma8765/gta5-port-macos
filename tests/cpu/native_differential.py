@@ -6,6 +6,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import REG, decoder, lower
 from fex_regions_aot import Unsupported
 from native_region import FLAGS, modified
+import native_fp_cases
+import native_packed_cases
+import native_scalar_cases
 
 
 def vaes_forms():
@@ -58,6 +61,21 @@ def move_compare_forms():
     for rm in ('c0', 'c1', 'c2'):
         yield from ('c5f157'+rm, 'c5f957'+rm, 'c5f2c2'+rm+'02', 'c5fac2'+rm+'02')
     yield from ('c4412957d3', 'c4412ac2d302', 'c5fd10c2', 'c5fd11c2')
+
+
+def transfer_forms():
+    for ctrl in ('79', '7d'):
+        for opcode in ('59', '78', '18'):
+            for source in ('c0', 'c2', '4701'):
+                yield 'c4e2' + ctrl + opcode + source
+    yield from ('c4e27d1907', 'c4427d59d3', 'c4a27d59444701')
+    for selector in ('00', '01', 'fe', 'ff'):
+        for op in ('c4e37917c8', 'c4e37917d2', 'c4e3f916c8', 'c4e37120c2',
+                   'c5f1c4c2', 'c5f9c4c2', 'c4a37120444701', 'c4a37917544701',
+                   'c4a37916544701', 'c4e37d19c0', 'c4e37d19c2', 'c4e37538c0',
+                   'c4e37d38c2', 'c4e37518c2', 'c4e37518c0'):
+            yield op + selector
+    yield from ('c4e279dbc0', 'c4e279dbc1', 'c44279dbd3')
 
 
 def add_and_bit_forms():
@@ -248,6 +266,10 @@ def forms():
     # XOR CL,AH and XOR AL,AH. The same ModRM with REX reads SPL or R12B.
     yield from ('30e1', '30e0', '4030e1', '4030e0', '4430e1')
     yield from add_and_bit_forms()
+    yield from transfer_forms()
+    yield from native_packed_cases.forms()
+    yield from native_scalar_cases.forms()
+    yield from native_fp_cases.forms()
 
 
 def check_rex_nop_exclusions():
@@ -270,11 +292,21 @@ def check_rex_nop_exclusions():
 def generate(encodings=None):
     check_rex_nop_exclusions()
     check_vaes_exclusions()
+    for encoded in (*native_packed_cases.excluded(), *native_fp_cases.excluded(),
+                    'c4e2f9dbc0', 'c4a279dbc1', 'c4e279db07', '67c4e27d5907', '64c4e3791717ff'):
+        i = next(decoder.disasm(bytes.fromhex(encoded), 0x100000))
+        try:
+            lower(i)
+        except Unsupported:
+            continue
+        raise ValueError('unexpected VEX acceptance: ' + encoded)
+    fp_forms = set(native_fp_cases.forms())
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms() if encodings is None else encodings):
         raw = bytes.fromhex(encoded)
         pc = 0x100000 + j*32
-        if encoded in ('ff25', 'ff15', 'ff35', 'c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205'):
+        if encoded in ('ff25', 'ff15', 'ff35', '0faf05', 'f00fb10d', '870d',
+                       'c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205'):
             raw += (0x200000 + 36 - (pc + len(raw) + 4)).to_bytes(4, 'little')
         insn = next(decoder.disasm(raw, pc))
         body, edges, cc = lower(insn)
@@ -297,7 +329,8 @@ def generate(encodings=None):
         if indirect:
             yield '        m.next = target;'
         yield '        m.ok = true;'
-        yield '    }, {' + ','.join(map(str, raw)) + '}, ' + str(len(raw)) + ', ' + str(indirect).lower() + '},'
+        flags = f'{str(indirect).lower()}, {str(encoded in fp_forms).lower()}'
+        yield '    }, {' + ','.join(map(str, raw)) + '}, ' + f'{len(raw)}, {flags}}},'
     yield '};'
 
 

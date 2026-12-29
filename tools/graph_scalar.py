@@ -17,7 +17,7 @@ class Move:
 
 
 def move(i, body):
-    """Recognize only the existing unaligned, narrow vector_move lowering.
+    """Recognize only the unaligned scalar move lowering.
 
     Borrow its exact address expression unless bind_node supplies a grant.
     A different lowering, including a future register merge, is a barrier.
@@ -34,7 +34,7 @@ def move(i, body):
         return None
     index = int(name[3:])
     op = 'load' if load else 'store'
-    prefix, suffix = f'if (!m.{op}_vec<{mem.size},0>(', f', {index})) return;'
+    prefix, suffix = f'if (!m.{op}_vec<{mem.size}>(', f', {index})) return;'
     line = body[0]
     if line.startswith(prefix) and line.endswith(suffix):
         return Move(index, load, mem.size, line[len(prefix):-len(suffix)])
@@ -55,11 +55,11 @@ def vector_effects(i, body):
         if access.load:
             return 0, lanes(access.reg)
         return lanes(access.reg, access.width // 4), 0
-    if i.mnemonic in ('vmovaps', 'vmovups') and len(body) == 1:
-        copy = re.fullmatch(r'm\.copy_vec\((\d+), (\d+)\);', body[0])
+    if len(body) == 1:
+        copy = re.fullmatch(r'fp::copy<([01])>\(m, (\d+), (\d+)\);', body[0])
         if copy:
-            dst, src = map(int, copy.groups())
-            return lanes(src, 4), lanes(dst)
+            wide, dst, src = map(int, copy.groups())
+            return lanes(src, 8 if wide else 4), lanes(dst)
     if i.mnemonic == 'vsqrtss' and any('fp::root(' in line for line in body):
         # The checked legacy helper preserves every lane except lane zero.
         dst = int(i.reg_name(i.operands[0].reg)[3:])

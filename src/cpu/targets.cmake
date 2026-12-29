@@ -290,6 +290,8 @@ if(PS5_FEXCORE)
         set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/native_registry.hpp")
         ps5_native_registry("${PS5_ARM_NATIVE_HEADER}" ${PS5_ARM_NATIVE_HEADERS})
     endif()
+    set(arm_lowerers tools/native_vex.py tools/native_moves.py tools/native_packed.py
+                     tools/native_integer.py tools/native_fp.py)
     option(PS5_ARM_NATIVE_FIXTURE "Generate the synthetic ARM64 execution test" OFF)
     if(PS5_ARM_NATIVE_FIXTURE)
         if(PS5_ARM_NATIVE_HEADER OR NOT BUILD_TESTING)
@@ -307,7 +309,7 @@ if(PS5_FEXCORE)
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py" --raw "${native_image}"
                     --base 0x1700000 ${dispatch_args} --output "${PS5_ARM_NATIVE_HEADER}.tmp"
             COMMAND "${CMAKE_COMMAND}" -E rename "${PS5_ARM_NATIVE_HEADER}.tmp" "${PS5_ARM_NATIVE_HEADER}"
-            DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_fp.py tools/native_integer.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
+            DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
         set(fixture_sources "${PS5_ARM_NATIVE_HEADER}")
         # The multi-program fixture cannot use the single-program page
         # table. Trace and replay builds deliberately retain service exits.
@@ -329,7 +331,7 @@ if(PS5_FEXCORE)
                         --output "${service_header}.tmp"
                 COMMAND "${CMAKE_COMMAND}" -E rename "${service_header}.tmp" "${service_header}"
                 DEPENDS tools/arm_native.py tools/native_graph_emit.py tools/native_region.py tools/native_frame.py
-                    tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
+                    ${arm_lowerers} tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
             set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/fixture_registry.hpp")
             ps5_native_registry("${PS5_ARM_NATIVE_HEADER}" "${fixture_sources}" "${service_header}")
             list(APPEND fixture_sources "${service_header}" "${service_include}")
@@ -466,7 +468,7 @@ if(PS5_FEXCORE)
                 "${CMAKE_CURRENT_BINARY_DIR}/warm_fixture-0.bin" "${CMAKE_CURRENT_BINARY_DIR}/warm_fixture-1.bin"
                 "${CMAKE_CURRENT_BINARY_DIR}/warm_invalid.hpp" "${CMAKE_CURRENT_BINARY_DIR}/warm_invalid.bin"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_modules.py" "${CMAKE_CURRENT_BINARY_DIR}"
-                DEPENDS tests/cpu/native_modules.py tools/arm_modules.py tools/arm_native.py tools/native_graph.py
+                DEPENDS tests/cpu/native_modules.py tools/arm_modules.py tools/arm_native.py ${arm_lowerers} tools/native_graph.py
                     tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py tools/graph_state.py
                     tools/graph_scalar.py tools/graph_flags.py tools/graph_flag_flow.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_modules_test tests/cpu/native_modules.cpp src/cpu/fex_memory.cpp
@@ -494,7 +496,7 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_dynamic.py" "${dynamic_header}"
                 DEPENDS tests/cpu/native_dynamic.py tools/arm_native.py tools/native_graph.py tools/native_graph_emit.py
                         tools/graph_offsets.py tools/graph_grants.py tools/graph_state.py tools/graph_scalar.py
-                        tools/graph_flags.py tools/graph_flag_flow.py tools/native_integer.py tools/native_region.py
+                        tools/graph_flags.py tools/graph_flag_flow.py ${arm_lowerers} tools/native_region.py
                         tools/native_frame.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_dynamic_test tests/cpu/native_dynamic.cpp src/cpu/fex_memory.cpp "${dynamic_header}")
             target_compile_definitions(native_dynamic_test PRIVATE PS5_ARM_MEMORY_STATS PS5_ARM_NATIVE_HEADER="${dynamic_header}")
@@ -559,10 +561,10 @@ if(PS5_FEXCORE)
             ps5_native_registry("${registry}" ${program_headers})
             add_custom_command(OUTPUT ${program_headers}
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_programs.py" ${program_headers}
-                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers}
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
                         tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
-                        tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_programs.py VERBATIM)
+                        tools/fex_regions_aot.py tests/cpu/native_programs.py VERBATIM)
             add_executable(native_programs_test tests/cpu/native_programs.cpp src/cpu/arm_native.cpp
                            src/cpu/fex_memory.cpp ${program_headers})
             target_compile_definitions(native_programs_test PRIVATE PS5_ARM_NATIVE_HEADER="${registry}")
@@ -571,7 +573,7 @@ if(PS5_FEXCORE)
             set(span_header "${CMAKE_CURRENT_BINARY_DIR}/native_spans.hpp")
             add_custom_command(OUTPUT "${span_header}" "${CMAKE_CURRENT_BINARY_DIR}/native_spans.inc"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_spans.py" "${span_header}"
-                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py
                         tools/arm_static.py tools/arm_tables.py tests/cpu/native_spans.py VERBATIM)
             add_executable(native_spans_test tests/cpu/native_spans.cpp src/cpu/arm_native.cpp
                            src/cpu/fex_memory.cpp "${span_header}")
@@ -594,7 +596,7 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py" --raw "${move_image}"
                         --base 0x1620000 --output "${move_header}.tmp"
                 COMMAND "${CMAKE_COMMAND}" -E rename "${move_header}.tmp" "${move_header}"
-                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_moves.py VERBATIM)
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py tests/cpu/native_moves.py VERBATIM)
             add_executable(native_moves_test tests/cpu/native_moves.cpp src/cpu/arm_native.cpp "${move_header}")
             target_compile_definitions(native_moves_test PRIVATE PS5_ARM_NATIVE_HEADER="${move_header}")
             target_include_directories(native_moves_test PRIVATE src "${CPU_INCLUDE}")
@@ -643,8 +645,7 @@ if(PS5_FEXCORE)
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
                         tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
-                        tools/native_region.py tools/native_frame.py tools/native_packed.py
-                        tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
+                        tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})
             if(PS5_ARM_MEMORY_STATS)
                 target_compile_definitions(native_graph_test PRIVATE PS5_ARM_MEMORY_STATS)
@@ -684,7 +685,7 @@ if(PS5_FEXCORE)
                 add_custom_command(OUTPUT "${fixture_header}" "${fixture_image}"
                     COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_${fixture}.py"
                             "${fixture_header}" "${fixture_image}"
-                    DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                    DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py
                             tests/cpu/native_${fixture}.py VERBATIM)
                 add_executable(native_${fixture}_test tests/cpu/native_${fixture}.cpp src/cpu/arm_native.cpp
                                "${fixture_header}" "${fixture_image}")
@@ -697,8 +698,9 @@ if(PS5_FEXCORE)
             set(diff_header "${CMAKE_CURRENT_BINARY_DIR}/native_differential.hpp")
             add_custom_command(OUTPUT "${diff_header}"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_differential.py" "${diff_header}"
-                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
-                        tests/cpu/native_differential.py VERBATIM)
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py
+                        tests/cpu/native_differential.py tests/cpu/native_fp_cases.py
+                        tests/cpu/native_packed_cases.py tests/cpu/native_scalar_cases.py VERBATIM)
             add_executable(native_differential_test tests/cpu/native_differential.cpp "${diff_header}")
             target_include_directories(native_differential_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
             target_link_libraries(native_differential_test PRIVATE ps5_cpu)
@@ -720,7 +722,7 @@ if(PS5_FEXCORE)
                     COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
                             ${owner_generate} "${owner_header}" "${owner_image}" ${dispatch_args}
                     DEPENDS tools/arm_native.py tools/arm_static.py tools/native_region.py tools/native_frame.py
-                        tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                        ${arm_lowerers} tools/fex_regions_aot.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
                         tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/native_warm.py tests/cpu/native_owner.py VERBATIM)

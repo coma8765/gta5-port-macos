@@ -3,16 +3,33 @@
 #include <cstdint>
 
 namespace ps5::cpu::integer {
+template<class Word>
+inline Word* atomic_word(uint64_t address, uint8_t* host) {
+    if (!__atomic_always_lock_free(sizeof(Word), nullptr) || !host ||
+        ((address | reinterpret_cast<uintptr_t>(host)) & (sizeof(Word) - 1))) return nullptr;
+    return reinterpret_cast<Word*>(host);
+}
+
 // The caller supplies a full writable RAM grant, including on mismatch.
 // A false return means refusal. Otherwise expected holds the old memory
 // value, whether the comparison succeeded or failed.
-inline bool locked_cmpxchg(uint64_t address, uint8_t* host, uint64_t& expected, uint64_t desired) {
-    if (!__atomic_always_lock_free(8, nullptr) || !host ||
-        ((address | reinterpret_cast<uintptr_t>(host)) & 7)) return false;
+template<class Word>
+inline bool locked_cmpxchg(uint64_t address, uint8_t* host, Word& expected, uint64_t desired) {
+    auto* p = atomic_word<Word>(address, host);
+    if (!p) return false;
     // LOCK is a full barrier even on mismatch, where CAS is only a load.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(host), &expected, desired,
-                                false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    __atomic_compare_exchange_n(p, &expected, Word(desired), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return true;
+}
+
+// A memory XCHG is locked even without an explicit LOCK prefix.
+inline bool locked_xchg(uint64_t address, uint8_t* host, uint32_t& value) {
+    auto* p = atomic_word<uint32_t>(address, host);
+    if (!p) return false;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    value = __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return true;
 }

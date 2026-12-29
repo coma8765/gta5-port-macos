@@ -368,7 +368,7 @@ def generate(folder, memory_stats=False):
                     'std::memcpy(regs,' in body or 'regs[2] = ' not in body):
                 raise ValueError('missing direct carry or integer transfer')
             body = output.split(f'void graph{start+256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-            if 'm.copy_vec(4, 0);' not in body or ', 4, scalar)' not in body.split('m.copy_vec(4, 0);')[1]:
+            if 'fp::copy<0>(m, 4, 0);' not in body or ', 4, scalar)' not in body.split('fp::copy<0>(m, 4, 0);')[1]:
                 raise ValueError('missing scalar forwarding through vector copy')
         if ('frame_proof = proof +' in output) != frame:
             raise ValueError('incorrect frame derivation mode')

@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -38,17 +39,6 @@ inline void load(auto& m, unsigned d, const uint8_t* src) {
     else std::memset(m.high + 16*d, 0, 16);
     m.modified |= 1u << d;
 }
-template<class Lane>
-inline void vpadd(auto& m, unsigned d, unsigned l, unsigned r) {
-    static_assert(std::is_same_v<Lane, uint8_t> || std::is_same_v<Lane, uint32_t>);
-    // Snapshot both banks before publishing an overlapping destination.
-    Lane left[32 / sizeof(Lane)], right[32 / sizeof(Lane)];
-    store<true>(m, reinterpret_cast<uint8_t*>(left), l);
-    store<true>(m, reinterpret_cast<uint8_t*>(right), r);
-    for (unsigned i = 0; i < 32 / sizeof(Lane); ++i) left[i] += right[i];
-    load<true>(m, d, reinterpret_cast<const uint8_t*>(left));
-}
-
 #if defined(__aarch64__)
 // Compute both banks before publishing either, even when d aliases a source.
 inline void put_ymm(auto& m, unsigned d, uint8x16_t lo, uint8x16_t hi) {
@@ -59,18 +49,6 @@ inline void put_ymm(auto& m, unsigned d, uint8x16_t lo, uint8x16_t hi) {
 inline void put_xmm(auto& m, unsigned d, uint8x16_t v) {
     vst1q_u8(m.xmm + 16*d, v);
     mark(m, d);
-}
-inline void binary_xmm(auto& m, unsigned d, unsigned l, unsigned r, auto operation) {
-    put_xmm(m, d, operation(vld1q_u8(m.xmm + 16*l), vld1q_u8(m.xmm + 16*r)));
-}
-inline void binary_ymm(auto& m, unsigned d, unsigned l, unsigned r, auto operation) {
-    auto half = [&](const uint8_t* bank) {
-        return operation(vld1q_u8(bank + 16*l), vld1q_u8(bank + 16*r));
-    };
-    put_ymm(m, d, half(m.xmm), half(m.high));
-}
-inline uint8x16_t vpminud(uint8x16_t a, uint8x16_t b) {
-    return vreinterpretq_u8_u32(vminq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b)));
 }
 inline uint8x16_t vpackssdw(uint8x16_t a, uint8x16_t b) {
     auto lo = vqmovn_s32(vreinterpretq_s32_u8(a));
@@ -86,13 +64,6 @@ inline uint8x16_t vpackuswb(uint8x16_t a, uint8x16_t b) {
 }
 inline uint8x16_t vpmaxuw(uint8x16_t a, uint8x16_t b) {
     return vreinterpretq_u8_u16(vmaxq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
-}
-inline uint8x16_t vpcmpeqw(uint8x16_t a, uint8x16_t b) {
-    return vreinterpretq_u8_u16(vceqq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
-}
-inline void vpaddq(auto& m, unsigned d, unsigned l, const uint8_t* p) {
-    auto a = vreinterpretq_u64_u8(vld1q_u8(m.xmm + 16*l));
-    put_xmm(m, d, vreinterpretq_u8_u64(vaddq_u64(a, vreinterpretq_u64_u8(vld1q_u8(p)))));
 }
 inline unsigned vpmovmskb(const auto& m, unsigned s) {
     constexpr uint8x8_t weights{1,2,4,8,16,32,64,128};
@@ -110,15 +81,6 @@ inline void vpmovsxbw(auto& m, unsigned d, const uint8_t* p) {
     put_ymm(m, d, vreinterpretq_u8_s16(vmovl_s8(vget_low_s8(bytes))),
             vreinterpretq_u8_s16(vmovl_high_s8(bytes)));
 }
-template<unsigned Count, bool Wide = true>
-inline void vpsllw(auto& m, unsigned d, unsigned s) {
-    auto half = [&](const uint8_t* bank) {
-        if constexpr (Count >= 16) return vdupq_n_u8(0);
-        else return vreinterpretq_u8_u16(vshlq_n_u16(vreinterpretq_u16_u8(vld1q_u8(bank + 16*s)), Count));
-    };
-    if constexpr (Wide) put_ymm(m, d, half(m.xmm), half(m.high));
-    else put_xmm(m, d, half(m.xmm));
-}
 template<unsigned Imm>
 inline void vpermq(auto& m, unsigned d, unsigned s) {
     // Each two-bit selector addresses the entire source, across banks.
@@ -127,38 +89,167 @@ inline void vpermq(auto& m, unsigned d, unsigned s) {
     const uint64_t out[] = {q[Imm & 3], q[(Imm >> 2) & 3], q[(Imm >> 4) & 3], q[Imm >> 6]};
     load<true>(m, d, reinterpret_cast<const uint8_t*>(out));
 }
-inline void vpcmpgtb(auto& m, unsigned d, unsigned l, const uint8_t* p) {
-    put_xmm(m, d, vcgtq_s8(vreinterpretq_s8_u8(vld1q_u8(m.xmm + 16*l)),
-                          vreinterpretq_s8_u8(vld1q_u8(p))));
-}
-inline void vpunpckldq(auto& m, unsigned d, unsigned l, const uint8_t* p) {
-    auto left = vreinterpretq_u32_u8(vld1q_u8(m.xmm + 16*l));
-    put_xmm(m, d, vreinterpretq_u8_u32(vzip1q_u32(left, vreinterpretq_u32_u8(vld1q_u8(p)))));
-}
-inline void vpbroadcastq(auto& m, unsigned d, unsigned s) {
-    auto q = vld1_u8(m.xmm + 16*s);
-    put_xmm(m, d, vcombine_u8(q, q));
-}
 template<unsigned High>
 inline void vextracti128(auto& m, unsigned d, unsigned s) {
     put_xmm(m, d, vld1q_u8((High ? m.high : m.xmm) + 16*s));
 }
 #endif
 
-// Stage both lanes and sticky exceptions until the entire operation succeeds.
-template<bool Horizontal>
-inline bool double_pair(auto& m, unsigned d, unsigned l, const uint8_t* p) {
-    if (!enabled(m)) return false;
-    uint64_t a[2], b[2];
-    std::memcpy(a, m.xmm + 16*l, 16);
-    std::memcpy(b, p, 16);
-    if constexpr (Horizontal) std::swap(a[1], b[0]);
-    auto status = m.mxcsr;
-    for (unsigned i = 0; i < 2; ++i)
-        if (scalar_binary64(Horizontal ? 0x58 : 0x5c, a[i], b[i], status, true)) return false;
-    load<false>(m, d, reinterpret_cast<const uint8_t*>(a));
+// Gather split banks or an exact-width memory operand before publishing any
+// lane. A scalar or widening load never reads the rest of the source vector.
+template<unsigned Bytes, class Word = uint32_t>
+inline auto lanes(const auto& m, auto src) {
+    static_assert(Bytes <= 32 && Bytes % sizeof(Word) == 0);
+    std::array<Word, 32 / sizeof(Word)> result{};
+    auto* out = reinterpret_cast<uint8_t*>(result.data());
+    if constexpr (std::is_pointer_v<decltype(src)>) std::memcpy(out, src, Bytes);
+    else if constexpr (Bytes < 16) std::memcpy(out, m.xmm + 16*src, Bytes);
+    else store<Bytes == 32>(m, out, src);
+    return result;
+}
+
+template<bool Wide>
+inline bool publish(auto& m, unsigned d, const auto& result, uint32_t status) {
+    load<Wide>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
     m.mxcsr = status;
     return true;
+}
+
+inline bool arithmetic_mode(const auto& m) {
+    return (m.mxcsr & ~(m.scoped_ss ? 0x807fu : 63u)) == 0x1f80;
+}
+
+template<unsigned Op>
+inline bool scalar_sd(auto& m, unsigned d, unsigned l, uint64_t rhs) {
+    if (!arithmetic_mode(m)) return false;
+    auto result = lanes<16, uint64_t>(m, l);
+    auto status = m.mxcsr;
+    // On this exponent grid all nonzero sums, products and quotients are
+    // normal and finite. Precision is the only possible new sticky flag.
+    auto fits = [](uint64_t x) {
+        return !(x << 1) || ((x >> 52) & 2047u) - (1023 - 500) < 1000u;
+    };
+    if ((status & 32) && fits(result[0]) && fits(rhs) && (Op != 0x5e || (rhs << 1))) {
+        const auto x = std::bit_cast<double>(result[0]), y = std::bit_cast<double>(rhs);
+        const double value = Op == 0x58 ? x+y : Op == 0x59 ? x*y : Op == 0x5c ? x-y : x/y;
+        result[0] = std::bit_cast<uint64_t>(value);
+    } else if (scalar_binary64(Op, result[0], rhs, status, true, m.scoped_ss)) return false;
+    return publish<false>(m, d, result, status);
+}
+
+template<bool Wide, bool Double, unsigned Op>
+inline bool packed_math(auto& m, unsigned d, unsigned l, auto rhs) {
+    if (!arithmetic_mode(m) || (Op == 0x5e && !m.scoped_ss)) return false;
+    constexpr auto bytes = Wide ? 32 : 16;
+    const auto left = lanes<bytes>(m, l);
+    const auto right = lanes<bytes>(m, rhs);
+    std::array<uint32_t, 8> result{};
+    auto status = m.mxcsr;
+    if constexpr (Double) {
+        if (packed_double(Op, left, right, result, status, true, Wide, m.scoped_ss)) return false;
+    } else {
+        if (detail::packed_float(Op, 0, 0, left, right, result, status, true, Wide, m.scoped_ss)) return false;
+    }
+    return publish<Wide>(m, d, result, status);
+}
+
+template<class Word, bool Wide, unsigned Op>
+inline bool fused(auto& m, unsigned d, unsigned l, auto rhs) {
+    if (!arithmetic_mode(m)) return false;
+    constexpr unsigned bytes = Wide ? 32 : 16;
+    constexpr unsigned active = (Op & 1) ? sizeof(Word) : bytes;
+    auto result = lanes<bytes, Word>(m, d);
+    const auto left = lanes<active, Word>(m, l);
+    const auto right = lanes<active, Word>(m, rhs);
+    auto status = m.mxcsr;
+    if (!fused_lanes(Op, result.data(), left.data(), right.data(), active / sizeof(Word),
+                     status, true, m.scoped_ss)) return false;
+    return publish<Wide>(m, d, result, status);
+}
+
+template<class Word, bool Wide, unsigned Bytes, unsigned Op, unsigned Predicate>
+inline bool select_vector(auto& m, unsigned d, unsigned l, auto rhs) {
+    // Unscoped XMM compares delegate to destructive SSE. Keep those on the
+    // checked path. VMAXPS YMM is also corrected outside scoped execution.
+    if (!m.scoped_ss && !(Wide && sizeof(Word) == 4 && Op == 0x5f)) return false;
+    if constexpr (sizeof(Word) == 4) {
+        if (!arithmetic_mode(m)) return false;
+    } else if ((m.mxcsr & 0x1f80u) != 0x1f80u) return false;
+    auto result = lanes<Wide ? 32 : 16, Word>(m, l);
+    const auto right = lanes<Bytes, Word>(m, rhs);
+    auto status = m.mxcsr;
+    select_lanes(Op, Predicate, result.data(), right.data(), Bytes / sizeof(Word), status);
+    return publish<Wide>(m, d, result, status);
+}
+
+enum class Conversion { cvtps2pd, cvtpd2ps, cvtdq2ps, cvttps2dq, cvttpd2dq };
+
+template<Conversion Op, bool Wide>
+inline bool convert_vector(auto& m, unsigned d, auto rhs) {
+    using enum Conversion;
+    constexpr bool doubles = Op == cvtpd2ps || Op == cvttpd2dq;
+    constexpr unsigned bytes = (Wide ? 32 : 16) / (Op == cvtps2pd ? 2 : 1);
+    using Word = std::conditional_t<doubles, uint64_t, uint32_t>;
+    using Result = std::conditional_t<Op == cvtps2pd, uint64_t, uint32_t>;
+    if (!Wide && !m.scoped_ss && (Op == cvttps2dq || Op == cvttpd2dq)) return false;
+    if constexpr (Op == cvtps2pd || Op == cvttpd2dq) {
+        if ((m.mxcsr & 0x1f80u) != 0x1f80u) return false;
+    } else if (!arithmetic_mode(m)) return false;
+    const auto input = lanes<bytes, Word>(m, rhs);
+    std::array<Result, 32 / sizeof(Result)> result{};
+    auto status = m.mxcsr;
+    for (unsigned i = 0; i < bytes / sizeof(Word); ++i) {
+        auto x = input[i];
+        if constexpr (Op == cvtps2pd) result[i] = detail::widen_binary32(x, status & 0x40u, status);
+        if constexpr (Op == cvttpd2dq) result[i] = truncate_binary64(x, false, status);
+        if constexpr (Op == cvtdq2ps) result[i] = detail::dword_to_binary32(x, status);
+        if constexpr (Op == cvtpd2ps || Op == cvttps2dq) {
+            const auto prior = status;
+            const bool modes = prepare_scoped_fp(m.scoped_ss, status, x);
+            if constexpr (Op == cvtpd2ps) {
+                result[i] = detail::narrow_binary64(x, status);
+                if (modes) finish_scoped_fp(result[i], status, prior);
+            } else {
+                result[i] = detail::truncate_binary32(x, status);
+                status |= prior;
+            }
+        }
+    }
+    return publish<Wide && !doubles>(m, d, result, status);
+}
+
+template<class Word, bool Wide, unsigned Imm>
+inline bool round_vector(auto& m, unsigned d, auto rhs) {
+    if (!m.mxcsr || (!Wide && !m.scoped_ss)) return false;
+    constexpr unsigned bytes = Wide ? 32 : 16;
+    auto result = lanes<bytes, Word>(m, rhs);
+    const auto mode = Imm & 4 ? (m.mxcsr >> 13) & 3 : Imm & 3;
+    uint32_t flags{};
+    for (unsigned i = 0; i < bytes / sizeof(Word); ++i)
+        result[i] = detail::round_integral(result[i], mode, m.mxcsr & 0x40, Imm & 8, flags);
+    if (flags & ~(m.mxcsr >> 7)) return false;
+    return publish<Wide>(m, d, result, m.mxcsr | flags);
+}
+
+template<class From, class To, bool Wide>
+inline void extend(auto& m, unsigned d, auto rhs) {
+    constexpr auto count = (Wide ? 32 : 16) / sizeof(To);
+    const auto input = lanes<count * sizeof(From), From>(m, rhs);
+    std::array<To, count> result;
+    for (unsigned i = 0; i < count; ++i) result[i] = input[i];
+    load<Wide>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
+}
+
+// Stage both lanes and sticky exceptions until the entire operation succeeds.
+inline bool horizontal_pd(auto& m, unsigned d, unsigned l, unsigned r) {
+    if (!enabled(m)) return false;
+    auto a = lanes<16, uint64_t>(m, l);
+    auto b = lanes<16, uint64_t>(m, r);
+    std::swap(a[1], b[0]);
+    auto status = m.mxcsr;
+    for (unsigned i = 0; i < 2; ++i)
+        if (scalar_binary64(0x58, a[i], b[i], status, true)) return false;
+    return publish<false>(m, d, a, status);
 }
 
 template<bool Last>
@@ -275,23 +366,6 @@ inline void duplicate_qword(auto& m, unsigned d, uint64_t value) {
     std::memcpy(m.xmm + 16*d, out, 16);
     mark(m, d);
 }
-template<bool Wide>
-inline void broadcast_ss(auto& m, unsigned d, uint32_t value) {
-    const uint32_t out[]{value, value, value, value};
-    std::memcpy(m.xmm + 16*d, out, 16);
-    if constexpr (Wide) std::memcpy(m.high + 16*d, out, 16);
-    else std::memset(m.high + 16*d, 0, 16);
-    m.modified |= 1u << d;
-}
-inline void xor_ps(auto& m, unsigned d, unsigned l, unsigned r) {
-    uint64_t x[2], y[2];
-    std::memcpy(x, m.xmm + 16*l, 16);
-    std::memcpy(y, m.xmm + 16*r, 16);
-    x[0] ^= y[0];
-    x[1] ^= y[1];
-    std::memcpy(m.xmm + 16*d, x, 16);
-    mark(m, d);
-}
 inline void insert(auto& m, unsigned d, unsigned l, uint32_t rhs, unsigned sel) {
     uint32_t lanes[4];
     std::memcpy(lanes, m.xmm + 16*l, 16);
@@ -370,15 +444,6 @@ inline uint64_t qword(const auto& m, unsigned reg) {
     return result;
 }
 
-// The checked scalar multiply merges the high qword from lhs, even
-// when the destination aliases rhs. Snapshot rhs before committing.
-inline bool multiply_sd(auto& m, unsigned d, unsigned l, uint64_t rhs) {
-    const FexFloat op{.length=1, .dest=d, .lhs=l, .opcode=0x59, .fp64=true};
-    if (!op.execute(reinterpret_cast<uint64_t (*)[2]>(m.xmm), m.mxcsr, &rhs)) return false;
-    mark(m, d);
-    return true;
-}
-
 // Corrected VFMADD213SD keeps the high qword of its destination and clears
 // YMMH. The input grid starts at exponent -440, so the product's smallest
 // spacing is 2^-984. All nonzero rounded results are normal, and a product
@@ -447,20 +512,14 @@ inline bool rounded(auto& m, unsigned d, Float x) {
 }
 template<unsigned Op, bool Inclusive = false>
 inline bool select_ss(auto& m, unsigned d, uint32_t rhs, unsigned source = 16) {
-    if constexpr (Op == 0x5d || Op == 0x5f) {
-        if (m.scoped_ss) {
-            // Older generated bodies omitted VEX.vvvv. Let checked execution
-            // handle those blocks before publishing any register or flag.
-            if (source >= 16 || (m.mxcsr & 0x1f80u) != 0x1f80u) return false;
-            auto left = word(m, source);
-            auto status = m.mxcsr;
-            prepare_scoped_fp(true, status, left, rhs);
-            const auto result = detail::compare_binary(left, rhs, Op, status, 0);
-            copy<false>(m, d, source);
-            std::memcpy(m.xmm + 16*d, &result, sizeof(result));
-            m.mxcsr |= status;
-            return true;
-        }
+    if (m.scoped_ss) {
+        // Older generated bodies omitted VEX.vvvv. Let checked execution
+        // handle those blocks before publishing any register or flag.
+        if (source >= 16 || (m.mxcsr & 0x1f80u) != 0x1f80u) return false;
+        auto result = lanes<16>(m, source);
+        auto status = m.mxcsr;
+        select_lanes(Op, Inclusive ? 2 : 1, result.data(), &rhs, 1, status);
+        return publish<false>(m, d, result, status);
     }
     if (!enabled(m)) return false;
     const auto lhs = word(m, d);
@@ -484,14 +543,15 @@ inline bool truncate(auto& m, uint64_t& dst, uint32_t rhs) {
     dst = detail::truncate_binary32(rhs, ignored);
     return true;
 }
-inline bool compare(auto& m, uint32_t left, uint32_t right) {
-    auto valid = [](uint32_t v) {
-        const auto mag = v & 0x7fffffffu;
-        return !mag || (mag >= 0x00800000 && mag <= 0x7f800000);
-    };
-    if (!enabled(m) || !valid(left) || !valid(right)) return false;
-    const auto x = std::bit_cast<float>(left), y = std::bit_cast<float>(right);
-    m.flags = (m.flags & ~0x8d5u) | (x < y ? 1u : x == y ? 64u : 0u);
+// Unicorn's UCOMI writes only arithmetic flags. Its private SoftFloat
+// exceptions do not affect the visible guest MXCSR.
+template<class Word>
+inline bool compare(auto& m, Word left, Word right) {
+    if (!enabled(m)) return false;
+    using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
+    const auto x = std::bit_cast<Float>(left), y = std::bit_cast<Float>(right);
+    m.flags = (m.flags & ~0x8d5u) |
+              (std::isunordered(x, y) ? 0x45u : x < y ? 1u : x == y ? 64u : 0u);
     return true;
 }
 }

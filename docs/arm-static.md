@@ -24,6 +24,22 @@ the compiler as trusted. A warm hit still extracts and checks the image,
 verifies the signature and requires runtime admission. Indirect targets
 outside the discovered graph may incur checked fallback.
 
+## Instruction coverage
+
+The generator's `ARM_STATIC` record counts distinct instruction starts in
+each image. Reconcile `decoded = lowered + cpuid + ud2 + unsupported`.
+`lowered` means a native body exists. Memory permissions, alignment, CPU
+features and floating-point controls can still require checked execution.
+Use the runtime counters below to measure actual fallback.
+
+CPUID exits at the instruction so the checked guest CPU model answers
+the requested leaf and subleaf, including unknown leaves. Generated code
+never substitutes host features. UD2 ends discovery and faults at its own
+RIP after the preceding instructions retire. Both stay outside generated
+spans. Only the remaining unhandled instructions count as `unsupported`.
+
+## Preparation timing
+
 The ARM_PREBUILD record measures preparation from request receipt in standby mode
 or helper entry in command-line mode through signed worker readiness. It
 excludes process startup and subsequent guest launch. Compare an empty

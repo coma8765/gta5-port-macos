@@ -28,6 +28,17 @@ class StaticProgram(unittest.TestCase):
     def rows(self, hexcode, **kwargs):
         return discover(bytes.fromhex(hexcode), BASE, BASE, **kwargs)
 
+    def test_policy_and_trap_are_distinct_checked_exits(self):
+        # A duplicated publication cannot double count either checked site.
+        rows = self.rows('90 0fa2 90 0f0b 90')
+        stats = {}
+        blocks, spans, _ = inventory(rows * 2, 2, stats=stats)
+        self.assertEqual(stats, dict(lowered=2, cpuid=1, ud2=1, unsupported=0))
+        self.assertEqual(set(blocks), {BASE, BASE + 3})
+        self.assertEqual(spans, [(BASE, b'\x90'), (BASE + 3, b'\x90')])
+        self.assertEqual(blocks[BASE][0][2], [BASE+1])
+        self.assertEqual(blocks[BASE+3][0][2], [BASE+4])
+
     def test_providers_share_reachable_snapshot(self):
         image = bytes.fromhex('90 90 c3 cc ff e0 cc 31 c0 c3')
         seen = []
