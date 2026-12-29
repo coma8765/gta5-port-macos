@@ -6,24 +6,60 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import continuations, inventory, lower, verified_ret
-from arm_resume import Resumes
+from arm_prebuild import compact_heads
+from arm_resume import Resumes, _index
 from arm_static import discover
 
 
 BASE = 0x101000000
 
 
-def compiled(raw, *, pages=(), stats=False):
+def compiled(raw, *, pages=(), stats=False, compact=frozenset()):
     rows = discover(bytes.fromhex(raw), BASE, BASE)
     blocks, _, _ = inventory(rows, len(rows))
     shortcuts = continuations(blocks)
     predicted = {pc for group in shortcuts.values() if len(group) > 4 for pc in group}
-    return Resumes(blocks, shortcuts, pages, predicted, stats, lower, verified_ret)
+    return Resumes(blocks, shortcuts, pages, predicted, stats, lower, verified_ret, compact=compact)
 
 
 class StaticResumes(unittest.TestCase):
+    def test_keep_loop_calls_continuations_and_exits_specialized(self):
+        # An acyclic prologue, direct call, backward conditional and two RETs.
+        plan = compiled('90 eb 00 e8 03 00 00 00 75 f9 c3 c3')
+        self.assertEqual(len(plan.blocks), 5)
+        self.assertEqual(compact_heads(plan.blocks, ()), {BASE})
+
     def test_no_interior(self):
         self.assertEqual(list(compiled('c3').emit('resume')), [])
+
+    def test_compact_singleton(self):
+        plan = compiled('eb 00 c3', compact={BASE + 2})
+        base, sites, _, _ = plan._plan()
+        self.assertEqual(base, BASE)
+        self.assertEqual(struct.unpack('<IIII', sites)[:2], (2, 1))
+        source = '\n'.join(plan.emit('resume'))
+        self.assertIn('std::popcount', source)
+        self.assertIn('base + row.offset != m.pc || !m.enter(m.pc, row.bytes, 1)', source)
+
+    def test_sparse_exact_rank(self):
+        offsets = [0, 7, 8, 63, 64, 65, 511, 4095, 4096, 4098, (256 << 20) - 1]
+        sites = b''.join(struct.pack('<IIII', offset, 1, 0, 0) for offset in offsets)
+        pages, chunks = _index(sites)
+        self.assertEqual(len(pages), 768 << 10)
+        self.assertEqual(len(chunks), 12 * len({offset // 64 for offset in offsets}))
+
+        def rank(table, index, key):
+            if index is None or index >= len(table) // 12:
+                return None
+            mask, first = struct.unpack_from('<QI', table, index * 12)
+            bit = 1 << (key % 64)
+            if mask & bit:
+                return first + (mask & (bit - 1)).bit_count()
+
+        expected = dict(zip(offsets, range(len(offsets))))
+        for offset in [*range(4100), 8192, (256 << 20) - 1, 256 << 20, (1 << 64) - 1]:
+            chunk = rank(pages, offset // 4096, offset // 64)
+            self.assertEqual(rank(chunks, chunk, offset), expected.get(offset))
 
     def test_offsets_constants_and_checked_gap(self):
         # Two MOVs share a function but write different registers and values.

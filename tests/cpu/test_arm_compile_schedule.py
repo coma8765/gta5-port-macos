@@ -14,24 +14,22 @@ MIB = 1 << 20
 GIB = 1 << 30
 
 
-def full_batches(*args):
-    plan = prebuild.compile_batches(*args)
+def full_batches(sizes, cpus, available):
     batches = []
-    batch = next(plan)
-    while True:
+    start = 0
+    while start < len(sizes):
+        batch = prebuild.next_batch(sizes, cpus, available, start, [])
         batches.append(list(batch))
-        try:
-            batch = plan.send(batch)
-        except StopIteration:
-            return batches
+        start = batch.stop
+    return batches
 
 
 class CompileSchedule(unittest.TestCase):
     def test_incremental_admission(self):
-        plan = prebuild.compile_batches([MIB] * 4, 2, 8 * GIB)
-        self.assertEqual(list(next(plan)), [0, 1])
-        self.assertEqual(list(plan.send([1])), [2])
-        self.assertEqual(list(plan.send([2])), [3])
+        sizes = [MIB, MIB, MIB, 160 * MIB]
+        self.assertEqual(list(prebuild.next_batch(sizes, 2, 8 * GIB, 2, [0])), [2])
+        self.assertFalse(prebuild.next_batch(sizes, 2, 8 * GIB, 3, [0]))
+        self.assertEqual(list(prebuild.next_batch(sizes, 2, 8 * GIB, 3, [])), [3])
 
     def test_large_and_mixed(self):
         plan = full_batches

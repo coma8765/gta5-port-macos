@@ -115,8 +115,7 @@ class Startup(unittest.TestCase):
         self.assertIn('PS5_ARM_DISPATCH_PLAN', shared)
         self.assertIn('inline constexpr std::array', shared)
         self.assertNotIn('Machine& m)', owner + shared)
-        parts = [Path(part.name).read_text() for part in units.parts]
-        resumes = Path(units.resumes.name).read_text()
+        resumes, *parts = [Path(part.name).read_text() for part in units.parts]
         self.assertEqual(owner.count(', r4096}'), single.count(', r'))
         self.assertEqual(resumes.count('PS5_ARM_BLOCK void r4096(Machine& m)'), 1)
         self.assertGreater(len(parts), 1)

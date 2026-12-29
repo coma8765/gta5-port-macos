@@ -235,7 +235,7 @@ def targets(data, base, rows, *, readonly=()):
         if 'branch' in row and (not row['branch'] or row['branch'][1] is not None):
             continue
         code = list(decoder.disasm(bytes.fromhex(row['hex']), row['pc']))
-        if code[-1].mnemonic not in ('call', 'jmp'):
+        if not code or code[-1].mnemonic not in ('call', 'jmp'):
             continue
         if not remaining:
             return

@@ -69,7 +69,10 @@ def pointers(callbacks):
                 # A direct call can only propose an argument to a known PLT thunk.
                 if target is not None and _thunk(data, base, target) not in callbacks:
                     continue
-            *body, call = decoder.disasm(bytes.fromhex(row['hex']), row['pc'])
+            code = list(decoder.disasm(bytes.fromhex(row['hex']), row['pc']))
+            if not code:
+                continue
+            *body, call = code
             if call.id != X86_INS_CALL or any(call.prefix) or len(call.operands) != 1:
                 continue
             arg, = call.operands

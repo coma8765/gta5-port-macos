@@ -36,7 +36,9 @@ def check(build, fixture, folder):
             assert 0 < report['discovery_ms'] < report['emit_ms']
             assert report['generation_ms'] == report['emit_ms'] - report['discovery_ms']
             assert report['image_units'] >= 2
+            assert 0 < report['slowest_resume_ms'] <= report['compile_ms']
             assert 0 < max(report['owner_ms'], report['slowest_image_ms']) <= report['compile_ms']
+            assert 1 <= report['compile_workers'] <= report['compile_cpu_limit']
         return worker, report['cache_hit']
 
     def run(worker, source, count, *, reference=False):

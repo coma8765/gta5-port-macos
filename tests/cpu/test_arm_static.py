@@ -318,6 +318,22 @@ class LibraryInputs(unittest.TestCase):
             changed, = self.parse([dict(self.row, **field)])
             self.assertNotEqual(original, changed.identity())
 
+    def test_continuations_are_local_to_each_image(self):
+        for name in ('callbacks', 'tables', '1.callbacks', '1.tables'):
+            self.write(name, b'')
+        self.write('1.seeds', b'elf no-unwind-header\n')
+        self.write('image', bytes.fromhex('90 eb 00 c3'))
+        self.write('1.image', bytes.fromhex('90 c3'))
+        images = self.parse([dict(self.row, entry=self.row['base'])])
+        parts = arm_prebuild.generate_images(self.root / 'program.hpp', self.root / 'image',
+                                             BASE, BASE, False, (), {}, images)
+        for index, base in enumerate((BASE, images[0].base)):
+            directory = self.root / str(index)
+            self.assertIn(directory / 'resumes.hpp', parts)
+            self.assertIn(f'void r{base}(Machine&);', (directory / 'shared.hpp').read_text())
+            self.assertIn(f', r{base}}}', (directory / 'entries.inc').read_text())
+            self.assertIn(f'void r{base}(Machine& m)', (directory / 'resumes.hpp').read_text())
+
     def test_checked_only_library_retains_identity(self):
         # UD2 has no native lowering. Only the main image must yield a graph.
         code = bytes.fromhex('0f 0b')

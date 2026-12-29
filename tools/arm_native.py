@@ -367,6 +367,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     # has no observed interior PCs, so use the same resume body as a trained
     # block with an observed cut. Never publish intervening bytes or gaps.
     shared_resume = f'r{base}' if units else None
+    compact = units.compact if units else ()
     entrypoints, split_blocks = {}, set()
     for pc, seq in blocks.items():
         entrypoints[pc] = f'b{pc}'
@@ -403,10 +404,13 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '};'
     if units:
         units.stream = units.shared
-        if split_blocks:
+        if split_blocks or compact:
             yield f'PS5_ARM_BLOCK void {shared_resume}(Machine&);'
     for pc in blocks:
-        yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine&);'
+        if pc in compact:
+            yield f'inline constexpr Block b{pc} = {shared_resume};'
+        else:
+            yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine&);'
 
     def go(target):
         if target in blocks:
@@ -446,7 +450,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
         if units:
-            units.function()
+            units.function(graph=True)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
                                           arm_runtime=arm_runtime, ordinal=ordinal, linkage=linkage, call_events=call_events,
                                           dispatch_stats=dispatch_stats,
@@ -471,6 +475,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     # Keep them out of every original table, shortcut and direct edge. Only
     # separately validated native owners may resolve a miss to a bridge.
     for pc, seq in chain(blocks.items(), bridges):
+        if pc in compact:
+            continue
         if units:
             units.function()
         last = seq[-1][0]
@@ -585,10 +591,12 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield f'  {{{literal(pc)}, {target}}},'
     if not combined:
         yield '};'
-    if units and split_blocks:
+    if units and (split_blocks or compact):
         from arm_resume import Resumes
-        units.stream = units.resumes
-        yield from Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret).emit(shared_resume)
+        units.stream = units.image('resumes.hpp')
+        units.parts.insert(0, units.stream)
+        yield from Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
+                           compact=compact).emit(shared_resume)
         units.stream = units.owner
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'
@@ -859,7 +867,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     os.umask(0o077)
     with args.output.open('x') as f:
         if units:
-            units.start(f, len(blocks))
+            units.start(f, blocks, graphs)
         for line in emit(blocks, spans, observed, regions, graphs, compiled_services=args.compiled_services,
                          dispatch_stats=args.dispatch_stats, stack=args.graph_stack_ranges, call_events=args.call_events,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,

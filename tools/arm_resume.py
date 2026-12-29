@@ -11,6 +11,28 @@ from fex_regions_aot import literal
 # (notably PageRead<Address, Ordinary>), widths and typed operands stay intact.
 _VALUE = re.compile(r'0x(?<!fixed_read<0x)([0-9a-f]+)ULL|m\.r\[([0-9]+)\]')
 _SITE = Struct('<IIII')
+_RANK = Struct('<QI')
+
+
+def _index(sites):
+    """Rank occupied 64-byte chunks within pages, then sites within chunks."""
+    # A 256 MiB image needs at most 768 KiB of directory. Empty chunks
+    # cost no more space, even for widely separated library functions.
+    pages, chunks = bytearray(), bytearray()
+    previous = -1
+    for pos, (offset, _, _, _) in enumerate(_SITE.iter_unpack(sites)):
+        chunk = offset >> 6
+        if chunk != previous:
+            previous = chunk
+            page = (chunk >> 6) * _RANK.size
+            if page >= len(pages):
+                pages.extend(bytes(page - len(pages)))
+                pages.extend(_RANK.pack(0, len(chunks) // _RANK.size))
+            pages[page + (chunk & 63) // 8] |= 1 << (chunk & 7)
+            start = len(chunks)
+            chunks.extend(_RANK.pack(0, pos))
+        chunks[start + (offset & 63) // 8] |= 1 << (offset & 7)
+    return pages, chunks
 
 
 def _blob(name, data):
@@ -22,8 +44,10 @@ def _blob(name, data):
 
 
 class Resumes:
-    def __init__(self, blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret):
+    def __init__(self, blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
+                 compact=frozenset()):
         self.blocks = blocks
+        self.compact = compact
         self.shortcuts = shortcuts
         self.pages = pages
         self.predicted = predicted
@@ -81,10 +105,10 @@ class Resumes:
 
         # An interior or short slice starts at an exact instruction. A row
         # stores the same remaining byte span as the original guarded entry.
-        # Single-instruction blocks need no resume code but retain ordinals.
+        # Ordinary singleton heads need no resume code but retain ordinals.
         for pc in sorted(self.blocks):
             seq = self.blocks[pc]
-            if len(seq) < 2:
+            if len(seq) < 2 and pc not in self.compact:
                 continue
             last = seq[-1][0]
             end = last.address + last.size
@@ -112,6 +136,10 @@ class Resumes:
         yield '};'
         yield from _blob('sites', sites)
         yield from _blob('values', values)
+        pages, chunks = _index(sites)
+        yield from _blob('pages', pages)
+        yield from _blob('chunks', chunks)
+        yield f'static constexpr unsigned rank_size = {_RANK.size};'
         yield f'static constexpr uint64_t base = {literal(base)};'
         yield f'static constexpr unsigned count = {len(sites) // _SITE.size};'
         yield """
@@ -154,17 +182,29 @@ static Block advance(Machine& m, unsigned pos) {
     [[clang::musttail]] return steps[row.body](m, pos);
 }
 
+// Each packed record has a 64-bit presence mask and the rank of its
+// first member. The trailing string terminator is not a record.
+template<size_t N>
+static unsigned rank(const char (&table)[N], uint64_t index, uint64_t key) {
+    if (index >= (N - 1) / rank_size) return UINT32_MAX;
+    const auto* slot = table + index * rank_size;
+    uint64_t mask;
+    uint32_t first;
+    std::memcpy(&mask, slot, sizeof(mask));
+    std::memcpy(&first, slot + sizeof(mask), sizeof(first));
+    const auto bit = uint64_t{1} << (key & 63);
+    if (!(mask & bit)) return UINT32_MAX;
+    return first + std::popcount(mask & (bit - 1));
+}
+
 static Block start(Machine& m) {
-    unsigned lo = 0, hi = count;
-    while (lo != hi) {
-        const auto mid = lo + (hi - lo) / 2;
-        if (base + site(mid).offset < m.pc) lo = mid + 1;
-        else hi = mid;
-    }
-    if (lo == count) return nullptr;
-    const auto row = site(lo);
+    const auto offset = m.pc - base;
+    const auto chunk = rank(pages, offset >> 12, offset >> 6);
+    const auto pos = rank(chunks, chunk, offset);
+    if (pos >= count) return nullptr;
+    const auto row = site(pos);
     if (base + row.offset != m.pc || !m.enter(m.pc, row.bytes, 1)) return nullptr;
-    return steps[row.body](m, lo);
+    return steps[row.body](m, pos);
 }
 }} // namespace continuations
 
