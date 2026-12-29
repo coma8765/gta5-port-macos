@@ -15,6 +15,10 @@ struct Case {
 };
 constexpr Case cases[]{
     {"native",{0x90,0xcc}},                    // NOP, no checked bridge
+    {"unpack",{0xc5,0xf0,0x14,0xc2,0xcc}},   // VUNPCKLPS XMM0,XMM1,XMM2
+    {"splat",{0xc4,0xe2,0x7d,0x58,0xc2,0xcc}}, // VPBROADCASTD YMM0,XMM2
+    {"perm",{0xc4,0xe3,0x79,4,0xc2,0,0xcc}}, // VPERMILPS XMM0,XMM2,0
+    {"aligned",{0xc5,0xfc,0x28,0x47,16,0xcc}}, // Misaligned VMOVAPS YMM0,[RDI+16]
     {"mov",   {0xc7,0xc0,0x34,0x12,0,0,0xcc}}, // MOV EAX,imm32
     {"test",  {0xf7,0xc0,0x65,0x43,0,0,0xcc}}, // TEST EAX,imm32
     {"byte",  {0x80,0xc0,1,0xcc}},             // ADD AL,1
@@ -34,7 +38,12 @@ int main(int argc, char** argv) try {
     // Incomplete fetches must not guess operand widths or addressing.
     constexpr uint8_t truncated[]{0xc7,0xc0,1};
     constexpr uint8_t short_vex[]{0xc5,0xf2,0x58};
-    if (cold::classify(truncated).bits || cold::classify(short_vex).bits) return 1;
+    constexpr uint8_t no_imm[]{0xc4,0xe3,0x79,4,0xc2};
+    constexpr uint8_t unknown_map[]{0xc4,0xe4,0x79,4,0xc2};
+    constexpr uint8_t shift[]{0xc4,0xe2,0xf9,0xf7,0x44,0x07,4};
+    if (cold::classify(truncated).bits || cold::classify(short_vex).bits ||
+        cold::classify(no_imm).bits || cold::classify(unknown_map).family!="vex_unknown" ||
+        cold::classify(shift)!=cold::Form{"shlx",64,"sib"}) return 1;
     ps5::runtime::ColdReport observer;
     auto cpu=fexcore();
     if (!arm_native_active(*cpu)) return 77;
@@ -55,7 +64,7 @@ int main(int argc, char** argv) try {
         while (n--) {
             cpu->reset_thread(id,regs);
             auto e=cpu->run(id,32,std::chrono::steady_clock::time_point::max());
-            if (name=="memory" ? e.reason!=Reason::fault || e.state.rip!=code
+            if (name=="memory" || name=="aligned" ? e.reason!=Reason::fault || e.state.rip!=code
                               : e.reason!=Reason::service)
                 throw std::runtime_error("unexpected fixture exit");
         }

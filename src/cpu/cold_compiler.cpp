@@ -977,7 +977,16 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         if ((b->edge==Edge::indirect || b->edge==Edge::call_reg) &&
             (bank.gpr[b->target]>=limit || !bank.gpr[b->target]))
             return checked(CheckedProfile::target);
+        const auto& m=b->operand;
+        const bool data_operand=m.length && (!b->vector || b->vector.memory);
+        const auto addr=data_operand ? m.address(bank.gpr,pc) : 0;
         if (b->vector) {
+            // The checked path reports the alignment fault before any
+            // page probe. No lazy source import is needed for a fault.
+            if (data_operand && !m.unaligned && (addr & (m.width-1))) {
+                ++s.denied;
+                return checked(CheckedProfile::alignment);
+            }
             if (!bank.lo || !bank.hi) return checked(CheckedProfile::vector);
             if (vectors) {
                 vectors->request = b->vector.reads & ~(vectors->live | bank.dirty);
@@ -993,9 +1002,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
         uint64_t compare_input;
-        const auto& m=b->operand;
-        if (m.length && (!b->vector || b->vector.memory)) {
-            const auto addr=m.address(bank.gpr,pc);
+        if (data_operand) {
             if (m.lea) operand=addr;
             else {
                 auto* p = access.resolve(addr, m.width, m.store);

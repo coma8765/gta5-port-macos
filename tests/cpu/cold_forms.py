@@ -41,6 +41,10 @@ def run(name, *, timed=True, trace=True):
 if __name__ == '__main__':
     run('native')
     for name, expected in {
+        'unpack': ('vunpcklps', 128, 'reg', 'semantics'),
+        'splat': ('vpbroadcastd', 256, 'reg', 'semantics'),
+        'perm': ('vpermilps', 128, 'reg', 'semantics'),
+        'aligned': ('vmovaps_load', 256, 'base', 'alignment'),
         'mov': ('mov_imm', 32, 'reg', 'semantics'),
         'test': ('test_imm', 32, 'reg', 'semantics'),
         'byte': ('add_imm', 8, 'reg', 'semantics'),

@@ -1044,6 +1044,13 @@ if(PS5_FEXCORE)
                 add_test(NAME cpu.cold_movsxd COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/cpu/cold_movsxd.py" "$<TARGET_FILE:cold_movsxd_test>")
                 set_tests_properties(cpu.cold_movsxd PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                add_executable(cold_aligned_test tests/cpu/cold_aligned.cpp)
+                target_include_directories(cold_aligned_test PRIVATE src)
+                target_link_libraries(cold_aligned_test PRIVATE ps5_cpu)
+                ps5_sign_cpu(cold_aligned_test)
+                add_test(NAME cpu.cold_aligned COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_aligned.py" "$<TARGET_FILE:cold_aligned_test>")
+                set_tests_properties(cpu.cold_aligned PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
                 add_executable(cold_forms_test tests/cpu/cold_forms.cpp)
                 target_include_directories(cold_forms_test PRIVATE src "${PROJECT_SOURCE_DIR}")
                 target_link_libraries(cold_forms_test PRIVATE ps5_cpu)
