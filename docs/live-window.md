@@ -47,6 +47,37 @@ queue or occlusion can skip a preview while guest execution continues. There
 are no frame files or per-frame child processes on the normal path. Indexed
 shader packs load and validate on demand unless the index is prepared.
 
+## Automatic picker
+
+The macOS picker and `ps5_live --window "$IMAGE" --auto` use the same
+shader configuration. The signed static worker inherits it too. By default
+the renderer reads `optimized/index.json` beside the build directory.
+To translate missing variants, start the picker with an absolute path
+to a **trusted local exporter**. Its scripts run with your permissions.
+Never point this setting at a selected package or game directory.
+
+```sh
+PS5_WINDOW_SHADER_EXPORTER="$EXPORTER" \
+  build-live-window/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui
+```
+
+The exporter needs its handoff scripts, reference capture, first-draw
+compiler, stage translator, SPIR-V tools and Metal tools. Set
+`METAL_BIN_DIR` to an absolute directory containing `metal`, `metallib`,
+`metal-nm` and `air-validate` to use an external Metal toolchain.
+The bundled lookup prefers `current/bin` and falls back to `32023/bin`.
+If the exporter is absent or incomplete, Automatic keeps the prepared
+library path. A missing translation then stops the run with
+`realtime_shader_compiler_unavailable`. Explicit shader arguments,
+headless sessions and checkpoint loads keep their existing behavior.
+
+On the first automatic draw a configured window uses a private
+`.shader-requests.*` directory under the build. The shared
+`.window-shader-store` references verified exports in those directories.
+Keep them together for reuse across launches. They can contain private
+captures. To clear the cache, close the workers and remove the store and
+its request directories together.
+
 ## Optimized FEX window
 
 Use a fresh FEX prefix for this revision. The first command fetches the

@@ -10,6 +10,11 @@ endif()
 
 if(APPLE AND BUILD_TESTING)
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
+
+    add_executable(window_shader_config_test tests/live/window_shader_config.cpp)
+    target_include_directories(window_shader_config_test PRIVATE experiments/live)
+    add_test(NAME live.window.shader_config COMMAND window_shader_config_test)
+
     add_library(live_indexed_compiler STATIC experiments/live/scoped_indexed_compiler.cpp)
     target_link_libraries(live_indexed_compiler PUBLIC ps5_gpu)
     add_executable(indexed_compiler_test tests/live/indexed_compiler.cpp)

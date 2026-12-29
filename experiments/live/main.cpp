@@ -4,6 +4,7 @@
 #include "live.hpp"
 #include "window.hpp"
 #include "window_audio.hpp"
+#include "window_shader_config.hpp"
 #include "ps5/cpu.hpp"
 #include "scoped_live.hpp"
 #include "gpu_launch.hpp"
@@ -519,6 +520,11 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 profile::RealtimeOptions shaders;
                 shaders.shader_library = options.shader_library ? std::filesystem::path(options.shader_library)
                     : std::filesystem::path(LIVE_BUILD).parent_path() / "optimized";
+                shaders.shader_exporter = profile::automatic_window_exporter(
+                    automatic, window != nullptr, options.enabled(), options.shader_library != nullptr,
+                    std::getenv("PS5_WINDOW_SHADER_EXPORTER"), std::getenv("METAL_BIN_DIR"));
+                if (!shaders.shader_exporter.empty())
+                    shaders.shader_store = std::filesystem::path(LIVE_BUILD) / ".window-shader-store";
                 if (options.shader_requests) shaders.shader_requests = options.shader_requests;
                 if (options.shader_exporter) shaders.shader_exporter = options.shader_exporter;
                 if (options.shader_store) shaders.shader_store = options.shader_store;

@@ -14,6 +14,7 @@
 #include "menu_trace.hpp"
 #include "window_export.hpp"
 #include "window_checkpoint.hpp"
+#include "window_shader_config.hpp"
 #include "window_shader_store.hpp"
 #include "shader_projection.hpp"
 #include "shader_queue.hpp"
@@ -558,14 +559,29 @@ struct RunTiming {
 // Instantiate only when the queue actually submits automatic draws.
 // Session retirement stays with the paused owner, including rendering waits.
 SessionRender session_renderer(RealtimeOptions options) {
-    return [options = std::move(options), renderer = std::shared_ptr<Renderer>{}]
+    struct Session {
+        std::filesystem::path automatic_requests;
+        std::optional<Renderer> renderer;
+        ~Session() {
+            renderer.reset();
+            // The store refers to exported packs in place. Only remove an
+            // empty directory we created, e.g. after a session of cache hits.
+            if (!automatic_requests.empty()) ::rmdir(automatic_requests.c_str());
+        }
+    };
+    return [options = std::move(options), session = std::shared_ptr<Session>{}]
            (const RealtimeSubmission& input, const cpu::Engine& engine) mutable {
         const std::stop_token stop;
-        if (!renderer) {
+        if (!session) {
+            auto next = std::make_shared<Session>();
             if (!options.shader_requests.empty()) gpu::create_shader_requests(options.shader_requests);
-            renderer = std::make_shared<Renderer>(options, options.shader_requests, nullptr,
-                                                  gpu::ColorWritePolicy::guest, false);
+            else if (!options.shader_exporter.empty())
+                next->automatic_requests = create_window_shader_requests(LIVE_BUILD);
+            const auto& requests = next->automatic_requests.empty() ? options.shader_requests : next->automatic_requests;
+            next->renderer.emplace(options, requests, nullptr, gpu::ColorWritePolicy::guest, false);
+            session = std::move(next);
         }
+        auto& renderer = session->renderer;
         if (options.prepare_shaders) renderer->prepare(input, stop);
         auto completed = renderer->render(input, stop);
         validate_session_completion(input, completed, engine);
