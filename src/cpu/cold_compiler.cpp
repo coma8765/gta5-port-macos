@@ -61,6 +61,7 @@ struct Block {
     bool backedge{}, empty_branch{};
     uint8_t sampled{};
     Shape shape{};
+    bool reused{};
     Tier tier{};
     unsigned taken{};
     // Direct edges retain a record per successor, including a checked
@@ -1073,6 +1074,9 @@ struct Compiler::Impl {
     static constexpr size_t capacity=16u<<20, max_entries=131072;
     uint8_t* slab{};
     size_t used{};
+    Limits limits{max_entries,capacity};
+    enum class Pressure { none, index, slab } pressure{};
+    uint64_t cache_generation{};
     arm_native::WindowCache windows;
     AccessStats access;
     std::unique_ptr<CheckedProfile> profile=trace_enabled()?std::make_unique<CheckedProfile>():nullptr;
@@ -1094,7 +1098,7 @@ struct Compiler::Impl {
     struct Hint { uint32_t size; uint64_t generation; };
     std::unordered_map<uint64_t,Hint> hints;
     uint64_t probes{}, entries{}, charges{}, misses{}, compiled{}, bytes{}, setup_ns{},
-             compile_ns{}, publish_ns{}, unsupported{}, denied{}, invalidations{}, full{};
+             compile_ns{}, publish_ns{}, unsupported{}, denied{}, invalidations{};
     std::unique_ptr<GrantTrace> grants;
 
     explicit Impl(bool enable, bool promote) : linking(enable), optimize(enable && promote) {
@@ -1150,7 +1154,7 @@ struct Compiler::Impl {
         b.taken+=std::min<uint64_t>(threshold,taken);
         if (b.taken<threshold) return;
         const auto begin=now();
-        Job job{pc,epoch,0,static_cast<unsigned>(b.end-pc)};
+        Job job{pc,cache_generation,0,static_cast<unsigned>(b.end-pc)};
         Fetch fetch;
         for (unsigned offset=0;offset<job.length;) {
             auto s=fetch.at(mem,pc+offset);
@@ -1160,7 +1164,7 @@ struct Compiler::Impl {
             offset+=n;
         }
         if (!optimizer) {
-            try { optimizer.emplace(epoch); }
+            try { optimizer.emplace(cache_generation); }
             catch (const std::system_error&) { optimize=false; ++hot.declined; return; }
         }
         job.submitted=now();
@@ -1183,7 +1187,7 @@ struct Compiler::Impl {
             hot.queue_ns+=out.queue_ns;
             hot.cpu_ns+=out.cpu_ns;
             auto it=index.find(job.pc);
-            if (epoch!=job.generation || epoch!=mem.text_epoch() || it==index.end() ||
+            if (cache_generation!=job.generation || epoch!=mem.text_epoch() || it==index.end() ||
                 it->second.generation!=epoch || it->second.tier!=Tier::queued ||
                 it->second.end-job.pc!=job.length) {
                 ++hot.stale;
@@ -1191,7 +1195,7 @@ struct Compiler::Impl {
             }
             auto& b=it->second;
             const size_t size=out.used*sizeof(uint32_t);
-            if (!size || size>capacity-used || promoted_bytes+size>256*1024) {
+            if (!size || size>limits.bytes-used || promoted_bytes+size>256*1024) {
                 b.tier=Tier::declined;
                 ++hot.declined;
                 return;
@@ -1211,19 +1215,58 @@ struct Compiler::Impl {
         });
     }
 
+    // The owner has returned from both the generated leaf and resolve().
+    // Workers hold copied bytes only. A slab rollover also fences pending
+    // products, even when the guest text epoch has not changed.
+    void reset_slab(FexMemory& mem) {
+        if (rebuilds) rebuilds->invalidate(mem.trace_mutations());
+        else if (trace_enabled()) rebuilds=std::make_unique<NativeRebuilds>(mem.trace_mutations());
+        used=promoted_bytes=0;
+        ++cache_generation;
+        if (optimizer) optimizer->generation.store(cache_generation,std::memory_order_release);
+        pressure=Pressure::none;
+    }
+
+    void reclaim_index() {
+        // All older epochs were pruned before declaring pressure. Keep
+        // queued jobs (at most eight) and give reused leaves a second
+        // chance. Reserve a batch of slots even if every leaf was hot.
+        size_t keep=limits.entries*3/4;
+        for (auto& [key,b] : index) {
+            if (b.tier==Tier::queued) continue;
+            if (b.entry && b.reused && keep) --keep;
+            else b.generation=0;
+            b.reused=false;
+        }
+        // Sever both direct and polymorphic links before erasing any
+        // destination. Retained entries still point into the same slab.
+        for (auto& [key,b] : index)
+            for (auto& link : b.links)
+                if (link.block && !link.block->generation) link={};
+        std::erase_if(index,[](const auto& p){return !p.second.generation;});
+        pressure=Pressure::none;
+    }
+
     Block* get(FexMemory& mem, uint64_t pc, bool single=false) {
         const auto key=pc | (uint64_t(single)<<63);
         const auto lookup=trace_now();
         const auto it=index.find(key);
         const bool prior=it!=index.end();
-        if (prior && it->second.generation==epoch) return &it->second;
+        if (prior && it->second.generation==epoch) {
+            it->second.reused=true;
+            return &it->second;
+        }
         const bool rebuilding=prior && it->second.entry;
-        if (!prior && index.size()>=max_entries) {
+        if (!prior && index.size()>=limits.entries) {
             if (prune) {
                 std::erase_if(index,[&](const auto& p){return p.second.generation!=epoch;});
                 prune=false;
             }
-            if (index.size()>=max_entries) { ++full; return nullptr; }
+            if (index.size()>=limits.entries) {
+                ++links.index_full;
+                pressure=Pressure::index;
+                return nullptr;
+            }
         }
         const auto start=now();
         trace_interval("lookup",lookup,start);
@@ -1248,9 +1291,10 @@ struct Compiler::Impl {
             }
             return &b;
         }
-        if (size>capacity-used) {
+        if (size>limits.bytes-used) {
             b={};
-            ++full;
+            ++links.slab_full;
+            pressure=Pressure::slab;
             trace_miss(pc,"capacity",generated-start);
             return nullptr;
         }
@@ -1288,6 +1332,7 @@ struct Compiler::Impl {
         if (dynamic) {
             for (const auto& target : from->links) {
                 if (target.pc==pc && target.block && target.block->generation==epoch) {
+                    target.block->reused=true;
                     ++links.indirect_hits;
                     return target.block;
                 }
@@ -1295,8 +1340,10 @@ struct Compiler::Impl {
             ++links.indirect_misses;
         } else {
             if (link.pc==pc && link.block && link.block->generation==epoch) {
-                if (link.block->entry) ++links.direct_hits;
-                else if (link.block->edge==Edge::service) ++links.direct_service_hits;
+                if (link.block->entry) {
+                    link.block->reused=true;
+                    ++links.direct_hits;
+                } else if (link.block->edge==Edge::service) ++links.direct_service_hits;
                 else ++links.direct_negative_hits;
                 return link.block;
             }
@@ -1316,6 +1363,9 @@ struct Compiler::Impl {
 };
 
 Compiler::Compiler(bool linking, bool optimize) : impl(std::make_unique<Impl>(linking,optimize)) {}
+Compiler::Compiler(Limits limits) : Compiler(true,false) {
+    impl->limits={std::min(limits.entries,Impl::max_entries),std::min(limits.bytes,Impl::capacity)};
+}
 Compiler::~Compiler() = default;
 bool Compiler::active() const { return impl->slab; }
 const CheckedProfile* Compiler::checked_profile() const { return impl->profile.get(); }
@@ -1370,18 +1420,21 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     // memory grant survives this call outside the epoch-keyed index.
     if (s.epoch!=mem.text_epoch()) {
         trace_boundary(false);
-        if (s.rebuilds) s.rebuilds->invalidate(mem.trace_mutations());
-        else if (trace_enabled()) s.rebuilds=std::make_unique<NativeRebuilds>(mem.trace_mutations());
         if (s.epoch) ++s.invalidations;
         // Lazily reset stale nodes before their next use. Reusing an
         // existing key counts a recompilation rather than a new block.
         s.prune=true;
-        s.used=0;
         s.epoch=mem.text_epoch();
-        s.promoted_bytes=0;
-        if (s.optimizer) s.optimizer->generation.store(s.epoch,std::memory_order_release);
+        s.reset_slab(mem);
     }
-    if (s.optimizer && !std::atomic_ref(cancel).load(std::memory_order_relaxed)) s.install(mem);
+    if (!std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
+        if (s.pressure==Impl::Pressure::index) s.reclaim_index();
+        if (s.pressure==Impl::Pressure::slab) {
+            s.index.clear();
+            s.reset_slab(mem);
+        }
+        if (s.optimizer) s.install(mem);
+    }
     Block* previous=nullptr;
     const bool diagnose=trace_enabled();
     auto* grants=diagnose?s.grants.get():nullptr;
@@ -1423,7 +1476,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         if (!b || !b->entry) {
             auto* code=mem.text(pc);
             if (!code || *code==0xcc) break;
-            ++s.unsupported;
+            if (b) ++s.unsupported;
             return checked(b?CheckedProfile::semantics:CheckedProfile::capacity);
         }
         if ((b->edge==Edge::indirect || b->edge==Edge::call_reg) &&
@@ -1637,9 +1690,11 @@ void Compiler::report(uint64_t sequence) const {
 #endif
     std::fprintf(stderr,"ARM_COLD frame=%llu probes=%llu entries=%llu charges=%llu misses=%llu "
                  "compiled=%llu bytes=%llu setup_ns=%llu compile_ns=%llu publish_ns=%llu "
-                 "checked=%llu unsupported=%llu memory=%llu invalidations=%llu full=%llu\n",
+                 "checked=%llu unsupported=%llu memory=%llu invalidations=%llu full=%llu "
+                 "index_full=%llu slab_full=%llu\n",
                  sequence,s.probes,s.entries,s.charges,s.misses,s.compiled,s.bytes,s.setup_ns,
-                 s.compile_ns,s.publish_ns,s.links.checked,s.unsupported,s.denied,s.invalidations,s.full);
+                 s.compile_ns,s.publish_ns,s.links.checked,s.unsupported,s.denied,s.invalidations,
+                 s.links.index_full+s.links.slab_full,s.links.index_full,s.links.slab_full);
     const auto& l=s.links;
     if (trace_enabled()) s.admission.report(sequence);
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "

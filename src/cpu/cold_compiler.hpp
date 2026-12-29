@@ -20,7 +20,7 @@ struct Links {
              indirect_hits{}, indirect_misses{}, recompiled{}, checked{}, direct_negative_hits{}, direct_service_hits{},
              branch_elided{}, cmp_jcc{}, load_tails{}, tail_instructions{}, load_jcc{}, load_jmp{},
              vector_plans{}, vector_planned{}, vector_runs{}, vector_instructions{},
-             vector_splits{}, vector_lazy{}, vector_cuts{};
+             vector_splits{}, vector_lazy{}, vector_cuts{}, index_full{}, slab_full{};
 };
 struct Promotions {
     uint64_t hinted{}, queued{}, coalesced{}, deferred{}, stale{}, declined{}, published{}, invocations{},
@@ -33,6 +33,9 @@ class Compiler {
     std::unique_ptr<Impl> impl;
     bool started{};
 public:
+    // Generated pressure tests can shrink either budget independently.
+    struct Limits { size_t entries, bytes; };
+    explicit Compiler(Limits limits);
     // Only differential fixtures disable links or promotion.
     explicit Compiler(bool linking = true, bool optimize = true);
     ~Compiler();

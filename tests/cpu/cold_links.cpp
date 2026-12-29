@@ -49,6 +49,98 @@ struct Fixture {
     }
 };
 
+void saturation() {
+    Fixture f(0);
+    // A chain of short JMPs. Stop by budget so no sentinel consumes a slot.
+    for (unsigned i=0;i<64;i+=2) {
+        f.text[i]=0xeb;
+        f.text[i+1]=0;
+    }
+    uint64_t regs[16]{};
+    uint8_t cancel{};
+    auto run=[&](cold::Compiler& c, unsigned start, unsigned count, unsigned retired) {
+        arm_native::Bank bank{regs,nullptr,nullptr,code+2*start,count,0,2,0,false};
+        check(c.run(f.memory,bank,0,0,cancel)==(retired<count),"wrong pressure handoff");
+        check(bank.pc==code+2*(start+retired) && bank.left==count-retired,"pressure changed bank");
+    };
+    cold::Compiler c(cold::Compiler::Limits{4,4096});
+    check(c.active(),"no JIT backing");
+    run(c,0,2,2);
+    run(c,0,5,4); // Both hot nodes survive, including the link from 0 to 1.
+    const auto& row=c.links();
+    check(row.index_full==1 && !row.slab_full,"index pressure misclassified");
+    const auto hits=row.direct_hits, misses=row.direct_misses;
+    run(c,4,1,1);
+    run(c,0,3,3);
+    check(row.direct_hits==hits+1 && row.direct_misses==misses+1,
+          "lost hot link or followed evicted destination");
+    run(c,3,1,0);
+    f.text[7]=2;
+    f.memory.bump_text_epoch();
+    arm_native::Bank bank{regs,nullptr,nullptr,code+6,1,0,2,0,false};
+    check(!c.run(f.memory,bank,0,0,cancel) && bank.pc==code+10 && !bank.left,
+          "stale retry after text change");
+
+    cold::Compiler small(cold::Compiler::Limits{32,64});
+    bank.pc=code+12;
+    bank.left=20;
+    check(small.run(f.memory,bank,0,0,cancel) && bank.left && bank.left<20 &&
+          small.links().slab_full==1 && !small.links().index_full,"missing slab handoff");
+    const auto retry=bank.pc;
+    bank.left=1;
+    cancel=1;
+    check(!small.run(f.memory,bank,0,0,cancel) && bank.pc==retry && bank.left==1,
+          "cancelled recovery ran guest code");
+    cancel=0;
+    check(!small.run(f.memory,bank,0,0,cancel) && bank.pc==retry+2 && !bank.left,
+          "slab did not recover");
+    run(small,6,2,2);
+
+    // Reuse the indirect source, then evict both one-shot destinations.
+    f.text[0]=0xff;
+    f.text[1]=0xe2; // JMP RDX
+    f.memory.bump_text_epoch();
+    cold::Compiler indirect(cold::Compiler::Limits{4,4096});
+    auto jump=[&](unsigned n) {
+        regs[2]=code+2*n;
+        arm_native::Bank b{regs,nullptr,nullptr,code,2,0,2,0,false};
+        check(!indirect.run(f.memory,b,0,0,cancel) && !b.left && b.pc==regs[2]+2,
+              "stale indirect target");
+    };
+    jump(6);
+    jump(7);
+    run(indirect,8,2,1);
+    jump(6);
+    jump(6);
+    check(indirect.links().indirect_misses==3 && indirect.links().indirect_hits==1,
+          "polymorphic link survived destination eviction");
+
+    // One retained branch with links to both a checked and a service
+    // boundary. Neither destination owns an executable entry.
+    constexpr uint8_t body[]{0x83,0xf9,0,0x74,1,0x9f,0xcc};
+    std::memcpy(f.text,body,sizeof(body));
+    f.memory.bump_text_epoch();
+    cold::Compiler fixed(cold::Compiler::Limits{4,4096});
+    auto boundary=[&](unsigned n) {
+        regs[1]=n;
+        arm_native::Bank b{regs,nullptr,nullptr,code,4,0,2,0,false};
+        check(fixed.run(f.memory,b,0,0,cancel)==bool(n) && b.pc==code+(n?5:6) && b.left==2,
+              "reclaimed boundary changed handoff");
+    };
+    boundary(0);
+    boundary(1);
+    // The jump from slot 8 to 9 misses before the full index rejects slot 9.
+    run(fixed,8,2,1);
+    check(fixed.links().direct_misses==3 && fixed.links().index_full==1,
+          "missing direct miss at index saturation");
+    boundary(0);
+    boundary(1);
+    boundary(0);
+    boundary(1);
+    check(fixed.links().direct_misses==5 && fixed.links().direct_negative_hits==1 &&
+          fixed.links().direct_service_hits==1,"stale or misclassified boundary link");
+}
+
 using Samples=std::array<uint64_t,31>;
 void report(const char* name, bool linked, Samples samples) {
     std::sort(samples.begin(),samples.end());
@@ -362,6 +454,7 @@ int main(int argc,char** argv) try {
         return 0;
     }
     const bool bench=argc==2 && std::string_view(argv[1])=="--benchmark";
+    saturation();
     for (unsigned sites : {0,1,2,32}) branches(sites,bench);
     handoff(bench);
     stack_guards();
