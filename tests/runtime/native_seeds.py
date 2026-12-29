@@ -68,12 +68,43 @@ def indexed_elf():
     return image
 
 
+def preceding_elf(**metadata):
+    # Two FDEs before the header, unrelated bytes after its counted index.
+    image = bytearray(seed_elf(**metadata))
+    va = DATA + 4096
+    struct.pack_into("<H", image, 56, 5)
+    for i, (kind, off, size) in enumerate(((1, 0, 113), (0x6474e550, 68, 45)), 3):
+        struct.pack_into("<IIQQQQQQ", image, 64 + i*56, kind, 4, len(image) + off,
+                         va + off, 0, size, size, 1)
+    image.extend(struct.pack("<II", 20, 0) + bytes.fromhex("01 7a 52 00 01 78 10 01 1b") + bytes(7))
+    image.extend(struct.pack("<IIiII", 16, 28, RX + 8 - (va + 32), 6, 0))
+    image.extend(struct.pack("<IIiII", 16, 48, RX + 16 - (va + 52), 3, 0) + bytes(4))
+    image.extend(struct.pack("<IiIiiii", 0x3b031b01, -72, 2, RX + 8 - (va + 68), -44,
+                             RX + 16 - (va + 68), -24))
+    return image + b"X" * 17
+
+
+def limit_elf(count, base):
+    # A duplicate initializer pushes provenance rows one past the real limit.
+    image = bytearray(seed_elf())
+    size = 256 + 24 * count
+    struct.pack_into("<QQ", image, 64 + 56 + 32, size, size + 8 * count)
+    struct.pack_into("<QQ", image, 64 + 112 + 32, 80, 80)
+    struct.pack_into("<8Q", image, 768, 12, base, 7, DATA + 256, 8, 24 * count, 9, 24)
+    for i in range(count):
+        image.extend(struct.pack("<QQQ", DATA + size + 8*i, 8, base + i))
+    struct.pack_into("<Q", image, 24, base + 1)
+    struct.pack_into("<5Q", image, 64 + 8, len(image), base, 0, count + 1, count + 1)
+    image.extend(b"\xcc" * (count + 1))
+    return image
+
+
 def check(tool, root):
     (root / "sce_sys").mkdir()
     (root / "sce_sys/param.json").write_text("{}")
     rx, metadata = root / "rx", root / "metadata"
 
-    def extract(image, error=None):
+    def extract(image, error=None, *, raw=False):
         (root / "eboot.bin").write_bytes(image)
         proc = subprocess.run([tool, root, rx, "--seeds", metadata], capture_output=True, text=True)
         if error:
@@ -81,6 +112,11 @@ def check(tool, root):
             return
         assert not proc.returncode, proc.stderr
         assert not metadata.stat().st_mode & 0o077
+        if raw:
+            data = metadata.read_bytes()
+            rx.unlink()
+            metadata.unlink()
+            return data
         seeds, report = read_seeds(metadata)
         base, entry = map(int, proc.stdout.split())
         rows = discover(rx.read_bytes(), base, entry, seeds=seeds)
@@ -132,6 +168,32 @@ def check(tool, root):
         broken = indexed_elf()
         struct.pack_into("<I", broken, 1024 + offset, value)
         assert not extract(broken)[0], offset
+    trailing = indexed_elf()
+    struct.pack_into("<QQ", trailing, 64 + 4*56 + 32, 68, 68)
+    assert extract(trailing)[0] == [(8, "unwind")]
+    seeds, report, rows = extract(preceding_elf(relocations=records[:2]))
+    assert seeds == [(8, "relative"), (8, "unwind"), (16, "unwind")]
+    assert report["starts"] == 2 and rows[8] == ("relative", "unwind") and 16 in rows
+    # Header at 68. Reject underflow, overlap, wrong counts, unordered PCs,
+    # duplicate/interior FDE pointers and late mismatches without partial output.
+    for offset, value in [(72, -73), (72, -4), (76, 0), (76, 1), (76, 3), (76, 500001),
+                          (88, RX + 8 - (DATA + 4096 + 68)), (92, -44), (92, -23),
+                          (44, 24), (48, 47), (52, 0), (56, 4), (60, 1)]:
+        broken = preceding_elf()
+        struct.pack_into("<i", broken, 1024 + offset, value)
+        seeds, report, _ = extract(broken)
+        assert not seeds and report["unwind"] == "unwind-unsupported", offset
+    for field, value in [(64 + 3*56 + 4, 6), (64 + 4*56 + 8, 1025)]:
+        broken = indexed_elf()
+        struct.pack_into("<I", broken, field, value)
+        assert not extract(broken)[0]
+    # Inspect the serialized boundary directly without decoding 500k proposals.
+    boundary = limit_elf(500000, 0x2000000)
+    data = extract(boundary, raw=True)
+    assert data.startswith(b"elf no-unwind-header\n0 init+relative\n1 relative\n")
+    assert data.count(b"\n") == 500001 and data.endswith(b"499999 relative\n")
+    struct.pack_into("<Q", boundary, 776, 0x2000000 + 500000)
+    assert extract(boundary, raw=True) == b"elf no-unwind-header\noverflow\n"
     unwind = bytearray(seed_elf())
     struct.pack_into("<H", unwind, 56, 4)
     struct.pack_into("<I", unwind, 64 + 3*56, 0x6474e550)
