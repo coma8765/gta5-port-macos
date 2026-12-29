@@ -27,6 +27,8 @@ loader the parent directory and check which images it selects.
 - `--all` also inspects unselected `.prx` and `.sprx` files directly in the root,
   `Media/Plugins`, `Media/Modules` and `sce_module`. The additional scan has its
   own aggregate module read budget. Each file retains its own import namespace.
+  The loader plans each `Media/Plugins/*.prx` independently against the startup
+  images. Each trial shares a 64 MiB read limit across its plugin and dependencies.
 - `--trace` includes `--all` and requires a single directory of plain ELF images
   and Python Capstone 5. It scans executable segments for potential direct
   transfers through import slots or PLT stubs and a common x86-64 IL2CPP lookup
@@ -49,6 +51,14 @@ using any additional totals.
 
 - `dependencies.csv` and `providers.csv` summarize selected dependencies.
   A runtime provider can satisfy a dependency without a file on disk.
+- `bundled_providers.csv` records the loader's decision and reason for each
+  evaluated support PRX. The root is `startup` or the plugin path. The importer
+  names the immediate requester, including a transitive dependency. Imports and
+  eager imports count symbol indices in the candidate before deduplication.
+  Declined providers add no bindings to the plan.
+- With `--all`, `plugin_plans.csv` gives each plugin's planning status, blocker
+  count and first blocker. A planned plugin still requires runtime mapping and
+  initialization. Plugin trials leave the startup totals unchanged.
 - `imports.csv` preserves individual slots. `unresolved_imports.csv` groups
   deferred and failed bindings by status, dependency, module, library, NID,
   kind, ABI and versions. A deferred function can still fail if called.

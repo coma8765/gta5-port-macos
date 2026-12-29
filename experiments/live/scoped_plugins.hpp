@@ -12,11 +12,22 @@ namespace ps5::runtime::live_profile {
 // by handle after all of its initializers have returned.
 class ScopedPlugins : private ScopedComparator {
 public:
+    using Targets = std::map<uint64_t, const loader::Binding*>;
+    // Modules in the same transaction can share a service trap, but
+    // live slot checks must use the calling ELF's own import namespace.
+    struct Dispatch {
+        const loader::Plan& plan;
+        size_t index;
+        Targets targets;
+        std::optional<ServiceRegistry> registry;
+        size_t prior_stops{};
+        const loader::Mapping& module() const { return plan.modules[index]; }
+    };
     struct Image {
         loader::Plan plan;
         std::map<std::string, uint64_t, std::less<>> exports;
-        std::map<uint64_t, const loader::Binding*> targets;
-        std::optional<ServiceRegistry> registry;
+        std::map<std::string_view, Dispatch> dispatch;
+        Targets targets;
         std::vector<Constructor> start, stop;
         std::vector<std::pair<uint64_t, uint64_t>> mappings;
         uint32_t references{};
@@ -28,7 +39,7 @@ public:
 
     ScopedPlugins(cpu::Engine&, const content::Tree&, const loader::Plan&, const PreparedStartup&,
                   const services::NativeObjects&, ServiceRegistry&, std::vector<Trap>&);
-    Image* caller(unsigned thread, const cpu::Registers&, uint64_t pc);
+    Dispatch* caller(unsigned thread, const cpu::Registers&, uint64_t pc);
     std::optional<uint32_t> request(std::string_view nid, unsigned thread, const cpu::Registers&,
                                     uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event);
     std::optional<Result> resume(unsigned thread, const cpu::Registers&);
@@ -36,17 +47,15 @@ public:
     bool used() const { return next != 1; }
 
 private:
-    // Guest slots between startup images and worker stacks. Reserve the
-    // final page in each slot for per-image deferred import stops.
-    static constexpr uint64_t first_slot = 1ull << 32, end_slot = 2ull << 32, stride = 64ull << 20;
     struct Frame {
         uint32_t handle;
         unsigned thread;
         uint64_t event, sp, fs, caller, bytes, args, output;
         bool loading;
-        size_t index{};
+        std::span<const Constructor> calls;
         uint64_t compare{}, stub{ScopedPlugins::stub};
         uint32_t status{};
+        bool retain{};
     };
     cpu::Engine& engine;
     const content::Tree& tree;
@@ -60,9 +69,8 @@ private:
     uint32_t next{1};
     std::map<uint64_t, size_t> extra_pages, extra_traps;
 
-    uint64_t slot() const;
-    void map(Image&, std::span<const uint8_t>);
-    void install_traps(Image&, const std::map<uint64_t, const loader::Binding*>&);
+    void map(Image&, const NativeDependencies&);
+    void install_traps(Image&, const Targets&);
     void release(uint32_t handle);
     void launch();
     Result finish();

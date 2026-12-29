@@ -1,6 +1,7 @@
 #include "ps5/loader.hpp"
 #include "../../experiments/live/offline_dependencies.hpp"
 #include "loader/native_imports.hpp"
+#include "loader/initializers.hpp"
 #include "loader/internal.hpp"
 
 #include <algorithm>
@@ -914,6 +915,126 @@ static void check_scoped_native(const fs::path& root) {
     check(build(files, empty).blockers.at(0) == "eboot.bin:missing_dependency:audio.prx");
 }
 
+static void check_bundled(const fs::path& root) {
+    const std::string audio = "sce_module/audio.prx", clock = "sce_module/time.prx";
+    Files graph{{"eboot.bin", load(root / "bundle-main")}, {audio, load(root / "bundle-audio")},
+                {clock, load(root / "bundle-time")}};
+    LinkOptions options;
+    options.scoped_native = true;
+    auto guest = build(graph, options);
+    auto memory = apply_plan(graph, guest);
+    check(guest.modules.size() == 3 && guest.bindings.size() == 3);
+    check(guest.initialization == Names{clock, audio, "eboot.bin"});
+    const auto steps = initializer_plan(guest, 0x810, true);
+    check(steps.size() == 3 && steps[0].index == 2 && steps[1].index == 1 &&
+          steps[0].owner == InitializerOwner::loader && steps[1].owner == InitializerOwner::loader &&
+          steps[2].owner == InitializerOwner::entry);
+    for (const auto& b : guest.bindings) {
+        const auto& provider = guest.modules.at(b.module == audio ? 2 : 1);
+        check(b.provider == provider.name && b.selected && b.selected->source == ProviderSource::guest);
+        check(b.value == provider.callable(b.symbol.substr(0, 11) + "#D#A"));
+        check_word(memory, b.target, b.value);
+    }
+    const auto report = std::ranges::find(guest.bundled, audio, &BundledProvider::path);
+    check(report != guest.bundled.end() && report->selected && report->importer == "eboot.bin" &&
+          report->imports == 1 && report->eager == 1);
+
+    // A required edge must preserve its failing descendant in the diagnostics
+    // without publishing any tentative provider, even if its own exports match.
+    auto rejected_graph = [&](const Files& files, std::string_view reason) {
+        const auto plan = build(files, options);
+        if (!std::ranges::any_of(plan.blockers, [&](const auto& error) {
+            return error.find(reason) != error.npos;
+        })) {
+            for (const auto& error : plan.blockers) std::cerr << error << '\n';
+            throw std::runtime_error("missing bundled blocker " + std::string(reason));
+        }
+        check(plan.modules.size() <= 1 && std::ranges::none_of(plan.bundled, &BundledProvider::selected));
+        for (const auto& b : plan.bindings)
+            check(b.module == "eboot.bin" && (!b.selected || b.selected->source == ProviderSource::runtime));
+    };
+    auto broken = graph;
+    broken.erase(clock);
+    rejected_graph(broken, "time.prx");
+    for (auto [image, reason] : {std::pair{"bundle-time-cycle", "dependency_cycle"},
+                                 {"bundle-time-soname", "identity_mismatch"},
+                                 {"bundle-time-library", "module_mismatch"},
+                                 {"bundle-time-nid", "unresolved_symbol"},
+                                 {"bundle-time-version", "version_mismatch"},
+                                 {"bundle-time-init", "invalid_initializer"},
+                                 {"bundle-time-repeat", "duplicate_initializer"},
+                                 {"bundle-time-excess", "invalid_scoped_tls"},
+                                 {"bundle-time-data", "symbol_kind_mismatch"}}) {
+        broken[clock] = load(root / image);
+        rejected_graph(broken, reason);
+    }
+    broken = graph;
+    broken.at(clock)[8] ^= 1; // ABI version of the transitive provider.
+    rejected_graph(broken, "abi_mismatch");
+    broken = graph;
+    broken[audio] = load(root / "bundle-readonly");
+    rejected_graph(broken, "invalid_relocation_target");
+    broken = graph;
+    broken["Media/Modules/audio.prx"] = graph.at(audio);
+    rejected_graph(broken, "ambiguous_dependency");
+
+    // Exact runtime functions win independently. A remaining function
+    // binds to guest code only after the entire guest subgraph qualifies.
+    options.native_dependencies.push_back({"audio.prx", "audio", "audioLibrary", 0x102, 7, 0x209,
+        NativeStartup::stateless, {{"CurrentTime", SymbolKind::function, 0x71000000}}});
+    const auto partial = build(graph, options);
+    check(partial.blockers.empty() && partial.bindings.size() == 3 && partial.modules.size() == 3);
+    check(partial.bindings[0].provider == audio && partial.bindings[1].provider == "runtime" &&
+          partial.bindings[1].value == 0x71000000 && partial.bindings[2].provider == clock);
+    check(!partial.stateless_dependencies.contains("audio.prx"));
+    auto& exports = options.native_dependencies.front().exports;
+    exports.push_back({"SharedValue", SymbolKind::data, 0x71000010});
+    const auto conflict = build(graph, options);
+    check(!conflict.blockers.empty() && conflict.modules.size() == 1 && conflict.bundled.size() == 1 &&
+          !conflict.bundled.front().selected && conflict.bundled.front().reason == "runtime_object_conflict");
+    exports.back() = {"PrintNumber", SymbolKind::function, 0x71000020};
+    auto covered = build(graph, options);
+    check(covered.blockers.empty() && covered.modules.size() == 1 && covered.bindings.size() == 2);
+    check(covered.bindings[0].value == 0x71000020 && covered.bindings[1].value == 0x71000000);
+    check(covered.bundled.size() == 1 && covered.bundled.front().reason == "runtime_covered" &&
+          !covered.bundled.front().selected);
+    exports.erase(exports.begin());
+    broken = graph;
+    broken.erase(clock);
+    auto lazy = build(broken, options);
+    check(lazy.blockers.empty() && lazy.modules.size() == 1 && lazy.bindings.size() == 2);
+    check(lazy.bindings[0].value == 0x71000020 && lazy.bindings[1].deferred && !lazy.bindings[1].selected);
+    check(std::ranges::any_of(lazy.bundled, [](const auto& item) {
+        return !item.selected && item.reason.find("time.prx") != item.reason.npos;
+    }));
+
+    options.native_dependencies.clear();
+    auto plugin = load(root / "bundle-plugin");
+    auto load_plugin = [&](const Files& files) {
+        return plan_plugin("Media/Plugins/plugin.prx", plugin, 1ull << 32, options, {}, reader(files));
+    };
+    auto overlap = plan_plugin("Media/Plugins/plugin.prx", plugin, guest.modules[1].bias, options, guest.modules);
+    check(!overlap.blockers.empty() && overlap.bindings.empty());
+    auto reuse = plan_plugin("Media/Plugins/plugin.prx", plugin, (1ull << 32) + (64ull << 20),
+                             options, guest.modules);
+    check(reuse.blockers.empty() && reuse.modules.size() == 1 && reuse.bindings.size() == 2 &&
+          reuse.initialization == Names{"Media/Plugins/plugin.prx"});
+    for (size_t i = 0; i < reuse.bindings.size(); ++i)
+        check(reuse.bindings[i].provider == audio && reuse.bindings[i].value == guest.bindings[i].value);
+    // A small template is valid at startup but cannot be appended to a
+    // running thread's established layout. Retry without the dynamic TLS.
+    broken[clock] = load(root / "bundle-time-tls");
+    auto startup = build(broken, options);
+    check(startup.blockers.empty() && startup.modules.size() == 3 && startup.modules[2].module.tls);
+    auto tls = load_plugin(broken);
+    check(!tls.blockers.empty() && tls.modules.size() <= 1 &&
+          std::ranges::none_of(tls.bundled, &BundledProvider::selected));
+    auto retry = load_plugin(graph);
+    check(retry.blockers.empty() && retry.modules.size() == 3 && retry.bindings.size() == 3);
+    check(retry.initialization == Names{clock, audio, "Media/Plugins/plugin.prx"});
+    check(retry.bindings.back().provider == clock);
+}
+
 static void check_scoped_services(const fs::path& root) {
     LinkOptions options;
     options.scoped_native = true;
@@ -1268,6 +1389,7 @@ int main(int argc, char** argv) {
     check_native_profile(extra);
     check_application_library(extra);
     check_scoped_native(extra);
+    check_bundled(extra);
     check_offline(extra);
     check_scoped_services(extra);
     check_console_lazy(extra);

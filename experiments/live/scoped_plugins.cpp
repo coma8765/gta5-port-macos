@@ -4,6 +4,8 @@
 #include "runtime/module_read.hpp"
 #include "services/scoped_system_extra.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <ranges>
 #include <CommonCrypto/CommonDigest.h>
 
@@ -82,101 +84,110 @@ ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const
     allowed.push_back({finished, finished + 1});
 }
 
-uint64_t ScopedPlugins::slot() const {
-    for (uint64_t bias = first_slot; bias < end_slot; bias += stride) {
-        if (std::ranges::any_of(images, [&](const auto& item) { return item.second.module().bias == bias; }))
-            continue;
-        // Include inaccessible reservations and rounded startup pages.
-        if (std::ranges::none_of(base.modules, [&](const auto& image) {
-                return std::ranges::any_of(image.module.segments, [&](const auto& s) {
-                    const auto start = image.bias + s.vaddr;
-                    return s.memsz && start < bias + stride && start + s.memsz > bias;
-                });
-            })) return bias;
-    }
-    return 0;
-}
-
-ScopedPlugins::Image* ScopedPlugins::caller(unsigned thread, const cpu::Registers& r, uint64_t pc) {
+ScopedPlugins::Dispatch* ScopedPlugins::caller(unsigned thread, const cpu::Registers& r, uint64_t pc) {
     // A tail call from the initializer returns to the checked callback stub.
     if (pending(thread) && r.fs == frame->fs && r.rsp == frame->sp - 32 && pc == link(stub))
-        return &images.at(frame->handle);
-    if (pc < first_slot || pc >= end_slot) return nullptr;
-    for (auto& [handle, image] : images)
-        if (ScopedThreadExit::executable(image.module(), pc)) return &image;
+        return &images.at(frame->handle).dispatch.at(frame->calls.front().owner);
+    if (pc < loader::plugin_first || pc >= loader::plugin_end) return nullptr;
+    for (auto& [handle, image] : images) {
+        if (pc < image.module().bias || pc - image.module().bias >= loader::plugin_stride) continue;
+        for (auto& [name, dispatch] : image.dispatch)
+            if (ScopedThreadExit::executable(dispatch.module(), pc)) return &dispatch;
+    }
     return nullptr;
 }
 
-void ScopedPlugins::map(Image& image, std::span<const uint8_t> file) {
+void ScopedPlugins::map(Image& image, const NativeDependencies& files) {
     const auto& plan = image.plan;
-    const auto& module = image.module();
-    const auto& m = module.module;
-    const auto bias = module.bias;
-    const auto lazy = bias + stride - page;
+    const auto bias = image.module().bias;
+    const auto lazy = bias + loader::plugin_stride - page;
     index_functions(image);
     const auto functions = scoped_detail::verified_traps(plan, objects, base.modules);
     std::map<uint64_t, uint64_t> ranges;
-    uint64_t tail{};
-    for (const auto& s : m.segments) {
-        if (!s.memsz) continue;
-        check(s.vaddr < stride - page && s.memsz <= stride - page - s.vaddr &&
-              (!s.flags || (!(s.vaddr % page) &&
-               (s.flags == 1 || s.flags == 4 || s.flags == 5 || s.flags == 6))), "invalid_plugin_segment");
-        auto start = bias + s.vaddr;
-        auto end = scoped_detail::segment_end(module, s, tail);
-        auto it = ranges.lower_bound(start);
-        check((it == ranges.end() || it->first >= end) &&
-              (it == ranges.begin() || std::prev(it)->second <= start), "plugin_mapping_overlap");
-        ranges.emplace_hint(it, start, end);
+    for (size_t i = 0; i < plan.modules.size(); ++i) {
+        const auto& module = plan.modules[i];
+        const auto& file = files.at(module.name);
+        check(module.bias >= bias && module.bias < lazy && !module.module.tls &&
+              image.dispatch.emplace(module.name, Dispatch{plan, i, {}, {}}).second, "invalid_plugin_image");
+        uint64_t tail{};
+        for (const auto& s : module.module.segments) {
+            if (!s.memsz) continue;
+            check(s.vaddr < lazy - module.bias && s.memsz <= lazy - module.bias - s.vaddr &&
+                  (!s.filesz || (s.offset <= file.size() && s.filesz <= file.size() - s.offset)) &&
+                  (!s.flags || (!(s.vaddr % page) &&
+                   (s.flags == 1 || s.flags == 4 || s.flags == 5 || s.flags == 6))), "invalid_plugin_segment");
+            const auto start = module.bias + s.vaddr;
+            const auto end = scoped_detail::segment_end(module, s, tail);
+            auto it = ranges.lower_bound(start);
+            check((it == ranges.end() || it->first >= end) &&
+                  (it == ranges.begin() || std::prev(it)->second <= start), "plugin_mapping_overlap");
+            ranges.emplace_hint(it, start, end);
+        }
+    }
+    // Borrowed startup modules are already initialized and stay resident.
+    // Only the new images appear in the loader's dependency-first order.
+    std::vector<loader::ModuleStartup> steps;
+    size_t stops{};
+    for (const auto& name : plan.initialization) {
+        auto& dispatch = image.dispatch.at(name);
+        steps.push_back({dispatch.index, loader::InitializerOwner::loader});
+        dispatch.prior_stops = stops;
+        const auto& m = dispatch.module().module;
+        stops += m.fini.has_value() + m.fini_array_size / 8;
     }
 
     // Track each successful map separately, including partial writable
     // tails. Every later admission failure releases these in reverse order.
-    image.mappings.reserve(m.segments.size() + 2);
+    image.mappings.reserve(2 * ranges.size() + 1);
     auto allocate = [&](uint64_t start, uint64_t size, unsigned flags) {
         if (size % page) engine.map_tail(start, size);
         else engine.map(start, size, flags);
         image.mappings.emplace_back(start, size);
     };
-    for (const auto& s : m.segments) {
-        if (!s.flags || !s.memsz) continue;
-        const auto start = bias + s.vaddr, extent = ranges.at(start) - start;
-        const auto full = extent & ~(page - 1);
-        if (full) allocate(start, full, s.flags);
-        if (extent > full) allocate(start + full, extent - full, s.flags);
-        if (s.filesz) engine.write(start, file.subspan(s.offset, s.filesz));
+    for (const auto& module : plan.modules) {
+        const auto file = std::span(files.at(module.name));
+        for (const auto& s : module.module.segments) {
+            if (!s.flags || !s.memsz) continue;
+            const auto start = module.bias + s.vaddr, extent = ranges.at(start) - start;
+            const auto full = extent & ~(page - 1);
+            if (full) allocate(start, full, s.flags);
+            if (extent > full) allocate(start + full, extent - full, s.flags);
+            if (s.filesz) engine.write(start, file.subspan(s.offset, s.filesz));
+        }
+        if (module.module.compact_relative)
+            for (const auto& r : module.module.relative)
+                check(put(engine.memory(), module.bias + r.vaddr, r.value(module.bias)), "plugin_relocation_failed");
     }
-    if (m.compact_relative)
-        for (const auto& r : m.relative)
-            check(put(engine.memory(), bias + r.vaddr, r.value(bias)), "plugin_relocation_failed");
     uint64_t deferred = 0;
-    std::map<uint64_t, const loader::Binding*> targets;
+    Targets targets;
     for (const auto& b : plan.bindings) {
         uint64_t value = b.value;
         if (b.deferred) {
             check(deferred < page, "plugin_deferred_limit");
             value = lazy + deferred++;
+        }
+        if (b.deferred || (b.selected && b.selected->source == loader::ProviderSource::runtime &&
+                           b.selected->identity.kind == loader::SymbolKind::function)) {
+            check(b.deferred || functions.contains(value), "invalid_plugin_service");
             targets.emplace(value, &b);
-        } else if (b.selected && b.selected->source == loader::ProviderSource::runtime &&
-                   b.selected->identity.kind == loader::SymbolKind::function) {
-            check(functions.contains(value), "invalid_plugin_service");
-            targets.emplace(value, &b);
+            image.dispatch.at(b.module).targets.emplace(value, &b);
         }
         check(put(engine.memory(), b.target, value), "plugin_relocation_failed");
     }
     services::verify_runtime_objects(engine.memory(), plan);
-    const std::array steps{loader::ModuleStartup{0, loader::InitializerOwner::loader}};
     image.start = startup_constructors(engine, plan, steps);
     image.stop = startup_constructors(engine, plan, steps, true);
+    check(image.stop.size() == stops, "invalid_plugin_finalizers");
     if (deferred) {
         allocate(lazy, page, 5);
         engine.write(lazy, std::vector<uint8_t>(deferred, 0xcc));
     }
     install_traps(image, targets);
-    image.registry.emplace(providers.for_targets(image.targets));
+    for (auto& [name, dispatch] : image.dispatch)
+        dispatch.registry.emplace(providers.for_targets(dispatch.targets));
 }
 
-void ScopedPlugins::install_traps(Image& image, const std::map<uint64_t, const loader::Binding*>& targets) {
+void ScopedPlugins::install_traps(Image& image, const Targets& targets) {
     // Existing services keep their original callback bridges. Only new
     // qualified imports can extend the session's permitted trap set.
     allowed.reserve(allowed.size() + targets.size());
@@ -258,19 +269,46 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
                 ++image.references;
                 return id;
             }
-            const auto bias = slot();
+            const auto bias = loader::plugin_slot(base, [&](uint64_t slot) {
+                return std::ranges::any_of(images, [&](const auto& item) { return item.second.module().bias == slot; });
+            });
             if (!bias || next > INT32_MAX) return exhausted;
             handle = next;
             try {
-                uint64_t remaining = stride;
+                uint64_t remaining = loader::plugin_stride;
                 auto bytes = read_planned_module(tree, text, remaining);
                 if (!bytes) return missing;
-                auto plan = loader::plan_plugin(std::string(text), *bytes, bias,
-                    provider_catalog(session_providers(&objects)), base.modules);
-                if (!plan.blockers.empty() || plan.modules.size() != 1) return invalid_image;
+                // Retain exactly the snapshots used for qualification. All
+                // dependency reads share the root's bounded read budget.
+                NativeDependencies files;
+                const auto& root = files.emplace(text, std::move(*bytes)).first->second;
+                auto read = [&](std::string_view path) -> std::optional<content::Bytes> {
+                    if (auto it = files.find(path); it != files.end()) return it->second;
+                    auto data = read_planned_module(tree, path, remaining);
+                    if (!data) return std::nullopt;
+                    return files.emplace(path, std::move(*data)).first->second;
+                };
+                auto plan = loader::plan_plugin(std::string(text), root, bias,
+                    provider_catalog(session_providers(&objects)), base.modules, read);
+                if (!plan.blockers.empty()) {
+                    const auto* report = std::getenv("PS5_IMPORT_REPORT");
+                    if (report && std::string_view(report) == "providers") {
+                        auto reason = plan.blockers.front().substr(0, 512);
+                        for (auto& c : reason) if (c < 32 || c > 126) c = '?';
+                        std::fprintf(stderr, "PLUGIN_BLOCKER %s\n", reason.c_str());
+                    }
+                    return invalid_image;
+                }
+                if (plan.modules.empty() || plan.initialization.size() != plan.modules.size() ||
+                    plan.initialization.back() != text) return invalid_image;
+                // Dynamic groups own their mappings. Don't start a second
+                // copy or borrow a provider another handle can release.
+                for (const auto& module : std::span(plan.modules).subspan(1))
+                    for (const auto& [id, other] : images)
+                        if (other.dispatch.contains(module.name)) return busy;
                 auto& image = images.try_emplace(handle).first->second;
                 image.plan = std::move(plan);
-                map(image, *bytes);
+                map(image, files);
             } catch (const std::exception&) {
                 if (images.contains(handle)) release(handle);
                 return invalid_image;
@@ -285,13 +323,14 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
                 --image.references;
                 return 0;
             }
-            if (ScopedThreadExit::executable(image.module(), caller)) return busy;
-            if (r.r9 >= image.module().bias && r.r9 - image.module().bias < stride) return fault;
+            if (caller >= image.module().bias && caller - image.module().bias < loader::plugin_stride) return busy;
+            if (r.r9 >= image.module().bias && r.r9 - image.module().bias < loader::plugin_stride) return fault;
             image.references = 0;
         }
         const auto& image = images.at(handle);
-        frame.emplace(Frame{handle, thread, event, r.rsp, r.fs, caller, r.rsi, r.rdx, r.r9, loading});
-        if ((loading ? image.start : image.stop).empty()) return finish().value;
+        frame.emplace(Frame{handle, thread, event, r.rsp, r.fs, caller, r.rsi, r.rdx, r.r9, loading,
+                            loading ? image.start : image.stop});
+        if (frame->calls.empty()) return finish().value;
         check(valid_stack(r.rsp, bottom, top) && read(engine.memory(), r.rsp, "invalid_plugin_stack") == caller,
               "invalid_plugin_stack");
         launch();
@@ -301,9 +340,10 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
 
 void ScopedPlugins::launch() {
     auto& f = *frame;
-    const auto& image = images.at(f.handle);
-    f.compare = (f.loading ? image.start : image.stop).at(f.index).address;
-    invoke(engine, f.thread, f, f.bytes, f.args, "invalid_plugin_stack");
+    const auto& call = f.calls.front();
+    const bool root = call.owner == images.at(f.handle).module().name;
+    f.compare = call.address;
+    invoke(engine, f.thread, f, root ? f.bytes : 0, root ? f.args : 0, "invalid_plugin_stack");
 }
 
 std::optional<ScopedPlugins::Result> ScopedPlugins::resume(unsigned thread, const cpu::Registers& r) {
@@ -312,12 +352,27 @@ std::optional<ScopedPlugins::Result> ScopedPlugins::resume(unsigned thread, cons
           read(engine.memory(), r.rsp - 32, "invalid_plugin_stack") == link(stub), "invalid_plugin_return");
     auto& f = *frame;
     const auto& image = images.at(f.handle);
-    const auto& m = image.module().module;
-    const auto& calls = f.loading ? image.start : image.stop;
-    // Only the direct start/stop entry has a status. Array elements are void.
-    const auto direct = f.loading ? m.init : m.fini;
-    if (direct && f.compare == image.module().bias + *direct) f.status = uint32_t(r.rax);
-    if (++f.index < calls.size() && int32_t(f.status) >= 0) {
+    const auto& owner = image.dispatch.at(f.calls.front().owner);
+    f.calls = f.calls.subspan(1);
+    // Array elements are void. Preserve the first failure while cleaning
+    // up, and never replace a successful root result with a dependency's.
+    const auto& module = owner.module();
+    const auto direct = f.loading ? module.module.init : module.module.fini;
+    if (int32_t(f.status) >= 0 && direct && f.compare == module.bias + *direct) {
+        if (!owner.index || int32_t(r.rax) < 0) f.status = uint32_t(r.rax);
+        if (int32_t(f.status) < 0) {
+            if (f.loading) {
+                // The reverse stop list ends with exactly the dependencies
+                // that had finished starting before this failed DT_INIT.
+                f.calls = std::span(image.stop).last(owner.prior_stops);
+            } else if (!owner.index) {
+                // A refused root stop leaves all of its dependencies live.
+                f.calls = {};
+                f.retain = true;
+            }
+        }
+    }
+    if (!f.calls.empty()) {
         launch();
         return std::nullopt;
     }
@@ -332,7 +387,7 @@ ScopedPlugins::Result ScopedPlugins::finish() {
     frame.reset();
     const bool written = !f.output || put(engine.memory(), f.output, f.status);
     const bool failed = !written || int32_t(f.status) < 0;
-    const bool keep = f.loading ? !failed : failed;
+    const bool keep = f.loading ? !failed : f.retain;
     if (keep) images.at(f.handle).references = 1;
     else release(f.handle);
     return {f.event, !written ? fault : failed ? invalid_image : f.loading ? f.handle : 0u, f.loading};

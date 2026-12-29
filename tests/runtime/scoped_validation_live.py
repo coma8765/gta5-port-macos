@@ -192,6 +192,17 @@ with tempfile.TemporaryDirectory() as tmp:
     (resumed,), (replayed,) = run(linked, "--checkpoint-load", state, validate)
     assert resumed["reason"] == done["reason"] and replayed["current"]["args"] == report["current"]["args"]
 
+    # The same graph under sce_module must reach guest code, including
+    # inner's relocated init array and outer's independent TLS template.
+    support = root / "support"
+    subprocess.run([fixture, support, "1", "dependencies"], check=True)
+    for name in ("outer.prx", "inner.prx"):
+        (support / "Media/Modules" / name).rename(support / "sce_module" / name)
+    (started,), (trace,) = run(support, validate)
+    assert started["executed"] and started["reason"] == done["reason"], started
+    assert trace["current"]["args"][:4] == [12, 77, 19, 0], trace
+    assert trace["history"][0]["service"] == "__tls_get_addr", trace
+
     # A valid dependency graph can still collide with the scoped heap.
     conflict = root / "conflict"
     subprocess.run([fixture, conflict, "1", "dependency-overlap"], check=True)
@@ -241,6 +252,18 @@ with tempfile.TemporaryDirectory() as tmp:
     # reload, and finally the same name with the fresh handle.
     assert results("LwG8g3niqwA") == [absent, 0, absent, 0, 0, absent, absent, 0], report
     assert results("QKd0qM58Qes") == [0, 0, absent, 0, 0], report
+    assert results("BNowx2l588E") == [1596300209] * 4, report
+
+    # The same plugin now calls a bundled PRX during DT_INIT. Its provider
+    # records init=1, export=2, fini=3 on rollback, normal unload and reload.
+    # Neither a malformed root nor a duplicate reference starts it again.
+    bundled = root / "plugin-bundled"
+    subprocess.run([fixture, bundled, "1", "plugin-bundled"], check=True)
+    (done,), (report,) = run(bundled, validate)
+    assert done["reason"] == "unresolved_call" and report["current"]["nid"] == "BBBBBBBBBBB", report
+    assert report["current"]["args"][:4] == [1122233123, 3 * 14 + 24, 0xffffffff, 123123123], report
+    # A transitive export must not become visible on its importer's handle.
+    assert results("LwG8g3niqwA")[2] == absent, report
     assert results("BNowx2l588E") == [1596300209] * 4, report
 
     # A fault between imports must not be attributed to the last provider.

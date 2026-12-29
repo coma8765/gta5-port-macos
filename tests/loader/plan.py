@@ -345,6 +345,83 @@ def make_offline(root, llvm):
         (root / name).write_bytes(variant)
 
 
+def make_bundled(root):
+    """An eager dependency chain, with a second (lazy) root import."""
+    def image(name="", exports=(), dep="", calls=(), revision=7, kind=2, tls=0, init=None):
+        data = bytearray(8192)
+        strings = bytearray(1)
+        tags = [(12, 0x810)]
+
+        def text(value):
+            offset = len(strings)
+            strings.extend(value.encode() + b"\0")
+            return offset
+
+        def tag(key, local_id, version, label):
+            tags.append((key, local_id << 48 | version << 32 | text(label)))
+
+        # The importer's library B, module C refer to library D, module A
+        # in the provider. The direct initializer and exports have RX bytes.
+        data[0x800:0x840] = b"\xc3" * 64
+        if name:
+            tags.append((14, text(name + ".prx")))
+            tag(0x61000043, 0, 0x102, name)
+            tag(0x61000047, 3, revision, name + "Library")
+        for i, nid in enumerate(exports, 1):
+            struct.pack_into("<IBBHQQ", data, 0x500 + 24*i, text(nid + "#D#A"),
+                             0x10 | kind, 0, 1, 0x820 + i, 1)
+        if dep:
+            tags.append((1, text(dep + ".prx")))
+            tag(0x61000045, 2, 0x102, dep)
+            tag(0x61000049, 1, 7, dep + "Library")
+            for i, nid in enumerate(calls):
+                index = len(exports) + i + 1
+                struct.pack_into("<IB", data, 0x500 + 24*index, text(nid + "#B#C"), 0x12)
+                struct.pack_into("<QQq", data, 0x700 + 24*i, 0x1000 + 8*i, index << 32 | (6 + i), 0)
+            tags.extend([(7, 0x700), (8, 24), (9, 24)])
+            if len(calls) == 2:
+                tags.extend([(23, 0x718), (2, 24), (20, 7)])
+        if init is not None:
+            assert not dep
+            tags.extend([(25, 0x1000), (27, 8), (7, 0x700), (8, 24), (9, 24)])
+            struct.pack_into("<QQq", data, 0x700, 0x1000, 8, init)
+        data[0x400:0x400 + len(strings)] = strings
+        struct.pack_into("<II", data, 0x600, 1, 1 + len(exports) + len(calls))
+        tags.extend([(5, 0x400), (10, len(strings)), (6, 0x500), (11, 24), (4, 0x600), (0, 0)])
+        for i, pair in enumerate(tags):
+            struct.pack_into("<QQ", data, 0x200 + 16*i, *pair)
+        headers = [(1, 5, 0, 4096), (1, 6, 4096, 4096), (2, 4, 0x200, 16*len(tags))]
+        if tls:
+            headers.append((7, 4, 0x1100, 8))
+        struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\x02\x01\x01\x09\x02",
+                         0xfe18 if name else 0xfe10, 62, 1, 0x800, 64, 0, 0, 64, 56, len(headers), 0, 0, 0)
+        for i, (typ, flags, at, size) in enumerate(headers):
+            struct.pack_into("<IIQQQQQQ", data, 64 + 56*i, typ, flags, at, at, at, size,
+                             tls if typ == 7 else size, 8)
+        return data
+
+    audio = ("PrintNumber", "CurrentTime")
+    clock = ("ReadCounter",)
+    (root / "bundle-main").write_bytes(image(dep="audio", calls=audio))
+    (root / "bundle-plugin").write_bytes(image("plugin", ("PluginEntry",), "audio", audio))
+    child = image("audio", audio, "time", clock)
+    (root / "bundle-audio").write_bytes(child)
+    struct.pack_into("<Q", child, 0x700, 0x800)  # eager write into text
+    (root / "bundle-readonly").write_bytes(child)
+    leaf = image("time", clock)
+    (root / "bundle-time").write_bytes(leaf)
+    (root / "bundle-time-soname").write_bytes(leaf.replace(b"time.prx", b"tyme.prx"))
+    (root / "bundle-time-library").write_bytes(leaf.replace(b"timeLibrary", b"tymeLibrary"))
+    (root / "bundle-time-nid").write_bytes(leaf.replace(b"ReadCounter", b"AnotherCall"))
+    (root / "bundle-time-version").write_bytes(image("time", clock, revision=8))
+    (root / "bundle-time-data").write_bytes(image("time", clock, kind=1))
+    (root / "bundle-time-init").write_bytes(image("time", clock, init=0x1000))
+    (root / "bundle-time-repeat").write_bytes(image("time", clock, init=0x810))
+    (root / "bundle-time-tls").write_bytes(image("time", clock, tls=16))
+    (root / "bundle-time-excess").write_bytes(image("time", clock, tls=(1 << 20) + 1))
+    (root / "bundle-time-cycle").write_bytes(image("time", clock, "audio", audio[:1]))
+
+
 def make_compact(root, name, count, dependency_tag=0):
     # ET_DYN, RX table storage and a separate writable BSS. Reverse the
     # ordinary records so sorting must keep each signed addend with its slot.
@@ -378,6 +455,7 @@ def make_compact(root, name, count, dependency_tag=0):
 
 def generate(root, llvm):
     make_offline(root, llvm)
+    make_bundled(root)
     make_compact(root, "compact", 65537)
     limit = 1 << 21
     make_compact(root, "compact-main", limit // 2, 1)  # DT_NEEDED

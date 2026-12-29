@@ -320,13 +320,23 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             error = "mixed_native_providers";
         else if (options.scoped_native) {
             std::map<uint64_t, const NativeExport*> addresses;
-            for (const auto& image : plan.modules) {
+            // Check selected support libraries before their importers. An
+            // unrelated root import must not hide a failing transitive edge.
+            const bool ordered = std::ranges::any_of(plan.bundled, &BundledProvider::selected);
+            for (size_t i = 0; i < plan.modules.size(); ++i) {
+                auto it = plan.modules.begin() + i;
+                if (ordered) it = std::ranges::find(plan.modules, plan.initialization.at(i), &Mapping::name);
+                if (it == plan.modules.end()) {
+                    error = "incomplete_initialization";
+                    break;
+                }
+                const auto& image = *it;
                 const auto& tags = &image == &plan.modules.front() ? scoped : image.native_imports;
                 auto& local = qualified[&image];
                 error = qualify_scoped(plan, image, tags, options, local, addresses, resident);
-                if (!error.empty()) break;
-                if (!qualify(imports, local.runtime)) {
-                    error = "invalid_import_metadata";
+                if (error.empty() && !qualify(imports, local.runtime)) error = "invalid_import_metadata";
+                if (!error.empty()) {
+                    if (image.name.starts_with("sce_module/")) error = image.name + ":" + error;
                     break;
                 }
             }
@@ -384,9 +394,12 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
                 b.provider.clear();
                 b.value = 0;
             }
-            if (!b.reason.empty() && !b.deferred)
-                plan.blockers.push_back(image.name + ":" + b.reason + ":" + std::to_string(r.type)
-                                        + ":" + b.symbol);
+            if (!b.reason.empty() && !b.deferred) {
+                auto reason = image.name + ":" + b.reason + ":";
+                if (image.name.starts_with("sce_module/") && b.required.module)
+                    reason += *b.required.module + ":";
+                plan.blockers.push_back(reason + std::to_string(r.type) + ":" + b.symbol);
+            }
             plan.bindings.push_back(std::move(b));
         }
     }

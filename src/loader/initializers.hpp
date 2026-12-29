@@ -14,4 +14,14 @@ struct ModuleStartup {
 std::vector<ModuleStartup> initializer_plan(const Plan&,
                                            std::optional<uint64_t> entry_call = std::nullopt,
                                            bool native_dependencies = false);
+
+struct Constructor {
+    uint64_t address;
+    std::string_view owner;
+};
+
+// Without a reader every array entry must have an exact relocation. With
+// a reader, also compare the final value in the guest mapping to the plan.
+std::vector<Constructor> resolve_initializers(const Plan&, std::span<const ModuleStartup>, bool finalize,
+                                              const std::function<uint64_t(uint64_t)>& read = {});
 }
