@@ -68,7 +68,9 @@ the trusted reference runtime and the Mac's private game and shader library.
 The reference is e5475d8d with an untrained native ARM64 header built from
 the private image. Keep the game in `~/awbench/input.ffpfsc` and its indexed
 shader library in `~/awbench/cpu-game-library-599def1` on the Mac. Run
-offscreen at 3840 × 2160 with a scripted menu input and silent audio.
+offscreen at 3840 × 2160 with neutral input and silent audio.
+This captures a launch and does not assert parity with the separate scripted
+gameplay benchmark or send a menu selection.
 The video plays frames 963 through 1010 at a fixed rate. It does not
 represent measured gameplay speed.
 

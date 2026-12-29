@@ -44,8 +44,7 @@ def capture(key, mode, deadline):
         with (work/'result.json').open('wb') as output:
             run([root/'native/ps5_live', game/'input.ffpfsc', '--execute-launch', '--native-arm64',
                  '--shader-library', game/'cpu-game-library-599def1', '--headless-audio', '--realtime-frames',
-                 str(count), '--realtime-samples', 'frames',
-                 '--realtime-gameplay', 'obs'], work, deadline, output)
+                 str(count), '--realtime-samples', 'frames'], work, deadline, output)
         report = json.loads((work/'result.json').read_text())
         if (report['reason'] != 'live_frame_limit' or report['submissions_returned'] != count
                 or not report['source_unchanged']):
