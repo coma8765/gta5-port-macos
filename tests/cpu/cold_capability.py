@@ -65,9 +65,22 @@ def run(exe, simulated):
     status = 'executed' if active else 'unavailable'
     print(f'ARM_COLD_CAPABILITY simulated={int(simulated)} supported={supported} '
           f'native={status} checked_charges={checked}')
-    return supported
+    return supported, active
+
+
+def launch_native(active, command):
+    # A failed signature, allocation or recovery check must still fail CTest.
+    if not active:
+        return 77
+    sys.stdout.flush()
+    os.execv(command[0], command)
 
 
 if __name__ == '__main__':
-    host = run(sys.argv[1], False)
-    require(run(sys.argv[2], True) == host, 'inconsistent host capability')
+    if sys.argv[1] == '--require-native':
+        _, active = run(sys.argv[2], False)
+        sys.exit(launch_native(active, sys.argv[3:]))
+    host, _ = run(sys.argv[1], False)
+    simulated_host, active = run(sys.argv[2], True)
+    require(simulated_host == host, 'inconsistent host capability')
+    require(launch_native(active, []) == 77, 'vetoed execution was not reported unavailable')
