@@ -1,5 +1,5 @@
 #include "checkpoint/archive.hpp"
-#include "cpu/native_session.hpp"
+#include "fex_defaults.hpp"
 #include "scoped_live.hpp"
 #include "runtime/selected_executable.hpp"
 #include "service_timer.hpp"
@@ -544,8 +544,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     }
     // Admit only after all executable mappings and service bindings exist.
     // Checkpoint replay retains its original scheduler and context lifetime.
-    if (!options.enabled() && cpu::arm_native_active(engine))
-        cpu::prepare_arm_session(engine, session.current_deadline());
+    const bool static_worker = static_selection_enabled();
+    const bool prepared = !options.enabled() && cpu::arm_native_active(engine) &&
+                          cpu::prepare_arm_session(engine, session.current_deadline());
+    if (static_worker) {
+        if (cancelled || interrupted || (host && host->closed)) throw std::runtime_error("cancelled");
+        if (std::chrono::steady_clock::now() >= session.current_deadline()) throw std::runtime_error("deadline");
+        require_static_owner(engine, prepared);
+    }
     auto comparisons = ScopedCompareProgress::open();
     if (validation) schedule.observe(validation->lifecycle, bool(options.load));
     bool varied_flip = false;
@@ -920,6 +926,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         session.begin_scoped_flip_interval();
                         ++skipped;
                         timing->skipped_flip();
+                        // The ordinary completion path already reports the last flip.
+                        if (static_worker && validation && skipped < options.skip_draw_flips)
+                            engine.profile_frame(skipped);
                         break;
                     }
                     if (menu.enabled()) ++menu.automatic_flips;

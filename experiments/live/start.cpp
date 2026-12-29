@@ -23,7 +23,7 @@
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
-#include "cpu/native_session.hpp"
+#include "fex_defaults.hpp"
 #include "ps5/content.hpp"
 #include "ps5/cpu.hpp"
 
@@ -1246,10 +1246,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         clockless_live_launch(clockless_mode, mode, prep.limits, cpu::arm_native_active(*engine));
     // A native-capable engine may still decline the loaded text. Keep the
     // original preparation limit and cancellation through image validation.
-    if (clockless) {
+    const bool static_worker = static_selection_enabled();
+    if (clockless || static_worker) {
         std::stop_callback cancel(prep.limits.cancel, [&] { engine->cancel(); });
-        clockless = cpu::prepare_arm_session(*engine, prep.deadline);
+        const bool prepared = cpu::prepare_arm_session(*engine, prep.deadline);
         prep.check();
+        if (static_worker) require_static_owner(*engine, prepared);
+        clockless = clockless && prepared;
     }
     run_prepared(*engine, startup, result, prep.limits, clockless ? Clock::time_point::max() : prep.deadline);
     if (through == Through::launch)

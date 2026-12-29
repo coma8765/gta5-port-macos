@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 #include <unicorn/unicorn.h>
 
 extern const char live_build_id[];
@@ -66,12 +67,22 @@ bool qualify(bool pad, bool correctness_only) {
     char correctness[] = "--correctness-only";
     char* args[] = {python.data(), script.data(), build.data(), id.data(), controls.data(),
                     correctness_only ? correctness : nullptr, nullptr};
+    // Qualification runs independent control images. Do not mutate the
+    // parent's environment while the window is live.
+    std::vector<char*> controls_env;
+    if (ps5::runtime::static_selection_enabled()) {
+        for (auto** item = environ; *item; ++item)
+            if (!std::string_view(*item).starts_with("PS5_EXPERIMENT_ARM_STATIC="))
+                controls_env.push_back(*item);
+        controls_env.push_back(nullptr);
+    }
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) return false;
     pid_t child{};
     bool started = (!pad || !posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
         !posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO) &&
-        !posix_spawn(&child, python.c_str(), &actions, nullptr, args, environ);
+        !posix_spawn(&child, python.c_str(), &actions, nullptr, args,
+                     controls_env.empty() ? environ : controls_env.data());
     posix_spawn_file_actions_destroy(&actions);
     if (!started) return false;
     int status{};
@@ -430,6 +441,17 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     const auto selected = ps5::runtime::take_selected_executable();
     const auto caps = profile::cpu_capabilities(std::getenv);
     auto prepare_cpu = [&](const profile::CpuPlan& plan, bool pad, bool correctness_only) {
+        if (ps5::runtime::static_selection_enabled()) {
+            const char* checked_plan = std::getenv("PS5_FEX_CHECKED_PLAN");
+            if (ps5::runtime::cold_selection_enabled() || (checked_plan && *checked_plan)) {
+                std::cerr << "reason=arm_static_configuration\n";
+                return 2;
+            }
+            if (plan.arm_runtime != profile::ArmRuntime::required || !ps5::cpu::arm_runtime_available()) {
+                std::cerr << "reason=arm_static_owner_unavailable\n";
+                return 2;
+            }
+        }
         if (const auto* conflict = profile::arm_runtime_conflict(plan, std::getenv)) {
             std::cerr << "reason=arm_runtime_configuration option=" << conflict->name
                       << " expected=" << conflict->value;
