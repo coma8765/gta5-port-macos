@@ -20,7 +20,7 @@ from collections import Counter
 import json
 import subprocess
 
-DECISIONS = ("bound", "deferred", "relative", "weak_zero", "rejected")
+DECISIONS = ("bound", "deferred", "relative", "weak_zero", "rejected", "tls_module")
 
 
 def summarize(report):

@@ -246,6 +246,7 @@ string_view decision(loader::BindingDecision d) {
     using D = loader::BindingDecision;
     switch (d) {
     case D::relative: return "relative";
+    case D::tls_module: return "tls_module";
     case D::bound: return "bound";
     case D::weak_zero: return "weak_zero";
     case D::deferred: return "deferred";
@@ -317,7 +318,7 @@ void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables, bool c
     j << R"("decision":)";
     j.quote(decision(b.decision));
     j << R"(,"required":)";
-    if (b.type == 8) j << "null"; // Relative writes need no symbol.
+    if (b.type == 8 || b.decision == loader::BindingDecision::tls_module) j << "null";
     else {
         Json row;
         identity(row, b.required, &b, compact ? &tables.provenance : nullptr);

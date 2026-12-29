@@ -17,7 +17,12 @@ bool writable(const Module& m, uint64_t target) {
 std::string write_target(const Mapping& image, const Relocation& r, uint64_t& target) {
     if (r.vaddr > UINT64_MAX - image.bias) return "relocation_target_overflow";
     target = image.bias + r.vaddr;
-    if (r.type != 1 && r.type != 6 && r.type != 7 && r.type != 8)
+    const auto& m = image.module;
+    if (r.type == 16) { // R_X86_64_DTPMOD64, local module only
+        if ((m.elf_type != 0xfe10 && m.elf_type != 0xfe18) || m.abi != 0x209 ||
+            !m.tls || !m.tls->memsz || r.plt || r.symbol || r.addend)
+            return "unsupported_relocation";
+    } else if (r.type != 1 && r.type != 6 && r.type != 7 && r.type != 8)
         return "unsupported_relocation";
     if (target > UINT64_MAX - 7 || !writable(image.module, r.vaddr)) return "invalid_relocation_target";
     return {};
@@ -188,7 +193,7 @@ std::string select(std::span<const Offer> offers, const Import& use, bool native
     return {};
 }
 
-std::string resolve(const Mapping& image, const Imports& imports, const Scope* providers,
+std::string resolve(const Mapping& image, size_t index, const Imports& imports, const Scope* providers,
                     const LegacyServices& services, const Relocation& r, Binding& b) {
     const auto& m = image.module;
     b.offset = r.vaddr;
@@ -213,6 +218,13 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         return {};
     }
     if (!providers) return "invalid_import_metadata";
+    if (r.type == 16) {
+        if (m.elf_type != (index ? 0xfe18 : 0xfe10)) return "unsupported_relocation";
+        b.provider = image.name;
+        b.value = Plan::tls_module_id(index);
+        b.decision = BindingDecision::tls_module;
+        return {};
+    }
     if (!use || b.symbol.empty()) return "invalid_symbol";
     if (m.versioned) return "unsupported_symbol_version";
     const auto& sym = m.symbols[r.symbol];
@@ -310,7 +322,8 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             plan.stateless_dependencies.insert(dep.dependency);
     }
     const auto providers = valid ? scope(plan, descriptors) : Scope{};
-    for (const auto& image : plan.modules) {
+    for (size_t index = 0; index < plan.modules.size(); ++index) {
+        const auto& image = plan.modules[index];
         // Emit failures in breadth-first module order, then DT_NEEDED and
         // relocation order within each module. Candidate paths are diagnostic
         // if another path satisfied the same dependency.
@@ -326,7 +339,7 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             b.module = image.name;
             b.type = r.type;
             b.symbol_index = r.symbol;
-            b.reason = resolve(image, imports, valid ? &providers : nullptr, services, r, b);
+            b.reason = resolve(image, index, imports, valid ? &providers : nullptr, services, r, b);
             if ((b.reason.empty() || b.deferred) && !claim_write(image.module, writes, r.vaddr)) {
                 b.reason = "overlapping_relocations";
                 b.deferred = false;

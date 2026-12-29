@@ -132,6 +132,59 @@ static void rejected(const Binding& b, std::string_view reason) {
     check(b.reason == reason);
 }
 
+static void check_tls_module() {
+    // Model an already mapped native graph. Non-TLS dependencies keep their indices.
+    Plan graph;
+    for (auto name : {"entry", "no_tls", "child"}) {
+        Mapping image;
+        image.name = name;
+        image.bias = (graph.modules.size() + 1) * 0x10000;
+        auto& m = image.module;
+        m.elf_type = graph.modules.empty() ? 0xfe10 : 0xfe18;
+        m.abi = 0x209;
+        m.segments.push_back({0, 0, 0, 64, 6});
+        if (image.name != "no_tls") {
+            m.tls = Segment{0, 32, 0, 16, 4, 8};
+            m.relocations.push_back({8, 0, 16, 0, false});
+        }
+        graph.modules.push_back(std::move(image));
+    }
+    auto linked = graph;
+    link(linked, {}, {}, {});
+    check(linked.blockers.empty() && linked.bindings.size() == 2);
+    for (size_t n : {0, 1}) {
+        const auto& b = linked.bindings[n];
+        const auto& image = graph.modules[2*n];
+        check(b.decision == BindingDecision::tls_module && b.value == 2*n + 1);
+        check(!b.selected && !b.deferred && b.provider == image.name && b.target == image.bias + 8);
+    }
+    auto reject = [&](auto change, std::string_view reason = "unsupported_relocation") {
+        auto plan = graph;
+        change(plan.modules.back().module);
+        link(plan, {}, {}, {});
+        check(!plan.blockers.empty());
+        rejected(plan.bindings.back(), reason);
+    };
+    reject([](Module& m) { m.tls.reset(); });
+    reject([](Module& m) { m.tls->memsz = 0; });
+    reject([](Module& m) { m.abi = 0; });
+    reject([](Module& m) { m.elf_type = 3; });
+    reject([](Module& m) { m.relocations[0].symbol = 1; });
+    reject([](Module& m) { m.relocations[0].plt = true; });
+    reject([](Module& m) { m.relocations[0].addend = -1; });
+    reject([](Module& m) { m.relocations[0].type = 17; });
+    reject([](Module& m) { m.relocations[0].vaddr = 57; }, "invalid_relocation_target");
+    reject([](Module& m) { m.segments[0].flags = 4; }, "invalid_relocation_target");
+    reject([](Module& m) { m.relocations.push_back({15, 0, 16, 0, false}); },
+           "overlapping_relocations");
+    reject([](Module& m) { m.compact_relative = true; m.relative.push_back({1, 0}); },
+           "overlapping_relocations");
+    LinkOptions invalid;
+    invalid.scoped_native = true;
+    link(graph, invalid, {}, {});
+    rejected(graph.bindings.back(), "invalid_import_metadata");
+}
+
 static void check_legacy(const Files& files, const fs::path& root) {
     const std::map<std::string, uint64_t> services{{"service", 0x12340000}, {"work", 0x43210000},
                                                    {"other", 0x43210000}};
@@ -1086,6 +1139,7 @@ static void check_compact(const fs::path& root) {
 int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
+    check_tls_module();
     check_compact(extra);
     check_protected(extra);
     check_defined(extra);

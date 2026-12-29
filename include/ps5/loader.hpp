@@ -85,7 +85,7 @@ struct LinkOptions {
     bool scoped_native{};
 };
 
-enum class BindingDecision { relative, bound, weak_zero, deferred, rejected };
+enum class BindingDecision { relative, bound, weak_zero, deferred, rejected, tls_module };
 struct Binding {
     std::string module, symbol, provider, reason;
     uint64_t target{}, value{}; // absolute 64-bit relocation write
@@ -101,6 +101,9 @@ struct Binding {
 };
 struct Plan {
     std::vector<Mapping> modules; // main first, segment offsets physical
+    // Stable guest TLS IDs follow mapping order, including holes for images
+    // without PT_TLS. ID 1 is reserved for the executable.
+    static constexpr uint64_t tls_module_id(size_t index) { return index + 1; }
     std::vector<Binding> bindings;
     std::vector<std::string> initialization, blockers;
     std::set<std::string> stateless_dependencies; // validated runtime profiles
