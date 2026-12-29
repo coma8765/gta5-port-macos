@@ -2,6 +2,7 @@
 
 #include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
+#include "services/allocation_trace.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -119,14 +120,32 @@ public:
 
     // Selection and publication are serialized by the guest return boundary.
     uint64_t candidate(uint64_t size, uint64_t aligned_to = 0) const {
-        if (size > request_limit() || (aligned_to && (!std::has_single_bit(aligned_to) || aligned_to > capacity)))
+        if (size > request_limit() || (aligned_to && (!std::has_single_bit(aligned_to) || aligned_to > capacity))) {
+            AllocationTrace::event("request_limit");
             return 0;
+        }
         const auto mask = std::max(alignment, aligned_to) - 1;
         for (const auto& [start, space] : available_) {
             const auto address = (start + mask) & ~mask;
             if (address - start + extent(size) <= space.size) return address;
         }
+        if (AllocationTrace::enabled()) {
+            uint64_t total = 0, largest = 0;
+            for (const auto& [start, space] : available_) {
+                total += space.size;
+                largest = std::max(largest, space.size);
+            }
+            const auto need = extent(size);
+            AllocationTrace::event(total < need ? "exhausted" : largest < need ? "fragmented" : "alignment",
+                                   need, largest);
+        }
         return 0;
+    }
+
+    // Diagnostics must not expose arbitrary guest-supplied pointers.
+    void trace_invalid_free(uint64_t address) const {
+        if (AllocationTrace::enabled())
+            AllocationTrace::event("invalid_free", overlaps_arena(address, 1) ? address - base : UINT64_MAX);
     }
 
     void publish(uint64_t address, uint64_t size, uint64_t aligned_to = 0) {
@@ -158,6 +177,7 @@ public:
                 available_.insert(std::move(remainder));
             }
         }
+        AllocationTrace::event("alloc", address - base, extent(size));
     }
 
     uint64_t malloc(uint64_t size) {
@@ -173,7 +193,10 @@ public:
         if (!size) throw std::runtime_error("unsupported_realloc_zero");
         if (!pointer) return candidate(size);
         const auto old = live_.find(pointer);
-        if (old == live_.end() || old->second.aligned_to) throw std::runtime_error("invalid_heap_realloc");
+        if (old == live_.end() || old->second.aligned_to) {
+            AllocationTrace::event("invalid_realloc");
+            throw std::runtime_error("invalid_heap_realloc");
+        }
         const auto replacement = candidate(size);
         if (!replacement) return 0;
         const auto count = std::min(old->second.size, size);
@@ -210,11 +233,15 @@ public:
     void retire_callable(uint64_t address) {
         if (!owns(address, 16) || !releasable(address)) throw std::runtime_error("invalid_worker_delete");
         live_.erase(address);
+        AllocationTrace::event("retire", address - base);
     }
 
     void free(uint64_t address, uint64_t aligned_to = 0) {
         if (!address) return;
-        if (!releasable(address, aligned_to)) throw std::runtime_error("invalid_heap_free");
+        if (!releasable(address, aligned_to)) {
+            trace_invalid_free(address);
+            throw std::runtime_error("invalid_heap_free");
+        }
         auto block = live_.extract(address);
         block.mapped().aligned_to = 0;
 
@@ -234,6 +261,7 @@ public:
             available_.erase(next);
         }
         available_.insert(std::move(block));
+        AllocationTrace::event("free", address - base);
     }
 };
 }

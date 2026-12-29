@@ -1,10 +1,8 @@
 #pragma once
 
-#include "provider_catalog.hpp"
+#include "scoped_layout.hpp"
 #include "services/runtime_object.hpp"
-#include "startup_mapping.hpp"
 #include "services/protection.hpp"
-#include "services/scoped_agc.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 
@@ -12,9 +10,6 @@
 #include <set>
 
 namespace ps5::runtime::live_profile {
-inline constexpr uint64_t scoped_fs = main_thread_fs;
-inline constexpr uint64_t scoped_stack_size = 8u << 20;
-
 // AnyPS5 7251c7a8 libSceJson2/Export.cpp JsonMemAllocatorVtable.
 // The first four callback bytes are reserved for startup and worker exit.
 inline constexpr uint64_t json_pure_virtual = callbacks + 4;
@@ -119,30 +114,14 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
           "invalid_scoped_object_base");
 
     std::map<uint64_t, uint64_t> ranges;
-    auto reserve = [&](uint64_t start, uint64_t end) {
+    auto reserve = [&](uint64_t start, uint64_t end, const char* = nullptr) {
         const auto next = ranges.lower_bound(start);
         check((next == ranges.end() || next->first >= end) &&
               (next == ranges.begin() || std::prev(next)->second <= start), "scoped_mapping_overlap");
         ranges.emplace_hint(next, start, end);
     };
-    reserve(services::ScopedVm::base, services::ScopedVm::end);
-    reserve(scoped_fs - process.tls.pages, scoped_fs + page);
-    reserve(guard, guard + page);
-    const bool needs_locale = std::ranges::any_of(plan.bindings, [](const auto& binding) {
-        // Optional Web API fields can return the NUL byte of the immutable guest locale.
-        if (binding.value >= web_model_first && binding.value < web_model_end &&
-            std::ranges::count(services::web_query_nids, std::string_view(binding.symbol).substr(0, 11)))
-            return true;
-        return binding.value >= locale_first_trap && binding.value < locale_first_trap + 2 * locale_nids.size();
-    });
-    if (needs_locale) reserve(locale_base, locale_base + page);
-    reserve(scoped_errno_address, scoped_errno_address + page);
-    reserve(object_base, object_base + services::NativeObjects::extent);
-    reserve(traps, traps + 4 * page);
-    reserve(services::Heap::base, services::Heap::base + services::Heap::capacity);
-    if (auto bytes = secondary_bytes(arenas))
-        reserve(services::Heap::secondary_base, services::Heap::secondary_base + bytes);
-    reserve(top - scoped_stack_size - page, top); // leave a guard below the stack
+    const bool needs_locale = scoped_detail::needs_locale(plan);
+    scoped_detail::reserve_runtime(arenas, process.tls.pages, needs_locale, reserve);
     uint64_t budget = 256u << 20;
     uint64_t tail = 0;
     for (const auto& s : m.segments) {
@@ -157,15 +136,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         }
         check(!(start % page) && (s.flags == 1 || s.flags == 4 || s.flags == 5 || s.flags == 6),
               "unsupported_scoped_permissions");
-        auto rounded = (end + page - 1) & ~(page - 1);
-        if (rounded != end && std::ranges::any_of(m.segments, [&](const auto& other) {
-                return !other.flags && other.memsz && other.vaddr >= s.vaddr + s.memsz &&
-                       other.vaddr < rounded - image.bias;
-            })) {
-            check(!tail && s.flags == 6 && end >= page, "unsupported_scoped_tail");
-            tail = end;
-            rounded = end;
-        }
+        const auto rounded = scoped_detail::segment_end(image, s, tail);
         check(rounded - start <= budget, "scoped_mapping_limit");
         budget -= rounded - start;
         reserve(start, rounded);
@@ -177,14 +148,9 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
           !init->deferred && init->required.module == "libc.prx" && init->symbol.starts_with("bzQExy189ZI#") &&
           init->required.kind == loader::SymbolKind::function && returns.contains(init->value),
           "invalid_scoped_init_env");
-    const bool needs_defaults = returns.contains(user_trap + 68) || returns.contains(user_trap + 70);
-    if (needs_defaults) {
-        // Defaults::map uses a descriptor, gap and five data/guard pairs.
-        constexpr uint64_t extent = 12 * 0x4000;
-        for (auto base : {services::Defaults::public_base, services::Defaults::internal_base,
-                          services::ScopedAgc::public_base, services::ScopedAgc::internal_base})
-            reserve(base, base + extent);
-    }
+    const bool needs_defaults = std::ranges::any_of(scoped_detail::defaults_traps,
+        [&](auto trap) { return returns.contains(trap); });
+    if (needs_defaults) scoped_detail::reserve_defaults(reserve);
     for (const auto& s : m.segments) {
         if (!s.flags || !s.memsz) continue;
         const auto start = image.bias + s.vaddr, end = start + s.memsz;

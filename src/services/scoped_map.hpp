@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/allocation_trace.hpp"
 #include "services/scoped_direct.hpp"
 #include "services/scoped_vm.hpp"
 #include "services/session_mapping.hpp"
@@ -263,6 +264,7 @@ public:
             mappings.swap(next);
             used -= removed;
             changed();
+            AllocationTrace::event("unmap", removed);
         });
     }
     // A submitted command extent must belong to one mapping. Engine
@@ -321,9 +323,10 @@ public:
             }
             return code;
         };
-#define PS5_MAP_REJECT(code, ...) reject(code, __VA_ARGS__)
+#define PS5_MAP_REJECT(code, reason, ...) \
+        (AllocationTrace::event("map_" reason), reject(code, reason __VA_OPT__(,) __VA_ARGS__))
 #else
-#define PS5_MAP_REJECT(code, ...) (code)
+#define PS5_MAP_REJECT(code, reason, ...) (AllocationTrace::event("map_" reason), (code))
 #endif
         if ((flags != fixed && flags != (fixed | no_coalesce)) ||
             (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2 && !shared && !gpu_only) ||
@@ -361,6 +364,7 @@ public:
         mappings.push_back({address, physical, length, prot, flags});
         used += length;
         changed();
+        AllocationTrace::event("map", length);
         return 0;
     }
 };

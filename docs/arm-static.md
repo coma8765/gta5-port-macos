@@ -86,6 +86,95 @@ marked `extra` appear only in the wider scan. `mnemonics.csv` also counts
 accepted forms. `indirect.csv` and `gaps.csv` show where static reachability
 can be incomplete. Gaps can include padding or data.
 
+## Static mapping conflicts
+
+Use the application root with its metadata, executable and libraries. The
+inventory probe uses the scoped loader plan without generating a worker
+or executing guest code. A build configured with `-DPS5_CPU=OFF` is enough.
+
+```sh
+cmake --build "$BUILD" --target ps5_inventory_probe
+"$BUILD/ps5_inventory_probe" --mappings "$SOURCE"
+```
+
+The JSON compares planned load segments with each other and with the
+runtime's reserved regions. It includes zero-fill bytes, page rounding,
+guard ranges and any selected graphics defaults. Read both
+`mappings.default` (16 MiB secondary heap) and `mappings.extended_mappings`
+(64 MiB secondary heap with `--extended-mappings`). Each has a
+`conflict_count` and up to 64 `conflicts`. When `truncated` is true the
+count still includes every pair. Each pair gives `overlap_bytes` and two
+sides, `left` and `right`. A side identifies a runtime reservation or
+zero-based module and load-segment indices. Module 0 is the entry image.
+Set `PS5_IMPORT_REPORT=modules` for a private index of module names on
+stderr. Keep this index local.
+
+A successful probe can report blocked admission. Default-layout overlaps
+block admission in this mode. An earlier failure such as
+`native_tls_resolver_unverified` retains its own reason alongside any
+mapping findings. If `mappings` is null the probe could not establish a
+complete layout. An empty conflict list only covers the static plan.
+Allocations made during execution are outside this check.
+
+### Estimate allocation risks offline
+
+```sh
+"$BUILD/ps5_inventory_probe" --dynamic-risks "$SOURCE"
+```
+
+This includes the mapping report. For a complete plan, `dynamic_risks`
+counts recognized allocator, virtual-memory, direct-memory and mapping
+import symbols across selected images. The deferred count is a subset.
+Callbacks, private allocators and indirect calls can escape this inventory.
+An imported function may never be called.
+
+For each arena, `image_overlap_bytes` measures the union of image
+intersections. `largest_gap_bytes` is the largest contiguous span between
+those images before any runtime allocations. A partial gap cannot make a
+conflicting startup layout safe. Counts and gaps describe possible pressure
+only. A null report means the loader could not establish the plan.
+
+### Capture and replay a short allocation trace
+
+Use a qualified CPU-enabled Release build for capture. The reader works
+with CPU support disabled. The example runs guest code for up to four
+seconds after qualification. Use an authorized application and keep the
+session output and log private.
+
+```sh
+cmake --build "$BUILD" --target ps5_live ps5_inventory_probe
+log=$(mktemp)
+PS5_TRACE_ALLOCATIONS=1 "$BUILD/ps5_live" "$SOURCE" \
+  --execute-scoped --unicorn --scoped-seconds 4 2>"$log"
+"$BUILD/ps5_inventory_probe" --allocation-trace "$log"
+```
+
+A deadline can return a nonzero launcher status. Run the reader even in
+that case. For stdin pass `--allocation-trace -`. Set the environment
+variable to exactly `1` for a fresh session. A checkpoint load lacks a
+record of earlier allocations and does not start a trace.
+
+The opt-in records use ordered heap offsets and sizes. They omit absolute
+addresses, paths and guest contents. Other diagnostics in stderr can include
+private details. The existing non-Release `PS5_TRACE_SCOPED_MAP` option
+remains independent.
+
+The reader checks concurrent heap lifetimes, legal reuse, invalid frees and
+reallocations, and reports allocator failures including fragmentation.
+A committed realloc appears as a new allocation followed by a free.
+Retained bytes include reserved callable slots. They do not imply a leak.
+Virtual and physical overlap findings come from the runtime's own checks.
+For a rejected direct allocation, `first_direct_failure` compares requested
+bytes with the largest aligned gap in the requested interval. A rejected
+request can be followed by a successful retry.
+
+A `complete` result covers only the recorded session. Inspect `findings`
+even on exit zero. Legacy map and direct rejection logs yield
+`failures_only` without reconstructing heap lifetimes. The reader returns
+nonzero for missing, invalid or incomplete traces, including the
+200,000-event cap. Use one session per file, up to 64 MiB and lines shorter
+than 8 KiB. A startup failure before capture produces `no_trace`.
+
 ## Preparation timing
 
 The ARM_PREBUILD record measures preparation from request receipt in standby mode

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "provider_catalog.hpp"
+#include "dynamic_risks.hpp"
 #include "runtime/module_read.hpp"
 #include "loader/relocation_inventory.hpp"
 #include "runtime/startup.hpp"
@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <sstream>
 
 namespace ps5::runtime::live_profile {
 // Only literals cross the public JSON boundary. Plan blockers can contain
@@ -15,7 +16,7 @@ namespace ps5::runtime::live_profile {
 inline std::string_view startup_reason(std::string_view error) {
     static constexpr std::string_view known[]{
         "missing_metadata", "invalid_metadata", "missing_entry", "invalid_entry",
-        "module_read_limit", "short_module_read", "not_regular_file", "module_truncated",
+        "module_read_limit", "short_module_read", "not_regular_file", "module_truncated", "self_header",
         "unsupported_wrapper", "unsupported_elf", "invalid_phdr", "invalid_segment",
         "invalid_rela", "invalid_relative", "overlapping_relocations", "relocation_scan_limit",
         "invalid_native_tags", "invalid_native_plt", "ambiguous_native_tags",
@@ -26,7 +27,8 @@ inline std::string_view startup_reason(std::string_view error) {
         "missing_dependency", "unsupported_native_startup", "ambiguous_provider",
         "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
         "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
-        "native_tls_resolver_unverified",
+        "native_tls_resolver_unverified", "invalid_scoped_tls", "invalid_scoped_tls_template",
+        "address_limit", "unsupported_scoped_tail", "overlapping_loads", "mapping_overlap",
         "unsupported_relocation", "invalid_relocation_target", "unsupported_permissions",
         "metadata_limit", "dependency_limit", "invalid_scoped_image", "incomplete_scoped_plan"
     };
@@ -44,7 +46,10 @@ struct StartupFinding {
     }
 };
 
-inline int inspect_startup(const char* source, StartupFinding& finding) {
+enum class InventoryMode { startup, mappings, risks };
+
+inline int inspect_startup(const char* source, StartupFinding& finding, InventoryMode mode) {
+    const bool mappings = mode != InventoryMode::startup;
     using namespace loader;
     auto tree = content::open_tree(source);
     const auto entry = content::describe(*tree).entry;
@@ -91,6 +96,15 @@ inline int inspect_startup(const char* source, StartupFinding& finding) {
     }
     if (plan.modules.empty()) throw std::runtime_error("invalid_scoped_image");
     const auto* flag = std::getenv("PS5_IMPORT_REPORT");
+    if (mappings && flag && std::string_view(flag) == "modules") {
+        // Opt-in local lookup only. Keep names and control characters out of JSON.
+        for (size_t i = 0; i < plan.modules.size(); ++i) {
+            std::cerr << "MODULE " << i << ' ';
+            for (unsigned char c : plan.modules[i].name)
+                std::cerr << (c >= 32 && c < 127 ? static_cast<char>(c) : '?');
+            std::cerr << '\n';
+        }
+    }
     const bool addresses = flag && std::string_view(flag) == "providers";
     const bool report = addresses || (flag && std::string_view(flag) == "1");
     size_t deferred = 0, rejected = 0, bound = 0, unqualified = 0, missing_objects = 0;
@@ -176,7 +190,23 @@ inline int inspect_startup(const char* source, StartupFinding& finding) {
     // establish dependency initialization, callable behavior or guest execution.
     if (finding.reason.empty() && unresolved) finding.reason = "unresolved_eager_import";
     if (finding.reason.empty() && unqualified) finding.reason = "unqualified_dependency";
+    std::ostringstream layout, risks;
+    if (mappings) {
+        // A TLS resolver stop still leaves a complete placement plan to inspect.
+        // Never report a clean layout for an incomplete dependency graph.
+        if (!backing || !plan.blockers.empty() || unqualified || unresolved || rejected) {
+            layout << "null";
+            risks << "null";
+        } else {
+            if (finding.reason.empty()) finding.stage = "mappings";
+            if (mapping_inventory::report(layout, plan) && finding.reason.empty())
+                finding.reason = "scoped_mapping_overlap";
+            if (mode == InventoryMode::risks) mapping_inventory::dynamic_risks(risks, plan);
+        }
+    }
     finding.print();
+    if (mappings) std::cout << R"(,"mappings":)" << layout.str();
+    if (mode == InventoryMode::risks) std::cout << R"(,"dynamic_risks":)" << risks.str();
     std::cout << R"(,"eager":)" << eager << R"(,"unresolved_eager_objects":)" << missing_objects
               << R"(,"data":)" << data << R"(,"functions":)" << functions
               << R"(,"terminal":)" << stops << R"(,"unresolved":)" << unresolved
@@ -186,13 +216,15 @@ inline int inspect_startup(const char* source, StartupFinding& finding) {
     return std::cout ? 0 : 1;
 }
 
-inline int startup_inventory(const char* source) {
+inline int startup_inventory(const char* source, InventoryMode mode = InventoryMode::startup) {
     StartupFinding finding;
     try {
-        return inspect_startup(source, finding);
+        return inspect_startup(source, finding, mode);
     } catch (const std::exception& error) {
         if (finding.reason.empty()) finding.reason = startup_reason(error.what());
         finding.print();
+        if (mode != InventoryMode::startup) std::cout << R"(,"mappings":null)";
+        if (mode == InventoryMode::risks) std::cout << R"(,"dynamic_risks":null)";
         std::cout << "}\n";
         return 1;
     }

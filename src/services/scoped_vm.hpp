@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/allocation_trace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -95,7 +96,10 @@ public:
             return cursor < end && length <= end - cursor ? cursor : 0;
         };
         auto address = find(hint);
-        if (exact && address != hint) return exhausted;
+        if (exact && address != hint) {
+            AllocationTrace::event("reservation_overlap");
+            return exhausted;
+        }
         if (!address && hint > base) address = find(base);
         if (!address) return exhausted;
         auto first = ranges.begin();

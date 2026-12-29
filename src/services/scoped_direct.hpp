@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/allocation_trace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -204,7 +205,8 @@ private:
 #if PS5_TRACE_SCOPED_MAP
     unsigned traced_failures{};
 #endif
-    uint32_t allocation_failure([[maybe_unused]] MetadataFailure cause) noexcept {
+    uint32_t allocation_failure(MetadataFailure cause) noexcept {
+        AllocationTrace::event(cause == MetadataFailure::ledger ? "direct_ledger" : "direct_reserve");
 #if PS5_TRACE_SCOPED_MAP
         const auto* option = std::getenv("PS5_TRACE_SCOPED_MAP");
         if (option && std::string_view(option) == "1" && traced_failures < 16) {
@@ -221,17 +223,38 @@ private:
                       uint32_t type, uint64_t output, uint64_t lower = 0, uint64_t upper = capacity,
                       bool pooled = false) {
         if (!output || !length || length % page || alignment % page) return invalid;
-        if (length > capacity) return exhausted;
+        const auto no_space = [&] {
+            // Only a rejected request needs a second pass. Measure the
+            // largest aligned hole inside the caller's eligible interval.
+            if (AllocationTrace::enabled()) {
+                const auto step = alignment ? alignment : page;
+                uint64_t cursor = lower, largest = 0;
+                auto gap = [&](uint64_t end) {
+                    if (end <= cursor) return;
+                    const auto padding = (step - cursor % step) % step;
+                    if (padding < end - cursor) largest = std::max(largest, end - cursor - padding);
+                };
+                for (const auto& block : blocks) {
+                    if (block.start >= upper) break;
+                    gap(block.start);
+                    cursor = std::max(cursor, block.end);
+                }
+                gap(upper);
+                AllocationTrace::event("direct_exhausted", length, largest);
+            }
+            return exhausted;
+        };
+        if (length > capacity) return no_space();
         if (!alignment) alignment = page;
 
         // Physical alignment can be any page multiple. Offset zero satisfies
         // even an alignment larger than the pool.
         lower = std::max(lower, first_free());
-        if (lower >= upper) return exhausted;
+        if (lower >= upper) return no_space();
         uint64_t start = lower;
         if (auto remainder = start % alignment) {
             const auto padding = alignment - remainder;
-            if (padding > upper - start) return exhausted;
+            if (padding > upper - start) return no_space();
             start += padding;
         }
         auto next = std::upper_bound(blocks.begin() + prefix, blocks.end(), start,
@@ -242,11 +265,11 @@ private:
             start = next->end;
             if (auto remainder = start % alignment) {
                 const auto padding = alignment - remainder;
-                if (padding > capacity - start) return exhausted;
+                if (padding > capacity - start) return no_space();
                 start += padding;
             }
         }
-        if (start > upper || length > upper - start) return exhausted;
+        if (start > upper || length > upper - start) return no_space();
         if (blocks.size() >= block_limit) return allocation_failure(MetadataFailure::ledger);
         if (output > UINT64_MAX - 7) return fault;
 

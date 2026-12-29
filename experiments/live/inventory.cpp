@@ -1,3 +1,4 @@
+#include "allocation_inventory.hpp"
 #include "startup_inventory.hpp"
 #include "loader/relocation_inventory.hpp"
 #include "loader/native_imports.hpp"
@@ -60,8 +61,14 @@ void entry_relocations(const char* source, std::span<const ps5::loader::NativeDe
 
 int main(int argc, char** argv) {
     using namespace ps5::runtime;
-    if (argc == 3 && std::string_view(argv[1]) == "--startup")
-        return live_profile::startup_inventory(argv[2]);
+    if (argc == 3) {
+        const std::string_view mode = argv[1];
+        using live_profile::InventoryMode;
+        if (mode == "--allocation-trace") return live_profile::allocation_inventory::analyze(argv[2]);
+        if (mode == "--startup") return live_profile::startup_inventory(argv[2]);
+        if (mode == "--mappings") return live_profile::startup_inventory(argv[2], InventoryMode::mappings);
+        if (mode == "--dynamic-risks") return live_profile::startup_inventory(argv[2], InventoryMode::risks);
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--compare") {
         auto bare = preflight(argv[2], Request::check);
         // bind_realtime sets continue_submission, enabling progression in start.cpp.
