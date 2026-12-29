@@ -9,6 +9,7 @@
 #include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/indexed_standard_input.hpp"
 #include "gpu/buffer_view.hpp"
 #include "runtime/agc_submission.hpp"
 #include "scoped_extra_inputs.hpp"
@@ -119,7 +120,8 @@ class Snapshotter {
     std::set<Pair> programs, legacy_primitives;
     std::map<Pair, gpu::IndexedFetchLayout> layouts;
     size_t index_budget = gpu::generic_vertex_budget;
-    size_t read_budget = 128ull << 20;
+    static constexpr size_t read_limit = 128ull << 20;
+    size_t read_budget = read_limit;
     size_t table_budget = 1ull << 20;
 
     void missing(Address base, size_t n) {
@@ -490,7 +492,8 @@ class Snapshotter {
 
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
-    void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false) {
+    void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false,
+                  size_t draw = 0) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
         const auto resource = at<1>(state.sh, 0x213);
@@ -579,6 +582,21 @@ class Snapshotter {
                         else missing(address,bytes);
                         continue;
                     }
+                }
+                // Capture only registered direct pixel inputs. Unknown controls
+                // continue through the ordinary descriptor checks below.
+                if (indexed_inputs && indexed && bank==0xc && pixel && pixel->direct_images[i] &&
+                    ((d[3]==0xd0900fac && (d[1]&~0xc00000ffu)==(50u<<20)) ||
+                     (d[3]==0x90500204 && (d[1]&~0xc00000ffu)==(1u<<20)))) {
+                    const auto image=image_words();
+                    if (!image) throw gpu::Error{"invalid_indexed_standard_input",draw};
+                    const auto [base,bytes]=gpu::indexed_standard_input(*image,draw).plane;
+                    // A dynamic index can reach any layer. Never substitute
+                    // slice zero or expand the submission snapshot budget.
+                    if (bytes>read_limit)
+                        throw gpu::Error{"indexed_sample_array_budget",draw,base,bytes,"resource"};
+                    fetch(base,bytes);
+                    continue;
                 }
                 if (declared && declared->direct_images[i] && d[3] == 0x90900f2e) {
                     if (auto image = image_words()) {
@@ -773,6 +791,7 @@ class Snapshotter {
         const auto op = (p[0] >> 8) & 255;
         const size_t n = p.size();
         auto addr = [&](size_t at) { return pointer(p.subspan(at)); };
+        const auto packet_offset = active_buffers.empty() ? size_t(p.data()-submission.commands.words.data()) : 0;
         auto write = [&](Word slot, Word value) {
             if (slot >= 0x400) return;
             if (op == 0x69 || op == 0x9f) state.cx[slot] = value;
@@ -861,11 +880,11 @@ class Snapshotter {
             break;
         case 0x27:
             if (n == 6) indices(state, addr(2), 0, p[4], true);
-            bindings(state, false, 0, true);
+            bindings(state, false, 0, true, packet_offset);
             break;
         case 0x35:
             if (n == 5) indices(state, state.index_base, p[2], p[3], true);
-            bindings(state, false, 0, true);
+            bindings(state, false, 0, true, packet_offset);
             break;
         case 0x2d: bindings(state, false, p[1]); break;
         case 0x24: case 0x25: case 0x2c: case 0x38: {
