@@ -66,6 +66,77 @@ struct Memory : cpu::GuestMemory {
     }
 };
 
+void high_offset_reads(const std::filesystem::path& root, const std::filesystem::path& path,
+                       uint64_t offset) {
+    using namespace services;
+    const auto low = uint32_t(offset);
+    {
+        // Sparse sentinels share all 32 low bits. Only one byte remains at the high offset.
+        std::ofstream file(path, std::ios::binary);
+        file.seekp(low).write("abcd", 4);
+        file.seekp(offset).put('Z');
+        file.close();
+        check(file.good());
+    }
+    auto tree = content::open_tree(root);
+    GuestFiles files(*tree);
+    ScopedApr apr(files);
+    constexpr uint32_t object=64, commands=96, ticket=224, result=232, paths=240, id=248, out=512;
+    struct Sink final : Memory {
+        std::vector<uint64_t> writes;
+        cpu::CopyResult write(uint64_t at, std::span<const uint8_t> bytes) override {
+            writes.push_back(at);
+            return Memory::write(at, bytes);
+        }
+    } m;
+    m.put(paths, 256);
+    m.text(256, "/app0/dir/a");
+    check(!apr.dispatch("WT-5NKy42fw", m, {.rdi=paths, .rsi=1, .rdx=id}) && !m.get(id));
+    const auto& [submit, with_id, with_result, wait] = scoped_apr_submit_nids;
+    const auto first = (low << 12) & 0x3ffff000u;
+    const auto packed = low & 0xfffc0000u;
+    // Dropping the first read leaves two ordinary reads. Three use the directory run.
+    std::array<uint32_t, 24> ops{
+        0x428 | first, 3, 0, out+8, packed,
+        0x428 | first, 3, 0, out, packed,
+        0x528 | first, 3, 0, out+4, packed, uint32_t(offset >> 32),
+        2, 32, out+16, 0, 1, 0, 0, 0
+    };
+    auto issue = [&](bool staged) {
+        const auto skip = staged ? 0u : 20u;
+        m.put(object, (sizeof(ops)-skip) << 32);
+        m.put(object+8, sizeof(ops) << 32);
+        m.put(object+16, commands+skip);
+        std::memcpy(m.data.data()+commands, ops.data(), sizeof(ops));
+        m.writes.clear();
+        return apr.dispatch(with_result, m, {.rdi=object, .rdx=result, .rcx=ticket});
+    };
+    auto status = [&] { return apr.dispatch(wait, m, {.rdi=m.get(ticket)}); };
+    for (bool staged : {false, true}) {
+        std::fill_n(m.data.begin()+out, 24, 0xab);
+        check(!issue(staged) && !status() && !m.get(result));
+        std::vector<uint64_t> expected{ticket, result};
+        if (staged) expected.push_back(out+8);
+        expected.insert(expected.end(), {out, out+4, out+16});
+        check(m.writes == expected && m.get(out)==0x64636261 && m.get(out+4)=='Z');
+        check(m.get(out+8)==(staged ? 0x64636261u : 0xababababu) && m.get(out+12)==0xabababab);
+        check(m.get<uint64_t>(out+16)==1);
+    }
+    ops[15] = 0x100;
+    rejects([&] { issue(true); }, "unsupported_apr_read_flags");
+    check(m.writes.empty());
+    ops[15] = uint32_t(offset >> 32);
+    // Invalidate the resolved size. No staged bytes may escape, but completion still runs.
+    std::filesystem::resize_file(path, uint64_t(low) + 4);
+    std::fill_n(m.data.begin()+out, 24, 0xab);
+    check(!issue(false) && status()==0x80020005);
+    check(m.writes == std::vector<uint64_t>{ticket, result, out, out+16});
+    check(m.get(out)==0x64636261 && m.get(out+4)==0xabababab);
+    std::fill_n(m.data.begin()+out, 24, 0xab);
+    check(!issue(true) && status()==0x80020005);
+    check(m.writes == std::vector<uint64_t>{ticket, result, out+16} && m.get<uint64_t>(out+16)==1);
+}
+
 void consecutive_reads() {
     using namespace services;
     constexpr uint64_t object=64, commands=96, ticket=160, paths=192, id=208, out=512;
@@ -119,6 +190,8 @@ void consecutive_reads() {
     std::filesystem::create_directory(path.parent_path());
     std::ofstream(path) << "abcd";
     exercise(*content::open_tree(tmp),path);
+    high_offset_reads(tmp, path, (200ull << 30) + 0x12345678);
+    high_offset_reads(tmp, path, (1ull << 40) - 1);
     std::filesystem::remove_all(tmp);
 }
 
