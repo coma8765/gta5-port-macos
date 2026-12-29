@@ -3,6 +3,12 @@
 #include <stdexcept>
 
 namespace ps5::services {
+enum class AprReadBudget : uint64_t {
+    ordinary = 64ULL << 20,
+    large = 256ULL << 20,
+    automatic = 1ULL << 32,
+};
+
 // One-based read ordinal within the rejected submission. All sizes are bytes.
 struct AprReadBudgetError final : std::runtime_error {
     uint64_t ordinal, requested, remaining, limit;
