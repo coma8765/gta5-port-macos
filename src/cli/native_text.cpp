@@ -1,5 +1,5 @@
 #include "runtime/native_callbacks.hpp"
-#include "runtime/native_text.hpp"
+#include "runtime/native_seeds.hpp"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -25,16 +25,17 @@ void write_new(const char* path, std::span<const uint8_t> bytes) {
 }
 
 int main(int argc, char** argv) {
-    const char *callbacks = nullptr, *tables = nullptr;
+    const char *callbacks = nullptr, *tables = nullptr, *seeds = nullptr;
     for (int i = 3; i < argc; i += 2) {
         if (i+1 >= argc) return 2;
         const std::string_view option(argv[i]);
         if (option == "--callbacks" && !callbacks) callbacks = argv[i+1];
         else if (option == "--tables" && !tables) tables = argv[i+1];
+        else if (option == "--seeds" && !seeds) seeds = argv[i+1];
         else return 2;
     }
     if (argc < 3) {
-        std::cerr << "usage: ps5_native_text SOURCE NEW_FILE [--callbacks PATH] [--tables PATH]\n";
+        std::cerr << "usage: ps5_native_text SOURCE NEW_FILE [--callbacks PATH] [--tables PATH] [--seeds PATH]\n";
         return 2;
     }
     try {
@@ -47,7 +48,7 @@ int main(int argc, char** argv) {
                                                     tables ? &snapshot : nullptr);
         const auto& range = text.single_range();
         write_new(argv[2], range.bytes);
-        bool wrote_callbacks = false;
+        bool wrote_callbacks = false, wrote_tables = false;
         try {
             if (callbacks) {
                 std::ostringstream rows;
@@ -57,8 +58,16 @@ int main(int argc, char** argv) {
                 write_new(callbacks, {reinterpret_cast<const uint8_t*>(data.data()), data.size()});
                 wrote_callbacks = true;
             }
-            if (tables) write_new(tables, snapshot);
+            if (tables) {
+                write_new(tables, snapshot);
+                wrote_tables = true;
+            }
+            if (seeds) {
+                const auto data = ps5::runtime::native_seeds(text);
+                write_new(seeds, {reinterpret_cast<const uint8_t*>(data.data()), data.size()});
+            }
         } catch (...) {
+            if (wrote_tables) unlink(tables);
             if (wrote_callbacks) unlink(callbacks);
             unlink(argv[2]);
             throw;

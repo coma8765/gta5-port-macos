@@ -11,6 +11,8 @@ struct NativeText {
         content::Bytes bytes;
         std::string sha256;
     };
+    content::Bytes snapshot;
+    std::optional<loader::Segment> unwind_load;
     loader::Mapping image;
     uint64_t entry{};
     std::string executable_sha256;
@@ -30,8 +32,9 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
                               loader::NativeImports* imports = nullptr,
                               content::Bytes* tables = nullptr) {
     const auto entry = content::describe(tree).entry;
-    const auto file = read_entry_snapshot(tree, entry);
     NativeText text;
+    text.snapshot = read_entry_snapshot(tree, entry);
+    const auto& file = text.snapshot;
     text.executable_sha256 = source_sha256(file);
     if (selected && *selected != text.executable_sha256)
         throw std::runtime_error("selected_executable_changed");
@@ -41,7 +44,7 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
     uint64_t remaining = 64u << 20;
     bool found = false;
     for (const auto& segment : image.module.segments) {
-        const bool readonly = tables && segment.flags == 4;
+        const bool readonly = segment.flags == 4 && (tables || image.module.eh_frame_hdr);
         if ((!readonly && !(segment.flags & 1)) || !segment.filesz) continue;
         const auto base = image.bias + segment.vaddr;
         // Startup maps each executable segment in whole guest pages. Never
@@ -59,8 +62,12 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
             // No writable relocation or zero-fill can supply a table word.
             constexpr size_t cap = 64u << 20;
             if (shared || segment.vaddr != begin || segment.offset > file.size() ||
-                segment.filesz > file.size() - segment.offset ||
-                tables->size() + 16 + segment.filesz > cap) continue;
+                segment.filesz > file.size() - segment.offset) continue;
+            const auto& header = image.module.eh_frame_hdr;
+            if (header && header->vaddr >= segment.vaddr && header->filesz <= segment.filesz &&
+                header->vaddr - segment.vaddr <= segment.filesz - header->filesz)
+                text.unwind_load = segment;
+            if (!tables || tables->size() + 16 + segment.filesz > cap) continue;
             for (uint64_t word : {uint64_t(base), uint64_t(segment.filesz)})
                 for (unsigned shift = 0; shift < 64; shift += 8)
                     tables->push_back(static_cast<uint8_t>(word >> shift));
