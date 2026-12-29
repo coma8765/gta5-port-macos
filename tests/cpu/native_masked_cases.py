@@ -16,6 +16,10 @@ def forms():
             for opcode in (load, load + 2):
                 yield f'c4e2{ctrl + width:02x}{opcode:02x}0f'
                 yield f'c422{ctrl + width:02x}{opcode:02x}544701'
+    # Load [RDI] into YMM10 with either YMM1 or YMM10 as the mask.
+    for opcode in ('2c', '8c'):
+        yield f'c46275{opcode}17'
+        yield f'c4622d{opcode}17'
 
 
 def excluded():

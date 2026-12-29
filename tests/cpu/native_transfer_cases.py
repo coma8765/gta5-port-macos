@@ -33,6 +33,10 @@ def forms():
     for op in ('1a', '5a'):
         yield 'c4e27d' + op + '4701'
         yield 'c4227d' + op + '444701'
+    # At RDI = data + 36 and R8 = 2, both scaled accesses end at byte
+    # 127. Use XMM15's high qword for the store and both banks of YMM15
+    # for the broadcast.
+    yield from ('c42179177cc744', 'c4227d1a7cc73c')
 
     # VPEXTRW reverses the ModRM fields between the two opcode maps.
     for lane in range(8):
@@ -53,6 +57,11 @@ def forms():
     for op in ('19', '39'):
         yield 'c4e37d' + op + '0700'
         yield 'c4237d' + op + '544701ff'
+    # VEXTRACTF128 selects by bit 0 alone. Keep the same unaligned address
+    # and YMM15 source for both halves, then alias the XMM15 destination.
+    for imm in ('01', 'fe'):
+        yield 'c4637d197f01' + imm
+        yield 'c4437d19ff' + imm
 
 
 def excluded():

@@ -4,6 +4,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import X86_OP_MEM, emit, inventory, writes_memory
+from native_masked import MASKED
 
 # Packed operations, then integer operations. Include overlapping destinations,
 # cross-lane permutations, both extract lanes and shifts at/above word width.
@@ -31,6 +32,7 @@ FORMS = """
     c5f82b17 c5f9e717 c4e2792a17 c5fc2b17 c5fde717 c4e27d2a17
     c4e2712c17 c4e2712e17 c4e2752c17 c4e2752e17
     c4e2718c17 c4e2718e17 c4e2758c17 c4e2758e17
+    c4e26d2c17 c4e26d8c17 c4e22d2c17 c4e22d8c17
     c4e2f18c17 c4e2f18e17 c4e2f58c17 c4e2f58e17
     c4e3714007ff c4e371400700 c5f15907 c5f55907 c5f15e07 c5f3d007 c5f37c07
     c4e2719907 c4e2f1b907 c4e2719807 c4e3791d1704 c4e2791307 c5fae607 c5fee607 c5fb2dc2
@@ -72,6 +74,13 @@ COMPARISONS = {
         'c4a174c24447fc00 c5f4c20702',  # VCMPEQPS, VCMPLEPS
 }
 
+# YMM2/XMM2 transfers, with independent expected memory widths.
+TRANSFERS = {
+    8: 'c4a1791754c7f0',                             # VMOVHPD [rdi+r8*8-16], xmm2
+    16: 'c4a27d1a5407fe c4e37d1917fe c4e37d1917ff',  # VBROADCASTF128, VEXTRACTF128
+    32: 'c4a17f705487f84e c5ec1517',                 # VPSHUFLW, VUNPCKHPS
+}
+
 
 def generate(header, image):
     rows = [dict(pc=0x100000 + 16*j, hex=form+'0f0b', retired=1)
@@ -81,13 +90,11 @@ def generate(header, image):
         pc = 0x100000 + 16*len(rows)
         disp = 0x200ff0 - (pc + 3 + len(opcode + imm)//2 + 4)
         rows.append(dict(pc=pc, hex=opcode + disp.to_bytes(4, 'little').hex() + imm + '0f0b', retired=1))
-    for legacy, table in ((True, LEGACY), (False, FMA), (False, COMPARISONS)):
+    for table in (LEGACY, FMA, COMPARISONS, TRANSFERS):
         for width, forms in table.items():
             for raw in forms.split():
                 rows.append(dict(pc=0x100000 + 16*len(rows), hex=raw+'0f0b', retired=1,
-                                 legacy=legacy, width=width))
-    if 16*len(rows) > 4096:
-        raise ValueError('native_extended entries exceed the mapped code page')
+                                 legacy=table is LEGACY, transfer=table is TRANSFERS, width=width))
     # BSWAP RBX makes duplicate retirement on a memory retry observable.
     chunks = [dict(pc=r['pc'], hex='480fcb'+r['hex'], retired=1) for r in rows]
     blocks, spans, observed = inventory(chunks, len(chunks))
@@ -107,10 +114,15 @@ def generate(header, image):
         store = any(a.type == X86_OP_MEM and writes_memory(i.mnemonic, k)
                     for k, a in enumerate(i.operands))
         relative = any(a.type == X86_OP_MEM and i.reg_name(a.mem.base) == 'rip' for a in i.operands)
-        indexed = any(a.type == X86_OP_MEM and a.mem.index for a in i.operands)
+        indexed = next((a.mem for a in i.operands if a.type == X86_OP_MEM and a.mem.index), None)
+        scale = indexed.scale if indexed else 0
+        if indexed and (i.reg_name(indexed.base), i.reg_name(indexed.index), indexed.disp) != ('rdi', 'r8', -2*scale):
+            raise ValueError('expected [rdi + r8*scale - 2*scale]')
+        mask = int(i.reg_name(i.operands[1].reg)[3:]) if i.mnemonic in MASKED else -1
+        transfer = row.get('transfer', False)
         raw = bytes(prefix[0].bytes) + raw
         entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {int(relative)}, {int(store)}, '
-                       f'{int(legacy)}, {int(indexed)}, {{{",".join(map(str, raw))}}}}},')
+                       f'{int(legacy)}, {int(transfer)}, {scale}, {mask}, {{{",".join(map(str, raw))}}}}},')
     header.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
     image.write_text('\n'.join(entries) + '\n')
 
