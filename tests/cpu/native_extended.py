@@ -29,6 +29,9 @@ FORMS = """
     c4e2712c17 c4e2712e17 c4e2752c17 c4e2752e17
     c4e2718c17 c4e2718e17 c4e2758c17 c4e2758e17
     c4e2f18c17 c4e2f18e17 c4e2f58c17 c4e2f58e17
+    c4e3714007ff c4e371400700 c5f15907 c5f55907 c5f15e07 c5f3d007 c5f37c07
+    c4e2719907 c4e2f1b907 c4e2719807 c4e3791d1704 c4e2791307 c5fae607 c5fee607 c5fb2dc2
+    c5fc51c2 c5f853c2 c5f852c2 c5f85b07
     c4e270f3d9 c4e278f3da d3c1 d3c0 48f7e2 48f7e0
     ff07 66ff07 ff0f 66ff0f f0480fb10f f0480fb107 f00fb10f 870f
     81d801000080 4819c8 4819c0 48f7f1 48f737
@@ -40,10 +43,10 @@ def generate(header, image):
     rows = [dict(pc=0x100000 + 16*j, hex=form+'0f0b', retired=1)
             for j, form in enumerate(FORMS)]
     # RIP-relative reads end at the same page boundary as the RDI cases.
-    for opcode in ('d4', '5c'):
+    for opcode, imm in (('c5f1d40d', ''), ('c5f15c0d', ''), ('c4e3714005', 'ff')):
         pc = 0x100000 + 16*len(rows)
-        disp = 0x200ff0 - (pc + 3 + 8)
-        rows.append(dict(pc=pc, hex=f'c5f1{opcode}0d{disp.to_bytes(4, "little").hex()}0f0b', retired=1))
+        disp = 0x200ff0 - (pc + 3 + len(opcode + imm)//2 + 4)
+        rows.append(dict(pc=pc, hex=opcode + disp.to_bytes(4, 'little').hex() + imm + '0f0b', retired=1))
     # BSWAP RBX makes duplicate retirement on a memory retry observable.
     chunks = [dict(pc=r['pc'], hex='480fcb'+r['hex'], retired=1) for r in rows]
     blocks, spans, observed = inventory(chunks, len(chunks))

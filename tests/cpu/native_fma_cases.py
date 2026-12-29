@@ -1,0 +1,32 @@
+"""FMA3 orders, signs, VEX bank widths, aliases and exact memory operands."""
+
+
+def forms():
+    for base in (0x98, 0xa8, 0xb8):
+        for signs in (0, 2, 4, 6):
+            op = base + signs
+            # Packed XMM/YMM and scalar XMM, single and double precision.
+            for control in (0x71, 0xf1):
+                yield f'c4e2{control:02x}{op:02x}c2'
+                yield f'c4e2{control+4:02x}{op:02x}c2'
+                yield f'c4e2{control:02x}{op+1:02x}c2'
+            # Old destination as the final operand. High registers with
+            # first input equal to the destination or all inputs identical.
+            yield f'c4e271{op+1:02x}c0'
+            yield f'c442a9{op+1:02x}d3'
+            yield f'c4422d{op:02x}d2'
+
+    yield from ('c4e2f1abc0', 'c4e2f1a8c0', 'c4e271b8c0', 'c4e275a8c0', 'c4e2f1a807', 'c44229abd3')
+    # [rdi] and [rdi + r8*2 + 1]. Scalar sources read just four or eight bytes.
+    for control, opcodes in (('71', '98 99 9a 9b 9d 9f bb bd bf'),
+                             ('f1', '98 99 9c 9d ad b9 bb')):
+        for opcode in opcodes.split():
+            yield f'c4e2{control}{opcode}07'
+            yield f'c4a2{control}{opcode}444701'
+
+
+def excluded():
+    # Wide scalar, address/segment overrides, noncanonical register X,
+    # EVEX and alternating-sign operations outside the FMA3 family here.
+    yield from ('c4e27599c2', 'c4e2f5bfc2', '67c4e2719807', '64c4e2f1bd07',
+                'c4a27198c2', '62f2750898c2', 'c4e27196c2', 'c4e27197c2')

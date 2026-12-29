@@ -27,7 +27,7 @@ struct State {
     bool operator==(const State&) const = default;
 };
 
-void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fault = {}) {
+void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fault, bool mode_exit) {
     auto* u = mem.u;
     check(uc_mem_write(u,data,s.page.data(),s.page.size()));
     check(uc_reg_write(u,UC_X86_REG_EFLAGS,&s.flags));
@@ -37,12 +37,13 @@ void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fa
         check(uc_reg_write(u,UC_X86_REG_YMM0+i,v));
         check(uc_reg_write(u,regs[i],&s.r[i]));
     }
-    if (fault) {
+    if (fault || mode_exit) {
         check(uc_reg_write(u,UC_X86_REG_RIP,&e.pc));
-        const auto step = correct_vex(u,mem,e.pc,e.length);
+        const auto step = correct_vex(u,mem,e.pc,e.length,false,e.op == "vcvtdq2ps");
         const std::string_view reason = step.detail ? step.detail : "";
         const bool misaligned = e.op.starts_with("vmovnt") && s.r[7] % e.width;
-        const bool reported = misaligned ? reason.starts_with("unaligned_") :
+        const bool reported = mode_exit ? reason.ends_with("_mxcsr") :
+                              misaligned ? reason.starts_with("unaligned_") :
                               reason == (e.store ? "write_unmapped" : "read_unmapped");
         if (step.next || step.fault != fault || !reported)
             throw std::runtime_error("incorrect checked vector fault");
@@ -164,7 +165,11 @@ int main() try {
             // denied instruction must leave both vector banks and RIP intact.
             if (e.op.starts_with("vaes") && !vex128::available) decline = true;
             else if (e.width && !e.relative && (k == 28 || k == 29)) {
-                if (e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
+                // A zero DPPS product mask still requires the entire memory operand.
+                if (e.op == "vdpps" || e.op == "vmulpd" || e.op == "vdivpd" || e.op == "vaddsubps" ||
+                    e.op == "vhaddps" || e.op.starts_with("vfm") || e.op == "vcvtdq2ps" ||
+                    e.op == "vcvtdq2pd" || e.op == "vcvtps2ph" || e.op == "vcvtph2ps" ||
+                    e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
                     e.op == "vpsubusw" || e.op == "vpaddusb" || e.op == "vpavgw" || e.op == "vphminposuw")
                     fault = end;
                 else if (e.op.starts_with("vpmov") || e.op == "vpaddq" || e.op == "vpmulld" ||
@@ -172,7 +177,9 @@ int main() try {
                     fault = s.r[7];
             }
             decline |= fault.has_value();
-            if (e.op == "vsubpd" || e.op == "vhaddpd") {
+            bool mode_exit = false;
+            if (e.op == "vsubpd" || e.op == "vhaddpd" || e.op == "vmulpd" || e.op == "vdivpd" ||
+                e.op == "vdpps" || e.op == "vaddsubps" || e.op == "vhaddps") {
                 constexpr uint64_t values[]{0,1ULL<<63,0x7ff0000000000000,0xfff0000000000000,
                     0x7ff8123456789abc,0x7ff0000000000001,1,0x7fefffffffffffff};
                 if (k < std::size(values)) {
@@ -185,7 +192,7 @@ int main() try {
                 constexpr uint32_t modes[]{0x3f80,0x1f00,0x1fc0,0x9f80};
                 if (k >= 20 && k < 24) {
                     s.mxcsr = modes[k-20];
-                    decline = true;
+                    mode_exit = decline = true;
                 }
             }
             if (e.op == "div") {
@@ -212,8 +219,8 @@ int main() try {
                 ++refused;
             }
             State expected = s;
-            if (!decline || fault) reference(mem,e,expected,fault);
-            if (fault && expected != s) throw std::runtime_error("checked transfer published a partial result");
+            if (!decline || fault || mode_exit) reference(mem,e,expected,fault,mode_exit);
+            if (decline && expected != s) throw std::runtime_error("checked exit published a partial result");
             uint16_t dirty{};
             auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel);
             std::memcpy(s.page.data(),page,4096);

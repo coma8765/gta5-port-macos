@@ -1067,6 +1067,27 @@ When generating a private program with `--graph-offsets`, the compiler can keep 
 
 Every external entry starts without a pending value. A block can inherit one only if every incoming path has a definition. The incoming values may differ. A failed load leaves the previous value intact, and all guest memory reads and writes still occur in order with their original widths and permissions. A vector helper, an edge losing the definition or any exit publishes the last successful value first. This includes failed stack checks, ordinary execution on a short budget, and cancellation. Rebuild both the training and scoring releases when comparing generated programs.
 
+### AVX arithmetic and conversion
+
+Regenerate native headers with the current `tools/arm_native.py` when updating
+the backend. Scalar and packed FMA3 now use the same helper. It snapshots
+the old destination before applying the 132, 213 or 231 operand order.
+Scalar results preserve the other XMM lanes of that destination.
+
+`VDPPS` reads the whole memory operand even when the product mask is zero.
+It rounds each enabled product and each pairwise sum separately. The low
+mask selects output lanes after the arithmetic. The ARM64 fast paths for
+dot products and packed double multiply and divide check the exponent range
+and require an already sticky precision flag. Other inputs use the checked
+lane arithmetic. A failed memory check or unsupported MXCSR mode leaves
+the instruction pending with its inputs and status intact.
+
+Scoped execution enables the XMM square-root corrections and the memory
+form of `VCVTDQ2PS`. Unscoped execution retains the existing SSE behavior.
+F16C memory operands use 8 bytes for four halves or 16 bytes for eight.
+Run `cpu.native_differential` for arithmetic and conversion edge cases and
+`cpu.native_extended` for dispatcher exits and memory boundaries.
+
 ### Packed integer and VEX.128 instructions
 
 Packed integer widening reads only the source bytes consumed by the selected lane sizes. A shared shift count uses the low 64 bits of an XMM register or a checked 16-byte memory operand. Per-lane shifts use the full unsigned count of each lane, including counts greater than the lane width. Regenerate manually supplied private headers with the current compiler to pick up the shared widening, shift and VEX.128 helpers.

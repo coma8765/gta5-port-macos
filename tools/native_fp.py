@@ -3,15 +3,22 @@ from fex_regions_aot import Unsupported, X86_OP_MEM, X86_OP_REG, require
 from native_vex import Vex
 
 PACKED_MATH = {'vaddps': 0x58, 'vmulps': 0x59, 'vsubps': 0x5c, 'vdivps': 0x5e,
-               'vaddpd': 0x58, 'vsubpd': 0x5c}
-FUSED = {'vfmsub213ss': 0xab, 'vfmsub213sd': 0xab, 'vfmadd231ss': 0xb9,
-         'vfmadd213pd': 0xa8, 'vfmadd213ps': 0xa8, 'vfmadd231ps': 0xb8}
+               'vaddpd': 0x58, 'vmulpd': 0x59, 'vsubpd': 0x5c, 'vdivpd': 0x5e,
+               'vaddsubps': 0xd0, 'vaddsubpd': 0xd0, 'vhaddps': 0x7c}
+# FMA3 encodes the permutation in the high nibble, signs in bits 2:1,
+# scalar in bit 0 and precision in VEX.W.
+FUSED = {
+    f'vf{operation}{order}{suffix}': base | signs | int(suffix.startswith('s'))
+    for order, base in ((132, 0x98), (213, 0xa8), (231, 0xb8))
+    for operation, signs in (('madd', 0), ('msub', 2), ('nmadd', 4), ('nmsub', 6))
+    for suffix in ('ps', 'pd', 'ss', 'sd')
+}
 SELECT = {'vminsd': (0x5d, 0), 'vminps': (0x5d, 0), 'vminpd': (0x5d, 0), 'vmaxps': (0x5f, 0),
           'vcmpltsd': (0xc2, 1), 'vcmpltps': (0xc2, 1), 'vcmpeqpd': (0xc2, 0),
           'vcmpnltps': (0xc2, 5), 'vcmpnltpd': (0xc2, 5)}
-CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvttps2dq', 'vcvttpd2dq'}
+CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvtdq2pd', 'vcvttps2dq', 'vcvttpd2dq'}
 WIDE = ({op for op in PACKED_MATH | FUSED | SELECT if op.endswith(('ps', 'pd'))} |
-        CONVERT | {'vroundps', 'vroundpd'})
+        CONVERT | {'vroundps', 'vroundpd', 'vsqrtps', 'vcvtph2ps', 'vcvtps2ph'})
 
 
 def lower(i, operand=None):
@@ -20,10 +27,10 @@ def lower(i, operand=None):
     wide, width, w = vex.wide, vex.width, vex.w
     xmm, gpr, mem, source = vex.vector, vex.gpr, vex.mem, vex.source
     require(not wide or op in WIDE)
-    require(not w or op in FUSED or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vcvttss2si'))
-    if op in FUSED or op in ('vfmadd213ss', 'vfnmadd213ss', 'vfmadd213sd'):
+    require(not w or op in FUSED or op in ('vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vcvttss2si'))
+    if op in FUSED or op == 'vcvtph2ps':
         map_id = 2
-    elif op in ('vinsertps', 'vroundss', 'vroundsd', 'vroundps', 'vroundpd'):
+    elif op in ('vinsertps', 'vroundss', 'vroundsd', 'vroundps', 'vroundpd', 'vdpps', 'vcvtps2ph'):
         map_id = 3
     else:
         map_id = 1
@@ -51,20 +58,24 @@ def lower(i, operand=None):
         require(len(args) == 3 and (vex.ctrl & 3) == 1)
         dst, lhs, rhs = map(xmm, args)
         statement = f'if (!fp::horizontal_pd(m, {dst}, {lhs}, {rhs})) return;'
+    elif op == 'vdpps':
+        require(len(args) == 4 and (vex.ctrl & 3) == 1 and vex.opcode == 0x40)
+        dst, lhs, rhs = xmm(args[0]), xmm(args[1]), source(args[2])
+        statement = f'if (!fp::dot_ps<{vex.immediate()}>(m, {dst}, {lhs}, {rhs})) return;'
     elif op in PACKED_MATH:
-        require(len(args) == 3)
+        require(len(args) == 3 and vex.opcode == PACKED_MATH[op])
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), source(args[2])
         double = int(op.endswith('pd'))
         opcode = PACKED_MATH[op]
-        if not wide and not double and op != 'vdivps':
+        if not wide and not double and opcode in (0x58, 0x59, 0x5c):
             # Keep the narrow NEON fast path when precision is already sticky.
             ptr = rhs if rhs == 'p' else f'm.xmm + {16*rhs}'
             statement = f'if (!fp::packed<{opcode}>(m, {dst}, {lhs}, {ptr})) return;'
         else:
             statement = f'if (!fp::packed_math<{wide}, {double}, {opcode}>(m, {dst}, {lhs}, {rhs})) return;'
     elif op in FUSED:
-        require(len(args) == 3 and (vex.ctrl & 3) == 1 and w == op.endswith('d'))
-        size = (8 if w else 4) if op[-2] == 's' else width
+        require(len(args) == 3 and (vex.ctrl & 3) == 1 and w == op.endswith('d') and vex.opcode == FUSED[op])
+        size = (8 if w else 4) if vex.opcode & 1 else width
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), source(args[2], size)
         word_type = 'uint64_t' if w else 'uint32_t'
         statement = f'if (!fp::fused<{word_type}, {wide}, {FUSED[op]}>(m, {dst}, {lhs}, {rhs})) return;'
@@ -82,8 +93,24 @@ def lower(i, operand=None):
         vex.reserved()
         require(len(args) == 2)
         dst = xmm(args[0], 16 if op in ('vcvtpd2ps', 'vcvttpd2dq') else width)
-        rhs = source(args[1], width // 2 if op == 'vcvtps2pd' else width)
+        rhs = source(args[1], width // 2 if op in ('vcvtps2pd', 'vcvtdq2pd') else width)
         statement = f'if (!fp::convert_vector<fp::Conversion::{op[1:]}, {wide}>(m, {dst}, {rhs})) return;'
+    elif op == 'vcvtph2ps':
+        vex.reserved()
+        require(len(args) == 2 and (vex.ctrl & 3) == 1 and vex.opcode == 0x13)
+        dst, rhs = xmm(args[0]), source(args[1], width // 2)
+        statement = f'if (!fp::from_half<{wide}>(m, {dst}, {rhs})) return;'
+    elif op == 'vcvtps2ph':
+        vex.reserved()
+        require(len(args) == 3 and (vex.ctrl & 3) == 1 and vex.opcode == 0x1d)
+        dst, src, _ = args
+        if dst.type == X86_OP_MEM:
+            n = width // 2
+            vex.body.append(f'auto* p = m.ram<true>({mem(dst, n)}, {n}); if (!p) return;')
+            dest = 'p'
+        else:
+            dest = xmm(dst, 16)
+        statement = f'if (!fp::to_half<{wide}, {vex.immediate() & 7}>(m, {dest}, {xmm(src)})) return;'
     elif op in ('vroundps', 'vroundpd'):
         vex.reserved()
         require(len(args) == 3)
@@ -94,18 +121,31 @@ def lower(i, operand=None):
         vex.reserved()
         require(len(args) == 2)
         convert = int(op == 'vcvtps2dq')
-        statement = f'if (!fp::convert_ps<{convert}>(m, {xmm(args[0])}, {xmm(args[1])})) return;'
-    elif op in ('vaddss', 'vsubss', 'vmulss', 'vdivss', 'vfmadd213ss', 'vfnmadd213ss'):
+        rhs = xmm(args[1]) if convert else source(args[1])
+        statement = f'if (!fp::convert_ps<{convert}>(m, {xmm(args[0])}, {rhs})) return;'
+    elif op in ('vaddss', 'vsubss', 'vmulss', 'vdivss'):
         require(len(args) == 3)
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), word(args[2])
-        opcode = {'vaddss': 0x58, 'vsubss': 0x5c, 'vmulss': 0x59,
-                  'vdivss': 0x5e, 'vfmadd213ss': 0xa9, 'vfnmadd213ss': 0xad}[op]
+        opcode = {'vaddss': 0x58, 'vsubss': 0x5c, 'vmulss': 0x59, 'vdivss': 0x5e}[op]
         # Preserve the legacy mode while retaining the scoped VEX merge source.
         legacy = op == 'vdivss' and (vex.vex3 or args[2].type == X86_OP_MEM or dst == lhs)
         if legacy:
             statement = f'if (!fp::legacy_div(m, {dst}, {rhs}, {lhs})) return;'
         else:
             statement = f'if (!fp::binary<{opcode}>(m, {dst}, {lhs}, {rhs})) return;'
+    elif op in ('vsqrtps', 'vsqrtpd', 'vsqrtsd', 'vrcpps', 'vrsqrtps', 'vrcpss', 'vrsqrtss'):
+        scalar = int(op.endswith(('ss', 'sd')))
+        require(len(args) == 2 + scalar)
+        if not scalar:
+            vex.reserved()
+        dst, src = xmm(args[0]), xmm(args[-1])
+        merge = xmm(args[1]) if scalar else 0
+        if op.startswith('vsqrt'):
+            ty = 'uint64_t' if op.endswith('d') else 'uint32_t'
+            statement = f'if (!fp::square_root<{ty}, {wide}, {scalar}>(m, {dst}, {src}, {merge})) return;'
+        else:
+            root = int(op.startswith('vrsqrt'))
+            statement = f'fp::estimate<{root}, {scalar}>(m, {dst}, {src}, {merge});'
     elif op == 'vsqrtss':
         require(len(args) == 3)
         xmm(args[1])  # Unused legacy merge input.
@@ -119,9 +159,6 @@ def lower(i, operand=None):
         require(len(args) == 3)
         opcode = {'vaddsd': 0x58, 'vmulsd': 0x59, 'vsubsd': 0x5c, 'vdivsd': 0x5e}[op]
         statement = f'if (!fp::scalar_sd<{opcode}>(m, {xmm(args[0])}, {xmm(args[1])}, {qword(args[2])})) return;'
-    elif op == 'vfmadd213sd':
-        require(len(args) == 3 and w)
-        statement = f'if (!fp::fma_sd(m, {xmm(args[0])}, {xmm(args[1])}, {qword(args[2])})) return;'
     elif op in ('vcvtss2sd', 'vcvtsd2ss'):
         require(len(args) == 3 and args[2].type == X86_OP_REG)
         xmm(args[1])
@@ -133,11 +170,13 @@ def lower(i, operand=None):
         ty = 'float' if op == 'vcvtsi2ss' else 'double'
         value = f'int64_t({qword(args[2], True)})' if w else f'int32_t({word(args[2], True)})'
         statement = f'if (!fp::convert_signed<{ty}>(m, {xmm(args[0])}, {value})) return;'
-    elif op == 'vcvttsd2si':
+    elif op in ('vcvttsd2si', 'vcvtsd2si'):
         vex.reserved()
         bits = 64 if w else 32
         require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == bits//8)
-        statement = f'if (!fp::truncate_sd<int{bits}_t>(m, {gpr(args[0].reg)}, {qword(args[1])})) return;'
+        rounded = int(op == 'vcvtsd2si')
+        require(not rounded or (bits == 32 and args[1].type == X86_OP_REG))
+        statement = f'if (!fp::truncate_sd<int{bits}_t, {rounded}>(m, {gpr(args[0].reg)}, {qword(args[1])})) return;'
     elif op in ('vroundss', 'vroundsd'):
         # The delegated memory form reads a full 16 bytes. Avoid binding a
         # scalar-sized RAM proof to a wider access.

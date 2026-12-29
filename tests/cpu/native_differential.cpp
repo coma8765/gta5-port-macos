@@ -7,6 +7,7 @@
 #include "guest_integer.hpp"
 #include "native_reference.hpp"
 #include <cstdio>
+#include <initializer_list>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -60,6 +61,17 @@ struct Model : State {
 #include "native_permute.hpp"
 struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect, fp_modes; };
 #include "native_differential.hpp"
+
+const Op& fp_op(std::initializer_list<uint8_t> bytes) {
+    for (const auto& op : ops)
+        if (bytes.size() == op.length && !std::memcmp(bytes.begin(), op.bytes, op.length)) return op;
+    throw std::runtime_error("missing floating-point test encoding");
+}
+
+#include "native_arithmetic_checks.hpp"
+#include "native_conversion_checks.hpp"
+#include "native_fma_checks.hpp"
+#include "native_sqrt_checks.hpp"
 static_assert(std::size(ops)*32 <= code_size);
 // Compare the shared VEX operation against Unicorn's independent legacy
 // XMM instructions. Do not call the frontend VEX corrections here.
@@ -185,6 +197,11 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
 
 int main() try {
     check_permutations();
+    check_fma();
+    check_sqrt();
+    check_conversions();
+    check_dot();
+    check_packed_math();
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
     check(uc_mem_map(u,code,code_size+6*4096,5));
@@ -270,6 +287,7 @@ int main() try {
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
                 if (op.fp_modes) {
                     m.scoped_ss = k % 8 != 6;
+                    if (k == 60) m.mxcsr &= ~0x80u; // unmask invalid
                     if (k % 8 == 3) m.mxcsr |= 0x8040; // DAZ + FTZ
                     if (k % 8 == 5) m.mxcsr |= (k & 24) << 10; // RC
                     check(uc_reg_write(u,UC_X86_REG_MXCSR,&m.mxcsr));
@@ -336,18 +354,8 @@ int main() try {
                     std::memcpy(m.bytes.data()+36,&m.lo[2][0],8);
                     check(uc_mem_write(u,data+36,&m.lo[2][0],8));
                 }
-                // (1+2^-23)*(1-2^-23)-1 is -2^-46 only with a fused operation.
-                const bool fused_case = !k && std::strcmp(op.name,"vfmsub213ss xmm0, xmm1, xmm2") == 0;
-                if (fused_case) {
-                    m.lo[0][0] = 0x3f800001;
-                    m.lo[1][0] = 0x3f7ffffe;
-                    m.lo[2][0] = 0x3f800000;
-                    for (unsigned x : {0,1,2}) check(uc_reg_write(u,UC_X86_REG_XMM0+x,m.lo[x]));
-                }
                 const State before = m;
                 op.run(m);
-                if (fused_case && (!m.ok || uint32_t(m.lo[0][0]) != 0xa8800000u))
-                    throw std::runtime_error("non-fused scalar result");
                 if (imc && (m.ok != vex128::available || (m.ok && !k && uint32_t(m.lo[dst][0]) != 0x0b0d090eu)))
                     throw std::runtime_error("incorrect VAESIMC column");
                 if (update && m.ok != (k < 60 || k > 62))
