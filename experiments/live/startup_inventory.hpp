@@ -85,7 +85,7 @@ inline int inspect_startup(const char* source, StartupFinding& finding, Inventor
         if (name == path) return std::move(libc);
         return read_planned_module(*tree, name, remaining);
     }, options);
-    auto issues = startup_blockers(plan);
+    auto issues = startup_blockers(plan, scoped_tls_trap);
     if (finding.reason.empty() && !issues.empty()) {
         std::string_view first = issues.front();
         for (const auto& image : plan.modules) {

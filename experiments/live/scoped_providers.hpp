@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/kernel_wait.hpp"
+#include "runtime/tls_resolver.hpp"
 #include "scoped_fallback.hpp"
 #include "scoped_extensions.hpp"
 #include "scoped_batches.hpp"
@@ -55,6 +56,7 @@ using runtime::scoped_posix_usleep_nid;
 inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
+inline constexpr uint64_t scoped_tls_trap = scoped_services + 0x342;
 inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
 
 inline constexpr uint64_t ajm_offset = 0x6c0;
@@ -364,6 +366,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             install_group(services::scoped_pthread_nids, 0x300);
             static_assert(0x300 + 2 * services::scoped_pthread_nids.size() <= 0x340);
             install_group(std::array{scoped_usleep_nid}, 0x340);
+            dep.exports.push_back({std::string(tls_get_addr_nid), SymbolKind::function, scoped_tls_trap});
             install_group(std::array{scoped_kernel_join_nid, scoped_kernel_exit_nid}, 0x350);
             install_group(services::scoped_event_flag_nids, 0x360);
             install_group(services::scoped_direct_nids, 0x400);

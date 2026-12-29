@@ -154,6 +154,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert error["finding"] == "null_thread_output" and error["status"] == "provider_error"
     assert error["event"] < report["history"][0]["event"]
 
+    # Four startup calls, then 64 create/resolve/join triples. Save immediately
+    # after creating the first worker to reuse a retired CPU slot.
+    tls = root / "tls"
+    state = root / "tls.ps5state"
+    subprocess.run([fixture, tls, "65", "tls"], check=True)
+    (saved,), _ = run(tls, "--checkpoint-save", state, "--checkpoint-after-calls", "197", status=0)
+    assert saved["reason"] == "checkpoint_saved" and saved["workers_started"] == 65, saved
+    (done,), (report,) = run(tls, "--checkpoint-load", state, validate)
+    assert done["reason"] == "unresolved_call" and done["workers_exited"] == 65, done
+    assert report["current"]["nid"] == "BBBBBBBBBBB"
+    worker, main = [row for row in report["history"] if row.get("service") == "__tls_get_addr"]
+    assert worker["thread"] != main["thread"] and worker["result"] != main["result"]
+    address = 0x60000000 - 24 + 8  # main FS minus TLS extent plus index offset
+    assert main["result"] == address and report["current"]["args"][:4] == [address, address, 77, 0]
+
     # A fault between imports must not be attributed to the last provider.
     fault = root / "fault"
     subprocess.run([fixture, fault, "3", "fault"], check=True)

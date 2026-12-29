@@ -50,7 +50,7 @@ struct Capabilities {
     bool indirect_environment{};
     bool eager_environment{};
     bool callback_load{};
-    bool tls_template{};
+    uint64_t tls_resolver{}; // Nonzero for a launcher installing native TLS and its resolver.
 };
 
 // Decode only the straight-line operations whose effects we can prove.

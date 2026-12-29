@@ -27,7 +27,7 @@ constexpr std::string_view validation_category(std::string_view reason) {
         reason.ends_with("_read_denied") || reason.ends_with("_write_denied") ||
         reason.ends_with("_unreadable") || reason.ends_with("_unwritable") ||
         reason.starts_with("unreadable_") || reason.starts_with("unwritable_")) return "memory_access";
-    if (reason == "invalid_scoped_memory_range" || reason == "invalid_scoped_exit_callback" ||
+    if (reason == "invalid_tls_index" || reason == "invalid_scoped_memory_range" || reason == "invalid_scoped_exit_callback" ||
         reason == "invalid_aligned_delete" ||
         reason == "invalid_scan_width" || reason == "invalid_direct_allocation")
         return "invalid_guest_argument";
@@ -59,6 +59,7 @@ constexpr std::string_view validation_service(std::string_view nid) {
     if (nid == "6UgtwV+0zb4") return "scePthreadCreate";
     if (nid == "onNY9Byn-W8") return "scePthreadJoin";
     if (nid == "3kg7rT0NQIs") return "scePthreadExit";
+    if (nid == "vNe1w4diLCs") return "__tls_get_addr";
     if (nid == "3qxgM4ezETA") return "scePthreadAttrSetaffinity";
     if (nid == "m5-2bsNfv7s") return "scePthreadCondattrInit";
     if (nid == "WKAXJ4XBPQ4") return "scePthreadCondWait";

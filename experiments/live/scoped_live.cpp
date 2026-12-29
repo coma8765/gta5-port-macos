@@ -333,7 +333,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
     }
     for (const auto& [pc, object] : objects.traps()) allowed.push_back({pc, pc + 1});
-    ScopedWorkers workers(engine, plan.modules.front());
+    ScopedWorkers workers(engine, plan.modules);
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
     allowed.push_back({ScopedThreadExit::stop, ScopedThreadExit::stop + 1});
     constexpr auto growth_stub = callbacks + 0x100;
@@ -1531,6 +1531,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     const auto us = ((period - phase) * 1000000 + scale - 1) / scale;
                     if (session.waits.delay(event, progress.caller, uint32_t(us))) continue;
                 }
+            } else if (pc == scoped_tls_trap && nid == tls_get_addr_nid && b.required.module == "libkernel.prx") {
+                value = tls_get_addr(engine.memory(), workers.tls_layout(), context.worker.fs, regs);
             } else if (const auto operation = registry.wait(pc)) {
                 const bool fallback = pc >= fallback_base && pc < fallback_end;
                 if (fallback) checked_fallback_offer(pc, b);

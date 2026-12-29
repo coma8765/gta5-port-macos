@@ -20,7 +20,6 @@ struct NativePrefix {
     uint64_t resume_pc; // Caller return address, distinct from INT3 resume RIP.
 };
 
-inline constexpr uint64_t main_thread_fs = 0x60000000;
 // Borrows the validated mapping through relocation and thread setup.
 struct NativeProcess {
     const loader::Mapping& image;

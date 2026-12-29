@@ -2,6 +2,7 @@
 
 #include "profile.hpp"
 #include "scoped_thread_exit.hpp"
+#include "runtime/native_tls.hpp"
 #include "services/fallback_kernel.hpp"
 #include "services/scoped_posix.hpp"
 #include "services/scoped_thread_attrs.hpp"
@@ -9,10 +10,10 @@
 
 #include <algorithm>
 #include <bit>
-#include <vector>
+#include <span>
 
 namespace ps5::runtime::live_profile {
-// One per prepared image, before any guest instruction. The image and engine
+// One per prepared plan, before any guest instruction. The images and engine
 // outlive this object. Keep the original first 64 allocations. Once full,
 // the scheduler can lend a retired CPU slot and its guarded stack range.
 // A new TLS address gives every lifetime a distinct guest pthread handle.
@@ -43,14 +44,9 @@ private:
         return tls_base + (index - max_workers + 1) * tls_stride - 2 * page;
     }
     cpu::Engine& engine;
-    const loader::Mapping& image;
-    std::vector<uint8_t> initial;
-    uint64_t block{};
+    std::span<const loader::Mapping> images;
+    NativeTlsTemplate tls;
     unsigned created{};
-
-    bool executable(uint64_t entry) const {
-        return ScopedThreadExit::executable(image, entry);
-    }
 
 public:
     // The relocated TLS template is frozen before restoring mutable guest pages.
@@ -59,22 +55,16 @@ public:
         if (created > max_workers + generations) throw std::runtime_error("checkpoint_worker_limit");
     }
 
-    ScopedWorkers(cpu::Engine& cpu, const loader::Mapping& main) : engine(cpu), image(main) {
-        // As in scoped_entry, freeze relocated tdata, never a running
-        // thread's mutable TLS. A fresh zeroed mapping supplies tbss.
-        if (const auto& t = image.module.tls) {
-            const auto align = std::max<uint64_t>(1, t->align);
-            if (!std::has_single_bit(align) || align > 8192 || t->memsz > (1u << 20) ||
-                t->filesz > t->memsz || t->vaddr > UINT64_MAX - image.bias)
-                throw std::runtime_error("invalid_worker_tls");
-            block = (t->memsz + align - 1) & ~(align - 1);
-            initial.resize(t->filesz);
-            if (!initial.empty() && engine.memory().read(image.bias + t->vaddr, initial) != cpu::CopyResult::ok)
-                throw std::runtime_error("invalid_worker_tls_template");
-        }
+    ScopedWorkers(cpu::Engine& cpu, std::span<const loader::Mapping> modules)
+        : engine(cpu), images(modules), tls(cpu, modules, arena + stride - 2 * page) {
+        if (images.empty()) throw std::runtime_error("missing_entry");
         // prepare_scoped_entry owns the immutable RX callback page.
         ScopedThreadExit::install(engine);
     }
+
+    ScopedWorkers(cpu::Engine& cpu, const loader::Mapping& main) : ScopedWorkers(cpu, {&main, 1}) {}
+
+    const NativeTls& tls_layout() const { return tls.layout; }
 
     // AnyPS5 7251c7a8 Pthread/src/Thread.cpp:73,302-319,1424-1455.
     // Return POSIX errno. Only the named interfaces consume the fifth arg.
@@ -87,7 +77,7 @@ private:
     uint32_t create_impl(const services::ScopedThreadAttrs& attrs, const cpu::Registers& r,
                          bool named, Worker& out, uint64_t* selected, const Worker* retired) {
         auto& memory = engine.memory();
-        if (!r.rdi || !executable(r.rdx)) return 22;
+        if (!r.rdi || !ScopedThreadExit::executable(images.front(), r.rdx)) return 22;
         if (r.rsi && (r.rsi < r.rdi ? r.rdi - r.rsi : r.rsi - r.rdi) < 8) return 22;
         services::ScopedThreadAttrs::Attributes a;
         if (auto error = attrs.for_create(memory, r.rsi, a)) return error;
@@ -122,13 +112,15 @@ private:
         const auto size = (a.stack_size + guard_size - 1) & ~(guard_size - 1);
         const auto end = bottom + size;
         const auto fs = retired ? next_fs(created) : base + stride - page * 2;
-        const auto tls = (block + page - 1) & ~(page - 1);
-        for (const auto& s : image.module.segments) {
-            const auto start = image.bias + s.vaddr;
-            auto overlaps = [&](uint64_t low, uint64_t high) {
-                return s.memsz && start < high && (start >= low || s.memsz > low - start);
-            };
-            if (overlaps(base, base + stride) || overlaps(fs - tls, fs + page)) return 35;
+        const auto pages = tls.layout.pages;
+        for (const auto& image : images) {
+            for (const auto& s : image.module.segments) {
+                const auto start = image.bias + s.vaddr;
+                auto overlaps = [&](uint64_t low, uint64_t high) {
+                    return s.memsz && start < high && (start >= low || s.memsz > low - start);
+                };
+                if (overlaps(base, base + stride) || overlaps(fs - pages, fs + page)) return 35;
+            }
         }
         // Engine mapping/context failures abort the session, never publish
         // a partial handle or retry with a partially mapped worker slot.
@@ -145,15 +137,13 @@ private:
                 (!original && !newer))
                 throw std::runtime_error("invalid_retired_worker");
             if ((r.rdi < retired->top && r.rdi + 7 >= bottom) ||
-                (r.rdi < old + page && r.rdi + 7 >= old - tls)) return 14;
+                (r.rdi < old + page && r.rdi + 7 >= old - pages)) return 14;
             engine.unmap_data(bottom, retired->top - bottom);
-            engine.unmap_data(old - tls, tls + page);
+            engine.unmap_data(old - pages, pages + page);
         } else engine.map(base, guard_size, 0);
         engine.map(bottom, size, 6);
-        engine.map(fs - tls, tls + page, 6);
-        if (!initial.empty()) engine.write(fs - block, initial);
+        tls.install(engine, fs);
         const auto handle = std::bit_cast<Word>(fs);
-        engine.write(fs, handle);
         engine.write(end - 8, std::bit_cast<Word>(return_trap));
         const cpu::Registers entry{.rip = r.rdx, .rsp = end - 8, .fs = fs, .rdi = r.rcx};
         const auto thread = retired ? retired->thread : engine.create(entry);

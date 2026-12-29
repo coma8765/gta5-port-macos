@@ -76,7 +76,7 @@ struct PreparedStartup {
 // Apply a checked plan to already mapped modules. The owner must separately
 // verify backing storage and ABI for every runtime data provider it admits.
 void relocate(cpu::Engine&, const loader::Plan&, PreparedStartup&,
-              std::span<const uint64_t> verified_data = {});
+              std::span<const uint64_t> verified_data = {}, uint64_t tls_resolver = 0);
 
 // Generated ELF qualification only. Supply a fresh engine and immutable inputs.
 // Discard the engine on failure. No private ABI or service emulation.

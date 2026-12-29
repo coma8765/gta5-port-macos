@@ -55,6 +55,8 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
         check((next == writes.end() || *next - b.target >= 8) &&
               (next == writes.begin() || b.target - *std::prev(next) >= 8), "overlapping_relocations");
         writes.emplace_hint(next, b.target);
+        // startup_blockers verified this local module ID. It has no callable provider.
+        if (r.type == 16) continue;
         if (r.type == 8) {
             check(!r.plt && !r.symbol && !b.selected && b.decision == BindingDecision::relative &&
                   b.value == Relative{r.vaddr, r.addend}.value(image.bias), "invalid_relative");
@@ -103,7 +105,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     using scoped_detail::check;
     const auto process = verify_native_process(plan, elf, {
         .indirect_environment = true, .eager_environment = true,
-        .callback_load = true, .tls_template = true});
+        .callback_load = true, .tls_resolver = scoped_tls_trap});
     const auto& image = plan.modules.front();
     const auto& m = image.module;
     constexpr uint64_t limit = 1ull << 47;
@@ -171,7 +173,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     startup.origin = gpu::Origin::live;
     auto verified = objects.addresses();
     verified.push_back(guard);
-    relocate(engine, plan, startup, verified);
+    relocate(engine, plan, startup, verified, scoped_tls_trap);
     services::verify_runtime_objects(engine.memory(), plan);
     // Multiple slots may share one trap. Keep the exact CRT slot for the
     // first-call check even when another alias appears later in the plan.
