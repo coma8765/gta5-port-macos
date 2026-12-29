@@ -118,7 +118,7 @@ class Snapshotter {
     ShaderOwner shader_owner;
     std::map<Pair,std::array<Word,2>> empty_fetches;
     std::set<Pair> programs, legacy_primitives;
-    std::map<Pair, gpu::IndexedFetchLayout> layouts;
+    std::map<Pair, gpu::IndexedCaptureLayout> layouts;
     size_t index_budget = gpu::generic_vertex_budget;
     static constexpr size_t read_limit = 128ull << 20;
     size_t read_budget = read_limit;
@@ -260,7 +260,7 @@ class Snapshotter {
         return p ? Pair{slot,(*p)[0],slot+1,(*p)[1]} : Pair{};
     }
 
-    const gpu::IndexedFetchLayout* layout(const Registers& state, Word slot) const {
+    const gpu::IndexedCaptureLayout* layout(const Registers& state, Word slot) const {
         const auto it = layouts.find(program_pair(state,slot));
         return it == layouts.end() ? nullptr : &it->second;
     }
@@ -301,7 +301,8 @@ class Snapshotter {
                     });
                 if (!verified) return;
                 gpu::Resource h{r.header,{image.begin(),image.end()}};
-                if (auto l = gpu::indexed_fetch_layout(h,slot,key[1],key[3]))
+                if (auto l = gpu::indexed_capture_layout(h,slot,key[1],key[3]);
+                    l && (!l->extended_words || independent_vm))
                     layouts.emplace(key,std::move(*l));
                 else if (slot == 0xc8 && shader_owner && shader_owner(r.header,image.size(),false) &&
                          shader_owner(r.code,n,true) && gpu::program_detail::read_field(h,8,8)) {
@@ -541,25 +542,21 @@ class Snapshotter {
         const auto empty = empty_fetches.find(program_pair(state,0xc8));
         const bool inactive = !compute && !indexed && empty != empty_fetches.end() &&
                               at<2>(state.sh,0x8a) == empty->second;
-        const auto vertex = indexed ? layout(state,0xc8) : nullptr;
+        const auto primitive = indexed ? layout(state,0xc8) : nullptr;
+        const auto vertex = primitive ? &primitive->direct : nullptr;
         const auto pixel = indexed ? layout(state,8) : nullptr;
-        for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
-            if ((bank == 0x240) != compute || (bank == 0x8c && inactive)) continue;
-            // COMPUTE_PGM_RSRC2 limits live user SGPRs. A short launch
-            // must not complete a descriptor with an inherited tail.
-            const auto declared = bank == 0x8c ? vertex : bank == 0xc ? pixel : nullptr;
-            const Word bound = declared ? user_count(state,bank-1) :
-                               compute && resource ? (resource->front() >> 1) & 31 : 32;
+        auto scan_bank = [&](Word bank, const Registers::Bank& words,
+                             const gpu::IndexedFetchLayout* declared, Word bound) {
             for (Word i = 0; i + 4 <= bound; i += 4) {
                 if (declared && !declared->direct_buffers[i] && !declared->direct_images[i]) continue;
-                const auto desc = at<4>(state.sh, bank + i);
+                const auto desc = at<4>(words, bank + i);
                 if (!desc) continue;
                 auto& d = *desc;
                 const auto stride = d[1] >> 16;
                 const auto address = pointer(d) & 0xffffffffffffull;
                 auto image_words = [&] {
                     return i + 8 <= bound && (!declared || declared->direct_images[i])
-                        ? at<8>(state.sh, bank + i) : std::nullopt;
+                        ? at<8>(words, bank + i) : std::nullopt;
                 };
                 // Display draws consume exactly one four-column matrix at
                 // the head of the eight-word vertex user bank. A matching
@@ -583,9 +580,9 @@ class Snapshotter {
                         continue;
                     }
                 }
-                // Capture only registered direct pixel inputs. Unknown controls
+                // Capture only declared pixel inputs. Unknown controls
                 // continue through the ordinary descriptor checks below.
-                if (indexed_inputs && indexed && bank==0xc && pixel && pixel->direct_images[i] &&
+                if (indexed_inputs && indexed && bank==0xc && declared && declared->direct_images[i] &&
                     ((d[3]==0xd0900fac && (d[1]&~0xc00000ffu)==(50u<<20)) ||
                      (d[3]==0x90500204 && (d[1]&~0xc00000ffu)==(1u<<20)))) {
                     const auto image=image_words();
@@ -649,14 +646,49 @@ class Snapshotter {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
-                    if (independent_vm && bank == 0xc && pixel && pixel->direct_images[i] &&
-                        (*image)[6] && ordered_dcc_sample(state,*pixel,bound,*image)) continue;
+                    if (independent_vm && bank == 0xc && pixel && !pixel->extended_words &&
+                        declared->direct_images[i] && (*image)[6] &&
+                        ordered_dcc_sample(state,*declared,bound,*image)) continue;
                     try {
                         auto t = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
                         fetch(t.address, t.size);
                     } catch (const gpu::Error&) { missing((address << 8) & 0xffffffffffffull, 4); }
                 }
             }
+        };
+        for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
+            if ((bank == 0x240) != compute || (bank == 0x8c && inactive)) continue;
+            // COMPUTE_PGM_RSRC2 limits live user SGPRs. A short launch
+            // must not complete a descriptor with an inherited tail.
+            const auto declared = bank == 0x8c ? vertex : bank == 0xc && pixel ? &pixel->direct : nullptr;
+            const Word bound = declared ? user_count(state,bank-1) :
+                               compute && resource ? (resource->front() >> 1) & 31 : 32;
+            if (bank != 0xc || !pixel || !pixel->extended_words) {
+                scan_bank(bank,state.sh,declared,bound);
+                continue;
+            }
+            const auto slot = pixel->pointer_slot;
+            const auto ptr = at<2>(state.sh,bank+slot);
+            const size_t bytes = 4 * pixel->extended_words;
+            if (!ptr || slot+2 > bound || !pointer(*ptr) || pointer(*ptr)%4 ||
+                pointer(*ptr) > (Address{1}<<48)-bytes)
+                throw gpu::Error{"invalid_indexed_extended_pointer",draw};
+            for (Word i=0; i<32; i+=4) {
+                if (declared->direct_images[i] && (i+8 > bound || !at<8>(state.sh,bank+i)))
+                    throw gpu::Error{"invalid_indexed_extended_bank",draw};
+                if ((declared->direct_buffers[i] || declared->direct_samplers[i]) &&
+                    (i+4 > bound || !at<4>(state.sh,bank+i)))
+                    throw gpu::Error{"invalid_indexed_extended_bank",draw};
+            }
+            scan_bank(bank,state.sh,declared,bound);
+            const auto table = fetch(pointer(*ptr),bytes);
+            if (table.empty()) continue; // fetch recorded the missing range
+            // Materialize before walking any descriptors. A subsequent
+            // fetch may replace the span containing the table itself.
+            Registers::Bank extended;
+            for (Word i=0; i<pixel->extended_words; ++i)
+                std::memcpy(&extended[bank+i],table.data()+4*i,4);
+            scan_bank(bank,extended,&pixel->extended,pixel->extended_words);
         }
         if (compute) return;
         // Legacy observation without a primitive program uses the old
@@ -745,7 +777,8 @@ class Snapshotter {
         auto offset = at<1>(state.uc, 0x24a);
         auto user = at<8>(state.sh, 0x8c);
         if (!primitive || !resource || !topology || topology->front() != 4 || !offset) return;
-        const auto declared = layout(state,0xc8);
+        const auto primitive_layout = layout(state,0xc8);
+        const auto declared = primitive_layout ? &primitive_layout->direct : nullptr;
         const auto bound = user_count(state,0x8b);
         if (declared) {
             if (declared->buffers+2 > bound || declared->attributes+2 > bound) return;
