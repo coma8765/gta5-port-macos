@@ -443,7 +443,7 @@ Report preflight(const std::filesystem::path& source, Request request, const loa
         descriptor(j, app);
         if (request == Request::inspect) {
 #ifdef __APPLE__
-            if (cold_selection_enabled()) {
+            if (cold_selection_enabled() || static_selection_enabled()) {
                 uint64_t remaining = module_read_budget;
                 const auto file = read_planned_module(*tree, app.entry, remaining);
                 if (!file) throw std::runtime_error("missing_entry");

@@ -177,6 +177,17 @@ if(PS5_ARM_SERVICE_PROBE AND NOT PS5_FEXCORE)
 endif()
 option(PS5_ARM_WINDOW_REPLAY "Measure sampled native window hits in memory" OFF)
 set(PS5_ARM_NATIVE_HEADER "" CACHE FILEPATH "Trusted private generated ARM64 program")
+option(PS5_ARM_STATIC_LAUNCH "Prepare signed, selection-specific ARM workers in a local Release build" OFF)
+if(PS5_ARM_STATIC_LAUNCH)
+    if(NOT PS5_FEXCORE OR NOT PS5_FEX_CHECKED_IR OR NOT BUILD_TESTING
+       OR NOT CMAKE_GENERATOR STREQUAL "Unix Makefiles" OR NOT CMAKE_BUILD_TYPE STREQUAL "Release"
+       OR PS5_ARM_NATIVE_HEADER OR PS5_ARM_NATIVE_HEADERS OR PS5_ARM_WARM_HEADERS OR PS5_ARM_NATIVE_FIXTURE
+       OR PS5_FEX_STATIC_HEADER OR PS5_FEX_REGIONS_FIXTURE OR PS5_SSH_BENCH OR PS5_CPU_AUTO_PGO)
+        message(FATAL_ERROR "Static launch requires a clean Release Unix Makefiles build with checked FEX and automatic PGO disabled")
+    endif()
+    set(PS5_ARM_NATIVE_HEADER "${PROJECT_SOURCE_DIR}/src/cpu/static_unbound.hpp")
+    set_property(TARGET ps5_cpu PROPERTY EXPORT_COMPILE_COMMANDS ON)
+endif()
 # Peek only at the generated preamble. Keep standalone, fixture and diagnostic
 # builds unchanged and let an explicit CMake cache setting win.
 set(arm_combined_default OFF)
@@ -188,11 +199,17 @@ if(PS5_FEXCORE AND PS5_ARM_NATIVE_HEADER AND EXISTS "${PS5_ARM_NATIVE_HEADER}"
         set(arm_combined_default ON)
     endif()
 endif()
+if(PS5_ARM_STATIC_LAUNCH)
+    set(arm_combined_default ON)
+endif()
 option(PS5_ARM_SERVICE_RESUME "Reuse checked resident controls after a native service" ${arm_combined_default})
 if(PS5_ARM_SERVICE_RESUME AND NOT PS5_FEXCORE)
     message(FATAL_ERROR "Service resume requires checked FEX")
 endif()
 option(PS5_ARM_FIXED_PAGES "Share proved fixed read pages within a native dispatch" ${arm_combined_default})
+if(PS5_ARM_STATIC_LAUNCH AND (NOT PS5_ARM_FIXED_PAGES OR NOT PS5_ARM_SERVICE_RESUME))
+    message(FATAL_ERROR "Static launch requires fixed pages and service resume")
+endif()
 if(PS5_ARM_MEMORY_SAMPLE AND (NOT PS5_FEXCORE OR NOT PS5_ARM_PC_SAMPLE OR
                             PS5_ARM_MEMORY_STATS OR PS5_ARM_FIXED_PAGES OR PS5_ARM_WINDOW_REPLAY))
     message(FATAL_ERROR "ARM memory sampling requires checked FEX and PC sampling without counters, fixed pages or window replay")

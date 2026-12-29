@@ -14,6 +14,11 @@ inline bool cold_selection_enabled() {
     return option && std::string_view(option) == "1";
 }
 
+inline bool static_selection_enabled() {
+    const char* option = std::getenv("PS5_EXPERIMENT_ARM_STATIC");
+    return option && std::string_view(option) == "1";
+}
+
 inline std::string source_sha256(const auto& bytes) {
     std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
     if (bytes.size() > UINT32_MAX) throw std::runtime_error("image_limit");
@@ -30,7 +35,7 @@ inline std::string source_sha256(const auto& bytes) {
 // The picker pins the entry bytes, independent of compatibility routing or title
 // metadata. Consume this single-worker assertion before spawning qualification.
 inline std::string take_selected_executable() {
-    if (!cold_selection_enabled()) return {};
+    if (!cold_selection_enabled() && !static_selection_enabled()) return {};
     constexpr auto key = "PS5_SELECTED_EXECUTABLE_SHA256";
     const char* digest = std::getenv(key);
     if (!digest) return {};

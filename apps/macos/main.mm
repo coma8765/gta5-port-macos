@@ -12,6 +12,7 @@
 #include "samples.hpp"
 
 #include <cmath>
+#include "runtime/selected_executable.hpp"
 #import "GeneratedReport.h"
 
 // CI distributions keep the signed app and its writable worker tree together.
@@ -451,7 +452,7 @@ struct ReplaySession {
     _draw.enabled = _sample.enabled = !busy && _viewport.device;
 #ifdef LIVE_RUNNER
     _prepare.enabled = _launch.enabled = !busy && _source.canLaunch;
-    _mode.enabled = _launch.enabled && !_source.url.hasDirectoryPath;
+    _mode.enabled = _launch.enabled && !_source.url.hasDirectoryPath && !ps5::runtime::static_selection_enabled();
 #else
     _prepare.enabled = _launch.enabled = _mode.enabled = NO;
 #endif
@@ -568,7 +569,7 @@ struct ReplaySession {
 - (void)selectSource:(NSURL *)url {
     if (_busy || _quitting || ![_source select:url]) return;
 #ifdef LIVE_RUNNER
-    if (url.hasDirectoryPath) {
+    if (url.hasDirectoryPath || ps5::runtime::static_selection_enabled()) {
         [_mode selectItemAtIndex:0];
         [self modeChanged:nil];
     }
@@ -759,6 +760,7 @@ struct ReplaySession {
     _caption.stringValue = @"No frame submitted";
     [self setBusy:YES];
     _status.stringValue = _runtimeProbe ? @"Starting generated runtime probe…" :
+        sender == _launch && ps5::runtime::static_selection_enabled() ? @"Preparing ARM code and starting guest…" :
         sender == _launch ? @"Qualifying CPU and starting guest…" :
         [sender.title stringByAppendingString:@"…"];
     NSString *invocation = [args componentsJoinedByString:@"\n"];

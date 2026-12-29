@@ -589,7 +589,9 @@ static constexpr Program programs[] = {{spans, entries,
 #endif
 }};
 #endif
-#ifdef PS5_ARM_WARM_MODULES
+#ifdef PS5_ARM_STATIC_UNBOUND
+static_assert(std::size(programs) == 0);
+#elif defined(PS5_ARM_WARM_MODULES)
 static_assert(std::size(bindings) > 0 && std::size(programs) == 0);
 #else
 static_assert(std::size(programs) > 0);

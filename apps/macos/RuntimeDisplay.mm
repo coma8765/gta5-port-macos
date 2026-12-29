@@ -45,7 +45,7 @@ struct Output {
         _view = view;
         _channel = channel;
         _generated = generated;
-        if (ps5::runtime::cold_selection_enabled()) _work = dispatch_group_create();
+        if (ps5::runtime::cold_selection_enabled() || ps5::runtime::static_selection_enabled()) _work = dispatch_group_create();
         _resize = [resize copy];
         _update = [update copy];
         _failure = [failure copy];
