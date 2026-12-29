@@ -364,6 +364,22 @@ struct Builder {
         if (i>=s.size() || (movzx && s[i]>=0xc0)) return 0;
         const unsigned modrm=s[i++];
         const unsigned rm=(modrm&7) | ((rex&1)<<3), reg=((modrm>>3)&7) | ((rex&4)<<1);
+        // SUB r32,m32 only. Resolve the address from the original bank
+        // before committing a destination that may alias base or index.
+        if (modrm<0xc0 && op==0x2b && !wide) {
+            if (b.count) return 0;
+            const auto m=decode_operand(s);
+            if (!m.length || m.width!=4 || m.store) return 0;
+            b.operand=m;
+            load(m.reg,8,false);
+            word(0x88dffc29); // LDAR W9,[X1]
+            word(0x4b09010a); // SUB W10,W8,W9
+            store(m.reg,10);
+            word(0xa900244a); // STP X10,X9,[X2] for arithmetic flags
+            b.flags=Flags::sub;
+            b.bits=32;
+            return m.length;
+        }
         if (modrm<0xc0) {
             // A data operand is a separate block. A failed proof cannot
             // skip a prior register change or replay a completed store.
@@ -889,8 +905,15 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
                 if (!b->vector && (addr & (m.width-1))) {
                     first_guest();
-                    access.unaligned(p, bank.gpr[m.reg], m.width, m.store);
-                    if (m.opcode==0x63) bank.gpr[m.reg]=integer::sext(bank.gpr[m.reg],32);
+                    auto& dst=bank.gpr[m.reg];
+                    if (m.opcode==0x2b) {
+                        uint64_t rhs{};
+                        access.unaligned(p,rhs,4,false);
+                        dst=integer::add(bank.flags,dst,rhs,32,true);
+                    } else {
+                        access.unaligned(p,dst,m.width,m.store);
+                        if (m.opcode==0x63) dst=integer::sext(dst,32);
+                    }
                     bank.pc = b->end;
                     --bank.left;
                     ++s.charges;
