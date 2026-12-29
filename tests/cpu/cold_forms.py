@@ -48,7 +48,7 @@ if __name__ == '__main__':
         'vex': ('vaddss', 32, 'reg', 'semantics'),
         'wide': ('vxorps', 256, 'reg', 'semantics'),
         'memory': ('mov_store', 64, 'base', 'memory'),
-        'sib': ('movzx', 8, 'sib', 'semantics'),
+        'sib': ('movsx', 8, 'sib', 'semantics'),
         'unknown': ('unknown', 0, 'unknown', 'semantics'),
     }.items():
         _, report = run(name)

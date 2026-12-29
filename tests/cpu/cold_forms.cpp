@@ -22,7 +22,7 @@ constexpr Case cases[]{
     {"vex",   {0xc5,0xf2,0x58,0xc2,0xcc}},    // VADDSS XMM0,XMM1,XMM2
     {"wide",  {0xc5,0xf4,0x57,0xc2,0xcc}},    // VXORPS YMM0,YMM1,YMM2
     {"memory",{0x48,0x89,7,0xcc}},             // MOV [RDI],RAX on a read-only page
-    {"sib",   {0x0f,0xb6,4,0x07,0xcc}},       // MOVZX EAX,byte [RDI+RAX]
+    {"sib",   {0x0f,0xbe,4,0x07,0xcc}},       // MOVSX EAX,byte [RDI+RAX]
     {"unknown",{0x9f,0xcc}},                   // LAHF
 };
 constexpr uint64_t code=0x19c0000, data=code+0x4000;
