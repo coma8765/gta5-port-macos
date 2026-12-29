@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -12,7 +13,8 @@ import tempfile
 import time
 
 from frame_manifest import capture_identity, require, sha
-from metal_pack import MetalCompiler, save_json
+from metal_pack import MetalCompiler, json_bytes, save_json
+from metal_artifact_cache import StagedCache
 from prove_dynamic_storage import prepare_proof
 
 
@@ -120,7 +122,9 @@ class LiveExporter:
             # No scripts or modules are loaded from the cache configuration.
             _, cache, owner = config.read_text().splitlines()
             require(Path(cache).is_absolute() and Path(owner) == work.parent, "invalid_metal_cache_config")
-            self.cache = Path(cache)
+            # Read shared hits now. Only the session owner can admit a
+            # finished draw after checking its bindings and replay.
+            self.cache = StagedCache(Path(cache), work / "pending")
         self.compiler = None
 
     def prepare(self):
@@ -128,7 +132,11 @@ class LiveExporter:
         if self.compiler and self.compiler.bin == metal and self.compiler.current():
             return
         started = time.monotonic_ns()
-        compiler = MetalCompiler(self.work / "metal-build/translate_stage", self.spirv, metal)
+        jobs = os.environ.get("PS5_WINDOW_SHADER_JOBS", "8")
+        require(jobs in tuple("12345678"), "invalid_metal_jobs")
+        compiler = MetalCompiler(self.work / "metal-build/translate_stage", self.spirv, metal, int(jobs))
+        pin = sha(json_bytes(compiler.identity.toolchain))
+        print(f"RT_EXPORT_IDENTITY toolchain_sha256={pin}", file=sys.stderr, flush=True)
         compiler.prepare_headers(self.scratch / f"headers-{started}")
         self.compiler = compiler
         print(f"RT_EXPORT_SETUP elapsed_us={(time.monotonic_ns() - started) // 1000}",
@@ -138,6 +146,10 @@ class LiveExporter:
         root = self.work.parent / "projected" if projected else self.work.parent
         require(frame.parent == root and frame.resolve(strict=True) == frame, "invalid_shader_request_path")
         check_unpublished(frame)
+        # A refused projection can be followed by a full request. Never
+        # promote scratch belonging to an earlier attempt.
+        if isinstance(self.cache, StagedCache) and self.cache.pending.exists():
+            shutil.rmtree(self.cache.pending)
         digest = request_digest(frame, projected)
         self.prepare()
         capture = frame / "frame.ps5s"

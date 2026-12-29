@@ -39,7 +39,9 @@ inline ScopedSyncResult stage_automatic_labels(const gpu::FrameCommands& frame,
 inline ScopedGraphicsResult execute_scoped_automatic(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, gpu::SubmissionCapture& capture,
         uint64_t descriptor, auto&& owned, auto&& flip_ticks, QueueCompletion& completions,
-        uint32_t suspended_serial, const SessionRender& render, bool* varied, bool skip_draw) {
+        uint32_t suspended_serial, const SessionRender& render, bool* varied, bool skip_draw,
+        std::stop_token stop) {
+    if (stop.stop_requested()) throw std::runtime_error("cancelled");
     if (!skip_draw && !render) throw std::runtime_error("session_shader_library_required");
     auto inputs = capture_automatic_inputs(engine, mappings, shaders, capture, owned, descriptor);
     const auto& frame = inputs.frame;
@@ -56,16 +58,17 @@ inline ScopedGraphicsResult execute_scoped_automatic(cpu::Engine& engine, const 
     for (const auto& backing : inputs.sampled)
         journal.protect_image(backing.resource.address, backing.resource.bytes.size());
 
-    // Diagnostic only. Keep synchronization writes and flip notifications,
-    // but no draw, attachment writeback, readback or host presentation.
-    if (skip_draw) {
-        const auto sync = stage_automatic_labels(frame, capture.commands, journal);
+    auto publish = [&](const gpu::WordBuffer& commands) {
+        const auto sync = stage_automatic_labels(frame, commands, journal);
         const auto ticks = flip_ticks();
-        completions.publish(ticket, [&] { journal.commit(); }, [&](uint32_t index) noexcept {
+        completions.publish(ticket, [&] { journal.commit(stop); }, [&](uint32_t index) noexcept {
             video.retire_validated_flip(index, flip.argument, ticks);
         });
-        return {sync, flip.handle, flip.buffer, flip.argument};
-    }
+        return sync;
+    };
+    // Diagnostic only. Keep synchronization writes and flip notifications,
+    // but no draw, attachment writeback, readback or host presentation.
+    if (skip_draw) return {publish(capture.commands), flip.handle, flip.buffer, flip.argument};
 
     Result result;
     result.submission_registration = registration;
@@ -90,16 +93,16 @@ inline ScopedGraphicsResult execute_scoped_automatic(cpu::Engine& engine, const 
     recording.enriched.emplace(std::move(capture));
     const RealtimeSubmission submission{*recording.enriched, registration, frame, attachment,
                                         recording.sampled_backings, resumed, result};
-    const auto completed = render(submission, engine);
-    for (const auto& resource : completed.resources) {
-        if (resource.address % 65536 == 0 && resource.bytes.size() % 65536 == 0)
-            journal.stage_chain_surface(resource.address, resource.bytes);
-        else journal.stage(resource.address, resource.bytes);
-    }
-    const auto sync = stage_automatic_labels(frame, submission.capture.commands, journal);
-    const auto ticks = flip_ticks();
-    completions.publish(ticket, [&] { journal.commit(); }, [&](uint32_t index) noexcept {
-        video.retire_validated_flip(index, flip.argument, ticks);
+    if (stop.stop_requested()) throw std::runtime_error("cancelled");
+    ScopedSyncResult sync;
+    const auto completed = render(submission, engine, stop, [&](const RealtimeCompletion& frame) {
+        if (stop.stop_requested()) throw std::runtime_error("cancelled");
+        for (const auto& resource : frame.resources) {
+            if (resource.address % 65536 == 0 && resource.bytes.size() % 65536 == 0)
+                journal.stage_chain_surface(resource.address, resource.bytes);
+            else journal.stage(resource.address, resource.bytes);
+        }
+        sync = publish(submission.capture.commands);
     });
     if (varied) *varied = gpu::indexed_rgb_varies(completed.rgba);
     return {sync, flip.handle, flip.buffer, flip.argument, completed.gpu_us};

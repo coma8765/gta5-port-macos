@@ -80,35 +80,100 @@ under `$PREFIX/shader-tools`.
 cmake --install "$BUILD" --component window-shader-worker --prefix "$PREFIX"
 cmake -S . -B "$BUILD" -DPS5_WINDOW_SHADER_TOOLS="$PREFIX/shader-tools" \
   -DPS5_WINDOW_SHADER_WORKER="$PREFIX/shader-tools/anyps5/live_export_worker.py"
-cmake --build "$BUILD" --target ps5_live
+cmake --build "$BUILD" --target ps5_ui
 ```
 
 ## Automatic picker
 
-The macOS picker and `ps5_live --window "$IMAGE" --auto` use the same
-shader configuration. The signed static worker inherits it too. By default
-the renderer reads `optimized/index.json` beside the build directory.
-Automatic uses the build's shared shader tools for misses. To override the
-binary root for a diagnostic run, start the picker with an absolute path.
+**Automatic → Launch** runs `ps5_live --window "$IMAGE" --auto` with the
+build's [shared shader tools](#shared-shader-tools). The signed static
+worker inherits the same configuration. The picker supplies no shader
+arguments. A trusted version 2 `optimized/index.json` beside the build
+directory remains usable. An absent index permits on-demand compilation.
+A malformed index stops setup. Repair the index or use a separate build
+under a clean parent to leave an existing library intact.
+
+For a clean test, point `TOOL_ROOT` at the absolute shared installation
+above. Use the [Release prerequisites](../../README.md#build-and-test).
+The generated checks exercise the tools and Metal readback without a game.
+Use the same build directory for both launches.
 
 ```sh
-PS5_WINDOW_SHADER_EXPORTER="$EXPORTER" \
-  build-live-window/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui
+umask 077
+ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ps5-picker.XXXXXXXX") || exit 1
+BUILD="$ROOT/build"
+unset PS5_WINDOW_SHADER_EXPORTER
+python3 -B tools/anyps5/test_frame_export.py --worker "$TOOL_ROOT"
+python3 -m pip install --target "$BUILD/deps" unicorn==2.1.4
+curl -fL https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4 \
+  -o "$BUILD/deps/unicorn-2.1.4.tar.gz"
+cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_WINDOW_SHADER_TOOLS="$TOOL_ROOT"
+cmake --build "$BUILD" --target ps5_ui automatic_renderer_test --parallel 3
+ctest --test-dir "$BUILD" --output-on-failure --no-tests=error -R '^live[.]window[.]automatic_'
+"$BUILD/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui"
 ```
 
-The explicit `--shader-exporter DIR` option uses the same layout. Both
-overrides keep the build's worker and interpreter fixed. If the default
-installation is absent or incomplete, Automatic keeps the prepared
-library path. A missing translation then stops the run with
-`realtime_shader_compiler_unavailable`. Explicit shader arguments,
-headless sessions and checkpoint loads keep their existing behavior.
+Verify that `automatic_compiler` passed. It skips when the real compiler,
+Metal device or required CPU backend is unavailable. The fixture compares
+every output pixel across cold, projected, warm and prepared runs.
 
-On the first automatic draw a configured window uses a private
-`.shader-requests.*` directory under the build. The shared
-`.window-shader-store` references verified exports in those directories.
-Keep them together for reuse across launches. They can contain private
-captures. To clear the cache, close the workers and remove the store and
-its request directories together.
+Choose the package or folder, select **Automatic** and launch. Close the
+session window and wait for the picker to become idle. Select the same
+source and launch again. Each compiler session owns a fresh private
+`$BUILD/.shader-requests.*` directory. Keep these directories with
+`$BUILD/.window-shader-store` because the store references verified exports
+in place. They can contain private captures. For another cold test use a
+fresh parent directory. Remove test data only after all workers exit.
+
+An unavailable compiler leaves prepared and restored hits usable. The
+first required miss reports the component in the picker's details and in
+`RT_SHADER_FAILURE` on the command line. For example, check
+`compiler-x86-build/first_draw` for `missing_shader_tool_first_draw`.
+For an `untrusted_shader_tool_*` error, check the installation and its
+symlink targets outside the selected game. Headless sessions and
+checkpoint loads keep their existing explicit configuration.
+
+### Diagnostic controls
+
+Use the [#1490 baseline](https://github.com/coma8765/gta5-port-macos/issues/1490)
+to collect private logs with controlled paths. The following runs override
+the picker defaults. Set `IMAGE`, `TOOL_ROOT` and the prepared library
+directory `LIBRARY` to absolute paths. Close each window cleanly before the
+next command. The library-only control disables automatic tool selection.
+
+```sh
+umask 077
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/ps5-shader-check.XXXXXXXX") || exit 1
+mkdir "$RUN/empty" || exit 1
+run_shader_check() {
+    "$BUILD/ps5_live" --window "$IMAGE" --auto --shader-library "$RUN/empty" \
+      --shader-requests "$RUN/$1-requests" --shader-exporter "$TOOL_ROOT" \
+      --shader-store "$RUN/store" >"$RUN/$1.log" 2>&1
+}
+run_shader_check cold
+run_shader_check warm
+"$BUILD/ps5_live" --window "$IMAGE" --auto --shader-library "$LIBRARY" \
+  >"$RUN/prepared.log" 2>&1
+python3 -B tools/shader_report.py --cold "$RUN/cold.log" --cold-requests "$RUN/cold-requests" \
+  --warm "$RUN/warm.log" --warm-requests "$RUN/warm-requests" --prepared "$RUN/prepared.log"
+```
+
+Check `lookups.missing`, `exports.full` or `exports.projected` and
+`completed_draws` on cold startup, `lookups.restored` after restart and
+`lookups.prepared` in the control. Inspect `first_failure` and
+`timings_us.draw_wait` in the [sanitized report](../../tools/shader_report.md).
+Retain the cold requests for reuse. Give any retry a fresh name such as
+`run_shader_check warm2`. To diagnose binary discovery only, an absolute
+`PS5_WINDOW_SHADER_EXPORTER` overrides the tools root when starting the app.
+Like `--shader-exporter`, it keeps the build's worker and interpreter.
+
+Set `PS5_WINDOW_SHADER_JOBS` to a value from 1 to 8 before launching to
+bound parallel Metal stage and link jobs inside the single persistent
+worker. The default is 8. To compare serial and parallel compilation,
+repeat the diagnostic with `export PS5_WINDOW_SHADER_JOBS=1` and
+`export PS5_WINDOW_SHADER_JOBS=8`, using a fresh `RUN` for each pair.
+Keep the inputs and build fixed. Compare completed draws, readbacks
+and the median, p95 and maximum draw waits.
 
 ## Optimized FEX window
 
@@ -187,11 +252,11 @@ build-live-window/ps5_live --window "$IMAGE" --execute-launch \
 The optional store uses absolute paths. It preloads verified packs in the
 background, prioritizing recently saved packs. The loader scans up to
 65,536 entries or 4,096 exact records and prewarms up to 2,048 keys from
-512 packs. It keeps up to four validated packs pending. Startup allows
-1.5 seconds for publication while launch proceeds. Remaining admissions
-continue on the preparation thread with a soft 1 ms budget per submission.
-A demand lookup can join an import in progress. Missing, changed or evicted
-packs can still require a cold export.
+512 packs. It keeps up to four validated packs pending. The preparation
+thread drains ready results with a soft 1 ms budget per submission.
+A demand lookup can join the corresponding import in progress. Hits can
+proceed while the loader continues. Missing, changed or evicted packs can
+still require a cold export.
 
 To start from a completed full-export session, build the
 `realtime_shader_keys` target and run
@@ -232,31 +297,32 @@ in matching. The normal range and storage-proof restrictions still apply.
 The preparation thread binds cache hits and submits distinct misses to a
 bounded queue. Repeated keys in one submission share a future. Across
 submissions the GPU cache verifies reuse against the current draw. The
-compiler worker holds an immutable snapshot and prepares a projected pack.
-Replay can proceed until the first missing binding. It waits there for a
-verified result and checks the original packet before use. If projection
-fails, a full export preserves per-packet storage proofs. The single
+compiler worker uses an immutable snapshot. A full request carries the
+registration receipt. A projection preserves the draw offsets and current
+bindings for a subset of misses. Replay can proceed until the first
+missing binding. It waits there for a verified result and checks the
+original packet before use. Only a worker refusal of a projected request
+allows a full retry for per-packet storage proofs. Invalid output stops
+the submission before flip completion or publication to the store. The single
 outstanding ticket and guest write fences remain in force. With preparation
 and an exporter enabled, the first submission retires before the second
 guest slice starts. This keeps cold startup outside that slice’s deadline.
 Subsequent submissions use the configured frame lag.
 
-One Python worker serves a session. `WindowExport::prewarm(requests, stop)`
-can start it and prepare standard headers asynchronously once the private
-request directory and optional store exist. Only a miss calls `run` and
-joins that setup. Without prewarming, the first miss starts the worker.
-Setup has a one-minute deadline. The worker signals `RT_EXPORT_SETUP` on
+Automatic starts one Python worker and prepares standard headers while
+guest startup proceeds. Prepared hits can proceed during setup. The worker
+has a one-minute setup deadline and sends `RT_EXPORT_SETUP` with
+`elapsed_us` and a private 64-digit hexadecimal `toolchain_sha256` on
 stderr when ready. Its stdin socket accepts one `P` (projected) or `F`
 (full) followed by the decimal sequence and a newline. Each request has
 a nine-minute reply deadline and its own `shader-export.log`. A one-byte
 `N` leaves the worker ready for a full retry. A `Y` still requires the
 usual capture, pack and draw validation.
 
-Pass the session stop token to preparation and requests. `shutdown()`
-cancels blocked work, reaps the worker and removes the session's private
-`exporter/` scratch directory. Published files stay under `SEQUENCE/` or
-`projected/SEQUENCE/`. Start the next session with a new `WindowExport`
-and request directory. Keep the store for reuse.
+Closing the session cancels pending requests and waits. Shutdown reaps
+the worker and removes the session's private `exporter/` scratch directory.
+Published files stay under `SEQUENCE/` or `projected/SEQUENCE/`. Start the
+next session with a new request directory. Keep the store for reuse.
 
 Use `--no-shader-prep` without `--shader-store` for the original path.
 Disabling worker optimizations also disables automatic preparation.
@@ -282,8 +348,8 @@ Read the following timings from stderr. Measure FPS from completion timestamps.
 - `RT_FRAME.shader_prepare_us` covers preparation-thread work through enqueue.
   `shader_wait_us` measures the time replay blocked on outstanding shader work.
   It is already included in `renderer_us`.
-- `RT_SHADER_STARTUP` reports keys published during startup and the residual
-  first-submission join time. `RT_SHADER_WAIT` identifies blocked submissions.
+- `RT_SHADER_WARMUP` records background imports. `RT_SHADER_WAIT` identifies
+  blocked submissions.
 - `RT_SHADER_PREP` includes queue delay separately from worker duration.
   Staging, export (including retries), import and publication are phases of that duration. The total can
   overlap replay. `RT_PROJECT_FALLBACK` records a full-export retry.

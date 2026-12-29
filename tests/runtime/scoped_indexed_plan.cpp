@@ -27,6 +27,7 @@ void check(bool ok) {
 #include "scoped_delayed_grid_test.hpp"
 
 #include "scoped_indexed_segments_test.hpp"
+#include "scoped_automatic_test.hpp"
 int main() try {
     indexed_segments_test();
     for (bool shifted : {false, true}) {
@@ -97,6 +98,7 @@ int main() try {
         display_frame.flip.buffer = 5;
         display_frame.rendering_wait = gpu::RenderingWaitRequest{0, 1, 4};
         const auto target = gpu::tiled_target(packet);
+        if (!shifted) automatic_cancellation(live, target);
         services::VideoBuffers::Registration registration{1, {target.address + target.size, target.address}, {}, 4};
         for (auto format : {0u, 0x22000000u}) {
             std::array<uint32_t, 20> attrs{0, 0, 0, target.width, target.height, 0, 0, 0, format, 0x80000000};

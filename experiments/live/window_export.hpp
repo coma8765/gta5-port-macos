@@ -14,6 +14,7 @@ struct WindowExportOptions {
     std::filesystem::path worker = LIVE_SHADER_WORKER;
     std::chrono::milliseconds startup_timeout = std::chrono::minutes(1);
     std::chrono::milliseconds reply_timeout = std::chrono::minutes(9);
+    std::filesystem::path game{};
 };
 
 // Only a miss joins preparation. Cache hits never need the socket, mutex or
@@ -27,6 +28,7 @@ class WindowExport {
 
     struct Worker {
         Path workspace;
+        std::string toolchain;
         WindowExportProcess process;
 
         ~Worker() {
@@ -64,11 +66,13 @@ class WindowExport {
         return {};
     }
 
-    std::unique_ptr<Worker> start(const Path& requests, std::stop_token stop) const {
+    std::unique_ptr<Worker> start(const Path& requests, std::stop_token stop,
+                                  std::promise<std::string> identity = {}) const {
         namespace fs = std::filesystem;
         if (stop.stop_requested()) throw std::runtime_error("cancelled");
         const auto begin = Clock::now();
-        const auto tools = window_shader_tools(source, std::getenv("METAL_BIN_DIR"), options.worker);
+        const auto tools = window_shader_tools(source, std::getenv("METAL_BIN_DIR"), options.worker,
+                                               LIVE_PYTHON, options.game);
         if (!tools.error.empty()) throw std::runtime_error(tools.error);
         const auto root = private_directory(requests);
         const auto cache = store.empty() ? Path{} : private_directory(store) / "artifacts-v1";
@@ -92,7 +96,8 @@ class WindowExport {
         const auto spawn = Clock::now();
         next->process.start(tools, next->workspace);
         const auto spawned = Clock::now();
-        next->process.await_setup(stop, begin + options.startup_timeout);
+        next->toolchain = next->process.await_setup(stop, begin + options.startup_timeout,
+            [&](const std::string& pin) { identity.set_value(pin); });
         std::fprintf(stderr, "RT_EXPORT_STARTUP setup_us=%lld spawn_us=%lld\n",
                      micros(Clock::now() - begin), micros(spawned - spawn));
         return next;
@@ -108,29 +113,59 @@ public:
     ~WindowExport() { shutdown(); }
     explicit operator bool() const { return !source.empty(); }
 
-    void prewarm(const Path& requests, std::stop_token stop = {}) {
-        if (!preparing || !*this) return;
+    std::shared_future<std::string> prewarm(const Path& requests, std::stop_token stop = {}) {
+        if (!preparing || !*this) return {};
         std::lock_guard lock(serial);
-        if (closed.stop_requested() || pending.valid() || worker) return;
+        if (closed.stop_requested() || pending.valid() || worker) return {};
         preparing_stop = std::stop_source{};
-        pending = std::async(std::launch::async, [this, requests, stop] {
+        std::promise<std::string> identity;
+        auto pin = identity.get_future().share();
+        pending = std::async(std::launch::async, [this, requests, stop, identity = std::move(identity)]() mutable {
             auto cancel = [this] { preparing_stop.request_stop(); };
             std::stop_callback on_close(closed.get_token(), cancel);
             std::stop_callback on_stop(stop, cancel);
-            return start(requests, preparing_stop.get_token());
+            // Moving the promise into start also releases any identity
+            // waiters on startup failure, before the owner joins setup.
+            return start(requests, preparing_stop.get_token(), std::move(identity));
         });
+        return pin;
     }
 
     void shutdown() noexcept {
         closed.request_stop();
         std::lock_guard lock(serial);
-        // Releasing the last async future joins setup and destroys any
-        // unused worker without surfacing a failure on cache hits.
         pending = {};
         worker.reset();
     }
 
-    void run(const Path& frame, std::stop_token stop, bool projected = false) {
+    // The serial worker has finished this request. Only promote its
+    // content-addressed stage and link records after the owner accepts
+    // replay. An unavailable second-level cache cannot invalidate a draw.
+    void publish_artifacts() {
+        namespace fs = std::filesystem;
+        if (store.empty() || !worker) return;
+        auto digest = [](const std::string& s) {
+            return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == s.npos;
+        };
+        try {
+            const auto staged = worker->workspace / "pending";
+            if (!fs::exists(staged)) return;
+            const auto root = private_directory(store / "artifacts-v1");
+            for (const auto& space : fs::directory_iterator(private_directory(staged))) {
+                const auto name = space.path().filename();
+                if (!digest(name.string())) continue;
+                const auto target = private_directory(root / name);
+                for (const auto& item : fs::directory_iterator(private_directory(space.path()))) {
+                    const auto file = item.path().filename();
+                    if (file.extension() == ".json" && digest(file.stem().string()) &&
+                        fs::is_regular_file(item.symlink_status()))
+                        fs::rename(item.path(), target / file);
+                }
+            }
+        } catch (const std::exception&) { std::fputs("RT_SHADER_ARTIFACT_CACHE_SKIPPED\n", stderr); }
+    }
+
+    std::string run(const Path& frame, std::stop_token stop, bool projected = false) {
         namespace fs = std::filesystem;
         std::lock_guard lock(serial);
         std::stop_source active;
@@ -176,6 +211,7 @@ public:
                      status == 'Y');
         // A refusal leaves the channel synchronized for full-frame fallback.
         if (status == 'N') throw std::runtime_error("realtime_export_refused");
+        return worker->toolchain;
     }
 };
 }

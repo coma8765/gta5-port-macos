@@ -291,10 +291,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Random random;
     services::Counter counter;
     services::Heap heap;
-    std::stop_source file_stop;
-    IndexedLiveQueue indexed_queue(indexed_tools,bool(options.load),file_stop.get_token(),
+    std::stop_source session_stop;
+    const auto session_token = session_stop.get_token();
+    IndexedLiveQueue indexed_queue(indexed_tools,bool(options.load),session_token,
                                    live_mixed_renderer(indexed_tools));
-    services::GuestFiles files(tree, file_stop.get_token());
+    services::GuestFiles files(tree, session_token);
     ServiceRegistry base_registry{random, counter, system, intent, heap, startup.targets, &files};
     // Scaled RDTSC and kernel counter imports share one session origin.
     // The engine outlives this stack frame, including on a diagnostic stop.
@@ -395,12 +396,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted && !(host && host->closed))
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Also cancel outstanding setup on a normal return or early error.
+        session_stop.request_stop();
         if (!stop.stop_requested()) {
             cancelled = true;
-            file_stop.request_stop();
             engine.cancel();
         }
     });
+    if (options.prepare_render) options.prepare_render(session_token);
     // End before the cancellation watcher joins, including on errors.
     struct FinishTiming {
         std::optional<ScopedCpuTiming>& timing;
@@ -1115,7 +1118,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (menu.enabled()) ++menu.automatic_dispatches;
                     const auto completed = execute_scoped_automatic(engine, mappings, shaders, video,
                         capture, descriptor, owned, flip_ticks, completions, suspended_serial, options.render,
-                        options.varied ? &varied_flip : nullptr, options.skip_draw_flips != 0);
+                        options.varied ? &varied_flip : nullptr, options.skip_draw_flips != 0, session_token);
                     if (progress.stream) progress.stream->committed();
                     result = completed.sync;
                     if (options.skip_draw_flips) {

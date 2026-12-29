@@ -10,6 +10,12 @@ import platform
 import sys
 import tempfile
 from threading import Lock
+from typing import NamedTuple
+
+
+class StagedCache(NamedTuple):
+    shared: Path
+    pending: Path
 
 
 def digest(value):
@@ -84,6 +90,10 @@ class ArtifactCache:
         if (not isinstance(identity, str) or len(identity) != 64
                 or any(c not in "0123456789abcdef" for c in identity)):
             raise ValueError("invalid_metal_cache_identity")
+        self.pending = None
+        if isinstance(root, StagedCache):
+            self.pending = root.pending / identity
+            root = root.shared
         self.directory = root / identity
         private_directory(root)
         private_directory(self.directory)
@@ -135,11 +145,14 @@ class ArtifactCache:
             if not data:
                 raise ValueError("empty_metal_cache_artifact")
             artifacts[name] = {"bytes": b64encode(data).decode("ascii"), "sha256": digest(data)}
-        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as file:
+        directory = self.pending or self.directory
+        if self.pending:
+            private_directory(directory)
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
             temporary = Path(file.name)
             try:
                 file.write(encode({"identity": self.directory.name, "inputs": inputs, "artifacts": artifacts}))
                 file.flush()
-                os.replace(temporary, self.path(inputs))
+                os.replace(temporary, directory / self.path(inputs).name)
             finally:
                 temporary.unlink(missing_ok=True)

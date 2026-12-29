@@ -6,6 +6,7 @@
 #include "runtime/submission_registration.hpp"
 
 #include <memory>
+#include <stop_token>
 
 namespace ps5::live {
 class UmaTransaction;
@@ -71,7 +72,11 @@ struct RealtimeCompletion {
     std::shared_ptr<::ps5::live::UmaTransaction> direct_flip{};
 };
 
-using SessionRender = std::function<RealtimeCompletion(const RealtimeSubmission&, const cpu::Engine&)>;
+// A scoped session owns the guest journal and flip ticket. Commit them
+// synchronously before publishing persistent shader hits or frame success.
+using SessionCommit = std::function<void(const RealtimeCompletion&)>;
+using SessionRender = std::function<RealtimeCompletion(const RealtimeSubmission&, const cpu::Engine&,
+                                                       std::stop_token, const SessionCommit&)>;
 void validate_session_completion(const RealtimeSubmission&, const RealtimeCompletion&, const cpu::Engine&);
 
 // Called on a serial worker. The submission and its bytes remain valid until

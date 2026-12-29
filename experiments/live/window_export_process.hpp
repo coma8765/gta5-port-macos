@@ -131,26 +131,35 @@ public:
         pid = child;
     }
 
-    // Initialization ends with a single diagnostic line. Request logs are
-    // redirected by the worker and never enter the control protocol.
-    void await_setup(std::stop_token stop, std::chrono::steady_clock::time_point deadline) {
-        char buffer[512];
-        size_t used = 0;
-        while (used < sizeof(buffer)) {
+    // The worker identifies the toolchain before compiling headers.
+    // Either line can arrive fragmented, or both in the same pipe read.
+    std::string await_setup(std::stop_token stop, std::chrono::steady_clock::time_point deadline,
+                            auto&& identified) {
+        std::string buffer, pin;
+        while (buffer.size() < 512) {
             wait_readable(stop, deadline, "realtime_export_startup_timeout");
-            const auto count = ::read(setup, buffer + used, sizeof(buffer) - used);
+            char data[512];
+            const auto count = ::read(setup, data, sizeof data - buffer.size());
             if (count < 0 && errno == EINTR) continue;
             if (count <= 0) throw std::runtime_error("realtime_export_exited");
-            used += count;
-            std::string_view line(buffer, used);
-            if (line.find('\n') == line.npos) continue;
-            if (line.back() != '\n') break;
-            line.remove_suffix(1);
-            if ((line != "RT_EXPORT_SETUP" && !line.starts_with("RT_EXPORT_SETUP ")) ||
-                !std::all_of(line.begin(), line.end(), [](char c) { return c >= ' ' && c <= '~'; })) break;
+            buffer.append(data, count);
+            if (pin.empty()) {
+                constexpr std::string_view prefix = "RT_EXPORT_IDENTITY toolchain_sha256=";
+                const auto end = buffer.find('\n');
+                if (end == buffer.npos) continue;
+                if (!buffer.starts_with(prefix) || end != prefix.size() + 64) break;
+                pin = buffer.substr(prefix.size(), 64);
+                if (pin.find_first_not_of("0123456789abcdef") != pin.npos) break;
+                identified(pin);
+                buffer.erase(0, end + 1);
+            }
+            if (buffer.find('\n') == buffer.npos) continue;
+            constexpr std::string_view prefix = "RT_EXPORT_SETUP elapsed_us=";
+            if (!buffer.starts_with(prefix) || buffer.size() <= prefix.size() + 1 ||
+                buffer.find_first_not_of("0123456789", prefix.size()) != buffer.size() - 1) break;
             ::close(setup);
             setup = -1;
-            return;
+            return pin;
         }
         throw std::runtime_error("realtime_export_protocol");
     }

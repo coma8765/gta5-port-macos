@@ -10,6 +10,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -41,6 +42,8 @@ class WindowShaderStore {
     };
     Path root;
     gpu::VerifiedShaderPacks packs;
+    std::shared_future<std::string> compiler;
+    std::stop_token session;
     std::string host;
     // Only aliases actually used from this session's fresh exports are written.
     std::map<std::string, std::string> exported;
@@ -51,7 +54,6 @@ class WindowShaderStore {
     // lookahead of owned, fully validated captures, never borrowed guest bytes.
     static constexpr size_t lookahead = 4;
     std::deque<std::shared_ptr<Batch>> pending;
-    bool complete = false;
     std::string loading;
     std::jthread loader; // joins before the handoff slot and mutex are destroyed
 
@@ -94,7 +96,12 @@ class WindowShaderStore {
         if (!same_host(record)) throw gpu::Error{"shader_store_host_mismatch", 0};
         const Path dir = record.substr(65);
         if (std::filesystem::canonical(dir) != dir) return {};
-        return packs.restore(dir, record.substr(0, 64));
+        auto pack = packs.restore(dir, record.substr(0, 64));
+        // Setup and import run concurrently. Only an actual store candidate
+        // needs the worker identity. Prepared v2 hits keep their own pins.
+        if (pack && compiler.valid() && pack->draws.front().artifact.imported->toolchain != compiler.get())
+            throw gpu::Error{"realtime_prewarm_identity_mismatch", 0};
+        return pack;
     }
     // A proof belongs to one packet. Never substitute a sibling with the
     // same shader key or speculate on a proof without a live request.
@@ -125,49 +132,12 @@ class WindowShaderStore {
     std::shared_ptr<const Pack> demand(const std::string& record, const std::string& wanted) {
         {
             std::unique_lock lock(mutex);
-            changed.wait(lock, [&] { return loading != record; });
+            if (!changed.wait(lock, session, [&] { return loading != record; })) return {};
         }
         // Recheck dependencies and the marker even when an alias source
         // is already resident in the draw cache.
         auto pack = verified(record);
         return pack && marker(root / wanted) == record ? pack : nullptr;
-    }
-    size_t publish_until(Cache& cache, Clock::time_point deadline, bool wait) {
-        const auto start = Clock::now();
-        size_t count = 0, examined = 0;
-        std::shared_ptr<Batch> checked;
-        bool current = false;
-        while (Clock::now() < deadline) {
-            std::unique_lock lock(mutex);
-            if (wait) changed.wait_until(lock, deadline, [&] { return complete || !pending.empty(); });
-            if (pending.empty()) break;
-            auto batch = pending.front();
-            const auto& item = *batch->draws.back();
-            batch->draws.pop_back();
-            if (batch->draws.empty()) {
-                pending.pop_front();
-                changed.notify_one();
-            }
-            lock.unlock();
-            ++examined;
-            try {
-                // Revalidate once per pack per drain, outside the handoff
-                // lock. A removed marker only invalidates its own draw.
-                if (checked != batch) {
-                    checked = batch;
-                    current = false;
-                    current = same_host(batch->record) && batch->pack->current();
-                }
-                if (current && marker(root / item.key) == batch->record)
-                    count += cache.remember_persisted(batch->pack->capture, item.draw, item.artifact,
-                                                       batch->record.substr(0, 64));
-            } catch (const gpu::Error&) {}
-            catch (const std::exception&) {}
-        }
-        if (examined || wait)
-            std::fprintf(stderr, "RT_SHADER_PRELOAD %zu startup=%d examined=%zu elapsed_us=%lld\n",
-                         count, int(wait), examined, micros(start));
-        return count;
     }
     void write_record(const Path& target, const std::string& record) {
         auto tmp = (root / ".publish-XXXXXX").string();
@@ -302,28 +272,58 @@ public:
             throw std::runtime_error("shader_store_requires_private_directory");
         host = gpu::realtime_shader_host();
     }
-    void preload() {
+    void preload(std::shared_future<std::string> pin = {}, std::stop_token owner = {}) {
         if (root.empty() || loader.joinable()) return;
+        compiler = std::move(pin);
+        session = owner;
         loader = std::jthread([this](std::stop_token stop) {
             try { prepare(stop); }
             catch (const std::exception&) { std::clog << "RT_SHADER_PRELOAD_SKIPPED\n"; }
             {
                 std::lock_guard lock(mutex);
                 loading.clear();
-                complete = true;
             }
             changed.notify_all();
         });
     }
-    // Startup on the preparation worker only. Timeouts are soft at the
-    // boundary of one checked admission; remaining work continues in drain.
-    size_t prewarm(Cache& cache, std::chrono::milliseconds budget = std::chrono::milliseconds(1500)) {
-        if (!loader.joinable()) return 0;
-        return publish_until(cache, Clock::now() + budget, true);
-    }
+    void cancel() { loader.request_stop(); }
+    // Admit only ready candidates. A requested key can also be restored directly.
     size_t drain(Cache& cache) {
         if (!loader.joinable()) return 0;
-        return publish_until(cache, Clock::now() + std::chrono::milliseconds(1), false);
+        const auto start = Clock::now(), deadline = start + std::chrono::milliseconds(1);
+        size_t count = 0, examined = 0;
+        std::shared_ptr<Batch> checked;
+        bool current = false;
+        while (!session.stop_requested() && Clock::now() < deadline) {
+            std::unique_lock lock(mutex);
+            if (pending.empty()) break;
+            auto batch = pending.front();
+            const auto& item = *batch->draws.back();
+            batch->draws.pop_back();
+            if (batch->draws.empty()) {
+                pending.pop_front();
+                changed.notify_one();
+            }
+            lock.unlock();
+            ++examined;
+            try {
+                // Revalidate once per pack per drain, outside the handoff
+                // lock. A removed marker only invalidates its own draw.
+                if (checked != batch) {
+                    checked = batch;
+                    current = false;
+                    current = same_host(batch->record) && batch->pack->current();
+                }
+                if (current && marker(root / item.key) == batch->record)
+                    count += cache.remember_persisted(batch->pack->capture, item.draw, item.artifact,
+                                                       batch->record.substr(0, 64));
+            } catch (const gpu::Error&) {}
+            catch (const std::exception&) {}
+        }
+        if (examined)
+            std::fprintf(stderr, "RT_SHADER_PRELOAD %zu startup=0 examined=%zu elapsed_us=%lld\n",
+                         count, examined, micros(start));
+        return count;
     }
     bool restore(Cache& cache, const gpu::SubmissionCapture& capture, const gpu::CommandEvent& draw,
                  std::string_view* reason = nullptr) {
@@ -368,9 +368,10 @@ public:
         } catch (const gpu::Error& error) { return result(false, error.reason); }
         catch (const std::exception&) { return result(false, "shader_store_file"); }
     }
-    void remember_alias(const Cache::Frame& frame) {
+    void remember_alias(const Cache::Frame& frame) { remember_alias(frame.last_range_hit()); }
+    void remember_alias(const Cache::Frame::RangeHit& alias) {
         if (root.empty() || written.size() >= 4096) return;
-        const auto& [target, source, pack] = frame.last_range_hit();
+        const auto& [target, source, pack] = alias;
         if (target.empty() || written.contains(target)) return;
         const auto it = exported.find(source);
         if (it == exported.end() || !it->second.starts_with(pack + "\n")) return;
@@ -382,19 +383,24 @@ public:
         } catch (const gpu::Error&) { std::clog << "RT_SHADER_ALIAS_SKIPPED\n"; }
         catch (const std::exception&) { std::clog << "RT_SHADER_ALIAS_SKIPPED\n"; }
     }
-    // Check the entire compiler result before replacing any prior marker.
-    // The host pin is separate so prepared v2 indexes keep their format.
-    bool remember_batch(const Path& frame, const gpu::SubmissionCapture& capture,
-                        std::span<const gpu::CommandEvent* const> draws) {
-        if (root.empty() || draws.empty()) return false;
+    struct Publication {
+        std::string record;
+        Keys names;
+    };
+    // Reimport outside the session lock. A valid on-disk pack must be the
+    // same one that supplied the draw, even if the worker files changed.
+    Publication stage(const Path& frame, const gpu::SubmissionCapture& capture,
+                      std::span<const gpu::CommandEvent* const> draws, std::string_view expected = {}) {
+        if (root.empty() || draws.empty()) return {};
         try {
             const auto dir = std::filesystem::canonical(frame);
             const auto hash = gpu::realtime_shader_digest(read(dir / "pack/pack.json", gpu::max_compiled_draw_bytes));
+            if (!expected.empty() && hash != expected) throw std::runtime_error("shader_store_pack_mismatch");
             const auto record = hash + "\n" + dir.string();
             if (record.size() > 4161 || record.find_first_of("\n\r\0", 65, 3) != record.npos)
                 throw std::runtime_error("shader_store_path");
             const auto pack = packs.restore(dir, hash);
-            if (!pack) return false;
+            if (!pack) return {};
             const auto memory = snapshots(capture);
             gpu::RealtimeShaderKeys keys(capture, memory);
             gpu::CompiledDrawBindings bindings(capture);
@@ -411,15 +417,28 @@ public:
             }
             if (!matches_request(*pack, capture, draws, memory) || !pack->current())
                 throw std::runtime_error("shader_store_request_mismatch");
+            return {record, std::move(names)};
+        } catch (const gpu::Error& e) { std::clog << "RT_SHADER_STORE_SKIPPED " << e.reason << '\n'; }
+        catch (const std::exception&) { std::clog << "RT_SHADER_STORE_SKIPPED\n"; }
+        return {};
+    }
+    bool publish(const Publication& prepared) {
+        const auto& [record, names] = prepared;
+        if (names.empty()) return false;
+        try {
+            const auto hash = record.substr(0, 64);
             write_record(root / ("host-" + hash), host);
             for (const auto& name : names) {
                 write_record(root / name, record);
                 if (exported.size() < 4096 || exported.contains(name)) exported[name] = record;
             }
             return true;
-        } catch (const gpu::Error& e) { std::clog << "RT_SHADER_STORE_SKIPPED " << e.reason << '\n'; }
-        catch (const std::exception&) { std::clog << "RT_SHADER_STORE_SKIPPED\n"; }
+        } catch (const std::exception&) { std::clog << "RT_SHADER_STORE_SKIPPED\n"; }
         return false;
+    }
+    bool remember_batch(const Path& frame, const gpu::SubmissionCapture& capture,
+                        std::span<const gpu::CommandEvent* const> draws) {
+        return publish(stage(frame, capture, draws));
     }
     bool remember(const Path& frame, const gpu::SubmissionCapture& capture, const gpu::CommandEvent& draw) {
         const auto* entry = &draw;

@@ -433,6 +433,20 @@ if(APPLE)
             target_link_libraries(ps5_live PRIVATE ps5_audio "-framework AppKit" "-framework QuartzCore")
             target_link_libraries(ps5_live PRIVATE gpu_realtime_shaders)
         endif()
+        if(BUILD_TESTING AND TARGET ps5_live)
+            add_executable(automatic_renderer_test ../../tests/live/automatic_renderer.cpp
+                ../live/realtime_launch.cpp ../live/progression.mm)
+            target_compile_definitions(automatic_renderer_test PRIVATE LIVE_BUILD="${CMAKE_BINARY_DIR}")
+            target_link_libraries(automatic_renderer_test PRIVATE live_session window_shader_tools
+                gpu_realtime_shaders ZLIB::ZLIB "-framework Foundation")
+            ps5_sign_cpu(automatic_renderer_test)
+            foreach(suite IN ITEMS errors compiler)
+                add_test(NAME live.window.automatic_${suite} COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/live/automatic_renderer.py"
+                    "$<TARGET_FILE:automatic_renderer_test>" ${suite})
+                set_tests_properties(live.window.automatic_${suite} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+            endforeach()
+        endif()
         if(BUILD_TESTING)
             add_executable(window_export_test ../../tests/live/window_export.cpp)
             target_link_libraries(window_export_test PRIVATE window_shader_tools ps5_gpu)
