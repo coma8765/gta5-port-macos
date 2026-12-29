@@ -11,9 +11,12 @@ struct VectorLeaf {
     bool memory{};
     explicit operator bool() const { return reads || writes; }
 
-    // A vector operation always ends its block. Keeping operand.length
-    // nonzero also excludes register copies from integer loop promotion.
-    unsigned build(std::span<const uint8_t> bytes, FexOperand& operand, auto word) {
+    // The first operand retains its original length for RIP addressing
+    // and excludes vector blocks from integer loop promotion. A suffix
+    // may only access the already borrowed register banks.
+    unsigned build(std::span<const uint8_t> bytes, FexOperand& operand, auto word,
+                   bool registers_only=false) {
+        if (bytes.empty() || (bytes[0]!=0xc4 && bytes[0]!=0xc5)) return 0;
         const bool three=bytes[0]==0xc4;
         const unsigned prefix=three?3:2;
         if (bytes.size()<prefix+2 || (three && (bytes[1]&31)!=1)) return 0;
@@ -22,6 +25,7 @@ struct VectorLeaf {
         const unsigned rm=(modrm&7) | (three?(~bytes[1]&32)>>2:0);
         const unsigned lhs=(~control&120)>>3, pp=control&3;
         const bool direct=modrm>=0xc0;
+        if (registers_only && !direct) return 0;
         // X5 and X6 point at the low and high halves. STP XZR,XZR takes
         // an immediate in units of eight bytes. Q offsets use 16.
         auto zero=[&](unsigned bank, unsigned i) {

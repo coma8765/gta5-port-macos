@@ -38,7 +38,7 @@ uint64_t now() {
 // Generated leaves only see the session banks, one freshly checked RAM grant
 // (or a LEA value), and a private result. No host branches to guest values.
 struct Result { uint64_t value, rhs; };
-// Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
+// Only vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
 enum class Flags { none, add, sub, dec, logic, imul, shift_left, shift_right };
@@ -740,6 +740,48 @@ struct Builder {
         return (op&2) ? arithmetic(op>>3,reg,rm,0) : arithmetic(op>>3,rm,reg,0);
     }
 
+    void vector_tail(Block& b, FexMemory& mem, Fetch& fetch, uint64_t pc) {
+        // A cancelled run returns the completed count, byte length and
+        // dirty mask in W0. The ordinary exit returns zero in X0.
+        static_assert(max_insns*15<=UINT8_MAX);
+        struct Cut { unsigned branch, bytes, dirty; };
+        Cut cuts[max_insns-1];
+        while (b.count<max_insns) {
+            const auto bytes=fetch.at(mem,b.end);
+            if (bytes.empty() || (bytes[0]&0xfe)!=0xc4) break;
+            // Two Q loads and two Q stores at most. Stage the encoding
+            // before reserving the poll, normal RET and all cut exits.
+            uint32_t temp[4];
+            unsigned words{};
+            VectorLeaf next;
+            FexOperand ignored;
+            const auto n=next.build(bytes,ignored,[&](uint32_t op){
+                if (words<std::size(temp)) temp[words]=op;
+                ++words;
+            },true);
+            if (!n || words>std::size(temp) || used+2+words+2+3*b.count>code.size()) break;
+            word(0x08dffc8b); // LDARB W11,[X4]
+            cuts[b.count-1]={used,unsigned(b.end-pc),b.vector.writes};
+            word(0); // CBNZ W11,cut
+            for (unsigned i=0;i<words;++i) word(temp[i]);
+            // A write defines both halves of a YMM. Never import a paused
+            // source for an operand already defined by this run.
+            b.vector.reads|=next.reads&~b.vector.writes;
+            b.vector.writes|=next.writes;
+            ++b.count;
+            b.end+=n;
+        }
+        // No vector run is a loop. Keep rare exits after its normal RET.
+        finish(b,pc);
+        for (unsigned i=1;i<b.count;++i) {
+            const auto& cut=cuts[i-1];
+            code[cut.branch]=0x3500000b | ((used-cut.branch)<<5);
+            word(0x52800000 | ((cut.bytes<<8 | i)<<5)); // MOVZ W0,#prefix
+            word(0x72a00000 | (cut.dirty<<5)); // MOVK W0,#dirty,LSL #16
+            word(0xd65f03c0);
+        }
+    }
+
     void register_tail(Block& b, FexMemory& mem, Fetch& fetch) {
         const auto& m=b.operand;
         if (b.count!=1 || b.edge!=Edge::fallthrough || b.flags!=Flags::none || b.vector ||
@@ -795,6 +837,7 @@ struct Builder {
             b.end+=length;
             ++b.count;
         } while (!single && b.count<max_insns && b.edge==Edge::fallthrough && !b.operand.length);
+        if (linking && !single && b.vector.writes) return vector_tail(b,mem,fetch,pc);
         if (linking && !single && b.operand.length && !b.operand.compare) register_tail(b,mem,fetch);
         if (linking && !single && b.operand.compare) {
             // Only absorb one forward Jcc. A backwards edge must return
@@ -1118,6 +1161,10 @@ struct Compiler::Impl {
         // never supplies ARM bytes, pointer values or a writable code alias.
         const auto before=now();
         b.entry=publish(out.code.data(),size);
+        if (b.vector && b.count>1) {
+            ++links.vector_plans;
+            links.vector_planned+=b.count;
+        }
         if (optimize && b.backedge && b.flags!=Flags::none && !single) {
             auto hint=hints.find(pc);
             if (hint!=hints.end() && hint->second.generation==epoch && hint->second.size==b.end-pc) {
@@ -1257,8 +1304,17 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         auto* b=s.resolve(mem,previous,pc);
         if (b && b->edge==Edge::service) break;
         ++s.probes;
-        if (b && (bank.left<b->count || stop-pc<b->end-pc || service-pc<b->end-pc))
+        // A missing source in a suffix cannot preempt the first memory
+        // proof or a prior write. Stop lazily at the original reader PC.
+        const bool lazy=b && b->vector.reads && b->count>1 && vectors &&
+                        (b->vector.reads&~(vectors->live|bank.dirty));
+        if (b && (bank.left<b->count || stop-pc<b->end-pc || service-pc<b->end-pc || lazy)) {
+            if (b->vector && b->count>1) {
+                ++s.links.vector_splits;
+                s.links.vector_lazy+=lazy;
+            }
             b=s.get(mem,pc,true);
+        }
         auto checked=[&](CheckedProfile::Reason why) {
             if (s.profile) {
                 if (b && !b->site) b->site=s.profile->decode(pc,s.epoch,Fetch{}.at(mem,pc));
@@ -1349,8 +1405,24 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             ++s.links.branch_elided;
         } else {
             left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
-            bank.dirty |= b->vector.writes;
             ++s.links.invocations;
+            if (b->vector.writes) {
+                if (left) {
+                    const auto retired=uint8_t(left);
+                    bank.dirty|=uint16_t(left>>16);
+                    bank.pc=pc+uint8_t(left>>8);
+                    bank.left-=retired;
+                    s.charges+=retired;
+                    ++s.entries;
+                    ++s.links.vector_cuts;
+                    break;
+                }
+                bank.dirty|=b->vector.writes;
+                if (b->count>1) {
+                    ++s.links.vector_runs;
+                    s.links.vector_instructions+=b->count;
+                }
+            }
         }
         if (b->load_tail) {
             if (left) {
@@ -1462,10 +1534,14 @@ void Compiler::report(uint64_t sequence) const {
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
                  "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
                  "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu cmp_jcc=%llu "
-                 "load_tails=%llu tail_instructions=%llu load_jcc=%llu load_jmp=%llu\n",
+                 "load_tails=%llu tail_instructions=%llu load_jcc=%llu load_jmp=%llu "
+                 "vector_plans=%llu vector_planned=%llu vector_runs=%llu vector_instructions=%llu "
+                 "vector_splits=%llu vector_lazy=%llu vector_cuts=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
                  l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
                  l.direct_negative_hits,l.direct_service_hits,l.branch_elided,l.cmp_jcc,
-                 l.load_tails,l.tail_instructions,l.load_jcc,l.load_jmp);
+                 l.load_tails,l.tail_instructions,l.load_jcc,l.load_jmp,
+                 l.vector_plans,l.vector_planned,l.vector_runs,l.vector_instructions,
+                 l.vector_splits,l.vector_lazy,l.vector_cuts);
 }
 }
