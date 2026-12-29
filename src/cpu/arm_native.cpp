@@ -588,6 +588,9 @@ static constexpr Program programs[] = {{spans, entries,
 #error "Regenerate the combined ARM program with tools/arm_native.py for image ownership"
 #endif
     owner_descriptor(PS5_ARM_PROGRAM_ABI, PS5_ARM_GENERATOR_VERSION, PS5_ARM_IMAGE_RANGE, PS5_ARM_IMAGE_SHA256)
+#ifdef PS5_ARM_LIBRARY_IMAGES
+    , {}, library_images
+#endif
 #elif defined(PS5_ARM_DATA_OFFSETS)
     {.ownership=Ownership::standalone}
 #endif

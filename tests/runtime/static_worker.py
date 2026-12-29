@@ -27,6 +27,8 @@ def check(build, fixture, folder):
         worker = Path(p.stdout.strip())
         assert worker.parent.parent == build / '.arm-static' and worker.name == 'ps5_live'
         assert report['cache_hit'] == (report['compile_ms'] == 0)
+        if (game / 'Media/Modules').is_dir() and not report['cache_hit']:
+            assert report['library_images'] == 1
         assert report['identity_ms'] >= 0 and report['verify_ms'] >= 0
         if report['cache_hit']:
             assert report['discovery_ms'] == report['generation_ms'] == report['emit_ms'] == 0
@@ -77,6 +79,27 @@ def check(build, fixture, folder):
     first[0].with_name('manifest.json').write_bytes(b'\xff')
     assert prepare(a) == (first[0], False)
     assert prepare(a) == (first[0], True)
+    # Verify a second immutable RX identity without executing an application.
+    # The generated module's single RET needs an entry, but no graph of its own.
+    from native_libraries import callback_image, library
+    app = folder / 'multi'
+    (app / 'sce_sys').mkdir(parents=True)
+    (app / 'sce_sys/param.json').write_text('{}')
+    main = callback_image('guest', 'guest')
+    main[512:516] = bytes.fromhex('90 eb 00 c3')
+    (app / 'eboot.bin').write_bytes(main)
+    prx = app / 'Media/Modules/guest.prx'
+    prx.parent.mkdir(parents=True)
+    prx.write_bytes(library())
+    original, _ = prepare(app)
+    assert prepare(app) == (original, True)
+    changed = library()
+    changed[512] ^= 1  # An uncompiled gap is also part of the library identity.
+    prx.write_bytes(changed)
+    assert prepare(app)[0] != original
+    prx.write_bytes(library())
+    assert prepare(app) == (original, True)
+
     digest = hashlib.sha256((a / 'eboot.bin').read_bytes()).hexdigest()
     timed = dict(env, PS5_ARM_LAUNCH_TIMING='1')
     # EOF cancels the unused standby without preparing or executing an image.
