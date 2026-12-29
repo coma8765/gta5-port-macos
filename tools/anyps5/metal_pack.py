@@ -9,13 +9,13 @@ import re
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple, Optional
 
 from metal_regions import optimize as optimize_regions
 from barycentric import FRAGMENT_TOKEN, VERTEX_TOKEN, fragment_module, plan, vertex_module
-from frame_manifest import capture_draws, is_digest, require, sha, verify
+from frame_manifest import PRODUCER_REVISION, is_digest, require, sha, verify_ordered
 
 CROSS_REVISION = "d8e3e2b141b8c8a167b2e3984736a6baacff316c"
-PRODUCER_REVISION = "7251c7a862859da6026950850db2287ae027ba14"
 METAL_STANDARD = "macos-metal2.3"
 STAGES = ("vertex", "fragment")
 METAL_KIND = {"storage_buffer": ("buffer", 1), "uniform_buffer": ("buffer", 0),
@@ -304,6 +304,12 @@ def prepare_stages(draws, translate, jobs):
             future.result()
 
 
+class CompilerIdentity(NamedTuple):
+    toolchain: dict
+    namespace: Optional[str]
+    resources: Optional[Path]
+
+
 def _identify(helper, validator, metal, metallib, assembler, disassembler, inline_precise,
               constant_fragment_buffers, scalar_regions, jobs, cached):
     with ThreadPoolExecutor(max_workers=jobs) as workers:
@@ -332,14 +338,15 @@ def _identify(helper, validator, metal, metallib, assembler, disassembler, inlin
     if scalar_regions and inline_precise:
         toolchain["scalar_regions"] = "guarded_binary32_v2"
     if not cached:
-        return toolchain, None
+        return CompilerIdentity(toolchain, None, None)
     from metal_artifact_cache import ArtifactCache
     source = Path(__file__).resolve()
-    namespace = ArtifactCache.namespace(toolchain, Path(resources.result()),
+    resources = Path(resources.result())
+    namespace = ArtifactCache.namespace(toolchain, resources,
         [source, source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
          source.with_name("metal_artifact_cache.py"), source.with_name("metal_regions.py"),
          source.with_name("metal_ranges.py")])
-    return toolchain, namespace
+    return CompilerIdentity(toolchain, namespace, resources)
 
 
 class MetalCompiler:
@@ -352,7 +359,22 @@ class MetalCompiler:
         self.tools = (helper, spirv_bin / "spirv-val", metal_bin / "metal", metal_bin / "metallib",
                       spirv_bin / "spirv-as", spirv_bin / "spirv-dis")
         self.identity = _identify(*self.tools, True, True, True, jobs, True)
+        self.installation = self._installation()
         self.headers = None
+
+    def _installation(self):
+        # A replacement or in-place edit invalidates the whole compiler, including
+        # its PCH. Only _identify's content hashes determine cache compatibility.
+        resources = self.identity.resources
+        paths = (*self.tools, resources, *sorted(resources.rglob("*")))
+        return [(s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                for s in map(Path.stat, paths)]
+
+    def current(self):
+        try:
+            return self.installation == self._installation()
+        except FileNotFoundError:
+            return False
 
     def prepare_headers(self, directory):
         """Build only the standard library in a new, private worker directory."""
@@ -365,11 +387,16 @@ class MetalCompiler:
 
     def build_verified(self, capture, frame, output, cache):
         from metal_pack_verify import verify_pack
+        pending = []
         status, artifacts = _pack(capture, frame, output, *self.tools, artifact_cache_dir=cache,
                                   jobs=self.jobs, identity=self.identity, headers=self.headers,
-                                  single_use=self.headers is None)
+                                  single_use=self.headers is None, pending_cache=pending)
         require(status == 0, "incomplete_metal_pack")
-        verify_pack(output, capture, frame, self.bin / "metal-nm", self.bin / "air-validate", self.jobs)
+        verify_pack(output, capture, frame, self.bin / "metal-nm", self.bin / "air-validate", self.jobs,
+                    expected_toolchain=self.identity.toolchain)
+        require(self.current(), "compiler_installation_changed")
+        for inputs, outputs in pending:
+            artifacts.store(inputs, outputs)
         return artifacts.hits, artifacts.misses
 
 
@@ -382,7 +409,7 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
 
 def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
          inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None,
-         scalar_regions=True, jobs=4, identity=None, headers=None, single_use=False):
+         scalar_regions=True, jobs=4, identity=None, headers=None, single_use=False, pending_cache=None):
     require(1 <= jobs <= 8, "invalid_metal_jobs")
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
@@ -390,7 +417,7 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
     require(frame_data["capture_sha256"] == sha(capture_data), "capture_digest_mismatch")
     require(frame_data["compiler_revision"] == PRODUCER_REVISION and frame_data["spirv_target"] == "vulkan1.1",
             "unsupported_shader_producer")
-    toolchain, namespace = identity or _identify(
+    toolchain, namespace, _ = identity or _identify(
         helper, validator, metal, metallib, assembler, disassembler, inline_precise,
         constant_fragment_buffers, scalar_regions, jobs, artifact_cache_dir is not None)
     toolchain_sha = sha(json_bytes(toolchain))
@@ -401,12 +428,20 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
             mode = "standard-pch-v1" if headers else "no-modules-v1"
             namespace = sha(json_bytes([namespace, mode]))
         artifact_cache = ArtifactCache.from_namespace(artifact_cache_dir, namespace)
-    with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
+
+    def store(inputs, outputs):
+        # A verified worker admits new stages and libraries only after the
+        # per-draw ABI, library symbols and AIR have all passed validation.
+        if pending_cache is None:
+            artifact_cache.store(inputs, outputs)
+        else:
+            pending_cache.append((inputs, outputs))
+
+    with tempfile.TemporaryDirectory(prefix="metal-pack-input-", dir=output.parent) as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
-        manifest = verify(capture_data, snapshot, validator, jobs=jobs)
+        manifest, commands = verify_ordered(capture_data, snapshot, validator, jobs, live=identity is not None)
         constant_modules = readonly_fragment_modules(manifest, snapshot) if constant_fragment_buffers else set()
-        _, commands = capture_draws(capture_data)
         output.mkdir()
         (output / "metal").mkdir()
         (output / "artifacts").mkdir()
@@ -441,6 +476,7 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                     run(helper, source, stage, msl, abi, *options)
                 source_text = msl.read_text()
                 bindings = json.loads(abi.read_bytes())
+                require(bindings["entry_point"] == stage + "_main", "wrong_metal_entry_point")
                 if not restored:
                     original = source_text
                     if constant_storage:
@@ -473,7 +509,7 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                         (output / f"diagnostics/{key}.log").write_text(result_log + "\n")
                 require(air.stat().st_size > 0, "empty_metal_air")
                 if artifact_cache and not restored:
-                    artifact_cache.store(inputs, outputs)
+                    store(inputs, outputs)
                 state.update(status="translated", entry_point=remap["entry_point"], binding_remap=remap,
                              msl_path=stem + ".metal", msl_sha256=sha(msl.read_bytes()),
                              air_path=stem + ".air", air_sha256=sha(air.read_bytes()),
@@ -521,7 +557,7 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
             library = artifact.read_bytes()
             require(library.startswith(b"MTLB"), "invalid_metal_library_header")
             if artifact_cache and not restored:
-                artifact_cache.store(inputs, outputs)
+                store(inputs, outputs)
             return path, sha(library)
 
         if jobs > 1:
@@ -554,6 +590,8 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
 
             for stage in STAGES:
                 row[stage] = make_stage(stage)
+                if identity is not None and row[stage]["status"] != "translated":
+                    raise ValueError(f"draw={row['ordinal']} {stage}: {row[stage]['reason']}")
             if "pair_id" in draw:
                 row["pair_id"] = draw["pair_id"]
                 row["metal_translation_manifest"] = draw["metal_translation_manifest"]
@@ -610,6 +648,8 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                 except (ValueError, OSError) as error:
                     sidecar["reason"] = str(error)
                     row["reason"] = str(error)
+            if identity is not None and row["status"] != "translated":
+                raise ValueError(f"draw={row['ordinal']} {row['reason']}")
             path = output / row["metal_translation_manifest"]
             if path.exists():
                 require(path.read_bytes() == json_bytes(sidecar), "conflicting_pair_sidecar")

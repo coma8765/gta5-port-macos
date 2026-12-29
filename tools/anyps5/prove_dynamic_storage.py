@@ -2,18 +2,13 @@
 """Prove one pinned-compiler storage-view pattern without changing a frame manifest."""
 import argparse
 from collections import defaultdict
-import hashlib
 import json
 from pathlib import Path
 import re
 import struct
 import subprocess
-import zlib
 
-
-def require(condition, reason):
-    if not condition:
-        raise ValueError(reason)
+from frame_manifest import PRODUCER_REVISION, capture_draws, capture_segments, require, sha
 
 
 def module_bounds(text, set_number, binding_number, array_element, array_count):
@@ -129,20 +124,8 @@ def module_bounds(text, set_number, binding_number, array_element, array_count):
 
 
 def capture_resources(data):
-    word = struct.Struct("<I")
-    require(len(data) >= 36 and data[:8] == b"PS5S\x01\x00\x00\x00", "unsupported_capture")
-    require(zlib.crc32(data[:-4]) == word.unpack_from(data, len(data) - 4)[0], "capture_crc_mismatch")
-    count, = word.unpack_from(data, 28)
-    offset = 32
-    ranges = []
-    for n in range(3 + count):
-        address, units = struct.unpack_from("<QI", data, offset)
-        size = units * 4 if n < 3 else units
-        offset += 12 + size
-        require(offset <= len(data) - 4, "capture_range_out_of_file")
-        if size:
-            ranges.append((address, address + size, n >= 3))
-    require(offset == len(data) - 4, "capture_extent_mismatch")
+    _, segments = capture_segments(data)
+    ranges = [(base, base + len(blob), i >= 3) for i, (base, blob) in enumerate(segments) if blob]
     end = 0
     for lo, hi, _ in sorted(ranges):
         require(lo >= end and hi <= 1 << 48, "capture_range_conflict")
@@ -150,22 +133,43 @@ def capture_resources(data):
     return [(lo, hi) for lo, hi, resource in ranges if resource]
 
 
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def artifact(directory, name):
     require(Path(name).name == name, "invalid_artifact_path")
     return directory / name
 
 
-def prove(args):
+def check_live_view(capture, offset, reflection, binding, index, size):
+    """Match the narrower ABI accepted by the live storage proof importer."""
+    words = binding["guest_descriptor"][4 * index:4 * index + 4]
+    require(reflection["runtime_abi_version"] == 14 and reflection["push_constant_offset_bytes"] == 0
+            and (binding["set"], binding["binding"]) == (0, 65) and binding["count"] <= 2
+            and len(binding["buffer_extent"]) == binding["count"] and binding["buffer_extent"][index] <= size
+            and not any(binding["buffer_written"]) and not any(binding["buffer_atomic"])
+            and words[1] >> 16 == 16 and words[3] == 0, "unsupported_live_storage_view")
+
+    # Only a direct, active fragment descriptor at this packet is eligible.
+    # The compiler strips the format word from the reflected buffer view.
+    users = []
+
+    def observe(cursor, sh):
+        if cursor == offset:
+            control = sh.get(0x0b, 0)
+            count = ((control >> 1) & 31) | ((control >> 22) & 32)
+            require(count <= 32, "unsupported_fragment_user_count")
+            users.extend(sh.get(0x0c + i) for i in range(count))
+
+    capture_draws(capture, on_draw=observe)
+    require(any(users[i:i + 4] == words[:3] + [0x4dfac] for i in range(0, len(users), 4)),
+            "live_storage_descriptor_mismatch")
+
+
+def prove(args, *, live=False):
     manifest_bytes = args.manifest.read_bytes()
     manifest = json.loads(manifest_bytes)
     capture = args.capture.read_bytes()
     capture_hash = sha(capture)
     require(manifest["version"] == 1 and manifest["spirv_target"] == "vulkan1.1"
-            and manifest["compiler_revision"] == "7251c7a862859da6026950850db2287ae027ba14",
+            and manifest["compiler_revision"] == PRODUCER_REVISION,
             "unsupported_ordered_manifest")
     require(manifest["capture_sha256"] == capture_hash, "capture_digest_mismatch")
     snapshots = capture_resources(capture)
@@ -173,7 +177,8 @@ def prove(args):
     require(len(rows) == 1, "draw_not_unique")
     draw, = rows
     entries = draw["missing_or_unsupported_inputs"]
-    require(len(entries) == 1 and entries[0]["stage"] == "fragment_static_buffer"
+    require(draw["status"] == "blocked_inputs" and len(entries) == 1 and entries[0]["bytes"] == 0
+            and entries[0]["stage"] == "fragment_static_buffer"
             and entries[0]["reason"] == "unbounded_buffer_read", "unsupported_draw_diagnostic")
     stage = draw["fragment"]
     directory = args.manifest.parent
@@ -223,8 +228,10 @@ def prove(args):
     require(sum(lo <= address and address + size <= hi for lo, hi in snapshots) == 1,
             "dynamic_storage_view_not_captured")
     push_index = reflection["memory_offset_dword"] * 4 + index
-    require(push_index < len(reflection["push_constants"])
+    require(0 <= push_index < len(reflection["push_constants"])
             and reflection["push_constants"][push_index] == 0, "unsupported_storage_push_offset")
+    if live:
+        check_live_view(capture, args.packet_word, reflection, binding, index, size)
 
     subprocess.run([args.spirv_val, "--target-env", "vulkan1.1", "-"], input=module_bytes, check=True)
     text = subprocess.run([args.spirv_dis, "--raw-id", "--no-header", "-"], input=module_bytes,
@@ -239,6 +246,40 @@ def prove(args):
         "dword_count": size // 4, "guarded_loads": loads,
         "requires_exact_host_buffer_size": True,
     }
+
+
+def prepare_proof(capture, manifest, pack, spirv_val, spirv_dis, *, projected):
+    """Prove the one blocked packet the live importer can consume after build_verified."""
+    rows = json.loads(manifest.read_bytes())["draws"]
+    blocked = [row for row in rows if row["status"] != "available"]
+    if not blocked:
+        return None
+    require(not projected, "projection_requires_full_capture")
+    require(len(blocked) == 1, "multiple_blocked_draws")
+    draw, = blocked
+    args = argparse.Namespace(capture=capture, manifest=manifest, packet_word=draw["packet_word_offset"],
+                              spirv_val=spirv_val, spirv_dis=spirv_dis)
+    proof = prove(args, live=True)
+    packed = json.loads(pack.read_bytes())
+    row = packed["draws"][draw["ordinal"] - 1]
+    fragment = row["fragment"]
+    require(proof["capture_sha256"] == packed["capture_sha256"]
+            and proof["manifest_sha256"] == packed["source_frame_sha256"]
+            and proof["spirv_sha256"] == fragment["module_sha256"]
+            and proof["reflection_sha256"] == fragment["reflection_sha256"]
+            and proof["draw"] == dict(queue=packed["queue"], sequence=packed["sequence"],
+                                      packet_word_offset=row["packet_word_offset"],
+                                      first_vertex=row["first_vertex"], vertex_count=row["vertex_count"]),
+            "storage_proof_pack_mismatch")
+    require("translated_spirv_path" not in fragment and "translated_spirv_sha256" not in fragment,
+            "storage_proof_requires_original_module")
+    abi = fragment["binding_remap"]
+    table = abi["buffer_size_table"]
+    require(table and table["metal_index"] == 25 and any(
+        res["set"] == proof["set"] and res["binding"] == proof["binding"] and res["needs_byte_size"]
+        and res["element_indices"][proof["array_element"]] in table["uint_indices"]
+        for res in abi["resources"]), "storage_proof_size_binding_mismatch")
+    return proof
 
 
 def main():

@@ -45,6 +45,7 @@ gpu.realtime.shader_cache
 gpu.resource_versions
 gpu.scoped.procedural
 gpu.shader.projection
+gpu.shader_export_worker
 gpu.shader_perf.contract
 gpu.storage_guard
 gpu.surface_history
