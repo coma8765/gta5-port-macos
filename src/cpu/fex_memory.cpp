@@ -420,7 +420,7 @@ uint8_t* FexMemory::map_region(uint64_t address, uint64_t size, unsigned elf) {
         ++arena_activity.failures;
     }
 #endif
-    if (elf & 1) bump_text_epoch();
+    if (elf & 1) bump_text_epoch(cold::Mutation::map, address, size);
     return region.bytes;
 }
 
@@ -433,7 +433,8 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
 #endif
     tlb.fill({});
     cache.fill(nullptr);
-    data_epoch = code_epoch = next_epoch();
+    bump_text_epoch(cold::Mutation::rollback, address, size);
+    data_epoch = code_epoch;
     if (rights) {
         rights->update(address, size, nullptr);
         if (rights->overlaps(address, size)) {
@@ -490,7 +491,8 @@ void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<
 #endif
     tlb.fill({});
     cache.fill(nullptr);
-    data_epoch = code_epoch = next_epoch();
+    bump_text_epoch(cold::Mutation::unmap, address, size);
+    data_epoch = code_epoch;
     if (rights) rights->update(address, size, nullptr);
     for (auto it = first; it != last; ++it) {
         auto& r = it->second;
@@ -530,7 +532,8 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
             ++arena_activity.protects;
 #endif
             tlb.fill({});
-            data_epoch = code_epoch = next_epoch();
+            bump_text_epoch(cold::Mutation::protect, address, size);
+            data_epoch = code_epoch;
         }
         auto pos = address;
         for (auto it = first; pos < end; ++it) {

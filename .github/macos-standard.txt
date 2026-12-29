@@ -90,6 +90,7 @@ macos.runtime_channel
 macos.runtime_fixture
 macos.runtime_target
 macos.scene
+macos.selection
 macos.tone
 runtime.arm_service_profile
 runtime.callable

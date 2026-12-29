@@ -2,6 +2,11 @@
 
     python3 tools/arm_runtime_criteria.py stderr.log --first 5 --last 30
     python3 tools/arm_runtime_criteria.py session.log --coverage
+    python3 tools/arm_runtime_criteria.py RUN/stderr.log --arm-case cold --build BUILD
+
+A cold or warm preflight exits 1 when unsupported. An optimized replay
+exits 0 for a verified control, independent of measured target misses.
+No preflight or prelinked control can certify cold execution.
 
 Coverage compares precompiled guest instruction charges against all charges
 in the last live engine. It is independent of the per-frame dispatch criteria.
@@ -244,7 +249,8 @@ def assess(lines, first, last, *, require_dispatch=False):
         if not all_frames['passed'] or not compile_report['passed'] or evidence['status'] == 'fail':
             status = 'fail'
         report = dict(status=status, first=first, last=last, all_frames=all_frames,
-                      window=share(frames[first-1:]), compilation=compile_report, deadlines=evidence)
+                      first_return=share(frames[:1]), window=share(frames[first-1:]),
+                      compilation=compile_report, deadlines=evidence)
         if rows['ARM_DISPATCH']:
             report['dispatch'] = reconcile(rows, frames)
         if rows['ARM_OWNER']:
@@ -291,7 +297,31 @@ def main(argv=None):
     parser.add_argument('--last', type=int)
     parser.add_argument('--require-dispatch', action='store_true',
                         help='require per-frame dispatch counters and matching event traces')
+    parser.add_argument('--arm-case', choices=('cold', 'warm', 'optimized'))
+    parser.add_argument('--build', type=Path)
+    parser.add_argument('--cache-root', type=Path)
+    parser.add_argument('--reference', type=Path)
     args = parser.parse_args(argv)
+    if args.arm_case:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import arm_startup
+        if not args.build or args.coverage or args.require_dispatch:
+            parser.error('--arm-case requires --build and standalone evidence')
+        try:
+            if args.arm_case == 'optimized':
+                if args.cache_root or not args.reference or args.first is None or args.last is None:
+                    parser.error('optimized needs --reference DIR --first N --last N')
+                report = arm_startup.control(args.build, args.stderr_log, args.reference, args.first, args.last, assess)
+            else:
+                if args.reference or args.first is not None or args.last is not None:
+                    parser.error('preflights cannot score frames')
+                report = arm_startup.verify_preflight(args.build, args.stderr_log, args.arm_case, args.cache_root)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            report = dict(status='unverified', reason=str(exc) if type(exc) is ValueError else 'invalid evidence')
+        print(json.dumps(report, sort_keys=True, allow_nan=False))
+        return {'control': 0, 'unsupported': 1, 'unverified': 2}[report['status']]
+    if args.build or args.reference or args.cache_root:
+        parser.error('build and cache evidence require --arm-case')
     if args.coverage:
         if args.first is not None or args.last is not None or args.require_dispatch:
             parser.error('--coverage cannot be combined with frame criteria')

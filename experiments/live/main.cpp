@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "cold_report.hpp"
+#endif
 #include "live.hpp"
 #include "window.hpp"
 #include "window_audio.hpp"
@@ -9,6 +12,7 @@
 #include "realtime_launch.hpp"
 #include "macos/runtime_worker.hpp"
 #include "runtime/submission_registration.hpp"
+#include "runtime/selected_executable.hpp"
 #include <fcntl.h>
 #ifdef PS5_SSH_BENCH
 #include <mach-o/dyld.h>
@@ -21,6 +25,7 @@
 #include <sstream>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iomanip>
@@ -418,7 +423,11 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using namespace std::literals;
     using ps5::runtime::LiveMode;
     namespace profile = ps5::runtime::live_profile;
+#ifdef PS5_ARM_OUTER_CLOCK
+    ps5::runtime::ColdReport cold_report;
+#endif
     std::signal(SIGINT, interrupt);
+    const auto selected = ps5::runtime::take_selected_executable();
     const auto caps = profile::cpu_capabilities(std::getenv);
     auto prepare_cpu = [&](const profile::CpuPlan& plan, bool pad, bool correctness_only) {
         if (const auto* conflict = profile::arm_runtime_conflict(plan, std::getenv)) {
@@ -453,7 +462,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             if (argc != 3 || window) return 2;
             profile::Checkpoints options;
             options.prepare_only = options.extended_mappings = true;
-            return profile::run_live_session(argv[1], interrupted, options, ps5::runtime::Backend::unicorn, nullptr);
+            return profile::run_live_session(argv[1], interrupted, options, ps5::runtime::Backend::unicorn, nullptr, selected);
         }
         if (automatic || mode == "--execute-session" || mode == "--execute-scoped") {
             profile::Checkpoints options;
@@ -491,7 +500,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 shaders.window = window;
                 options.render = profile::session_renderer(std::move(shaders));
             }
-            return profile::run_live_session(argv[1], interrupted, options, plan.backend, window);
+            return profile::run_live_session(argv[1], interrupted, options, plan.backend, window, selected);
         }
         launch = profile::select_launch(argc, argv, LIVE_BUILD, caps);
         if (launch.realtime) realtime_config = realtime_options(argc, argv, launch, window != nullptr);
@@ -640,7 +649,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 .submit = [&](std::span<const int16_t> pcm) { audio->submit(pcm); }};
         } else limits.headless_audio = true;
     }
-    auto report = ps5::runtime::live(argv[1], mode, limits);
+    auto report = ps5::runtime::live(argv[1], mode, limits, selected);
     const char* file_status = "none";
     std::string receipt;
     if (capture && report.result.submission) {
@@ -667,7 +676,38 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
 }
 
+// Never let a capability probe fall through to the compatibility launcher.
+// Until a runtime provider exists, no image, training files or cache are opened.
+static int arm_cold_preflight(const char* source) {
+    const auto now = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const auto selection = now();
+    const auto* opt = std::getenv("PS5_EXPERIMENT_ARM_COLD");
+    const auto* mode = std::getenv("PS5_ARM_COLD_CASE");
+    const bool cold = mode && std::string_view(mode) == "cold";
+    std::error_code ec;
+    const auto status = std::filesystem::status(source, ec);
+    if (!opt || std::string_view(opt) != "1" || !mode || (!cold && std::string_view(mode) != "warm") ||
+        ec || !(std::filesystem::is_regular_file(status) || std::filesystem::is_directory(status))) {
+        std::cerr << "reason=invalid_arm_preflight\n";
+        return 2;
+    }
+    const bool linked = ps5::cpu::arm_program_present();
+    const char* reason = linked ? "prelinked_program" :
+                         cold ? "cold_compiler_unavailable" : "warm_loader_unavailable";
+    const auto drain = now();
+    std::cerr << R"(ARM_STARTUP {"status":"unsupported","reason":")" << reason
+              << R"(","prelinked":)" << (linked ? "true" : "false")
+              << R"(,"training_reads":0,"cache_reads":0,"selection_ns":)" << selection
+              << R"(,"image_ready_ns":null,"drain_ns":)" << drain << R"(,"pending":0})" << '\n';
+    return 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 3 && std::string_view(argv[2]) == "--arm-cold-preflight")
+        return argc == 3 ? arm_cold_preflight(argv[1]) : 2;
     const bool windowed = argc > 1 && std::string_view(argv[1]) == "--window";
     if (windowed) {
         std::move(argv + 2, argv + argc + 1, argv + 1);

@@ -35,6 +35,14 @@ using namespace ps5::macos;
    keyboard:(std::shared_ptr<GuestKeyboard>)keyboard
     runtime:(void (^)(std::shared_ptr<RuntimeChannel>))runtime
  completion:(void (^)(NSDictionary *, NSString *, BOOL))completion {
+    [self run:executable arguments:arguments keyboard:keyboard runtime:runtime selected:nil completion:completion];
+}
+
+- (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
+   keyboard:(std::shared_ptr<GuestKeyboard>)keyboard
+    runtime:(void (^)(std::shared_ptr<RuntimeChannel>))runtime
+   selected:(NSString *)executableSHA256
+ completion:(void (^)(NSDictionary *, NSString *, BOOL))completion {
     if (_active) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"busy", NO); });
         return;
@@ -47,6 +55,8 @@ using namespace ps5::macos;
     // invokes ctest by name, so prefer the copy from this build.
     NSMutableDictionary *environment = NSProcessInfo.processInfo.environment.mutableCopy;
     environment[@"PATH"] = [@CTEST_DIRECTORY stringByAppendingFormat:@":%@", environment[@"PATH"] ?: @"/usr/bin:/bin"];
+    // Never inherit a previous selection or mutate the app's environment.
+    environment[@"PS5_SELECTED_EXECUTABLE_SHA256"] = executableSHA256;
     task.environment = environment;
     NSPipe *output = [NSPipe pipe];
     task.standardOutput = output;

@@ -112,5 +112,6 @@ struct Checkpoints {
     }
 };
 struct Window;
-int run_live_session(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*);
+int run_live_session(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*,
+                     std::string_view selected = {});
 }
