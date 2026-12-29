@@ -63,6 +63,7 @@ jobs:
             checks.tar.zst
             ps5-cli-macos-arm64.zip
             ps5-gui-macos-arm64.zip
+            metal-bin/
       - uses: actions/cache@v6
         if: steps.products.outputs.cache-hit != 'true'
         id: tools
@@ -112,8 +113,10 @@ jobs:
           python3 -m pip install --target build/deps --only-binary=:all: unicorn==2.1.4
           curl -fsSL --retry 3 https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4 \
             -o build/deps/unicorn-2.1.4.tar.gz
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c -o build/deps/stb_vorbis.c
+          # CMake verifies the pinned decoder digest.
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DPS5_PACKAGED_UI=ON -DPS5_SSH_BENCH=OFF -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
+            -DPS5_SOURCE_SMEM_COLLECTOR=ON -DPS5_STB_VORBIS_FILE="$PWD/build/deps/stb_vorbis.c" -DPS5_PACKAGED_UI=ON -DPS5_SSH_BENCH=OFF -DPS5_CPU=ON -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
@@ -122,6 +125,12 @@ jobs:
         run: |
           cmake --build build --parallel 4
           "$RUNNER_TEMP/ccache" --show-stats
+          mkdir metal-bin
+          cp build/texture_copy_test build/apps/macos/ui_scene_test metal-bin/
+          for bin in metal-bin/*; do
+            codesign --verify --strict "$bin"
+            lipo -verify_arch arm64 "$bin"
+          done
           # Keep the executable bits, symlinks and generated CTest metadata.
           tar -cf - --exclude=CMakeFiles --exclude=.cpu-qualification \
             build fixture-tools | zstd -T3 -1 --long=26 -o checks.tar.zst
@@ -147,6 +156,41 @@ jobs:
         with:
           archive: false
           path: ps5-gui-macos-arm64.zip
+
+      - name: Publish Metal tests from this build
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: metal-${{ github.event.pull_request.head.sha }}
+          path: metal-bin/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  metal:
+    needs: build
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'coma8765/gta5-port-macos' &&
+      github.actor == github.repository_owner &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'master'
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: ps5-metal-m1
+      cancel-in-progress: false
+    runs-on: ps5-metal-m1
+    timeout-minutes: 5
+    steps:
+      - name: Verify and execute this run's Metal artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -I /opt/metal/client.py
 
   test:
     name: Test ${{ matrix.shard }}

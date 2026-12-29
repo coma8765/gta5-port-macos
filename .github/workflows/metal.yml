@@ -2,8 +2,9 @@ name: Physical Metal
 on:
   pull_request:
     branches: [master]
-    types: [opened, reopened, synchronize, labeled]
+    types: [labeled]
 permissions:
+  actions: read
   contents: read
   pull-requests: write
   issues: write
@@ -32,7 +33,7 @@ jobs:
     runs-on: ps5-metal-m1
     timeout-minutes: 5
     steps:
-      - name: Run staged Metal checks and report
+      - name: Verify the matching PR build and request Metal
         env:
           GH_TOKEN: ${{ github.token }}
         run: /usr/bin/python3 -I /opt/metal/client.py
