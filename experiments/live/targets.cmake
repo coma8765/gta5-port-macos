@@ -439,6 +439,14 @@ target_link_libraries(ps5_inventory_probe PRIVATE ps5_runtime)
 if(BUILD_TESTING)
     add_test(NAME runtime.inventory COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory.py")
+    add_test(NAME runtime.allocation_trace COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/allocation_trace.py" "$<TARGET_FILE:ps5_inventory_probe>")
+    if(TARGET scoped_map_test)
+        add_test(NAME services.allocation_trace COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/allocation_trace.py" "$<TARGET_FILE:ps5_inventory_probe>"
+            "$<TARGET_FILE:scoped_map_test>")
+        set_tests_properties(services.allocation_trace PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME runtime.inventory_compare COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}")
 endif()

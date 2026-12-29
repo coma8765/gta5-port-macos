@@ -49,6 +49,15 @@ with tempfile.TemporaryDirectory() as scratch:
         assert (result.get("stage"), result.get("reason")) == (stage, reason), result
         return result
 
+    def risks(code=0):
+        proc = subprocess.run([probe, "--dynamic-risks", source], capture_output=True, timeout=15)
+        assert proc.returncode == code and not proc.stderr
+        assert str(source).encode() not in proc.stdout and b"eboot.bin" not in proc.stdout
+        doc = json.loads(proc.stdout)
+        assert doc["executed"] is doc["prepared"] is False
+        assert (doc["mappings"] is None) == (doc["dynamic_risks"] is None)
+        return doc["dynamic_risks"]
+
     failed = compare(source, 1)
     for name in ("bare", "launch"):
         assert failed[name]["status"] == "fail" and failed[name]["counts"] is None
@@ -56,6 +65,7 @@ with tempfile.TemporaryDirectory() as scratch:
     entry = source / "eboot.bin"
     startup("entry", "missing_entry", 1)
     assert startup("entry", "missing_entry", 1, mappings=True)["mappings"] is None
+    assert risks(1) is None
     entry.write_bytes(b"invalid")
     startup("entry", "unsupported_wrapper", 1)
     blocked = compare(source)
@@ -168,6 +178,15 @@ with tempfile.TemporaryDirectory() as scratch:
     assert wide["conflicts"] == [dict(left={"reservation": "secondary_heap"},
                                       right={"module": 0, "segment": 4}, overlap_bytes=page)]
 
+    risk = risks()
+    assert risk["runtime_observed"] is False and risk["secondary_default"]["image_overlap_bytes"] == 0
+    assert risk["secondary_extended"] == dict(capacity_bytes=64 * 1024**2, image_overlap_bytes=page,
+                                               largest_gap_bytes=48 * 1024**2 - page)
+    entry.write_bytes(callback_image(names=("gQX+4GDQjpM", "tIhsqj0qsFE")))
+    assert risks()["imports"] == dict(heap=2, virtual=0, direct=0, map=0, deferred=2)
+    entry.write_bytes(callback_image("libkernel", "libkernel", ("L-Q3LEjIbgA", "7oxv3PPCumo")))
+    assert risks()["imports"] == dict(heap=0, virtual=1, direct=0, map=1, deferred=2)
+
     # Preserve a writable tail immediately followed by a no-access segment.
     # The containing heap intersects both but the two segments do not overlap.
     added_segments((primary, 12, 6), (primary + 12, page - 12, 0))
@@ -190,6 +209,8 @@ with tempfile.TemporaryDirectory() as scratch:
     for profile in ("default", "extended_mappings"):
         assert layout[profile]["conflict_count"] == 65
         assert layout[profile]["truncated"] and len(layout[profile]["conflicts"]) == 64
+
+    assert risks()["primary_heap"]["image_overlap_bytes"] == 65 * page
 
     # LLD emits a symbol-free DTPMOD64 for a local general-dynamic TLS access.
     tls_image = generate(1, local_tls=True)

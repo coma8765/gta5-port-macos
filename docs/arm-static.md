@@ -116,6 +116,65 @@ mapping findings. If `mappings` is null the probe could not establish a
 complete layout. An empty conflict list only covers the static plan.
 Allocations made during execution are outside this check.
 
+### Estimate allocation risks offline
+
+```sh
+"$BUILD/ps5_inventory_probe" --dynamic-risks "$SOURCE"
+```
+
+This includes the mapping report. For a complete plan, `dynamic_risks`
+counts recognized allocator, virtual-memory, direct-memory and mapping
+import symbols across selected images. The deferred count is a subset.
+Callbacks, private allocators and indirect calls can escape this inventory.
+An imported function may never be called.
+
+For each arena, `image_overlap_bytes` measures the union of image
+intersections. `largest_gap_bytes` is the largest contiguous span between
+those images before any runtime allocations. A partial gap cannot make a
+conflicting startup layout safe. Counts and gaps describe possible pressure
+only. A null report means the loader could not establish the plan.
+
+### Capture and replay a short allocation trace
+
+Use a qualified CPU-enabled Release build for capture. The reader works
+with CPU support disabled. The example runs guest code for up to four
+seconds after qualification. Use an authorized application and keep the
+session output and log private.
+
+```sh
+cmake --build "$BUILD" --target ps5_live ps5_inventory_probe
+log=$(mktemp)
+PS5_TRACE_ALLOCATIONS=1 "$BUILD/ps5_live" "$SOURCE" \
+  --execute-scoped --unicorn --scoped-seconds 4 2>"$log"
+"$BUILD/ps5_inventory_probe" --allocation-trace "$log"
+```
+
+A deadline can return a nonzero launcher status. Run the reader even in
+that case. For stdin pass `--allocation-trace -`. Set the environment
+variable to exactly `1` for a fresh session. A checkpoint load lacks a
+record of earlier allocations and does not start a trace.
+
+The opt-in records use ordered heap offsets and sizes. They omit absolute
+addresses, paths and guest contents. Other diagnostics in stderr can include
+private details. The existing non-Release `PS5_TRACE_SCOPED_MAP` option
+remains independent.
+
+The reader checks concurrent heap lifetimes, legal reuse, invalid frees and
+reallocations, and reports allocator failures including fragmentation.
+A committed realloc appears as a new allocation followed by a free.
+Retained bytes include reserved callable slots. They do not imply a leak.
+Virtual and physical overlap findings come from the runtime's own checks.
+For a rejected direct allocation, `first_direct_failure` compares requested
+bytes with the largest aligned gap in the requested interval. A rejected
+request can be followed by a successful retry.
+
+A `complete` result covers only the recorded session. Inspect `findings`
+even on exit zero. Legacy map and direct rejection logs yield
+`failures_only` without reconstructing heap lifetimes. The reader returns
+nonzero for missing, invalid or incomplete traces, including the
+200,000-event cap. Use one session per file, up to 64 MiB and lines shorter
+than 8 KiB. A startup failure before capture produces `no_trace`.
+
 ## Preparation timing
 
 The ARM_PREBUILD record measures preparation from request receipt in standby mode

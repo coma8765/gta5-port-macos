@@ -50,13 +50,18 @@ struct Allocation {
             const bool sized = nid == sized_aligned_delete_nid;
             aligned_to = sized ? r.rdx : r.rsi;
             if (r.rdi && (!aligned_to || !heap.releasable(r.rdi, aligned_to) ||
-                          (sized && !heap.owns(r.rdi, std::max<uint64_t>(1, r.rsi)))))
+                          (sized && !heap.owns(r.rdi, std::max<uint64_t>(1, r.rsi))))) {
+                heap.trace_invalid_free(r.rdi);
                 throw std::runtime_error("invalid_aligned_delete");
+            }
             release = r.rdi;
             return r.rax;
         }
         if (nid == free_nid || nid == operator_delete_nid || nid == array_delete_nid) {
-            if (r.rdi && !heap.releasable(r.rdi)) throw std::runtime_error("invalid_heap_free");
+            if (r.rdi && !heap.releasable(r.rdi)) {
+                heap.trace_invalid_free(r.rdi);
+                throw std::runtime_error("invalid_heap_free");
+            }
             release = r.rdi;
             return r.rax;
         }

@@ -42,6 +42,7 @@
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "session_heap.hpp"
+#include "services/allocation_trace.hpp"
 #include "services/scoped_batch.hpp"
 #include "services/batch11.hpp"
 #include "services/scoped_query.hpp"
@@ -315,6 +316,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Ngs2 ngs2;
     map_startup_heap(engine, layout.arenas);
     heap.enable_secondary_arena(secondary_bytes(layout.arenas));
+    services::AllocationTrace allocation_trace(secondary_bytes(layout.arenas), options.load != nullptr);
     services::NativeLibc libc;
     std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
     allowed.push_back({json_pure_virtual, json_pure_virtual + 1});

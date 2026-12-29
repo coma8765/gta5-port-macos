@@ -1,5 +1,6 @@
 #include "cpu/prt_detach.hpp"
 #include "services/scoped_map.hpp"
+#include "services/heap.hpp"
 #include "services/scoped_query.hpp"
 #include "services/scoped_system_extra.hpp"
 #include "services/batch1.hpp"
@@ -702,7 +703,15 @@ void physical_overlap(cpu::Engine& engine, uint64_t base, uint64_t physical, boo
     check(maps.mapped_bytes() == 2*size && maps.query_mappings().size() == 2);
     view(0, base, physical);
     view(1, base + size, physical + size);
-    if (trace_only) return; // Keep the #916 diagnostic stream to one rejection.
+    if (trace_only) {
+        // Only the second half of this bounded interval remains available.
+        if (AllocationTrace::enabled()) {
+            const auto length = 4 * size;
+            check(direct.allocate_range(memory, {.rdi=physical, .rsi=physical+length,
+                .rdx=length, .rcx=size, .r9=slot}) == 0x80020023);
+        }
+        return; // Keep the #916 diagnostic stream to one map rejection.
+    }
 
     reject(physical + 1, 0x80020016); // Misaligned requests fail argument validation.
 
@@ -740,6 +749,21 @@ void physical_overlap(cpu::Engine& engine, uint64_t base, uint64_t physical, boo
 }
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--allocation-trace") {
+        using namespace services;
+        Heap heap;
+        heap.enable_secondary_arena();
+        AllocationTrace trace(Heap::secondary_capacity);
+        const auto address = heap.malloc(1);
+        heap.free(address);
+        try { heap.free(address); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "invalid_heap_free") throw;
+        }
+        check(heap.malloc(17) == address);
+        physical_overlap(*cpu::unicorn(), 0x9000000000, 0x100000000, true);
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--physical-overlap") {
         physical_overlap(*cpu::unicorn(), 0x9000000000, 0x100000000, true);
         return 0;
