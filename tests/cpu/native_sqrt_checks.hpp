@@ -1,6 +1,58 @@
 // Independent ISA checks for the approximate instructions and exceptional
 // cases. The differential oracle shares the integer approximation kernels.
 void check_sqrt() {
+    // In-place estimates must satisfy the error bound in each bank, even
+    // with DAZ, FTZ, directed rounding and a pre-existing sticky flag.
+    constexpr std::array<float, 8> inputs{0x1p-126f, 0.1f, 1, 2, 3, 123.5f, 0.125f, 0x1p126f};
+    for (uint8_t opcode : {0x52, 0x53}) {
+        const auto& op = fp_op({0xc5, 0xfc, opcode, 0xc0});
+        Model v;
+        v.mxcsr = 0xdf84;
+        std::memcpy(v.lo[0], inputs.data(), 16);
+        std::memcpy(v.hi[0], inputs.data() + 4, 16);
+        op.run(v);
+        if (!v.ok || v.mxcsr != 0xdf84 || v.modified != 1) throw std::runtime_error(op.name);
+        const auto output = fp::lanes<32, float>(v, 0);
+        for (unsigned i = 0; i < inputs.size(); ++i) {
+            const double scale = opcode == 0x52 ? std::sqrt(double(inputs[i])) : double(inputs[i]);
+            if (!(std::abs(output[i] * scale - 1) <= 1.5 * 0x1p-12)) throw std::runtime_error(op.name);
+        }
+    }
+    // Indexed VSQRTPS reads all 32 bytes, with no partial result or flags
+    // when the last byte is inaccessible.
+    const auto& indexed = fp_op({0xc4, 0xa1, 0x7c, 0x51, 0x44, 0x47, 1});
+    for (unsigned over = 0; over <= 1; ++over) {
+        Model v;
+        v.mxcsr = 0x1fa0;
+        v.r[8] = 9;
+        v.r[7] = data + v.bytes.size() - 32 - 2*v.r[8] - 1 + over;
+        constexpr float squares[]{1, 4, 9, 16, 25, 36, 49, 64};
+        std::memcpy(v.bytes.data() + v.bytes.size() - 32, squares, 32);
+        State expected = v;
+        if (!over) {
+            constexpr float roots[]{1, 2, 3, 4, 5, 6, 7, 8};
+            std::memcpy(expected.lo[0], roots, 16);
+            std::memcpy(expected.hi[0], roots + 4, 16);
+            expected.modified = 1;
+        }
+        indexed.run(v);
+        if (v.ok != !over || !(v == expected)) throw std::runtime_error(indexed.name);
+    }
+    // An invalid operand in the high bank contributes to MXCSR, including
+    // when the packed double result overwrites its source.
+    {
+        Model v;
+        v.mxcsr = 0x1f84;
+        v.lo[0][0] = std::bit_cast<uint64_t>(9.0);
+        v.lo[0][1] = std::bit_cast<uint64_t>(-0.0);
+        v.hi[0][0] = std::bit_cast<uint64_t>(25.0);
+        v.hi[0][1] = std::bit_cast<uint64_t>(-1.0);
+        fp_op({0xc5, 0xfd, 0x51, 0xc0}).run(v);
+        if (!v.ok || v.mxcsr != 0x1f85 || v.lo[0][0] != std::bit_cast<uint64_t>(3.0) ||
+            v.lo[0][1] != std::bit_cast<uint64_t>(-0.0) || v.hi[0][0] != std::bit_cast<uint64_t>(5.0) ||
+            v.hi[0][1] != 0xfff8000000000000)
+            throw std::runtime_error("packed double root alias or invalid");
+    }
     Model m;
     m.scoped_ss = true;
     m.mxcsr = 0xdf84;

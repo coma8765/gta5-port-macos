@@ -158,6 +158,13 @@ inline uint32_t truncate_binary32(uint32_t bits, uint32_t& status) {
     return bits >> 31 ? 0u - integer : integer;
 }
 
+// VCVTSS2SI and VCVTPS2DQ use MXCSR.RC. Every binary32 value near a
+// signed dword bound is integral, so invalid cannot also raise precision.
+inline uint32_t round_binary32_to_dword(uint32_t bits, uint32_t& status) {
+    const auto rounded = round_integral(bits, (status >> 13) & 3, status & 0x40, false, status);
+    return truncate_binary32(rounded, status);
+}
+
 // Masked binary32 division, round to nearest-even. Use bits throughout so
 // signaling NaNs, zeros and tiny operands never raise host FP exceptions.
 inline uint32_t scoped_divide_bits(uint32_t lhs, uint32_t rhs, uint32_t& mxcsr) {
@@ -303,12 +310,14 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
                                 const std::array<uint32_t, 8>& lhs, const std::array<uint32_t, 8>& rhs,
                                 std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false,
                                 bool wide = true, bool scoped = false) {
-    if (pp != 0 && !(opcode == 0x5b && pp == 2) && !(opcode == 0xd0 && pp == 3))
+    const bool rounded = opcode == 0x5b && pp == 1 && wide;
+    if (pp != 0 && !rounded && !(opcode == 0x5b && pp == 2) && !(opcode == 0xd0 && pp == 3))
         return "unsupported_packed_float";
     const unsigned predicate = immediate & 31u;
     if (opcode == 0xc2 && predicate != 1 && !scoped) return "unsupported_packed_float";
     const bool modes = scoped && (mxcsr & 0x8040u);
-    const auto controls = opcode == 0x5b && !pp && !wide && scoped ? 0xe07fu : modes ? 0x807fu : 63u;
+    const bool directed = rounded || (opcode == 0x5b && !pp && !wide && scoped);
+    const auto controls = directed ? 0xe07fu : modes ? 0x807fu : 63u;
     if ((mxcsr & ~controls) != 0x1f80) return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;
     std::array<uint32_t, 8> result{};
@@ -316,8 +325,8 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
         auto a = lhs[i], b = rhs[i];
         // Integer inputs and comparison masks must never be processed as
         // floats. MINPS/MAXPS select an operand without FTZ rounding.
-        if (opcode == 0x5b && pp == 0) {
-            result[i] = dword_to_binary32(b, status);
+        if (opcode == 0x5b && pp != 2) {
+            result[i] = rounded ? round_binary32_to_dword(b, status) : dword_to_binary32(b, status);
             continue;
         }
         if (opcode == 0x5e && scoped) {

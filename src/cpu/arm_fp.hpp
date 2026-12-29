@@ -278,7 +278,7 @@ inline bool select_vector(auto& m, unsigned d, unsigned l, auto rhs) {
     return publish<Wide>(m, d, result, status);
 }
 
-enum class Conversion { cvtps2pd, cvtpd2ps, cvtdq2ps, cvtdq2pd, cvttps2dq, cvttpd2dq };
+enum class Conversion { cvtps2pd, cvtpd2ps, cvtdq2ps, cvtdq2pd, cvtps2dq, cvttps2dq, cvttpd2dq };
 
 template<Conversion Op, bool Wide>
 inline bool convert_vector(auto& m, unsigned d, auto rhs) {
@@ -289,7 +289,7 @@ inline bool convert_vector(auto& m, unsigned d, auto rhs) {
     using Word = std::conditional_t<doubles, uint64_t, uint32_t>;
     using Result = std::conditional_t<widening, uint64_t, uint32_t>;
     if (!Wide && !m.scoped_ss && (Op == cvttps2dq || Op == cvttpd2dq)) return false;
-    if constexpr (Op == cvtps2pd || Op == cvttpd2dq || (Op == cvtdq2ps && !Wide)) {
+    if constexpr (Op == cvtps2pd || Op == cvttpd2dq || Op == cvtps2dq || (Op == cvtdq2ps && !Wide)) {
         if ((m.mxcsr & 0x1f80u) != 0x1f80u) return false;
     } else if (Op != cvtdq2pd && !arithmetic_mode(m)) return false;
     const auto input = lanes<bytes, Word>(m, rhs);
@@ -298,6 +298,7 @@ inline bool convert_vector(auto& m, unsigned d, auto rhs) {
     for (unsigned i = 0; i < bytes / sizeof(Word); ++i) {
         auto x = input[i];
         if constexpr (Op == cvtps2pd) result[i] = detail::widen_binary32(x, status & 0x40u, status);
+        if constexpr (Op == cvtps2dq) result[i] = detail::round_binary32_to_dword(x, status);
         if constexpr (Op == cvttpd2dq) result[i] = truncate_binary64(x, false, status);
         if constexpr (Op == cvtdq2ps) result[i] = detail::dword_to_binary32(x, status);
         if constexpr (Op == cvtdq2pd) result[i] = std::bit_cast<uint64_t>(double(std::bit_cast<int32_t>(x)));
@@ -599,6 +600,21 @@ template<class Float, class Integer>
 inline bool convert_signed(auto& m, unsigned d, Integer value) {
     if (!enabled(m)) return false;
     legacy_write(m, d, Float(value));
+    return true;
+}
+inline bool round_ss(auto& m, uint64_t& dst, uint32_t bits) {
+    if ((m.mxcsr & ~0xe07fu) != 0x1f80) return false;
+#if defined(__aarch64__)
+    // In range, nearest-even can only raise precision. The legacy SSE
+    // delegate preserves MXCSR, and scoped precision may already be sticky.
+    if (!(m.mxcsr & 0x6000) && (!m.scoped_ss || (m.mxcsr & 32)) && (bits & 0x7fffffff) < 0x4f000000) {
+        dst = uint32_t(vcvtns_s32_f32(std::bit_cast<float>(bits)));
+        return true;
+    }
+#endif
+    auto status = m.mxcsr;
+    dst = detail::round_binary32_to_dword(bits, status);
+    if (m.scoped_ss) m.mxcsr = status;
     return true;
 }
 template<class Integer, bool Round = false>

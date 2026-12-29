@@ -35,6 +35,7 @@ void check_dot() {
 void check_packed_math() {
     using Single = std::array<float, 4>;
     using Double = std::array<double, 2>;
+    using Wide = std::array<double, 4>;
     auto trial = [](std::initializer_list<uint8_t> bytes, auto left, auto right, auto result, unsigned flags = 0) {
         const auto& op = fp_op(bytes);
         for (auto mode : {0x1f80u, 0x1fa0u}) {
@@ -43,15 +44,24 @@ void check_packed_math() {
             m.scoped_ss = true;
             std::memcpy(m.lo[1], left.data(), 16);
             std::memcpy(m.lo[2], right.data(), 16);
+            if constexpr (sizeof(left) == 32) {
+                std::memcpy(m.hi[1], left.data()+2, 16);
+                std::memcpy(m.hi[2], right.data()+2, 16);
+            }
             op.run(m);
             if (!m.ok || std::memcmp(m.lo[0], result.data(), 16) || m.mxcsr != (mode | flags))
                 throw std::runtime_error(op.name);
+            if constexpr (sizeof(result) == 32)
+                if (std::memcmp(m.hi[0], result.data()+2, 16)) throw std::runtime_error(op.name);
         }
     };
     trial({0xc5, 0xf3, 0x7c, 0xc2}, Single{1,2,4,8}, Single{3,6,9,12}, Single{3,12,9,21});
     trial({0xc5, 0xf3, 0x7d, 0xc2}, Single{1,2,4,8}, Single{3,6,9,12}, Single{-1,-4,-3,-3});
     trial({0xc5, 0xf3, 0xd0, 0xc2}, Single{1,2,4,8}, Single{3,6,9,12}, Single{-2,8,-5,20});
     trial({0xc5, 0xf1, 0xd0, 0xc2}, Double{1,2}, Double{3,6}, Double{-2,8});
+    trial({0xc5, 0xf5, 0xd0, 0xc2}, Wide{1,2,4,8}, Wide{3,6,9,12}, Wide{-2,8,-5,20});
+    trial({0xc5, 0xf5, 0x59, 0xc2}, Wide{2,0,3,-4}, Wide{3,-2,-5,-6}, Wide{6,-0.0,-15,24});
+    trial({0xc5, 0xf5, 0x5e, 0xc2}, Wide{3,0,5,-6}, Wide{2,-2,-2,-4}, Wide{1.5,-0.0,-2.5,1.5});
     trial({0xc5, 0xf1, 0x59, 0xc2}, Double{2,0}, Double{3,-2}, Double{6,-0.0});
     trial({0xc5, 0xf1, 0x5e, 0xc2}, Double{3,0}, Double{2,-2}, Double{1.5,-0.0});
     trial({0xc5, 0xf1, 0x5e, 0xc2}, Double{1,0}, Double{0,0},

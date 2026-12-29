@@ -21,7 +21,8 @@ struct Entry {
     uint8_t bytes[16];
     unsigned mask_stride() const { return op == "vpmaskmovq" || op == "vmaskmovpd" ? 8 : 4; }
     bool masked_dwords() const { return mask >= 0 && !store && width == 32 && mask_stride() == 4; }
-    bool scoped() const { return op.starts_with("vcmp") || op == "vmaxsd" || op == "vcomiss"; }
+    bool rounded() const { return op == "vcvtss2si" || op == "vcvtps2dq"; }
+    bool scoped() const { return rounded() || op.starts_with("vcmp") || op == "vmaxsd" || op == "vcomiss"; }
 };
 constexpr Entry entries[] = {
 #include "native_extended_image.hpp"
@@ -247,7 +248,7 @@ int main() try {
                 // A zero DPPS product mask still requires the entire memory operand.
                 if (e.op == "vdpps" || e.op == "vmulpd" || e.op == "vdivpd" || e.op == "vaddsubps" ||
                     e.op == "vhaddps" || fma || e.op == "vmovhpd" || e.op == "vunpckhps" || e.op == "vcvtdq2ps" ||
-                    e.op == "vcvtdq2pd" || e.op == "vcvtps2ph" || e.op == "vcvtph2ps" ||
+                    e.rounded() || e.op == "vcvtdq2pd" || e.op == "vcvtps2ph" || e.op == "vcvtph2ps" ||
                     e.op.starts_with("vtest") || e.op == "vcomiss" ||
                     e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
                     e.op == "vpmulhuw" || e.op == "vpmaddubsw" || e.op == "vphaddw" || e.op == "vphsubd" ||
@@ -264,6 +265,7 @@ int main() try {
             }
             decline |= fault.has_value();
             bool mode_exit = false;
+            if (e.rounded()) s.mxcsr |= (k & 3) << 13;
             if ((e.scoped() || fma) && k == 25) {
                 s.mxcsr &= ~0x80u; // unmasked invalid must leave the entire instruction pending
                 mode_exit = decline = true;

@@ -107,7 +107,7 @@ def select(blocks, words, limit, confidence=0.8, max_steps=128):
 
 
 # Scalar instructions expose their GPR operands directly in the existing
-# lowering. Vector helpers use the resident banks; truncate writes one GPR
+# lowering. Vector helpers use the resident banks. Scalar conversions write one GPR
 # by reference, and compare reads/writes the arithmetic flags.
 GPR = re.compile(r'(?:m\.r|regs)\[(\d+)\]')
 WRITE = re.compile(r'm\.r\[(\d+)\]\s*(?:[+-]=|=(?!=))')
@@ -130,7 +130,7 @@ def modified(insn, body):
         bits |= FLAGS
     if insn.mnemonic == 'fnstsw' and insn.operands[0].type == X86_OP_REG:
         bits |= 1  # AX
-    if 'fp::truncate' in text:
+    if 'fp::truncate' in text or 'fp::round_ss(' in text:
         bits |= 1 << REG[insn.reg_name(insn.operands[0].reg)]
     if any(x in text for x in ('m.add(', 'm.logic(', 'm.flags =', 'm.flags |=', 'fp::compare(')):
         bits |= FLAGS
