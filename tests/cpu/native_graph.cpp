@@ -1306,6 +1306,17 @@ int main(int argc, char** argv) try {
         return 0;
 #endif
     }
+    // Exercise the selected loop, all calls and truncated RET continuations.
+    for (unsigned offset = 0; offset < 128; offset += 16) {
+        for (unsigned start : {offset, offset+5}) {
+            auto s = seed(dispatch_slot+2);
+            s.pc += start;
+            for (unsigned budget = 0; budget <= 12; ++budget) {
+                compare(selected,s,{.budget=budget});
+                compare(transfer,s,{.budget=budget,.cancel_at=4});
+            }
+        }
+    }
     object_paths();
     data_paths();
     exercise(data_graph);
