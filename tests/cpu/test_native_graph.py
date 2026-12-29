@@ -70,6 +70,33 @@ class GraphTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'inconsistent graph terminator'):
             plan(blocks)
 
+    def test_static_loop_after_truncated_returns(self):
+        # The first four calls keep their checked returns. Later continuations
+        # compete for ingress with calls, but only the last leads to a loop.
+        from native_graph_fixture import static_loop
+        blocks, spans = inventory(static_loop())
+        returns = arm.continuations(blocks)
+        graph, = native_graph.select_static(blocks, spans, returns, BASE)
+        self.assertEqual(sum(len(n.successors) for n in graph.nodes), 14)
+        self.assertEqual([graph.nodes[k].pc-BASE for k in graph.roots],
+                         [0, 16, 32, 48, 64, 80, 96, 117])
+
+        self.assertEqual(native_graph.select_static(
+            dict(reversed(blocks.items())), spans, returns, BASE), [graph])
+        # Pin even a zero-gain entry without admitting it as a fifth RET edge.
+        pinned, = native_graph.select_static(blocks, spans, returns, BASE+101)
+        self.assertIn(BASE+101, [pinned.nodes[k].pc for k in pinned.roots])
+        ret, = [n for n in pinned.nodes if n.kind == 'ret']
+        self.assertEqual([pinned.nodes[k].pc-BASE for k in ret.successors], [5, 21, 37, 53])
+        with self.assertRaisesRegex(ValueError, 'invalid graph edge'):
+            native_graph.validate(graph, blocks, spans, [pc for pc, _ in spans], {})
+
+        # Trained roots still follow observed calls across explicit trace gaps.
+        path = [112, 128, 117, None]*3
+        trained, = choose(blocks, spans, path)
+        self.assertEqual([n.pc-BASE for n in trained.nodes], [112, 117, 128])
+        self.assertEqual([n.successors for n in trained.nodes], [(2,), (), (1,)])
+
     def test_static_boundaries(self):
         # A partition boundary inside the ring is also an external entry.
         ring = 'eb00'*71 + 'e9' + (-147).to_bytes(4, 'little', signed=True).hex()
