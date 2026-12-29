@@ -427,7 +427,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto surface_flip = [&](const ScopedGraphicsResult& flip, uint64_t ticks) {
         launch_timing.flip();
         batch_flip(flip.argument, ticks);
-        session.begin_scoped_flip_interval();
+        session.begin_scoped_flip_interval(options.flip_watchdog);
         if (menu.enabled() && !menu.select(video.retired_surface_sequence(flip.index))) return;
         output_scoped_flip(engine, video, flip.handle, flip.index, readback,
             host && !host->closed && !interrupted, [&](uint32_t width, uint32_t height, auto&& rgba) {
