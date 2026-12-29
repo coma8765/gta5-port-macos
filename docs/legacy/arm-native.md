@@ -967,7 +967,7 @@ native data query includes its nested rights, bounds, refill and fence
 checks once. Invalidation covers protection, GPU fence changes, rollback
 and removal after detachment. The intervals include timer overhead and
 possible preemption. They omit validation in other execution engines.
-Use a separate [owner CPU sample](../experiments/live/arm_pc_sample.md)
+Use a separate [owner CPU sample](../../experiments/live/arm_pc_sample.md)
 on matching guest work. Neither diagnostic alone establishes an upper
 bound on all active guest threads. Keep both out of scored runs.
 
@@ -991,7 +991,7 @@ repeat installations. Difference successive rows for deltas. See the
 
 ### Sampling scalar transfers separately from checks
 
-For an unscored [owner CPU sample](../experiments/live/arm_pc_sample.md),
+For an unscored [owner CPU sample](../../experiments/live/arm_pc_sample.md),
 configure a separate build with the generated `PS5_ARM_NATIVE_HEADER`,
 `-DPS5_ARM_PC_SAMPLE=ON` and `-DPS5_ARM_MEMORY_SAMPLE=ON`. The latter
 defaults to OFF and requires `PS5_ARM_FIXED_PAGES`, `PS5_ARM_MEMORY_STATS`

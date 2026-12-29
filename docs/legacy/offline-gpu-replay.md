@@ -1,6 +1,6 @@
 # Capture and replay GPU submissions
 
-Build on Apple silicon using the [normal Release setup](../README.md#build-and-test).
+Build on Apple silicon using the [normal Release setup](../../README.md#build-and-test).
 Choose private paths outside the checkout. Captures, shader exports and rendered images
 can contain proprietary data. Only replay trusted local inputs, especially compiled
 Metal libraries.
@@ -346,7 +346,7 @@ See [Metal graphics diagnostics](graphics-archive.md#metal-replay-diagnostic) fo
 
 ### Shader readback regressions
 
-With the [archive Metal bridge](../tools/anyps5/metal/execution.md) configured,
+With the [archive Metal bridge](../../tools/anyps5/metal/execution.md) configured,
 set `PS5_ARCHIVE_SPIRV=ON` and supply `SPIRV_AS` or put spirv-as on PATH.
 CTest assembles the generated vertex ballot fixture and runs it through
 gpu_replay. The test checks 65,536 lane results on each dispatch. Timings
@@ -365,7 +365,7 @@ ctest --test-dir build -R 'gpu.offline.gameplay|gpu.archive.(ballot|readback)|gp
 ```
 
 * **Gameplay** uses the Animal Well sequences 1894 through 1897 identified
-  in [the baseline](../tests/gpu/gameplay_replay.json). Each numbered
+  in [the baseline](../../tests/gpu/gameplay_replay.json). Each numbered
   directory needs frame.ps5s, registration.json, the sampled and tiled
   backings, export and pack. Include the receipt and six tile files from
   1898 for the last comparison. If present, directory 963 also runs the
@@ -374,7 +374,7 @@ ctest --test-dir build -R 'gpu.offline.gameplay|gpu.archive.(ballot|readback)|gp
   The output directory must be new.
 * **Archive** uses three Pathless invocation modules with matching .push
   files. Supply primitive-1714219.spv and the logical result of checked
-  [physical lowering](../tools/anyps5/metal/physical-reads.md) for
+  [physical lowering](../../tools/anyps5/metal/physical-reads.md) for
   primitive-3989078.spv, both generated with subgroup64. Include
   pixel-3152466.spv and its generated zero-varying triangle vertex module
   zero.spv. The test creates the other bindings and checks all 64 vertex

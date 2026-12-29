@@ -11,4 +11,4 @@
 - Review comments must be published in pr
 - Before and after work do rebase
 - No merge PR-s without my accept
-- Follow [the project security and safety-check guidance](docs/SECURITY.md).
+- Follow [the project security and safety-check guidance](docs/legacy/SECURITY.md).

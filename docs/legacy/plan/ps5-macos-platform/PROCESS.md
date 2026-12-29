@@ -1,6 +1,6 @@
 # Isolated implementation and review
 
-Follow [SKILL.md](../../../SKILL.md) and the [platform roadmap](PLAN.md). [PR #13](https://github.com/coma8765/gta5-port-macos/pull/13) established the synthetic read and return in fixture C. After the user approves the next batch, open three independent pull requests from the same reviewed revision.
+Follow [SKILL.md](../../../../SKILL.md) and the [platform roadmap](PLAN.md). [PR #13](https://github.com/coma8765/gta5-port-macos/pull/13) established the synthetic read and return in fixture C. After the user approves the next batch, open three independent pull requests from the same reviewed revision.
 
 ## Prepare the shared contracts
 
@@ -19,9 +19,9 @@ The integration owner coordinates shared headers, top-level CMake files, fixture
 ## Integrate and verify
 
 1. Review each diff, new files and test output against the approved scope. Record the exact commits tested together.
-2. Follow the [Release build](../../../README.md#build-and-test) with CPU support enabled, then repeat in a separate directory with `-DPS5_CPU=OFF`. Run `ctest --test-dir build --output-on-failure` with each build path. Report missing tests, skips, failures and passes separately. Preserve raw and loaded A → B → A, C from both sources, cancellation, restart and A after a rejected call.
+2. Follow the [Release build](../../../../README.md#build-and-test) with CPU support enabled, then repeat in a separate directory with `-DPS5_CPU=OFF`. Run `ctest --test-dir build --output-on-failure` with each build path. Report missing tests, skips, failures and passes separately. Preserve raw and loaded A → B → A, C from both sources, cancellation, restart and A after a rejected call.
 3. Run `python3 tests/cpu/serialized.py build` on the CPU build with no concurrent builds or tests. Check the report schema, 100 seeds, 20 cold launches, 100 cancellations within 100 ms each, switch counts and p95 times for both modes. Assess parallel execution separately.
-4. Only the integration owner runs the [optional private checks](../../../README.md#static-inspection-and-synthetic-execution) with `ctest --test-dir build -L private -V`. Verify an unchanged source hash, `executed` set to `false`, dependency and relocation counts and the evidence for each unresolved binding. Keep private inputs, reports and captures out of Git, CI artifacts and releases.
+4. Only the integration owner runs the [optional private checks](../../../../README.md#static-inspection-and-synthetic-execution) with `ctest --test-dir build -L private -V`. Verify an unchanged source hash, `executed` set to `false`, dependency and relocation counts and the evidence for each unresolved binding. Keep private inputs, reports and captures out of Git, CI artifacts and releases.
 
 ## Sequence the follow-ups
 

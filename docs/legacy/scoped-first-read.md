@@ -1,6 +1,6 @@
 # Scoped ARM64 integration
 
-Use an Apple silicon Release build with testing, checked FEXCore and Unicorn enabled. Follow the dependency setup in README.md and docs/fexcore.md. The tested build used Apple Clang 21 and the macOS 26.5 SDK. Use a fresh build directory. Set GAME to a private directory containing source/eboot.bin, source/sce_module and app0/sce_sys/param.json. The split view exposes only the two module paths from source. Asset lookups go to app0. Existing flat applications retain their layout.
+Use an Apple silicon Release build with testing, checked FEXCore and Unicorn enabled. Follow the dependency setup in README.md and docs/legacy/fexcore.md. The tested build used Apple Clang 21 and the macOS 26.5 SDK. Use a fresh build directory. Set GAME to a private directory containing source/eboot.bin, source/sce_module and app0/sce_sys/param.json. The split view exposes only the two module paths from source. Asset lookups go to app0. Existing flat applications retain their layout.
 
 ```sh
 cmake --build build -j 8 --target ps5_live ps5_inventory_probe content_split_test scoped_validation_fixture native_objects_test scoped_entry_test scoped_providers_test fallback_files_test scoped_apr_test

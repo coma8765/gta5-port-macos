@@ -178,12 +178,12 @@ direct checks overlap the AnyPS5 column. The previous union was 273.
 | Pixel | 836 | 836 fragment | 836 | 211 |
 | Total | 932 | 932 | 932 | 222 |
 
-The [AnyPS5 backend](../tools/anyps5/archive-spirv.md) feeds the
-[draw bridge](../tools/anyps5/metal/execution.md). We checked 15 primitive
-records through draws and 81 via [vertex capture](../tools/anyps5/metal/wave-dispatch.md),
-including 73 with [physical reads](../tools/anyps5/metal/physical-reads.md).
-For pixels we used 379 ordinary draws and 457 [sparse quad](../tools/anyps5/metal/wave-quad.md)
-probes. See the [uniform reference](../tools/anyps5/metal/uniform-reference.md)
+The [AnyPS5 backend](../../tools/anyps5/archive-spirv.md) feeds the
+[draw bridge](../../tools/anyps5/metal/execution.md). We checked 15 primitive
+records through draws and 81 via [vertex capture](../../tools/anyps5/metal/wave-dispatch.md),
+including 73 with [physical reads](../../tools/anyps5/metal/physical-reads.md).
+For pixels we used 379 ordinary draws and 457 [sparse quad](../../tools/anyps5/metal/wave-quad.md)
+probes. See the [uniform reference](../../tools/anyps5/metal/uniform-reference.md)
 for the subset checked by instruction interpretation.
 
 The direct decoder first rejects 42 primitive records at SBfeU32 and 25 at

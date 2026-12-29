@@ -6,7 +6,7 @@ Give each agent the common instructions and one assignment below. Run A through 
 
 1. Check open PRs for overlapping work. Record your exact base and dependency commits. If the task already landed, verify its acceptance test and take the following handoff instead. Keep generated tests independent of the game.
 2. Start with a failing regression. Show its failure before changing runtime behavior. Keep the existing diagnostic path and add the smallest implementation that passes. When a proposed new interface is involved, establish the test harness before recording the behavioral failure.
-3. Build from the checkout root using the [repository prerequisites](../../../README.md). Set `UNICORN_ROOT` to the absolute directory of the installed Unicorn 2.1.4 package containing `include` and `lib`. For A's private run, also set `SOURCE` to the authorized local image and `VORBIS` to the pinned decoder source. Keep both outside version control.
+3. Build from the checkout root using the [repository prerequisites](../../../../README.md). Set `UNICORN_ROOT` to the absolute directory of the installed Unicorn 2.1.4 package containing `include` and `lib`. For A's private run, also set `SOURCE` to the authorized local image and `VORBIS` to the pinned decoder source. Keep both outside version control.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \

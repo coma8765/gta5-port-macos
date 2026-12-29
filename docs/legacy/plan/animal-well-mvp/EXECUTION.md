@@ -4,7 +4,7 @@ Use this guide with [the MVP plan](PLAN.md). Keep the current checked launch pat
 
 ## D1. Compare three execution paths
 
-The [existing CPU measurements](../../../experiments/cpu/README.md) identify concrete failures. Concurrent Unicorn engines lost locked increments. The Rosetta TLS probe stopped on an illegal instruction, a fault surfaced as a host signal and the requested JIT text address moved. The earlier short tick cannot establish gameplay speed. Reproduce these cases before attempting a larger workload.
+The [existing CPU measurements](../../../../experiments/cpu/README.md) identify concrete failures. Concurrent Unicorn engines lost locked increments. The Rosetta TLS probe stopped on an illegal instruction, a fault surfaced as a host signal and the requested JIT text address moved. The earlier short tick cannot establish gameplay speed. Reproduce these cases before attempting a larger workload.
 
 | Candidate | First experiment | Stop condition |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ action starts both together. The next decision follows the hold.
 `PAD_RELEASE` reports the sample count. These inputs do not prove visible
 movement.
 
-The [automated integration runner](../../../tests/integration/animal_well/README.md)
+The [automated integration runner](../../../../tests/integration/animal_well/README.md)
 drives the pad, checks submission and input evidence, and can export a timestamped video.
 
 Add `--compact-readbacks` to store changed intro and post-menu images as

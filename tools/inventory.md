@@ -43,7 +43,7 @@ the supplied source digest and profile and omits pinned count checks.
 
 ## Interactive and scoped coverage
 
-[Animal Well service coverage](../docs/animal-well-services.csv) lists the
+[Animal Well service coverage](../docs/legacy/animal-well-services.csv) lists the
 406 main executable function imports for version 01.000.011, using the
 loader profiles after #866. All 406 imports have interactive providers.
 Filter on `interactive_bound=0` to detect future gaps. A bound slot means the loader selected a provider.

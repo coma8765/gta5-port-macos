@@ -18,7 +18,7 @@ The [appendix](PLAN.md#appendix--first-private-compatibility-fixture) image matc
 | Types 1 and 6 | 2 and 3 | Five unresolved startup writes |
 | Type 7 | 406 | Deferred unresolved calls, no callable thunk |
 
-Use `ps5run check` as described in the [build instructions](../../../README.md) for the local record of each module, symbol, target and reason. Keep the resulting report local.
+Use `ps5run check` as described in the [build instructions](../../../../README.md) for the local record of each module, symbol, target and reason. Keep the resulting report local.
 
 ## Execution and timing
 

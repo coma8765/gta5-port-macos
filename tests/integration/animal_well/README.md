@@ -3,7 +3,7 @@
 Run from the repository root on a Metal-capable Mac. Use the signed Release
 `ps5_live` build with the private SMEM collector, a local game image, a matching
 version 2 shader library, and a trusted local shader export workspace.
-[Build and launch notes](../../../docs/plan/animal-well-mvp/EXECUTION.md)
+[Build and launch notes](../../../docs/legacy/plan/animal-well-mvp/EXECUTION.md)
 describe the real-time path. The test uses silent audio and a virtual pad.
 It never needs a connected controller. Keep the game, shader packs, receipts,
 logs, and captured images outside version control.
