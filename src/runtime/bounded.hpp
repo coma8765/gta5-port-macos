@@ -3,7 +3,6 @@
 
 #include "ps5/cpu.hpp"
 #include "cpu/gpu_lease.hpp"
-#include "runtime/cpu_backend.hpp"
 #include "runtime/restore_checks.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
 #include "services/audio_sink.hpp"
@@ -64,7 +63,6 @@ struct Limits {
     std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
-    Backend backend{Backend::unicorn};
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
     services::AudioSink audio_sink{};
     bool audio_enabled() const { return headless_audio || bool(audio_sink.submit); }
@@ -283,8 +281,4 @@ struct PreparedStartup;
 // bounded slice only after a verified texture release returns.
 void run_prepared(cpu::Engine&, const PreparedStartup&, Result&, Limits,
                   std::chrono::steady_clock::time_point deadline);
-
-// Trusted generated ELF programs only. Never route external CLI inputs here.
-Result run_generated(std::string entry, const loader::Reader&, const loader::LinkOptions&,
-                     Limits = {});
 }

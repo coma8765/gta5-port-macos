@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
@@ -43,16 +42,6 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(r['fex_call_fraction'], 3/5)
         self.assertEqual(bench.arm_report(self.rows, 1, 2, required=False, counters_only=True), r)
         self.assertIsNone(bench.arm_report([], 1, 2, required=False))
-
-    def test_arm_pc_profile_is_unscored(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "stderr.log").write_text("ARM_PC_SAMPLE enabled\n")
-            for counters in (False, True):
-                args = SimpleNamespace(output=root, counters_only=counters, backend="fexcore",
-                                       reference=root, coverage_only=False)
-                with self.assertRaisesRegex(ValueError, "diagnostic execution is unscored"):
-                    bench.score(args, 0)
 
     def test_arm_corruption(self):
         for line in ('ARM_NATIVE 2 9 3 8 5 1 0 5 0', 'ARM_NATIVE 2 9 3 7 5 1 0 5 1',
@@ -150,30 +139,18 @@ class MonitorClockTests(unittest.TestCase):
         return dict(clock="CLOCK_MONOTONIC_RAW", monotonic_ns=stamp,
                     uptime_ns=stamp - self.offset, contended=contended)
 
-    def test_stamp_and_startup_across_large_sleep_offset(self):
-        clocks = {4: self.start, 8: self.start - self.offset}
-        timer = SimpleNamespace(CLOCK_MONOTONIC_RAW=4, CLOCK_UPTIME_RAW=8,
-                                clock_gettime_ns=clocks.__getitem__)
-        first = dict(contended=False)
-        with patch.object(bench, "time", timer):
-            bench.stamp_sample(first)
-        self.assertEqual(first, self.poll(self.start))
+    def test_startup_across_large_sleep_offset(self):
+        first = self.poll(self.start)
         rows = [first, self.poll(self.load - 1, True), self.poll(self.load)]
         self.assertEqual(bench.check_monitor(iter(rows), self.load, self.retire), 0.5)
         with self.assertRaises(ValueError):
             bench.check_monitor(rows, self.load, self.start - 1)
 
     def test_contention_at_or_after_load_rejects_score(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            args = SimpleNamespace(output=root, load=2, frames=2)
-            records = [dict(retire_ns=self.retire), dict(resume_ns=self.load)]
-            (root / "stderr.log").write_text("".join("RT_FRAME " + json.dumps(r) + "\n" for r in records))
-            for when in (self.load, self.load + 1):
-                rows = [self.poll(self.start), self.poll(when, True), self.poll(self.load + 2)]
-                (root / "load.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-                with self.subTest(when=when), self.assertRaisesRegex(ValueError, "contention"):
-                    bench.score(args, 0)
+        for when in (self.load, self.load + 1):
+            rows = [self.poll(self.start), self.poll(when, True), self.poll(self.load + 2)]
+            with self.subTest(when=when), self.assertRaisesRegex(ValueError, "contention"):
+                bench.check_monitor(rows, self.load, self.retire)
 
     def test_monitor_rejects_unusable_or_mixed_samples(self):
         first, last = self.poll(self.start), self.poll(self.load)
@@ -205,13 +182,6 @@ class MonitorClockTests(unittest.TestCase):
 
 
 class GameplayLagTests(unittest.TestCase):
-    def test_explicit_backend_selectors(self):
-        for backend, expected in (("unicorn", "--experimental-native-blocks"),
-                                  ("fexcore", "--experimental-fexcore"),
-                                  ("fexcore-aot", "--experimental-fexcore-aot")):
-            with self.subTest(backend=backend):
-                self.assertEqual(bench.backend_selector(backend), expected)
-
     def test_fex_elapsed(self):
         # Reverse order and include a first-use frame just above the target.
         rows = {seq: {"fex_ns": ns, "compile_ns": 10}
@@ -224,35 +194,6 @@ class GameplayLagTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "elapsed counter"):
                 bench.fex_elapsed(invalid)
 
-    def test_lag_manifest_and_cli(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "image").write_bytes(b"test")
-            (root / "index.json").write_text("{}")
-            args = SimpleNamespace(image=root / "image", shaders=root, load=1804, count=120,
-                                   marker=[1, 2], skip=17, dispatches=[3, 4], reference=None,
-                                   async_gameplay=False)
-            control = root / "control"
-            control.mkdir()
-            bench.save_inputs(args, control)
-            original = dict(image=bench.bench.digest(args.image), shaders=bench.bench.digest(root / "index.json"),
-                            load=1804, frames=120, marker=[1, 2], skip=17, dispatches=[3, 4])
-            self.assertEqual((control / "inputs.json").read_text(), json.dumps(original, indent=2) + "\n")
-            prefix = ["--benchmark-advance", "--long-frame-after", "1803"]
-            self.assertEqual(bench.gameplay_options(args), prefix + ["--experimental-frame-lag=0"])
-            args.async_gameplay = True
-            args.reference = control
-            self.assertEqual(bench.gameplay_options(args), prefix + ["--experimental-frame-lag=1"])
-            with self.assertRaisesRegex(ValueError, "inputs changed"):
-                bench.save_inputs(args, root)
-            args.reference = None
-            bench.save_inputs(args, control)
-            args.reference = control
-            bench.save_inputs(args, root)
-            args.async_gameplay = False
-            with self.assertRaisesRegex(ValueError, "inputs changed"):
-                bench.save_inputs(args, root)
-
     def test_reported_lag(self):
         bench.check_lag([dict(frame_lag=0)], 0)
         cross = dict(frame_lag=1, cross_frame=True)
@@ -262,31 +203,6 @@ class GameplayLagTests(unittest.TestCase):
                 bench.check_lag([cross, bad], 1)
         with self.assertRaisesRegex(ValueError, "no cross-frame progress"):
             bench.check_lag([dict(frame_lag=1)], 1)
-
-    def test_extended_index_manifest(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            for name in ("image", "index.json", "metal-cache.conf", "prepare_live_shader_handoff.py",
-                         "inspect_continuation_export.py", "regenerate_frame_pack.sh"):
-                (root / name).write_text("fixture")
-            args = SimpleNamespace(image=root / "image", shaders=root, load=1804, count=120,
-                                   marker=[1, 2], skip=17, dispatches=[3, 4], reference=None,
-                                   async_gameplay=False, shader_exporter=root, output=root / "control")
-            self.assertEqual(bench.gameplay_options(args)[-5:], [
-                "--shader-exporter", str(root), "--shader-requests",
-                str(args.output / "observations" / "shader-requests"), "--no-shader-prep"])
-            args.output.mkdir()
-            bench.save_inputs(args, args.output)
-            args.reference = args.output
-            args.output = root / "candidate"
-            args.output.mkdir()
-            bench.save_inputs(args, args.output)
-            (root / "metal-cache.conf").write_text("changed")
-            with self.assertRaisesRegex(ValueError, "inputs changed"):
-                bench.save_inputs(args, args.output)
-            args.shader_exporter = None
-            with self.assertRaisesRegex(ValueError, "inputs changed"):
-                bench.save_inputs(args, args.output)
 
 
 class FallbackTests(unittest.TestCase):

@@ -31,9 +31,10 @@ hosted Test job waits for publication. Rerun the full workflow if the
 runner was replaced or the staged archive expired.
 The Test job maps the physical build's source path to the matching Git
 checkout, restores the build path and runs CTest with one worker.
-Benchmark stays on macos-26 and measures synthetic FEX startup
-using the published CLI. Its queue and the build are outside the timed
-session. The physical Metal job downloads the published probes after Build.
+Benchmark stays on macos-26 and measures synthetic ARM64 startup
+using the published CLI. On hosted VMs without JIT write protection, it
+checks that startup refuses execution and reports timing as unavailable.
+The physical Metal job downloads the published probes after Build.
 
 ## PR measurements
 
@@ -41,7 +42,7 @@ After test archive publication, the M1 runs the published PR CLI and a
 separate CI build of the exact master SHA from the run. The host caches
 one master source archive by commit outside the compiler sandbox. It still
 builds the CLI and executes the full frame window for each comparison. Both use neutral
-offscreen Animal Well sessions with Unicorn and native ARM64 blocks.
+offscreen Animal Well sessions with the default CPU path of each build.
 The measured window is frames 963–980. The first frame is sampled outside
 that window for correctness qualification. Only numeric timings leave the
 private sandbox. Neither package contains the game or private shaders.
@@ -99,11 +100,11 @@ Install Xcode, the command line tools and Homebrew ffmpeg on Apple silicon.
 Keep the game at `~/awbench/input.ffpfsc` and its shader library at
 `~/awbench/shaders`. Only the label workflow downloads the matching
 `ps5-cli-macos-arm64.zip`. The worker modifies the temporary sampling
-profile only. Neutral offscreen capture uses the CLI's Unicorn backend
-with native ARM64 block acceleration. No precompiled title-specific runtime
-or training data is loaded. The public build includes the source SMEM
-collector and pinned Vorbis decoder. Output is silent. A longer clip
-needs a shader unavailable in the current library at frame 981.
+profile only. Neutral offscreen capture uses the CLI's native ARM64 runtime.
+No precompiled title-specific runtime or training data is loaded. The public
+build includes the source SMEM collector and pinned Vorbis decoder. Output
+is silent. A longer clip needs a shader unavailable in the current library at
+frame 981.
 
 The CLI performs correctness qualification for these sampling requests
 and omits synthetic throughput measurements. Captures stay in

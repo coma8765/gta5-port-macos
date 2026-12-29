@@ -208,7 +208,7 @@ void options() {
     opt.select_direct_allocations();
     opt.apply_automatic_defaults();
     require(opt.extended_mappings && opt.automatic_direct && opt.automatic_allocations &&
-            opt.expanded_shader_registry() && !opt.legacy_checkpoint() &&
+            opt.expanded_shader_registry() && opt.enabled() &&
             opt.apr_read_budget() == services::AprReadBudget::automatic &&
             opt.qsort_limit() == services::ScopedSort::Limit::automatic);
 }

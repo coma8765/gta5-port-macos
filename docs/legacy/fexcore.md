@@ -1,5 +1,8 @@
 # FEXCore execution on Apple Silicon
 
+> **Archived instructions**
+> Live execution now requires an admitted ARM64 dispatcher. FEXCore and Unicorn only handle fallback work. The standalone selectors and benchmark commands below are historical. See the [current launcher instructions](../../README.md#reproduce-the-experiments).
+
 On macOS ARM64 with the checked FEX frontend, Automatic and
 `ps5_live IMAGE --execute-launch` select the primary continuous FEX JIT.
 This includes the window and shared runtime channel. FEX translates guest

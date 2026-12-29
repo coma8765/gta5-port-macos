@@ -15,7 +15,7 @@ import static_benchmark as ci
 def evidence():
     info = dict(reason='skip_draw_complete', executed=True, frames=0, retired_submissions=3,
                 worker_create_errors=0, source_unchanged=True, source='private')
-    lines = ['CPU_BACKEND fexcore', 'ARM_STATIC_OWNER admitted=1',
+    lines = ['CPU_BACKEND native-arm64', 'ARM_STATIC_OWNER admitted=1',
              'ARM_WARM regions=0 compile_ns=0 bytes=0 wall_ns=100', 'ARM_CALLSITE private']
     for i in (1, 2, 3):
         fex = [i, 42*i, 41*i, i] + [0]*25
@@ -58,7 +58,7 @@ class Reporter(unittest.TestCase):
                 ci.analyze(info, [s for s in lines if not s.startswith(missing)], 3, True)
         for old, new in (('ARM_REGIONS 2 2 4 40', 'ARM_REGIONS 2 2 4 100'),
                          ('ARM_NATIVE 1 10 8 40', 'ARM_NATIVE 1 10 8 41'),
-                         ('CPU_BACKEND fexcore', 'CPU_BACKEND unicorn')):
+                         ('CPU_BACKEND native-arm64', 'CPU_BACKEND unicorn')):
             with self.subTest(replaced=old), self.assertRaises(ValueError):
                 ci.analyze(info, [s.replace(old, new) for s in lines], 3, True)
         with self.assertRaises(ValueError):
@@ -81,7 +81,7 @@ class Reporter(unittest.TestCase):
         # The qualification prefix has no valid frame series. Select only
         # the final worker and publish no input paths or raw stderr content.
         info, lines = evidence()
-        log = '\n'.join(['CPU_BACKEND fexcore', 'FEX_FRAME incomplete', *lines])
+        log = '\n'.join(['CPU_BACKEND native-arm64', 'FEX_FRAME incomplete', *lines])
         script = f'import sys; print({log!r}, file=sys.stderr); print({json.dumps(info)!r})'
         prebuild = dict(cache_hit=False, total_ms=70, extract_ms=1, emit_ms=1, compile_ms=1,
                         link_ms=1, sign_ms=1)

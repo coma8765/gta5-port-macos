@@ -34,7 +34,7 @@ def measure(work, game, run, deadline):
     profile.write_text('\n'.join(lines) + '\n')
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as log:
         run([work/'ps5-cli/ps5_live', game/'input.ffpfsc', '--execute-launch',
-             '--experimental-native-blocks', '--shader-library', game/'shaders',
+             '--shader-library', game/'shaders',
              '--headless-audio', '--realtime-frames', str(LAST), '--realtime-samples', 'frames'],
             work, deadline, output, log)
         output.seek(0)

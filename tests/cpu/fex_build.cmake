@@ -27,7 +27,7 @@ function(check_defaults config arch core)
 endfunction()
 
 set(PS5_SSH_BENCH ON)
-check_defaults(Release arm64 OFF)
+check_defaults(Release arm64 ON)
 set(PS5_SSH_BENCH OFF)
 check_defaults(Debug arm64 OFF)
 check_defaults(Release x86_64 OFF)

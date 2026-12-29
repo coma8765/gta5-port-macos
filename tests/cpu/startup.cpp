@@ -1,6 +1,5 @@
-#include "runtime/bounded.hpp"
+#include "../runtime/generated.hpp"
 #include "runtime/session.hpp"
-#include "runtime/generated_startup.hpp"
 
 #include <algorithm>
 #include <array>

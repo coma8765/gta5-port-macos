@@ -281,7 +281,7 @@ def coverage(lines):
     try:
         for line in lines:
             if line.startswith('CPU_BACKEND '):
-                rows = {} if line.strip() == 'CPU_BACKEND fexcore' else None
+                rows = {} if line.strip() == 'CPU_BACKEND native-arm64' else None
             if rows is None or not line.startswith(('ARM_NATIVE ', 'ARM_OWNER ', 'FEX_FRAME ')):
                 continue
             name, *fields = line.split()

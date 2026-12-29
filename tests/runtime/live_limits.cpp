@@ -3,7 +3,7 @@
 #include "scoped_frame_timing.hpp"
 #include "window.hpp"
 #include "gpu_launch.hpp"
-#include "fex_defaults.hpp"
+#include "arm_launch.hpp"
 #include "profile.hpp"
 #include "progression.hpp"
 #include "macos/pad_channel.hpp"
@@ -37,7 +37,7 @@ void scoped_failure_report() {
     live_profile::Checkpoints options;
     options.seconds = 0; // Rejected before opening content or creating an engine.
     const std::atomic_bool interrupted{false};
-    const int status = live_profile::run_live_session("missing-source", interrupted, options, Backend::unicorn, nullptr);
+    const int status = live_profile::run_live_session("missing-source", interrupted, options, nullptr);
     if (status != 1 || !output.published.ends_with("}\n") ||
         output.published.find(R"("executed":false,"reason":"invalid_scoped_seconds")") == std::string::npos)
         throw std::logic_error("scoped failure report was not flushed intact");
@@ -357,310 +357,94 @@ static void post_join_timing() {
 void arm_runtime_defaults() {
     using namespace live_profile;
     using Env = std::map<std::string, std::string>;
-    const CpuCapabilities combined{true, true, true, true, ArmRuntime::required};
-    auto run = [](const CpuPlan& plan, Env env) {
+    auto run = [](bool cold, Env env) {
         auto get = [&](const char* key) -> const char* {
             auto it = env.find(key);
             return it == env.end() ? nullptr : it->second.c_str();
         };
-        if (const auto* conflict = arm_runtime_conflict(plan, get))
+        if (const auto* conflict = arm_runtime_conflict(cold, get))
             throw std::invalid_argument(conflict->name);
-        if (!configure_arm_runtime(plan, get, [&](const char* k, const char* v) {
+        if (!configure_arm_runtime(cold, get, [&](const char* k, const char* v) {
                 return env.emplace(k, v).second;
-            }) || !configure_primary_fex(plan, get, [&](const char* k) {
-                return env.emplace(k, "1").second;
             })) throw std::logic_error("ARM preset overwrote a setting");
         return env;
     };
-    const auto automatic = select_cpu(CpuRequest::automatic, combined, {});
-    const auto active = run(automatic, {});
-    if (active.at("PS5_EXPERIMENT_ARM_HOST_SPANS") != "pages" ||
-        active.at("PS5_EXPERIMENT_ARM_CLOCKLESS") != "all")
+    const auto generated = run(false, {});
+    if (generated.contains("PS5_EXPERIMENT_ARM_COLD") ||
+        generated.at("PS5_EXPERIMENT_ARM_HOST_SPANS") != "pages" ||
+        generated.at("PS5_EXPERIMENT_ARM_CLOCKLESS") != "all")
         throw std::logic_error("ARM runtime plan drift");
     for (auto key : {"PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS", "PS5_EXPERIMENT_ARM_WORKER_FENCES",
                      "PS5_EXPERIMENT_ARM_SERVICE_RESUME", "PS5_FEX_LAZY_STATE",
                      "PS5_EXPERIMENT_ARM_SHARE_INPUTS", "PS5_EXPERIMENT_ARM_SMEM_SCRATCH"})
-        if (active.at(key) != "1") throw std::logic_error("incomplete ARM runtime preset");
-    auto verify = active;
-    verify["PS5_EXPERIMENT_ARM_SERVICE_RESUME"] = "verify";
-    for (auto plan : {automatic, select_cpu(CpuRequest::fex, combined, {}),
-                      select_cpu(CpuRequest::automatic, combined, scoped_requirements(false)),
-                      select_cpu(CpuRequest::fex, combined, scoped_requirements(false))}) {
-        if (run(plan, {}) != active || run(plan, active) != active ||
-            run(plan, {{"PS5_EXPERIMENT_ARM_SERVICE_RESUME", "verify"}}) != verify)
+        if (generated.at(key) != "1") throw std::logic_error("incomplete ARM runtime preset");
+    for (const char* feature : {"MULTIBLOCK", "PREFIX_POLLS", "FAST_GUARDS", "BUDGETREG",
+                                "RANGE_REUSE", "ALIGN_LOADS", "ALIGN_STORES", "LINK_REGIONS",
+                                "VECTOR_HINTS", "DIRTY_GPRS", "FP_HELPER", "JUMPMEM"})
+        if (generated.at(std::string("PS5_FEX_") + feature) != "1")
+            throw std::logic_error("missing checked fallback setting");
+    for (bool cold : {true, false}) {
+        auto active = generated;
+        if (cold) active.emplace("PS5_EXPERIMENT_ARM_COLD", "1");
+        auto verify = active;
+        verify["PS5_EXPERIMENT_ARM_SERVICE_RESUME"] = "verify";
+        if (run(cold, {}) != active || run(cold, active) != active ||
+            run(cold, {{"PS5_EXPERIMENT_ARM_SERVICE_RESUME", "verify"}}) != verify)
             throw std::logic_error("ARM runtime diverged across launch modes");
+        auto reject = [&](const char* key, const char* value) {
+            try {
+                run(cold, {{key, value}});
+            } catch (const std::invalid_argument& e) {
+                if (std::string_view(e.what()) == key) return;
+            }
+            throw std::logic_error("ARM runtime did not diagnose a conflicting setting");
+        };
+        if (cold) reject("PS5_EXPERIMENT_ARM_COLD", "0");
+        else if (run(false, {{"PS5_EXPERIMENT_ARM_COLD", "1"}}).at("PS5_EXPERIMENT_ARM_COLD") != "1")
+            throw std::logic_error("changed the linked warm module opt-in");
         for (const char* key : {"PS5_FEX_AUTO", "PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS",
                                 "PS5_FEX_BANKS", "PS5_FEX_GPU_PAGES",
                                 "PS5_FEX_PRIMARY_DEFAULTS", "PS5_EXPERIMENT_ARM_CLOCKLESS",
                                 "PS5_EXPERIMENT_ARM_HOST_SPANS", "PS5_EXPERIMENT_ARM_WORKER_FENCES",
                                 "PS5_EXPERIMENT_ARM_SERVICE_RESUME", "PS5_EXPERIMENT_ARM_DATA_OFFSETS",
                                 "PS5_FEX_LAZY_STATE", "PS5_EXPERIMENT_ARM_SHARE_INPUTS",
-                                "PS5_EXPERIMENT_ARM_SMEM_SCRATCH"}) {
-            for (auto value : {"0", "true", ""}) {
-                try {
-                    run(plan, {{key, value}});
-                } catch (const std::invalid_argument& e) {
-                    if (std::string_view(e.what()) == key) continue;
-                }
-                throw std::logic_error("ARM runtime did not diagnose a conflicting setting");
-            }
-        }
+                                "PS5_EXPERIMENT_ARM_SMEM_SCRATCH"})
+            for (auto value : {"0", "true", ""}) reject(key, value);
         for (const char* key : {"PS5_FEX_COVERAGE", "PS5_FEX_TRAIN_EDGES",
-                                "PS5_FEX_N0", "PS5_FEX_EXPERIMENT_INVERT"}) {
-            try {
-                run(plan, {{key, "1"}});
-            } catch (const std::invalid_argument& e) {
-                if (std::string_view(e.what()) == key) continue;
-            }
-            throw std::logic_error("FEX diagnostics bypassed ARM runtime selection");
-        }
-    }
-
-    auto absent = [](const char*) -> const char* { return nullptr; };
-    if (generated_runtime(true, false) != ArmRuntime::required ||
-        generated_runtime(true, true) != ArmRuntime::required ||
-        generated_runtime(false, true) != ArmRuntime::required ||
-        generated_runtime(false, false) != ArmRuntime::unavailable)
-        throw std::logic_error("ARM build capabilities ignored");
-    if (configure_arm_runtime(automatic, absent, [](const char*, const char*) { return false; }))
-        throw std::logic_error("ignored ARM preset setter failure");
-    auto unsupported = combined;
-    unsupported.arm_runtime = ArmRuntime::unavailable;
-    for (auto request : {CpuRequest::automatic, CpuRequest::native_arm64, CpuRequest::fex}) {
-        try {
-            select_cpu(request, unsupported, {});
-        } catch (const std::invalid_argument& error) {
-            if (std::string_view(error.what()) == "arm_runtime_unavailable") continue;
-        }
-        throw std::logic_error("accepted incomplete generated program");
-    }
-    const CpuCapabilities no_header{true, true, true};
-    for (auto plan : {select_cpu(CpuRequest::fex, no_header, {}),
-                      select_cpu(CpuRequest::unicorn, no_header, {}),
-                      select_cpu(CpuRequest::automatic, unsupported, scoped_requirements(true)),
-                      select_cpu(CpuRequest::fex_aot, no_header, {})})
-        if (!run(plan, {}).empty())
-            throw std::logic_error("ARM runtime affected an alternate backend");
-}
-
-void primary_fex_defaults() {
-    using Env = std::map<std::string, std::string>;
-    const Env primary{{"PS5_FEX_PRIMARY", "1"}, {"PS5_FEX_CONTINUOUS", "1"}};
-    const live_profile::CpuPlan jit{.backend = Backend::fex};
-    auto run = [](const live_profile::CpuPlan& launch, Env env) {
-        auto get = [&](const char* name) -> const char* {
-            auto it = env.find(name);
-            return it == env.end() ? nullptr : it->second.c_str();
+                                "PS5_FEX_N0", "PS5_FEX_EXPERIMENT_INVERT"})
+            reject(key, "1");
+        auto enabled = run(cold, {{"PS5_FEX_GOAL30", "1"}, {"PS5_FEX_FAST_GUARDS", "0"}});
+        if (enabled.at("PS5_FEX_FAST_GUARDS") != "0")
+            throw std::logic_error("overrode individual FEX opt-out");
+        for (auto option : ps5::cpu::goal30_options)
+            if (enabled.at(option) != "1" || generated.contains(option))
+                throw std::logic_error("incorrect Goal30 defaults");
+        auto absent = [](const char*) -> const char* { return nullptr; };
+        if (configure_arm_runtime(cold, absent, [](const char*, const char*) { return false; }))
+            throw std::logic_error("ignored ARM preset setter failure");
+        auto conflict = [](std::string_view name) {
+            return name == "PS5_FEX_GOAL30" || name == "PS5_FEX_ADMIT" ? "1" : nullptr;
         };
-        if (!live_profile::configure_primary_fex(launch, get,
-                [&](const char* name) { return env.emplace(name, "1").second; }))
-            throw std::logic_error("attempted to overwrite an explicit FEX setting");
-        return env;
-    };
-    if (run({}, primary) != primary || run({.backend = Backend::fex_aot}, primary) != primary ||
-        !run(jit, {}).empty())
-        throw std::logic_error("changed reference or AOT defaults");
-    for (const auto& [name, value] : Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "0"},
-                                        {"PS5_FEX_COVERAGE", "1"}, {"PS5_FEX_PRIMARY_DEFAULTS", "0"}}) {
-        auto env = primary;
-        env[name] = value;
-        if (run(jit, env) != env) throw std::logic_error("unexpected primary FEX defaults");
+        if (configure_arm_runtime(cold, conflict, [](const char*, const char*) -> bool {
+                throw std::logic_error("changed defaults before rejecting ADMIT");
+            })) throw std::logic_error("accepted conflicting Goal30 admission");
     }
-    auto expected = primary;
-    for (const char* feature : {"MULTIBLOCK", "PREFIX_POLLS", "FAST_GUARDS", "BUDGETREG",
-                                "RANGE_REUSE", "ALIGN_LOADS", "ALIGN_STORES", "LINK_REGIONS",
-                                "VECTOR_HINTS", "DIRTY_GPRS", "FP_HELPER", "JUMPMEM"})
-        expected[std::string("PS5_FEX_") + feature] = "1";
-    if (run(jit, primary) != expected) throw std::logic_error("unexpected primary FEX feature set");
-    auto automatic = jit;
-    automatic.primary_defaults = true;
-    if (run(automatic, {}) != expected || run(automatic, expected) != expected ||
-        run(automatic, {{"PS5_FEX_PRIMARY", "1"}}) != expected ||
-        run(automatic, {{"PS5_FEX_CONTINUOUS", "1"}}) != expected)
-        throw std::logic_error("unexpected automatic FEX feature set");
-    for (const Env& user : {Env{{"PS5_FEX_CONTINUOUS", "0"}},
-                            Env{{"PS5_FEX_CONTINUOUS", ""}}, Env{{"PS5_FEX_CONTINUOUS", "true"}}})
-        if (run(automatic, user) != user) throw std::logic_error("ignored automatic FEX opt-out");
-    if (run(automatic, {{"PS5_FEX_COVERAGE", "1"}}) !=
-        Env{{"PS5_FEX_COVERAGE", "1"}, {"PS5_FEX_CONTINUOUS", "1"}})
-        throw std::logic_error("enabled primary dispatch during coverage");
-    if (run(automatic, {{"PS5_FEX_PRIMARY_DEFAULTS", "0"}}) !=
-        Env{{"PS5_FEX_PRIMARY_DEFAULTS", "0"}, {"PS5_FEX_CONTINUOUS", "1"}, {"PS5_FEX_PRIMARY", "1"}})
-        throw std::logic_error("ignored primary preset opt-out");
-    if (run(automatic, {{"PS5_FEX_PRIMARY", "0"}}) !=
-        Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "1"}})
-        throw std::logic_error("overrode explicit primary opt-out");
-    if (live_profile::configure_primary_fex(automatic, [](const char*) -> const char* { return nullptr; },
-                                            [](const char*) { return false; }))
-        throw std::logic_error("ignored automatic FEX setter failure");
-    auto preset = primary;
-    preset["PS5_FEX_GOAL30"] = "1";
-    auto enabled = expected;
-    enabled["PS5_FEX_GOAL30"] = "1";
-    constexpr const char* options[]{"GUARDLIT", "ENTRY_FAST", "FASTCUT", "CHECKPAGE", "SINGLE_ENTRY",
-                                    "ENTRY_LOCAL", "REGCUT", "CUTMASK", "RAM_INLINE", "RAM_LIVE",
-                                    "ADJACENT", "COLD_UNALIGNED", "VECTOR_PROOFS", "INLINE_DIVSS"};
-    for (auto option : options) enabled[std::string("PS5_FEX_") + option] = "1";
-    if (run(jit, preset) != enabled || run(jit, enabled) != enabled ||
-        run({}, preset) != preset || run({.backend = Backend::fex_aot}, preset) != preset)
-        throw std::logic_error("unexpected Goal30 preset");
-    for (auto value : {"0", "", "true"}) {
-        auto off = primary, unchanged = expected;
-        off["PS5_FEX_GOAL30"] = unchanged["PS5_FEX_GOAL30"] = value;
-        if (run(jit, off) != unchanged) throw std::logic_error("implicit Goal30 opt-in");
-        for (auto option : options) {
-            auto supplied = preset, result = enabled;
-            const auto key = std::string("PS5_FEX_") + option;
-            supplied[key] = result[key] = value;
-            if (run(jit, supplied) != result) throw std::logic_error("overrode " + key);
-        }
-    }
-    for (const auto& [name, value] : Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "0"},
-                                        {"PS5_FEX_COVERAGE", "1"}, {"PS5_FEX_PRIMARY_DEFAULTS", "0"}}) {
-        auto excluded = preset;
-        excluded[name] = value;
-        if (run(jit, excluded) != excluded) throw std::logic_error("unexpected Goal30 defaults");
-    }
-    auto conflict = preset;
-    conflict["PS5_FEX_ADMIT"] = "1";
-    auto get = [&](const char* name) -> const char* {
-        auto it = conflict.find(name);
-        return it == conflict.end() ? nullptr : it->second.c_str();
-    };
-    if (live_profile::configure_primary_fex(jit, get, [](const char*) -> bool {
-            throw std::logic_error("changed defaults before rejecting ADMIT");
-        }))
-        throw std::logic_error("accepted conflicting Goal30 admission");
-    conflict["PS5_FEX_ADMIT"] = "0";
-    if (live_profile::configure_primary_fex(jit, get, [](const char*) { return false; }))
-        throw std::logic_error("ignored Goal30 setter failure");
-
-    auto env = primary;
-    env["PS5_FEX_FAST_GUARDS"] = expected["PS5_FEX_FAST_GUARDS"] = "0";
-    env["PS5_FEX_LINK_REGIONS"] = expected["PS5_FEX_LINK_REGIONS"] = "";
-    if (run(jit, env) != expected || run(automatic, env) != expected)
-        throw std::logic_error("overrode individual FEX opt-out");
 }
 
-void backend_requirements() {
-    using namespace live_profile;
-    const CpuCapabilities full{.fex = true, .checked = true, .automatic = true};
-    const CpuCapabilities unchecked{.fex = true};
-    const auto scoped = scoped_requirements(false);
-    const auto checkpoint = scoped_requirements(true);
-    auto expect = [](CpuRequest request, CpuCapabilities caps, CpuRequirements needs,
-                     Backend expected, bool primary = false) {
-        const auto plan = select_cpu(request, caps, needs);
-        if (plan.backend != expected || plan.primary_defaults != primary)
-            throw std::logic_error("incorrect CPU selection for session requirements");
+void native_options() {
+    auto parse = [](std::string selector) {
+        std::array<char*, 4> argv{nullptr, nullptr, nullptr, selector.data()};
+        live_profile::Checkpoints options;
+        return options.parse(argv.size(), argv.data());
     };
-    auto reject = [](CpuRequest request, CpuCapabilities caps, CpuRequirements needs) {
-        try {
-            select_cpu(request, caps, needs);
-        } catch (const std::invalid_argument& error) {
-            if (*error.what()) return;
-        }
-        throw std::logic_error("missing incompatible CPU diagnostic");
-    };
-    expect(CpuRequest::automatic, {}, {}, Backend::batches);
-    expect(CpuRequest::automatic, {}, scoped, Backend::unicorn);
-    expect(CpuRequest::automatic, full, scoped, Backend::fex, true);
-    expect(CpuRequest::unicorn, full, scoped, Backend::unicorn);
-    expect(CpuRequest::batches, full, scoped, Backend::batches);
-    expect(CpuRequest::native_blocks, full, scoped, Backend::native_blocks);
-    expect(CpuRequest::fex, full, scoped, Backend::fex, true);
-    expect(CpuRequest::fex, unchecked, {}, Backend::fex);
-    expect(CpuRequest::fex_aot, unchecked, {}, Backend::fex_aot);
-    reject(CpuRequest::fex, {}, {});
-    reject(CpuRequest::fex_aot, {}, {});
-    reject(CpuRequest::fex, unchecked, scoped);
-    reject(CpuRequest::fex_aot, full, scoped);
-    reject(CpuRequest::rosetta, full, scoped);
-    if (cpu_selector("--native-arm64") != CpuRequest::native_arm64)
-        throw std::logic_error("missing ARM64 selector");
-    reject(CpuRequest::native_arm64, full, scoped);
-    reject(CpuRequest::native_arm64, full, {});
-    auto generated = full;
-    generated.arm_runtime = ArmRuntime::required;
-    generated.automatic = generated.primary_compatible = false;
-    for (auto needs : {CpuRequirements{}, scoped}) {
-        for (auto request : {CpuRequest::automatic, CpuRequest::native_arm64, CpuRequest::fex}) {
-            const auto plan = select_cpu(request, generated, needs);
-            if (plan.backend != Backend::fex || !plan.primary_defaults || plan.arm_runtime != ArmRuntime::required)
-                throw std::logic_error("generated selection depends on environment");
-        }
-        for (auto request : {CpuRequest::fex_aot, CpuRequest::native_blocks, CpuRequest::batches,
-                             CpuRequest::unicorn, CpuRequest::plain, CpuRequest::rosetta})
-            reject(request, generated, needs);
-    }
-    auto archives = full;
-    archives.checked_archives = true;
-    expect(CpuRequest::automatic, archives, checkpoint, Backend::unicorn);
-    expect(CpuRequest::fex, archives, checkpoint, Backend::fex, true);
-    archives.primary_compatible = false;
-    reject(CpuRequest::fex, archives, checkpoint);
-    reject(CpuRequest::native_arm64, generated, checkpoint);
-    expect(CpuRequest::automatic, generated, checkpoint, Backend::unicorn);
-    const auto baseline = cpu_capabilities([](const char*) -> const char* { return nullptr; });
-    for (const char* key : {"PS5_FEX_N0", "PS5_FEX_TRAIN_EDGES", "PS5_FEX_COVERAGE",
-                            "PS5_FEX_EXPERIMENT_INVERT", "PS5_FEX_PRIMARY", "PS5_FEX_CONTINUOUS",
-                            "PS5_FEX_AUTO"}) {
-        const auto caps = cpu_capabilities([&](std::string_view name) -> const char* {
-            if (name != key) return nullptr;
-            return name == "PS5_FEX_PRIMARY" || name == "PS5_FEX_CONTINUOUS" || name == "PS5_FEX_AUTO"
-                ? "0" : "1";
-        });
-        if (caps.arm_runtime != baseline.arm_runtime)
-            throw std::logic_error("FEX override bypassed ARM runtime validation");
-    }
-    auto conflict = full;
-    conflict.primary_compatible = false;
-    expect(CpuRequest::automatic, conflict, scoped, Backend::unicorn);
-    reject(CpuRequest::fex, conflict, scoped);
-    for (auto request : {CpuRequest::automatic, CpuRequest::unicorn, CpuRequest::plain})
-        expect(request, full, checkpoint, Backend::unicorn);
-    for (auto request : {CpuRequest::batches, CpuRequest::native_blocks, CpuRequest::rosetta,
-                         CpuRequest::fex, CpuRequest::fex_aot})
-        reject(request, full, checkpoint);
+    if (!parse("--native-arm64")) throw std::logic_error("missing ARM64 selector");
+    for (auto legacy : {"--unicorn", "--experimental-fexcore", "--experimental-fexcore-aot",
+                        "--experimental-rosetta", "--experimental-arm64-batching",
+                        "--unset-experimental-arm64-batching", "--experimental-native-blocks"})
+        if (parse(legacy)) throw std::logic_error("accepted retired CPU selector");
 }
 
-void cpu_gpu_selection() {
-    const live_profile::CpuCapabilities full{.fex = true, .checked = true, .automatic = true};
-    char bin[] = "ps5_live", image[] = "image", mode[] = "--execute-launch";
-    char rosetta[] = "--experimental-rosetta", native[] = "--experimental-arm64-batching";
-    char off[] = "--unset-experimental-arm64-batching", blocks[] = "--experimental-native-blocks";
-    char prepare[] = "--prepare-launch", fex[] = "--experimental-fexcore", aot[] = "--experimental-fexcore-aot";
-    for (char* action : {mode, prepare}) {
-        char* plain[]{bin, image, action, nullptr};
-        int argc = 3;
-        const auto launch = live_profile::select_launch(argc, plain, "/local/build");
-        if (launch.cpu.backend != (action == mode ? Backend::native_blocks : Backend::unicorn) ||
-            launch.cpu.primary_defaults || argc != 3)
-            throw std::logic_error("incorrect CPU default");
-    }
-    auto absent = [](const char*) -> const char* { return nullptr; };
-    auto disabled = [](const char* key) -> const char* {
-        return std::string_view(key) == "PS5_FEX_AUTO" ? "0" : nullptr;
-    };
-    if (live_profile::automatic_fex_enabled(false, absent) ||
-        live_profile::automatic_fex_enabled(true, disabled) ||
-        !live_profile::automatic_fex_enabled(true, absent))
-        throw std::logic_error("automatic FEX capability or opt-out ignored");
-    char runtime[] = "--runtime-stdin", unicorn[] = "--unicorn";
-    // The macOS Automatic launch appends the runtime channel to the CLI.
-    for (char* protocol : std::array<char*, 2>{nullptr, runtime}) {
-        for (char* action : {mode, prepare}) {
-            if (action == prepare && protocol) continue;
-            char* args[]{bin, image, action, protocol, nullptr};
-            int argc = protocol ? 4 : 3;
-            const auto launch = live_profile::select_launch(argc, args, "/local/build", full);
-            if (launch.cpu.backend != (action == mode ? Backend::fex : Backend::unicorn) ||
-                launch.cpu.primary_defaults != (action == mode) ||
-                launch.realtime != (action == mode && !protocol) ||
-                argc != (protocol ? 4 : 3) || args[3] != protocol || args[argc])
-                throw std::logic_error("automatic FEX changed the launch protocol");
-        }
-    }
+void gpu_selection() {
     using live_profile::shader_preparation;
     if (!shader_preparation(true, true, false, {}) ||
         !shader_preparation(true, false, true, {}) ||
@@ -673,57 +457,6 @@ void cpu_gpu_selection() {
         shader_preparation(false, true, false, true);
         throw std::logic_error("shader preparation requires worker optimizations");
     } catch (const std::invalid_argument&) {}
-    char legacy[] = "--legacy-gpu-support";
-    char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
-    auto check = [&](int count, char* first, char* second, bool realtime, bool old, bool automatic) {
-        auto caps = full;
-        caps.automatic = automatic;
-        const std::pair<char*, Backend> selectors[]{
-            {rosetta, Backend::rosetta}, {native, Backend::batches}, {off, Backend::unicorn},
-            {blocks, Backend::native_blocks}, {fex, Backend::fex}, {aot, Backend::fex_aot},
-            {unicorn, realtime ? Backend::native_blocks : Backend::batches},
-        };
-        for (auto [cpu, expected] : selectors) {
-            char* args[]{bin, image, mode, cpu, first, second, nullptr};
-            auto argc = count;
-            const auto launch = live_profile::select_launch(argc, args, "/local/build", caps);
-            if (launch.cpu.backend != expected || launch.cpu.primary_defaults ||
-                launch.realtime != realtime || launch.legacy != old ||
-                argc != count - 1 || args[argc] || args[3] != first ||
-                (first == library && (launch.first_option != 5 || launch.library != dir)))
-                throw std::logic_error("CPU selector changed the GPU protocol");
-        }
-    };
-    for (bool automatic : {false, true}) {
-        check(4, nullptr, nullptr, true, false, automatic);
-        check(5, legacy, nullptr, false, true, automatic);
-        check(5, agc, nullptr, false, false, automatic);
-        check(5, runtime, nullptr, false, false, automatic);
-        check(6, library, dir, true, false, automatic);
-    }
-    auto reject = [&](char* action, char* first, char* second, std::string_view reason) {
-        char* args[]{bin, image, action, first, second, nullptr};
-        int argc = second ? 5 : 4;
-        try {
-            live_profile::select_launch(argc, args, "/local/build");
-        } catch (const std::invalid_argument& error) {
-            if (reason == error.what()) return;
-            throw;
-        }
-        throw std::logic_error("accepted invalid FEXCore selector");
-    };
-    reject(prepare, unicorn, nullptr, "unicorn_requires_execute_launch");
-    reject(mode, unicorn, unicorn, "multiple_cpu_selectors");
-    for (char* backend : {fex, aot}) {
-        reject(prepare, backend, nullptr, "fexcore_requires_execute_launch");
-        for (char* cpu : {rosetta, native, off, blocks, fex, aot, unicorn}) {
-            reject(mode, backend, cpu, "multiple_cpu_selectors");
-            reject(mode, cpu, backend, "multiple_cpu_selectors");
-        }
-    }
-}
-
-void gpu_selection() {
     using live_profile::gpu_launch;
     const char* args[]{"ps5_live", "image", "--execute-launch", "--realtime-frames", "2"};
     const auto plain = gpu_launch(3, args, "/local/build");
@@ -923,10 +656,8 @@ int main(int argc, char** argv) {
     }
     gameplay_policies();
     gpu_selection();
-    backend_requirements();
-    cpu_gpu_selection();
+    native_options();
     arm_runtime_defaults();
-    primary_fex_defaults();
     scoped_failure_report();
     clockless_launch_limits();
     stepped_frame_limits();

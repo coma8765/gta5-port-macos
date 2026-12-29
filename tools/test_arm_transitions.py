@@ -5,7 +5,7 @@ from arm_transitions import PHASES, SITES, compare
 
 
 def session(profile):
-    lines = ['CPU_BACKEND fexcore']
+    lines = ['CPU_BACKEND native-arm64']
     elapsed = 0
     for i, duration in enumerate((100, 2, 4), 1):
         elapsed += duration * (1_100_000 if profile else 1_000_000)

@@ -1,13 +1,13 @@
 # Scoped ARM64 integration
 
-Use an Apple silicon Release build with testing, checked FEXCore and Unicorn enabled. Follow the dependency setup in README.md and docs/legacy/fexcore.md. The tested build used Apple Clang 21 and the macOS 26.5 SDK. Use a fresh build directory. Set GAME to a private directory containing source/eboot.bin, source/sce_module and app0/sce_sys/param.json. The split view exposes only the two module paths from source. Asset lookups go to app0. Existing flat applications retain their layout.
+Use an Apple silicon Release build with testing, checked FEXCore and Unicorn enabled. Follow the dependency setup in [the README](../../README.md#build-and-test). The tested build used Apple Clang 21 and the macOS 26.5 SDK. Use a fresh build directory. Set GAME to a private directory containing source/eboot.bin, source/sce_module and app0/sce_sys/param.json. The split view exposes only the two module paths from source. Asset lookups go to app0. Existing flat applications retain their layout.
 
 ```sh
 cmake --build build -j 8 --target ps5_live ps5_inventory_probe content_split_test scoped_validation_fixture native_objects_test scoped_entry_test scoped_providers_test fallback_files_test scoped_apr_test
-ctest --test-dir build -R '^(content.split|loader_plan|runtime.scoped_(archive|entry|validation_live|fex|providers)|services.(native_objects|fallback_files|scoped_apr))$' --output-on-failure
+ctest --test-dir build -R '^(content.split|loader_plan|runtime.scoped_(archive|entry|validation_live|native|providers)|services.(native_objects|fallback_files|scoped_apr))$' --output-on-failure
 ```
 
-The generated archive guest opens a file, requests four bytes at offset 37, and returns the loaded word and byte count as arguments to an intentional terminal call. Tests change the payload and check EOF on both backends. The optional sample run stages only the first 128 bytes of a supplied file in a temporary directory. That test still runs generated guest code.
+The generated archive guest opens a file, requests four bytes at offset 37, and returns the loaded word and byte count as arguments to an intentional terminal call. Tests change the payload and check EOF under native ARM64. The optional sample run stages only the first 128 bytes of a supplied file in a temporary directory. That test still runs generated guest code.
 
 ```sh
 build/content_split_test "$GAME"
@@ -16,12 +16,12 @@ build/ps5_inventory_probe --startup "$GAME"
 PS5_VERIFY_ARCHIVE_SUFFIX=.rpf python3 tools/scoped_first_read.py build "$GAME"
 ```
 
-The final command runs the actual executable once on Unicorn and twice on checked FEXCore. It requires native instruction retirement and matching first verified archive ranges. It exits with status 1 if no verified read occurs. The private game check is separate from CTest. Keep logs private.
+The final command runs the actual executable twice under native ARM64. It requires native instruction retirement and matching first verified archive ranges. It exits with status 1 if no verified read occurs. The private game check is separate from CTest. Keep logs private.
 
-For one diagnostic run use the command below. Scoped FEX requires fresh execution. Checkpoint operations still require Unicorn. FEX supports [data unmapping](fex-memory.md).
+For one diagnostic run use the command below.
 
 ```sh
-PS5_VERIFY_ARCHIVE_READ=1 PS5_VERIFY_ARCHIVE_SUFFIX=.rpf build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtime
+PS5_VERIFY_ARCHIVE_READ=1 PS5_VERIFY_ARCHIVE_SUFFIX=.rpf build/ps5_live "$GAME" --execute-scoped --native-arm64 --validate-runtime
 ```
 
 Set `PS5_VERIFY_ARCHIVE_READ=1` to compare guest memory with nonempty data copied by kernel read/pread, buffered stdio or APR. The helper script enables this check automatically. The optional `PS5_VERIFY_ARCHIVE_SUFFIX` filters guest paths by a literal, case-sensitive suffix. An empty or unset suffix accepts any file. The first successful match ends verification for that thread. It excludes EOF padding and loader reads. A readback failure is diagnostic and does not change the service result. Matching offsets and lengths alone cannot identify the file. No graphics or playability claim follows from the check.

@@ -5,14 +5,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.session_bench import bench, compare, full_revision, measure, score, summary, validate_series
+from tools.session_bench import BASE_MODES, bench, compare, full_revision, measure, score, summary, validate_series
 
 
 REPORT = dict(executed=True, reason="submission_ready", graphics_submission="graphics",
               command_words=48, worker_create_errors=0, retired_submissions=0,
               retired_dma=0, indexed_flips=0, chain_flips=0, frames=0)
 NATIVE = "ARM_NATIVE 0 120 20 500 65 8 0 345 9000\n"
-LOG = '{\n  "qualification_cache": "hit"\n}\nCPU_BACKEND fexcore\n' + NATIVE
+CACHE = '{\n  "qualification_cache": "hit"\n}\n'
+LOG = CACHE + "CPU_BACKEND native-arm64\nARM_STATIC_OWNER admitted=1\n" + NATIVE
+HISTORICAL = CACHE + "CPU_BACKEND fexcore\n" + NATIVE
 
 
 class SessionBenchTests(unittest.TestCase):
@@ -48,12 +50,24 @@ class SessionBenchTests(unittest.TestCase):
             score(dict(REPORT, frames=False), LOG, 0)
 
     def test_requires_warm_cache_and_unambiguous_native_evidence(self):
-        for log in (LOG.replace("hit", "miss"), LOG.replace("fexcore", "unicorn"),
+        for log in (LOG.replace("hit", "miss"), LOG.replace("native-arm64", "unicorn"),
+                    LOG.replace("native-arm64", "fexcore"), HISTORICAL, LOG.replace("admitted=1", "admitted=0"),
                     LOG.replace(NATIVE, ""), LOG + NATIVE, LOG.replace("ARM_NATIVE 0", "ARM_NATIVE 1"),
                     LOG.replace("20 500", "0 500"), LOG.replace("65 8", "0 8"),
                     LOG.replace("8 0 345", "0 0 345"), LOG.replace("8 0 345", "8 1 345")):
             with self.subTest(log=log), self.assertRaises(ValueError):
                 score(REPORT, log, 0)
+
+    def test_pinned_archives_need_final_native_execution(self):
+        with self.assertRaises(ValueError):
+            score(REPORT, HISTORICAL, 0, archived_baseline="a"*64)
+        for pin in BASE_MODES:
+            self.assertEqual(score(REPORT, HISTORICAL, 0, archived_baseline=pin), score(REPORT, LOG, 0))
+            for bad in (HISTORICAL.replace("fexcore", "unicorn"), HISTORICAL + "CPU_BACKEND fexcore\n",
+                        HISTORICAL.replace(NATIVE, ""), HISTORICAL + NATIVE,
+                        HISTORICAL.replace("20 500", "20 0"), HISTORICAL.replace("8 0 345", "8 1 345")):
+                with self.subTest(pin=pin, log=bad), self.assertRaises(ValueError):
+                    score(REPORT, bad, 0, archived_baseline=pin)
 
     def test_only_warmup_can_miss_cache(self):
         cold = LOG.replace("hit", "miss")

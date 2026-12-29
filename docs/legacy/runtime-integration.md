@@ -28,7 +28,7 @@ ctest --test-dir build --output-on-failure -R '^(cpu_control|cpu[.]((continuous_
 Check for missing or skipped cases. The main checks are
 
 - [Memory](fex-memory.md) covers sparse backing, data holes, resetting mappings, cached translation invalidation, pending GPU writes and budget rejection.
-- [Scheduling](scoped-checkpoints.md) covers 160 lifetimes on 64 slots. A generated guest also creates and joins 130 workers. It restores a checkpoint during worker 80 on Unicorn and compares the result with a fresh FEX run.
+- [Scheduling](scoped-checkpoints.md) covers 160 lifetimes on 64 slots. A generated guest also creates and joins 130 workers. The test compares worker identities and progress across automatic and explicit ARM64 launches.
 - The [CPU cases](fexcore.md) exercise representative vector and atomic encodings. Native counts include the harness. Guest contexts run cooperatively.
 - Four readers use the content API over generated sparse files. An independent file reader checks each returned block. For private split installs, run `build/archive_stream_bench "$GAME"`. The two passes share an uncontrolled OS cache. This measures host archive access. To check whether the guest has read anything, use the [first-read test](scoped-first-read.md).
 - The GPU tests exercise command projection, shader decoding, invalid operands and rendered Metal output on generated fixtures. They establish no coverage percentage for a private shader library.
@@ -42,7 +42,7 @@ python3 -B tools/compatibility_pair.py --baseline "$BASE" --candidate "$BUILD" \
   --animal "$AW" --pathless "$TP" --library "$LIB" --exporter "$EXPORTER" --output "$PRIVATE_OUT"
 ```
 
-Both builds must contain ps5_inventory_probe and ps5_live. The comparison checks the two startup inventories, one million calls in The Pathless and a 10,000-call replay from the same baseline snapshot. Animal Well runs with checked FEX and Metal for 1,940 frames. The comparison uses the stable frame fields defined in tools/fex_bench.py and SHA-256 hashes of the saved RGBA samples. It excludes elapsed times and checks that the last 120 frames have nonblack pixels. These bounded checks do not cover full gameplay.
+Both builds must contain ps5_inventory_probe and ps5_live. Both builds must report ARM64 admission. The comparison checks the two startup inventories and runs The Pathless through its first graphics submission. Animal Well runs with native ARM64 and Metal for 1,940 frames. The comparison uses the stable frame fields defined in tools/fex_bench.py and SHA-256 hashes of the saved RGBA samples. It excludes elapsed times and checks that the last 120 frames have nonblack pixels. These bounded checks do not cover full gameplay.
 
 ## Check menu restarts on the common session path
 

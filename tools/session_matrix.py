@@ -61,7 +61,7 @@ def references(directory):
 def evidence(log, warm, sequence):
     # Qualification can create engines of its own. Only the final live engine counts.
     before, marker, live = log.rpartition("CPU_BACKEND ")
-    check(marker and live.startswith("fexcore\n"), "missing checked live backend")
+    check(marker and live.startswith("native-arm64\n"), "missing native ARM64 backend")
     reports = re.findall(r"^\{\n.*?^\}", before, re.M | re.S)
     check(reports, "missing qualification")
     qualification = json.loads(reports[-1])

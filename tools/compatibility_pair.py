@@ -1,16 +1,20 @@
-"""Compare two Release builds on matching private Animal Well and The Pathless inputs.
+"""Compare native ARM64 Release builds on private Animal Well and The Pathless inputs.
 
+Compare Animal Well gameplay and The Pathless startup through its first submission.
 Use a fresh output directory outside the repository. This runs real guest code,
-loads local shader tooling and writes private checkpoints and frame samples.
+loads local shader tooling and writes private frame samples.
 """
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 
 from fex_bench import FRAME_KEYS, frames
+from ssh_bench import native_log
 
 
 def check(ok, reason):
@@ -18,13 +22,20 @@ def check(ok, reason):
         raise RuntimeError(reason)
 
 
+def launcher(build, source):
+    settings = dict(re.findall(r"^(\w+):\w+=(.*)$", (build / "CMakeCache.txt").read_text(), re.M))
+    if settings.get("PS5_ARM_STATIC_LAUNCH") == "ON":
+        # Use the worker generator from the same revision as each build.
+        script = Path(settings["CMAKE_HOME_DIRECTORY"]) / "tools/arm_prebuild.py"
+        return [sys.executable, "-B", script, "--build-dir", build, "--source", source, "--launch"]
+    return [build / "ps5_live", source]
+
+
 def run(build, directory, name, command):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
-    if name == "aw":
-        env.update(PS5_FEX_PRIMARY="1", PS5_FEX_CONTINUOUS="1")
     with (directory / (name + ".log")).open("wb") as err:
-        p = subprocess.run([build / "ps5_live", *command], stdout=subprocess.PIPE, stderr=err,
-                           timeout=3600, env=env)
+        p = subprocess.run([*launcher(build, command[0]), *command[1:]], stdout=subprocess.PIPE,
+                           stderr=err, timeout=3600, env=env)
     (directory / (name + ".json")).write_bytes(p.stdout)
     check(p.returncode == 0, f"{name} failed in {directory}")
     return json.loads(p.stdout)
@@ -39,26 +50,14 @@ def capture(build, directory, args):
               ("unresolved", "startup_issues", "rejected_slots", "unqualified_dependencies")),
               f"{title} startup regression")
         (directory / (title + ".inventory")).write_text(json.dumps(report))
-    run(build, directory, "tp", [args.pathless, "--execute-scoped", "--checkpoint-after-calls",
-        "1000000", "--checkpoint-save", directory / "one.ps5state"])
-    run(build, directory, "aw", [args.animal, "--execute-launch", "--experimental-fexcore",
+    run(build, directory, "tp", [args.pathless, "--execute-session", "--stop-after-first-submission",
+        "--extended-mappings", "--validate-runtime", "--scoped-seconds", "1200"])
+    run(build, directory, "aw", [args.animal, "--execute-launch",
         "--experimental-realtime", args.library, "--headless-audio", "--realtime-gameplay",
         directory / "obs", "--realtime-frames", "1940", "--realtime-samples", directory / "samples",
         "--benchmark-advance", "--long-frame-after", "1803", "--experimental-frame-lag=0",
         "--shader-exporter", args.exporter, "--shader-requests", directory / "obs/shader-requests",
         "--no-shader-prep"])
-
-
-def resume(build, directory, image, checkpoint):
-    result = run(build, directory, "resume", [image, "--execute-scoped", "--checkpoint-load", checkpoint,
-        "--checkpoint-observe-from", "1000000", "--checkpoint-after-calls", "1010000",
-        "--checkpoint-save", directory / "resumed.ps5state"])
-    check(result["reason"] == "checkpoint_saved" and result["service_count"] == 1010000,
-          "resume boundary not reached")
-    digest, = [s for s in (directory / "resume.log").read_text().splitlines()
-               if s.startswith("checkpoint_observed=")]
-    check(int(digest.split()[0].split("=")[1]) == 10000, "incomplete observation")
-    return digest
 
 
 def compare(a, b):
@@ -67,18 +66,19 @@ def compare(a, b):
                 for p in (folder / "samples").glob("*.rgba")}
     def pathless(folder):
         row = json.loads((folder / "tp.json").read_bytes())
-        check(row["reason"] == "checkpoint_saved" and row["service_count"] == 1000000 and
+        native_log((folder / "tp.log").read_text())
+        check(row["executed"] and row["reason"] == "submission_ready" and row["command_words"] > 0 and
+              row["graphics_submission"] in ("graphics", "compute") and not row["retired_submissions"] and
               row["workers_started"] > 0 and not row["worker_create_errors"], "Pathless startup failed")
         return row
     ref, trial = pathless(a), pathless(b)
-    for field in ("workers_started", "workers_exited", "mapped_bytes", "worker_calls",
-                  "guest_pc", "return_pc", "nid"):
+    for field in ("workers_started", "workers_exited", "mapped_bytes", "worker_calls", "service_count",
+                  "guest_pc", "return_pc", "nid", "graphics_submission", "command_words"):
         check(ref[field] == trial[field], f"Pathless {field} changed")
     for folder in (a, b):
-        lines = (folder / "aw.log").read_text().splitlines()
+        lines = native_log((folder / "aw.log").read_text())
         stats, = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("FEX_STATS ")]
-        check("CPU_BACKEND fexcore" in lines and stats["native_instructions"] > 0,
-              "Animal Well did not retire native instructions")
+        check(stats["native_instructions"] > 0, "Animal Well did not retire native instructions")
         row = json.loads((folder / "aw.json").read_bytes())
         check(row["executed"] and row["source_unchanged"] and
               row["reason"] == "live_frame_limit" and row["submissions_returned"] == 1940,
@@ -110,11 +110,7 @@ def main():
     for title in ("animal", "pathless"):
         name = title + ".inventory"
         check((base / name).read_bytes() == (trial / name).read_bytes(), f"{title} inventory changed")
-    result = compare(base, trial)
-    initial = base / "one.ps5state"
-    check(resume(args.baseline, base, args.pathless, initial) ==
-          resume(args.candidate, trial, args.pathless, initial), "checkpoint replay sequence changed")
-    print(json.dumps(dict(result, resumed_calls=10000)))
+    print(json.dumps(compare(base, trial)))
 
 
 if __name__ == "__main__":

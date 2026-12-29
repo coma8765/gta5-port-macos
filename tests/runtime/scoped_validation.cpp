@@ -35,8 +35,8 @@ int main() {
     check(opt.validate_runtime && !opt.enabled());
     parse({"--validate-runtime", "--validate-runtime"}, false);
     parse({"--validate-runtime", "yes"}, false);
-    parse({"--validate-runtime", "--checkpoint-load", "x", "--checkpoint-save", "y",
-           "--checkpoint-before-failure"}, true);
+    parse({"--validate-runtime", "--native-checkpoint", "--checkpoint-load", "x",
+           "--checkpoint-save", "y", "--checkpoint-after-init"}, true);
     parse({"--gpu-capture-dir", "x", "--validate-runtime"}, true);
 
     ScopedValidation v{};

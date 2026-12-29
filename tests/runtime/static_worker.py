@@ -41,11 +41,10 @@ def check(build, fixture, folder):
             assert 1 <= report['compile_workers'] <= report['compile_cpu_limit']
         return worker, report['cache_hit']
 
-    def run(worker, source, count, *, reference=False, reports=None):
-        # Generated builds expose Unicorn through checkpoint diagnostics.
-        flags = ['--unicorn', '--checkpoint-observe-from', '1'] if reference else ['--native-arm64']
+    def run(worker, source, count, *, explicit=True, reports=None):
+        flags = ['--native-arm64'] if explicit else []
         p = subprocess.run([worker, source, '--execute-session', *flags, '--validate-runtime'],
-                           env=clean if reference else env, capture_output=True, text=True, timeout=240)
+                           env=env if explicit else clean, capture_output=True, text=True, timeout=240)
         assert p.returncode == 1, (p.returncode, p.stderr[-500:])
         assert 'ARM_LAUNCH ' not in p.stderr
         info = json.loads(p.stdout)
@@ -53,7 +52,7 @@ def check(build, fixture, folder):
             assert info['reason'] == 'arm_program_not_admitted' and not info['executed'], info
             assert 'ARM_STATIC_OWNER ' not in p.stderr
             return
-        assert p.stderr.count('ARM_STATIC_OWNER admitted=1') == int(not reference), p.stderr[-500:]
+        assert p.stderr.count('ARM_STATIC_OWNER admitted=1') == 1, p.stderr[-500:]
         assert info['reason'] == 'unresolved_call' and info['service_count'] == count + 3, info
         if reports is not None:
             assert info['abnormal_termination_reports'] == reports, info
@@ -122,22 +121,21 @@ def check(build, fixture, folder):
     assert [e['nid'] for e in history[-6:]] == [
         '6nths4DHNrs', 'AAeX-U5-P3M', 'vieBRwlh1Lw', '6UzEidRZwkg', '+T8Xo6LtFJI', 'HF3YllT3mXU']
 
-    expected = {game: run(build / 'ps5_live', game, count, reference=True)
-                for game, count in games.items()}
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, other = pool.map(prepare, [a, a])
     assert first[0] == other[0] and (first[1] or other[1])
     initial = run(first[0], a, games[a])
-    assert initial == expected[a]
+    assert initial == run(first[0], a, games[a], explicit=False)
     second, _ = prepare(b)
     assert first[0] != second
     alternate = run(second, b, games[b])
-    assert alternate == expected[b]
+    assert alternate == run(second, b, games[b], explicit=False)
     warm, hit = prepare(a)
     assert hit and warm == first[0]
     replay = run(warm, a, games[a])
     assert replay == initial
     run(warm, b, None)
+    run(warm, b, None, explicit=False)
     # Damage only the generated synthetic entry. Rebuild it before checking reuse.
     first[0].with_name('manifest.json').write_bytes(b'\xff')
     assert prepare(a) == (first[0], False)

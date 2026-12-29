@@ -40,15 +40,11 @@ state=$(cd -- "$5" && pwd -P)
 session=$(mktemp -d "$state/window.XXXXXXXX")
 printf 'Session logs: %s\n' "$session"
 
-# Use the live launcher's GOAL30 preset so its checked option list stays authoritative.
-export PS5_FEX_PRIMARY=1 PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY_DEFAULTS=1
-export PS5_FEX_GOAL30=1 PS5_FEX_ADMIT=0 PS5_FEX_COVERAGE=0 PS5_FEX_TIMING=0
-export PS5_FEX_FAST_DISPATCH=1 PS5_FEX_TCG_SPANS=1 PS5_CPU_DIRECT_SCALAR_REGS=1
-export PS5_TCG_REGISTER_REUSE=1 PS5_TCG_MEMORY_REUSE=1
+# The launcher configures native ARM64 and its checked fallbacks.
 export PS5_CAPTURE_REUSE=1 PS5_SERVICE_INDEX=1
 
 # --cross-frame selects asynchronous execution with one frame of lag.
-exec "$binary" --window "$2" --execute-launch --experimental-fexcore \
+exec "$binary" --window "$2" --execute-launch \
     --shader-library "$3" --cross-frame --experimental-shader-prep \
     --shader-requests "$session/requests" --shader-exporter "$4" \
     --shader-store "$state/store" >"$session/guest.json" 2>"$session/live.log"

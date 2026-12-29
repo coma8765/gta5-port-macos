@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from tools import session_report as report
-from tools.test_session_bench import LOG, NATIVE, REPORT
+from tools.test_session_bench import HISTORICAL, LOG, NATIVE, REPORT
 
 
 LIVE = (LOG.replace(NATIVE, "ARM_NATIVE 0 120 20 98 65 8 0 1 9000\n") +
@@ -28,8 +28,9 @@ def fixture(folder, rev, binary, slots="ab", mode="legacy"):
                args=report.startup.OPTIONS)
     ctx["generated"] = dict(mode=mode, graph="8"*64, recipe="a"*64, generator="b"*64, emitter="d"*64, registry="c"*64, programs=["1"*64, "2"*64])
     series = dict(revision=rev, binary=binary, context=ctx, warmup=[], summary={})
-    candidate = slots == "a" and rev != report.BASE
-    log = LIVE if candidate else LOG
+    pin = rev if rev in report.startup.BASE_MODES else None
+    candidate = slots == "a" and pin is None
+    log = HISTORICAL if pin else LIVE if candidate else LOG
     for slot in slots:
         series[slot] = []
         for n in range(3):
@@ -37,8 +38,8 @@ def fixture(folder, rev, binary, slots="ab", mode="legacy"):
             run.mkdir()
             save(run / "stdout", REPORT)
             (run / "stderr").write_text(log)
-            row = dict(report.startup.score(REPORT, log, 0, require_coverage=candidate), elapsed_ms=10+n,
-                       peers=0, exit_code=0, reason="submission_ready")
+            evidence = report.startup.score(REPORT, log, 0, require_coverage=candidate, archived_baseline=pin)
+            row = dict(evidence, elapsed_ms=10+n, peers=0, exit_code=0, reason="submission_ready")
             series[slot if n else "warmup"].append(row)
         series["summary"][slot] = report.startup.summary(series[slot])
     save(folder / "results.json", series)
@@ -207,7 +208,9 @@ class ReportTest(unittest.TestCase):
                 self.audit()
 
     def test_identical_wrong_menu_mode_or_tools(self):
-        for key, value in (("options", ["--execute-scoped"]), ("indexed", {})):
+        options = self.left["a"]["options"]
+        for key, value in (("options", ["--execute-scoped"]), ("indexed", {}),
+                           ("options", [*options, "--unicorn"]), ("options", [*options, "--experimental-fexcore"])):
             for folder, original in ((self.base, self.left), (self.trial, self.right)):
                 data = json.loads(json.dumps(original))
                 data["a"][key] = value
@@ -272,6 +275,13 @@ class ReportTest(unittest.TestCase):
             (self.trial / "b-2" / "stderr").write_text(bad)
             with self.assertRaises(ValueError):
                 self.audit()
+
+    def test_candidates_cannot_reuse_historical_backend(self):
+        with self.assertRaises(ValueError):
+            report.archive(self.base)
+        (self.trial / "b-2" / "stderr").write_text(HISTORICAL)
+        with self.assertRaises(ValueError):
+            self.audit()
 
     def test_reject_menu_mismatch_and_counter_proxies(self):
         save(self.base / "menu.json", self.left)
@@ -338,7 +348,7 @@ class SingleReportTest(unittest.TestCase):
     def test_single_candidate_coverage(self):
         score = report.startup.score
         # Qualification engines cannot provide or dilute the final counters.
-        earlier = "CPU_BACKEND fexcore\n" + NATIVE
+        earlier = "CPU_BACKEND native-arm64\n" + NATIVE
         self.assertEqual(score(REPORT, earlier + LIVE, 0, require_coverage=True)["precompiled_pct"], 98)
         for bad in (LOG, LIVE.replace(" 98 ", " 97 "), LIVE.replace(" 4 2 1", " 0 2 0"),
                     LIVE.replace(" 8 0 1", " 8 1 1"), LIVE.replace(" 100 99", " 98 98"),

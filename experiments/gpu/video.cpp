@@ -1,3 +1,4 @@
+#include "../../src/cpu/reference.hpp"
 #include "macos/display.hpp"
 #include "runtime/session.hpp"
 

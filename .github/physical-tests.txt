@@ -28,6 +28,12 @@ cpu.cold_insertps
 cpu.cold_condition
 cpu.cold_first_touch
 runtime.cold_waits
+runtime.session_launch
+runtime.session_graphics
+runtime.scoped_validation_live
+runtime.scoped_recycle_live
+runtime.scoped_archive
+runtime.scoped_native
 services.vorbis.tone
 services.vorbis
 runtime.sample_stream

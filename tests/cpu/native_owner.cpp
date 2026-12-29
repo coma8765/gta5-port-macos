@@ -1,4 +1,4 @@
-// Use the real FexEngine on generated code with and without profile gaps.
+// Exercise the production ARM owner with and without profile gaps.
 #include "cpu/native_session.hpp"
 #include "cpu/arm_native.hpp"
 
@@ -34,7 +34,7 @@ Registers seed(uint64_t pc, uint64_t count) {
             .r11=0xabcdef, .rsi=output, .rdx=1, .rcx=count, .r8=hole, .r9=55, .rbp=data+1024};
 }
 
-void setup(Engine& cpu, bool split=false) {
+void map_image(Engine& cpu, bool split=false) {
     cpu.map(code,split ? 4096 : 8192,5);
     if (split) cpu.map(code+4096,4096,5);
     cpu.write(code,image);
@@ -42,6 +42,9 @@ void setup(Engine& cpu, bool split=false) {
     Lanes input;
     for (unsigned j=0; j<input.size(); ++j) input[j] = uint8_t(1+3*j);
     cpu.write(data,input);
+}
+
+void create_main(Engine& cpu) {
     check(cpu.create(seed(code,rounds)) == 0, "main guest");
 }
 
@@ -69,7 +72,8 @@ void budget_cuts(Engine& cpu) {
         check(bool(table.lookup(code+i)) == entry, "wrong public loop entry");
     }
     auto ref = unicorn();
-    setup(*ref);
+    map_image(*ref);
+    create_main(*ref);
     unsigned frame{};
     auto compare = [&](uint64_t budget) {
         const auto a = ref->run(0,budget,unlimited);
@@ -207,7 +211,8 @@ void verify(Engine& cpu) {
     check(reads == 2 && service.calls == 1 && service.elapsed == 1, "service transition cost");
 
     auto ref = unicorn();
-    setup(*ref);
+    map_image(*ref);
+    create_main(*ref);
     unsigned frame{};
     auto compare = [&](uint64_t offset, uint64_t count, Reason reason, uint64_t stop=0) {
         const auto initial = seed(code+offset,count);
@@ -295,31 +300,41 @@ void benchmark(Engine& cpu) {
 }
 
 int main(int argc, char** argv) try {
-    auto cpu = fexcore();
+    auto cpu = native_arm64();
     enable_native_instruction_guard(*cpu);
-    const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
-    const bool wrong = argc == 2 && std::string_view(argv[1]) == "--wrong-image";
-    const bool timed = argc == 2 && std::string_view(argv[1]) == "--benchmark";
-    const bool cuts = argc == 2 && std::string_view(argv[1]) == "--cuts";
-    if (loop_only && argc != 1 && !wrong && !timed && !cuts) return 2;
-    setup(*cpu,split);
-    if (wrong) cpu->write(code,std::array<uint8_t,1>{0x29}); // SUB replaces ADD before admission.
+    const std::string_view mode = argc == 2 ? argv[1] : "";
+    const bool split = mode == "--split", wrong = mode == "--wrong-image";
+    const bool patched = mode == "--patch-before-start", retry = mode == "--reprepare";
+    if (loop_only && split) return 2;
+    map_image(*cpu,split);
+    if (!patched) create_main(*cpu);
+    // Replace ADD with SUB either before admission or after it but before create().
+    auto patch = [&] { cpu->write(code,std::array<uint8_t,1>{0x29}); };
+    if (wrong) patch();
     check(arm_native_active(*cpu), "missing generated dispatcher");
-    if (split || wrong) {
-        // Split preserves the bytes across two allocations. Wrong preserves
-        // the original contiguous extent with a different instruction.
-        check(!prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
-              !arm_session_active(*cpu), "incompatible image admitted");
-        const auto result = cpu->run(0,512001,unlimited);
-        cpu->profile_frame(1);
-        check_loop(result,code,wrong ? 0xffffffab : 0x69);
-        return 0;
+    const bool expected = !split && !wrong;
+    check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) == expected &&
+          arm_session_active(*cpu) == expected, "initial admission");
+    if (patched) {
+        patch();
+        create_main(*cpu);
     }
-    check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
-          arm_session_active(*cpu), "admission");
-    if (timed) benchmark(*cpu);
-    else if (cuts) budget_cuts(*cpu);
-    else verify(*cpu);
+    if (retry) check(!prepare_arm_session(*cpu,{}), "expired preparation accepted");
+    if (!expected || patched || retry) {
+        check(!arm_session_active(*cpu), "stale admission");
+        try {
+            cpu->run(0,512001,unlimited);
+        } catch (const std::logic_error& error) {
+            check(std::string_view(error.what()) == "arm_program_not_admitted" &&
+                  !cpu->began_execution() && !native_reference_paths(*cpu), "unexpected dispatch");
+            return 0;
+        }
+        throw std::runtime_error("unadmitted image dispatched");
+    }
+    if (mode == "--benchmark") benchmark(*cpu);
+    else if (mode == "--cuts") budget_cuts(*cpu);
+    else if (argc == 1) verify(*cpu);
+    else return 2;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_owner %s\n",e.what());
     return 1;

@@ -165,33 +165,6 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/runtime/arm_preflight.py" "$<TARGET_FILE:ps5_live>")
     add_test(NAME runtime.session_matrix COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tools/test_session_matrix.py")
-    add_test(NAME runtime.session_launch COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/runtime/session_launch.py"
-        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
-    set_tests_properties(runtime.session_launch PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
-    add_test(NAME runtime.session_graphics COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/runtime/session_graphics.py"
-        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
-    set_tests_properties(runtime.session_graphics PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 90)
-    add_test(NAME runtime.scoped_validation_live COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_validation_live.py"
-        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
-    set_tests_properties(runtime.scoped_validation_live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
-    if(PS5_FEXCORE AND frontend)
-        set(scoped_arm OFF)
-        if(PS5_ARM_NATIVE_HEADER AND "#define FEXCORE_CHECKED_VEX_V1 1" IN_LIST fex_vex)
-            set(scoped_arm ON)
-        endif()
-        set(scoped_fex_archive OFF)
-        if(TEST cpu.checkpoint_fex)
-            set(scoped_fex_archive ON)
-        endif()
-        add_test(NAME runtime.scoped_fex COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_fex.py"
-            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}" "${scoped_fex_archive}")
-        set_tests_properties(runtime.scoped_fex PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420)
-    endif()
-
     add_executable(scoped_providers_test tests/runtime/scoped_providers.cpp)
     target_include_directories(scoped_providers_test PRIVATE experiments/live)
     target_link_libraries(scoped_providers_test PRIVATE ps5_runtime)
@@ -455,6 +428,20 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
             set_tests_properties(runtime.${name} PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
         endforeach()
     endif()
+    # These guests have independent RX images. A prelinked worker must
+    # refuse unrelated fixtures. Its matching controls run in static_worker.
+    if(TARGET cold_capability_test AND NOT PS5_FEX_REPLAY)
+        foreach(test IN ITEMS session_launch session_graphics scoped_validation_live
+                              scoped_recycle_live scoped_archive scoped_native)
+            ps5_cold_execution_test(runtime.${test} ps5_live tests/runtime/${test}.py
+                "$<TARGET_FILE:scoped_validation_fixture>")
+            set_tests_properties(runtime.${test} PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+        endforeach()
+        set_tests_properties(runtime.session_graphics PROPERTIES TIMEOUT 90)
+        set_tests_properties(runtime.scoped_archive PROPERTIES TIMEOUT 300)
+        set_tests_properties(runtime.scoped_native PROPERTIES TIMEOUT 420)
+    endif()
+
     add_test(NAME runtime.live_gate COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/live.py" "$<TARGET_FILE:ps5_live>")
     add_test(NAME integration.fex_window COMMAND "${Python3_EXECUTABLE}" -B
@@ -503,11 +490,4 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME runtime.inventory_compare COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}")
-endif()
-
-if(TARGET ps5_live AND TARGET scoped_validation_fixture AND PS5_FEXCORE AND PS5_FEX_CHECKED_IR)
-    add_test(NAME runtime.scoped_archive COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_archive.py"
-        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
-    set_tests_properties(runtime.scoped_archive PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 endif()

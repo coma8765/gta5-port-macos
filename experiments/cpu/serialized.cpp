@@ -1,3 +1,4 @@
+#include "../../src/cpu/reference.hpp"
 #include "runtime/session.hpp"
 #include "ps5/cpu.hpp"
 #include "serialized.inc"

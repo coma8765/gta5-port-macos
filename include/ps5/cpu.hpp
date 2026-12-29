@@ -176,18 +176,14 @@ unsigned create_constructor(Engine&, Registers);
 void release_guest_host(Engine&, unsigned thread);
 bool arm_native_active(const Engine&);
 bool arm_native_service_timing(const Engine&);
-std::unique_ptr<Engine> unicorn();
-std::unique_ptr<Engine> fexcore(bool aot = false);
-bool fexcore_available();
-bool fexcore_primary_available();
-bool fexcore_checkpoint_available();
+// Native execution requires admission after mapping and before the first run.
+// A preparation-only engine can validate mappings but cannot dispatch a guest.
+std::unique_ptr<Engine> native_arm64();
+std::unique_ptr<Engine> preparation_engine();
+bool arm_cold_available();
+bool prepare_arm_session(Engine&, std::chrono::steady_clock::time_point);
 // Build capability only. The dispatcher validates guest text at execution.
 bool generated_arm_available(bool checked_plan);
-void enable_rosetta(Engine&);
-void enable_arm64_batches(Engine&);
-struct NativeBlockStats { uint64_t iterations{}, bytes{}, plain_hits{}; };
-NativeBlockStats native_block_stats(const Engine&);
-void enable_native_blocks(Engine&);
 void enable_loop_batching(Engine&);
 void enable_native_instruction_guard(Engine&);
 // Enable scoped SIMD handling in Unicorn and the checked FEX fallback before execution.

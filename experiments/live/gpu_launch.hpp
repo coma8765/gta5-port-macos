@@ -1,7 +1,5 @@
 #pragma once
 
-#include "cpu_launch.hpp"
-#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -21,7 +19,6 @@ inline bool shader_preparation(bool optimized, bool exporter, bool library_only_
 struct GpuLaunch {
     bool realtime{};
     bool legacy{};
-    CpuPlan cpu;
     int first_option{3};
     std::filesystem::path library;
 };
@@ -40,32 +37,5 @@ inline GpuLaunch gpu_launch(int argc, const char* const* argv, const std::filesy
         return {.realtime = true, .first_option = 5, .library = argv[4]};
     }
     return {.realtime = true, .library = build.parent_path() / "optimized"};
-}
-
-// The CPU selector precedes the GPU mode, including the legacy and stepped protocols.
-inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::path& build,
-                               CpuCapabilities caps = {}) {
-    const bool execute = argc > 2 && std::string_view(argv[2]) == "--execute-launch";
-    const auto request = argc > 3 ? cpu_selector(argv[3]) : std::nullopt;
-    if (request) {
-        if (*request == CpuRequest::native_arm64)
-            throw std::invalid_argument("native_arm64_requires_scoped_session");
-        if (!execute && *request == CpuRequest::unicorn)
-            throw std::invalid_argument("unicorn_requires_execute_launch");
-        if (!execute && (*request == CpuRequest::fex || *request == CpuRequest::fex_aot))
-            throw std::invalid_argument("fexcore_requires_execute_launch");
-        if (!execute)
-            throw std::invalid_argument(*request == CpuRequest::rosetta
-                ? "rosetta_requires_execute_launch" : "arm64_batches_require_execute_launch");
-        if (argc > 4 && cpu_selector(argv[4]))
-            throw std::invalid_argument("multiple_cpu_selectors");
-        std::move(argv + 4, argv + argc + 1, argv + 3);
-        --argc;
-    }
-    auto launch = gpu_launch(argc, argv, build);
-    if (execute)
-        launch.cpu = select_cpu(request.value_or(CpuRequest::automatic), caps,
-            {.unicorn_default = launch.realtime ? Backend::native_blocks : Backend::batches});
-    return launch;
 }
 }

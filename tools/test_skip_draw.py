@@ -20,7 +20,7 @@ class Timing(unittest.TestCase):
                     f"ARM_OWNER {n} {n} 0 0\n"
                     f"FEX_FRAME {n} {100*n} {100*n}" + " 0"*26 + "\n")
 
-        prefix = "CPU_BACKEND fexcore\n"
+        prefix = "CPU_BACKEND native-arm64\n"
         first = counters(1, 80)
         self.assertEqual(require_native(prefix + first + counters(2, 150), 2)["precompiled_pct"], 70)
         self.assertEqual(require_native(prefix + first + counters(2, 150) +

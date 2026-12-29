@@ -1,7 +1,7 @@
 #ifdef PS5_ARM_CALL_AUDIT
 #include "arm_call_audit.hpp"
 #endif
-#include "ps5/cpu.hpp"
+#include "reference.hpp"
 #include "native_session.hpp"
 #include "prt_detach.hpp"
 #include "uma_reads.hpp"
@@ -1506,6 +1506,7 @@ public:
                     shared_memory->discard_unpublished(address, size);
                     check(result);
                 }
+                if (flags & 1) invalidate_initial_admission();
                 return;
             }
 #endif
@@ -1919,6 +1920,14 @@ public:
     }
 
 private:
+    void invalidate_initial_admission() {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // A generated owner must start with the image it admitted. Once the
+        // guest has run, text changes use the normal checked recovery path.
+        if (admitted && !began_execution()) admitted = false;
+#endif
+    }
+
     void write_synchronized(uint64_t address, std::span<const uint8_t> bytes) {
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
@@ -1929,6 +1938,7 @@ private:
         may_have_code |= preparation_started;
 #endif
         if (may_have_code && checked.overlaps_immutable_code(address, bytes.size())) {
+            invalidate_initial_admission();
             if (!threads.empty()) check(uc_ctl_flush_tb(engine.get()));
 #ifdef PS5_FEXCORE
             if (executor) executor->invalidate(address, bytes.size());
@@ -2847,6 +2857,7 @@ public:
 #ifdef PS5_ARM_OWNER
     bool prepare_arm_session(Clock::time_point limit) {
         if (!use_hosts || began_execution()) return false;
+        admitted = false;
 #ifdef PS5_ARM_NATIVE_FIXTURE
         if (std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES") && !worker_fences) return false;
 #endif
@@ -2994,6 +3005,7 @@ private:
         } else
 #ifdef PS5_FEXCORE
         if (shared_memory) {
+            if (original.flags & 1) invalidate_initial_admission();
             if (executor) {
                 if (original.flags & 1) executor->invalidate(address, size);
                 else executor->invalidate_jump_pages();
@@ -3138,6 +3150,17 @@ CopyResult CheckedMemory::write(uint64_t address, std::span<const uint8_t> bytes
 
 #include "unicorn_checkpoint.inc"
 
+class PreparationEngine final : public CheckedEngine {
+public:
+    Exit run(unsigned, uint64_t, Clock::time_point, uint64_t) override {
+        throw std::logic_error("preparation_only");
+    }
+    std::optional<Exit> try_checked_service_ret(
+            unsigned, uint64_t, Clock::time_point, uint64_t, const Exit&) override {
+        return std::nullopt;
+    }
+};
+
 class Unicorn final : public CheckedEngine {
 public:
     using CheckedEngine::CheckedEngine;
@@ -3160,6 +3183,7 @@ class FexEngine final : private Backing, public CheckedEngine
 {
     FexExecutor native;
 #ifdef PS5_ARM_OWNER
+    const bool require_admission;
     bool paused_at_service{};
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
@@ -3235,7 +3259,12 @@ public:
         replay.boundary(sequence);
 #endif
     }
-    explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
+    enum class Mode { native, reference, reference_aot };
+    explicit FexEngine(Mode mode) : CheckedEngine(pages), native(pages, mode == Mode::reference_aot)
+#ifdef PS5_ARM_OWNER
+        , require_admission(mode == Mode::native)
+#endif
+    {
         executor = &native;
 #ifdef PS5_ARM_COLD_OWNER
         use_hosts = native.cold_active();
@@ -3251,6 +3280,9 @@ public:
         worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
 #endif
+#ifdef PS5_ARM_OWNER
+        if (require_admission && !use_hosts) throw std::runtime_error("arm_runtime_unavailable");
+#endif
 #if defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_ARM_NATIVE_FIXTURE)
         checked_gpu_pages = true;
 #else
@@ -3265,7 +3297,8 @@ public:
         single_fallback = native.primary_execution() || native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
         enable_native_blocks();
-        std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");
+        std::fprintf(stderr, "CPU_BACKEND %s\n", mode == Mode::native ? "native-arm64" :
+                     mode == Mode::reference_aot ? "fexcore-aot" : "fexcore");
     }
 #ifdef PS5_ARM_OWNER
     unsigned create(Registers regs) override {
@@ -3454,7 +3487,7 @@ public:
 #ifdef PS5_NATIVE_CHECKED_RET
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
-        if (fence_host) return std::nullopt;
+        if (fence_host || (require_admission && !admitted)) return std::nullopt;
 #ifdef PS5_ARM_SERVICE_RESUME
         const auto candidate = offered_controls;
         clear_controls();
@@ -3487,6 +3520,7 @@ public:
 #endif
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
 #ifdef PS5_ARM_OWNER
+        if (require_admission && !admitted) throw std::logic_error("arm_program_not_admitted");
         reject_fence_reentry();
         paused_at_service = false;
 #ifdef PS5_ARM_SERVICE_PROBE
@@ -3653,14 +3687,17 @@ bool arm_runtime_available() {
 #endif
 }
 
-bool arm_diagnostic_build() {
-#if defined(PS5_ARM_NATIVE_FIXTURE) || defined(PS5_FEX_REPLAY) || defined(PS5_ARM_TRACE_FRAME) || \
+bool arm_owner_available() {
+#if !defined(PS5_ARM_OWNER) || defined(PS5_FEX_REPLAY)
+    return false;
+#elif defined(PS5_ARM_NATIVE_FIXTURE) || defined(PS5_ARM_TRACE_FRAME) || \
     defined(PS5_ARM_WINDOW_REPLAY) || defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_MEMORY_SAMPLE) || \
     defined(PS5_ARM_DISPATCH_STATS) || defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_WORKER_SHADOW) || \
     defined(PS5_ARM_HOST_SPAN_STATS)
-    return true;
+    // Diagnostic programs may lack owner graphs, but still require admission.
+    return arm_cold_available() || generated_arm_available(true);
 #else
-    return false;
+    return arm_cold_available() || arm_runtime_available();
 #endif
 }
 
@@ -3770,13 +3807,22 @@ std::thread::id arm_native::host_id(const Engine& engine, unsigned thread) {
 }
 #endif
 
+std::unique_ptr<Engine> preparation_engine() { return std::make_unique<PreparationEngine>(); }
+
+std::unique_ptr<Engine> native_arm64() {
+#ifdef PS5_ARM_OWNER
+    if (arm_owner_available()) return std::make_unique<FexEngine>(FexEngine::Mode::native);
+#endif
+    throw std::runtime_error("arm_runtime_unavailable");
+}
+
 #ifdef PS5_FEXCORE
-bool fexcore_available() { return true; }
-std::unique_ptr<Engine> fexcore(bool aot) { return std::make_unique<FexEngine>(aot); }
+std::unique_ptr<Engine> fexcore(bool aot) {
+    return std::make_unique<FexEngine>(aot ? FexEngine::Mode::reference_aot : FexEngine::Mode::reference);
+}
 #else
-bool fexcore_available() { return false; }
 bool fexcore_primary_available() { return false; }
-bool fexcore_checkpoint_available() { return false; }
+bool arm_cold_available() { return false; }
 bool generated_arm_available(bool) { return false; }
 std::unique_ptr<Engine> fexcore(bool) { throw std::runtime_error("fexcore_unavailable"); }
 #endif

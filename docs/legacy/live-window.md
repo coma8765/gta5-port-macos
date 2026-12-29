@@ -5,9 +5,8 @@ bundle with the optimized, patched ARM64 Unicorn archive, collector and Vorbis
 sources. The default is ../realtime-33ms. The helper pins the include and
 library paths and checks required ARM64 symbols. Use a trusted Release bundle
 since symbol checks alone cannot establish how a prebuilt library was optimized.
-The helper builds pinned FEXCore by default. For offline use set `FEX_ROOT`
-to an existing prefix from `experiments/fex/build.sh`. To build without
-FEXCore set `PS5_FEXCORE=OFF`.
+The helper requires checked FEXCore for ARM64 fallback. For offline use set `FEX_ROOT`
+to an existing prefix from `experiments/fex/build.sh`.
 
 ```sh
 JOBS=6 tools/build_live_window.sh
@@ -26,9 +25,7 @@ build-live-window/ps5_live --window "$IMAGE" --execute-launch \
 ```
 
 The window prefers the built-in display. It starts with manual input, stereo audio,
-the checked FEXCore ARM64 JIT when available, asynchronous GPU execution
-and one frame of lag. For legacy Unicorn, put `--unicorn` immediately after
-`--execute-launch`. The normal
+native ARM64 execution, asynchronous GPU execution and one frame of lag. The normal
 build qualification runs at launch and can take several minutes. The first
 WINDOW first_presented line in stderr confirms a displayed drawable. For a
 bounded measurement append `--realtime-frames 1050`. The interactive default
@@ -413,8 +410,8 @@ with an existing prepared shader index and exporter. Use a fresh run path.
 
 ```sh
 run=$(mktemp -d)
-PS5_FEX_PRIMARY=1 PS5_FEX_CONTINUOUS=1 build-fex/ps5_live "$IMAGE" \
-  --execute-launch --experimental-fexcore --experimental-realtime "$INDEX" \
+build-live-window/ps5_live "$IMAGE" \
+  --execute-launch --experimental-realtime "$INDEX" \
   --headless-audio --realtime-gameplay "$run/obs" --benchmark-advance \
   --benchmark-neutral --compact-readbacks --realtime-frames 1844 \
   --shader-requests "$run/requests" --shader-exporter "$EXPORTER" \

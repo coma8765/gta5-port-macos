@@ -68,8 +68,8 @@ def collect(window, reference, output, command):
             settings.get('PS5_FEXCORE') == settings.get('PS5_CPU_PROFILE_GENERATE') == 'ON' and
             settings.get('PS5_CPU_AUTO_PGO') == 'OFF' and settings.get('PS5_ARM_NATIVE_HEADER'),
             'expected a matching training build')
-    flags = ('--execute-launch', '--experimental-fexcore', '--experimental-realtime', '--realtime-frames')
-    require(all(command.count(x) == 1 for x in flags), 'expected a realtime FEX launch')
+    flags = ('--execute-launch', '--experimental-realtime', '--realtime-frames')
+    require(all(command.count(x) == 1 for x in flags), 'expected a realtime ARM64 launch')
     index = command.index('--realtime-frames') + 1
     require(index < len(command) and command[index] == str(end), 'realtime frames must equal END')
     require(reference.is_file(), 'missing reference log')

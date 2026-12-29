@@ -1,5 +1,8 @@
 # SSH frame benchmark
 
+> **Archived instructions**
+> Current SSH bundles run the native ARM64 dispatcher and require checked FEXCore with replay disabled. The CPU comparisons below describe older bundles. See `python3 tools/ssh_bench.py --help` for supported arguments. See the [current launcher instructions](../../README.md#reproduce-the-experiments).
+
 Run the native Unicorn and Rosetta helper configurations on the same Apple silicon
 Mac. The client transfers the benchmark script on each invocation. The server
 keeps the Release binaries, game image, shader library and results between runs.

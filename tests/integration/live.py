@@ -149,19 +149,18 @@ else:
             raise ValueError("missing source accepted")
         if b"--no-worker-optimizations" not in usage.stderr:
             raise ValueError("worker optimization switch missing from usage")
-        for selector in ("--experimental-fexcore", "--experimental-fexcore-aot"):
-            if selector.encode() + b" |" not in usage.stderr:
-                raise ValueError("FEXCore selector missing from usage")
-            # Generated builds reject AOT before parsing the frame limit.
-            # Checked JIT must still reach the invalid limit when available.
-            probe = subprocess.run([sys.argv[1], path, "--execute-launch", selector,
-                                    "--experimental-realtime", scratch, "--experimental-frame-lag=0",
-                                    "--realtime-frames", "0"], stderr=subprocess.PIPE, timeout=5)
-            expected = {b"reason=fexcore_unavailable", b"reason=invalid_realtime_frame_limit"}
-            if selector == "--experimental-fexcore-aot":
-                expected.add(b"reason=arm_runtime_requires_native")
-            if probe.returncode != 2 or expected.isdisjoint(probe.stderr.splitlines()):
-                raise ValueError("FEXCore selector was not handled before execution")
+        # No legacy selector can choose a CPU, even for an invalid image.
+        for selector in ("--unicorn", "--experimental-fexcore", "--experimental-fexcore-aot",
+                         "--experimental-native-blocks", "--experimental-rosetta",
+                         "--experimental-arm64-batching", "--unset-experimental-arm64-batching"):
+            if selector.encode() in usage.stderr:
+                raise ValueError("retired selector advertised")
+            for mode in ("--auto", "--execute-scoped", "--execute-session", "--execute-launch",
+                         "--prepare-launch", "--execute"):
+                probe = subprocess.run([sys.argv[1], path, mode, selector],
+                                       capture_output=True, timeout=5)
+                if probe.returncode != 2 or probe.stdout or b"CPU_BACKEND " in probe.stderr:
+                    raise ValueError(f"{mode} accepted {selector}")
         # Trigger the post-parse gameplay check without starting the GPU or guest.
         for flags in (["--trace-menu", scratch], ["--no-worker-optimizations", "--experimental-frame-lag=0"],
                       ["--experimental-frame-lag=1", "--no-worker-optimizations"]):
@@ -169,18 +168,6 @@ else:
                                     stderr=subprocess.PIPE, timeout=5)
             if parsed.returncode != 2 or b"reason=invalid_realtime_gameplay_configuration" not in parsed.stderr:
                 raise ValueError("worker optimization switch rejected with frame lag")
-        for args in (["--prepare-launch", "--unset-experimental-arm64-batching"],
-                     ["--prepare-launch", "--experimental-native-blocks"],
-                     ["--execute-launch", "--experimental-native-blocks", "--experimental-rosetta"],
-                     ["--execute-launch", "--unset-experimental-arm64-batching", "--experimental-arm64-batching"],
-                     ["--prepare-launch", "--experimental-arm64-batching"],
-                     ["--execute-launch", "--experimental-arm64-batching", "--experimental-rosetta"],
-                     ["--execute-launch", "--experimental-rosetta", "--experimental-arm64-batching"],
-                     ["--execute-launch", "--experimental-arm64-batching", "--experimental-arm64-batching"],
-                     ["--prepare-launch", "--experimental-rosetta"],
-                     ["--execute-launch", "--experimental-rosetta", "--experimental-rosetta"]):
-            if subprocess.run([sys.argv[1], path, *args], timeout=5).returncode != 2:
-                raise ValueError("invalid CPU option accepted")
         capture = path.with_suffix(".ps5s")
         if subprocess.run([sys.argv[1], path, "--prepare", "--capture-submission", capture],
                           timeout=5).returncode != 2 or capture.exists():

@@ -1,5 +1,4 @@
 #pragma once
-#include "cpu_launch.hpp"
 #include "realtime.hpp"
 #include "menu_probe.hpp"
 #include "services/apr_read_budget.hpp"
@@ -17,13 +16,12 @@ struct Checkpoints {
     const char *shader_library{}, *shader_requests{}, *shader_exporter{}, *shader_store{};
     std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
-    std::string_view nid;
-    uint64_t calls{}, submissions{}, before_event{};
-    bool native_checkpoint{}, initialized{}, failure{}, varied{}, until_submission{};
-    uint64_t observe{}, expected_prefix{};
+    uint64_t calls{}, submissions{};
+    bool native_checkpoint{}, initialized{}, until_submission{};
+    uint64_t observe{};
     bool prepare_only{}, extended_mappings{}, validate_runtime{}, large_mappings{};
     MenuProbe menu;
-    CpuRequest request{CpuRequest::automatic};
+    bool explicit_native{};
 
     static constexpr uint64_t max_seconds = 1800;
     static constexpr uint64_t max_probe_seconds = 5400;
@@ -37,7 +35,7 @@ struct Checkpoints {
     // Select before automatic heap defaults obscure an explicit --extended-mappings.
     bool automatic_allocations{};
     void select_direct_allocations() {
-        automatic_allocations = !legacy_checkpoint() && !extended_mappings && !large_mappings;
+        automatic_allocations = !extended_mappings && !large_mappings;
     }
 
     bool valid_seconds() const {
@@ -47,19 +45,17 @@ struct Checkpoints {
     bool enabled() const { return load || save || observe; }
     bool headless_only() const { return until_submission || skip_draw_flips || menu.enabled(); }
     int save_triggers() const {
-        return varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+        return initialized + !!calls + !!submissions;
     }
     // Only a windowed continuation may start consuming fresh host input.
-    // Retries keep their output path and must reproduce the same prefix.
     bool interactive_resume(bool windowed) const {
-        return windowed && load && !save && !save_triggers() && !observe && !expected_prefix &&
+        return windowed && load && !save && !save_triggers() && !observe &&
                !capture && !gpu_directory && !prepare_only && !headless_only();
     }
     bool native_launch_allowed(bool automatic, bool windowed) const {
-        return automatic && request == CpuRequest::automatic && !shader_library &&
+        return automatic && !explicit_native && !shader_library &&
                (!windowed || interactive_resume(windowed));
     }
-    bool legacy_checkpoint() const { return enabled() && !native_checkpoint; }
     bool automatic_direct{};
     bool expanded_shader_registry() const { return automatic_direct || large_mappings; }
     services::AprReadBudget apr_read_budget() const {
@@ -72,7 +68,7 @@ struct Checkpoints {
         return large_mappings ? Limit::live : Limit::standard;
     }
     void apply_automatic_defaults() {
-        if (legacy_checkpoint() || extended_mappings || large_mappings) return;
+        if (extended_mappings || large_mappings) return;
         extended_mappings = true; // Keep the expanded session heap.
         automatic_direct = true;
     }
@@ -81,12 +77,7 @@ struct Checkpoints {
         bool timeout_set = false, divisor_set = false;
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
-            if (auto cpu = cpu_selector(flag)) {
-                if (request != CpuRequest::automatic)
-                    throw std::invalid_argument("multiple_cpu_selectors");
-                request = *cpu;
-                continue;
-            }
+            if (flag == "--native-arm64" && !explicit_native) { explicit_native = true; continue; }
             if (flag == "--stop-after-first-submission" && !until_submission) {
                 until_submission = true;
                 continue;
@@ -103,9 +94,7 @@ struct Checkpoints {
                 continue;
             }
             if (flag == "--native-checkpoint" && !native_checkpoint) { native_checkpoint = true; continue; }
-            if (flag == "--checkpoint-on-varied-flip" && !varied) { varied = true; continue; }
             if (flag == "--checkpoint-after-init" && !initialized) { initialized = true; continue; }
-            if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }
             if (++i >= argc || !*argv[i]) return false;
             std::string_view arg(argv[i]);
             if (flag == "--shader-library" && !shader_library && !arg.starts_with("--")) shader_library = argv[i];
@@ -118,7 +107,6 @@ struct Checkpoints {
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
-            else if (flag == "--checkpoint-before-import" && nid.empty() && arg.size() == 11) nid = arg;
             else {
                 uint64_t value{};
                 auto end = arg.data() + arg.size();
@@ -137,7 +125,6 @@ struct Checkpoints {
                     guest_clock_divisor = static_cast<unsigned>(value);
                 } else if (flag == "--checkpoint-after-calls" && !calls) calls = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
-                else if (flag == "--checkpoint-before-event" && !before_event) before_event = value;
                 else if (flag == "--checkpoint-observe-from" && !observe) observe = value;
                 else return false;
             }
@@ -150,15 +137,15 @@ struct Checkpoints {
                                 gpu_directory || shader_library)) return false;
         if (menu.enabled() && until_submission) return false;
         if ((menu.enabled() || until_submission) && (enabled() || capture || gpu_directory)) return false;
-        // Neither archive size profile covers the large direct-memory budget.
+        // The archive does not cover the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Native saves are one-shot, after a completed dispatcher iteration.
-        if (native_checkpoint && ((!load && !save) || request != CpuRequest::automatic ||
-            extended_mappings || large_mappings || capture || shader_library ||
-            varied || failure || before_event || !nid.empty())) return false;
+        if (native_checkpoint != bool(load || save)) return false;
+        if (native_checkpoint && (explicit_native || extended_mappings || large_mappings ||
+                                  capture || shader_library)) return false;
         // Checkpoint deadlines are relative to the unscaled host clock.
         if (enabled() && guest_clock_divisor != 1) return false;
-        if ((failure && (capture || gpu_directory)) || (capture && gpu_directory) ||
+        if ((capture && gpu_directory) ||
             int(save != nullptr) != save_triggers()) return false;
         // Give interactive guest initialization extra time only until the first surface flip.
         const bool interactive = automatic_window && !timeout_set && !enabled() && !headless_only() &&
@@ -169,6 +156,6 @@ struct Checkpoints {
     }
 };
 struct Window;
-int run_live_session(const char*, const std::atomic_bool&, const Checkpoints&, Backend, Window*,
+int run_live_session(const char*, const std::atomic_bool&, const Checkpoints&, Window*,
                      std::string_view selected = {});
 }

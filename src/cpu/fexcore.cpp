@@ -5,7 +5,7 @@
 #ifdef PS5_FEX_BUILD_BLOCK_PROFILE
 #include <os/signpost.h>
 #endif
-#include "ps5/cpu.hpp"
+#include "reference.hpp"
 #include "fex_code.hpp"
 #include "fex_profile.hpp"
 #include "fex_edges.hpp"
@@ -2602,7 +2602,7 @@ bool generated_arm_available([[maybe_unused]] bool checked_plan) {
 
 bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 
-bool fexcore_checkpoint_available() {
+bool arm_cold_available() {
 #if defined(PS5_HAS_COLD_COMPILER) && !defined(PS5_FEX_REPLAY)
     return fexcore_primary_available();
 #else

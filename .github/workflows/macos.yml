@@ -38,6 +38,7 @@ jobs:
         run: |
           python3 -B .github/test_pr_report.py
           python3 -B tools/test_skip_draw.py
+          python3 -B tools/test_first_submission.py
           python3 -B .github/test_static_benchmark.py
           python3 -B tools/test_cpu_bench.py
           PYTHONPATH=. python3 -B tools/test_session_bench.py
@@ -504,14 +505,14 @@ jobs:
         with:
           name: ps5-cli-macos-arm64.zip
           skip-decompress: true
-      - name: Verify packaged FEX startup before GPU dispatch
+      - name: Verify packaged ARM64 startup before GPU dispatch
         run: |
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
           ditto -x -k ps5-cli-macos-arm64.zip "$RUNNER_TEMP"
           cli="$RUNNER_TEMP/ps5-cli"
           "$cli/scoped_validation_fixture" "$RUNNER_TEMP/graphics" 1 graphics
-          echo '### Synthetic FEX startup (no game data)' >> "$GITHUB_STEP_SUMMARY"
-          python3 -B tools/first_submission.py "$cli/ps5_live" "$RUNNER_TEMP/graphics" | tee -a "$GITHUB_STEP_SUMMARY" || {
+          echo '### Synthetic ARM64 startup (no game data)' >> "$GITHUB_STEP_SUMMARY"
+          python3 -B tools/first_submission.py "$cli/ps5_live" "$RUNNER_TEMP/graphics" --verify-jit-refusal | tee -a "$GITHUB_STEP_SUMMARY" || {
             tail -100 "$cli/Testing/Temporary/LastTest.log"
             exit 1
           }

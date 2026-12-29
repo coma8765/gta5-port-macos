@@ -24,13 +24,10 @@ class BenchTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def test_order(self):
-        self.assertEqual(list(bench.modes("both", 2)), ["native", "rosetta", "rosetta", "native"])
-        self.assertEqual(list(bench.modes("native", 2)), ["native"] * 2)
-        self.assertEqual(list(bench.modes("rosetta", 2)), ["rosetta"] * 2)
-
-        order = ["unbatched", "batched", "blocks"]
-        self.assertEqual(list(bench.modes("features", 2)), order + order[::-1])
+    def test_legacy_backends_rejected(self):
+        for backend in ("both", "features", "unbatched", "batched", "blocks", "rosetta", "fexcore", "unicorn"):
+            with self.subTest(backend=backend), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.parse(["host", "--backend", backend])
 
     def test_arguments(self):
         args = bench.parse(["user@host", "--runs", "2", "--within-ms", "16.67", "--port", "2222"])
@@ -42,30 +39,30 @@ class BenchTests(unittest.TestCase):
                 bench.parse(argv)
 
     def test_custom_runtime_argv(self):
-        args = bench.parse(["host", "--backend", "features",
-                            "--custom-args=--compact-readbacks --flag 'a b; $(literal)'"])
-        for mode in bench.modes(args.backend, 1):
-            cmd = bench.live_command(self.root, self.root, self.root, mode, args)
-            self.assertEqual(cmd[-3:], ["--compact-readbacks", "--flag", "a b; $(literal)"])
-            self.assertEqual(cmd.count("--realtime-frames"), 1)
-            self.assertEqual("--experimental-native-blocks" in cmd, mode == "blocks")
-            self.assertEqual("--experimental-arm64-batching" in cmd, mode == "batched")
+        args = bench.parse(["host", "--custom-args=--compact-readbacks --flag 'a b; $(literal)'"])
+        cmd = bench.live_command(self.root, self.root, self.root, args)
+        self.assertEqual(cmd[-3:], ["--compact-readbacks", "--flag", "a b; $(literal)"])
+        self.assertEqual(cmd.count("--realtime-frames"), 1)
 
     def test_benchmark_controls(self):
         for flags, expected in [([], "--benchmark-advance"), (["--capture-unique"], "--benchmark-record"),
                                 (["--frames", "963"], None)]:
             args = bench.parse(["host", *flags])
-            cmd = bench.live_command(self.root, self.root, self.root, "native", args)
+            cmd = bench.live_command(self.root, self.root, self.root, args)
             self.assertEqual(cmd[2:4], ["--execute-launch", "--shader-library"])
             self.assertEqual([x for x in cmd if str(x).startswith("--benchmark-")],
                              [expected] if expected else [])
 
-    def test_native_control_disables_auto_only_in_child(self):
-        with patch.dict(os.environ, {"PS5_FEX_AUTO": "1", "PS5_BENCH_TEST": "keep"}):
-            env = bench.live_environment()
-            self.assertEqual(env["PS5_FEX_AUTO"], "0")
-            self.assertEqual(env["PS5_BENCH_TEST"], "keep")
-            self.assertEqual(os.environ["PS5_FEX_AUTO"], "1")
+    def test_require_one_admitted_live_owner(self):
+        selected = "CPU_BACKEND native-arm64\n"
+        static = "ARM_STATIC_OWNER admitted=1\n"
+        cold = "ARM_COLD_OWNER admitted=1\n"
+        for owner in (static, cold):
+            self.assertEqual(bench.native_log(selected + static + selected + owner)[-1], owner.strip())
+        for log in (cold, selected, selected + cold + static, selected + cold.replace("1", "0"),
+                    selected + static + "CPU_BACKEND fexcore\n", "CPU_BACKEND unicorn\n" + cold):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                bench.native_log(log)
 
     def test_exact_checkpoint_pairs(self):
         bench.check_samples(bench.CHECKPOINTS)
@@ -81,12 +78,28 @@ class BenchTests(unittest.TestCase):
         with patch.object(bench.subprocess, "run") as run:
             bench.build_local(args.prepare, args.custom_build_args)
         configure, build = run.call_args_list
+        for flag in ("-DPS5_FEXCORE=ON", "-DPS5_FEX_CHECKED_IR=ON", "-DPS5_FEX_REPLAY=OFF"):
+            self.assertIn(flag, configure.args[0])
         self.assertEqual(configure.args[0][-1], "-DPROFILE=a b")
         self.assertEqual(build.args[0], ["cmake", "--build", Path("build path"), "--target",
                                          "ps5_live", "--parallel", "4"])
         self.assertEqual(configure.kwargs, {"check": True})
         self.assertEqual(build.kwargs, {"check": True})
         self.assertIsNone(bench.parse(["host", "--prepare", "build"]).custom_build_args)
+
+    def test_reject_incompatible_bundle_before_upload(self):
+        settings = dict(CMAKE_BUILD_TYPE="Release", CMAKE_HOME_DIRECTORY=Path(bench.__file__).resolve().parents[1],
+                        PS5_SSH_BENCH="ON", PS5_CPU="ON", PS5_FEXCORE="ON", PS5_FEX_CHECKED_IR="ON",
+                        PS5_FEX_REPLAY="OFF")
+        for key in ("PS5_CPU", "PS5_FEXCORE", "PS5_FEX_CHECKED_IR", "PS5_FEX_REPLAY"):
+            for value in (None, "ON" if key == "PS5_FEX_REPLAY" else "OFF"):
+                cache = dict(settings, **{key: value})
+                (self.root / "CMakeCache.txt").write_text("".join(
+                    f"{name}:STRING={v}\n" for name, v in cache.items() if v is not None))
+                with self.subTest(key=key, value=value), patch.object(bench.subprocess, "Popen") as connect:
+                    with self.assertRaisesRegex(ValueError, "checked FEX fallback"):
+                        bench.client(["host", "--prepare", str(self.root)])
+                    connect.assert_not_called()
 
     def test_invalid_custom_options(self):
         for option in ["--custom-build-args=-DTEST=ON", "--custom-args=--realtime-frames 3",
@@ -288,7 +301,7 @@ sys.exit(1)
         n = struct.unpack(">I", data[33:37])[0]
         self.assertEqual(zlib.decompress(data[41:41+n]), b"\0" + pixels)
 
-    def test_score_checks_clock_ownership_and_helper(self):
+    def test_score_checks_clock_and_ownership(self):
         args = argparse.Namespace(warmup=1, frames=3, within_ms=20, capture_unique=False)
         frames = []
         for i, ms in enumerate([1, 21, 61], 1):
@@ -302,16 +315,17 @@ sys.exit(1)
         (self.root / "samples").mkdir()
         (self.root / "samples/1.rgba").write_bytes(b"test")
 
-        def score(mode="native", helper=""):
-            rows = ["RT_FRAME " + json.dumps(f) for f in frames]
-            (self.root / "stderr.log").write_text("\n".join(rows + [helper]))
-            return bench.score(self.root, mode, args)
+        def score(extra=""):
+            rows = ["CPU_BACKEND native-arm64", "ARM_COLD_OWNER admitted=1"]
+            rows.extend("RT_FRAME " + json.dumps(f) for f in frames)
+            (self.root / "stderr.log").write_text("\n".join(rows + [extra]))
+            return bench.score(self.root, args)
 
         with patch.object(bench, "CHECKPOINTS", {1: hashlib.sha256(b"test").hexdigest()}):
             w = score()["windows"]["warm"]
             self.assertEqual((w["mean_ms"], w["p95_ms"], w["within_count"]), (30, 40, 1))
             with contextlib.redirect_stdout(io.StringIO()) as warning:
-                concurrent = bench.score(self.root, "native", args, peak_peers=2)
+                concurrent = bench.score(self.root, args, peak_peers=2)
             self.assertIn("concurrent timing", warning.getvalue())
             self.assertEqual(concurrent["windows"]["warm"], w)
             self.assertEqual(json.loads((self.root / "summary.json").read_text())["peak_other_runners"], 2)
@@ -372,23 +386,9 @@ sys.exit(1)
             for f in frames:
                 del f["frame_lag"]
             args.custom_args = []
-            marker = ("arm64_batches=1 arm64_hits=42 arm64_misses=1 arm64_blocks=43 "
-                      "arm64_bytes=2048 arm64_instructions=3000")
-            both = marker + "\nnative_block_iterations=0 native_string_bytes=0 plain_instruction_hits=123"
-            score("unbatched")
-            score("native", both)
-            self.assertEqual(score("batched", marker)["batches"][0]["arm64_hits"], 42)
-            self.assertEqual(score("blocks", both)["blocks"][0]["plain_instruction_hits"], 123)
-            for mode, text in [("unbatched", marker), ("batched", ""), ("batched", both),
-                               ("blocks", marker), ("rosetta", both), ("native", both.splitlines()[1]),
-                               ("blocks", marker+"\nnative_block_iterations="), ("batched", "arm64_batches=1")]:
-                with self.assertRaises(ValueError):
-                    score(mode, text)
-            with self.assertRaises(ValueError):
-                score("rosetta")
-            score("rosetta", "rosetta_translated=1 rosetta_failures=0")
-            with self.assertRaises(ValueError):
-                score("rosetta", "rosetta_translated=1 rosetta_failures=1")
+            for marker in ("FEX_REPLAY 1", "FEX_COVERAGE 1", "ARM_PC_SAMPLE enabled"):
+                with self.assertRaisesRegex(ValueError, "diagnostic execution is unscored"):
+                    score(marker)
             for key, value in [("output_reused", True), ("ticket", 1), ("sequence", 3), ("resume_ns", 0)]:
                 original = frames[1][key]
                 frames[1][key] = value

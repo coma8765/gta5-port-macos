@@ -44,7 +44,7 @@ def graphics(live, fixture, replay):
             p = run([*command, '--auto', '--validate-runtime', *args], 1)
             info = json.loads(p.stdout)
             assert info['reason'] == reason, (info, p.stderr[-1200:])
-            assert 'CPU_BACKEND fexcore' in p.stderr and 'CPU_BACKEND unicorn' not in p.stderr, p.stderr
+            assert 'CPU_BACKEND native-arm64' in p.stderr and 'CPU_BACKEND unicorn' not in p.stderr, p.stderr
             if '--native-checkpoint' in args:
                 assert 'checkpoint_arm_admitted=1 fex_reference_paths=' in p.stderr, p.stderr
             return info, p.stderr

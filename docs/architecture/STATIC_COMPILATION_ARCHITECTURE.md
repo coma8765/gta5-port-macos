@@ -7,8 +7,8 @@ build supplies the emulator. The compiler adds generated C++ for guest
 instructions and uses the build's Clang commands to produce native objects.
 
 Static compilation covers the instruction paths the compiler can discover
-and lower. The worker can still use checked FEX at runtime, including JIT
-compilation, and Unicorn for reference execution. Metal shader compilation
+and lower. Only the admitted ARM64 dispatcher can request fallback to
+checked FEXCore and, when necessary, Unicorn. Metal shader compilation
 has a [separate cache](../../experiments/live/window_shader_store.hpp).
 
 ```mermaid
@@ -207,7 +207,7 @@ cmake --build "$BUILD" --target ps5_live ps5run ps5_native_text scoped_validatio
 ctest --test-dir "$BUILD" -R '^runtime\.(native_text|native_libraries|native_seeds|static_worker)$' --output-on-failure
 ```
 
-[`runtime.static_worker`][test] compares service behavior with Unicorn,
+[`runtime.static_worker`][test] compares implicit and explicit native dispatch,
 prepares the same input concurrently, switches A → B → A, rejects an
 incorrect worker, repairs a damaged manifest and checks that a change
 inside an uncompiled library gap changes the cache key.
@@ -295,7 +295,7 @@ An Automatic session may never reach a profiling report. Setting
 [admission]: ../../experiments/live/scoped_live.cpp#L627-L639
 [validation]: ../../src/cpu/arm_native.cpp#L888-L958
 [admit]: ../../src/cpu/arm_native.cpp#L960-L969
-[require]: ../../experiments/live/fex_defaults.hpp#L26-L32
+[require]: ../../experiments/live/arm_launch.hpp#L12-L20
 [run]: ../../src/cpu/fexcore.cpp#L3078-L3178
 [dispatch]: ../../src/cpu/arm_native.cpp#L981-L1068
 [step]: ../../src/cpu/fexcore.cpp#L3187-L3234

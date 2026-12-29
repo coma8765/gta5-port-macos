@@ -558,10 +558,14 @@ void registry_limits(cpu::Engine& engine) {
     Checkpoints automatic;
     automatic.apply_automatic_defaults();
     check(!automatic.large_mappings, "automatic shaders changed mapping policy");
-    for (auto options : {Checkpoints{.extended_mappings=true}, Checkpoints{.load="previous"},
-                         Checkpoints{.save="next"}, Checkpoints{.observe=1}}) {
+    Checkpoints extended{.extended_mappings=true};
+    extended.apply_automatic_defaults();
+    check(!extended.expanded_shader_registry(), "explicit extended shader policy");
+    for (auto options : {Checkpoints{.load="previous", .native_checkpoint=true},
+                         Checkpoints{.save="next", .native_checkpoint=true, .initialized=true},
+                         Checkpoints{.observe=1}}) {
         options.apply_automatic_defaults();
-        check(!options.expanded_shader_registry(), "explicit extended or checkpoint shader policy");
+        check(options.expanded_shader_registry(), "automatic shader policy");
     }
 
     // 4097 small headers stay below both metadata budgets, isolating the entry limit.
