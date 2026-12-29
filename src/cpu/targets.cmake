@@ -293,7 +293,7 @@ if(PS5_FEXCORE)
     set(arm_lowerers tools/native_legacy.py tools/native_mmx.py tools/native_sse_moves.py
                      tools/native_sse_packed.py tools/native_sse_scalar.py
                      tools/native_vex.py tools/native_moves.py tools/native_masked.py tools/native_packed.py
-                     tools/native_integer.py tools/native_atomic.py tools/native_strings.py tools/native_fp.py tools/native_x87.py)
+                     tools/native_integer.py tools/native_atomic.py tools/native_cache.py tools/native_strings.py tools/native_fp.py tools/native_x87.py)
     option(PS5_ARM_NATIVE_FIXTURE "Generate the synthetic ARM64 execution test" OFF)
     if(PS5_ARM_NATIVE_FIXTURE)
         if(PS5_ARM_NATIVE_HEADER OR NOT BUILD_TESTING)
@@ -711,7 +711,7 @@ if(PS5_FEXCORE)
                         tests/cpu/native_conversion_cases.py tests/cpu/native_fma_cases.py tests/cpu/native_sqrt_cases.py
                         tests/cpu/native_packed_cases.py tests/cpu/native_scalar_cases.py
                         tests/cpu/native_permute_cases.py tests/cpu/native_transfer_cases.py
-                        tests/cpu/native_atomic_cases.py tests/cpu/native_endian_cases.py
+                        tests/cpu/native_atomic_cases.py tests/cpu/native_cache_cases.py tests/cpu/native_endian_cases.py
                         tests/cpu/native_sse_moves_cases.py tests/cpu/native_sse_packed_cases.py
                         tests/cpu/native_sse_scalar_cases.py
                         tests/cpu/native_arithmetic_cases.py tests/cpu/native_shift_cases.py

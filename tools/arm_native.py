@@ -15,7 +15,7 @@ from capstone import CS_GRP_BRANCH_RELATIVE
 from capstone.x86_const import X86_OP_IMM, X86_REG_RIP
 
 from arm_decode import MAX_FORMS
-from fex_regions_aot import (decoder, REG, LIMIT, valid_text_range, literal, Unsupported, require,
+from fex_regions_aot import (decoder, REG, LIMIT, RETURNS, valid_text_range, literal, Unsupported, require,
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
@@ -31,7 +31,9 @@ import native_x87
 
 # The checked engine owns exception delivery, guest feature queries and
 # wait policy. None of these sites may appear in a native instruction span.
-CHECKED_EXITS = frozenset(('ud2', 'cpuid', 'int', 'int3', 'hlt', 'xgetbv', 'monitorx', 'mwaitx'))
+CHECKED_EXITS = frozenset(('ud2', 'cpuid', 'int', 'int3', 'hlt', 'xgetbv', 'monitorx', 'mwaitx',
+                           # SHA is absent from guest CPUID. The checked CPU raises #UD.
+                           'sha256msg1', 'sha256msg2', 'sha256rnds2'))
 
 
 def lower(i, operand=None):
@@ -222,7 +224,7 @@ def continuations(blocks):
                 continue
             seen.add(pc)
             last, _, out, _ = blocks[pc][-1]
-            if last.mnemonic == 'ret':
+            if last.mnemonic in RETURNS:
                 targets.setdefault(last.address, set()).add(edges[1])
             elif last.mnemonic == 'call':
                 todo.append(last.address + last.size)
@@ -234,7 +236,7 @@ def continuations(blocks):
 def writes_memory(op, index):
     # Capstone's access tags omit writes for some read-modify-write forms.
     return (index == 0 and not native_region.address_only(op) and
-            op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'mul', 'imul', 'jmp'))
+            op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'mul', 'imul', 'jmp', 'clflush', 'clwb'))
 
 
 def fuse(seq, stack_singles=False, *, data_singles=False):

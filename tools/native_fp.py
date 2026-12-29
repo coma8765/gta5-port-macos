@@ -4,7 +4,7 @@ from native_vex import Vex
 
 PACKED_MATH = {'vaddps': 0x58, 'vmulps': 0x59, 'vsubps': 0x5c, 'vdivps': 0x5e,
                'vaddpd': 0x58, 'vmulpd': 0x59, 'vsubpd': 0x5c, 'vdivpd': 0x5e,
-               'vaddsubps': 0xd0, 'vaddsubpd': 0xd0, 'vhaddps': 0x7c}
+               'vaddsubps': 0xd0, 'vaddsubpd': 0xd0, 'vhaddps': 0x7c, 'vhsubps': 0x7d}
 # FMA3 encodes the permutation in the high nibble, signs in bits 2:1,
 # scalar in bit 0 and precision in VEX.W.
 FUSED = {
@@ -12,6 +12,12 @@ FUSED = {
     for order, base in ((132, 0x98), (213, 0xa8), (231, 0xb8))
     for operation, signs in (('madd', 0), ('msub', 2), ('nmadd', 4), ('nmsub', 6))
     for suffix in ('ps', 'pd', 'ss', 'sd')
+} | {
+    # 96/97, A6/A7 and B6/B7 are always packed. Bit 0 selects parity.
+    f'vf{operation}{order}{suffix}': base + parity
+    for order, base in ((132, 0x96), (213, 0xa6), (231, 0xb6))
+    for parity, operation in enumerate(('maddsub', 'msubadd'))
+    for suffix in ('ps', 'pd')
 }
 CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvtdq2pd', 'vcvttps2dq', 'vcvttpd2dq'}
 WIDE = ({op for op in PACKED_MATH | FUSED if op.endswith(('ps', 'pd'))} |
@@ -74,7 +80,7 @@ def lower(i, operand=None):
             statement = f'if (!fp::packed_math<{wide}, {double}, {opcode}>(m, {dst}, {lhs}, {rhs})) return;'
     elif op in FUSED:
         require(len(args) == 3 and (vex.ctrl & 3) == 1 and w == op.endswith('d') and vex.opcode == FUSED[op])
-        size = (8 if w else 4) if vex.opcode & 1 else width
+        size = (8 if w else 4) if op.endswith(('ss', 'sd')) else width
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), source(args[2], size)
         word_type = 'uint64_t' if w else 'uint32_t'
         statement = f'if (!fp::fused<{word_type}, {wide}, {FUSED[op]}>(m, {dst}, {lhs}, {rhs})) return;'

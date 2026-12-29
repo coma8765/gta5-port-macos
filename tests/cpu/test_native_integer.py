@@ -154,12 +154,14 @@ class NativeInteger(unittest.TestCase):
                 self.assertFalse(graph_flag_flow.Flow(external, blocks, transfer=True).writers)
 
     def test_inherited_call(self):
-        graph, blocks = flag_graph('01d0 e802000000 7202 c3', [0, 9, 7])
-        flow = graph_flag_flow.Flow(graph, blocks, transfer=True)
-        recipe = flow.condition(1)
-        self.assertEqual(recipe, flow.writers[0, 0])
-        self.assertIn(recipe.recover(), flow.recover(flow.states[0][1], 'call_fault'))
-        self.assertIn(recipe.recover(), flow.recover(flow.states[2][0], 'ret_fault'))
+        for ret in ('c3', 'f3c3'):
+            with self.subTest(ret=ret):
+                graph, blocks = flag_graph(f'01d0 e802000000 7202 {ret}', [0, 9, 7])
+                flow = graph_flag_flow.Flow(graph, blocks, transfer=True)
+                recipe = flow.condition(1)
+                self.assertEqual(recipe, flow.writers[0, 0])
+                self.assertIn(recipe.recover(), flow.recover(flow.states[0][1], 'call_fault'))
+                self.assertIn(recipe.recover(), flow.recover(flow.states[2][0], 'ret_fault'))
 
     def test_xor_high_source_graph(self):
         # A partial write needs the old destination even when the source aliases it.
@@ -187,21 +189,21 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_unsupported(self):
         # Locked memory RMW, segment base, high byte, segmented indirect, vector.
-        for code in ('f066010f', '67f0fe07', '64f0fe0f', '640fb707', '0f94c4',
+        for code in ('67f0fe07', '64f0fe0f', '640fb707', '0f94c4',
                      '64ff10', '0f28c1', '670fb707'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
     def test_refuse_bit_operations(self):
-        # Narrow MULX, bit strings, LOCK, segment/addr-size override.
+        # Narrow MULX, bit strings, segment/addr-size override.
         for code in ('c4e27bf6c1', '0fa307', '0fbb07',
-                     'c4e37bf00504000000ff', '660fba2701', 'f00fab07', '64c4e269f707', '67c4e269f707'):
+                     'c4e37bf00504000000ff', '660fba2701', '64c4e269f707', '67c4e269f707'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
     def test_refuse_unsupported_btr(self):
-        # Bit strings and immediate BTR.
-        for code in ('480fb317', '480fbaf001'):
+        # Bit strings and narrow immediate BTR.
+        for code in ('480fb317', '660fbaf001'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
@@ -225,13 +227,13 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_unsupported_packed_variants(self):
         # Keep other operand widths, memory directions and register forms checked.
-        for code in ('c5f56b07', 'c5f17c0f', '67c5fd6f07', '64c5f97f07', 'c4a17d6fc2',
+        for code in ('c5f17c0f', '67c5fd6f07', '64c5f97f07', 'c4a17d6fc2',
                      '67c4e27d5907'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
     def test_refuse_unsupported_integer_variants(self):
-        for code in ('480fab17', '480fbae801', 'f3480fbc07', '480fbcc1',
+        for code in ('480fab17', '660fbae801', '66f30fbc07', '480fbcc1',
                      '67c4e268f5c1', '66c10703', '660fc8'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))

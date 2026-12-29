@@ -6,7 +6,8 @@ from native_vex import Vex
 # transfer as VMOVDQA on ordinary, serialized guest RAM.
 STREAMING = {'vmovntps': (1, 0, 0x2b), 'vmovntdq': (1, 1, 0xe7), 'vmovntdqa': (2, 1, 0x2a)}
 # Load opcode and bytes per mask element. Stores use the next opcode pair.
-MASKED = {'vmaskmovps': (0x2c, 4), 'vpmaskmovd': (0x8c, 4), 'vpmaskmovq': (0x8c, 8)}
+MASKED = {'vmaskmovps': (0x2c, 4), 'vmaskmovpd': (0x2d, 8),
+          'vpmaskmovd': (0x8c, 4), 'vpmaskmovq': (0x8c, 8)}
 OPS = STREAMING.keys() | MASKED.keys()
 
 
@@ -24,7 +25,7 @@ def lower(i, operand=None):
         # A bound, full-width proof would fault on an inactive lane.
         require(op in MASKED and operand is None and len(args) == 3)
         opcode, size = MASKED[op]
-        require(vex.table == 2 and (vex.ctrl & 3) == 1 and vex.w == (size == 8))
+        require(vex.table == 2 and (vex.ctrl & 3) == 1 and vex.w == (op == 'vpmaskmovq'))
         require(vex.opcode in (opcode, opcode + 2))
         write = vex.opcode == opcode + 2
         mem, mask, data = args if write else reversed(args)

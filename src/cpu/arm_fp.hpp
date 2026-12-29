@@ -174,7 +174,7 @@ inline bool packed_math(auto& m, unsigned d, unsigned l, auto rhs) {
         }
 #endif
         if (packed_double(Op, left, right, result, status, true, Wide, m.scoped_ss)) return false;
-    } else if constexpr (Op == 0x7c) {
+    } else if constexpr (Op == 0x7c || Op == 0x7d) {
         if (detail::horizontal_ps(Op, left, right, result, status, true, Wide, m.scoped_ss)) return false;
     } else {
         if (detail::packed_float(Op, Op == 0xd0 ? 3 : 0, 0, left, right, result, status, true, Wide, m.scoped_ss)) return false;
@@ -186,7 +186,7 @@ template<class Word, bool Wide, unsigned Op>
 inline bool fused(auto& m, unsigned d, unsigned l, auto rhs) {
     if (!arithmetic_mode(m)) return false;
     constexpr unsigned bytes = Wide ? 32 : 16;
-    constexpr unsigned active = (Op & 1) ? sizeof(Word) : bytes;
+    constexpr unsigned active = scalar_fma(Op) ? sizeof(Word) : bytes;
     constexpr unsigned count = active / sizeof(Word);
     auto result = lanes<bytes, Word>(m, d);
     const auto left = lanes<active, Word>(m, l);
@@ -213,8 +213,8 @@ inline bool fused(auto& m, unsigned d, unsigned l, auto rhs) {
         if (safe) {
             const auto [x, y, z] = fma_operands(Op, result.data(), left.data(), right.data());
             for (unsigned i = 0; i < count; ++i) {
-                const auto factor = std::bit_cast<Float>(y[i] ^ (Op & 4 ? sign : 0));
-                const auto addend = std::bit_cast<Float>(z[i] ^ (Op & 2 ? sign : 0));
+                const auto factor = std::bit_cast<Float>(y[i] ^ (negate_product(Op) ? sign : 0));
+                const auto addend = std::bit_cast<Float>(z[i] ^ (subtract_addend(Op, i) ? sign : 0));
                 result[i] = std::bit_cast<Word>(std::fma(std::bit_cast<Float>(x[i]), factor, addend));
             }
             return publish<Wide>(m, d, result, status);

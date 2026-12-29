@@ -1,5 +1,6 @@
 """Defer full integer flag writes across validated native graph paths."""
 
+from fex_regions_aot import TRANSFERS
 from graph_flags import Recipe, Recovery, producer, transparent
 
 
@@ -20,7 +21,7 @@ def effect(i, body, cc, previous, *, transfer=False):
         return BARRIER
     if transparent(i, body):
         return PASS
-    if i.mnemonic in ('call', 'ret', 'jmp'):
+    if i.mnemonic in TRANSFERS:
         observers = ('m.add(', 'm.logic(', 'm.cond(', 'm.flags', 'fp::compare(')
         if not any(x in line for line in body for x in observers):
             return PASS

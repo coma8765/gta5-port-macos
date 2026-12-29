@@ -36,7 +36,9 @@ OPS = {
     'vpavgb': (1, 1, 0xe0), 'vpavgw': (1, 1, 0xe3),
     'vpmullw': (1, 1, 0xd5), 'vpmulld': (2, 1, 0x40),
     'vpmuldq': (2, 1, 0x28), 'vpmuludq': (1, 1, 0xf4),
-    'vphaddd': (2, 1, 0x02), 'vpsadbw': (1, 1, 0xf6), 'vphminposuw': (2, 1, 0x41),
+    'vphaddw': (2, 1, 0x01), 'vphaddd': (2, 1, 0x02), 'vphsubd': (2, 1, 0x06),
+    'vpsignb': (2, 1, 0x08), 'vpmaddubsw': (2, 1, 0x04), 'vpmulhuw': (1, 1, 0xe4),
+    'vpsadbw': (1, 1, 0xf6), 'vphminposuw': (2, 1, 0x41),
     'vpabsb': (2, 1, 0x1c), 'vpabsw': (2, 1, 0x1d), 'vpabsd': (2, 1, 0x1e),
     'vpmaddwd': (1, 1, 0xf5), 'vpmulhw': (1, 1, 0xe5),
     'vpermq': (3, 1, 0x00), 'vpermpd': (3, 1, 0x01),
@@ -109,11 +111,11 @@ def crypto(vex, op, args):
     dst = vex.vector(args[0])
     lhs = 0 if unary else vex.vector(args[1])
     src = args[inputs]
-    if immediate:
+    if op == 'vaeskeygenassist':
         require(src.type == X86_OP_REG)
-    elif not unary and src.type == X86_OP_REG:
-        # Legacy checked register rounds read the old destination.
-        require(op in ('vaesdec', 'vaesdeclast') and dst == lhs)
+    elif op in ('vaesdec', 'vaesdeclast') and src.type == X86_OP_REG:
+        # Checked register decrypt rounds still read the old destination.
+        require(dst == lhs)
     kind = f'vex128::Op::{op[1:]}'
     vex.body.append(f'if (!vex128::available || !vex128::guest.supports({kind})) return;')
     rhs = vex.source(src)
@@ -227,8 +229,6 @@ def lower(i, operand=None):
         elif op in BLENDS:
             line = f'fp::blend_imm<{wide}, {BLENDS[op]}>({values}, {vex.immediate()});'
         else:
-            if op in ('vpackssdw', 'vpacksswb', 'vpackuswb'):
-                require(args[2].type == X86_OP_REG)
             if op == 'vmovlhps':
                 require(not wide)
             if op in NEON:
@@ -237,6 +237,7 @@ def lower(i, operand=None):
                 fn = {'vmovlhps': 'vpunpcklqdq', 'vunpcklpd': 'vpunpcklqdq', 'vunpckhpd': 'vpunpckhqdq',
                       'vpsllvq': 'qword_shift<true>', 'vpsrlvq': 'qword_shift<false>',
                       'vpmuldq': 'multiply_even<true>', 'vpmuludq': 'multiply_even<false>',
+                      'vpmaddubsw': 'pmaddubsw', 'vpmulhuw': 'word_product<false, true>',
                       'vpmaddwd': 'word_product<true>', 'vpmulhw': 'word_product<false>'}.get(op, op)
                 line = f'fp::packed_binary<{wide}>({values}, fp::{fn});'
     return vex.finish(line)

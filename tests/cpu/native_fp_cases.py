@@ -7,7 +7,7 @@ def forms():
         for modrm in ('c2', 'c0', 'ca', '07'):
             yield 'c4e37140' + modrm + mask
     yield from ('c4a37140444701f3', 'c4a17159444701')
-    for opcode in ('c5f159', 'c5f559', 'c5f15e', 'c5f55e', 'c5f37c', 'c5f77c',
+    for opcode in ('c5f159', 'c5f559', 'c5f15e', 'c5f55e', 'c5f37c', 'c5f77c', 'c5f37d', 'c5f77d',
                    'c5f3d0', 'c5f7d0', 'c5f1d0', 'c5f5d0'):
         for modrm in ('c2', 'c0', 'ca', '07'):
             yield opcode + modrm

@@ -5,7 +5,7 @@
 
 namespace ps5::cpu {
 // Unicorn 2.1.4 drops the top bit on full-width BEXTR and BZHI,
-// sets BZHI carry one index too early and inverts CF for register BLSI.
+// sets BZHI carry one index too early and inverts CF for BLSI.
 // Intercept both translated instructions and invalid-instruction retries.
 inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0) {
     constexpr VectorStep delegate{0, {}, nullptr};
@@ -17,10 +17,10 @@ inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned de
                          UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
                          UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                          UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
-    // Unicorn 2.1.4 rejects ADCX. Handle 66 [REX.W=0] 0F 38 F6 /r with
-    // register operands, keeping the guest CPUID policy unchanged.
-    if (op[0] == 0x66) {
-        const unsigned rex = (op[1] & 0xf8) == 0x40 ? op[1] : 0;
+    // Unicorn rejects ADCX and ADOX. Each uses a separate carry
+    // chain and preserves all other arithmetic flags.
+    if (op[0] == 0x66 || op[0] == 0xf3) {
+        const unsigned rex = (op[1] & 0xf0) == 0x40 ? op[1] : 0;
         const unsigned i = rex ? 2 : 1;
         const unsigned size = i + 4;
         if (op[i] != 0x0f || op[i+1] != 0x38 || op[i+2] != 0xf6 ||
@@ -34,16 +34,22 @@ inline VectorStep bmi_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned de
         uint32_t flags{};
         if (uc_reg_read(uc, dst, &x) != UC_ERR_OK || uc_reg_read(uc, src, &y) != UC_ERR_OK ||
             uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK) return {};
-        const uint64_t result = uint32_t(x + y + (flags & 1));
-        const bool carry = result < uint32_t(x) || (result == uint32_t(x) && (flags & 1));
-        flags = (flags & ~1u) | carry;
+        const auto mask = op[0] == 0x66 ? 1u : 0x800u;
+        const bool carry = flags & mask;
+        if (!(rex & 8)) {
+            x = uint32_t(x);
+            y = uint32_t(y);
+        }
+        uint64_t result = x + y + carry;
+        if (!(rex & 8)) result = uint32_t(result);
+        flags = (flags & ~mask) | ((result < x || (result == x && carry)) ? mask : 0);
         if (uc_reg_write(uc, dst, &result) != UC_ERR_OK ||
             uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK) return {};
         return {pc + size};
     }
     if (op[0] != 0xc4 || (op[1] & 31) != 2 || (op[2] & 3)) return delegate;
     const bool bzhi = op[3] == 0xf5;
-    const bool blsi = op[3] == 0xf3 && (op[4] & 0xf8) == 0xd8;
+    const bool blsi = op[3] == 0xf3 && (op[4] & 0x38) == 0x18;
     if (!bzhi && !blsi && op[3] != 0xf7) return delegate;
     if (op[2] & 4) return {}; // VEX.L=1 is reserved.
     const bool direct = op[4] >= 0xc0;

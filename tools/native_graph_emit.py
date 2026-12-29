@@ -2,7 +2,7 @@
 from collections import Counter
 from functools import partial
 
-from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
+from fex_regions_aot import LIMIT, RETURNS, X86_OP_MEM, X86_OP_REG, literal
 from native_region import call_event, indirect_exit, inventory_marker, local, tail
 
 
@@ -420,7 +420,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
             for line in body:
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().
-                if i.mnemonic == 'ret' and edges:
+                if i.mnemonic in RETURNS and edges:
                     other = ' && '.join(f'target != {literal(t)}' for t in edges)
                     line = line.replace('!m.memory.text(target)', f'({other} && !m.memory.text(target))')
                 # Narrow loads can accumulate dirty bits in a graph-local

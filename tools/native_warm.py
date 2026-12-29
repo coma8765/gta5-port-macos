@@ -2,11 +2,11 @@
 from bisect import bisect_left
 from pathlib import Path
 
-from fex_regions_aot import COND, LIMIT, decoder, Unsupported, valid_text_range
+from fex_regions_aot import COND, LIMIT, TRANSFERS, decoder, Unsupported, valid_text_range
 
 
 def _straight(insn, lower):
-    if insn.mnemonic in ('call', 'ret', 'jmp') or insn.mnemonic in COND:
+    if insn.mnemonic in TRANSFERS or insn.mnemonic in COND:
         return False
     try:
         _, edges, cond = lower(insn)
@@ -85,7 +85,7 @@ class StartupText:
         for seq in blocks.values():
             last, _, edges, cc = seq[-1]
             pc = last.address + last.size
-            if cc is not None or edges != [pc] or last.mnemonic in ('jmp', 'call', 'ret'):
+            if cc is not None or edges != [pc] or last.mnemonic in TRANSFERS:
                 continue
             if pc in self.short_ends:
                 gap, count = pc, 1

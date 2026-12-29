@@ -5,6 +5,7 @@ from fex_regions_aot import literal, require
 REPEATED = {
     'rep movsq': b'\xf3\x48\xa5',
     'rep stosb': b'\xf3\xaa',
+    'rep stosd': b'\xf3\xab',
     'rep stosq': b'\xf3\x48\xab',
     'repe cmpsb': b'\xf3\xa6',
     'repe cmpsq': b'\xf3\x48\xa7',

@@ -4,7 +4,7 @@ Only inventory-approved instructions are eligible. A grant and the values
 forwarded from it live inside one single-owner dispatch, with no calls into
 guest services. All writes remain visible, including spills, PUSH and CALL.
 """
-from fex_regions_aot import (REG, Unsupported, require, literal, X86_OP_MEM,
+from fex_regions_aot import (REG, RETURNS, Unsupported, require, literal, X86_OP_MEM,
                              X86_OP_REG, X86_OP_IMM)
 from native_region import call_event, tail
 
@@ -295,7 +295,7 @@ def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False, c
             return []
         parts.append(inner)
     parts.extend(blocks.get(e) for e in edges)
-    if any(not s or len(s) > 16 or s[-1][0].mnemonic != 'ret' for s in parts[-2:]):
+    if any(not s or len(s) > 16 or s[-1][0].mnemonic not in RETURNS for s in parts[-2:]):
         return []
     count = sum(map(len, parts))
     if count > (48 if outer else 32):

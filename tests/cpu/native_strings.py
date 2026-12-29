@@ -8,7 +8,7 @@ from native_graph import select_static
 
 
 def generate(header, image):
-    forms = ('f3aa', 'f348ab', 'f3a6', 'f348a7', 'f348a5')
+    forms = ('f3aa', 'f3ab', 'f348ab', 'f3a6', 'f348a7', 'f348a5')
     rows = [dict(pc=0x100000 + 8*j, hex='fc'+form+'0f0b', retired=1)
             for j, form in enumerate(forms)]
     blocks, spans, observed = inventory(rows, len(rows))

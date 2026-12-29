@@ -29,6 +29,8 @@ for n in range(8, 16):
     for suffix in ('', 'd', 'w', 'b'):
         REG[f'r{n}{suffix}'] = n
 COND = 'jo jno jb jae je jne jbe ja js jns jp jnp jl jge jle jg'.split()
+RETURNS = ('ret', 'repz ret')
+TRANSFERS = ('call', 'jmp', *RETURNS)
 
 
 class Unsupported(Exception):
@@ -52,7 +54,7 @@ def lower(i, operand=None):
     op = i.mnemonic
     args = i.operands
     require(i.addr_size == 8)
-    if any(i.prefix):
+    if any(i.prefix) and op not in RETURNS:
         # The padded 64-bit direct CALL still pushes the end of the whole
         # instruction. Do not accept ambiguous 66 E8 or an indirect form.
         require(op == 'call' and i.size == 8 and i.bytes[:4] == b'\x66\x66\x48\xe8'
@@ -103,8 +105,9 @@ def lower(i, operand=None):
         if op == 'call':
             push(literal(end))
         return out, [target] + ([end] if op != 'jmp' else []), COND.index(op) if op in COND else None
-    if op == 'ret':
-        require(not args and i.size == 1)
+    if op in RETURNS:
+        # F3 C3 is a near return hint. It consumes one stack word, never RCX.
+        require(not args and i.bytes in (b'\xc3', b'\xf3\xc3'))
         emit(f'uint64_t target; if (!m.read({pop_slot}, 8, target) || !target || target >= (1ULL << 47) || !m.memory.text(target)) return;')
         emit('m.r[4] += 8;')
         return out, [], None
@@ -180,7 +183,7 @@ def region(fetch, root, cap):
 
 def useful(code):
     # Profile mode targets linked loops or complete direct call edges.
-    has_ret = any(i.mnemonic == 'ret' for i, *_ in code.values())
+    has_ret = any(i.mnemonic in RETURNS for i, *_ in code.values())
     for pc, (i, _, edges, _) in code.items():
         if i.mnemonic == 'call' and has_ret and all(e in code for e in edges):
             return True
@@ -227,7 +230,7 @@ def render(regions):
             yield '    if (!m.ready()) return;'
             for line in body:
                 yield '    ' + line
-            if i.mnemonic == 'ret':
+            if i.mnemonic in RETURNS:
                 yield '    m.retire(target);'
                 for target in sorted(continuations):
                     yield f'    if (m.pc == {literal(target)}) {{ ++m.returns; {go(target)} }}'

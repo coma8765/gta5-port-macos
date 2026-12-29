@@ -12,7 +12,7 @@ def forms():
     # Data and mask alias in both directions. Exercise unaligned accesses
     # with an extended index and a high register in ModRM.reg.
     for width in (0, 4):
-        for ctrl, load in ((0x71, 0x2c), (0x71, 0x8c), (0xf1, 0x8c)):
+        for ctrl, load in ((0x71, 0x2c), (0x71, 0x2d), (0x71, 0x8c), (0xf1, 0x8c)):
             for opcode in (load, load + 2):
                 yield f'c4e2{ctrl + width:02x}{opcode:02x}0f'
                 yield f'c422{ctrl + width:02x}{opcode:02x}544701'

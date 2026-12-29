@@ -36,7 +36,7 @@ inline bool locked_xchg(uint64_t address, uint8_t* host, Word& value) {
     });
 }
 
-enum class Fetch { add, sub, bit_and, bit_or };
+enum class Fetch { add, sub, bit_and, bit_or, bit_xor };
 
 template<Fetch op, class Word>
 inline bool locked_fetch(uint64_t address, uint8_t* host, Word& value) {
@@ -45,6 +45,7 @@ inline bool locked_fetch(uint64_t address, uint8_t* host, Word& value) {
         if constexpr (op == Fetch::sub) return __atomic_fetch_sub(p, rhs, __ATOMIC_SEQ_CST);
         if constexpr (op == Fetch::bit_and) return __atomic_fetch_and(p, rhs, __ATOMIC_SEQ_CST);
         if constexpr (op == Fetch::bit_or) return __atomic_fetch_or(p, rhs, __ATOMIC_SEQ_CST);
+        if constexpr (op == Fetch::bit_xor) return __atomic_fetch_xor(p, rhs, __ATOMIC_SEQ_CST);
     });
 }
 
@@ -52,6 +53,14 @@ constexpr uint64_t mask(unsigned bits) { return UINT64_MAX >> (64 - bits); }
 constexpr uint64_t sext(uint64_t v, unsigned bits) {
     const auto sign = uint64_t{1} << (bits - 1);
     return ((v & mask(bits)) ^ sign) - sign;
+}
+
+inline uint64_t pext(uint64_t value, uint64_t select) {
+    uint64_t result = 0;
+    // Pack the selected bits in increasing order, skipping runs of zeros.
+    for (uint64_t bit = 1; select; select &= select - 1, bit <<= 1)
+        if (value & (select & -select)) result |= bit;
+    return result;
 }
 
 inline uint64_t logic(uint32_t& flags, uint64_t value, unsigned bits) {
