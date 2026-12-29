@@ -25,6 +25,10 @@ def check(build, fixture, folder):
         worker = Path(p.stdout.strip())
         assert worker.parent.parent == build / '.arm-static' and worker.name == 'ps5_live'
         assert report['cache_hit'] == (report['compile_ms'] == 0)
+        assert report['identity_ms'] >= 0 and report['verify_ms'] >= 0
+        if not report['cache_hit']:
+            assert report['image_units'] >= 2
+            assert 0 < max(report['owner_ms'], report['slowest_image_ms']) <= report['compile_ms']
         return worker, report['cache_hit']
 
     with ThreadPoolExecutor(max_workers=2) as pool:

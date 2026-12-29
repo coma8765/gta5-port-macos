@@ -296,13 +296,14 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
          stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
-         arm_runtime=False, image=None):
+         arm_runtime=False, image=None, units=None):
     if state_transfer and (offsets is None or regions):
         raise ValueError('state transfer requires graph offsets without regions')
     if data_offsets and offsets is None:
         raise ValueError('data offsets require graph offsets')
     if frame_offsets and offsets is None:
         raise ValueError('frame offsets require graph offsets')
+    linkage = "" if units else "static "
     # Keep the capability in the preamble, before variable-length warm data.
     if arm_runtime:
         if image is None:
@@ -341,14 +342,20 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     yield '// Generated private code. Do not commit.'
     if data_offsets:
         yield '#define PS5_ARM_DATA_OFFSETS 1'
+    if units:
+        units.stream = units.owner
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
     yield 'static constexpr Span spans[] = {'
     for j, (pc, data) in enumerate(spans):
         yield f'  {{{literal(pc)}, bytes_{j}}},'
     yield '};'
+    if units:
+        for pc in sorted(split_blocks):
+            yield f'PS5_ARM_BLOCK void r{pc}(Machine&);'
+        units.stream = units.shared
     for pc in blocks:
-        yield f'static PS5_ARM_BLOCK void b{pc}(Machine&);'
+        yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine&);'
 
     def go(target):
         if target in blocks:
@@ -387,25 +394,32 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
+        if units:
+            units.function()
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
-                                          arm_runtime=arm_runtime, ordinal=ordinal,
+                                          arm_runtime=arm_runtime, ordinal=ordinal, linkage=linkage,
                                           dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
                                           flag_flow=flag_flow, frame_offsets=frame_offsets,
                                           data_offsets=data_offsets, state_transfer=state_transfer)
+    if units:
+        units.stream = units.shared
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     if arm_runtime:
         pages = native_graph_emit.ordinary_pages(pages, graphs, blocks, offsets or {})
     yield '#if defined(PS5_ARM_FIXED_PAGES) || (defined(PS5_ARM_MEMORY_STATS) && !defined(PS5_ARM_NATIVE_REGISTRY))'
     yield '#define PS5_ARM_FIXED_READ_PLAN 1'
     addresses = ', '.join(map(literal, pages))
-    yield f'static constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
+    storage = 'inline' if units else 'static'
+    yield f'{storage} constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
     yield '#endif'
     # Compile bridges with the ordinary guard, precise refusal and charge.
     # Keep them out of every original table, shortcut and direct edge. Only
     # separately validated native owners may resolve a miss to a bridge.
     for pc, seq in chain(blocks.items(), bridges):
+        if units:
+            units.function()
         last = seq[-1][0]
         end = last.address + last.size
         split = pc in split_blocks
@@ -417,7 +431,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         # cannot rebind it. Guest memory operands remain free to alias.
         bank = '  [[maybe_unused]] auto* const regs = m.r;'
         if split:
-            yield f'static PS5_ARM_BLOCK void r{pc}(Machine&);'
+            yield f'{linkage}PS5_ARM_BLOCK void r{pc}(Machine&);'
             yield 'template<bool Resume>'
             yield f'static inline __attribute__((always_inline)) PS5_ARM_BLOCK void code{pc}(Machine& m) {{'
             yield bank
@@ -436,7 +450,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield '    }'
             yield '  }'
         else:
-            yield f'static PS5_ARM_BLOCK void {ordinary}(Machine& m) {{'
+            yield f'{linkage}PS5_ARM_BLOCK void {ordinary}(Machine& m) {{'
             yield bank
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
@@ -503,8 +517,10 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield '  }'
         yield '}'
         if split:
-            yield f'static PS5_ARM_BLOCK void {ordinary}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
-            yield f'static PS5_ARM_BLOCK void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
+            yield f'{linkage}PS5_ARM_BLOCK void {ordinary}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
+            yield f'{linkage}PS5_ARM_BLOCK void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
+    if units:
+        units.stream = units.owner
     yield 'static constexpr Entry entries[] = {'
     for pc, target in entrypoints.items():
         yield f'  {{{literal(pc)}, {target}}},'
@@ -524,7 +540,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '};'
 
 
-def main(*, seeds=(), providers=()):
+def main(*, seeds=(), providers=(), units=None):
     cli = argparse.ArgumentParser(description=__doc__)
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument('--profile', type=Path)
@@ -580,6 +596,8 @@ def main(*, seeds=(), providers=()):
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if units and not args.static:
+        cli.error('parallel emission requires --static')
     if args.static:
         if args.base is None or args.entry is None:
             cli.error('--static requires --base and --entry')
@@ -762,15 +780,17 @@ def main(*, seeds=(), providers=()):
               sum(len(blocks[pc]) for path in regions.values() for pc in path))
     os.umask(0o077)
     with args.output.open('x') as f:
+        if units:
+            units.start(f, len(blocks))
         for line in emit(blocks, spans, observed, regions, graphs, compiled_services=args.compiled_services,
                          dispatch_stats=args.dispatch_stats, stack=args.graph_stack_ranges,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
                          data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
-                         bridges=bridges, arm_runtime=args.arm_runtime,
+                         bridges=bridges, arm_runtime=args.arm_runtime, units=units,
                          image=(text.base, text.data) if text else None):
-            print(line, file=f)
+            print(line, file=units.stream if units else f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
     if args.graph_prefix_study is not None:

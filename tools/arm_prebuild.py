@@ -1,6 +1,7 @@
 """Prepare a signed worker using the existing Release build and owner ABI."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import hashlib
@@ -97,6 +98,33 @@ def read_seeds(path):
                        sources=Counter(source for _, source in seeds))
 
 
+class ImageUnits:
+    """Route complete graph and block definitions to private C++ units."""
+
+    def __init__(self, files):
+        self.files = files
+
+    def start(self, owner, blocks):
+        self.owner = owner
+        stage = Path(owner.name).parent
+        self.shared = self.stream = self.files.enter_context((stage / 'shared.hpp').open('x'))
+        self.parts = []
+        # Bound simultaneous Clang memory and avoid launching idle compilers
+        # for small fixtures. Keep graph wrappers together with their graph.
+        count = min(8, max(2, (blocks + 9999) // 10000))
+        for index in range(count):
+            part = self.files.enter_context((stage / f'image{index}.hpp').open('x'))
+            print('#define PS5_ARM_IMAGE_UNIT 1', file=part)
+            self.parts.append(part)
+        for out in [owner, *self.parts]:
+            print('#include "shared.hpp"', file=out)
+        self.next = 0
+
+    def function(self):
+        self.stream = self.parts[self.next]
+        self.next = (self.next + 1) % len(self.parts)
+
+
 def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds):
     from functools import partial
     import arm_tables
@@ -113,7 +141,10 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds):
                      (line.split() for line in callbacks.read_text().splitlines())}
             readonly = tuple(arm_tables.ranges(tables.read_bytes()))
             providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
-            arm_native.main(seeds=seeds, providers=providers)
+            with contextlib.ExitStack() as files:
+                units = ImageUnits(files)
+                arm_native.main(seeds=seeds, providers=providers, units=units)
+                return [header, *(Path(out.name) for out in units.parts)]
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
     finally:
@@ -141,21 +172,29 @@ def elapsed(start):
 
 def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
     compile_args, link, macro = args
-    header, obj, worker = stage / 'program.hpp', stage / 'owner.o', stage / 'ps5_live'
+    header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
-    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
-             stage / 'callbacks', stage / 'tables', seeds=seeds)
+    headers = generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
+                       stage / 'callbacks', stage / 'tables', seeds=seeds)
     result['emit_ms'] = elapsed(start)
     start = time.monotonic_ns()
-    compile_args = compile_args.copy()
-    compile_args[compile_args.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{header}"'
-    compile_args[compile_args.index('-o') + 1] = str(obj)
-    run(compile_args, build, 'static_compile_failed')
+    def compile_unit(path):
+        command = compile_args.copy()
+        command[command.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{path}"'
+        command[command.index('-o') + 1] = str(path.with_suffix('.o'))
+        begin = time.monotonic_ns()
+        run(command, build, 'static_compile_failed')
+        return elapsed(begin)
+
+    with ThreadPoolExecutor(max_workers=min(len(headers), os.cpu_count() or 1)) as pool:
+        owner, *images = pool.map(compile_unit, headers)
+    result.update(owner_ms=owner, image_units=len(images), slowest_image_ms=max(images))
     result['compile_ms'] = elapsed(start)
     start = time.monotonic_ns()
     link = link.copy()
     link[link.index('-o') + 1] = str(worker)
-    link.insert(link.index('-o'), str(obj))
+    index = link.index('-o')
+    link[index:index] = [str(path.with_suffix('.o')) for path in headers]
     run(link, build, 'static_link_failed')
     result['link_ms'] = elapsed(start)
     start = time.monotonic_ns()
@@ -183,13 +222,17 @@ def prepare(build, source, result):
         base, entry = map(int, coords.split())
         seeds, result['metadata'] = read_seeds(metadata)
         result['extract_ms'] = elapsed(start)
+        start = time.monotonic_ns()
         identity = fingerprint(build, args)
         inputs = [identity, base, entry, digest(rx), digest(callbacks), digest(tables), digest(metadata)]
         key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+        result['identity_ms'] = elapsed(start)
         slot = directory / key
         with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            start = time.monotonic_ns()
             result['cache_hit'] = valid(slot, key)
+            result['verify_ms'] = elapsed(start)
             if not result['cache_hit']:
                 worker = compile_worker(build, args, rx, base, entry, stage, result, seeds=seeds)
                 if fingerprint(build, recipe(build)) != identity:

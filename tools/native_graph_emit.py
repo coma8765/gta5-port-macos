@@ -53,7 +53,7 @@ def ordinary_pages(pages, graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False):
+         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, linkage="static "):
     if data_offsets:
         if offsets is None:
             raise ValueError('data offsets require graph offsets')
@@ -64,7 +64,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
     for pc in roots:
-        yield f'static PS5_ARM_BLOCK void ordinary{pc}(Machine&);'
+        yield f'{linkage}PS5_ARM_BLOCK void ordinary{pc}(Machine&);'
 
     def ordinary(pc):
         target = 'ordinary' if pc in roots else 'b'
@@ -461,4 +461,4 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     # targets b<pc>. A checked caller must enter its exact ordinary block.
     for pc in roots:
         fallback = f'if (!m.owned) {{ {ordinary(pc)} }} ' if arm_runtime else ''
-        yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ {fallback}[[clang::musttail]] return {name}(m); }}'
+        yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine& m) {{ {fallback}[[clang::musttail]] return {name}(m); }}'
