@@ -1096,7 +1096,7 @@ if(PS5_FEXCORE)
                         "${PROJECT_SOURCE_DIR}/tests/cpu/${case}.py" "$<TARGET_FILE:${case}_test>")
                     set_tests_properties(cpu.${case} PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
                 endforeach()
-                foreach(case IN ITEMS cold_load_tail cold_stack cold_sub32 cold_compare cold_shift cold_imul cold_neg cold_insertps)
+                foreach(case IN ITEMS cold_load_tail cold_stack cold_sub32 cold_compare cold_shift cold_imul cold_neg cold_insertps cold_condition)
                     add_executable(${case}_test tests/cpu/${case}.cpp)
                     target_include_directories(${case}_test PRIVATE src)
                     target_link_libraries(${case}_test PRIVATE ps5_cpu)
@@ -1113,6 +1113,12 @@ if(PS5_FEXCORE)
                 add_test(NAME cpu.cold_insertps_oracle COMMAND fex_insert_test)
                 set_tests_properties(cpu.cold_shift_oracle cpu.cold_insertps_oracle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT
                     "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_PREFIX_POLLS=1;PS5_EXPERIMENT_ARM_COLD=1")
+                add_dependencies(cold_condition_test fex_cmov_test fex_setcc_test fex_cmovram_test)
+                foreach(case IN ITEMS cmov setcc cmovram)
+                    add_test(NAME cpu.cold_${case}_oracle COMMAND fex_${case}_test)
+                    set_tests_properties(cpu.cold_${case}_oracle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT
+                        "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_PREFIX_POLLS=1;PS5_EXPERIMENT_ARM_COLD=1")
+                endforeach()
                 add_test(NAME cpu.cold_first_touch COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/cpu/cold_guest.py" "$<TARGET_FILE:cold_guest_test>"
                     "$<TARGET_FILE:fex_frontend_chain_test>")
