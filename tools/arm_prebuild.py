@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -70,7 +69,8 @@ def fingerprint(build, recipe_args):
     compile_args, link, _ = recipe_args
     h = hashlib.sha256(json.dumps(recipe_args).encode())
     paths = [ROOT / 'experiments/cpu/entitlements.plist', build / 'ps5_live', build / 'ps5_native_text']
-    paths.extend(sorted((ROOT / 'tools').glob('*.py')))
+    for pattern in ('arm_*.py', 'native_*.py', 'graph_*.py', 'fex_regions_aot.py'):
+        paths.extend(sorted((ROOT / 'tools').glob(pattern)))
     paths.extend(sorted((ROOT / 'src/cpu').glob('*.hpp')))
     paths.append(ROOT / 'src/cpu/arm_native.cpp')
     for path in paths:
@@ -185,7 +185,11 @@ def main():
     mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument('--source', type=Path)
     mode.add_argument('--standby', action='store_true', help='preload once and await a picker request')
+    cli.add_argument('--launch', nargs=argparse.REMAINDER,
+                     help='exec the selected worker with these live arguments (default --auto)')
     opts = cli.parse_args()
+    if opts.standby and opts.launch is not None:
+        cli.error('--launch requires --source')
     os.umask(0o077)
     os.environ.pop('PS5_FEX_CHECKED_PLAN', None)
     os.environ.pop('PS5_EXPERIMENT_ARM_COLD', None)
@@ -211,11 +215,17 @@ def main():
             os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = selected
             opts.source = Path(source)
         source = opts.source.absolute()
-        worker = prepare(opts.build_dir.resolve(strict=True), source, result)
+        build = opts.build_dir.resolve(strict=True)
+        if opts.launch is not None and not os.getenv('PS5_SELECTED_EXECUTABLE_SHA256'):
+            inspected = run([build / 'ps5run', 'inspect', source, '--json'], build, 'static_inspect_failed')
+            os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = json.loads(inspected)['executable_sha256']
+        worker = prepare(build, source, result)
         result['total_ms'] = elapsed(start)
         print('ARM_PREBUILD', json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
         if opts.standby:
             os.execv(worker, [str(worker), '--window', str(source), '--auto'])
+        if opts.launch is not None:
+            os.execv(worker, [str(worker), str(source), *(opts.launch or ['--auto'])])
         print(worker)
         return 0
     except KeyboardInterrupt:

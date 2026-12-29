@@ -374,6 +374,14 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
              CONTENT "$<JOIN:${controls},:>:ps5_live")
     endif()
     ps5_sign_cpu(ps5_live)
+    if(PS5_ARM_STATIC_LAUNCH)
+        target_compile_definitions(ps5_live PRIVATE PS5_STATIC_FIXTURES="${CMAKE_BINARY_DIR}/fixtures")
+        add_dependencies(ps5_live ps5_native_text)
+        add_test(NAME runtime.static_worker COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/static_worker.py" "${CMAKE_BINARY_DIR}"
+            "$<TARGET_FILE:scoped_validation_fixture>")
+        set_tests_properties(runtime.static_worker PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
+    endif()
     add_test(NAME runtime.live_gate COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/live.py" "$<TARGET_FILE:ps5_live>")
     add_test(NAME integration.fex_window COMMAND "${Python3_EXECUTABLE}" -B

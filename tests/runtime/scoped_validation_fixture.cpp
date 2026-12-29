@@ -297,6 +297,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     }
     emit({0xbf, 1, 0, 0, 0}); // mov edi,1 (non-executable callback)
     call(mode == "invalid" ? on_exit : missing);
+    // Bound the potential return path before the next section of data.
+    if (mode == "static") emit({0xc3});
     return elf;
 }
 
@@ -312,7 +314,7 @@ int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "slices" && mode != "fallback") return 2;
+        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

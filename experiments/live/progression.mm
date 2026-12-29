@@ -897,7 +897,11 @@ std::string read_validation_profile(const char* filename) {
     char executable[PATH_MAX];
     uint32_t size = sizeof(executable);
     require(!_NSGetExecutablePath(executable, &size), "profile_executable_path_failed");
+#ifdef PS5_STATIC_FIXTURES
+    const auto path = std::filesystem::path(PS5_STATIC_FIXTURES) / filename;
+#else
     const auto path = std::filesystem::canonical(executable).parent_path() / "fixtures" / filename;
+#endif
     const auto bytes = read_file(path, ProfileReader::max_bytes);
     return {bytes.begin(), bytes.end()};
 }
