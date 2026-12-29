@@ -35,6 +35,15 @@ constexpr Form forms[]{
     {{0x4d,0x6b,0xc8,0xff},4,9,8,-1},
     {{0x48,0x6b,0xd0,0x7f},4,2,0,127},
     {{0x48,0x6b,0xc2,0},4,0,2,0},
+    {{0xf7,0xe8},2,0,0}, // EDX:EAX = EAX * EAX
+    {{0xf7,0xea},2,0,2},
+    {{0x41,0xf7,0xe9},3,0,9},
+    {{0x0f,0xaf,0xc2},3,0,2},
+    {{0x45,0x0f,0xaf,0xc8},4,9,8},
+    {{0x69,0xc2,0,0,0,0x80},6,0,2,INT32_MIN},
+    {{0x45,0x69,0xc8,0xff,0xff,0xff,0x7f},7,9,8,INT32_MAX},
+    {{0x6b,0xc2,0x80},3,0,2,-128},
+    {{0x45,0x6b,0xc8,0xff},4,9,8,-1},
 };
 
 void differential(Engine& cpu) {
@@ -51,20 +60,25 @@ void differential(Engine& cpu) {
     constexpr uint8_t refused[][8]{
         {0x48,0xf7,0xe2}, {0x48,0xf7,0xfa}, {0x48,0xf7,0x2f}, // MUL, IDIV, memory
         {0x48,0x0f,0xaf,7}, {0x48,0x69,7,1}, {0x48,0x6b,7,1},
-        {0xf0,0x48,0x0f,0xaf,0xc2}, {0x66,0x0f,0xaf,0xc2}, {0x0f,0xaf,0xc2}
+        {0xf0,0x48,0x0f,0xaf,0xc2}, {0x66,0x0f,0xaf,0xc2},
+        {0xf7,0xe2}, {0xf7,0xfa}, {0xf7,0x2f}, {0x0f,0xaf,7}, {0x69,7,1}, {0x6b,7,1},
+        {0xf0,0x0f,0xaf,0xc2}, {0x66,0x6b,0xc2,1}, {0x66,0xf7,0xea}
     };
     std::memcpy(text+1024,refused,sizeof(refused));
-    std::memcpy(text+page-6,forms[6].bytes,6); // Missing last immediate byte.
+    constexpr uint8_t truncated[]{0x48,0x69,0xc2,1,2,3}; // Missing final byte with or without REX.W.
+    std::memcpy(text+page-sizeof(truncated),truncated,sizeof(truncated));
     uint8_t cancel{};
-    for (unsigned i=0;i<=std::size(refused);++i) {
+    auto refuse=[&](uint64_t pc) {
         std::array<uint64_t,16> regs{};
         regs.fill(0x123456789abcdef0);
         const auto before=regs;
-        const auto pc=i==std::size(refused)?code+page-6:code+1024+8*i;
         arm_native::Bank bank{regs.data(),nullptr,nullptr,pc,1,0,0xad7,0,false};
         check(owner.run(memory,bank,0,0,cancel) && bank.pc==pc && bank.left==1 &&
               bank.flags==0xad7 && regs==before,"unsupported form mutated state");
-    }
+    };
+    for (unsigned i=0;i<std::size(refused);++i) refuse(code+1024+sizeof(refused[0])*i);
+    refuse(code+page-sizeof(truncated));
+    refuse(code+page-sizeof(truncated)+1);
 
     auto oracle=unicorn();
     for (auto* engine:{oracle.get(),&cpu}) {
@@ -73,40 +87,47 @@ void differential(Engine& cpu) {
         engine->write(code,{text,page});
         engine->create({});
     }
-    constexpr uint64_t sign=1ull<<63;
-    constexpr uint64_t values[]{0,1,2,3,sign-1,sign,sign+1,~0ull,0xcafe123456789abfull};
-    for (unsigned i=0;i<std::size(forms);++i) for (auto lhs:values) for (auto rhs:values) {
+    for (unsigned i=0;i<std::size(forms);++i) {
         const auto& f=forms[i];
-        const auto pc=code+32*i;
-        std::array<uint64_t,16> regs{lhs,0,rhs,0,stack,0,0,0,rhs,lhs};
-        auto expected=regs;
-        const bool imm=f.bytes[1]==0x69 || f.bytes[1]==0x6b;
-        const __int128 product=__int128(int64_t(regs[f.src]))*(imm?f.immediate:int64_t(regs[f.dst]));
-        const uint64_t low=uint64_t(product);
-        const bool overflow=product>INT64_MAX || product<INT64_MIN;
-        expected[f.dst]=low;
-        if (f.bytes[1]==0xf7) expected[2]=uint64_t(product>>64);
-        const unsigned flags=(overflow?0x801:0) | (low&sign?0x80:0) |
-            (!low?0x40:0) | (std::popcount(uint8_t(low))%2?0:4);
-        arm_native::Bank bank{regs.data(),nullptr,nullptr,pc+3,1,0,0xad7,0,false};
-        check(!owner.run(memory,bank,0,0,cancel) && bank.pc==pc+3+f.length && !bank.left &&
-              regs==expected && bank.flags==(0x202|flags),"direct product or flags");
+        const bool rex=(f.bytes[0]&0xf0)==0x40;
+        const auto op=f.bytes[rex];
+        const bool wide=rex && (f.bytes[0]&8);
+        const unsigned bits=wide?64:32;
+        const uint64_t sign=1ull<<(bits-1), mask=sign|(sign-1);
+        const uint64_t values[]{0,1,2,3,sign-1,sign,sign+1,~0ull,0xcafe123456789abfull};
+        for (auto lhs:values) for (auto rhs:values) {
+            const auto pc=code+32*i;
+            const auto r9=f.src==9?rhs:lhs;
+            std::array<uint64_t,16> regs{lhs,0,rhs,0,stack,0,0,0,rhs,r9};
+            auto expected=regs;
+            auto input=[&](unsigned r) { return wide?int64_t(regs[r]):int32_t(regs[r]); };
+            const __int128 product=__int128(input(f.src))*((op==0x69 || op==0x6b)?f.immediate:input(f.dst));
+            const uint64_t low=uint64_t(product)&mask;
+            const bool overflow=product>=sign || product<-__int128(sign);
+            expected[f.dst]=low;
+            if (op==0xf7) expected[2]=uint64_t(product>>bits)&mask;
+            const unsigned flags=(overflow?0x801:0) | (low&sign?0x80:0) |
+                (!low?0x40:0) | (std::popcount(uint8_t(low))%2?0:4);
+            arm_native::Bank bank{regs.data(),nullptr,nullptr,pc+3,1,0,0xad7,0,false};
+            check(!owner.run(memory,bank,0,0,cancel) && bank.pc==pc+3+f.length && !bank.left &&
+                  regs==expected && bank.flags==(0x202|flags),"direct product or flags");
 
-        auto run=[&](Engine& engine,bool split) {
-            engine.reset_thread(0,{.rip=pc,.rsp=stack,.rax=lhs,.rdx=rhs,.r8=rhs,.r9=lhs});
-            if (split) {
-                auto e=engine.run(0,2,forever);
-                check(e.reason==Reason::budget && e.state.rip==bank.pc,"IMUL budget");
-            }
-            const auto e=engine.run(0,16,forever);
-            const auto& r=e.state;
-            check(e.reason==Reason::service && e.trap_pc==bank.pc+sizeof(tail)-1 &&
-                  r.rax==expected[0] && r.rdx==expected[2] && r.r8==expected[8] && r.r9==expected[9] &&
-                  (r.rcx&0x8d5)==flags && r.rsi==overflow,"observed product, branch or flags");
-            return std::bit_cast<std::array<uint64_t,12>>(r);
-        };
-        const auto ref=run(*oracle,false);
-        check(ref==run(cpu,false) && ref==run(cpu,true),"IMUL differential");
+            auto run=[&](Engine& engine,bool split) {
+                engine.reset_thread(0,{.rip=pc,.rsp=stack,.rax=lhs,.rdx=rhs,.r8=rhs,.r9=r9});
+                if (split) {
+                    auto e=engine.run(0,2,forever);
+                    check(e.reason==Reason::budget && e.state.rip==bank.pc,"IMUL budget");
+                }
+                const auto e=engine.run(0,16,forever);
+                const auto& r=e.state;
+                check(e.reason==Reason::service && e.trap_pc==bank.pc+sizeof(tail)-1 &&
+                      r.rax==expected[0] && r.rdx==expected[2] && r.r8==expected[8] && r.r9==expected[9] &&
+                      (r.rcx&0x8d5)==flags && r.rsi==overflow,"observed product, branch or flags");
+                return std::bit_cast<std::array<uint64_t,12>>(r);
+            };
+            const auto ref=run(*oracle,false);
+            check(ref==run(cpu,false) && ref==run(cpu,true),"IMUL differential");
+        }
     }
 }
 
