@@ -316,6 +316,36 @@ void check_resources() {
         table.pop_back();
         reject("missing_indexed_extended_table",run);
     }
+    {
+        Fixture pair;
+        auto inputs=indexed_binding_inputs(pair,pair.draw);
+        auto& vs=pair.draw.vertex;
+        auto& users=inputs.vertex.users;
+        inputs.vertex.layout.direct_buffers.set(4);
+        users.insert(users.end(),{0xa000,8<<16,4,0x4022c});
+        vs.shader_data_user_words={4,5,6,7};
+        vs.memory_offset_dword=4;
+        vs.shader_data_dwords=5;
+        vs.push_constants.resize(20);
+        vs.bindings={{0,0,CompiledBindingKind::storage_buffer,CompiledBindingRole::guest_buffers,
+                      1,false,{0xa000,8<<16,4,0x4022c},{8},{0},{false},{false}}};
+        auto run=[&] {
+            std::memcpy(vs.push_constants.data(),users.data()+4,16);
+            return indexed_resources::Resolver(inputs).resolve();
+        };
+        auto data=run();
+        if (data.vertex.size()!=1 || data.vertex[0].size()!=32 || data.vertex[0][30]!=0x80)
+            throw std::runtime_error("incomplete dynamic vertex buffer");
+        auto& b=vs.bindings.front();
+        b.buffer_atomic[0]=true;
+        reject("indexed_storage_write",run);
+        b.buffer_atomic[0]=false;
+        b.buffer_extent[0]=36;
+        reject("invalid_indexed_storage_extent",run);
+        b.buffer_extent[0]=8;
+        users[5]=b.guest_descriptor[1]=4<<16;
+        reject("invalid_indexed_storage_extent",run);
+    }
     Fixture f;
     f.bgra();
     auto resolve = [&] {

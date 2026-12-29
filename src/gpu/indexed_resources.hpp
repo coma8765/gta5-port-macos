@@ -269,8 +269,8 @@ class Resolver {
             const Address bytes = Address(stride)*v[2];
             const auto extent = b.buffer_extent[i], bound = b.buffer_read_bound[i];
             require(!b.buffer_written[i] && !b.buffer_atomic[i],"indexed_storage_write");
-            const bool supported = (stride == 16 && (v[3] == 0x4dfac || v[3] == 0x5204)) ||
-                                   (stride == 4 && (v[3] == 0x1d22c || v[3] == 0x39fac));
+            const bool supported = (stride == 16 && v[3] == 0x4dfac) ||
+                                   indexed_typed_storage(vertex,stride,v[3]);
             require(!(base%4) && supported && extent && !(extent%4) && extent <= bytes &&
                     (!bound || bound == extent),"invalid_indexed_storage_extent");
             // A reflected minimum does not bound dynamic loads. Supply
