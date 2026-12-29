@@ -1,6 +1,6 @@
 // Use the real FexEngine on generated code with and without profile gaps.
 #include "cpu/native_session.hpp"
-#include "cpu/arm_transitions.hpp"
+#include "cpu/arm_native.hpp"
 
 #include <algorithm>
 #include <array>
@@ -57,6 +57,42 @@ auto banks(Engine& cpu) {
     cpu.read(output,out);
     return std::tuple{j.rbx,j.r12,j.r13,j.r14,j.r15,j.fpcw,j.mxcsr,
                       std::bit_cast<uint64_t>(cpu.double_arg(0)),out};
+}
+
+void budget_cuts(Engine& cpu) {
+    // Both fixtures start with ADD, XOR, SUB, JNZ, INT3. The trained
+    // profile publishes only ADD. Never index a mid-byte PC or the trap.
+    constexpr unsigned offsets[]{0,2,5,8};
+    arm_native::Dispatcher table;
+    for (unsigned i=0; i<=10; ++i) {
+        const bool entry = !i || (loop_only && std::ranges::any_of(offsets, [i](auto pc) { return i == pc; }));
+        check(bool(table.lookup(code+i)) == entry, "wrong public loop entry");
+    }
+    auto ref = unicorn();
+    setup(*ref);
+    unsigned frame{};
+    auto compare = [&](uint64_t budget) {
+        const auto a = ref->run(0,budget,unlimited);
+        const auto b = cpu.run(0,budget,unlimited);
+        cpu.profile_frame(++frame);
+        check(observe(a) == observe(b), "budget cut state mismatch");
+        return b;
+    };
+    // Resume the same thread without reseeding. The final cut takes the
+    // graph backedge repeatedly and leaves ZF set for the untaken JNZ.
+    for (auto cut : std::array<uint64_t,4>{1,2,3,4*rounds-1}) {
+        for (auto* engine : {ref.get(), &cpu}) engine->reset_thread(0,seed(code,rounds));
+        const auto paused = compare(cut);
+        check(paused.reason == Reason::budget && paused.state.rip == code+offsets[cut%4], "wrong cut PC");
+        if (cut == 1) {
+            // A resumed suffix can itself exhaust another short budget.
+            const auto again = compare(1);
+            check(again.reason == Reason::budget && again.state.rip == code+offsets[2], "wrong second cut");
+            ++cut;
+        }
+        check_loop(compare(4*rounds+1-cut),code);
+        check(banks(*ref) == banks(cpu), "budget resume bank mismatch");
+    }
 }
 
 void verify(Engine& cpu) {
@@ -165,7 +201,8 @@ int main(int argc, char** argv) try {
     const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
     const bool wrong = argc == 2 && std::string_view(argv[1]) == "--wrong-image";
     const bool timed = argc == 2 && std::string_view(argv[1]) == "--benchmark";
-    if (loop_only && argc != 1 && !wrong && !timed) return 2;
+    const bool cuts = argc == 2 && std::string_view(argv[1]) == "--cuts";
+    if (loop_only && argc != 1 && !wrong && !timed && !cuts) return 2;
     setup(*cpu,split);
     if (wrong) cpu->write(code,std::array<uint8_t,1>{0x29}); // SUB replaces ADD before admission.
     check(arm_native_active(*cpu), "missing generated dispatcher");
@@ -182,6 +219,7 @@ int main(int argc, char** argv) try {
     check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
           arm_session_active(*cpu), "admission");
     if (timed) benchmark(*cpu);
+    else if (cuts) budget_cuts(*cpu);
     else verify(*cpu);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_owner %s\n",e.what());

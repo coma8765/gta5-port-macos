@@ -296,7 +296,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
          stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
-         arm_runtime=False, image=None, units=None):
+         arm_runtime=False, image=None, units=None, resume_all=False):
     if state_transfer and (offsets is None or regions):
         raise ValueError('state transfer requires graph offsets without regions')
     if data_offsets and offsets is None:
@@ -320,12 +320,13 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield f'#define PS5_ARM_IMAGE_SHA256 {{{digest}}}'
     if dispatch_stats:
         yield '#define PS5_ARM_DISPATCH_PLAN 1'
-    # Plan the exact public entries once. A single observed interior PC
-    # enables every interior boundary for cold resumes after budget cuts.
+    # A short quantum can stop at any lowered instruction. Static discovery
+    # has no observed interior PCs, so use the same resume body as a trained
+    # block with an observed cut. Never publish intervening bytes or gaps.
     entrypoints, split_blocks = {}, set()
     for pc, seq in blocks.items():
         entrypoints[pc] = f'b{pc}'
-        if any(i.address in observed for i, *_ in seq[1:]):
+        if len(seq) > 1 and (resume_all or any(i.address in observed for i, *_ in seq[1:])):
             split_blocks.add(pc)
             for i, *_ in seq[1:]:
                 entrypoints[i.address] = f'r{pc}'
@@ -789,9 +790,10 @@ def main(*, seeds=(), providers=(), units=None):
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
                          data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
                          bridges=bridges, arm_runtime=args.arm_runtime, units=units,
+                         resume_all=bool(args.static),
                          image=(text.base, text.data) if text else None):
             print(line, file=units.stream if units else f)
-    print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
+    print('native blocks', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
     if args.graph_prefix_study is not None:
         print('ARM_GRAPH_PREFIX', json.dumps(study, sort_keys=True))
