@@ -1,14 +1,30 @@
 // Included in unicorn.cpp after CheckedEngine. Never persist a uc_context:
 // it contains private translator state and references to host resources.
 void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
-    if (retire || gpu_failure || ticket || prior_ticket || worker || blocks)
+    if (executing || retirement_depth || retire || gpu_failure || ticket || prior_ticket || retained)
         throw std::runtime_error("unsupported_checkpoint_engine_state");
-#ifdef PS5_FEXCORE
-    if (shared_memory) throw std::runtime_error("unsupported_checkpoint_backend");
-#endif
     const bool load = ar.loading();
     if (load && began_execution()) throw std::runtime_error("checkpoint_requires_fresh_engine");
-    const auto version = uc_version(nullptr, nullptr);
+    auto version = uc_version(nullptr, nullptr);
+#ifdef PS5_FEXCORE
+    if (shared_memory) {
+        if (shared_memory->has_gpu_fences() || uma_reads || !fenced.empty())
+            throw std::runtime_error("unsupported_checkpoint_engine_state");
+#ifdef PS5_ARM_OWNER
+        if (use_hosts || admitted || preparation_started || fence_host)
+            throw std::runtime_error("unsupported_checkpoint_backend");
+#endif
+        // The built-in ARM64 instruction helpers and block cache only
+        // accelerate the checked reference path. Never persist host state.
+        if (!worker || !worker->native() || !blocks || !executor || !executor->primary_execution())
+            throw std::runtime_error("unsupported_checkpoint_backend");
+        spill_resident();
+        if (!executor->checkpoint_ready()) throw std::runtime_error("unsupported_checkpoint_backend");
+        // Keep the original Unicorn wire image and reject cross-backend loads.
+        version ^= 0x80000000u;
+    } else
+#endif
+    if (worker || blocks) throw std::runtime_error("unsupported_checkpoint_engine_state");
     auto backend = version;
     auto tail = tail_end;
     auto executed = began_execution();
@@ -52,7 +68,9 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             const auto size = std::min<uint64_t>(block.size(), end - pos);
             bool present{};
             if (!load) {
-                check(uc_mem_read(engine.get(), pos, block.data(), size));
+                // Some GPU-only allocations have no Unicorn mapping. The
+                // privileged transfer reads the exact backing after quiescence.
+                checked.transfer<false>(engine.get(), pos, block.data(), size);
                 present = std::memcmp(block.data(), zeros.data(), size) != 0;
             }
             ar(present);
@@ -74,6 +92,15 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             }
             if (m.flags != 0 && m.flags != 4 && m.flags != 6)
                 throw std::runtime_error("checkpoint_unexpected_mapping");
+#ifdef PS5_FEXCORE
+            if (shared_memory && m.gpu == CheckedMemory::gpu_only) {
+                // Keep fresh device ranges off the CPU map. Reconstruct the
+                // individual surviving fragments, never their original hole.
+                map_gpu_only(m.start, end - m.start);
+                ++i;
+                continue;
+            }
+#endif
             size_t j = i + 1;
             while (j < ranges.size() && ranges[j].mapping.start == ranges[j - 1].end &&
                    ranges[j].mapping.flags == m.flags &&
@@ -93,7 +120,8 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             i = j;
         }
         for (const auto& [m, end] : ranges)
-            if (m.gpu) protect_pages(m.start, end - m.start, m.flags, m.gpu);
+            if (m.gpu && !(m.gpu == CheckedMemory::gpu_only && checked.device_page(m.start)))
+                protect_pages(m.start, end - m.start, m.flags, m.gpu);
         if (layout.size() != count) throw std::runtime_error("checkpoint_layout_mismatch");
         for (const auto& [m, end] : ranges) {
             auto found = layout.find(end);
@@ -107,7 +135,7 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
                 check(uc_mem_read(engine.get(), pos, block.data(), size));
                 if (std::memcmp(data, block.data(), size))
                     throw std::runtime_error("checkpoint_code_mismatch");
-            } else check(uc_mem_write(engine.get(), pos, data, size));
+            } else checked.transfer<true>(engine.get(), pos, data, size);
         }
         checked.invalidate_text();
         check(uc_ctl_flush_tb(engine.get()));

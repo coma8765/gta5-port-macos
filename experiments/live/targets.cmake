@@ -142,9 +142,13 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         if(PS5_ARM_NATIVE_HEADER AND "#define FEXCORE_CHECKED_VEX_V1 1" IN_LIST fex_vex)
             set(scoped_arm ON)
         endif()
+        set(scoped_fex_archive OFF)
+        if(TEST cpu.checkpoint_fex)
+            set(scoped_fex_archive ON)
+        endif()
         add_test(NAME runtime.scoped_fex COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_fex.py"
-            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}")
+            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}" "${scoped_fex_archive}")
         set_tests_properties(runtime.scoped_fex PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420)
     endif()
 

@@ -3564,6 +3564,7 @@ std::unique_ptr<Engine> fexcore(bool aot) { return std::make_unique<FexEngine>(a
 #else
 bool fexcore_available() { return false; }
 bool fexcore_primary_available() { return false; }
+bool fexcore_checkpoint_available() { return false; }
 bool generated_arm_available(bool) { return false; }
 std::unique_ptr<Engine> fexcore(bool) { throw std::runtime_error("fexcore_unavailable"); }
 #endif

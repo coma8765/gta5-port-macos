@@ -79,6 +79,7 @@ public:
     void invalidate(uint64_t address, uint64_t size);
     void frame(uint64_t);
     bool primary_execution() const;
+    bool checkpoint_ready() const;
     bool cold_active() const;
     bool detailed_timing() const;
     bool enable_coverage(uint64_t sequence);
