@@ -37,7 +37,8 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
 inline void extend_scoped_dependencies(loader::LinkOptions& options) {
     using loader::NativeStartup;
     for (auto& dep : options.native_dependencies) {
-        if (dep.dependency == "libSceMouse.prx") dep.allow_unused = true;
+        if (dep.dependency == "libSceMouse.prx" || dep.dependency == "libSceRtc.prx")
+            dep.allow_unused = true;
         if (dep.startup == NativeStartup::offline_unused &&
             (dep.module == "libSceIme" || dep.module == "libSceRandom" || dep.module == "libSceContentExport")) {
             dep.startup = NativeStartup::offline_lazy;
@@ -53,9 +54,9 @@ inline void extend_scoped_dependencies(loader::LinkOptions& options) {
     add("libSceFont-module", "libSceFont", "libSceFont");
     add("libSceContentSearch", "libSceContentSearch", "libSceContentSearch", 0x100);
     for (auto name : {"libSceVoice", "libSceContentDelete", "libSceSigninDialog", "libSceSharePlay",
-                      "libSceNpEntitlementAccess", "libSceTextToSpeech2"})
+                      "libSceNpEntitlementAccess", "libSceTextToSpeech2", "libSceRemoteplay"})
         add(name, name, name);
-    for (auto name : {"libSceRazorCpu", "libSceNpUtility"})
+    for (auto name : {"libSceRazorCpu", "libSceNpUtility", "libSceAudio3d"})
         add(name, name, name, 0x101, NativeStartup::offline_unused);
 }
 }
