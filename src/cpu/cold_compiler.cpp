@@ -348,6 +348,41 @@ struct Builder {
         return i;
     }
 
+    unsigned immediate_store(Block& b, std::span<const uint8_t> s) {
+        if (b.count || resident) return 0;
+        const bool half=s[0]==0x66;
+        unsigned i=half;
+        if (i==s.size()) return 0;
+        const unsigned rex=(s[i]&0xf0)==0x40 ? s[i++] : 0;
+        if (i==s.size() || (half && (rex&8))) return 0;
+        const auto op=s[i++];
+        if (op!=0xc7 && (op!=0xc6 || half)) return 0;
+        // Decode only the address inputs. ModRM.reg is the /0 extension,
+        // never a source register, even when the base aliases RAX.
+        auto m=decode_address(s,i,rex,{});
+        if (!m.length || (m.reg&7)) return 0;
+        const unsigned size=op==0xc6?0:half?1:rex&8?3:2;
+        const unsigned n=size==3?4:1u<<size;
+        if (s.size()-m.length<n) return 0;
+        uint32_t value{};
+        std::memcpy(&value,s.data()+m.length,n);
+        m.length+=n; // The RIP base follows the immediate.
+        m.width=1u<<size;
+        m.opcode=op;
+        m.store=true;
+        m.unaligned=true;
+        b.operand=m;
+        if (value) {
+            literal(8,value);
+            if (size==3 && (value>>31)) word(0x93407d08); // SXTW X8,W8
+        }
+        // X1 is a complete writable RAM grant. As for vector stores,
+        // use an ordered plain store so misalignment cannot trap STLR.
+        word(0xd5033bbf); // DMB ISH
+        word(0x39000020 | (size<<30) | (value?8:31)); // STRB/H/W/X to [X1]
+        return m.length;
+    }
+
     unsigned compare_memory(Block& b, std::span<const uint8_t> s) {
         if (b.count || resident) return 0;
         const bool half=s[0]==0x66;
@@ -504,6 +539,8 @@ struct Builder {
         unsigned i = !!rex;
         if (i==s.size()) { why="truncated"; return 0; }
         const auto op = s[i++];
+        if (op==0xc6 || op==0xc7 || s[0]==0x66)
+            if (auto length=immediate_store(b,s)) return length;
         const bool compare=op==0x81 || op==0x83 || op==0x39 || op==0x3b;
         if (s[0]==0x66 || (compare && i<s.size() && s[i]<0xc0)) {
             if (auto length=compare_memory(b,s)) return length;
@@ -1206,7 +1243,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     aligned_input=0;
                     access.unaligned(p,aligned_input,m.width,false);
                     p=reinterpret_cast<uint8_t*>(&aligned_input);
-                } else if (!b->vector && (addr & (m.width-1))) {
+                } else if (!b->vector && !m.unaligned && (addr & (m.width-1))) {
                     first_guest();
                     auto& dst=bank.gpr[m.reg];
                     if (m.opcode==0x2b) {
