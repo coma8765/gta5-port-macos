@@ -489,6 +489,30 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     for (size_t i=0;i<result.size();i+=4)
         if (result[i] || result[i+1] || (result[i+2]!=127 && result[i+2]!=128) || result[i+3]!=255)
             throw std::runtime_error("wrong sampled color or constant");
+    {
+        // A lone Standard256 BGRA view must take the same sRGB path as
+        // the second texture of a multi-image binding.
+        Fixture single;
+        auto& fragment=single.draw.fragment;
+        const Words users{0x100,130<<20,0,0x90100f2e,0,0x700000,0,0,
+                          0x92,0xfff000,0x05000000,0};
+        for (Word i=0;i<users.size();++i) single.bindings.sh[16+i]=users[i];
+        std::memcpy(fragment.push_constants.data()+16,users.data(),48);
+        fragment.bindings[1].guest_descriptor.assign(users.begin(),users.begin()+8);
+        fragment.bindings[2].guest_descriptor.assign(users.begin()+8,users.end());
+        single.add(0x10000,Words(64,0xff8000ff));
+        auto sample=[&] {
+            return replay_bound_indexed_batch(queue,target,initial,item,vs,
+                indexed_binding_inputs(single,single.draw,IndexedBindingScope::independent));
+        };
+        const auto pixels=sample();
+        if (pixels.size()!=initial.size()) throw std::runtime_error("short sRGB output");
+        for (size_t i=0;i<pixels.size();i+=4)
+            if (pixels[i] || pixels[i+1] || std::abs(int(pixels[i+2])-55)>1 || pixels[i+3]!=255)
+                throw std::runtime_error("wrong single sRGB sample");
+        single.memory.stale_padding=0x10000;
+        reject("changed_indexed_binding",sample);
+    }
     // Each draw owns a different reflected shader and sampled view. Keep
     // the fixtures alive, but drain the temporary function/ABI pool before
     // encoding. The retained batch must hold the Objective-C objects.
@@ -616,12 +640,12 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     {
         Fixture multiple;
         multiple.nearest_three();
-        auto abi = [ps mutableCopy];
+        NSMutableDictionary* abi = [ps mutableCopy];
         abi[@"entry_point"]=@"nearest3";
         abi[@"buffer_size_table_index"]=@25;
-        auto rows=[resources(@1,@3,@2) mutableCopy];
+        NSMutableArray* rows=[resources(@1,@3,@2) mutableCopy];
         for (int i : {1,2}) {
-            auto row=[rows[i] mutableCopy];
+            NSMutableDictionary* row=[rows[i] mutableCopy];
             row[@"count"]=@3;
             rows[i]=row;
         }
@@ -650,16 +674,17 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     {
         Fixture f;
         f.layered_lookup();
-        auto abi=[ps mutableCopy];
+        NSMutableDictionary* abi=[ps mutableCopy];
         abi[@"entry_point"]=@"lookup";
         abi[@"buffer_size_table_index"]=@25;
-        auto rows=[resources(@1,@3,@2) mutableCopy];
-        auto textures=[rows[1] mutableCopy], samplers=[rows[2] mutableCopy];
+        NSMutableArray* rows=[resources(@1,@3,@2) mutableCopy];
+        NSMutableDictionary* textures=[rows[1] mutableCopy];
+        NSMutableDictionary* samplers=[rows[2] mutableCopy];
         textures[@"count"]=@2;
         samplers[@"count"]=@3;
         rows[1]=textures;
         rows[2]=samplers;
-        auto array=[textures mutableCopy];
+        NSMutableDictionary* array=[textures mutableCopy];
         array[@"binding"]=@69;
         array[@"metal_index"]=@7;
         array[@"shape"]=@"2d_array";

@@ -215,7 +215,16 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
             clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan,borrowed);
     };
-    if (chain && !selection.handle) {
+    // Retain one immutable inventory through commit for every command-only
+    // independent draw/dispatch. The PS5S projection budget must not decide
+    // which input owners, descriptor or exact compute operands are checked.
+    const bool independent_inputs = !selection.handle && !selection.draws.empty();
+    const auto draw_offset = selection.offscreen_draw;
+    const auto copy_offset = selection.offscreen_dispatch;
+    const bool independent_work = independent_inputs && !draw_offset && !copy_offset &&
+        !selection.dispatches.empty() && capture.resources.empty() &&
+        capture.vertex.words.empty() && capture.fragment.words.empty();
+    if ((chain && !selection.handle) || independent_work) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
                                                              true,0,0,std::ref(owned),std::move(chain));
         const auto& graphics=inventory.independent_graphics();
@@ -233,30 +242,12 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         }
         return execute(inventory.diagnostic(),&inventory,selection);
     }
-    const bool independent_inputs = !selection.handle && !selection.draws.empty();
-    const auto draw_offset = selection.offscreen_draw;
-    const auto copy_offset = selection.offscreen_dispatch;
-    const bool can_project = independent_inputs && !draw_offset && !copy_offset &&
-        !selection.dispatches.empty() && capture.resources.empty() &&
-        capture.vertex.words.empty() && capture.fragment.words.empty();
     ScopedResourceState fresh;
     resource_detail::Snapshotter inputs_snapshot(engine,mappings,capture,shaders,fresh,nullptr,nullptr,std::ref(owned));
     auto extra = independent_inputs && !draw_offset && !copy_offset ? inputs_snapshot.independent_dependencies(vm)
                : independent_inputs ? inputs_snapshot.indexed_dependencies(draw_offset,copy_offset,&vm)
                                     : inputs_snapshot.display_dependencies(vm,draw_offset,copy_offset);
     extra.require_complete();
-    if (!extra.overflow.empty() && can_project) {
-        // Preserve the existing self-contained path whenever it fits.
-        // Discard the partial projection before collecting full ownership
-        // evidence from the original command-only root, still paused.
-        // A missing operand above must never trigger a second observation.
-        capture.resources.clear();
-        extra = {};
-        const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
-                                                             true,0,0,std::ref(owned));
-        const auto& graphics = inventory.independent_graphics();
-        return execute(inventory.diagnostic(),&inventory,plan_scoped_indexed(inventory),&graphics);
-    }
     if (!extra.overflow.empty()) {
         const auto& resource = extra.overflow.front();
         throw gpu::Error{"indexed_dependency_overflow", draw_offset, resource.address,

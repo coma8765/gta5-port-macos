@@ -1016,14 +1016,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         complete_offscreen([&] { result=job.execute(engine,mappings,shaders,owned,clock_ticks); });
                         progress.submission="compute";
                     } else {
-                        if (pending_compute)
-                            throw std::runtime_error("unsupported_deferred_compute_queue");
-                        complete_offscreen([&] {
-                            result.releases=job.defer(engine,mappings);
-                        });
-                        pending_compute.emplace(std::move(job));
+                        result.releases=defer_scoped_compute(std::move(job),engine,mappings,
+                                                            pending_compute,progress.stream,complete_offscreen);
                         deferred_compute=true;
-                        if (progress.stream) progress.stream->deferred_compute();
                     }
                     break;
                 }

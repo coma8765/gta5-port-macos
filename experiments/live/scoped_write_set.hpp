@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_sync_decode.hpp"
 #include "gpu/tiled.hpp"
 #include "scoped_resources.hpp"
 #include "runtime/agc_submit.hpp"
@@ -49,6 +50,7 @@ class ScopedWriteSet {
     gpu::WordBuffer commands;
     std::vector<gpu::WordBuffer> parents;
     std::vector<gpu::BufferRange> immutable;
+    std::span<const SyncStep> dispatch_effects;
     // The inventory owns the bytes. Sort only views, since PS5S can skip
     // a large range and still include a later, smaller one.
     struct IndexedInputs {
@@ -170,7 +172,14 @@ class ScopedWriteSet {
         return chain ? chain->overlaps(address,bytes) : overlaps(address,bytes,commands.address,command_bytes());
     }
 
+    void check_dispatch_labels(uint64_t address, size_t n) const {
+        for (const auto& step : dispatch_effects)
+            if (step.kind == SyncStep::release && overlaps(address,n,step.address,8))
+                throw std::runtime_error("scoped_write_input_alias");
+    }
+
     void check_input_alias(uint64_t address, size_t n) const {
+        check_dispatch_labels(address,n);
         for (const auto& [base,image] : rg16_samples)
             if (!image.output && overlaps(address,n,base,image.surface.size))
                 throw std::runtime_error("scoped_write_input_alias");
@@ -491,6 +500,7 @@ public:
     // A draw may discover inputs after earlier release labels were staged.
     // Reject dependencies on those writes rather than sampling stale bytes.
     void protect_draw_input(uint64_t address, size_t bytes) {
+        check_dispatch_labels(address,bytes);
         if (closed || !bytes || address > UINT64_MAX - bytes ||
             !mappings.gpu_readable(engine, address, bytes) ||
             command_alias(address,bytes))
@@ -848,6 +858,19 @@ public:
         split_reservations.push_back({address,n});
         immutable.push_back({address,n});
     } catch (...) { discard(); throw; }
+
+    // Labels may be overwritten by other releases in issue order. Keep the
+    // dispatch itself disjoint, even when an earlier release already retired.
+    void stage_between_releases(std::span<const SyncStep> effects, auto&& dispatch) try {
+        if (closed || !dispatch_effects.empty()) throw std::runtime_error("invalid_scoped_dispatch");
+        dispatch_effects=effects;
+        dispatch();
+        dispatch_effects={};
+    } catch (...) {
+        dispatch_effects={};
+        discard();
+        throw;
+    }
 
     // Immutable SMEM and texture inputs, or a private initial image for a
     // store. A later store must also pass append's full alias and stale checks.
