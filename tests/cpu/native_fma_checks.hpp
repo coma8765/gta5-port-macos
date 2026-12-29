@@ -64,6 +64,13 @@ void check_fma() {
     };
     residuals(0x1p-23f);
     residuals(0x1p-52);
+    // Only the high bank overflows and signals invalid. A sticky precision
+    // flag must not let the low bank qualify the entire VFMADD231PD.
+    using Doubles = std::array<double, 4>;
+    trial(0xb8, Doubles{1, -0., 0, 0}, Doubles{2, -0., 0x1p512, 0},
+          Doubles{3, 1, 0x1p512, std::numeric_limits<double>::infinity()},
+          Doubles{7, -0., std::numeric_limits<double>::infinity(),
+                  std::bit_cast<double>(0xfff8000000000000ULL)}, false, 0x29);
     trial(0x99, 2.f, 5.f, 7.f, 9.f, true); // dst * dst + lhs
     trial(0xbd, 2.f, 3.f, 7.f, -4.f, true); // dst - lhs * dst
     trial(0x9d, std::bit_cast<float>(0xff800123u), 1.f, 2.f,

@@ -277,37 +277,29 @@ inline bool multiply_scalar(Word& dst, Word rhs, uint32_t& mxcsr, bool accelerat
 #include "vector_double.hpp"
 #include "vector_sqrt.hpp"
 
+// Order the factors and addend once, before changing signs or selecting a
+// NaN. The first factor has priority for NaN payloads in fma213_nonfinite.
+template<class Word>
+inline auto fma_operands(unsigned opcode, const Word* dst, const Word* a, const Word* b) {
+    using Inputs = std::array<const Word*, 3>;
+    switch (opcode >> 4) {
+    case 9:  return Inputs{dst, b, a}; // 132
+    case 10: return Inputs{a, dst, b}; // 213
+    default: return Inputs{a, b, dst}; // 231
+    }
+}
+
 // Both dispatchers stage the complete vector and MXCSR before publishing.
 // For scalar FMA the remaining XMM lanes come from the old destination.
-template<bool Native = false, class Word>
+template<class Word>
 inline bool fused_lanes(unsigned opcode, Word* dst, const Word* a, const Word* b,
                         unsigned count, uint32_t& mxcsr, bool accelerated, bool modes) {
     constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
     const Word product_sign_flip = opcode & 4 ? sign : 0;
     const Word addend_sign_flip = opcode & 2 ? sign : 0;
+    const auto [first, second, addend] = fma_operands(opcode, dst, a, b);
     for (unsigned i = 0; i < count; ++i) {
-        // Arrange the 132/213/231 operands before selecting a NaN or changing signs.
-        Word x = dst[i], y = a[i], z = b[i];
-        if ((opcode >> 4) == 9) { y = dst[i]; x = b[i]; z = a[i]; }
-        if ((opcode >> 4) == 11) { x = b[i]; z = dst[i]; }
-        if constexpr (Native) {
-            // The native dispatcher owns FPCR/FPSR. These grids bound the
-            // product spacing below by 2^-126 or 2^-984 and exclude overflow.
-            // Only precision can change and it must already be sticky.
-            using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
-            auto fits = [](Word v) {
-                constexpr Word lo = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p-440 : 0x1p-40));
-                constexpr Word hi = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p500 : 0x1p63));
-                const auto magnitude = v & ~sign;
-                return !magnitude || magnitude - lo < hi - lo;
-            };
-            if ((mxcsr & 32) && fits(x) && fits(y) && fits(z)) {
-                dst[i] = std::bit_cast<Word>(std::fma(std::bit_cast<Float>(x ^ product_sign_flip),
-                                                    std::bit_cast<Float>(y),
-                                                    std::bit_cast<Float>(z ^ addend_sign_flip)));
-                continue;
-            }
-        }
+        Word x = second[i], y = first[i], z = addend[i];
         const auto prior = mxcsr;
         prepare_scoped_fp(modes, mxcsr, x, y, z);
         if (!fma213_nonfinite(x, y, z, mxcsr, product_sign_flip, addend_sign_flip)) {
