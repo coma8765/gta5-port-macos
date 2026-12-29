@@ -32,7 +32,7 @@ OPS = {
     'vpaddb': (1, 1, 0xfc), 'vpaddw': (1, 1, 0xfd), 'vpaddd': (1, 1, 0xfe),
     'vpaddq': (1, 1, 0xd4), 'vpsubw': (1, 1, 0xf9), 'vpsubd': (1, 1, 0xfa),
     'vpsubb': (1, 1, 0xf8), 'vpsubq': (1, 1, 0xfb),
-    'vpaddusb': (1, 1, 0xdc), 'vpsubusw': (1, 1, 0xd9),
+    'vpaddusb': (1, 1, 0xdc), 'vpsubusb': (1, 1, 0xd8), 'vpsubusw': (1, 1, 0xd9),
     'vpavgb': (1, 1, 0xe0), 'vpavgw': (1, 1, 0xe3),
     'vpmullw': (1, 1, 0xd5), 'vpmulld': (2, 1, 0x40),
     'vpmuldq': (2, 1, 0x28), 'vpmuludq': (1, 1, 0xf4),
@@ -237,7 +237,8 @@ def lower(i, operand=None):
                 fn = {'vmovlhps': 'vpunpcklqdq', 'vunpcklpd': 'vpunpcklqdq', 'vunpckhpd': 'vpunpckhqdq',
                       'vpsllvq': 'qword_shift<true>', 'vpsrlvq': 'qword_shift<false>',
                       'vpmuldq': 'multiply_even<true>', 'vpmuludq': 'multiply_even<false>',
-                      'vpmaddubsw': 'pmaddubsw', 'vpmulhuw': 'word_product<false, true>',
+                      'vpsubusb': 'psubusb', 'vpmaddubsw': 'pmaddubsw',
+                      'vpmulhuw': 'word_product<false, true>',
                       'vpmaddwd': 'word_product<true>', 'vpmulhw': 'word_product<false>'}.get(op, op)
                 line = f'fp::packed_binary<{wide}>({values}, fp::{fn});'
     return vex.finish(line)

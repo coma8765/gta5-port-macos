@@ -27,7 +27,6 @@ inline bool legacy_crypto(auto& m, unsigned d, auto rhs, unsigned imm) {
 #endif
 }
 
-inline uint8x16_t psubusb(uint8x16_t a, uint8x16_t b) { return vqsubq_u8(a, b); }
 inline uint8x16_t pmaxub(uint8x16_t a, uint8x16_t b) { return vmaxq_u8(a, b); }
 inline uint8x16_t paddsb(uint8x16_t a, uint8x16_t b) {
     return vreinterpretq_u8_s8(vqaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));

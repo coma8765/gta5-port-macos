@@ -254,7 +254,8 @@ int main() try {
                     e.op == "vpmulhuw" || e.op == "vpmaddubsw" || e.op == "vphaddw" || e.op == "vphsubd" ||
                     e.op == "vhsubps" || e.op.starts_with("vsqrt") || e.op.starts_with("vround") ||
                     e.op == "vcvtss2sd" || e.op == "vrcpss" || e.op == "vrsqrtss" ||
-                    e.op == "vpsubusw" || e.op == "vpaddusb" || e.op == "vpavgw" || e.op == "vphminposuw")
+                    e.op == "vpsubusb" || e.op == "vpsubusw" || e.op == "vpaddusb" ||
+                    e.op == "vpavgw" || e.op == "vphminposuw")
                     fault = end;
                 else if (e.scoped() || compare || e.transfer || e.op == "vptest" ||
                     e.op == "vpackuswb" || e.op == "vpackssdw" || e.op == "vpsignb" ||

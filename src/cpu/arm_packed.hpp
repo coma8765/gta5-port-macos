@@ -119,6 +119,7 @@ inline uint8x16_t vpavgw(uint8x16_t a, uint8x16_t b) {
     return vreinterpretq_u8_u16(vrhaddq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
 }
 inline uint8x16_t vpaddusb(uint8x16_t a, uint8x16_t b) { return vqaddq_u8(a, b); }
+inline uint8x16_t psubusb(uint8x16_t a, uint8x16_t b) { return vqsubq_u8(a, b); }
 inline uint8x16_t vpsubusw(uint8x16_t a, uint8x16_t b) {
     return vreinterpretq_u8_u16(vqsubq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
 }
