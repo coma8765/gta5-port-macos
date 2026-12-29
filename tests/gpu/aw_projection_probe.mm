@@ -8,6 +8,7 @@
 #include "realtime_pipeline_archive.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 
@@ -37,8 +38,11 @@ id<MTLRenderPipelineState> pipeline(id<MTLDevice> device, const OrderedReplayArt
     }
     vertex.layouts[3].stride = 20;
     desc.vertexDescriptor = vertex;
+    const auto start = std::chrono::steady_clock::now();
     auto state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    const auto elapsed = std::chrono::steady_clock::now() - start;
     if (!state) throw std::runtime_error(error.localizedDescription.UTF8String);
+    std::cerr << "AW_PIPELINE ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() << '\n';
     return state;
 }
 

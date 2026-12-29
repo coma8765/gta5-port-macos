@@ -1,0 +1,174 @@
+"""Generated launch and worker logs. No game files, compiler or GPU required."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from shader_report import main, summary
+
+
+MISS = "RT_SHADER_LOOKUP 1 prepared=0 memory=1 restored=0 missing=3 lookup_us=11 restore_us=5"
+QUEUE = "RT_SHADER_QUEUE 1 new=2 joined=1 us=35"
+PROJECT = "RT_SHADER_EXPORT 1 projected=1 us=1500 ok=1"
+IMPORT = "RT_SHADER_IMPORT 1 projected=1 us=65 ok=1"
+PREP = "RT_SHADER_PREP 1 exported=2 total=4 us=1800 queue_us=35 export_us=1500 import_us=65 dedup=1 projected=1"
+DRAW = "RT_SHADER_FRAME 1 draws=4 wait_us=17 blocked=1"
+END = "RT_SHADER_END"
+
+
+class ShaderReportTests(unittest.TestCase):
+    def test_fresh_request_join_and_cache_hits(self):
+        report = summary([
+            MISS, QUEUE, PROJECT, IMPORT, PREP, "RT_SHADER_WAIT 1 us=17",
+            "RT_SHADER_PIPELINE 1 draw=0 us=13 ok=1", DRAW,
+            'RT_FRAME {"sequence":1,"status":"gpu_completed","shader_wait_us":17}',
+            "RT_SHADER_LOOKUP 2 prepared=1 memory=2 restored=3 missing=0 lookup_us=9",
+            "RT_SHADER_FRAME 2 draws=6 wait_us=0 blocked=0",
+            "RT_SHADER_STATS frames=2 hits=7 unique=2 dedup=1 completed=2 failed=0 wait_us=17", END,
+        ])
+        self.assertEqual(report["status"], "observed")
+        self.assertEqual(report["lookups"], dict(prepared=1, memory=3, restored=3, missing=3))
+        self.assertEqual(report["jobs"], dict(new=2, joined=1, completed=2, failed=0))
+        self.assertEqual(report["exports"], dict(projected=1, full=0))
+        self.assertEqual((report["frames"], report["completed_draws"]), (2, 10))
+        self.assertEqual((report["wait_free_frames"], report["blocked_pct"]), (1, 50))
+        times = report["timings_us"]
+        self.assertEqual(times["frame_wait"], dict(count=2, median=8.5, p95=17, maximum=17))
+        for phase, value in (("queue", 35), ("restore", 5), ("prepare", 1800), ("import", 65),
+                             ("pipeline", 13), ("handoff", 1500), ("draw_wait", 17)):
+            self.assertEqual(times[phase], dict(count=1, median=value, p95=value, maximum=value))
+        self.assertIsNone(times["compile"])
+
+    def test_projection_recovers_only_with_full_import_and_draw(self):
+        rows = [MISS, QUEUE, PROJECT, "RT_SHADER_IMPORT 1 projected=1 us=43 ok=0",
+                "RT_PROJECT_FALLBACK 1 private details /path/0x1234",
+                "RT_SHADER_EXPORT 1 projected=0 us=800 ok=1",
+                "RT_SHADER_IMPORT 1 projected=0 us=74 ok=1"]
+        self.assertEqual(summary(rows)["recovered"], 0)
+        report = summary(rows + [DRAW, END])
+        self.assertEqual(report["exports"], dict(projected=1, full=1))
+        self.assertEqual((report["fallbacks"], report["recovered"], report["import_failures"]), (1, 1, 1))
+        self.assertIsNone(report["first_failure"])
+        self.assertNotIn("private", json.dumps(report))
+        self.assertEqual(summary(rows[:-1] + [DRAW, END])["recovered"], 0)
+
+    def test_preload_and_worker_are_not_frame_waits(self):
+        report = summary([
+            "RT_SHADER_WARMUP scanned=9 indexed=7 packs=1 ready=2 skipped=0 scan_us=30 import_us=70 elapsed_us=120",
+            "RT_SHADER_STARTUP published=2 join_us=8",
+            "RT_EXPORT_WORKER sequence=1 projected=1 reused=0 spawn_us=42 request_us=100 ok=1",
+            "RT_EXPORT_WORKER sequence=2 projected=0 reused=1 spawn_us=0 request_us=50 ok=1",
+            "RT_SHADER_FRAME 1 draws=2 wait_us=0 blocked=0", END])
+        times = report["timings_us"]
+        self.assertEqual(times["worker_spawn"]["count"], 1)
+        self.assertEqual(times["worker_request"]["median"], 75)
+        self.assertEqual(times["startup_join"]["maximum"], 8)
+        self.assertEqual(times["preload_import"]["maximum"], 70)
+        self.assertIsNone(times["restore"])
+        self.assertEqual(report["wait_free_pct"], 100)
+        timed = summary(["RT_EXPORT_STARTUP setup_us=700 spawn_us=10",
+                         "RT_EXPORT_WORKER sequence=1 projected=1 reused=0 setup_wait_us=15 request_us=60 ok=0",
+                         "RT_SHADER_FAILURE 1 stage=export reason=realtime_export_refused"])
+        self.assertEqual(timed["timings_us"]["worker_setup"]["maximum"], 700)
+        self.assertEqual(timed["timings_us"]["setup_wait"]["median"], 15)
+        self.assertEqual(timed["first_failure"]["reason"], "realtime_export_refused")
+
+    def test_automatic_session_stop_before_renderer(self):
+        session = json.dumps(dict(executed=False, graphics_submission="not_reached",
+                                  reason="backend_unqualified", frames=17, nid="private"))
+        report = summary([session])
+        self.assertEqual(report["status"], "stopped_before_draw")
+        self.assertEqual(report["session_stop"], "backend_unqualified")
+        self.assertIsNone(report["completed_draws"])
+        self.assertNotIn("private", json.dumps(report))
+        self.assertEqual(summary([DRAW, session])["status"], "truncated")
+
+    def test_compiler_refusal_and_pipeline_failure(self):
+        report = summary([MISS, QUEUE, "RT_SHADER_EXPORT 1 projected=0 us=701 ok=0",
+                          "RT_SHADER_FAILURE 1 stage=export reason=realtime_export_failed draw=1",
+                          "RT_SHADER_WAIT 1 us=42", "RT_SHADER_FAILURE 1 stage=bind reason=cancelled"])
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(report["before_first_draw"])
+        self.assertEqual(report["first_failure"], dict(sequence=1, draw=1, stage="export",
+                                                       reason="realtime_export_failed"))
+        self.assertEqual(report["export_failures"], 1)
+        self.assertEqual(report["jobs"], dict(new=2, joined=1, completed=None, failed=None))
+        self.assertEqual(report["timings_us"]["draw_wait"]["maximum"], 42)
+        self.assertIsNone(report["timings_us"]["frame_wait"])
+        self.assertIsNone(report["wait_free_pct"])
+        failed = summary([DRAW, "RT_SHADER_PIPELINE 2 draw=3 us=9 ok=0",
+                          "RT_SHADER_FAILURE 2 stage=pipeline reason=compiled_metal_pipeline_failed draw=3", END])
+        self.assertEqual(failed["status"], "failed")
+        self.assertFalse(failed["before_first_draw"])
+        self.assertEqual((failed["pipeline_failures"], failed["completed_draws"]), (1, 4))
+        self.assertEqual(failed["first_failure"]["sequence"], 2)
+
+    def test_truncation_missing_measurements_and_redaction(self):
+        for rows in ([], [MISS, QUEUE], ['RT_FRAME {"status":"gpu_completed"}'], ['{"live_index":true}']):
+            report = summary(rows)
+            self.assertEqual(report["status"], "truncated")
+            self.assertIsNone(report["completed_draws"])
+            self.assertTrue(report["before_first_draw"])
+            self.assertIsNone(report["timings_us"]["draw_wait"])
+        self.assertEqual(summary([DRAW])["status"], "truncated")
+        partial = summary([DRAW, "RT_SHADER_QUEUE 2 new=1 joined=0 us=7", END])
+        self.assertEqual(partial["status"], "truncated")
+        self.assertEqual(partial["completed_draws"], 4)
+        self.assertEqual(summary(["RT_SHADER_FRAME 1 draws=0 wait_us=0 blocked=0", END])["status"],
+                         "stopped_before_draw")
+        private = summary(["RT_SHADER_FAILURE 2 stage=/private reason=guest_address_123", END])
+        self.assertEqual(private["first_failure"], dict(sequence=2, draw=None, stage="other", reason="redacted"))
+
+    def test_sub_microsecond_blocks_and_nearest_rank(self):
+        rows = [f"RT_SHADER_FRAME {i+1} draws=1 wait_us={i} blocked=1" for i in range(20)]
+        report = summary(rows + [END])
+        self.assertEqual(report["wait_free_pct"], 0)
+        self.assertEqual(report["timings_us"]["frame_wait"], dict(count=20, median=9.5, p95=18, maximum=19))
+
+    def test_cli_and_matching_request_directories(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for subdir, elapsed in (("projected/1", 1400), ("1", 99), ("projected/2", 78)):
+                frame = root / subdir
+                frame.mkdir(parents=True)
+                (frame / "shader-export.log").write_text(
+                    "private traceback\nRT_SHADER_TIMING guest_export_us=250 compile_us=910\n"
+                    f"RT_EXPORT_HANDOFF pid=777 elapsed_us={elapsed}\n")
+            (root / "cold").write_text("\n".join([MISS, QUEUE, PROJECT, IMPORT, DRAW, END, ""]))
+            (root / "warm").write_text("RT_SHADER_FRAME 2 draws=5 wait_us=1")
+            (root / "control").write_text(
+                "RT_SHADER_LOOKUP 1 prepared=2 memory=0 restored=0 missing=0 lookup_us=4\n"
+                "RT_SHADER_FRAME 1 draws=2 wait_us=0 blocked=0\nRT_SHADER_END\n")
+            with redirect_stdout(StringIO()) as output:
+                main(["--cold", str(root / "cold"), "--warm", str(root / "warm"),
+                      "--prepared", str(root / "control"), "--cold-requests", tmp])
+            body = output.getvalue()
+            for private in (tmp, "777", "traceback"):
+                self.assertNotIn(private, body)
+            result = json.loads(body)
+            times = result["cold"]["timings_us"]
+            self.assertEqual(times["worker_handoff"]["median"], 1400)
+            self.assertEqual(times["compile"]["maximum"], 910)
+            self.assertEqual(times["guest_export"]["maximum"], 250)
+            self.assertEqual(result["warm"]["status"], "truncated")
+            self.assertEqual(result["prepared"]["lookups"]["prepared"], 2)
+            self.assertIsNone(result["prepared"]["timings_us"]["restore"])
+            self.assertEqual(result["prepared"]["wait_free_pct"], 100)
+
+    def test_invalid_log_rejected_without_echo(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private"
+            for row in ("RT_SHADER_QUEUE 1 new=1 joined=0", "RT_SHADER_IMPORT 1 projected=0 us=-1 ok=1",
+                        DRAW + " draws=2", DRAW + "\n" + DRAW, DRAW.replace("blocked=1", "blocked=2"),
+                        "RT_SHADER_STATS unique=2 dedup=0 completed=1 failed=0",
+                        END + "\n" + MISS, "RT_SHADER_WAIT 2 us=/private/guest"):
+                path.write_text(row + "\n")
+                with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+                    main(["--warm", str(path)])
+                self.assertNotIn("private", error.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

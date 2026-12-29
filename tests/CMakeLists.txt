@@ -31,6 +31,9 @@ endif()
 add_test(NAME gpu.analyze_shaders COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_analyze_shaders.py")
 
+add_test(NAME gpu.shader_report COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tools/test_shader_report.py")
+
 add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_extract_graphics.py")
 

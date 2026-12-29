@@ -58,6 +58,7 @@ class RealtimeShaderCache {
 
 public:
     using Capacity = RealtimeShaderCacheEntries::Capacity;
+    using Source = RealtimeShaderCacheEntries::Source;
     enum class Bootstrap { require_index, on_demand };
     explicit RealtimeShaderCache(const std::filesystem::path& directory,
                                  Bootstrap = Bootstrap::require_index, bool optimized = false,
@@ -80,10 +81,13 @@ public:
         RealtimeShaderKeys keys;
         CompiledDrawBindings bindings;
         struct RangeHit { std::string target, source, pack; } alias;
+        Source source{};
 
     public:
         Frame(const RealtimeShaderCache&, const SubmissionCapture&);
         const auto& last_range_hit() const { return alias; }
+        // Origin of the last successful bind, including preloads and range hits.
+        Source last_source() const { return source; }
         OrderedReplayArtifact bind(const CommandEvent&);
         OrderedReplayArtifact bind_for_replay(const CommandEvent&);
     };

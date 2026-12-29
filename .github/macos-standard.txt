@@ -47,6 +47,7 @@ gpu.scoped.procedural
 gpu.shader.projection
 gpu.shader_export_worker
 gpu.shader_perf.contract
+gpu.shader_report
 gpu.storage_guard
 gpu.surface_history
 gpu.synthetic.attribute

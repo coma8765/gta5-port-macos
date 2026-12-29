@@ -7,7 +7,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 import shader_perf as perf
-from shader_perf_aw import AW_DRAWS, _store_timings
+from shader_perf_aw import AW_DRAWS, _cold, _guest_export, _pixels, _store_timings
 from shader_perf_pathless import execute
 
 
@@ -25,7 +25,75 @@ class ShaderPerfTests(unittest.TestCase):
         saved = json.loads(perf.BASELINE.read_text())
         self.assertEqual(perf.compare(saved, saved), [])
         self.assertEqual(sum(AW_DRAWS.values()), 42)
-        self.assertEqual(perf.summarize(saved["rows"]), saved["summary"])
+        summary = perf.summarize(saved["rows"])
+        self.assertIsNone(summary["aw"].pop("guest_export_ms"))
+        for cohort, metrics in saved["summary"].items():
+            for stats in metrics.values():
+                stats["count"] = 13 if cohort == "aw" else 457
+        self.assertEqual(summary, saved["summary"])
+
+    def test_phase_samples_and_setup(self):
+        current = report()
+        draws = iter(range(1, 43))
+        for row in current["rows"][:13]:
+            pipeline = [next(draws) for _ in range(row["draws"])]
+            row.update(worker_setup_ms=250, worker_cold_ms=120, guest_export_ms=7,
+                       phases_ms={k: pipeline if k.endswith("pipeline") else [2, 3] for k in perf.PHASE_KEYS})
+        self.assertEqual(perf.compare(report(), current), [])
+        summary = perf.summarize(current["rows"])["aw"]
+        self.assertEqual(summary["worker_setup_ms"]["count"], 1)
+        self.assertEqual(summary["guest_export_ms"]["count"], 13)
+        self.assertEqual(summary["cold_metal_compile_ms"]["count"], 26)
+        self.assertEqual(summary["worker_pipeline_ms"], dict(count=42, median=21.5, p95=40, maximum=42))
+        for key, values in (("cold_metal_link", []), ("worker_metal_compile", [1]),
+                            ("worker_spirv_translate", [1, float("nan")]), ("retained_pipeline", [2])):
+            with patch.dict(current["rows"][0]["phases_ms"], {key: values}), self.assertRaises(ValueError):
+                perf.validate(current["rows"])
+        for key, value in (("worker_setup_ms", 999), ("guest_export_ms", None), ("phases_ms", {})):
+            with patch.dict(current["rows"][0], {key: value}), self.assertRaises(ValueError):
+                perf.validate(current["rows"])
+
+    def test_tool_calls_counted_separately(self):
+        import metal_pack
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def build(*args):
+                for tool in ("translate_stage", "metal", "metal", "metallib", "spirv-val"):
+                    metal_pack.run(root / tool)
+                return 0, 4
+            with patch.object(metal_pack, "run") as invoke, patch(
+                    "shader_perf_aw.perf_counter_ns", side_effect=range(0, 10000000, 1000000)):
+                elapsed, phases = _cold(root, root / "translate_stage", root, root,
+                                        SimpleNamespace(build_verified=build))
+                self.assertIs(metal_pack.run, invoke)
+                self.assertEqual(invoke.call_count, 5)
+            self.assertEqual(elapsed, 9)
+            self.assertEqual(phases, dict(spirv_translate=[1], metal_compile=[1, 1], metal_link=[1]))
+
+    def test_guest_export_requires_identical_files(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ("export", "guest-export"):
+                output = root / folder
+                output.mkdir()
+                (output / "frame.json").write_text('{"available_pairs":0,"draw_count":2,"sequence":981}')
+            with patch("shader_perf_aw.subprocess.run", return_value=SimpleNamespace(returncode=3)) as run:
+                self.assertGreater(_guest_export("first_draw", root), 0)
+                self.assertEqual(run.call_args.kwargs["env"]["ANYPS5_NO_SHADER_CACHE"], "1")
+                (root / "guest-export/unexpected.spv").write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "guest export mismatch"):
+                    _guest_export("first_draw", root)
+
+    def test_pipeline_samples_require_complete_readback_and_timings(self):
+        result = SimpleNamespace(stdout=bytes(2048), stderr=b"AW_PIPELINE ns=100000\nAW_PIPELINE ns=250000\n")
+        with patch("shader_perf_aw._run", return_value=result), patch("shader_perf_aw._digest"):
+            self.assertEqual(_pixels("probe", Path(), 2)[1], [.1, .25])
+            result.stderr = b"AW_PIPELINE ns=100000\n"
+            with self.assertRaisesRegex(ValueError, "pipeline timing"):
+                _pixels("probe", Path(), 2)
+            result.stdout = b""
+            with self.assertRaisesRegex(ValueError, "incomplete projection readback"):
+                _pixels("probe", Path(), 2)
 
     def test_missing_duplicate_and_replaced_cases(self):
         for mode in ("missing", "duplicate", "renamed"):
