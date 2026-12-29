@@ -39,6 +39,10 @@ using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t
 enum class Flags { none, add, sub, logic, dec };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, service };
 enum class Tier { baseline, queued, optimized, declined };
+enum class Shape : uint8_t {
+    eligible, no_flags, condition, two_memory, two_vector, two_lea, two_other,
+    many, checked, control, unknown, depth, count
+};
 struct Block {
     Entry entry{};
     uint64_t generation{};
@@ -49,6 +53,8 @@ struct Block {
     Flags flags{};
     Edge edge{};
     bool backedge{};
+    uint8_t sampled{};
+    Shape shape{};
     Tier tier{};
     unsigned taken{};
     // Direct edges use fixed taken/fallthrough slots. An indirect site
@@ -57,6 +63,111 @@ struct Block {
     Link links[2]{};
     unsigned replace{};
     bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
+};
+
+// Diagnostic only. Sample direct backward edges once at the optimizer's
+// threshold. Inspect already decoded records without fetching or installing
+// targets. A backwards jump alone does not prove that a cycle executed.
+struct Admission {
+    struct Counts {
+        uint64_t n[static_cast<unsigned>(Shape::count)]{};
+        uint64_t& operator[](Shape kind) { return n[static_cast<unsigned>(kind)]; }
+        void report(const char* tag, uint64_t frame) const {
+            auto count=[&](Shape kind) { return n[static_cast<unsigned>(kind)]; };
+            std::fprintf(stderr,"%s frame=%llu eligible=%llu no_flags=%llu condition=%llu "
+                         "two_memory=%llu two_vector=%llu two_lea=%llu two_other=%llu many=%llu "
+                         "checked=%llu control=%llu unknown=%llu depth=%llu\n",tag,frame,
+                         count(Shape::eligible),count(Shape::no_flags),count(Shape::condition),
+                         count(Shape::two_memory),count(Shape::two_vector),count(Shape::two_lea),
+                         count(Shape::two_other),count(Shape::many),count(Shape::checked),
+                         count(Shape::control),count(Shape::unknown),count(Shape::depth));
+        }
+    } sites, edges;
+    uint64_t single{}, negative{}, services{}, memory{}, vector{}, lea{}, max_length{}, other_split{},
+             transfers{}, forward{}, interior{}, backward{}, eligible{}, taken{}, warmup{}, hot{},
+             live_flags{}, other_condition{}, with_memory{}, with_vector{};
+
+    static bool ram(const Block& b) {
+        return b.vector ? b.vector.memory : b.operand.length && !b.operand.lea;
+    }
+
+    void decode(Block& b, uint64_t pc, bool step) {
+        if (step) { ++single; b.sampled=UINT8_MAX; }
+        else if (b.edge==Edge::service) ++services;
+        else if (!b.count) ++negative;
+        else if (b.vector) ++vector;
+        else if (ram(b)) ++memory;
+        else if (b.operand.lea) ++lea;
+        else if (b.edge==Edge::fallthrough) {
+            if (b.count==max_insns) ++max_length;
+            else ++other_split;
+        } else if (b.edge!=Edge::branch) ++transfers;
+        else if (b.target>=b.end) ++forward;
+        else if (b.target>pc) ++interior;
+        else {
+            ++backward;
+            eligible+=b.backedge && b.flags!=Flags::none;
+        }
+    }
+
+    Shape classify(const Block& b, uint64_t pc, const auto& index) {
+        live_flags+=b.condition!=16 && b.flags==Flags::none;
+        other_condition+=b.condition!=16 && b.condition!=4 && b.condition!=5;
+        if (b.target==pc) {
+            if (b.flags==Flags::none) return Shape::no_flags;
+            return b.backedge ? Shape::eligible : Shape::condition;
+        }
+        bool data=false, simd=false;
+        auto head=b.target;
+        for (unsigned i=0;i<8;++i) {
+            auto it=index.find(head);
+            if (it==index.end() || it->second.generation!=b.generation) return Shape::unknown;
+            const auto& part=it->second;
+            if (part.edge!=Edge::fallthrough) return Shape::control;
+            if (!part.entry) return Shape::checked;
+            if (!data && ram(part)) { ++with_memory; data=true; }
+            if (!simd && part.vector) { ++with_vector; simd=true; }
+            if (part.end>pc || part.end<=head) return Shape::unknown;
+            if (part.end==pc) {
+                if (i) return Shape::many;
+                if (simd) return Shape::two_vector;
+                if (data) return Shape::two_memory;
+                return part.operand.lea ? Shape::two_lea : Shape::two_other;
+            }
+            head=part.end;
+        }
+        return Shape::depth;
+    }
+
+    [[gnu::noinline]] void visit(Block& b, uint64_t pc, uint64_t count,
+                                 unsigned threshold, const auto& index) {
+        if (!count || b.sampled==UINT8_MAX) return;
+        taken+=count;
+        if (b.sampled<threshold) {
+            const auto early=std::min<uint64_t>(count,threshold-1-b.sampled);
+            b.sampled+=early;
+            warmup+=early;
+            count-=early;
+            if (!count) return;
+            ++b.sampled;
+            ++hot;
+            b.shape=classify(b,pc,index);
+            ++sites[b.shape];
+        }
+        edges[b.shape]+=count;
+    }
+
+    void report(uint64_t frame) const {
+        std::fprintf(stderr,"ARM_COLD_ADMISSION frame=%llu single=%llu negative=%llu service=%llu "
+                     "memory=%llu vector=%llu lea=%llu max_length=%llu other_split=%llu "
+                     "transfer=%llu forward=%llu interior=%llu backward=%llu eligible=%llu "
+                     "taken=%llu warmup=%llu hot=%llu live_flags=%llu other_condition=%llu "
+                     "with_memory=%llu with_vector=%llu\n",frame,single,negative,services,memory,vector,
+                     lea,max_length,other_split,transfers,forward,interior,backward,eligible,taken,
+                     warmup,hot,live_flags,other_condition,with_memory,with_vector);
+        sites.report("ARM_COLD_SHAPES",frame);
+        edges.report("ARM_COLD_WEIGHT",frame);
+    }
 };
 
 // Only bytes of immutable executable pages, including a separately checked
@@ -400,6 +511,8 @@ struct Compiler::Impl {
     std::optional<Optimizer> optimizer;
     Promotions hot;
     static constexpr unsigned threshold=64;
+    static_assert(threshold>0 && threshold<UINT8_MAX);
+    Admission admission;
     size_t promoted_bytes{};
     struct Hint { uint32_t size; uint64_t generation; };
     std::unordered_map<uint64_t,Hint> hints;
@@ -522,6 +635,7 @@ struct Compiler::Impl {
         b.generation=epoch;
         Builder out;
         out.build(b,mem,pc,single);
+        if (trace_enabled()) admission.decode(b,pc,single);
         if (b.edge!=Edge::service) ++misses;
         const size_t size=out.used*sizeof(uint32_t);
         const auto generated=now();
@@ -631,6 +745,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     }
     if (s.optimizer && !std::atomic_ref(cancel).load(std::memory_order_relaxed)) s.install(mem);
     Block* previous=nullptr;
+    const bool diagnose=trace_enabled();
     Access access(mem, s.windows, s.access);
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
@@ -718,6 +833,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         s.entries+=repeated+1;
         s.probes+=repeated;
         s.links.direct_hits+=repeated;
+        if (diagnose && b->edge==Edge::branch && b->target<=pc) [[unlikely]]
+            s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
         if (b->backedge && s.optimize && !std::atomic_ref(cancel).load(std::memory_order_relaxed))
             s.observe(*b,mem,pc,repeated+uint64_t(bank.pc==pc));
         previous=b;
@@ -747,6 +864,7 @@ void Compiler::report(uint64_t sequence) const {
                  sequence,s.probes,s.entries,s.charges,s.misses,s.compiled,s.bytes,s.setup_ns,
                  s.compile_ns,s.publish_ns,s.links.checked,s.unsupported,s.denied,s.invalidations,s.full);
     const auto& l=s.links;
+    if (trace_enabled()) s.admission.report(sequence);
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
                  "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,

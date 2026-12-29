@@ -204,3 +204,39 @@ throttles. Application frame stalls and savings remain unqualified.
 The existing `native_graph_emit.py` produces C++ requiring a toolchain
 and linked symbols. Keep it offline until a multi-block emitter can
 prove transfer, memory and service state with comparable bounded costs.
+
+## Inspect loop eligibility (#1169)
+
+The existing C8 observer (`PS5_EXPERIMENT_ARM_COLD=1` and
+`PS5_ARM_COLD_CASE=cold` in the live process) adds three cumulative rows
+per return. No new option or title-specific input is needed. For gameplay
+subtract frame 1821 from 1940, field by field, excluding `frame`.
+
+* `ARM_COLD_ADMISSION` counts decode outcomes per executable generation.
+  Single-step variants stay separate. `transfer` covers calls, returns and
+  indirect jumps. `interior` jumps into the same leaf. `backward` counts
+  direct branches to or before the leaf start. Its `eligible` subset has
+  the self-loop and local arithmetic flags required for C9 sampling.
+  `hot` counts sites reaching 64 taken edges. `live_flags`, `other_condition`,
+  `with_memory` and `with_vector` are overlapping traits of these hot sites.
+* `ARM_COLD_SHAPES` partitions `hot`. At threshold, inspect at most eight
+  previously decoded fallthrough leaves in the same generation. A direct
+  self-loop may be eligible, lack locally defined flags or use another
+  condition. One preceding leaf gives a `two_*` category. Longer chains
+  ending at the branch count as `many`. Stop at a negative entry (`checked`),
+  control transfer, unobserved or overlapping boundary (`unknown`) or the
+  depth limit. These are structural candidates. The inspection makes no
+  memory grant and cannot prove that every intervening leaf executed.
+* `ARM_COLD_WEIGHT` counts taken edges by shape starting with edge 64.
+  Its sum plus `warmup` equals `taken`. Compare hot eligible sites against
+  `ARM_COLD_HOT` for queueing, declines, publications and optimized calls.
+  Cache hints can bypass sampling. Checked attempts come from `ARM_COLD`.
+
+Run `cpu.cold_admission` with a signed checked build, optionally adding
+`PS5_ARM_MEMORY_STATS=ON` for grant counts. The synthetic 257-trip RAM
+fixture executed two native leaves per trip with one proof and 256 reuses.
+Adding LAHF between the load and arithmetic produced 257 checked attempts
+and 257 proofs. Each case had 256 taken edges and 193 weighted edges.
+Neither queued a job. The arithmetic control queued its first job on the
+64th taken edge. Both trace modes matched Unicorn state. Promotion behavior
+is unchanged. Gameplay attribution requires a new instrumented replay.
