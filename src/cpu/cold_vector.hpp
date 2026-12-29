@@ -46,16 +46,21 @@ struct VectorLeaf {
             operand.store=move.store;
         } else {
             auto m=decode_operand(bytes);
-            // Other forms keep their alignment, exception and lane-merge
-            // rules in the existing checked engine.
-            if (!m.length || !m.unaligned || (m.width!=16 && m.width!=32)) return 0;
+            // vex_move checks L=0 and reserved vvvv for scalar memory
+            // transfers. Other short transfers (e.g. VMOVD) stay checked.
+            const bool scalar=(opcode==0x10 || opcode==0x11) && (m.width==4 || m.width==8);
+            if (!m.length || !m.unaligned || (!scalar && m.width!=16 && m.width!=32)) return 0;
             operand=m;
             memory=true;
         }
         const bool wide=operand.width==32;
         const unsigned src=operand.store?reg:rm, dst=operand.store?rm:reg;
         if (memory && !operand.store) {
-            lane(false,0,1,0);
+            // Loading S0 or D0 zeros the rest of Q0. Write the complete
+            // low half below, then explicitly clear the high YMM half.
+            if (operand.width==4) word(0xbd400020); // LDR S0,[X1]
+            else if (operand.width==8) word(0xfd400020); // LDR D0,[X1]
+            else lane(false,0,1,0);
             if (wide) lane(false,1,1,1);
             word(0xd50339bf); // DMB ISHLD after the full guest load.
         } else {
@@ -65,7 +70,9 @@ struct VectorLeaf {
         }
         if (memory && operand.store) {
             word(0xd5033bbf); // DMB ISH before the first guest store.
-            lane(true,0,1,0);
+            if (operand.width==4) word(0xbd000020); // STR S0,[X1]
+            else if (operand.width==8) word(0xfd000020); // STR D0,[X1]
+            else lane(true,0,1,0);
             if (wide) lane(true,1,1,1);
         } else {
             writes=1u<<dst;

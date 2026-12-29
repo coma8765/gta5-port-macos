@@ -24,10 +24,10 @@ def run(exe, lazy, cold):
         raise RuntimeError('unexpected cold routing')
     if cold:
         first, warm, tail = arm
-        if (first['charges'] != 28 or warm['charges'] != 129*28 or warm['checked'] or
-                frames[1][1] != 129*29 or frames[1][3] or frames[1][19] or
+        if (first['charges'] != 32 or warm['charges'] != 129*32 or warm['checked'] or
+                frames[1][1] != 129*33 or frames[1][3] or frames[1][19] or
                 warm['compiled'] != first['compiled'] or warm['publish_ns'] != first['publish_ns'] or
-                tail['memory'] != 2):
+                tail['memory'] != 6):
             raise RuntimeError(f'vector ownership or fault regression {arm} {frames}')
     print(f'cold={int(cold)} lazy={int(lazy)}', job.stdout, end='')
 

@@ -28,6 +28,10 @@ constexpr uint8_t ops[]{
     0xc5,0xfe,0x7f,0xf7,       // vmovdqu ymm7,ymm6
     0xc4,0xc1,0x7a,0x7f,0xf1,  // vmovdqu xmm9,xmm6 (high destination)
     0xc5,0x78,0x10,0xd7,       // vmovups xmm10,xmm7
+    0xc5,0x7a,0x10,0x1f,            // vmovss xmm11,[rdi] across a page
+    0xc4,0x61,0x7b,0x10,0x67,8,     // vmovsd xmm12,[rdi+8]
+    0xc5,0x7a,0x11,0x6e,4,          // vmovss [rsi+4],xmm13
+    0xc4,0x61,0x7b,0x11,0x66,32,    // vmovsd [rsi+32],xmm12 across a page
     0x8d,0x42,3,               // lea eax,[rdx+3] preserves seed's CMP
     0xcc
 };
@@ -56,11 +60,25 @@ void boundary() {
         {0xc4,0xe2,0x7e,0x6f,0xc0},  // wrong map
         {0xc5,0xf8,0x28,0x07},       // aligned move outside this memory subset
         {0xc5,0xfe,0x6f,0x07},       // second page missing
-        {0xc5,0xfe,0x7f,0x07}
+        {0xc5,0xfe,0x7f,0x07},
+        {0xc5,0xfa,0x10,7},          // missing page on scalar transfers
+        {0xc5,0xfa,0x11,7},
+        {0xc5,0xfb,0x10,7},
+        {0xc5,0xfb,0x11,7},
+        // Invalid encodings point inside valid memory, so a width check
+        // alone cannot make these negative controls pass.
+        {0xc5,0xf2,0x10,0x47,0xe0},   // VMOVSS reserved vvvv
+        {0xc4,0xe1,0x73,0x11,0x47,0xe0}, // VMOVSD reserved vvvv
+        {0xc5,0xfe,0x10,0x47,0xe0},   // scalar L=1
+        {0xc5,0xff,0x11,0x47,0xe0},
+        {0xc5,0xfa,0x10,0xc1},        // scalar register merges
+        {0xc5,0xfb,0x11,0xc2},
+        {0xc5,0xf9,0x7e,0x47,0xe0},   // other short transfers
+        {0xc5,0xf9,0xd6,0x47,0xe0},
     };
     std::memcpy(text,cases,sizeof(cases));
     text[4095]=0xc4;
-    std::memcpy(text+64,ops,4); // VMOVDQU xmm1,xmm1
+    std::memcpy(text+256,ops,4); // VMOVDQU xmm1,xmm1
     std::array<uint64_t,16> regs{};
     regs[7]=data+4093;
     const auto before=regs;
@@ -81,23 +99,75 @@ void boundary() {
         check(owner.run(memory,bank,0,0,cancel),"unsupported VEX accepted");
         pristine(pc);
     }
-    bank.pc=code+64;
+    bank.pc=code+256;
     cold::VectorInputs sources{};
     check(!owner.run(memory,bank,0,0,cancel,nullptr,&sources) && sources.request==2,
           "wrong lazy source");
-    pristine(code+64);
+    pristine(code+256);
     bank.dirty=2; // A prior instruction owns XMM1. Never reread its paused value.
     sources.request=0;
     check(!owner.run(memory,bank,0,0,cancel,nullptr,&sources) && !sources.request &&
-          bank.pc==code+68 && !bank.left && bank.dirty==2, "stale lane transfer");
+          bank.pc==code+260 && !bank.left && bank.dirty==2, "stale lane transfer");
     auto expected=old_hi;
     std::fill_n(expected.begin()+16,16,0);
     check(hi==expected && lo==old_lo, "aliasing vector write");
 }
 
+// A scalar read can end at the very last mapped byte. A denied store
+// must retain that dirty value until recovery, with no stale lazy import.
+void scalar_boundary(unsigned width) {
+    cold::Compiler owner;
+    FexMemory memory;
+    auto* text=memory.map(code,4096,5);
+    auto* bytes=memory.map(data,4096,6);
+    const auto prefix=uint8_t(width==4?0x7a:0x7b);
+    const uint8_t copy[]{0xc5,prefix,0x10,0x0f, 0xc5,prefix,0x11,0x0e}; // [RDI] -> XMM9 -> [RSI]
+    std::memcpy(text,copy,sizeof(copy));
+    std::array<uint8_t,4096> expected;
+    expected.fill(0x51);
+    const uint64_t snan=width==4?0x7f800001:0x7ff0000000000001;
+    std::memcpy(expected.data()+expected.size()-width,&snan,width);
+    std::memcpy(bytes,expected.data(),4096);
+    std::array<uint64_t,16> regs{};
+    regs[7]=data+4096-width;
+    regs[6]=data+3;
+    std::array<uint8_t,256> lo,hi;
+    lo.fill(0x8b);
+    hi.fill(0xb1);
+    auto want_lo=lo, want_hi=hi;
+    arm_native::Bank bank{regs.data(),lo.data(),hi.data(),code+4,1,0,0x8d7,0x1fa0,false};
+    cold::VectorInputs sources{};
+    uint8_t cancel{};
+    auto run=[&] { return owner.run(memory,bank,0,0,cancel,nullptr,&sources); };
+    constexpr auto bit=1u<<9;
+    check(!run() && sources.request==bit && bank.left==1 && bank.pc==code+4,
+          "missing scalar store source");
+    sources.request=0;
+    bank.pc=code;
+    bank.left=2;
+    const std::array fence{GpuWriteRange{data+4095,1}};
+    memory.fence_gpu_pages(fence);
+    check(run() && bank.pc==code && bank.left==2 && !bank.dirty && !sources.request &&
+          lo==want_lo && hi==want_hi,"fenced scalar load committed");
+    memory.release_gpu_pages();
+    memory.protect(data,4096,4);
+    std::fill_n(want_lo.begin()+9*16,16,0);
+    std::fill_n(want_hi.begin()+9*16,16,0);
+    std::memcpy(want_lo.data()+9*16,&snan,width);
+    check(run() && bank.pc==code+4 && bank.left==1 && bank.dirty==bit && !sources.request &&
+          lo==want_lo && hi==want_hi && std::equal(expected.begin(),expected.end(),bytes),
+          "read-only page or scalar upper lanes");
+    memory.protect(data,4096,6);
+    std::memcpy(expected.data()+3,&snan,width);
+    check(!run() && bank.pc==code+8 && !bank.left && bank.dirty==bit && !sources.request &&
+          bank.flags==0x8d7 && bank.mxcsr==0x1fa0 && lo==want_lo && hi==want_hi &&
+          std::equal(expected.begin(),expected.end(),bytes),"scalar recovery or lane clobber");
+}
+
 struct Test {
     Engine& cpu;
     Image seed;
+    std::array<uint8_t,48> guard{};
     unsigned id;
     Registers initial{.rip=code, .rsp=data+12288, .rdi=src, .rsi=dst-32, .rdx=1, .r8=entry};
     explicit Test(Engine& cpu) : cpu(cpu) {
@@ -106,8 +176,16 @@ struct Test {
         cpu.write(code,service_seed);
         cpu.write(entry,ops);
         cpu.write(entry+sizeof(ops),service_dump);
-        cpu.write(entry+256,std::array<uint8_t,10>{0xc5,0xfe,0x6f,7,0xcc,0xc5,0xfe,0x7f,7,0xcc});
+        cpu.write(entry+256,std::array<uint8_t,30>{
+            0xc5,0xfe,0x6f,7,0xcc, 0xc5,0xfe,0x7f,7,0xcc,
+            0xc5,0xfa,0x10,7,0xcc, 0xc5,0xfa,0x11,7,0xcc,
+            0xc5,0xfb,0x10,7,0xcc, 0xc5,0xfb,0x11,7,0xcc});
+        guard.fill(0xad);
+        cpu.write(dst-32,guard);
         for (unsigned i=0; i<seed.size(); ++i) seed[i]=uint8_t(1+17*i+11*(i/32));
+        // A signaling NaN is payload. No FP arithmetic or MXCSR changes.
+        constexpr uint32_t snan=0x7f800001;
+        std::memcpy(seed.data(),&snan,4);
         cpu.write(src,seed);
         id=cpu.create(initial);
     }
@@ -119,6 +197,14 @@ struct Test {
         check(e.reason==Reason::service && e.trap_pc==entry+sizeof(ops)-1 && e.state.rax==4,
               "vector to integer service");
         return e;
+    }
+    void stores() {
+        // Check neighbors before the service dump reuses part of the area.
+        auto expected=guard, actual=guard;
+        std::copy_n(seed.begin()+13*32,4,expected.begin()+4);
+        std::copy_n(seed.begin()+8,8,expected.begin()+32);
+        cpu.read(dst-32,actual);
+        check(actual==expected,"scalar store width or source");
     }
     auto dump() {
         const auto e=cpu.run(id,64,forever);
@@ -136,15 +222,20 @@ struct Test {
             std::copy_n(src_reg(6),16,out(i));
             std::fill_n(out(i)+16,16,0);
         }
+        std::copy_n(seed.begin(),4,out(11));
+        std::fill_n(out(11)+4,28,0);
+        std::copy_n(seed.begin()+8,8,out(12));
+        std::fill_n(out(12)+8,24,0);
         check(bytes==expected,"vector lane mismatch");
         return std::tuple{observe(e),cpu.jump_state(id).mxcsr,bytes};
     }
-    auto fault(bool store) {
-        const auto pc=entry+256+5*store;
+    auto fault(unsigned which) {
+        const auto pc=entry+256+5*which;
+        const auto valid=which<2?12:which<4?3:7;
         std::array<uint8_t,12> tail;
         tail.fill(0x5a);
         cpu.write(edge-tail.size(),tail);
-        cpu.reset_thread(id,{.rip=pc,.rdi=edge-tail.size()});
+        cpu.reset_thread(id,{.rip=pc,.rdi=edge-valid});
         auto e=cpu.run(id,64,forever);
         check(e.reason==Reason::fault && e.state.rip==pc,"faulting vector PC");
         std::array<uint8_t,12> actual;
@@ -158,10 +249,16 @@ struct Test {
 int main(int argc, char** argv) try {
     check(argc==1 || (argc==2 && std::string_view(argv[1])=="--bench"), "usage: cold_vex_test [--bench]");
     auto oracle=unicorn(), trial=fexcore();
-    if (argc==1 && arm_native_active(*trial)) boundary();
+    if (argc==1 && arm_native_active(*trial)) {
+        boundary();
+        scalar_boundary(4);
+        scalar_boundary(8);
+    }
     enable_native_instruction_guard(*trial);
     Test a{*oracle}, b{*trial};
     check(observe(a.step())==observe(b.step()),"initial service");
+    a.stores();
+    b.stores();
     trial->profile_frame(1);
     constexpr unsigned n=128;
     auto start=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
@@ -169,12 +266,12 @@ int main(int argc, char** argv) try {
     auto elapsed=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
     trial->profile_frame(2);
     check(a.dump()==b.dump(),"post-service state");
-    for (unsigned split=1;split<=28;++split) {
+    for (unsigned split=1;split<=32;++split) {
         check(observe(a.step(split))==observe(b.step(split)), "split service");
         check(a.dump()==b.dump(), "split state");
     }
-    for (bool store:{false,true})
-        check(a.fault(store)==b.fault(store),"vector fault");
+    for (unsigned i=0;i<6;++i)
+        check(a.fault(i)==b.fault(i),"vector fault");
     trial->profile_frame(3);
     std::printf("calls=%u cpu_ns=%llu\n",n,elapsed);
 } catch (const std::exception& e) {
