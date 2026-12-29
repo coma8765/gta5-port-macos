@@ -157,7 +157,7 @@ inline void stage_linear_transfer(ScopedWriteSet& journal, const ScopedCopyShade
     if (bytes>(4u<<20) || bytes>budget)
         throw gpu::Error{"scoped_copy_batch_budget",shader.dispatch_offset,0,bytes,"target_slice"};
     std::vector<uint8_t> data(bytes);
-    journal.read_ordered_image(from,data);
+    journal.read_copy_slice(from,data,shader.dispatch_offset);
     if (rg) {
         const auto surface=gpu::color_tiles(to,w,h,gpu::TiledPixelFormat::rg16_float);
         journal.stage_rg16_transfer(surface,feedback_tile(surface,data));
@@ -184,7 +184,7 @@ inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& map
     budget -= op.target.slice_pitch;
     const auto out = op.target.address + op.layer * op.target.slice_pitch;
     std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);
-    journal.read_ordered_image(op.source.address, source);
+    journal.read_copy_slice(op.source.address,source,shader.dispatch_offset);
     if (!engine.gpu_readable(out, target.size()) ||
         engine.memory().read(out, target) != cpu::CopyResult::ok)
         throw std::runtime_error("unreadable_scoped_copy_image");

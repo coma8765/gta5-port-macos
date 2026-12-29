@@ -96,10 +96,12 @@ class ScopedWriteSet {
     struct SplitCopy { gpu::BufferRange slice; size_t pending_offset; };
     std::vector<SplitCopy> split_copies;
     std::vector<gpu::BufferRange> split_views;
+    // Read evidence cannot authorize a later split destination.
+    std::vector<gpu::BufferRange> split_sources;
     std::vector<gpu::BufferRange> dcc_reservations;
     std::vector<gpu::DccSampleLayout> split_attachments;
-    std::vector<gpu::Resource> dcc_inputs;
-    size_t dcc_input_bytes{};
+    std::vector<gpu::Resource> observed_planes;
+    size_t observed_plane_bytes{};
     std::map<uint64_t,std::array<uint8_t,64>> split_matrices;
     std::vector<uint8_t> original, pending;
     std::vector<Surface> surfaces;
@@ -546,6 +548,9 @@ private:
             if (image.end - image.first > 1 &&
                 (!reservations || !reservations->contains(image.range.address,image.range.bytes)))
                 throw std::runtime_error("stale_scoped_dense_reservation");
+        for (auto r : split_sources)
+            if (!reservations || !reservations->contains(r.address,r.bytes))
+                throw std::runtime_error("stale_scoped_copy_reservation");
         for (auto r : split_views)
             if (!reservations || !reservations->contains(r.address,r.bytes))
                 throw std::runtime_error("stale_scoped_copy_reservation");
@@ -636,10 +641,10 @@ private:
 public:
     std::vector<uint8_t> read_dcc_sample(const gpu::DccSampleLayout& layout) try {
         const auto [color,keys,width,height] = layout;
-        if (color.bytes > (16u<<20) - dcc_input_bytes ||
-            keys.bytes > (16u<<20) - dcc_input_bytes - color.bytes)
+        if (color.bytes > (16u<<20) - observed_plane_bytes ||
+            keys.bytes > (16u<<20) - observed_plane_bytes - color.bytes)
             throw gpu::Error{"dcc_sample_budget",0,color.address,color.bytes,"resource"};
-        dcc_input_bytes += color.bytes + keys.bytes;
+        observed_plane_bytes += color.bytes + keys.bytes;
         const auto owners = dcc_owners(layout,false);
         // Never combine the expanded output of a split attachment with
         // unrelated keys (or its published keys with an older color plane).
@@ -662,7 +667,7 @@ public:
             for (auto [address,bytes] : parts) {
                 auto dst = std::span(data).subspan(address-at,bytes);
                 if (!read_target(address,dst)) throw std::runtime_error("unreadable_scoped_copy_image");
-                dcc_inputs.push_back({address,{dst.begin(),dst.end()}});
+                observed_planes.push_back({address,{dst.begin(),dst.end()}});
             }
             return data;
         };
@@ -745,6 +750,39 @@ public:
         if (!read_target(address, data))
             throw std::runtime_error("unreadable_scoped_copy_image");
     }
+
+    // A validated uncompressed copy consumes the complete source slice,
+    // including padding. Forward a complete staged producer as usual. Never
+    // combine a partial pending write with bytes from the original mappings.
+    void read_copy_slice(uint64_t address, std::span<uint8_t> data, size_t offset) try {
+        constexpr size_t tile = 65536;
+        const size_t n = data.size();
+        if (mappings.owns_virtual(address,n) || std::ranges::any_of(writes,[&](const auto& w) {
+                return overlaps(address,n,w.address,w.size);
+            })) return read_ordered_image(address,data);
+        verify_owners();
+        if (closed || !address || !n || n>(4u<<20) || address%tile || n%tile ||
+            address>UINT64_MAX-n || command_alias(address,n))
+            throw std::runtime_error("invalid_scoped_image_input");
+        if (!mappings.covers_virtual(address,n))
+            throw gpu::Error{"scoped_copy_unmapped_range",offset,0,n,"source_slice"};
+        if (!reservations || !reservations->contains(address,n))
+            throw gpu::Error{"scoped_copy_split_mapping",offset,0,n,"source_slice"};
+        if (n > (16u<<20)-observed_plane_bytes)
+            throw gpu::Error{"scoped_copy_batch_budget",offset,0,n,"source_slice"};
+        for (size_t i=0; i<n; i+=tile)
+            if (!mappings.gpu_readable(engine,address+i,tile))
+                throw gpu::Error{"scoped_copy_invalid_tile_owner",offset,0,n,"source_slice"};
+        for (size_t i=0; i<n; i+=tile) {
+            auto part = data.subspan(i,tile);
+            if (!read_target(address+i,part))
+                throw std::runtime_error("unreadable_scoped_copy_image");
+            observed_planes.push_back({address+i,{part.begin(),part.end()}});
+        }
+        observed_plane_bytes += n;
+        split_sources.push_back({address,n});
+        immutable.push_back({address,n});
+    } catch (...) { discard(); throw; }
 
     // Immutable SMEM and texture inputs, or a private initial image for a
     // store. A later store must also pass append's full alias and stale checks.
@@ -1182,7 +1220,7 @@ public:
         // Recheck DCC and compute ownership before reading retained planes.
         // Ordinary journals still diagnose a missing target before a
         // replacement mapping with otherwise identical permissions.
-        if (indexed || !split_matrices.empty() || !dcc_inputs.empty() || !dcc_reservations.empty() || !compute_images.empty())
+        if (indexed || !split_matrices.empty() || !observed_planes.empty() || !dcc_reservations.empty() || !compute_images.empty())
             verify_owners();
         else verify_reservations();
         for (const auto& image : compute_images) check_compute_image(image);
@@ -1231,7 +1269,7 @@ public:
                 memory.read(address,live) != cpu::CopyResult::ok || !std::ranges::equal(live,bytes))
                 throw std::runtime_error("stale_indexed_vertex_buffer");
         }
-        for (const auto& [address,bytes] : dcc_inputs) {
+        for (const auto& [address,bytes] : observed_planes) {
             if (!mappings.gpu_readable(engine,address,bytes.size()) || !matches(address,bytes,true))
                 throw std::runtime_error("stale_scoped_image_input");
         }
