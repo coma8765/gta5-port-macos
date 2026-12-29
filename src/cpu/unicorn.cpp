@@ -1002,6 +1002,7 @@ private:
         if (size >= 5 && size <= store_max_size && possible_store(op,size) &&
             decode_store_imm({op,size}).length == size) return false;
         if (size < 3 || size > checked_vex_max_size) return true;
+        if (possible_insertq(op, size, size)) return false;
         // Wide moves, including stack SIB operands, need checked 32-byte
         // transfers even when Unicorn reports a complete SSE translation.
         if (op[0] == 0xc5 && size >= 4) {
@@ -1030,9 +1031,10 @@ private:
 #endif
 
     static Correction correction(const CheckedEngine& self, uint64_t pc, uint32_t size, const uint8_t* op) {
-        if (!op || (op[0] & 0xfe) == 0xc4) return Correction::vex;
-        if (self.service_stop) return Correction::none;
         const auto offset = pc % 4096;
+        if (!op || (op[0] & 0xfe) == 0xc4 || possible_insertq(op, size, 4096 - offset))
+            return Correction::vex;
+        if (self.service_stop) return Correction::none;
         if (size == 3) {
             if (op[0] == 0x8b && offset <= 4096 - 123 && op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45)
                 return Correction::paeth;

@@ -1,4 +1,4 @@
-"""Generate synthetic integer and VEX instruction bodies for native_differential.cpp."""
+"""Generate synthetic integer and SIMD instruction bodies for native_differential.cpp."""
 from pathlib import Path
 import sys
 
@@ -18,9 +18,13 @@ import native_permute_cases
 import native_scalar_cases
 import native_shift_cases
 import native_sqrt_cases
+import native_sse_moves_cases
+import native_sse_packed_cases
+import native_sse_scalar_cases
 import native_transfer_cases
 import native_widen_cases
 
+SSE_CASES = (native_sse_moves_cases, native_sse_packed_cases, native_sse_scalar_cases)
 FP_CASES = (native_fp_cases, native_fma_cases, native_sqrt_cases, native_conversion_cases)
 
 
@@ -300,6 +304,8 @@ def forms():
     yield from native_masked_cases.forms()
     yield from native_atomic_cases.forms()
     yield from native_endian_cases.forms()
+    for family in SSE_CASES:
+        yield from family.forms()
 
 
 def check_rex_nop_exclusions():
@@ -322,7 +328,7 @@ def check_rex_nop_exclusions():
 def generate(encodings=None):
     check_rex_nop_exclusions()
     check_vaes_exclusions()
-    for encoded in (*native_packed_cases.excluded(), *(e for family in FP_CASES for e in family.excluded()),
+    for encoded in (*native_packed_cases.excluded(), *(e for family in FP_CASES + SSE_CASES for e in family.excluded()),
                     *native_permute_cases.excluded(), *native_transfer_cases.excluded(),
                     *native_atomic_cases.excluded(), *native_endian_cases.excluded(),
                     *native_masked_cases.excluded(), *native_arithmetic_cases.excluded(),
@@ -333,8 +339,9 @@ def generate(encodings=None):
             lower(i)
         except Unsupported:
             continue
-        raise ValueError('unexpected VEX acceptance: ' + encoded)
+        raise ValueError('unexpected instruction acceptance: ' + encoded)
     fp_forms = {e for family in FP_CASES for e in family.forms()}
+    legacy = {e for family in SSE_CASES for e in family.forms()}
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms() if encodings is None else encodings):
         raw = bytes.fromhex(encoded)
@@ -363,7 +370,7 @@ def generate(encodings=None):
         if indirect:
             yield '        m.next = target;'
         yield '        m.ok = true;'
-        flags = f'{str(indirect).lower()}, {str(encoded in fp_forms).lower()}'
+        flags = f'{str(indirect).lower()}, {str(encoded in fp_forms).lower()}, {str(encoded in legacy).lower()}'
         yield '    }, {' + ','.join(map(str, raw)) + '}, ' + f'{len(raw)}, {flags}}},'
     yield '};'
 

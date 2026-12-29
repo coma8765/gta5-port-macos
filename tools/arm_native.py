@@ -19,6 +19,7 @@ from fex_regions_aot import (decoder, REG, LIMIT, valid_text_range, literal, Uns
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
+import native_legacy
 import native_masked
 import native_moves
 import native_packed
@@ -36,6 +37,8 @@ def lower(i, operand=None):
     if i.mnemonic in CHECKED_EXITS:
         raise Unsupported
     if not i.mnemonic.startswith('v'):
+        if i.mnemonic in native_legacy.OPS and i.modrm_offset:
+            return native_legacy.lower(i, operand)
         return integer(i, operand)
     if i.mnemonic in native_moves.OPS:
         return native_moves.lower(i, operand)

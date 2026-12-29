@@ -3,7 +3,10 @@
 #include "arm_fp.hpp"
 #include "arm_moves.hpp"
 #include "arm_masked.hpp"
-#include "arm_packed.hpp"
+#include "arm_sse_moves.hpp"
+#include "arm_sse_packed.hpp"
+#include "arm_sse_scalar.hpp"
+#include "native_insertq.hpp"
 #include "guest_integer.hpp"
 #include "native_reference.hpp"
 #include <cstdio>
@@ -59,7 +62,7 @@ struct Model : State {
     bool cond(unsigned cc) const { return integer::cond(flags,cc); }
 };
 #include "native_permute.hpp"
-struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect, fp_modes; };
+struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect, fp_modes, legacy; };
 #include "native_differential.hpp"
 
 const Op& fp_op(std::initializer_list<uint8_t> bytes) {
@@ -172,6 +175,35 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
     check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
 }
 
+void seed_sse(const Op& op, Model& m, uc_engine* u, unsigned k) {
+    const std::string_view name(op.name);
+    if (k != 62) {
+        // Aligned m128 and unaligned addresses within one accessible page.
+        m.r[7] = data + 32 + (k == 61);
+        if (name.starts_with("movdqa ")) m.r[8] = 8;
+        check(uc_reg_write(u,UC_X86_REG_RDI,&m.r[7]));
+        check(uc_reg_write(u,UC_X86_REG_R8,&m.r[8]));
+    }
+    if (name.starts_with("cvt")) {
+        // Repeat each signed tie and limit in every guest rounding mode.
+        constexpr double values[]{-2.5,-1.5,1.5,2.5,0x1p31,-0x1p31,0x1p63,-0x1p63,
+                                  INFINITY,-INFINITY,NAN,0x1p-140};
+        if (k < 4*std::size(values)) {
+            const double v = values[k/4];
+            for (unsigned i : {1,9}) {
+                m.lo[i][0] = name.starts_with("cvtsd") ? std::bit_cast<uint64_t>(v)
+                                                        : std::bit_cast<uint32_t>(float(v));
+                m.r[i] = k < 4 ? 16777217 : k < 8 ? INT64_MIN : m.r[i];
+                check(uc_reg_write(u,UC_X86_REG_XMM0+i,m.lo[i]));
+                check(uc_reg_write(u,regs[i],&m.r[i]));
+            }
+            m.mxcsr |= (k & 3) << 13;
+        }
+        if (k == 60) m.mxcsr &= ~0x80u;
+        check(uc_reg_write(u,UC_X86_REG_MXCSR,&m.mxcsr));
+    }
+}
+
 bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsigned length) {
     auto* u = mem.u;
     uint64_t next{};
@@ -213,6 +245,7 @@ int main() try {
     for (unsigned i = 0; i < std::size(ops); ++i)
         check(uc_mem_write(u,address(i),ops[i].bytes,ops[i].length));
     check_crypto(u);
+    check_insertq(u, code + code_size + 5*4096 + 2048);
     unsigned accepted = 0, declined = 0;
     // Cross product, including opposite NaN signs, unequal quiet/signaling
     // payloads, 0/0, Inf/Inf, gradual underflow and overflow. Every valid
@@ -286,6 +319,7 @@ int main() try {
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
+                if (op.legacy) seed_sse(op,m,u,k);
                 if (atomic && k != 62) {
                     // Align both RDI and RDI+R8*8 for the widest update.
                     m.r[7] = data + 32;

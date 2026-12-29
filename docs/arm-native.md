@@ -1098,6 +1098,16 @@ Memory VAESENC, VAESENCLAST, VAESDEC and VAESDECLAST read the explicit first sou
 
 For register VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler requires the first source to equal the destination and the upper destination to be zero. A failed guard or unavailable host feature leaves guest state unchanged. Each accepted instruction still costs one guest charge.
 
+### Legacy SSE and MMX
+
+Legacy SSE reads the old destination for destructive operations and preserves the high YMM half on every XMM write. A graph publishes any pending scalar before a legacy helper can read or replace it. Packed operations and MOVDQA require aligned memory in the native path. MOVDQU and the narrow transfers use their exact operand widths without an alignment requirement. A failed grant or alignment check returns to the checked engine at the instruction.
+
+The immediate INSERTQ correction reads the two explicitly encoded registers. It keeps the unused high qword and ignores the upper two bits of each selector. Undefined bit ranges stay with the checked engine. The correction does not change CPUID. Scalar conversions use the supplied guest rounding mode. The dispatcher can withhold MXCSR when the floating-point environment is unavailable, and arithmetic outside the supported mode stays checked.
+
+MMX borrows the physical x87 registers through a dispatch-local X87Bank. Its first use imports the checked thread's ten-byte FP registers, status and tags after any memory grant. The register index is independent of TOP. The adapter matches the checked engine's low-64-bit writes and retains the two remaining bytes. MMX entry resets TOP and marks all slots nonempty. The checked PMADDUBSW helper leaves TOP and tags alone, so that form requires an already active MMX state for native execution.
+
+Every native exit publishes the modified physical slots and stack metadata before a checked instruction, service or thread switch. The next entry imports again on demand, including after EMMS or an x87 operation. The existing session bank and checkpoint layout are unchanged. Missing state and pending unmasked x87 exceptions stay checked. The synthetic cpu.native_mmx fixture compares both engines over register aliases, page boundaries, partial retirement and checked EMMS / FLD1 transitions.
+
 ### Per-frame runtime checks
 
 Check an experimental ARM run with Python 3.10 or later. Supply the expected

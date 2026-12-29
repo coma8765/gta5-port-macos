@@ -41,6 +41,16 @@ FORMS = """
     c4e2e8f5c1 c4e2e8f5d1 f3480fbcc1 f3480fbcc9 480fc8 480fabd0 480fabd2
 """.split()
 
+# Legacy XMM2 transfers and packed inputs at [rdi]. Keep the guest widths
+# independent of the decoder so an over-read fails at the last legal byte.
+LEGACY = {
+    2: '660fc417ff',                                  # PINSRW
+    4: '660f6e17 660f7e17 f30f1017 f30f1117',         # MOVD, MOVSS
+    8: 'f30f7e17 660fd617 0f1617 0f1717 0f1217 0f1317 f20f1017 f20f1117',  # MOVQ, MOVHPS/LPS, MOVSD
+    16: '660f6f17 660f7f17 f30f6f17 f30f7f17 '        # MOVDQA, MOVDQU
+        '660fd517 660fdb17 660f6017 660f5617',         # PMULLW, PAND, PUNPCKLBW, ORPD
+}
+
 
 def generate(header, image):
     rows = [dict(pc=0x100000 + 16*j, hex=form+'0f0b', retired=1)
@@ -50,6 +60,9 @@ def generate(header, image):
         pc = 0x100000 + 16*len(rows)
         disp = 0x200ff0 - (pc + 3 + len(opcode + imm)//2 + 4)
         rows.append(dict(pc=pc, hex=opcode + disp.to_bytes(4, 'little').hex() + imm + '0f0b', retired=1))
+    for width, forms in LEGACY.items():
+        for raw in forms.split():
+            rows.append(dict(pc=0x100000 + 16*len(rows), hex=raw+'0f0b', retired=1, legacy_width=width))
     # BSWAP RBX makes duplicate retirement on a memory retry observable.
     chunks = [dict(pc=r['pc'], hex='480fcb'+r['hex'], retired=1) for r in rows]
     blocks, spans, observed = inventory(chunks, len(chunks))
@@ -63,11 +76,15 @@ def generate(header, image):
         if bytes(i.bytes) != raw[:-2] or edges != [pc+i.size] or pc+i.size in blocks:
             raise ValueError('incorrect instruction or trap boundary')
         width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 0)
+        legacy = 'legacy_width' in row
+        if legacy and width != row['legacy_width']:
+            raise ValueError(f'incorrect {i.mnemonic} memory width')
         store = any(a.type == X86_OP_MEM and writes_memory(i.mnemonic, k)
                     for k, a in enumerate(i.operands))
         relative = any(a.type == X86_OP_MEM and i.reg_name(a.mem.base) == 'rip' for a in i.operands)
         raw = bytes(prefix[0].bytes) + raw
-        entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {int(relative)}, {int(store)}, {{{",".join(map(str, raw))}}}}},')
+        entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {int(relative)}, {int(store)}, '
+                       f'{int(legacy)}, {{{",".join(map(str, raw))}}}}},')
     header.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
     image.write_text('\n'.join(entries) + '\n')
 

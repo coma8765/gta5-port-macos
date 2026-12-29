@@ -16,6 +16,7 @@
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
 #include "arm_native.hpp"
+#include "checked_x87.hpp"
 #include "native_service_text.hpp"
 #endif
 #include "fex_checked_plan.hpp"
@@ -1549,9 +1550,10 @@ struct FexExecutor::Impl {
                         fp_enabled = !fpcr && (fp.mxcsr & ~63u) == 0x1f80;
                     }
                     uint32_t status = fp_enabled ? fp.mxcsr : 0;
+                    arm_native::X87Bank x87(uc, arm_native::transfer_x87);
                     n = arm->execute(b, memory, cpu.gregs, cpu.xmm.sse.data, cpu.avx_high,
                                      status, modified, current,
-                                     r.pc, available, r.stop, r.service, r.cancelled, scoped_ss);
+                                     r.pc, available, r.stop, r.service, r.cancelled, scoped_ss, false, nullptr, &x87);
                     if (n) {
                         if (compact) compact_flags = current;
                         else ctx->SetFlagsFromCompactedEFLAGS(thread, current);
@@ -3232,8 +3234,9 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
         scalar = r.scalar;
 #endif
     using Exit = arm_native::Exit;
+    arm_native::X87Bank x87(uc, arm_native::transfer_x87);
     const auto reason = x.arm->run(bank, x.memory, r.stop, r.service, r.cancelled,
-                                   r.gpu_pending, x.scoped_ss, &bridge, step, scalar);
+                                   r.gpu_pending, x.scoped_ss, &bridge, step, scalar, &x87);
     fesetenv(&env);
     r.pc = bank.pc;
     r.remaining = bank.left + bounded;

@@ -6,6 +6,13 @@ from typing import Optional
 import re
 
 from fex_regions_aot import X86_OP_MEM, X86_OP_REG
+from native_legacy import OPS as LEGACY
+
+
+def vector_instruction(i):
+    # Legacy SSE helpers also observe the resident XMM bank. Treat unknown
+    # lane use conservatively, including a destructive destination read.
+    return i.mnemonic.startswith('v') or i.mnemonic in LEGACY
 
 
 @dataclass(frozen=True)
@@ -87,7 +94,7 @@ def plan(graph, blocks, hits, *, transfer=False):
     outside and each unfamiliar vector operation observes the entire bank.
     """
     events = [[move(i, body) or barrier(i, body, transfer)
-               for i, body, _, _ in blocks[node.pc] if i.mnemonic.startswith('v')]
+               for i, body, _, _ in blocks[node.pc] if vector_instruction(i)]
               for node in graph.nodes]
     parents = [[] for _ in graph.nodes]
     incoming, outgoing = [0]*len(events), [0]*len(events)

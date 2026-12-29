@@ -3,7 +3,7 @@ import re
 from functools import reduce
 from operator import or_
 
-from graph_scalar import vector_effects
+from graph_scalar import vector_effects, vector_instruction
 from native_region import FLAGS, GPR, modified
 
 GPRS = FLAGS - 1
@@ -53,7 +53,7 @@ def effects(i, body, out, cc):
     if cc is not None or any(x in text for x in ('m.flags', 'm.cond(')) or i.mnemonic in (
             'inc', 'dec', 'lock inc', 'lock dec', 'shl', 'shr', 'sar'):
         uses |= FLAGS
-    if i.mnemonic.startswith('v'):
+    if vector_instruction(i):
         reads, writes = vector_effects(i, body)
         uses |= reads
         defs |= writes
