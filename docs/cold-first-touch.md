@@ -125,7 +125,7 @@ caller synchronously. Guest quanta remain serialized.
 
 ```text
 Cold owner
-  MOV / CALL / RET -> dispatch-local RW range -> full-width access
+  MOV / CALL / RET -> local range with matching rights -> full-width access
                        miss -> checked window -> decline at exact PC
   E8 -> FF25 -> live slot, stack and helper policy
                        hit -> update XMM0 -> checked RET -> continuation
@@ -134,8 +134,8 @@ Cold owner
   child -> persistent worker -> park / wake on same host -> release
 ```
 
-The cold owner borrows RW ranges only for one exclusive run. Every access
-checks the full width against its range. The underlying window checks page
+The cold owner borrows ranges for one exclusive run. Every access checks
+its full width against a matching range. The underlying window checks page
 rights, GPU fences, watches and mapping epochs on a miss. Unaligned MOV
 uses an ordered copy after proving all bytes. Local ranges are cleared
 before calling a service. A paused mapping change invalidates the retained
@@ -168,13 +168,16 @@ push respectively. For each prefix use these identities.
 | Count | Calculation |
 |---|---|
 | Resolution attempts | `reuse + proofs` |
-| Local writable range hits | `reuse` |
+| Local writable range hits | `reuse - read_reuse` |
+| Local read-only range hits | `read_reuse` |
 | Epoch-checked window hits | `proofs - refills` |
 | Successful backing and rights refills | `refills - denied` |
 | Failed window requests | `denied` |
 | Local writable range publications | `grants` |
+| Local read-only range publications | `read_grants` |
 
-A successful read-only proof need not publish a writable range.
+With both publication counters, `proofs = grants + read_grants + denied`.
+Earlier traces omit the read-only fields.
 `stack_guard` and `vector_guard` count rejections before a resolution.
 `unaligned` counts ordered scalar copies. The helper's live import slot
 uses the ordinary TLB. Its reads, fills and denials appear under `slots`,
@@ -231,6 +234,41 @@ Per-proof timers were disabled.
 A separate process with both diagnostics enabled measured 919.6 µs
 for split runs. This illustrates why proof clocks belong in a separate
 diagnostic. The count-only trace also has overhead.
+
+### Read-only local grants
+
+Four local slots retain writable extents. One separate slot can borrow
+the exact current window for reads. A read proof may cover ordinary
+read-only RAM or only the pages validated during a GPU fence or mixed
+permissions. The slot points at live storage. It grants no immutability,
+and writes skip it entirely. The owner clears all five slots before
+calling a helper. Even a read following an accepted helper must probe
+the current window again.
+
+`cpu.cold_grants` tests read-to-write revalidation, a denied store without
+modification, a protected second page, a GPU read watch installed during
+a helper, and replacement backing at the same address. The benchmark
+uses the same commands as above with per-proof timers off. Signed Release
+processes ran in 18 groups, cycling all six launch orders. Each value is
+the median of 18 process medians in thread CPU µs for 4,096 iterations.
+The middle control forces inlining of `Access::resolve` and `query` on
+the earlier owner to isolate the additional slot.
+
+| Loop | Earlier owner | Earlier, inlined | Read slot, inlined |
+|---|---:|---:|---:|
+| Writable source | 89.5 | 89.3 | 87.6 |
+| Read-only source | 92.1 | 92.3 | 89.3 |
+| Read-only source and colliding writable destination | 145.9 | 142.3 | 141.5 |
+| Split runs, writable source | 117.7 | 120.0 | 120.1 |
+| Split runs, read-only source | 120.6 | 122.0 | 120.2 |
+| Split runs, copy | 188.4 | 180.1 | 187.1 |
+
+For the repeated read-only source, window probes fell from 4,096 to one
+per batch. The new code was faster in 15 of 18 groups versus the inlined
+control. The split runs expire every grant after one iteration. The
+split writable case regressed against the earlier owner. The copy case
+uses source and destination four guest pages apart. These shared-host
+diagnostics measure synthetic loops only.
 
 ### Synthetic checks
 

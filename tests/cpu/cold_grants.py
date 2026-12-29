@@ -17,13 +17,16 @@ def run(trace):
     grants = rows('ARM_COLD_GRANTS')
     services = rows('ARM_COLD_SERVICES')
     clocks = rows('ARM_COLD_MEMORY')
-    if len(cpu) != 8 or len(services) != 8 or len(grants) != 8*trace:
+    if len(cpu) != 13 or len(services) != 13 or len(grants) != 13*trace:
         raise RuntimeError('missing owner or wrong trace mode')
     for i, g in enumerate(grants):
         if g['frame'] != i+1:
             raise RuntimeError('missing grant boundary')
         def total(field):
             return sum(g[k+'_'+field] for k in ('scalar', 'vector', 'stack', 'service'))
+        if (total('read_reuse') > total('reuse') or
+                total('grants')+total('read_grants')+total('denied') != total('proofs')):
+            raise RuntimeError('missing or duplicated access')
         if (cpu[i]['memory'] != g['stack_guard']+g['vector_guard']+total('denied')-g['service_denied']
                 or g['handoffs'] != services[i]['calls']+services[i]['declined']):
             raise RuntimeError('owner denial or handoff mismatch')
@@ -49,7 +52,7 @@ for n in (1, 2):
            vector_reuse=1, vector_proofs=0, stack_reuse=1, stack_proofs=1,
            stack_refills=2-n, stack_grants=1)
 expect(3, unaligned=2, vector_guard=1, stack_guard=1, vector_proofs=0, stack_proofs=0)
-expect(4, scalar_proofs=2, scalar_refills=2, scalar_denied=1, scalar_grants=0)
+expect(4, scalar_proofs=2, scalar_refills=2, scalar_denied=1, scalar_grants=0, scalar_read_grants=1)
 expect(5, scalar_proofs=1, scalar_refills=1, scalar_denied=1, scalar_grants=0)
 for n in (6, 7):
     expect(n, slots=1, slot_fills=7-n, slot_denied=0, handoffs=1, revoked=1,
@@ -57,3 +60,11 @@ for n in (6, 7):
            scalar_proofs=7-n, scalar_reuse=0, scalar_refills=0)
 expect(8, slots=1, slot_fills=1, slot_denied=1, service_proofs=0, handoffs=0,
        stack_proofs=1, stack_denied=0)
+for n in (9, 10):
+    expect(n, scalar_proofs=2, scalar_refills=2, scalar_read_grants=1, scalar_read_reuse=1,
+           vector_read_reuse=1, vector_proofs=0, scalar_denied=n-9, scalar_grants=10-n)
+expect(11, scalar_proofs=2, scalar_read_grants=1, scalar_read_reuse=0,
+       scalar_denied=1, service_grants=1, handoffs=1, revoked=2)
+expect(12, scalar_proofs=2, scalar_read_grants=1, scalar_read_reuse=0, scalar_denied=1)
+expect(13, scalar_proofs=3, scalar_read_grants=1, scalar_read_reuse=1,
+       vector_read_reuse=1, scalar_denied=2)

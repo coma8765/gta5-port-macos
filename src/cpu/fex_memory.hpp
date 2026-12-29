@@ -200,6 +200,13 @@ public:
         template<class Visitor> void borrow_writable(const FexMemory& owner, Visitor visit) const {
             if (grant == owner.data_epoch) visit(start, size, host);
         }
+        // The cold owner keeps read-only and writable grants separate.
+        // A read proof may span pages with different write permissions.
+        // Its extent is valid only for reads within this exclusive run.
+        template<class Visitor> void borrow_current(const FexMemory& owner, Visitor visit) const {
+            if ((grant & ~read_only) == owner.data_epoch)
+                visit(start, size, host, grant == owner.data_epoch);
+        }
         // Borrow only for this operation. access<false> grants reads only.
         template<bool Write>
         [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width,

@@ -17,7 +17,7 @@ struct AccessStats {
 struct GrantTrace {
     enum Source { scalar, vector, stack, service, count };
     struct Counts {
-        uint64_t reuse{}, proofs{}, refills{}, denied{}, grants{};
+        uint64_t reuse{}, proofs{}, refills{}, denied{}, grants{}, read_grants{}, read_reuse{};
     };
     std::array<Counts,count> by_source{};
     uint64_t stack_guard{}, vector_guard{}, unaligned{}, slots{}, slot_fills{}, slot_denied{},
@@ -30,24 +30,38 @@ struct GrantTrace {
                      "vector_reuse=%llu vector_proofs=%llu vector_refills=%llu vector_denied=%llu vector_grants=%llu "
                      "stack_reuse=%llu stack_proofs=%llu stack_refills=%llu stack_denied=%llu stack_grants=%llu "
                      "service_reuse=%llu service_proofs=%llu service_refills=%llu service_denied=%llu service_grants=%llu "
+                     "scalar_read_grants=%llu scalar_read_reuse=%llu vector_read_grants=%llu vector_read_reuse=%llu "
+                     "stack_read_grants=%llu stack_read_reuse=%llu service_read_grants=%llu service_read_reuse=%llu "
                      "stack_guard=%llu vector_guard=%llu unaligned=%llu slots=%llu slot_fills=%llu slot_denied=%llu "
                      "handoffs=%llu revoked=%llu\n",frame,
                      a.reuse,a.proofs,a.refills,a.denied,a.grants,
                      v.reuse,v.proofs,v.refills,v.denied,v.grants,
                      s.reuse,s.proofs,s.refills,s.denied,s.grants,
                      h.reuse,h.proofs,h.refills,h.denied,h.grants,
+                     a.read_grants,a.read_reuse,v.read_grants,v.read_reuse,
+                     s.read_grants,s.read_reuse,h.read_grants,h.read_reuse,
                      stack_guard,vector_guard,unaligned,slots,slot_fills,slot_denied,handoffs,revoked);
     }
 };
 
-// One exclusive run. A writable window proves the entire extent, not just a
-// previously observed address. Revoke before lending the owner to a helper.
+// One exclusive run. Keep each window's proven extent and rights.
+// Revoke before lending the owner to a helper.
 // Only the epoch-checked WindowCache can outlive this scope.
 class Access {
     FexMemory& memory;
     arm_native::WindowCache& windows;
-    struct Grant { uint64_t base{}, bytes{}; uint8_t* host{}; };
+    struct Grant {
+        uint64_t base{}, bytes{};
+        uint8_t* host{};
+        uint8_t* hit(uint64_t address, unsigned width) const {
+            const auto offset=address-base;
+            return width && width<=bytes && offset<=bytes-width ? host+offset : nullptr;
+        }
+    };
     std::array<Grant, 4> grants{};
+    // A read-only source cannot displace the writable destination of a
+    // copy, even when both pages use the same direct-mapped slot.
+    Grant readable{};
     AccessStats& stats;
     GrantTrace* trace;
 
@@ -56,8 +70,8 @@ public:
            GrantTrace* trace=nullptr)
         : memory(memory), windows(windows), stats(stats), trace(trace) {}
 
-    uint8_t* resolve(uint64_t address, unsigned width, bool write,
-                     GrantTrace::Source source=GrantTrace::scalar) {
+    [[gnu::always_inline]] uint8_t* resolve(uint64_t address, unsigned width, bool write,
+                                           GrantTrace::Source source=GrantTrace::scalar) {
         // Keep the untraced resolver independent of the ledger.
         if (trace) [[unlikely]] return query<true>(address,width,write,source);
         return query<false>(address,width,write,source);
@@ -65,16 +79,20 @@ public:
 
 private:
     template<bool Collect>
-    uint8_t* query(uint64_t address, unsigned width, bool write, GrantTrace::Source source) {
+    [[gnu::always_inline]] uint8_t* query(uint64_t address, unsigned width, bool write, GrantTrace::Source source) {
         auto& grant = grants[(address >> 12) % grants.size()];
-        const auto offset = address - grant.base;
-        if (width && width <= grant.bytes && offset <= grant.bytes - width) {
+        auto* hit=grant.hit(address,width);
+        if (!hit && !write) {
+            hit=readable.hit(address,width);
+            if constexpr (Collect) trace->by_source[source].read_reuse+=hit!=nullptr;
+        }
+        if (hit) {
             if constexpr (Collect) ++trace->by_source[source].reuse;
 #ifdef PS5_ARM_MEMORY_STATS
             ++stats.reuse;
 #endif
-            assert(memory.check_direct(address, width, write) == grant.host + offset);
-            return grant.host + offset;
+            assert(memory.check_direct(address, width, write) == hit);
+            return hit;
         }
 #ifdef PS5_ARM_MEMORY_STATS
         const auto start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
@@ -88,9 +106,14 @@ private:
             ++trace->by_source[source].proofs;
             trace->by_source[source].denied+=!p;
         }
-        if (p) window.borrow_writable(memory, [&](uint64_t base, uint64_t bytes, uint8_t* host) {
-            grant = {base, bytes, host};
-            if constexpr (Collect) ++trace->by_source[source].grants;
+        if (p) window.borrow_current(memory, [&](uint64_t base, uint64_t bytes, uint8_t* host, bool writable) {
+            if (writable) {
+                grant = {base, bytes, host};
+                if constexpr (Collect) ++trace->by_source[source].grants;
+            } else {
+                readable = {base, bytes, host};
+                if constexpr (Collect) ++trace->by_source[source].read_grants;
+            }
         });
 #ifdef PS5_ARM_MEMORY_STATS
         stats.mapping_ns += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start;
@@ -169,8 +192,10 @@ public:
         if (trace) {
             ++trace->handoffs;
             for (const auto& grant:grants) trace->revoked+=grant.bytes!=0;
+            trace->revoked+=readable.bytes!=0;
         }
         grants = {};
+        readable = {};
         if (!run.invoke(run, plt, slot, trap, rsp-8, static_cast<uint8_t*>(bank.lo))) {
             ++stats.declined;
             return true;
