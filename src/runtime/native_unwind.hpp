@@ -2,7 +2,6 @@
 
 #include "loader/native_image.hpp"
 #include "runtime/native_text.hpp"
-#include <algorithm>
 
 namespace ps5::runtime {
 // Accept only the x86-64 v1 zR layout. Check the binary search table against
@@ -15,11 +14,8 @@ inline std::string_view unwind_starts(const NativeText& text, auto add) {
     constexpr auto unsupported = "unwind-unsupported";
     if (h.flags != 4 || h.filesz < 12 || h.filesz > h.memsz || h.filesz > 12 + 8 * 500000)
         return unsupported;
-    auto load = std::ranges::find_if(m.segments, [&](const auto& s) {
-        return s.flags == 4 && h.vaddr >= s.vaddr && s.filesz >= h.filesz &&
-               h.vaddr - s.vaddr <= s.filesz - h.filesz;
-    });
-    if (load == m.segments.end()) return unsupported;
+    const auto& load = text.unwind_load;
+    if (!load) return unsupported;
     try {
         loader::native_backing(m, text.snapshot, h.vaddr, h.filesz, h.offset, "unbacked_unwind");
     } catch (const std::runtime_error&) {

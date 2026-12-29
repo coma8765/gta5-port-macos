@@ -124,6 +124,23 @@ def run(tool, root):
     assert facts.read_bytes() == b"keep" and not output.exists()
     facts.unlink()
 
+    # Unrelated writable bytes, BSS and padding never enter the table snapshot.
+    tables = root / "tables"
+    for flags in (4, 6):
+        data = bytearray(elf(kind=2, second=RX+4096))
+        struct.pack_into("<I", data, 64 + 3*56 + 4, flags)
+        entry.write_bytes(data)
+        subprocess.run([tool, folder, output, "--tables", tables], env=env, check=True,
+                       capture_output=True, timeout=5)
+        assert output.read_bytes() == CODE
+        assert tables.read_bytes() == (struct.pack("<QQ", RX+4096, 2) + b"\xcc\xc3" if flags == 4 else b"")
+        assert not tables.stat().st_mode & 0o077
+        output.unlink()
+        result = subprocess.run([tool, folder, output, "--tables", tables], env=env,
+                                capture_output=True, timeout=5)
+        assert result.returncode == 1 and not output.exists() and tables.exists()
+        tables.unlink()
+
     entry.write_bytes(elf(kind=2))
     invoke(base=RX)
     entry.write_bytes(self_image())
