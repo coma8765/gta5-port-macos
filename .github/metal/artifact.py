@@ -5,10 +5,10 @@ REPO = 'coma8765/gta5-port-macos'
 OWNER = REPO.split('/')[0]
 CLI = 'ps5-cli-macos-arm64.zip'
 LIMIT = 100 * 1024 * 1024
-REQUEST = rb'([0-9a-f]{32}) (check|photo|video) ([1-9][0-9]{0,14}) ([1-9][0-9]{0,14}) ([0-9a-f]{64}|[0-9a-f]{40}) ([0-9]{10})'
+REQUEST = rb'([0-9a-f]{32}) (check|photo|video|build) ([1-9][0-9]{0,14}) ([1-9][0-9]{0,14}) ([0-9a-f]{64}|[0-9a-f]{40}) ([0-9]{10})'
 
 
-def select(build, items, number, sha, media):
+def verify_build(build, number, sha):
     if not (build['path'] == '.github/workflows/macos.yml'
             and build['event'] == 'pull_request'
             and build['actor']['login'] == OWNER
@@ -17,6 +17,10 @@ def select(build, items, number, sha, media):
             and any(pr['number'] == number and pr['base']['ref'] == 'master'
                     and pr['head']['sha'] == sha for pr in build['pull_requests'])):
         raise ValueError('Wrong PR build')
+
+
+def select(build, items, number, sha, media):
+    verify_build(build, number, sha)
     files = []
     for name in ['metal-' + sha] + ([CLI] if media else []):
         matches = [item for item in items if item['name'] == name]

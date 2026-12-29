@@ -1,11 +1,21 @@
-# Physical Metal runner
+# Physical M1 Pro runner
 
-The macOS checks workflow builds the two GPU tests on macos-26. It uploads
-`metal-<PR head SHA>` from the same Release tree as the CLI and GUI. Like
-the other checks, the checkout includes GitHub's simulated merge with master.
-The physical job needs a successful Build. It can run alongside CPU tests
-and the benchmark. Build and GitHub queue time are separate from its five
-minute timeout. No host binaries or default branch artifacts are substituted.
+The macOS workflow builds same-repository owner PRs against master on the
+physical M1 Pro. The Mac independently verifies the open PR and active run,
+then fetches the exact PR head by SHA. Other PRs, master pushes and manual
+runs use macos-26. Hosted PR builds use GitHub's simulated merge.
+
+One runner registration and a synchronous host worker serialize builds,
+Metal and previews. Ninja can use six compiler processes inside a build.
+The physical job limit is five minutes, excluding queue time. Superseding
+a PR run cancels its Actions jobs. A native operation already in progress
+can finish before the worker accepts another request.
+
+Build publishes the checks archive, CLI, GUI and `metal-<PR head SHA>`.
+Hosted test shards restore the physical build's source and binary paths
+for CTest. Benchmark stays on macos-26 and measures synthetic FEX startup
+using the published CLI. Its queue and the build are outside the timed
+session. The physical Metal job downloads the published probes after Build.
 
 For same-repository owner PRs into master, apply one label at a time.
 
@@ -19,8 +29,7 @@ The label workflow uses the latest macOS PR run for the exact head.
 Wait for Build to finish before requesting a preview. If the artifact
 expired, rerun the build. The bot reports the build, digest and timings,
 folds older reports of the same kind and removes the request label.
-One physical job runs at a time with one pending slot. A newer request
-can replace the pending one. Checks remain optional.
+A newer label request can replace a pending label request. Checks remain optional.
 
 ## Trust and coverage
 
@@ -32,8 +41,7 @@ digests and executable signatures. Ad hoc signatures verify integrity
 and do not authenticate the contributor. Only trusted owner PRs qualify.
 
 A logged-in macOS LaunchAgent initiates the pipe. The container has no
-host mounts, Podman socket or SSH access. Each request uses a new temporary
-directory. The GPU probes run under gpu.sb. The CLI also uses preview.sb
+host mounts, Podman socket or SSH access. GPU checks use fresh temporary directories. The GPU probes run under gpu.sb. The CLI also uses preview.sb
 for the private image, shaders and qualification subprocesses. Treat the
 Mac as trusted CI infrastructure. Do not enable untrusted fork jobs.
 The runner uses installed copies of the scripts, independent of PR contents.
@@ -55,6 +63,23 @@ The CLI performs correctness qualification for these sampling requests
 and omits synthetic throughput measurements. Captures stay in
 `~/ps5-metal-ci/captures/<request-id>/` on the Mac. Only timing and the
 relative location appear in the public PR.
+
+## Native build prerequisites
+
+Use Xcode 26.5, Rosetta, Homebrew CMake, Ninja and zstd. Prepare
+`/private/tmp/ps5-m1-ci` (mode 0700, owned by the runner account).
+Stage the same fixture-tools directory, build/deps/unicorn wheel contents,
+build/deps/unicorn-2.1.4.tar.gz and stb_vorbis.c as in macos.yml, with
+stb_vorbis.c at the workspace root. Prewarm the pinned FEX and checked
+Unicorn prefixes using the Release configuration in build.sh on this
+toolchain. Refresh the prefixes after recipe or SDK changes. The sandbox
+has no network access during compilation. Missing dependencies fail the
+job. Check build.log in the workspace for diagnostics.
+
+The worker synchronizes sources by checksum and reuses Ninja build state.
+Keep the workspace private and dedicated to this repository. Reprovision
+it if macOS clears temporary storage. Only the packaged outputs go back
+to Podman. The private preview inputs are outside the build sandbox.
 
 ## Installation
 

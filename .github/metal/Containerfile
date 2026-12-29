@@ -1,6 +1,6 @@
 FROM ghcr.io/actions/actions-runner@sha256:73f9d0dfeb4407929795093a3dc9097fda582646610d445b28860e294e020b93
 USER root
-COPY guard.sh guard.py register.sh client.py wire.py artifact.py /opt/metal/
+COPY guard.sh guard.py register.sh client.py build_client.py wire.py artifact.py /opt/metal/
 RUN chmod 0555 /opt/metal/*.sh
 ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/metal/guard.sh
 USER runner

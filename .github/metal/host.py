@@ -13,6 +13,7 @@ scripts = Path(__file__).resolve().parent
 sys.path.insert(0, str(scripts))
 from artifact import REQUEST
 from receive import prepare
+from builder import build
 
 root = Path.home() / 'ps5-metal-ci'
 game = Path.home() / 'awbench'
@@ -110,6 +111,10 @@ def serve(key, mode, run_id, number, sha, expires):
         deadline = start + min(265, int(expires) - time.time())
         if deadline <= start:
             raise TimeoutError('expired CI request')
+        if mode == 'build':
+            stage = 'M1 Release build'
+            message = build(key, run_id, number, sha, deadline)
+            return dict(reply, message=message, ok=True, seconds=time.monotonic()-start)
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)/'checks'
             work.mkdir()

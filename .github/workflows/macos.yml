@@ -28,19 +28,29 @@ defaults:
 jobs:
   build:
     name: Build
-    runs-on: macos-26
-    timeout-minutes: 60
+    # One registered runner and a single synchronous native worker share the Mac.
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request' &&
+      github.repository == 'coma8765/gta5-port-macos' &&
+      github.actor == github.repository_owner &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'master') && 'ps5-metal-m1' || 'macos-26' }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'master' && 5 || 60 }}
     outputs:
       shards: ${{ steps.inputs.outputs.shards }}
+      physical: ${{ steps.inputs.outputs.physical }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
       FIXTURE_TOOLS: ${{ github.workspace }}/fixture-tools
     steps:
       - uses: actions/checkout@v7
+        if: runner.os == 'macOS'
         with:
           persist-credentials: false
       - name: Test Metal artifact verification and runner guards
+        if: runner.os == 'macOS'
         run: python3 -B -m unittest discover -s .github/metal
       - name: Fingerprint build inputs and plan test jobs
         id: inputs
@@ -49,6 +59,10 @@ jobs:
         run: |
           [[ "$TEST_JOBS" =~ ^[1-8]$ ]] || exit 1
           echo "shards=$(jq -cn --argjson n "$TEST_JOBS" '[range(1; $n+1)]')" >> "$GITHUB_OUTPUT"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            echo 'physical=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # CTest embeds absolute paths. Reuse complete packages only on an
           # identical runner image, toolchain, workspace and input tree.
           key=$({
@@ -59,6 +73,7 @@ jobs:
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         id: products
+        if: runner.os == 'macOS'
         with:
           key: macos-products-v1-${{ steps.inputs.outputs.key }}
           path: |
@@ -67,13 +82,13 @@ jobs:
             ps5-gui-macos-arm64.zip
             metal-bin/
       - uses: actions/cache@v6
-        if: steps.products.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
         id: tools
         with:
           path: ${{ env.FIXTURE_TOOLS }}
           key: macos-arm64-ndk-23.1.7779620-v1
       - name: Install fixture tools
-        if: steps.products.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
         run: |
           managers=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
           "${managers[0]}" --sdk_root="$ANDROID_HOME" "ndk;23.1.7779620"
@@ -82,13 +97,13 @@ jobs:
           cp -L "$llvm"/bin/{ld.lld,llvm-readobj,llvm-objcopy} "$FIXTURE_TOOLS/bin/"
           cp -L "$llvm"/lib64/{libc++.1,libc++abi.1,libxml2.2.9.10}.dylib "$FIXTURE_TOOLS/lib64/"
       - uses: actions/cache@v6
-        if: steps.products.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
         with:
           path: ${{ env.CCACHE_DIR }}
           key: macos-26-xcode-26.5-${{ github.sha }}
           restore-keys: macos-26-xcode-26.5-
       - uses: actions/cache@v6
-        if: steps.products.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
         with:
           path: |
             build/deps/checked-*/prefix
@@ -103,7 +118,7 @@ jobs:
             build/deps/fex-*/*/source/External/unordered_dense/include
           key: cpu-xcode26.5-${{ hashFiles('experiments/fex/**', 'experiments/jit-lock/**', 'experiments/cpu/optimized.cmake', 'src/cpu/fex_build.cmake') }}
       - name: Configure Release with checked Unicorn and FEXCore
-        if: steps.products.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
         run: |
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
           cd "$RUNNER_TEMP"
@@ -123,7 +138,7 @@ jobs:
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
       - name: Build
-        if: steps.products.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
         run: |
           cmake --build build --parallel 4
           "$RUNNER_TEMP/ccache" --show-stats
@@ -131,19 +146,23 @@ jobs:
           cp build/texture_copy_test build/apps/macos/ui_scene_test metal-bin/
           for bin in metal-bin/*; do
             codesign --verify --strict "$bin"
-            lipo -verify_arch arm64 "$bin"
+            lipo "$bin" -verify_arch arm64
           done
           # Keep the executable bits, symlinks and generated CTest metadata.
           tar -cf - --exclude=CMakeFiles --exclude=.cpu-qualification \
             build fixture-tools | zstd -T3 -1 --long=26 -o checks.tar.zst
       - name: Package CLI and GUI
-        if: steps.products.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
         run: |
           # Relink the launcher for relocatable controls. Keep the normal
           # build and its qualification cache for repeated CTest launches.
           cmake -S . -B build -DPS5_SSH_BENCH=ON
           cmake --build build --target ps5_live --parallel 4
           python3 -B tools/package_macos.py build
+      - name: Build and package verified PR head on M1 Pro
+        if: runner.os == 'Linux'
+        timeout-minutes: 4
+        run: /usr/bin/python3 -I /opt/metal/build_client.py
       - uses: actions/upload-artifact@v7
         with:
           name: checks
@@ -183,9 +202,6 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    concurrency:
-      group: ps5-metal-m1
-      cancel-in-progress: false
     runs-on: ps5-metal-m1
     timeout-minutes: 5
     steps:
@@ -212,17 +228,27 @@ jobs:
           name: checks
       - name: Restore signed executables and test fixtures
         run: |
-          zstd -dc checks.tar.zst | tar -xf -
+          if [[ '${{ needs.build.outputs.physical }}' == true ]]; then
+            root=/private/tmp/ps5-m1-ci
+            mkdir -m 700 "$root"
+            zstd -dc checks.tar.zst | tar -xf - -C "$root"
+            ln -s "$root/build" "$root/src/build"
+            echo "TEST_ROOT=$root/src" >> "$GITHUB_ENV"
+          else
+            zstd -dc checks.tar.zst | tar -xf -
+          fi
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
       - name: Test benchmark analysis with synthetic inputs
         if: matrix.shard == 1
         run: |
+          cd "${TEST_ROOT:-$GITHUB_WORKSPACE}"
           python3 -B tools/test_skip_draw.py
           python3 -B tools/test_cpu_bench.py
           PYTHONPATH=. python3 -B tools/test_session_bench.py
           # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
       - name: Run standard, CPU and runtime checks
         run: |
+          cd "${TEST_ROOT:-$GITHUB_WORKSPACE}"
           # CTest silently ignores unknown names in --tests-from-file.
           ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > registered.txt
           if grep -Fxv -f registered.txt .github/macos-standard.txt; then
@@ -247,6 +273,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ needs.build.outputs.physical == 'true' && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/download-artifact@v8
         with:
           name: ps5-cli-macos-arm64.zip

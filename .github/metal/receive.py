@@ -9,7 +9,7 @@ import time
 import urllib.request
 import zipfile
 
-from artifact import REPO, OWNER, select
+from artifact import REPO, OWNER, select, verify_build
 
 PROGRAMS = {'texture_copy_test', 'ui_scene_test'}
 PODMAN = '/opt/homebrew/bin/podman'
@@ -58,14 +58,20 @@ def unpack(archive, work, cli=False):
             path.chmod(0o700 if not cli or entry.external_attr >> 16 & 0o111 else 0o600)
 
 
-def prepare(key, mode, run_id, number, sha, work, deadline):
+def trusted_build(run_id, number, sha):
     run = '/actions/runs/' + run_id
     build = api(run)
     pr = api('/pulls/' + number)
     if (pr['state'] != 'open' or pr['user']['login'] != OWNER or pr['head']['sha'] != sha or
             pr['head']['repo']['full_name'] != REPO or pr['base']['ref'] != 'master'):
         raise ValueError('PR head changed or is not trusted')
-    items = select(build, api(run + '/artifacts')['artifacts'], int(number), sha, mode != 'check')
+    verify_build(build, int(number), sha)
+    return build
+
+
+def prepare(key, mode, run_id, number, sha, work, deadline):
+    build = trusted_build(run_id, number, sha)
+    items = select(build, api('/actions/runs/' + run_id + '/artifacts')['artifacts'], int(number), sha, mode != 'check')
     for i, item in enumerate(items):
         archive = receive(key, item, work, deadline)
         unpack(archive, work if not i else work.parent/'preview', cli=i == 1)
