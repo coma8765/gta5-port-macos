@@ -702,6 +702,9 @@ int main() try {
           std::ranges::count(dep.exports, scoped_setjmp_nid, &NativeExport::nid) == 1 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
+    const auto nearby = std::ranges::find(dep.exports, "c+4r-T-tEIc", &NativeExport::nid);
+    check(nearby != dep.exports.end() && nearby->kind == SymbolKind::function && nearby->address,
+          "missing nearbyintf function");
     for (auto nid : services::fallback_math_nids)
         check(std::isfinite(services::fallback_math(nid, 1.f)), "scalar offer");
     check(services::fallback_math("RQXLbdT2lc4", 1.f) == 0.f &&

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu/round_integral.hpp"
 #include "ps5/cpu.hpp"
 
 #include <bit>
@@ -18,11 +19,23 @@ inline float scoped_powf(float base, float exponent) {
     return result;
 }
 
+// Use the guest's rounding control and DAZ with precision suppressed.
+// A signaling NaN requires an invalid exception we cannot deliver here.
+inline float scoped_nearbyintf(float x, uint32_t mxcsr) {
+    uint32_t flags{};
+    const auto bits = cpu::detail::round_integral(std::bit_cast<uint32_t>(x),
+        (mxcsr >> 13) & 3, mxcsr & 0x40, true, flags);
+    if (flags) throw std::runtime_error("unsupported_math_argument");
+    return std::bit_cast<float>(bits);
+}
+
 // ps5rs 6122a08e libc.txt. asin, acos, atan, tan, log10, exp2, followed by
 // __isnan, __isfinite, __isnanf, __isfinitef, __isinff and __signbit.
-inline constexpr std::array<std::string_view, 12> scoped_math_nids{
+// AnyPS5 libc: nearbyintf.
+inline constexpr std::array<std::string_view, 13> scoped_math_nids{
     "7Ly52zaL44Q", "JBcgYuW8lPU", "OXmauLdQ8kY", "T7uyNqP7vQA", "WuMbPBKN1TU", "dnaeGXbjP6E",
-    "GfxAp9Xyiqs", "dhK16CKwhQg", "lA94ZgT+vMM", "Q8pvJimUWis", "rDMyAf1Jhug", "Rw4J-22tu1U"
+    "GfxAp9Xyiqs", "dhK16CKwhQg", "lA94ZgT+vMM", "Q8pvJimUWis", "rDMyAf1Jhug", "Rw4J-22tu1U",
+    "c+4r-T-tEIc"
 };
 
 // AnyPS5 7251c7a8 libc/src/Math.cpp:1212-1226,5767-5777,6255-6257.
@@ -31,7 +44,12 @@ inline constexpr std::array<std::string_view, 12> scoped_math_nids{
 inline uint64_t scoped_math(std::string_view nid, cpu::Engine& engine, unsigned thread,
                             const cpu::Registers& regs) {
     const auto& [arc_sin, arc_cos, arc_tan, tangent, decimal_log, binary_exp,
-                 nan64, finite64, nan32, finite32, inf32, sign64] = scoped_math_nids;
+                 nan64, finite64, nan32, finite32, inf32, sign64, nearby32] = scoped_math_nids;
+    if (nid == nearby32) {
+        const auto mxcsr = engine.jump_state(thread).mxcsr;
+        engine.set_scalar_result(thread, scoped_nearbyintf(engine.scalar_args(thread)[0], mxcsr));
+        return regs.rax;
+    }
     if (nid == nan32 || nid == finite32 || nid == inf32) {
         const auto magnitude = std::bit_cast<uint32_t>(engine.scalar_args(thread)[0]) & 0x7fffffffu;
         if (nid == nan32) return magnitude > 0x7f800000u;
