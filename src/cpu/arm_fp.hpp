@@ -236,7 +236,35 @@ inline bool select_vector(auto& m, unsigned d, unsigned l, auto rhs) {
     auto result = lanes<Wide ? 32 : 16, Word>(m, l);
     const auto right = lanes<Bytes, Word>(m, rhs);
     auto status = m.mxcsr;
-    select_lanes(Op, Predicate, result.data(), right.data(), Bytes / sizeof(Word), status);
+    constexpr unsigned count = Bytes / sizeof(Word);
+    if constexpr (Bytes >= 16 && (Op != 0xc2 || Predicate <= 2)) {
+        // Ordered inputs other than subnormals cannot raise a guest exception.
+        // Keep NaN payloads, signaling, DAZ and denormal flags in select_lanes.
+        auto ordinary = [](Word bits) {
+            constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+            constexpr Word normal = Word{1} << (sizeof(Word) == 4 ? 23 : 52);
+            constexpr Word infinity = sign - normal;
+            const auto magnitude = bits & ~sign;
+            return !magnitude || magnitude - normal <= infinity - normal;
+        };
+        bool safe = true;
+        for (unsigned i = 0; i < count; ++i) {
+            safe &= ordinary(result[i]);
+            safe &= ordinary(right[i]);
+        }
+        if (safe) {
+            using Float = std::conditional_t<sizeof(Word) == 4, float, double>;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto a = std::bit_cast<Float>(result[i]), b = std::bit_cast<Float>(right[i]);
+                // Select the original second operand on a tie, including +/-0.
+                if constexpr (Op == 0x5d) result[i] = a < b ? result[i] : right[i];
+                else if constexpr (Op == 0x5f) result[i] = a > b ? result[i] : right[i];
+                else result[i] = (Predicate == 0 ? a == b : Predicate == 1 ? a < b : a <= b) ? ~Word{0} : 0;
+            }
+            return publish<Wide>(m, d, result, status);
+        }
+    }
+    select_lanes(Op, Predicate, result.data(), right.data(), count, status);
     return publish<Wide>(m, d, result, status);
 }
 

@@ -55,7 +55,7 @@ def comparison_forms():
                 for rhs in ('c2', 'c0', '07'):
                     yield 'c4' + table + ctrl + op + rhs
         # Extended SIB with R8 as the scaled index.
-        for table, opcodes in (('a1', '75 ee'), ('a2', '3c 3d 3e')):
+        for table, opcodes in (('a1', '66 75 ea ee'), ('a2', '3c 3d 3e')):
             for op in opcodes.split():
                 yield 'c4' + table + ctrl + op + '444701'
         for op in ('0e', '0f', '17'):

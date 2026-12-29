@@ -281,7 +281,8 @@ void seed_sse(const Op& op, Model& m, uc_engine* u, unsigned k) {
 }
 
 // Keep the same edge cases in both split registers and m128/m256.
-void seed_comparisons(Model& m, uc_engine* u, std::string_view name, unsigned k) {
+void seed_comparisons(Model& m, uc_engine* u, const Op& op, unsigned k) {
+    const std::string_view name(op.name);
     using Words = std::array<uint64_t,4>;
     auto set = [&](unsigned reg, const Words& v) {
         std::memcpy(m.lo[reg],v.data(),16);
@@ -297,8 +298,10 @@ void seed_comparisons(Model& m, uc_engine* u, std::string_view name, unsigned k)
     }
     if (k < 2 && (name.starts_with("vpcmpgt") || name.starts_with("vpcmpeqw") ||
                   name.starts_with("vpmin") || name.starts_with("vpmax"))) {
-        a = {sign, INT64_MAX, 0x8000808080007fff, 0xffff00007f0080ff};
-        b = {INT64_MAX, sign, 0x7fff7f7f7fff8000, a[3]};
+        // Both banks pair signed minima with maxima and unsigned word limits.
+        // The 1 vs 2 pair separates signed min from unsigned max. The last qword ties.
+        a = {sign, 0x7fffffff00000001, 0x7fffffff80000000, 0xffff00007f0080ff};
+        b = {INT64_MAX, 0x8000000000000002, 0x800000007fffffff, a[3]};
         if (k) std::swap(a,b);
     } else if (k < 8 && (name.starts_with("vtest") || name.starts_with("vptest"))) {
         // All four CF/ZF pairs. Alternate banks and include non-sign bits.
@@ -309,9 +312,19 @@ void seed_comparisons(Model& m, uc_engine* u, std::string_view name, unsigned k)
         b[off+1] = k & 2 ? sign : 0;
     } else return;
     set(1,a);
-    set(2,b);
-    std::memcpy(m.bytes.data()+36,b.data(),32);
-    check(uc_mem_write(u,data+36,b.data(),32));
+    const unsigned prefix = op.bytes[0] == 0xc4 ? 3 : 2;
+    const auto modrm = op.bytes[prefix + 1];
+    if (modrm >= 0xc0) {
+        if ((modrm & 7) != 1) set(modrm & 7,b); // VTEST may compare register 1 with itself.
+        return;
+    }
+    // comparison_forms uses [rdi] or the unaligned [rdi + 2*r8 + 1].
+    const auto address = m.r[7] + ((modrm & 7) == 4 ? 2*m.r[8] + 1 : 0);
+    const unsigned width = op.bytes[prefix - 1] & 4 ? 32 : 16;
+    auto* p = m.ram<false>(address,width);
+    if (!p) throw std::runtime_error("invalid comparison fixture address");
+    std::memcpy(p,b.data(),width);
+    check(uc_mem_write(u,address,b.data(),width));
 }
 
 bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsigned length) {
@@ -509,7 +522,7 @@ int main() try {
                     std::memcpy(m.bytes.data()+36,&m.lo[2][0],8);
                     check(uc_mem_write(u,data+36,&m.lo[2][0],8));
                 }
-                seed_comparisons(m,u,op.name,k);
+                seed_comparisons(m,u,op,k);
                 const State before = m;
                 op.run(m);
                 if (op.integer) check_integer_retry(op,m,u,k,pc);
