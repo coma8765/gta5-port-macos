@@ -595,8 +595,7 @@ class Snapshotter {
                     continue;
                 }
                 if (declared && declared->direct_buffers[i]) {
-                    const bool typed = (stride == 16 && d[3] == 0x5204) ||
-                        (stride == 4 && (d[3] == 0x1d22c || d[3] == 0x39fac));
+                    const bool typed = gpu::indexed_typed_storage(vertex && bank == 0x8c,stride,d[3]);
                     if (typed && d[2]) {
                         const size_t bytes = size_t(stride)*d[2];
                         if (address % 4) missing(address,bytes);
