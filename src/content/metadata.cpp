@@ -1,5 +1,6 @@
 #include "internal.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <map>
 
@@ -150,6 +151,64 @@ public:
         return result;
     }
 };
+}
+
+// FIH offsets are little endian. Only inspect the public CNT table and a
+// unique, unflagged param.json record. Never read the PFS segment.
+PackageVersions detail::fih_versions(const Volume& volume) {
+    const auto header = volume.read(0, 0x60);
+    View fih{header};
+    const auto base = fih.get<uint64_t>(0x58);
+    if (fih.text(0, 4) != "\x7f" "FIH" || fih.get<uint64_t>(0x10) != 0x10000 ||
+        base <= 0x10000 || base > volume.length || base - 0x10000 != fih.get<uint64_t>(0x18))
+        invalid();
+
+    const auto container = volume.read(base, 0x30);
+    View cnt{container};
+    if (cnt.text(0, 4) != "\x7f" "CNT") invalid();
+    const auto count = __builtin_bswap32(cnt.get<uint32_t>(0x10));
+    const auto table = __builtin_bswap32(cnt.get<uint32_t>(0x18));
+    const auto body = __builtin_bswap64(cnt.get<uint64_t>(0x20));
+    const auto size = __builtin_bswap64(cnt.get<uint64_t>(0x28));
+    if (!count || count > 4096 || body < 0x5a0 || body > volume.length - base ||
+        size > volume.length - base - body || table < body || table - body > size ||
+        count * 32 > size - (table - body)) invalid();
+
+    const auto entries = volume.read(base + table, count * 32);
+    uint64_t offset = 0, length = 0;
+    for (size_t i = 0; i < entries.size(); i += 32) {
+        const auto row = View{entries}.slice(i, 32);
+        if (__builtin_bswap32(row.get<uint32_t>(0)) != 0x2000) continue;
+        if (length || row.get<uint64_t>(8)) invalid();
+        offset = __builtin_bswap32(row.get<uint32_t>(16));
+        length = __builtin_bswap32(row.get<uint32_t>(20));
+        if (offset < table + entries.size() || offset > body + size ||
+            !length || length > (1u << 20) || length > body + size - offset) invalid();
+    }
+    if (!length) invalid();
+    // A second record must not alias a public field to a different entry.
+    for (size_t i = 0; i < entries.size(); i += 32) {
+        const auto row = View{entries}.slice(i, 32);
+        if (__builtin_bswap32(row.get<uint32_t>(0)) == 0x2000) continue;
+        const uint64_t other = __builtin_bswap32(row.get<uint32_t>(16));
+        const auto bytes = __builtin_bswap32(row.get<uint32_t>(20));
+        if (bytes && other < offset + length && offset < other + bytes) invalid();
+    }
+    auto raw = volume.read(base + offset, length);
+    while (!raw.empty() && !raw.back()) raw.pop_back();
+    if (raw.empty()) invalid();
+    const auto data = Parser(View{raw}.text(0, raw.size())).parse();
+    auto version = data.field("contentVersion");
+    if (version.size() != 10 || version[2] != '.' || version[6] != '.' ||
+        version.find_first_not_of("0123456789.") != version.npos ||
+        std::count(version.begin(), version.end(), '.') != 2) invalid();
+    auto hex_version = [&](std::string_view name) {
+        auto value = data.field(name);
+        if (value.size() != 18 || !value.starts_with("0x") ||
+            value.find_first_not_of("0123456789ABCDEFabcdef", 2) != value.npos) invalid();
+        return value;
+    };
+    return {version, hex_version("sdkVersion"), hex_version("requiredSystemSoftwareVersion")};
 }
 
 // Scenario metadata identifies scenarios only. It cannot establish which
