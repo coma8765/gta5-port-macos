@@ -1,0 +1,58 @@
+cmake_minimum_required(VERSION 3.20)
+project(shader_inventory LANGUAGES CXX)
+get_filename_component(EMULATOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(ANYPS5_ROOT "" CACHE PATH "AnyPS5 7251c7a862859da6026950850db2287ae027ba14")
+set(front "${ANYPS5_ROOT}/core/shader/recompiler")
+set(direct "${EMULATOR_ROOT}/tools/anyps5")
+if(NOT EXISTS "${front}/RdnaDecoder/src/RdnaInstructionDecoder.cpp" OR NOT EXISTS "${direct}/archive_vertex.hpp")
+  message(FATAL_ERROR "Set ANYPS5_ROOT to the pinned AnyPS5 source directory")
+endif()
+if(EXISTS "${ANYPS5_ROOT}/.git")
+  execute_process(COMMAND git -C "${ANYPS5_ROOT}" rev-parse HEAD OUTPUT_VARIABLE ref OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  if(NOT ref STREQUAL "7251c7a862859da6026950850db2287ae027ba14")
+    message(FATAL_ERROR "Use AnyPS5 7251c7a862859da6026950850db2287ae027ba14")
+  endif()
+endif()
+find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+find_package(ZLIB REQUIRED)
+set(headers "${front}/RdnaDecoder/include/RdnaDecoder")
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/names.hpp"
+  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/names.py" "${headers}" "${direct}" "${CMAKE_CURRENT_BINARY_DIR}/names.hpp"
+  DEPENDS names.py "${headers}/RdnaOpcode.hpp" "${headers}/RdnaInstruction.hpp" "${direct}/archive_vertex.hpp" "${direct}/archive_pixel.hpp" "${direct}/archive_pixel_inputs.hpp" VERBATIM)
+# Match the compiler slice used by tools/anyps5/archive_ir.cpp.
+add_library(frontend STATIC
+    "${front}/ControlFlow/src/ControlFlowGraph.cpp"
+    "${front}/ControlFlow/src/GraphBuilder.cpp")
+target_compile_features(frontend PUBLIC cxx_std_23)
+target_compile_options(frontend PRIVATE -include string)
+target_include_directories(frontend PUBLIC "${ANYPS5_ROOT}/core/libs" "${front}" "${front}/ControlFlow/include" "${front}/Optimization/include")
+foreach(component RdnaDecoder IntermediateRepresentation Translation)
+  file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${front}/${component}/src/*.cpp")
+  target_sources(frontend PRIVATE ${sources})
+  target_include_directories(frontend PUBLIC "${front}/${component}/include")
+endforeach()
+add_executable(shader_probe probe.cpp "${CMAKE_CURRENT_BINARY_DIR}/names.hpp")
+target_include_directories(shader_probe PRIVATE "${direct}" "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include" "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(shader_probe PRIVATE frontend ZLIB::ZLIB)
+# Read embedded programs through the project content and module readers.
+target_sources(shader_probe PRIVATE embedded.cpp
+  "${EMULATOR_ROOT}/src/loader/module.cpp"
+  "${EMULATOR_ROOT}/src/content/directory.cpp"
+  "${EMULATOR_ROOT}/src/content/exfat.cpp"
+  "${EMULATOR_ROOT}/src/content/metadata.cpp"
+  "${EMULATOR_ROOT}/src/content/image.cpp")
+if(APPLE)
+  enable_language(OBJCXX)
+  target_sources(shader_probe PRIVATE metal.mm)
+  set_target_properties(shader_probe PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+  set_source_files_properties(metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(shader_probe PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_definitions(shader_probe PRIVATE CHECK_METAL=1)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_test(NAME gpu.shader_probe COMMAND "${CMAKE_COMMAND}" -E env
+    "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
+    "${EMULATOR_ROOT}/tools/test_analyze_shaders.py")
+endif()

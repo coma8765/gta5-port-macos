@@ -1,0 +1,40 @@
+# Offline shader analysis
+
+Run this diagnostic outside the live renderer. It reads local inputs, uses the emulator's archive translators and can ask Metal to compile the resulting functions. It does not run guest code, draw a frame, alter a shader library or train a cache. Keep reports and artifacts private.
+
+## Build and run
+
+Use a recent Apple silicon Mac, Xcode with a C++23 compiler and Metal, CMake 3.22+, Python 3.9+ and a trusted local checkout of [AnyPS5 at the project revision](https://github.com/boykopovar/AnyPS5/tree/7251c7a862859da6026950850db2287ae027ba14). Set `ANYPS5_ROOT` to that checkout, `AW` to a local application image and `PRIVATE` to a private directory outside the repository. This standalone build uses the frontend sources directly and requires no game or emulator build.
+
+```sh
+cmake -S tools/shader_analysis -B build-shaders -DCMAKE_BUILD_TYPE=Release \
+  -DANYPS5_ROOT="$ANYPS5_ROOT"
+cmake --build build-shaders --target shader_probe --parallel 3
+ctest --test-dir build-shaders --output-on-failure
+python3 -B tools/analyze_shaders.py "$AW" --out "$PRIVATE/static"
+```
+
+For a separate comparison with a trusted prepared v2 index whose capture, export and pack directories are intact, set `INDEX` to its `index.json`. Each source must pin a pack digest. The index names absolute directories, so use only your own trusted inputs.
+
+```sh
+python3 -B tools/analyze_shaders.py "$AW" --live-index "$INDEX" --out "$PRIVATE/with-index"
+```
+
+Use `--probe FILE` for a custom helper build and `--no-metal` to stop after direct translation. `--inventory-only` skips compilation. Extraction from an executable or image still requires the native reader. Use a new output directory for each run.
+
+## Recognized inputs
+
+* Explicit `.ffpfsc` or `eboot.bin` files use the project's content reader and loader. Only the active executable is inspected. The scanner accepts named AMDGPU ELF shader sections and a limited AGC layout with separate header and aligned code arrays, adjacent relative pointers and verified program register pairs. This layout was tested on Animal Well 01.000.011. Other layouts, modules and runtime-generated shaders can be missed.
+* An unencrypted UE4 v9 `.pak` with a supported frozen index, or `GlobalShaderCache-SF_PS5.bin`, uses [extract_graphics.py](extract_graphics.py) and local `liblz4`. Signature scanning can miss records.
+* For raw RDNA words use `pixel-*.bin`, `primitive-*.bin`, `vertex-*.bin`, `compute-*.bin` or the corresponding `.rdna` names. The limit is 512 KiB per allocation. Use `--stage` for explicitly named raw files. Directory scans discover recognized UE4 archives, global caches and stage-labelled raw files. They skip symlinks and do not assume that arbitrary executables are GPU code.
+
+## Read the report
+
+Start with `summary.json` and `sources.csv`. Completed means the selected checks finished for recognized inputs. `records.csv` gives source offsets, layout and allocation identity. `shaders.csv` reports one row for each distinct stage and SHA-256 of code bytes. Shader IDs are local to a run.
+
+1. `instructions.csv` counts decoded instruction forms across successful decodes. The pinned frontend builds IR in wave32 and wave64 using default inputs. Primitive programs use the vertex profile with user data base 8. Compute stops at IR.
+2. `rejected_opcodes.csv` and `rejected_forms.csv` rank diagnostics. `translation_failures.csv` includes byte offsets when available. The independent direct Metal translator can stop at the first unsupported operation, operand or data dependency. `direct_opcode_candidates.csv` flags names absent from stage-specific source. Those are leads only. `unsupported_instructions.csv` and `unsupported_operands.csv` require explicit diagnostics. The views overlap.
+3. `metal_compilation_failures.csv` lists compiler or entry-point failures. `blocked` means a preceding check failed, `unavailable` indicates no device and `skipped` marks a disabled check. `probe_errors.csv` isolates failures of the helper itself.
+4. With `--live-index`, `live_coverage.csv` compares exact stage allocation hashes to saved draw resources. The audit checks the capture checksum, manifest and pack digests, ordered draw records and linked Metal library digests. The reported key count is taken from the index. The draw count includes repeated uses across every referenced pack. An observed shader has historical evidence for some bindings. An unobserved shader has unknown coverage. This test does not recompute runtime keys, exercise a cold compiler, create a pipeline or prove correct pixels.
+
+Exit 0 means the requested checks completed. Exit 1 indicates missing inputs or incomplete checks, exit 2 indicates setup, usage or index verification errors, and `--fail-on-findings` selects exit 3 on a complete scan with shader rejections. Use `--help` for batching and timeout controls.

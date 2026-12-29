@@ -28,6 +28,9 @@ if(PS5_PRIVATE_IMAGE)
     set_tests_properties(private_inventory PROPERTIES LABELS private TIMEOUT 15)
 endif()
 
+add_test(NAME gpu.analyze_shaders COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tools/test_analyze_shaders.py")
+
 add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_extract_graphics.py")
 

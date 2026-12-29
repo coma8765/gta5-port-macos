@@ -1,0 +1,217 @@
+// Offline adapter to the pinned AnyPS5 frontend and the project's direct Metal translators.
+#include <string>
+#include <cstdint>
+#include <cstdlib>
+#include <string_view>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <regex>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+#include "Translation/InstructionTranslator.hpp"
+#include "ControlFlow/GraphBuilder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "archive_vertex.hpp"
+#include "archive_pixel.hpp"
+using namespace ShaderRecompiler;
+#include "names.hpp"
+
+#ifdef CHECK_METAL
+bool compile_metal(const std::string&, bool);
+#else
+bool compile_metal(const std::string&, bool) { return false; }
+#endif
+
+static std::string clean(std::string s) {
+    // A compiler message can contain source and resource dumps on later lines.
+    s.resize(std::min({s.size(), s.find_first_of("\r\n"), size_t{350}}));
+    for (char& c : s) if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
+    return s;
+}
+
+static std::string operand(const RdnaOperand& op) {
+    std::string v = name(op.kind);
+    if (op.negate) v += ":neg";
+    if (op.absolute) v += ":abs";
+    if (op.clamp) v += ":clamp";
+    if (op.dpp) v += ":dpp";
+    if (op.dpp8) v += ":dpp8";
+    if (op.explicitSdwaDst || op.sdwaSel != 6) v += ":sdwa" + std::to_string(op.sdwaSel);
+    if (op.sdwaSext) v += ":sext";
+    if (op.opSel) v += ":sel";
+    if (op.opSelHi) v += ":sel_hi";
+    if (op.negateHi) v += ":neg_hi";
+    if (op.omod) v += ":omod" + std::to_string(op.omod);
+    return v;
+}
+
+static std::string signature(const RdnaInstruction& i) {
+    std::string value;
+    auto add = [&](std::string v) {
+        if (!value.empty()) value += ", ";
+        value += v;
+    };
+    const auto used = [](auto& o) {
+        return o.kind != RdnaOperandKind::Unknown && o.kind != RdnaOperandKind::None;
+    };
+    if (used(i.destination)) add("dst=" + operand(i.destination));
+    if (used(i.destination2)) add("dst2=" + operand(i.destination2));
+    const RdnaOperand* src[] = {&i.source0,&i.source1,&i.source2,&i.source3};
+    for (unsigned j = 0; j < 4; ++j)
+        if (j < i.sourceCount || used(*src[j]))
+            add("src" + std::to_string(j) + "=" + operand(*src[j]));
+    if (i.is64Bit) add("64bit");
+    if (i.clampResult) add("clamp");
+    if (i.idxen) add("idxen");
+    if (i.offen) add("offen");
+    if (i.dataDwordCount > 1) add("dwords=" + std::to_string(i.dataDwordCount));
+    if (i.op == RdnaOpcode::Exp) {
+        add(i.exportIsCompressed ? "compressed" : "uncompressed");
+        add("mask=" + std::to_string(i.exportEnableMask));
+    }
+    return value;
+}
+
+struct Shader {
+    std::string file;
+    bool pixel, compute;
+    std::vector<uint32_t> words;
+    RdnaProgram program;
+
+    void line(std::string phase, std::string status, std::string detail = "",
+              const std::exception* error = nullptr, const RdnaInstruction* hit = nullptr) const {
+        std::string pc, op, family, args, mentioned;
+        if (error) {
+            detail = clean(error->what());
+            static const std::regex at(R"((?:at byte |program counter |pc=)(0x[0-9a-fA-F]+|[0-9]+))");
+            std::smatch match;
+            if (std::regex_search(detail,match,at)) {
+                auto offset = std::strtoull(match[1].str().c_str(),nullptr,0);
+                if (offset < words.size()*4) {
+                    pc = std::to_string(offset);
+                    for (const auto& i: program.instructions)
+                        if (i.programCounter == offset) { hit = &i; break; }
+                }
+            }
+            if (auto unsupported = dynamic_cast<const UnsupportedInstructionError*>(error)) {
+                if (unsupported->encoding) family = unsupported->encoding;
+                if (unsupported->opcodeValue >= 0) op = std::to_string(unsupported->opcodeValue);
+            }
+        }
+        if (hit) {
+            pc = std::to_string(hit->programCounter);
+            op = name(hit->op);
+            family = name(hit->family);
+            args = signature(*hit);
+            if (phase == "direct_msl")
+                mentioned = (pixel ? mentioned_pixel(hit->op) : mentioned_vertex(hit->op)) ? "yes" : "no";
+        }
+        std::cout << "R\t" << file << '\t' << phase << '\t' << status << '\t' << pc << '\t'
+                  << op << '\t' << family << '\t' << args << '\t' << mentioned << '\t' << clean(detail) << '\n';
+    }
+
+    void translate(unsigned wave) const {
+        auto phase = "ir" + std::to_string(wave);
+        try {
+            auto cfg = GraphBuilder{}.Build(program);
+            TranslateOptions options;
+            options.waveSize = wave;
+            ShaderVertexInputInfo vertex{};
+            ShaderPixelInputInfo fragment{};
+            ShaderComputeInputInfo kernel{};
+            if (pixel) {
+                options.stage = ShaderStageKind::Pixel;
+                options.inputInfo.pixel = &fragment;
+            } else if (compute) {
+                options.stage = ShaderStageKind::Compute;
+                options.inputInfo.compute = &kernel;
+            } else {
+                options.stage = ShaderStageKind::Vertex;
+                options.userDataBaseRegister = 8;
+                options.inputInfo.vertex = &vertex;
+            }
+            auto ir = InstructionTranslator{}.Translate(program, cfg, options);
+            if (ir.Blocks().empty()) throw std::runtime_error("empty IR");
+            line(phase,"ok",std::to_string(ir.Blocks().size()));
+        } catch (const std::exception& e) { line(phase,"failed","",&e); }
+    }
+
+    void analyze(const std::filesystem::path& input, bool metal) {
+        file = input.filename().string();
+        pixel = file.starts_with("pixel-");
+        compute = file.starts_with("compute-");
+        if (!pixel && !compute && !file.starts_with("primitive-") && !file.starts_with("vertex-"))
+            throw std::runtime_error("stage missing");
+        std::ifstream stream(input, std::ios::binary | std::ios::ate);
+        auto bytes = static_cast<std::streamoff>(stream.tellg());
+        if (bytes < 4 || bytes > 524288 || bytes%4) throw std::runtime_error("invalid shader length");
+        stream.seekg(0);
+        words.resize(bytes/4);
+        if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
+        try {
+            DecodeRdnaProgram(words,program);
+            if (program.instructions.empty()) throw std::runtime_error("empty shader");
+        } catch (const std::exception& e) { line("decode","failed","",&e); return; }
+        using Key = std::tuple<std::string,std::string,std::string>;
+        std::map<Key,size_t> counts;
+        bool rejected = false;
+        for (const auto& i : program.instructions) {
+            if (i.op == RdnaOpcode::Invalid || i.op == RdnaOpcode::Unsupported ||
+                i.op == RdnaOpcode::Unknown || !i.unsupportedReason.empty()) {
+                auto why = i.unsupportedReason.empty() ? "unsupported RDNA instruction" :
+                           std::string(i.unsupportedReason);
+                line("decode","failed",why,nullptr,&i);
+                rejected = true;
+            }
+            counts[{name(i.family),name(i.op),signature(i)}]++;
+        }
+        if (rejected) return;
+        for (const auto& [key,count] : counts) {
+            auto& [family,op,args] = key;
+            std::cout << "I\t" << file << '\t' << family << '\t' << op << '\t' << args << '\t' << count << '\n';
+        }
+        line("decode","ok",std::to_string(program.instructions.size()));
+        translate(32);
+        translate(64);
+        if (compute) { line("direct_msl","not_applicable"); line("metal","not_applicable"); return; }
+        archive_graphics::MetalStage stage;
+        try {
+            unsigned mode = 0;
+            if (pixel)
+                for (const auto& i : program.instructions)
+                    if (i.op == RdnaOpcode::Exp) mode = i.exportIsCompressed ? 4 : 9;
+            stage = pixel ? archive_graphics::pixel_msl(program,mode) : archive_graphics::vertex_msl(program);
+            line("direct_msl","ok",std::to_string(mode));
+        } catch (const std::exception& e) { line("direct_msl","failed","",&e); return; }
+        if (!metal) { line("metal","skipped"); return; }
+        try {
+            line("metal",compile_metal(stage.source,pixel) ? "ok" : "unavailable");
+        } catch (const std::exception& e) { line("metal","failed","",&e); }
+    }
+};
+
+void scan_embedded(const std::filesystem::path& path);
+
+int main(int argc,char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--embedded") {
+        try {
+            scan_embedded(argv[2]);
+            return std::cout ? 0 : 2;
+        } catch (const std::exception& e) {
+            std::cerr << clean(e.what()) << '\n';
+            return 2;
+        }
+    }
+    if (argc < 3 || (std::string_view(argv[1]) != "--metal" &&
+                     std::string_view(argv[1]) != "--no-metal")) return 2;
+    for (int i=2; i<argc; ++i) {
+        try {
+            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal");
+            std::cout << "END\t" << std::filesystem::path(argv[i]).filename().string() << std::endl;
+        } catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
+    }
+}

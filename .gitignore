@@ -7,6 +7,8 @@
 /reports/
 eboot-report/
 import-report/
+shader-report/
+.shader-analysis-*/
 .eboot-audit-*/
 /assets/
 *.ffpfsc
