@@ -3,6 +3,7 @@ from inspect import signature
 from itertools import chain, repeat
 from io import BytesIO
 from pathlib import Path
+import hashlib
 import json
 import sys
 import unittest
@@ -291,6 +292,27 @@ class LibraryInputs(unittest.TestCase):
         for field in (dict(entry=BASE+16), dict(sha256='b'*64), dict(base=BASE+17)):
             changed, = self.parse([dict(self.row, **field)])
             self.assertNotEqual(original, changed.identity())
+
+    def test_checked_only_library_retains_identity(self):
+        # UD2 has no native lowering. Only the main image must yield a graph.
+        code = bytes.fromhex('0f 0b')
+        for name in ('callbacks', 'tables', '1.callbacks', '1.tables'):
+            self.write(name, b'')
+        self.write('1.seeds', b'elf no-unwind-header\n')
+        self.write('1.image', code)
+        self.write('image', bytes.fromhex('eb 00 c3'))
+        images = self.parse([dict(self.row, entry=self.row['base'])])
+        header = self.root / 'program.hpp'
+        arm_prebuild.generate_images(header, self.root / 'image', BASE, BASE, False, (), {}, images)
+        self.assertTrue((self.root / '0/entries.inc').read_text())
+        for name in ('entries.inc', 'spans.inc'):
+            self.assertEqual((self.root / '1' / name).read_bytes(), b'')
+        self.assertIn(f"library_{images[0].base},", header.read_text())
+        digest = ','.join(map(str, hashlib.sha256(code).digest()))
+        self.assertIn(digest, (self.root / '1/program.hpp').read_text())
+        with self.assertRaisesRegex(arm_prebuild.Failure, 'static_generation_failed'):
+            arm_prebuild.generate_images(self.root / 'bad.hpp', self.root / '1.image',
+                                         BASE, BASE, False, (), {}, [])
 
     def test_invalid_manifest(self):
         for changes in (dict(index=2), dict(index=True), dict(base=BASE+15),

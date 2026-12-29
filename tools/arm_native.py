@@ -759,10 +759,11 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         startup = list(filter(owned, startup))
         warm = [pc for pc in warm if text.base <= pc < text.base + len(text.data)]
         print('outside image in ranked cut', len(ranked) - len(rows))
-    # A sparse gameplay cut can be entirely unsupported while valid
-    # startup code still exists. Only the preliminary pass may be empty.
+    # A library may be entirely checked. Keep its immutable descriptor even
+    # when it contributes no native spans or entries. The main stays strict.
+    library = units is not None and units.library and units.pages is not None
     image = text if args.arm_runtime else None
-    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup), image=image)
+    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=library or bool(startup), image=image)
     if startup is not None:
         print('additional startup shapes', len(startup))
     if startup:
@@ -821,7 +822,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         import native_graph
         if args.static:
             graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry)
-            if not graphs and not (units and units.library):
+            if not graphs and not library:
                 cli.error('no reachable native graph in static image')
         else:
             words = native_region.trace_words(args.graph_trace)

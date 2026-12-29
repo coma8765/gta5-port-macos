@@ -272,6 +272,21 @@ void library_checks() {
         memory.bump_text_epoch();
         check(d.current(memory), "restored owner images rejected");
     }
+    // A checked-only library has no entries or compiled spans, but its entire
+    // immutable image must still be revalidated on a mapping change.
+    constexpr uint64_t checked_base = 0x400000;
+    auto* checked = memory.map(checked_base, 4096, 5);
+    checked[0] = 0x0f;
+    checked[1] = 0x0b;
+    const Image images[]{library, image(checked_base, 2)};
+    auto mixed = owner;
+    mixed.libraries = images;
+    Dispatcher fallback(std::make_shared<Program>(mixed));
+    check(fallback.admit(memory) && !fallback.lookup(checked_base), "checked-only library");
+    checked[1] ^= 1;
+    memory.bump_text_epoch();
+    check(!fallback.current(memory), "changed checked-only library admitted");
+
     auto candidate = owner;
     const Image whole = Dispatcher::linked_programs().back().descriptor.image;
     candidate.descriptor.image = image(shared, 5);
