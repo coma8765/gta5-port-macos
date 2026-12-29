@@ -1,5 +1,8 @@
 # VideoOut service inventory
 
+For a per-application report on startup bindings, unselected PRX files and
+potential dynamic lookups, use the [scoped import analyzer](analyze_imports.md).
+
 Run the generated tests with `python3 -B tests/inventory.py`. Only the
 integration owner runs the private probe. Use a clean build of the stated
 revision and a fresh output directory outside Git. Keep inputs, observations,

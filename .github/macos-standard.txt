@@ -92,6 +92,7 @@ macos.runtime_target
 macos.scene
 macos.selection
 macos.tone
+runtime.analyze_imports
 runtime.arm_service_profile
 runtime.callable
 runtime.gate
