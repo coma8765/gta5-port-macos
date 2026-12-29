@@ -1,3 +1,4 @@
+#include "launch_timing.hpp"
 #include "realtime_launch.hpp"
 #ifdef PS5_ARM_OUTER_CLOCK
 #include "runtime/outer_clock.hpp"
@@ -424,6 +425,7 @@ struct RunTiming {
     std::stop_token pending_stop;
 
     void retired(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba, const Result& result) {
+        launch_timing.flip();
         if (checkpoint) checkpoint->retire(timing.sequence);
         if (trace) trace->pixels(timing.sequence, rgba);
         if (!sample_directory.empty() && SamplingProfile::includes(samples, timing.sequence)) {
