@@ -1723,6 +1723,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
     } catch (const gpu::Error& error) {
         graphics_error = error;
         failure = error.reason;
+    } catch (const services::AprReadBudgetError& error) {
+        if (progress.validation) progress.validation->apr_read_budget = error;
+        failure = error.what();
     } catch (const std::exception& error) {
         failure = error.what();
     }
