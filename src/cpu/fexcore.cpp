@@ -1738,6 +1738,18 @@ struct FexExecutor::Impl {
         if (retired && checked_plan.recording) checked_plan.observe(r.pc);
 #ifdef PS5_ARM_NATIVE_HEADER
         if (primary_execution) {
+#ifdef PS5_ARM_CHECKED_AUDIT
+            if (arm->audit) {
+                const auto* outcome = retired ? "retired" :
+                    frame.SynchronousFaultData.TrapNo == 14 ? "memory" :
+#ifdef FEXCORE_CHECKED_VEX_V1
+                    run.VectorRequest ? "vector" :
+#endif
+                    run.GuardExit ? "guard" : "other";
+                std::fprintf(stderr, "ARM_AUDIT C %llu %llu %llu %u %llu %s\n",
+                             r.pc, cpu.rip, retired, unsigned(retry), r.remaining, outcome);
+            }
+#endif
             fex_retired += retired;
             if (arm->transitions.enabled)
                 arm->transitions.add(retry ? (retired ? Transitions::retry_checked : Transitions::retry_empty)
@@ -2659,6 +2671,13 @@ void FexExecutor::frame(uint64_t sequence) {
 #endif
         auto& a = *x.arm;
         if (x.detailed_timing) {
+#ifdef PS5_ARM_CHECKED_AUDIT
+            if (!a.audit) {
+                const auto* after = std::getenv("PS5_ARM_AUDIT_AFTER");
+                a.audit = after && std::to_string(sequence) == after;
+            }
+            if (a.audit) std::fprintf(stderr, "ARM_AUDIT F %llu\n", sequence);
+#endif
             a.report_fallbacks(sequence);
             std::fprintf(stderr, "ARM_SCOPED_RET %llu %llu\n", sequence, x.scoped_returns);
             std::fprintf(stderr, "ARM_STUB_RET %llu %llu %llu\n",
@@ -2721,6 +2740,9 @@ void FexExecutor::record_scoped_return() {
     // The host completed one control transfer. Keep it out of the
     // reference instruction remainder without adding a dispatch.
     ++impl->jumps;
+#ifdef PS5_ARM_CHECKED_AUDIT
+    if (impl->arm && impl->arm->audit) std::fprintf(stderr, "ARM_AUDIT S scoped\n");
+#endif
     ++impl->scoped_returns;
 }
 
@@ -3116,6 +3138,16 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     arm_native::Bank bank{cpu.gregs, cpu.xmm.sse.data, cpu.avx_high, controls.pc, r.remaining - bounded,
                           controls.tls, controls.flags, controls.mxcsr,
                           !fpcr && (controls.mxcsr & ~63u) == 0x1f80};
+#ifdef PS5_ARM_CHECKED_AUDIT
+    if (x.arm->audit) {
+#ifdef PS5_ARM_SERVICE_RESUME
+        if (reuse) std::fprintf(stderr, "ARM_AUDIT S reused\n");
+        else
+#endif
+        if (r.resumed_service && r.resumed_service == controls.pc)
+            std::fprintf(stderr, "ARM_AUDIT S service\n");
+    }
+#endif
     const auto initial = bank.left;
     const auto before = x.arm->charges;
     struct Bridge {

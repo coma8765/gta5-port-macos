@@ -1041,6 +1041,10 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         // the conditions under which this service offer was made.
         scalar = nullptr;
         if (trace_links) ++(b ? progress.zero : progress.missing);
+#ifdef PS5_ARM_CHECKED_AUDIT
+        if (audit) std::fprintf(stderr, "ARM_AUDIT P %llu %s\n", bank.pc,
+                                !b ? "missing" : lookup(bank.pc) ? "ordinary" : "bridge");
+#endif
         const auto left = bank.left;
         if (!step(opaque, bank)) return Exit::unsupported;
         if (trace_links && bank.left < left) {
@@ -1143,6 +1147,11 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     if (m.replay) m.replay->flush(windows, memory);
 #endif
     blocks += m.blocks;
+#ifdef PS5_ARM_CHECKED_AUDIT
+    // A productive prefix can still refuse at an interior instruction.
+    if (audit) std::fprintf(stderr, "ARM_AUDIT N %llu %llu %llu %s\n", pc, m.pc, retired,
+                            m.refused ? "refused" : !b ? "dynamic" : "boundary");
+#endif
     pc = m.pc;
     flags = m.flags;
     modified = m.modified;
