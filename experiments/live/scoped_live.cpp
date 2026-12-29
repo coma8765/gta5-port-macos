@@ -319,7 +319,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
     allowed.push_back({ScopedBsearch::stop(search_stub), ScopedBsearch::stop(search_stub) + 1});
-    ScopedQsort sorts(options.large_mappings);
+    ScopedQsort sorts(options.qsort_limit());
     constexpr auto sort_stub = callbacks + 0x180;
     static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
     ScopedQsort::install(engine, sort_stub);
@@ -1532,7 +1532,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid)) {
                 if (nid == services::qsort_nid && regs.rsi >= 2) {
                     check(ScopedThreadExit::executable(image, regs.rcx), "invalid_qsort_target");
-                    if (services::verified_sort_u32(engine.memory(), regs)) {
+                    if (sorts.verified_u32(engine.memory(), regs)) {
                         check(regs.rdi > regs.rsp + 7 || regs.rdi + (regs.rsi * 4 - 1) < regs.rsp,
                               "invalid_qsort_entry");
                         services::sort_u32(engine.memory(), regs.rdi, regs.rsi);

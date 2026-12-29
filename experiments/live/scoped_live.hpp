@@ -4,6 +4,7 @@
 #include "menu_probe.hpp"
 #include "services/apr_read_budget.hpp"
 #include "services/guest_clock.hpp"
+#include "services/scoped_sort.hpp"
 #include <atomic>
 #include <charconv>
 #include <cstdint>
@@ -43,6 +44,11 @@ struct Checkpoints {
     services::AprReadBudget apr_read_budget() const {
         if (automatic_direct) return services::AprReadBudget::automatic;
         return large_mappings ? services::AprReadBudget::large : services::AprReadBudget::ordinary;
+    }
+    services::ScopedSort::Limit qsort_limit() const {
+        using Limit = services::ScopedSort::Limit;
+        if (automatic_direct) return Limit::automatic;
+        return large_mappings ? Limit::live : Limit::standard;
     }
     void apply_automatic_defaults() {
         if (enabled() || extended_mappings || large_mappings) return;

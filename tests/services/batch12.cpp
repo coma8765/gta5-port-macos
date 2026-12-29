@@ -10,6 +10,7 @@ using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
 namespace {
+using Limit = services::ScopedSort::Limit;
 void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::logic_error("batch12 line " + std::to_string(line));
 }
@@ -94,7 +95,7 @@ void sort_records() {
     // Signed guest comparison by the final dword, not the leading payload.
     constexpr uint8_t offset = (Words-1)*4;
     e.write(compare, std::array<uint8_t,7>{0x8b,0x47,offset,0x2b,0x46,offset,0xc3});
-    ScopedQsort sort(Count > 4096);
+    ScopedQsort sort(Count > 4096 ? Limit::live : Limit::standard);
     sort.install(e, stub);
     using Record = std::array<int32_t,Words>;
     using Table = std::array<Record,Count>;
@@ -155,7 +156,7 @@ void sort_records() {
           std::bit_cast<Table>(result) == expected);
 }
 
-enum class ComparatorCase { exact, modified, truncated, writable, disabled, no_image };
+enum class ComparatorCase { exact, modified, truncated, writable, disabled, automatic, no_image };
 
 template<size_t Count>
 void verified_records(ComparatorCase mode, bool execute_only = false) {
@@ -196,7 +197,8 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     // Unaligned guest records, with 64-bit addresses and distinct duplicate payloads.
     constexpr auto base = top + 11;
     e.write(base, std::bit_cast<Bytes>(source));
-    ScopedQsort sort(mode != ComparatorCase::disabled);
+    ScopedQsort sort(mode == ComparatorCase::automatic ? Limit::automatic :
+                     mode == ComparatorCase::disabled ? Limit::standard : Limit::live);
     sort.install(e, stub);
     constexpr uint64_t saved = 0x123456789abcdef0;
     const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=base,
@@ -208,6 +210,13 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
         return x.state;
     };
     const auto r = run(service);
+    if (mode == ComparatorCase::automatic) {
+        auto narrow = r;
+        narrow.rsi = 12;
+        narrow.rdx = 4;
+        check(ScopedQsort{}.verified_u32(e.memory(), narrow));
+        check(!sort.verified_u32(e.memory(), narrow));
+    }
     const auto completed = sort.begin(e,t,r,code+5,data,top,stub,
                                       mode == ComparatorCase::no_image ? nullptr : &image);
     check(completed == (mode == ComparatorCase::exact));
@@ -225,18 +234,18 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     check(done.rsp == top && done.rax == saved && std::bit_cast<Table>(result) == expected);
 }
 
-void live_sort_limits() {
+void sort_limits(Limit limit, size_t width) {
     using Sort = services::ScopedSort;
-    constexpr size_t count = 65536, width = 128;
+    constexpr size_t count = 65536;
     auto engine = cpu::unicorn();
     engine->map(data, count * width, 6);
     auto& memory = engine->memory();
     Sort sort;
     cpu::Registers args{.rdi=data, .rsi=count, .rdx=width, .rcx=compare};
     rejects("invalid_sort_extent", [&] { sort.begin(memory, args); });
-    auto begin = [&] { sort.begin(memory, args, Sort::Limit::live); };
+    auto begin = [&] { sort.begin(memory, args, limit); };
     args.rsi = 3;
-    args.rdx = (count * width + 1) / 3;
+    args.rdx = count * width / 3 + 1;
     rejects("invalid_sort_extent", begin);
     args.rsi = count + 1;
     args.rdx = 1;
@@ -263,6 +272,8 @@ void live_sort_limits() {
         std::memcpy(&id, bytes.data() + i * width, sizeof(id));
         check(id == count - i - 1);
     }
+
+    if (limit == Limit::automatic) return;
 
     // A wide payload exceeds the ordinary byte limit even at a small count.
     args.rsi = 2341;
@@ -554,7 +565,9 @@ int main() try {
     search();
     sort_records<48,4>();
     sort_records<4990,2>();
-    live_sort_limits();
+    sort_limits(Limit::automatic, 16);
+    sort_limits(Limit::live, 128);
+    verified_records<4097>(ComparatorCase::automatic);
     verified_records<4990>(ComparatorCase::exact);
     verified_records<4990>(ComparatorCase::exact, true);
     verified_records<12>(ComparatorCase::modified, true);
