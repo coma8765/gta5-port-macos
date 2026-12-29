@@ -184,7 +184,7 @@ through the first service only. Frame impact requires a matched replay.
 
 A linked leaf can execute up to 16 supported vector instructions. A
 single memory load may come first. Subsequent instructions are register
-copies or zero idioms. A store always owns a separate leaf. The first
+copies, zero idioms or register VINSERTPS operations. A store always owns a separate leaf. The first
 instruction retains its own length for RIP addressing. Each register
 move updates the split banks immediately, including the upper half.
 
@@ -243,3 +243,61 @@ microseconds per 128 resets and runs.
 
 This fixture intentionally contains consecutive copies. Application
 coverage and frame impact require a matched replay.
+
+## VINSERTPS (#1165)
+
+The cold emitter accepts map 0F3A, opcode 21, pp=1, W=0 and L=0.
+A register source requires the unused VEX.X bit set in the raw prefix.
+The selected dword comes from bits 7–6 of the control byte for register
+operands. A memory operand always reads exactly four bytes and ignores
+those two bits. The RIP base includes the immediate. The read retains
+the ordinary proof and load barrier even if all output lanes are masked.
+
+Bits 5–4 select the insertion lane and bits 3–0 zero the indicated
+result lanes. The emitter reads only input registers that contribute
+an unmasked value. It reads all such inputs before storing the low
+XMM and clearing the high YMM. Integer lane moves preserve signaling
+NaN payloads, EFLAGS and MXCSR. Register forms can extend a group.
+A memory form can only start one. The builder checks up to seven
+words per register insert plus every cancellation exit before appending.
+
+Build the signed Release fixture without a generated header.
+
+```sh
+cmake --build build --target cold_insertps_test cold_vex_test
+ctest --test-dir build -R '^cpu\.(cold_insertps(_oracle)?|cold_vex|continuous_fex_insert)$' --repeat until-fail:2
+env PS5_FEX_AOT_CACHE= PS5_EXPERIMENT_ARM_COLD=1 PS5_FEX_CONTINUOUS=1 \
+    PS5_FEX_PRIMARY=1 PS5_FEX_PREFIX_POLLS=1 PS5_FEX_TIMING=0 \
+    build/cold_insertps_test --benchmark
+```
+
+The direct test checks all 256 controls on five register layouts and
+three memory layouts, including aliases and high registers. It also
+checks malformed instructions, missing and fenced last bytes, dirty
+inputs, and every cut of a 14-insert stream that exceeds one emission
+buffer. The full-engine test compares Unicorn with the cold and checked
+routes across service boundaries, including a masked-out fault.
+
+### Synthetic timing
+
+The signed Release stress fixture loads two YMM registers, executes
+128 consecutive register inserts, stores one YMM, then traps. Each
+timed run checks the final YMM against Unicorn outside the timed
+interval. A separate `--diagnose` run attributed 128 checked compiler
+starts at `479fc4ba` to VINSERTPS. The new route took 11 native calls
+including 9 groups, with 131 native guest charges plus INT3 and no
+checked calls. The control took 3 native and 128 checked calls.
+
+Each mode used one warm-up pair and 15 alternating pairs of fresh
+processes on a shared host. Times are median thread CPU microseconds.
+Warm values use the median of each process's 31 repeat visits.
+
+| PS5_FEX_TIMING | First before | First after | Warm before | Warm after |
+|---|---:|---:|---:|---:|
+| 0 | 16,249.375 | 31.584 | 7.458 | 1.041 |
+| 1 | 15,667.000 | 26.250 | 7.458 | 1.042 |
+
+Both measurements improved in all 30 pairs. This long sequence caused
+the checked compiler to emit 1,916,160 bytes for overlapping suffixes.
+The new native stream used 5,108 bytes. Application benefit depends on
+the actual sequence lengths and requires a matched replay.

@@ -35,8 +35,8 @@ uint64_t now() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Generated leaves only see the session banks, one freshly checked RAM grant
-// (or a LEA value), and a private result. No host branches to guest values.
+// Generated leaves only see the session banks, a checked RAM grant, LEA
+// value or condition, and a private result. No host branches to guest values.
 struct Result { uint64_t value, rhs; };
 // Only vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
@@ -68,6 +68,7 @@ struct Block {
     Link links[2]{};
     unsigned replace{};
     bool load_tail{};
+    uint8_t predicate{16};
     uint16_t traits{};
     CheckedProfile::Site* site{};
     bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
@@ -109,7 +110,7 @@ struct Admission {
         if (b.edge==Edge::push || b.edge==Edge::pop || b.edge==Edge::call ||
             b.edge==Edge::call_reg || b.edge==Edge::ret) b.traits|=C::stack;
         if (b.flags!=Flags::none) b.traits|=C::flags;
-        if (b.flags==Flags::dec || (b.condition!=16 && b.flags==Flags::none)) b.traits|=C::live;
+        if (b.flags==Flags::dec || b.predicate!=16 || (b.condition!=16 && b.flags==Flags::none)) b.traits|=C::live;
         if (b.condition!=16 && b.condition!=4 && b.condition!=5) b.traits|=C::other_cc;
         if (b.backedge && b.flags!=Flags::none) b.traits|=C::eligible;
         if (step) b.traits|=C::split;
@@ -498,6 +499,33 @@ struct Builder {
         return i;
     }
 
+    // X1 holds the predicate from the entry flags. Start a fresh leaf
+    // after arithmetic or a RAM load and never repeat with stale flags.
+    unsigned conditional(Block& b, std::span<const uint8_t> s, unsigned rex, unsigned i, bool half=false) {
+        if (resident || i+1>=s.size() || s[i+1]<0xc0 || b.flags!=Flags::none) return 0;
+        const auto op=s[i++], modrm=s[i++];
+        const unsigned cc=op&15;
+        if (b.count && b.predicate!=cc) return 0; // Includes register_tail's first instruction.
+        const bool set=(op&0xf0)==0x90;
+        if ((half && set) || (!set && (op&0xf0)!=0x40)) return 0;
+        const unsigned rm=(modrm&7) | ((rex&1)<<3);
+        b.predicate=cc;
+        if (set) {
+            // SETcc ignores ModRM.reg and all REX bits except the lane selection.
+            write_lane(lane(rm,rex),1);
+        } else {
+            const bool wide=rex&8;
+            const unsigned dst=((modrm>>3)&7) | ((rex&4)<<1);
+            load(rm,9,wide);
+            load(dst,10,wide);
+            word(0x7100003f); // CMP W1,#0
+            word(wide?0x9a8a1128:0x1a8a1128); // CSEL X8/W8,X9/W9,X10/W10,NE
+            if (half) write_lane(lane(dst,rex,true),8);
+            else store(dst,8); // A false CMOV r32 also clears the high half.
+        }
+        return i;
+    }
+
     unsigned narrow_move(Block& b, std::span<const uint8_t> s, unsigned rex) {
         const bool half=s[0]==0x66;
         unsigned i=half?1:!!rex;
@@ -506,6 +534,7 @@ struct Builder {
             if ((rex&8) || i+1>=s.size()) return 0;
             if (s[i]==0x0f && (s[i+1]==0xb6 || s[i+1]==0xbe))
                 return widen(b,s,rex,i+2,true);
+            if (s[i]==0x0f) return conditional(b,s,rex,i+1,true);
             if (s[i]!=0x89 && s[i]!=0x8b) return 0;
         }
         if (i+1<s.size() && s[i+1]>=0xc0) {
@@ -636,7 +665,7 @@ struct Builder {
             why="extended";
             if (i<s.size() && (s[i]==0xb6 || s[i]==0xb7 || s[i]==0xbe || s[i]==0xbf))
                 return widen(b,s,rex,i+1);
-            return 0;
+            return conditional(b,s,rex,i);
         }
         if (op==0x63 && wide) return widen(b,s,rex,i);
         auto arithmetic=[&](unsigned kind,unsigned dst,unsigned src,unsigned n,bool test=false) -> unsigned {
@@ -749,9 +778,9 @@ struct Builder {
         while (b.count<max_insns) {
             const auto bytes=fetch.at(mem,b.end);
             if (bytes.empty() || (bytes[0]&0xfe)!=0xc4) break;
-            // Two Q loads and two Q stores at most. Stage the encoding
-            // before reserving the poll, normal RET and all cut exits.
-            uint32_t temp[4];
+            // VINSERTPS can need two inputs, three lane edits and two
+            // stores. Reserve the poll, normal RET and all cut exits too.
+            uint32_t temp[7];
             unsigned words{};
             VectorLeaf next;
             FexOperand ignored;
@@ -868,7 +897,7 @@ struct Builder {
         }
         // A register-only loop can consume its own ZF from the final
         // arithmetic result in X10. Never cross a stop or a budget cut.
-        if (!b.operand.length && b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
+        if (!b.operand.length && b.predicate==16 && b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
             ((b.condition==4 || b.condition==5) && b.flags!=Flags::none))) {
             b.backedge=true;
             if (b.condition!=16)
@@ -1357,6 +1386,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             else if (grants) ++grants->stack_guard;
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
+        if (b->predicate!=16) [[unlikely]] operand=integer::cond(bank.flags,b->predicate);
         uint64_t aligned_input;
         if (data_operand) {
             if (m.lea) operand=addr;
