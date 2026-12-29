@@ -173,6 +173,30 @@ void increment() {
               b.flags==(0x56|cf),"INC predicate inputs");
     }
 
+    // MOV RAX,[RSI], INC RAX, SETE CL, SBB EDX,0. Only the linked
+    // compiler should fuse the load and INC before the predicate boundary.
+    cold::Compiler plain(false,false);
+    install({0x48,0x8b,0x06,0x48,0xff,0xc0,0x0f,0x94,0xc1,0x83,0xda,0});
+    std::memset(f.ram,0xff,8);
+    for (auto* owner : {&plain,&c}) {
+        for (unsigned cf : {0,1}) {
+            const auto tails=owner->links().load_tails;
+            regs[0]=0;
+            regs[1]=0x1234;
+            regs[2]=1;
+            regs[6]=stack;
+            b.pc=code;
+            b.left=3;
+            b.flags=2|cf;
+            check(!owner->run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+9 &&
+                  owner->links().load_tails==tails+(owner==&c) && !regs[0] &&
+                  regs[1]==0x1201 && regs[2]==1 && b.flags==(0x56|cf),"INC load and SETE");
+            b.left=1;
+            check(!owner->run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+12 &&
+                  regs[2]==1-cf && b.flags==(cf?0x46u:2u),"INC carry after SETE");
+        }
+    }
+
     const auto before=regs;
     const auto flags=b.flags;
     for (auto bytes : {std::initializer_list<uint8_t>{0x48,0xff,0x00}, {0x66,0xff,0xc0}}) {
