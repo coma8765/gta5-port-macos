@@ -19,7 +19,7 @@ if(APPLE)
         add_test(NAME runtime.native_text COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_text.py" "$<TARGET_FILE:ps5_native_text>")
         add_test(NAME runtime.native_libraries COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/runtime/native_libraries.py" "$<TARGET_FILE:ps5_native_text>")
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_libraries.py" "$<TARGET_FILE:ps5_native_text>" --mapped)
     endif()
 endif()
 
