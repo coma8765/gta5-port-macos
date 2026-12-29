@@ -4,8 +4,12 @@ Enable `PS5_EXPERIMENT_ARM_COLD=1` in a generic Release arm64 build with
 the checked FEX frontend, checked IR and vector support. Leave both
 precompiled headers empty. The checked engine must be continuous and
 primary. A linked program or an inversion study retains its existing route.
-The compiler accepts no external ARM payload. A failed JIT allocation
-reports `ARM_COLD_UNAVAILABLE` and leaves execution with checked FEX.
+The compiler accepts no external ARM payload. If the host lacks per-thread
+JIT write protection, the owner reports
+`ARM_COLD_UNAVAILABLE jit_write_protection_unsupported` before attempting
+allocation. If the host supports it but the mapping fails, the owner reports
+`ARM_COLD_UNAVAILABLE jit_allocation errno=N`. Both leave execution with
+checked FEX.
 
 A session owns one 16 MiB MAP_JIT slab and a bounded index of 131,072
 positive and negative records. Decode begins at a reached guest PC.
@@ -42,6 +46,23 @@ initial C5 test emitted three blocks (80 bytes) and recorded one negative
 lookup, one checked attempt and one reference charge. The warm loop
 retired 761,856 native instructions without further compilation or
 checked calls. Application startup and frame costs remain unqualified.
+
+## Signed capability probe (#1192)
+
+Build `cold_capability_test` and run
+`ctest --test-dir build -R '^cpu[.]cold_capability$' -V --no-tests=error`.
+The test verifies both executables' signatures, hardened runtime and sole
+allow-JIT entitlement. Each checks the selected owner before guest entry,
+runs the same 15-instruction loop and verifies the final service trap and
+registers. A supported host must execute all 15 instructions natively.
+Allocation failure, invalid signing and unexpected execution fail the test.
+
+The second executable always vetoes JIT support at build time. It and any
+unsupported host must retire all 15 instructions in checked FEX with zero
+cold probes, publications, native calls or reference fallback. Read
+`ARM_COLD_CAPABILITY simulated=0` for the actual host and `simulated=1`
+for the recovery control. A result of `native=unavailable` proves checked
+recovery only. The probe leaves all existing native assertions in place.
 
 ## Native links (#1126)
 

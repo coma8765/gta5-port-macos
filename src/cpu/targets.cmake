@@ -1037,6 +1037,21 @@ if(PS5_FEXCORE)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" checked_vectors
                 REGEX "^#define FEXCORE_CHECKED_VEX_V1 ")
             if(checked_vectors)
+                add_executable(cold_capability_test tests/cpu/cold_capability.cpp)
+                # Resolve the same compiler from a fixture-only object with JIT support vetoed.
+                add_executable(cold_unavailable_test tests/cpu/cold_capability.cpp src/cpu/cold_compiler.cpp)
+                target_compile_definitions(cold_unavailable_test PRIVATE PS5_TEST_COLD_NO_JIT
+                    "$<TARGET_PROPERTY:ps5_cpu,COMPILE_DEFINITIONS>")
+                foreach(probe IN ITEMS cold_capability_test cold_unavailable_test)
+                    target_include_directories(${probe} PRIVATE src)
+                    target_link_libraries(${probe} PRIVATE ps5_cpu)
+                    ps5_sign_cpu(${probe})
+                endforeach()
+                add_dependencies(cold_capability_test cold_unavailable_test)
+                add_test(NAME cpu.cold_capability COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/cold_capability.py"
+                    "$<TARGET_FILE:cold_capability_test>" "$<TARGET_FILE:cold_unavailable_test>")
+                set_tests_properties(cpu.cold_capability PROPERTIES TIMEOUT 30)
                 add_executable(cold_movsxd_test tests/cpu/cold_movsxd.cpp)
                 target_include_directories(cold_movsxd_test PRIVATE src)
                 target_link_libraries(cold_movsxd_test PRIVATE ps5_cpu)
