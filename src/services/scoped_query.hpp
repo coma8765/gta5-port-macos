@@ -64,6 +64,9 @@ inline uint32_t scoped_virtual_query(cpu::GuestMemory& memory, const cpu::Regist
             break;
         }
     }
+    const auto mapping_start = info.start;
+    vm.apply_name(at, info.start, info.end, info.name);
+    if (info.flags & 0x02) info.offset += info.start - mapping_start;
     const auto size = std::min<uint64_t>(r.rcx, sizeof(info));
     if (size && (!r.rdx || r.rdx > UINT64_MAX - (size - 1) ||
                  memory.write(r.rdx, {reinterpret_cast<const uint8_t*>(&info), size}) != cpu::CopyResult::ok))

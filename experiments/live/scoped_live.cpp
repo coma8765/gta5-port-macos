@@ -16,6 +16,7 @@
 #include "scoped_growth.hpp"
 #include "scoped_bsearch.hpp"
 #include "scoped_finalize.hpp"
+#include "scoped_once.hpp"
 #include "scoped_qsort.hpp"
 #include "scoped_np_callbacks.hpp"
 #include "scoped_json_init.hpp"
@@ -84,7 +85,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services43-np-callbacks/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services44-core/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -263,6 +264,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedMedia media;
     services::ScopedJsonValues json_values;
     services::ScopedLibcRuntime crt;
+    services::ScopedLibcCore libc_core;
+    services::ScopedCxxLifetime lifetime;
     services::ScopedSystemExtra system_extra;
     services::ScopedOffline offline;
     AdditionalServices additional;
@@ -330,7 +333,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
         if (const auto target = process.replacement(nid)) {
-            initial.install(engine, pc, target);
+            initial.install(engine, pc, target, nid == services::posix_memalign_nid ||
+                                              nid == services::reallocalign_nid);
             allowed.push_back({pc + 14, pc + 15});
             if (nid == "bzQExy189ZI") init_trap = pc;
         }
@@ -374,6 +378,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     if (initializers.pending()) allowed.push_back({ScopedInitializers::stop, ScopedInitializers::stop + 1});
     static_assert(ScopedPlugins::stub >= ScopedInitializers::stub + 64);
     ScopedPlugins plugins(engine, tree, plan, startup, objects, base_registry, allowed);
+    ScopedOnce once;
+    constexpr auto once_stub = callbacks + 0x340;
+    static_assert(once_stub > ScopedPlugins::finished + 1 && ScopedOnce::stop(once_stub) + 1 < callbacks + page);
+    ScopedOnce::install(engine, once_stub);
+    allowed.push_back({ScopedOnce::stop(once_stub), ScopedOnce::stop(once_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -585,7 +594,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         else ar(direct, mappings);
         ar(video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
-           posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
+           posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches, libc_core);
+        heap.checkpoint_usage(ar);
         if (!options.native_checkpoint) indexed_queue.checkpoint(ar,progress.serials[0]);
         if (options.render) ar(suspended_serial);
         if (options.native_checkpoint) {
@@ -633,6 +643,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (finalize.active()) throw std::runtime_error("checkpoint_pending_finalize");
+        if (once.active()) throw std::runtime_error("checkpoint_pending_once");
+        if (lifetime.active()) throw std::runtime_error("checkpoint_live_exception");
         // The archive cannot recreate dynamically selected images or the
         // next unused handle. Never restore a session with stale identities.
         if (plugins.used()) throw std::runtime_error("checkpoint_dynamic_modules");
@@ -750,6 +762,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
         auto& context = schedule.select(event);
         auto& bridge = context.bridge;
+        if (pc == ScopedOnce::stop(once_stub)) {
+            progress.nid = services::execute_once_nid;
+            once.resume(engine, thread, regs, context.worker.bottom, context.worker.top);
+            session.waits.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            complete_service();
+            continue;
+        }
         if (pc == ScopedPlugins::finished) {
             auto result = plugins.resume(thread, regs);
             if (!result) continue;
@@ -850,6 +870,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
             check(!plugins.pending(thread), "unfinished_plugin_callback");
+            check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread), "unfinished_np_callback");
             check(!json_init.active(thread), "unfinished_json_allocator");
             check(!sorts.active(thread), "unfinished_qsort");
@@ -865,6 +886,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
+            check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !finalize.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
             auto value = context.exits.resume(engine, thread, regs);
@@ -931,7 +953,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto caller = std::ranges::find_if(plan.modules, [&](const auto& owner) {
             return ScopedThreadExit::executable(owner, progress.caller);
         });
-        check(finalize.accepts(thread, regs, progress.caller) ||
+        check(once.accepts(thread, regs, progress.caller) || finalize.accepts(thread, regs, progress.caller) ||
               notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
               sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
               growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
@@ -973,6 +995,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (bridge.installed(pc)) {
             if (nid == services::memalign_nid)
                 check(std::has_single_bit(regs.rdi), "invalid_guest_memalign");
+            if (bridge.checks_arguments(pc)) {
+                const auto error = services::ScopedLibcCore::callback_error(nid, engine.memory(), regs, context.error_slot);
+                engine.set_rax(thread, error.value_or(UINT64_MAX));
+                if (error) {
+                    if (validation) validation->returned(*error);
+                    complete_service();
+                    continue;
+                }
+            }
             bridge.enter(pc, regs, progress.caller);
             complete_service();
             continue;
@@ -1595,6 +1626,28 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
             } else if (pc == scoped_tls_trap && nid == tls_get_addr_nid && b.required.module == "libkernel.prx") {
                 value = tls_get_addr(engine.memory(), workers.tls_layout(), context.worker.fs, regs);
+            } else if (b.required.module == "libkernel.prx" && nid == posix_equal_nid) {
+                value = regs.rdi == regs.rsi;
+            } else if (b.required.module == "libkernel.prx" && nid == posix_detach_nid) {
+                value = schedule.detach(regs.rdi);
+            } else if (b.required.module == "libkernel.prx" && (nid == services::kernel_fchmod_nid ||
+                       std::ranges::count(services::posix_io_nids, nid))) {
+                value = services::scoped_posix_io(nid, files, engine.memory(), regs, context.error_slot);
+            } else if ((b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_core_nids, nid)) ||
+                       (b.required.module == "libc.prx" && nid == services::scoped_clock_nid)) {
+                if (nid == services::scoped_sleep_nid) {
+                    if (session.waits.delay(event, progress.caller, uint64_t(uint32_t(regs.rdi)) * 1000000)) continue;
+                    value = 0;
+                } else if (nid == services::scoped_checked_release_nid) {
+                    value = direct.checked_release(regs.rdi, regs.rsi, [&] {
+                        return mappings.release_direct(engine, direct, regs.rdi, regs.rsi, video.pins());
+                    });
+                    progress.mapped_bytes = mappings.mapped_bytes();
+                } else {
+                    value = services::scoped_kernel_core(nid, engine.memory(), regs, kernel, flags, queues, direct, vm, schedule);
+                    if (!value && nid == services::scoped_cancel_event_flag_nid)
+                        session.waits.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
+                }
             } else if (const auto operation = registry.wait(pc)) {
                 const bool fallback = pc >= fallback_base && pc < fallback_end;
                 if (fallback) checked_fallback_offer(pc, b);
@@ -1737,7 +1790,26 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (b.required.module == "libc.prx" && nid == services::bad_cast_d1_nid) {
                 objects.destroy_bad_cast(engine.memory(), regs.rdi);
                 value = regs.rax;
-            } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid)) {
+            } else if (b.required.module == "libc.prx" && std::ranges::count(services::libc_core_nids, nid)) {
+                value = libc_core.dispatch(nid, engine, thread, regs, heap, context.error_slot, bool(process.initialize));
+            } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_lifetime_nids, nid)) {
+                if (nid == services::execute_once_nid) {
+                    auto executable = [&](uint64_t address) {
+                        auto owns = [&](const auto& m) { return ScopedThreadExit::executable(m, address); };
+                        return std::ranges::any_of(plan.modules, owns) ||
+                               (plugin && std::ranges::any_of(plugin->plan.modules, owns));
+                    };
+                    if (once.begin(engine, thread, regs, progress.caller, context.worker.bottom,
+                                   context.worker.top, once_stub, executable)) continue;
+                    value = 1;
+                } else value = lifetime.dispatch(nid, engine.memory(), regs, heap);
+            } else if (b.required.module == "libc.prx" && nid == services::thread_sleep_nid) {
+                if (session.waits.sleep_until(event, progress.caller, [&] {
+                        return services::scoped_xtime(engine.memory(), regs.rdi);
+                    })) continue;
+                value = 0;
+            } else if (b.required.module == "libc.prx" && (nid == services::mutex_try_nid ||
+                       nid == services::timed_condition_nid || std::ranges::count(services::scoped_cxx_nids, nid))) {
                 value = cxx.dispatch(nid, engine.memory(), regs);
                 if (!value && (nid == services::scoped_cxx_sync_nids[0] || nid == services::scoped_cxx_sync_nids[4]))
                     session.waits.notify_sleepers([&](uint64_t fs) { return cxx.condition_signalled(fs); });
@@ -1809,9 +1881,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const std::string_view reason(error.what());
             if (reason == "scoped_cond_release") {
                 session.waits.wake();
-                // Both condition ABIs release the mutex before sleeping.
-                // Only timed pthread waits supply an absolute deadline.
-                session.waits.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
+                session.waits.sleep_until_ready(event, progress.caller, b.required.module == "libc.prx"
+                    ? cxx.condition_deadline(regs.fs) : posix.condition_deadline(regs.fs));
             } else if (reason == "scoped_join_wait") {
                 session.waits.sleep_until_ready(event, progress.caller);
             } else if (reason == "scoped_lock_wait") {
@@ -1835,7 +1906,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         complete_service();
         // Callbacks and parked imports can resume through their own stubs.
         // Offer only a normal image caller, after all service effects commit.
-        if (prepared && !bridge.active() && caller != plan.modules.end())
+        if (prepared && pc != scoped_divide_trap && !bridge.active() && caller != plan.modules.end())
             cpu::offer_scoped_return(engine, thread, exit, progress.caller);
     }
     throw std::runtime_error("cancelled");
@@ -1925,7 +1996,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services43-np-callbacks/unicorn-2.1.4/x86_64");
+            else hash.string("PS5STATE/4/scoped-abi2/services44-core/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             if (!options.native_checkpoint && indexed_tools) {

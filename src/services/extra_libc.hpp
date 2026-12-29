@@ -32,19 +32,7 @@ inline uint64_t extra_libc(std::string_view nid, cpu::GuestMemory& memory, const
     if (nid == "GMpvxPFW924") // vprintf, length-only console
         return scoped_vsnprintf(memory, {.rdx = r.rdi, .rcx = r.rsi});
     if (nid == "tcVi5SivF7Q") return scoped_format(memory, r, FormatSource::direct); // sprintf
-    if (nid == "rWSuTWY2JN0") { // vsnprintf_s(buffer, size, format, args)
-        if (!r.rdi || !r.rsi || r.rsi > INT64_MAX) return UINT32_MAX;
-        if (r.rdx && r.rcx) {
-            try {
-                return scoped_format(memory, r, FormatSource::secure_va_list);
-            } catch (const GuestFormatConstraint&) {
-                // FormatSecure clears the destination for a constraint violation.
-            }
-        }
-        if (memory.write(r.rdi, std::array<uint8_t, 1>{}) != cpu::CopyResult::ok)
-            throw std::runtime_error("fallback_format_write_denied");
-        return UINT32_MAX;
-    }
+    if (nid == "rWSuTWY2JN0") return scoped_secure_snprintf(memory, r, FormatSource::secure_va_list);
     if (nid == "MpxhMh8QFro") { // fwrite returns complete elements, never bytes.
         if (!r.rsi || !r.rdx || r.rdx > UINT64_MAX / r.rsi) return 0;
         if (!stdout_address || r.rcx != stdout_address) return 0;

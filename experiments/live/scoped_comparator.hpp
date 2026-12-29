@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
-// SysV guest callback frame shared by bsearch and qsort.
+// SysV guest callback frame shared by bsearch, qsort and libc initializers.
 struct ScopedComparator {
     static constexpr std::array<uint8_t, 21> code{
         0x48, 0x83, 0xec, 0x20,       // sub rsp,32
@@ -33,10 +33,18 @@ struct ScopedComparator {
 
     static constexpr uint64_t link(uint64_t stub) { return stub + 15; }
     static constexpr uint64_t stop(uint64_t stub) { return stub + code.size() - 2; }
-    static void install(cpu::Engine& engine, uint64_t stub, const char* error) {
+    enum class Arguments { pair, once };
+    static void install(cpu::Engine& engine, uint64_t stub, const char* error, Arguments args = Arguments::pair) {
         if (!stub || stub > UINT64_MAX - code.size() || engine.began_execution())
             throw std::runtime_error(error);
-        engine.write(stub, code);
+        auto bytes = code;
+        if (args == Arguments::once) {
+            // callback(nullptr, argument, nullptr). Replace mov rdi,[rsp]
+            // with xor edi,edi and xor edx,edx, retaining both link offsets.
+            bytes[4] = 0x31; bytes[5] = 0xff;
+            bytes[6] = 0x31; bytes[7] = 0xd2;
+        }
+        engine.write(stub, bytes);
     }
 };
 } // namespace ps5::runtime::live_profile

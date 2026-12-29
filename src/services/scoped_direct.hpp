@@ -22,6 +22,8 @@ namespace ps5::services {
 // sceKernelReleaseDirectMemory. The caller qualifies the scoped binding.
 inline constexpr std::array<std::string_view, 3> scoped_direct_nids{
     "pO96TwzOm5E", "B+vc2AO2Zrc", "MBuItvba6z8"};
+inline constexpr std::string_view scoped_direct_query_nid = "BHouLQzh0X0";
+inline constexpr std::string_view scoped_checked_release_nid = "hwVSPCmp5tM";
 
 // AnyPS5 7251c7a8 core/libs/prx/libkernel/DirectMemory/DirectMemory.hpp:11-13,
 // Export.cpp:314-348,408-410,525-533 and MemoryPool.cpp:60-90,302-328.
@@ -113,6 +115,50 @@ public:
         if (!owner) return false;
         type = owner->type;
         return true;
+    }
+
+    // AnyPS5 7251c7a8 DirectMemory/{Export,MemoryPool}.cpp. Both the
+    // containing-block query and find-next accept interior byte offsets.
+    uint32_t query(cpu::GuestMemory& memory, const cpu::Registers& r) const {
+        constexpr uint32_t denied = 0x8002000d;
+        const auto mode = uint32_t(r.rsi) & 0xf0000001u;
+        if (r.rdi > INT64_MAX) {
+            if (!mode || mode == 0x40000000 || mode == 0x80000000) return denied;
+            throw std::runtime_error("unsupported_direct_query_offset");
+        }
+        if (!r.rdx) return fault;
+        if (uint32_t(r.rsi) == 0x10000000) return invalid;
+        if (mode > 1 && mode != 0x20000000 && mode != 0x40000000 && mode != 0x80000000 &&
+            mode != 0xc0000000) throw std::runtime_error("unsupported_direct_query_flags");
+        const auto it = std::ranges::upper_bound(blocks, r.rdi, {}, &Block::end);
+        if (it == blocks.end() || (it->start > r.rdi && mode != 1)) {
+            if (!r.rcx) throw std::runtime_error("unsupported_direct_query_size");
+            return denied;
+        }
+        if (mode == 0x40000000) return invalid;
+        if (mode > 1) throw std::runtime_error("unsupported_direct_query_record");
+        const std::array<uint64_t, 3> info{it->start, it->end, it->type};
+        const auto size = std::min<uint64_t>(r.rcx, sizeof(info));
+        if (size && (r.rdx > UINT64_MAX - (size - 1) ||
+            memory.write(r.rdx, {reinterpret_cast<const uint8_t*>(info.data()), size}) != cpu::CopyResult::ok))
+            return fault;
+        return 0;
+    }
+
+    // A checked release requires complete coverage before the mapping
+    // owner unmaps anything. It never claims intervening holes or AMM pages.
+    uint32_t checked_release(uint64_t start, uint64_t size, auto&& release_views) const {
+        constexpr uint32_t missing = 0x80020002;
+        if (start > INT64_MAX || (start | size) % page) return invalid;
+        if (!size) return 0;
+        if (!valid_span(start, size)) return missing;
+        const auto end = start + size;
+        auto it = std::ranges::upper_bound(blocks, start, {}, &Block::end);
+        for (; start < end; ++it) {
+            if (it == blocks.end() || it->start > start || it->pooled) return missing;
+            start = it->end;
+        }
+        return release_views();
     }
 
     // The caller owns virtual placement, permissions and the engine map.

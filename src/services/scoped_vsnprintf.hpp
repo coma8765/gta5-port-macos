@@ -19,7 +19,7 @@ inline constexpr std::string_view scoped_vsnprintf_nid = "Q2V+iqvjgC0";
 // include/WindowsFormatting.hpp::FormatPointer. As in fallback_format.hpp,
 // consume a private SysV cursor. Guest addresses and format strings never
 // enter a host printf call. Stage the complete bounded result before copying.
-enum class FormatSource { va_list, secure_va_list, direct, discard, bounded_direct, secure_direct };
+enum class FormatSource { va_list, secure_va_list, direct, discard, bounded_direct, secure_direct, secure_bounded_direct };
 struct GuestFormatConstraint {};
 inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
                               FormatSource source) {
@@ -45,8 +45,10 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
     static_assert(sizeof(Cursor) == 24);
     bool ready = false;
     size_t spilled = 0;
-    const bool bounded = source == FormatSource::bounded_direct || source == FormatSource::secure_direct;
-    const bool secure = source == FormatSource::secure_va_list || source == FormatSource::secure_direct;
+    const bool bounded = source == FormatSource::bounded_direct || source == FormatSource::secure_direct ||
+                         source == FormatSource::secure_bounded_direct;
+    const bool secure = source == FormatSource::secure_va_list || source == FormatSource::secure_direct ||
+                        source == FormatSource::secure_bounded_direct;
     // snprintf and sprintf_s consume RDX as the third fixed parameter.
     size_t direct_index = bounded ? 1 : 0;
     auto next = [&](bool fp = false) {
@@ -235,5 +237,18 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
 
 inline uint64_t scoped_vsnprintf(cpu::GuestMemory& memory, const cpu::Registers& r) {
     return scoped_format(memory, r, FormatSource::va_list);
+}
+
+// Both bounded secure forms clear the destination on a constraint violation
+// and return the full length on truncation. Only vsnprintf_s takes a va_list.
+inline uint64_t scoped_secure_snprintf(cpu::GuestMemory& memory, const cpu::Registers& r, FormatSource source) {
+    if (!r.rdi || !r.rsi || r.rsi > INT64_MAX) return UINT32_MAX;
+    if (r.rdx && (source == FormatSource::secure_bounded_direct || r.rcx)) {
+        try { return scoped_format(memory, r, source); }
+        catch (const GuestFormatConstraint&) {}
+    }
+    if (memory.write(r.rdi, std::array<uint8_t, 1>{}) != cpu::CopyResult::ok)
+        throw std::runtime_error("fallback_format_write_denied");
+    return UINT32_MAX;
 }
 }

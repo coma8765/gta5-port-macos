@@ -271,7 +271,17 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
     const bool continuation = reject || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
-    const auto slots = continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    const bool core = mode == "core";
+    const auto once = core ? import(5, "DiGVep5yB5w") : 0;
+    const auto exception = core ? import(6, "cfAXurvfl5o") : 0;
+    const auto retain = core ? import(7, "PsrRUg671K0") : 0;
+    const auto drop = core ? import(8, "MQFPAqQPt1s") : 0;
+    const auto fill = core ? import(9, "h8GwqPFbu6I") : 0;
+    const auto time = core ? import(10, "QBi7HCK03hw", true) : 0;
+    const auto read = core ? bind(11, "AqBioC2vF3I#E#B") : 0;
+    const auto xtime = core ? import(12, "jfRI3snge3o") : 0;
+    const auto divide = core ? import(13, "802pFCwC9w0") : 0;
+    const auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
@@ -283,6 +293,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         1, text("libkernel.prx"), 0x61000045, (0x10101ull << 32) + kernel, 0x61000049, (0x20001ull << 32) + kernel,
     };
     constexpr uint64_t tls_index = 0x4300;
+    if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
     if (dependencies) {
         const auto outer = text("outer");
         tags.insert(tags.end(), {1, text("outer.prx"), 0x61000045, (0x20101ull << 32) + outer,
@@ -333,6 +344,56 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(on_exit);
     call(init);
     elf.bytes[init] = 0xc3;
+
+    if (core) {
+        constexpr uint64_t flag = 0x4100, count = 0x4104, callback = 0x1800;
+        emit({0xe9}); displacement(0x1500);
+        pc = 0x1500;
+        auto expect = [&](uint8_t result) {
+            emit({0x83,0xf8,result,0x74,1,0xcc}); // cmp eax,result; je ok; int3
+        };
+        for (uint8_t result : {0, 1, 1}) {
+            emit({0x48,0x8d,0x3d}); displacement(flag);
+            emit({0x48,0x8d,0x35}); displacement(callback);
+            emit({0x48,0x8d,0x15}); displacement(count);
+            call(once);
+            expect(result);
+        }
+        emit({0xbf,16,0,0,0});
+        call(exception);
+        emit({0x49,0x89,0xc4}); // r12 holds the exception payload across services
+        auto payload = [&] { emit({0x4c,0x89,0xe7}); };
+        payload(); call(retain);
+        payload(); call(drop);
+        payload();
+        emit({0xbe,16,0,0,0, 0xba,42,0,0,0, 0xb9,16,0,0,0});
+        call(fill);
+        expect(0);
+        emit({0x41,0x0f,0xb6,0x44,0x24,15}); // movzx eax,byte [r12+15]
+        expect(42);
+        payload(); call(drop);
+        emit({0xbf,4,0,0,0, 0x48,0x8d,0x35}); displacement(0x4120);
+        call(time);
+        expect(0);
+        emit({0x48,0x8d,0x3d}); displacement(0x4140); // expired absolute time
+        call(xtime);
+        expect(0);
+        // (12 * 2^64 + 15) / 3 yields RDX:RAX = 4:5.
+        emit({0xbf,15,0,0,0, 0xbe,12,0,0,0, 0xba,3,0,0,0, 0x31,0xc9});
+        call(divide);
+        expect(5);
+        emit({0x48,0x83,0xfa,4, 0x74,1,0xcc});
+        emit({0xbf,77,0,0,0, 0x31,0xd2});
+        call(read);
+        emit({0x48,0x89,0xc2, 0x8b,0x3d}); displacement(flag);
+        emit({0x8b,0x35}); displacement(count);
+        call(missing);
+        pc = callback;
+        // Check both null arguments, then return false once and true on retry.
+        emit({0x48,0x09,0xd7, 0x74,1,0xcc}); // or rdi,rdx; jz ok; int3
+        emit({0xff,0x06, 0x31,0xc0, 0x83,0x3e,2, 0x0f,0x94,0xc0, 0xc3});
+        return elf;
+    }
 
     if (plugins) {
         constexpr uint64_t log = 0x4100, result = 0x4104, output = 0x4108;
@@ -692,7 +753,7 @@ int main(int argc, char** argv) try {
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled &&
-        mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "core" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

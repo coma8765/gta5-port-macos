@@ -19,7 +19,10 @@ class ScopedCallbacks {
     using Stub = std::array<uint8_t, stride>;
     cpu::GuestMemory* owner{};
     std::array<uint64_t, page / stride> targets{};
+    std::array<bool, page / stride> guarded{};
     CallbackStack stack;
+
+    uint64_t link(uint64_t pc) const { return pc + (checks_arguments(pc) ? 11 : 10); }
 
     static bool slot(uint64_t pc) {
         return pc >= base && pc < base + page && pc % stride == 0;
@@ -41,6 +44,7 @@ public:
         if (owner || active()) throw std::runtime_error("callback_slots_already_set");
         owner = initial.owner;
         targets = initial.targets;
+        guarded = initial.guarded;
     }
     // Owner and slot addresses are inherited from the freshly prepared launcher.
     template<class A> void checkpoint(A& ar) {
@@ -63,14 +67,18 @@ public:
         return slot(pc) && targets[(pc - base) / stride] != 0;
     }
 
-    void install(cpu::Engine& engine, uint64_t pc, uint64_t target) {
+    bool checks_arguments(uint64_t pc) const {
+        return slot(pc) && guarded[(pc - base) / stride];
+    }
+
+    void install(cpu::Engine& engine, uint64_t pc, uint64_t target, bool check_arguments = false) {
         static_assert(std::endian::native == std::endian::little);
         auto& memory = engine.memory();
         if (!slot(pc) || installed(pc) || engine.began_execution() || active() || (owner && owner != &memory))
             throw std::runtime_error("invalid_scoped_callback_slot");
         if (!target || target >= (1ull << 31) || (target >= base && target < base + page))
             throw std::runtime_error("invalid_scoped_callback_target");
-        const auto delta = int64_t(target) - int64_t(pc + 10);
+        const auto delta = int64_t(target) - int64_t(pc + (check_arguments ? 11 : 10));
         if (delta < INT32_MIN || delta > INT32_MAX)
             throw std::runtime_error("scoped_callback_out_of_range");
         Stub original{};
@@ -80,11 +88,19 @@ public:
                   0xe8, 0, 0, 0, 0,          // call rel32
                   0x48, 0x83, 0xc4, 8,        // add rsp,8
                   0xcc, 0xc3};                // INT3; ret
+        // The validated wrapper sets EAX to -1 to enter the allocator.
+        // A nonnegative failure returns directly, leaving no callback frame.
+        if (check_arguments) stub = {
+            0xcc, 0x85, 0xc0, 0x79, 0x0a, // INT3; test eax,eax; jns RET
+            0x51, 0xe8, 0, 0, 0, 0,      // push rcx; call rel32
+            0x59, 0x90, 0x90, 0xcc, 0xc3 // pop rcx; nop; nop; INT3; ret
+        };
         const auto rel32 = static_cast<int32_t>(delta);
-        std::memcpy(stub.data() + 6, &rel32, sizeof(rel32));
+        std::memcpy(stub.data() + (check_arguments ? 7 : 6), &rel32, sizeof(rel32));
         engine.write(pc, stub);
         owner = &memory;
         targets[(pc - base) / stride] = target;
+        guarded[(pc - base) / stride] = check_arguments;
     }
 
     bool accepts_nested_call(const cpu::Registers& regs) const {
@@ -98,7 +114,7 @@ public:
     bool accepts_tail(const cpu::Registers& regs, uint64_t caller) const {
         if (!active()) return false;
         const auto& frame = stack.frames().back();
-        if (regs.fs != frame.fs || regs.rsp != frame.rsp - 16 || caller != frame.pc + 10)
+        if (regs.fs != frame.fs || regs.rsp != frame.rsp - 16 || caller != link(frame.pc))
             return false;
         std::array<uint8_t, 8> bytes;
         return owner->read(regs.rsp, bytes) == cpu::CopyResult::ok &&
@@ -128,7 +144,7 @@ public:
         // caller is again on top. The nested CALL left its link two words below.
         const bool returned = stack.finish(regs, [&](const auto& frame) {
             return pc == frame.pc + 14 && regs.rip == pc + 1 &&
-                   word(memory, frame.rsp) == frame.caller && word(memory, frame.rsp - 16) == frame.pc + 10;
+                   word(memory, frame.rsp) == frame.caller && word(memory, frame.rsp - 16) == link(frame.pc);
         });
         if (!returned) throw std::runtime_error("invalid_scoped_callback_return");
         return true;

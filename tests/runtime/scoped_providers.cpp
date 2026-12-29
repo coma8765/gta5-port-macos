@@ -713,6 +713,31 @@ int main() try {
     stops("unsupported_float_math_arguments", [] { services::fallback_math("ZE6RNL+eLbk", INFINITY); });
     stops("unsupported_float_math_result", [] { services::fallback_math("8zsu04XNsZ4", 1000.f); });
     const auto actual = provider_catalog(session_providers(nullptr));
+    // Each core library has its own ABI. A matching name alone cannot
+    // authorize a different module, version, startup policy or error ABI.
+    auto core_offer = [&](NativeDependency prototype, std::string_view nid) {
+        auto offered = [&](auto mutate) {
+            LinkOptions catalog;
+            catalog.native_dependencies.push_back(prototype);
+            mutate(catalog.native_dependencies.front());
+            offer_session_services(catalog, nullptr);
+            auto& exports = catalog.native_dependencies.front().exports;
+            return std::ranges::count(exports, nid, &NativeExport::nid);
+        };
+        check(offered([](auto&) {}) == 1, "missing core offer");
+        check(!offered([](auto& d) { ++d.abi; }) &&
+              !offered([](auto& d) { ++d.module_bits; }) &&
+              !offered([](auto& d) { ++d.library_bits; }) &&
+              !offered([](auto& d) { d.module = "other"; }) &&
+              !offered([](auto& d) { d.library = "libkernel_unity"; }) &&
+              !offered([](auto& d) { d.startup = NativeStartup::offline_lazy; }), "unqualified core offer");
+    };
+    core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::udivti3_nid);
+    core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::scoped_clock_gettime_nid);
+    core_offer({"libkernel.prx", "libkernel", "libScePosix", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::posix_io_nids[1]);
     {
         const auto dep = std::ranges::find_if(actual.native_dependencies, [](const auto& item) {
             return item.library == "libkernel" && item.dependency == "libkernel.prx";
@@ -746,6 +771,13 @@ int main() try {
         binding(true, "onNY9Byn-W8", scoped_services + 0x350);
         binding(true, "3kg7rT0NQIs", scoped_services + 0x352);
         binding(false, "QcteRwbsnV0", scoped_services + 0x2d2);
+        binding(false, posix_equal_nid, scoped_services + 0x2d4);
+        binding(false, posix_detach_nid, scoped_services + 0x2d6);
+        for (size_t i = 0; i < services::posix_io_nids.size(); ++i)
+            binding(false, services::posix_io_nids[i], scoped_services + 0x2d8 + 2 * i);
+        binding(true, services::kernel_fchmod_nid, scoped_services + 0x370);
+        for (size_t i = 0; i < services::scoped_kernel_core_nids.size(); ++i)
+            binding(true, services::scoped_kernel_core_nids[i], scoped_services + 0x380 + 2 * i);
         for (size_t i = 0; i < scoped_worker_nids.size(); ++i) {
             const auto nid = scoped_worker_nids[i];
             binding(false, nid, scoped_services + 0x2a0 + 2 * i);

@@ -388,6 +388,13 @@ void gpu_only(cpu::Engine& engine) {
     Info info{};
     check(!scoped_virtual_query(memory,{.rdi=base+size-1,.rdx=slot,.rcx=sizeof(info)},vm,mappings,direct));
     check(scoped_io::get(memory,slot,info) && info==Info{base,base+size,size,(3ull<<32)|0x30,0x12});
+    // Naming part of the mapping also rebases the physical query offset.
+    check(!vm.name_range(base+page, page, {'x'}));
+    check(!scoped_virtual_query(memory,{.rdi=base+page+1,.rdx=slot,.rcx=sizeof(info)},vm,mappings,direct));
+    check(scoped_io::get(memory,slot,info) &&
+          info==Info{base+page,base+2*page,size+page,(3ull<<32)|0x30,0x7812});
+    check(!scoped_virtual_query(memory,{.rdi=base+size-1,.rdx=slot,.rcx=sizeof(info)},vm,mappings,direct));
+    check(scoped_io::get(memory,slot,info) && info==Info{base+2*page,base+size,size+2*page,(3ull<<32)|0x30,0x12});
     put(slot,base+size);
     check(!map({.rdi=slot,.rsi=size,.rdx=0x30,.rcx=0x400010}));
     for (auto at : {base,base+size}) {

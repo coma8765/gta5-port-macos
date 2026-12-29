@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "services/guest_clock.hpp"
 #include <span>
 #include <chrono>
 #include <deque>
@@ -64,7 +65,7 @@ public:
         if (!active.empty()) throw std::runtime_error("checkpoint_missing_thread");
     }
 
-    bool delay(const Event&, uint64_t caller, uint32_t micros);
+    bool delay(const Event&, uint64_t caller, uint64_t micros);
     Event next(std::span<const Trap>);
     uint32_t serialized_wait(const Event& event, uint64_t caller, auto&& attempt) {
         // Directed handoffs keep the parent suspended. Only the current
@@ -84,6 +85,13 @@ public:
     }
     void park(const Event&, uint64_t caller);
     void sleep_until_ready(const Event&, uint64_t caller, std::optional<Clock::time_point> deadline = {});
+    bool sleep_until(const Event& event, uint64_t caller, auto deadline) {
+        if (saved_caller) return false;
+        const auto when = deadline();
+        if (when <= services::GuestClock::steady_now()) return false;
+        sleep_until_ready(event, caller, when);
+        return true;
+    }
     void sleep_on_queue(const Event&, uint64_t caller);
     void validate(uint64_t caller) const {
         if (saved_caller && caller != *saved_caller) throw std::runtime_error("changed_scoped_return");

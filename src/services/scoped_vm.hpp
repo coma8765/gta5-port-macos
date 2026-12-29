@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace ps5::services {
 inline constexpr std::string_view reserve_virtual_range_nid = "7oxv3PPCumo";
@@ -25,9 +26,29 @@ public:
         // counts before touching the additional live reservations.
         constexpr size_t prefix = 256;
         for (size_t i = 0; i < prefix; ++i) ar(ranges[i]);
-        ar(count);
+        // Keep the unnamed representation intact. An out-of-range count
+        // marks the optional table of labels on live reservations.
+        size_t tag = names.empty() ? count : max_ranges + 1;
+        ar(tag);
+        if (tag == max_ranges + 1) ar(count);
+        else count = tag;
         if (count > max_ranges) throw std::runtime_error("checkpoint_vm_limit");
         for (size_t i = prefix; i < count; ++i) ar(ranges[i]);
+        if (tag == max_ranges + 1) {
+            size_t size = names.size();
+            ar(size);
+            if (!size || size > max_ranges) throw std::runtime_error("checkpoint_vm_names");
+            names.resize(size);
+            uint64_t previous{};
+            for (auto& name : names) {
+                ar(name.start);
+                ar(name.end);
+                for (auto& byte : name.text) ar(byte);
+                if (name.start < previous || name.end <= name.start || name.text.back() ||
+                    !contains(name.start, name.end - name.start)) throw std::runtime_error("checkpoint_vm_name");
+                previous = name.end;
+            }
+        } else names.clear();
     }
 
     static constexpr uint64_t page = 0x4000;
@@ -143,11 +164,48 @@ public:
         return false;
     }
 
+    // AnyPS5 7251c7a8 DirectMemory/Export.cpp. Range names refine queries
+    // without granting access or changing the underlying reservation.
+    uint32_t name_range(uint64_t start, uint64_t size, std::array<uint8_t, 32> text) {
+        if (!start || size > UINT64_MAX - start) return invalid;
+        if (!size) return 0;
+        if (!contains(start, size)) return 0x8002000d;
+        const auto stop = start + size;
+        std::vector<Name> next;
+        for (const auto& entry : names) {
+            if (entry.end <= start || entry.start >= stop) next.push_back(entry);
+            else {
+                if (entry.start < start) next.push_back({entry.start, start, entry.text});
+                if (entry.end > stop) next.push_back({stop, entry.end, entry.text});
+            }
+        }
+        if (next.size() >= max_ranges) return exhausted;
+        next.insert(std::ranges::lower_bound(next, start, {}, &Name::start), Name{start, stop, text});
+        names.swap(next);
+        return 0;
+    }
+
+    void apply_name(uint64_t at, uint64_t& start, uint64_t& stop, uint8_t (&out)[32]) const {
+        for (const auto& entry : names) {
+            if (entry.end <= at) start = std::max(start, entry.end);
+            else if (at < entry.start) { stop = std::min(stop, entry.start); break; }
+            else {
+                start = std::max(start, entry.start);
+                stop = std::min(stop, entry.end);
+                std::ranges::copy(entry.text, out);
+                break;
+            }
+        }
+    }
+
     // Only an exact live reservation can be removed. No unmapping of guest
     // pages, partial releases, or releases spanning adjacent reservations.
     uint32_t munmap(uint64_t address, uint64_t length) {
         for (size_t i = 0; i < count; ++i) {
             if (ranges[i].start != address || ranges[i].end - address != length) continue;
+            std::erase_if(names, [&](const Name& entry) {
+                return entry.start >= address && entry.start < address + length;
+            });
             std::move(ranges.begin() + i + 1, ranges.begin() + count, ranges.begin() + i);
             --count;
             return 0;
@@ -159,6 +217,8 @@ private:
     // libkernel/KernelErrors.hpp (EINVAL, EFAULT, ENOMEM).
     static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
     struct Range { uint64_t start, end; };
+    struct Name { uint64_t start, end; std::array<uint8_t, 32> text; };
+    std::vector<Name> names;
     std::array<Range, max_ranges> ranges{};
     size_t count{};
 };
