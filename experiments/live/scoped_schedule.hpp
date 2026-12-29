@@ -97,7 +97,7 @@ public:
         std::set<uint64_t> identities;
         uint64_t alive{};
         for (const auto& [id, c] : contexts) {
-            c.exits.validate(workers.image);
+            c.exits.validate(workers.images.front());
             require(!c.result || !c.exits.size());
             const auto& w = c.worker;
             require(id >= main && id - main < contexts.size() &&

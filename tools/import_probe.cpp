@@ -152,7 +152,7 @@ int main(int argc, char** argv) {
             },
             options);
         std::set<std::string> stops;
-        for (const auto& msg : startup_blockers(plan)) {
+        for (const auto& msg : startup_blockers(plan, scoped_tls_trap)) {
             auto token = std::string_view(msg);
             for (const auto& img : plan.modules)
                 if (token.starts_with(img.name + ":")) {

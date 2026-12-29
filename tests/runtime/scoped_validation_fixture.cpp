@@ -51,8 +51,10 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto missing = import(3, "BBBBBBBBBBB");
     const auto create = import(4, "6UgtwV+0zb4", true);
     const bool archive = mode == "archive";
-    const bool recycle = mode == "recycle";
+    const bool tls = mode == "tls";
+    const bool recycle = mode == "recycle" || tls;
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
+    const auto tls_get_addr = tls ? import(6, "vNe1w4diLCs", true) : 0;
     const bool clock = mode == "clock" || mode == "timeout";
     const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
@@ -66,7 +68,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
     const bool continuation = reject || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
-    const auto slots = continuation ? 11u : graphics ? 10u : archive || clock ? 6u : recycle ? 5u : 4u;
+    const auto slots = continuation ? 11u : graphics ? 10u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
@@ -77,6 +79,16 @@ Elf app(uint32_t iterations, std::string_view mode) {
         1, text("libc.prx"), 0x61000045, (257ull << 32) + libc, 0x61000049, (0x30001ull << 32) + libc,
         1, text("libkernel.prx"), 0x61000045, (0x10101ull << 32) + kernel, 0x61000049, (0x20001ull << 32) + kernel,
     };
+    constexpr uint64_t tls_index = 0x4300;
+    if (tls) {
+        elf.segment(7, 4, 0x4400, 16, 24);
+        elf.put(0x4408, 42ull);
+        elf.put(0x4410, 99ull); // outside the template, never copied into tbss
+        elf.put(tls_index + 8, 8ull);
+        elf.put(0x8800, tls_index);
+        elf.put(0x8808, 16ull); // R_X86_64_DTPMOD64 supplies the module ID
+        tags.insert(tags.end(), {7, 0x8800, 8, 24, 9, 24});
+    }
     if (graphics) {
         const auto agc = text("libSceAgc"), driver = text("libSceAgcDriver");
         tags.insert(tags.end(), {
@@ -253,15 +265,29 @@ Elf app(uint32_t iterations, std::string_view mode) {
         // Repeatedly create a joinable worker and verify its return value
         // inside the guest before issuing the next request. The child uses
         // the launcher-provided stack, callback trap and fresh RDI.
-        constexpr uint64_t worker = 0x1500, fail = 0x1510, handle = 0x4200, result = 0x4210;
-        const auto child = std::to_array<uint8_t>({0x48, 0x89, 0xf8, 0xc3}); // mov rax,rdi; ret
-        // In the single-child control, keep the parent parked across budgets.
-        auto dest = elf.bytes.begin() + worker;
-        if (iterations == 1) {
-            constexpr uint8_t spin[]{0xb9,0,0,2,0, 0xff,0xc9, 0x75,0xfc}; // ecx=131072; dec; jnz
-            dest = std::copy_n(spin, sizeof spin, dest);
+        constexpr uint64_t worker = 0x1500, fail = 0x1540, handle = 0x4200, result = 0x4210;
+        auto lookup = [&] {
+            emit({0x48, 0x8d, 0x3d}); displacement(tls_index);
+            call(tls_get_addr);
+        };
+        if (tls) {
+            lookup();
+            emit({0x49, 0x89, 0xc5, 0xc6, 0x00, 77}); // save pointer in r13, change main tdata
         }
-        std::copy(child.begin(), child.end(), dest);
+        const auto parent = pc;
+        pc = worker;
+        if (tls) {
+            emit({0x57}); // save worker argument
+            lookup();
+            emit({0x48, 0x83, 0x38, 42, 0x0f, 0x85}); displacement(fail); // fresh tdata
+            emit({0x48, 0x83, 0x78, 8, 0, 0x0f, 0x85}); displacement(fail); // zero tbss
+            emit({0xc6, 0x40, 8, 1, 0x58, 0xc3}); // dirty tbss, pop rax, ret
+        } else {
+            // In the single-child control, keep the parent parked across budgets.
+            if (iterations == 1) emit({0xb9,0,0,2,0, 0xff,0xc9, 0x75,0xfc});
+            emit({0x48, 0x89, 0xf8, 0xc3}); // mov rax,rdi; ret
+        }
+        pc = parent;
         elf.bytes[fail] = 0xcc; // forbidden trap on any mismatch
         auto check_zero = [&] { emit({0x85, 0xc0, 0x0f, 0x85}); displacement(fail); };
         emit({0x41, 0xbc}); elf.put(pc, iterations); pc += 4; // mov r12d,iterations
@@ -278,7 +304,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x4c, 0x39, 0x25}); displacement(result); // cmp [result],r12
         emit({0x0f, 0x85}); displacement(fail);
         emit({0x41, 0xff, 0xcc, 0x0f, 0x85}); displacement(repeat);
-        emit({0x48, 0x8b, 0x3d}); displacement(handle);
+        if (tls) {
+            // Publish original and repeated pointers, main tdata and tbss.
+            lookup();
+            emit({0x4c, 0x89, 0xef, 0x48, 0x89, 0xc6, 0x48, 0x8b, 0x10, 0x48, 0x8b, 0x48, 8});
+        } else {
+            emit({0x48, 0x8b, 0x3d}); displacement(handle);
+        }
         call(missing);
         return elf;
     }
@@ -358,7 +390,7 @@ int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

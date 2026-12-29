@@ -200,8 +200,8 @@ std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& p
 
 
 void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& startup,
-              std::span<const uint64_t> verified_data) {
-    if (auto blockers = startup_blockers(plan); !blockers.empty())
+              std::span<const uint64_t> verified_data, uint64_t tls_resolver) {
+    if (auto blockers = startup_blockers(plan, tls_resolver); !blockers.empty())
         throw std::runtime_error(blockers.front());
     // Compact validation and rollback must also leave service metadata intact.
     const bool compact = std::ranges::any_of(plan.modules, [](const auto& image) {
@@ -216,7 +216,8 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
     auto& targets = compact ? staged_targets : startup.targets;
     auto& slots = compact ? staged_slots : startup.function_slots;
     // Reserve all typed targets first so lazy placement is independent of
-    // relocation order. A trap must identify one service and importer.
+    // relocation order. Only the verified TLS resolver is importer-independent.
+    const bool share_tls = tls_resolver && !targets.contains(tls_resolver);
     for (const auto& b : plan.bindings) {
         if (!b.selected || b.selected->source != loader::ProviderSource::runtime) continue;
         const auto& provider = *b.selected;
@@ -231,9 +232,12 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
         auto [it, added] = targets.emplace(provider.address, &b);
         if (!added) {
             const auto& prior = it->second->selected->identity;
-            require(it->second->module == b.module && id.module == prior.module &&
-                    id.abi == prior.abi && id.version == prior.version &&
-                    id.kind == prior.kind && id.identifier == prior.identifier,
+            // startup_blockers checked each local suffix against the same
+            // libkernel export. The calling thread and index select the block.
+            const bool same = it->second->module == b.module && id.identifier == prior.identifier;
+            require((same || (share_tls && provider.address == tls_resolver)) &&
+                    id.module == prior.module && id.abi == prior.abi &&
+                    id.version == prior.version && id.kind == prior.kind,
                     "ambiguous_trap");
             // A GLOB_DAT reference and a PLT slot can share a function.
             // Keep the call slot for the boundary report in either order.

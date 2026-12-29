@@ -1,4 +1,5 @@
 #include "runtime/startup.hpp"
+#include "runtime/tls_resolver.hpp"
 
 #include <algorithm>
 
@@ -62,9 +63,77 @@ const char* compact_blocker(const loader::Plan& plan) {
     }
     return nullptr;
 }
+
+// The two suffix IDs are local to the importer. In particular, libScePosix
+// and libkernel can share a dependency and version but not this export.
+bool resolver_binding(const loader::Mapping& image, const loader::Relocation& r,
+                      const loader::Binding& b, uint64_t trap) {
+    using namespace loader;
+    const auto& tags = image.native_imports;
+    const auto& m = image.module;
+    if (!tags.valid || tags.abi != 0x209 || m.abi != tags.abi ||
+        (r.type != 1 && r.type != 6 && r.type != 7) || r.plt != (r.type == 7) ||
+        !r.symbol || r.symbol != b.symbol_index || r.symbol >= m.symbols.size() ||
+        m.symbols[r.symbol].section || m.symbols[r.symbol].name != b.symbol ||
+        b.symbol.size() != 15 || !b.symbol.starts_with(tls_get_addr_nid) || b.symbol[11] != '#' || b.symbol[13] != '#' ||
+        r.addend || b.addend || b.deferred || !b.reason.empty() ||
+        b.decision != BindingDecision::bound || b.provider != "runtime" || b.value != trap || !b.selected ||
+        b.selected->source != ProviderSource::runtime || b.selected->address != trap)
+        return false;
+    const auto matches = [&](const SymbolIdentity& id) {
+        return id.identifier == b.symbol && id.kind == SymbolKind::function &&
+               id.module == "libkernel.prx" && id.abi == m.abi && id.version == "257/1";
+    };
+    const auto ref = std::ranges::lower_bound(tags.symbols, r.symbol, {}, &NativeImports::Reference::symbol_index);
+    if (!matches(b.required) || !matches(b.selected->identity) || ref == tags.symbols.end() ||
+        ref->symbol_index != r.symbol || ref->type != 2 || ref->nid != tls_get_addr_nid ||
+        native_alphabet.find(b.symbol[12]) != ref->library || native_alphabet.find(b.symbol[14]) != ref->module)
+        return false;
+    const auto mod = tags.modules.find(ref->module), lib = tags.libraries.find(ref->library);
+    return mod != tags.modules.end() && mod->second.dependency == "libkernel.prx" &&
+           mod->second.name == "libkernel" && mod->second.version == 0x101 &&
+           lib != tags.libraries.end() && lib->second.name == "libkernel" && lib->second.version == 1;
 }
 
-std::vector<std::string> startup_blockers(const loader::Plan& plan) {
+// Called only after verifying the ordered binding/relocation correspondence.
+bool verified_tls(const loader::Plan& plan, uint64_t trap) {
+    using namespace loader;
+    if (!trap || !plan.stateless_dependencies.contains("libkernel.prx")) return false;
+    try {
+        native_tls_layout(plan.modules, main_thread_fs);
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+    size_t index = 0;
+    for (size_t i = 0; i < plan.modules.size(); ++i) {
+        const auto& image = plan.modules[i];
+        const auto& m = image.module;
+        bool needs_resolver = false, bound = false;
+        for (const auto& r : m.relocations) {
+            const auto& b = plan.bindings[index++];
+            if (r.type == 16) {
+                if (!m.tls || !m.tls->memsz || m.elf_type != (i ? 0xfe18 : 0xfe10) ||
+                    r.plt || r.symbol || r.addend || b.deferred || b.selected || b.symbol_index ||
+                    b.provider != image.name || !b.symbol.empty() ||
+                    b.addend || b.decision != BindingDecision::tls_module || b.value != Plan::tls_module_id(i))
+                    return false;
+                needs_resolver = true;
+            } else if (b.symbol.starts_with(tls_get_addr_nid) || (b.selected && b.selected->address == trap)) {
+                if (!resolver_binding(image, r, b, trap)) return false;
+                bound = true;
+            } else continue;
+            if (r.vaddr > UINT64_MAX - image.bias || b.target != image.bias + r.vaddr ||
+                std::ranges::none_of(m.segments, [&](const auto& s) {
+                    return s.flags == 6 && s.memsz >= 8 && r.vaddr >= s.vaddr && r.vaddr - s.vaddr <= s.memsz - 8;
+                })) return false;
+        }
+        if (needs_resolver && !bound) return false;
+    }
+    return true;
+}
+}
+
+std::vector<std::string> startup_blockers(const loader::Plan& plan, uint64_t tls_resolver) {
     auto blockers = plan.blockers;
     if (plan.modules.empty()) {
         if (blockers.empty()) blockers.emplace_back("missing_entry");
@@ -101,7 +170,9 @@ std::vector<std::string> startup_blockers(const loader::Plan& plan) {
                 blockers.emplace_back("binding_mismatch");
                 return blockers;
             }
-            if (r.type == 16 && b.decision != loader::BindingDecision::rejected) needs_tls_resolver = true;
+            if ((r.type == 16 && b.decision != loader::BindingDecision::rejected) ||
+                (tls_resolver && b.selected && b.selected->address == tls_resolver))
+                needs_tls_resolver = true;
             if (b.deferred) {
                 if (!r.plt || r.type != 7 || module.bind_now ||
                     b.decision != loader::BindingDecision::deferred || b.symbol.empty())
@@ -114,8 +185,8 @@ std::vector<std::string> startup_blockers(const loader::Plan& plan) {
         }
     }
     if (index != plan.bindings.size()) blockers.emplace_back("binding_mismatch");
-    // The linker can describe a local TLS slot before a thread has a module table.
-    if (needs_tls_resolver) blockers.emplace_back("native_tls_resolver_unverified");
+    if (needs_tls_resolver && !verified_tls(plan, tls_resolver))
+        blockers.emplace_back("native_tls_resolver_unverified");
     return blockers;
 }
 

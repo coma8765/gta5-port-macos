@@ -75,6 +75,13 @@ def run(build, fixture, root):
     assert missing["missing_required_file"] == "sce_module/libc.prx"
     assert not missing["inventory_complete"] and "totals" not in missing
 
+    app = root / "tls"
+    subprocess.run([fixture, app, "1", "tls"], check=True)
+    tls = report("tls-report")
+    assert tls["images"][0]["tls_module_relocations"] == 1
+    assert tls["blockers"] == [] and tls["startup_probe"]["startup_issues"] == 0
+    assert [r["nid"] for r in tls["unresolved"]] == ["BBBBBBBBBBB"]
+
 
 def grouping():
     # An exact file offer, a runtime match, a wrong version, a repeated

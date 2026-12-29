@@ -85,24 +85,41 @@ int main() try {
         0x64,0x48,0x89,0x3c,0x25,0xf8,0xff,0xff,0xff, // mov rdi, fs:[-8]
         0x48,0x89,0xf8,0xc3                           // mov rdi, rax; ret
     });
-    loader::Mapping image{};
+    std::array<loader::Mapping, 3> images{};
+    auto& image = images.front();
     image.bias = text;
     image.module.segments = {{0, 0, code.size(), page, 5}, {page, page, page, page, 6}};
     image.module.tls = loader::Segment{page, page, 8, 16, 4, 16};
+    // Module 2 has no TLS. Module 3 needs a second page below the unchanged main block.
+    auto& library = images.back();
+    library.bias = 0x500000;
+    library.module.segments = {{0, 0, page, page, 6}};
+    library.module.tls = loader::Segment{0, 0, 8, 16, 4, 8192};
     engine->map(text, page, 5);
     engine->write(text, code);
     engine->map(data, page, 6);
     engine->map(callbacks, page, 5);
     constexpr uint64_t seed = 0x123456789abcdeffull;
     engine->write(data, std::bit_cast<Word>(seed));
-    ScopedWorkers workers(*engine, image);
+    engine->map(library.bias, page, 6);
+    engine->write(library.bias, std::bit_cast<Word>(~seed));
+    ScopedWorkers workers(*engine, images);
     engine->write(data, Word{}); // worker tdata must come from the frozen template
+    engine->write(library.bias, Word{});
     services::ScopedThreadAttrs attrs;
     ScopedWorkers::Worker first{}, second{};
     cpu::Registers r{.rdi = data + 8, .rsi = slot, .rdx = text, .rcx = data + 24, .r8 = data + 128};
     const auto& ids = services::scoped_posix_attr_nids;
     check(!attrs.dispatch(ids[0], memory, {.rdi = slot}) &&
           !attrs.dispatch(ids[2], memory, {.rdi = slot, .rsi = 16385}), "attribute setup");
+    {
+        auto conflict = images;
+        conflict[1].bias = 0x200000000ull;
+        conflict[1].module.segments = {{0, 0, 0, page, 4}};
+        ScopedWorkers blocked(*engine, conflict);
+        check(blocked.create(attrs, r, false, first) == 35 && !first.fs && !read(r.rdi),
+              "worker stack overlaps dependency");
+    }
     auto reject = [&](cpu::Registers bad, uint32_t error) {
         check(workers.create(attrs, bad, true, first) == error && !first.fs && !read(r.rdi),
               "invalid worker published");
@@ -143,6 +160,10 @@ int main() try {
         check(read(worker.fs) == worker.fs && read(worker.fs - 16) == seed &&
               !read(worker.fs - 8) && read(worker.top - 8) == ScopedWorkers::return_trap,
               "bad worker startup");
+        const auto base = workers.tls_layout().resolve(worker.fs, 3, 0);
+        check(base == worker.fs - 8192 && !(base % 8192) && read(base) == ~seed && !read(base + 8),
+              "bad worker dependency TLS");
+        engine->write(base + 8, std::bit_cast<Word>(arg));
         const auto exit = engine->run(worker.thread, 64,
             std::chrono::steady_clock::now() + std::chrono::seconds(2));
         check(exit.reason == cpu::Reason::service && exit.trap_pc == ScopedWorkers::return_trap &&
@@ -164,7 +185,9 @@ int main() try {
           second.thread != first.thread && second.bottom > first.top && read(r.rdi) == second.fs,
           "worker identities");
     const auto second_return = run(second, r.rcx);
-    check(read(first.fs - 8) == old_arg && read(data) == 0, "shared TLS");
+    check(read(first.fs - 8) == old_arg && read(data) == 0 &&
+          read(workers.tls_layout().resolve(first.fs, 3, 8)) == old_arg &&
+          read(workers.tls_layout().resolve(second.fs, 3, 8)) == r.rcx, "shared TLS");
     auto expect = [](auto call, std::string_view reason) {
         try { call(); } catch (const std::runtime_error& e) {
             if (e.what() == reason) return;

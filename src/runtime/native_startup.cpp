@@ -22,7 +22,7 @@ void require(bool valid, const char* reason) {
 void verify_layout(const loader::Plan& plan, crt::Capabilities capabilities) {
     require(plan.modules.size() == 1, "native_dependency_startup_unverified");
     const auto& m = plan.modules.front().module;
-    require(!m.tls || capabilities.tls_template, "native_tls_template_unverified");
+    require(!m.tls || capabilities.tls_resolver, "native_tls_template_unverified");
     require(m.init && !m.unsupported_preinit && !m.init_array_size,
             "native_initializers_unverified");
 }
@@ -82,7 +82,7 @@ static crt::Entry native_crt(const loader::Plan& plan, std::span<const uint8_t> 
 
 NativeProcess verify_native_process(const loader::Plan& plan, std::span<const uint8_t> file,
                                     crt::Capabilities capabilities) {
-    if (auto blockers = startup_blockers(plan); !blockers.empty())
+    if (auto blockers = startup_blockers(plan, capabilities.tls_resolver); !blockers.empty())
         throw std::runtime_error(blockers.front());
     const auto entry = native_crt(plan, file, capabilities);
     const auto& image = plan.modules.front();
