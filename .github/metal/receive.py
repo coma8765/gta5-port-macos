@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import time
@@ -26,7 +27,7 @@ def api(path):
         except urllib.error.HTTPError as error:
             if attempt or error.code not in (502, 503, 504):
                 raise
-        except (TimeoutError, urllib.error.URLError):
+        except (TimeoutError, socket.timeout, urllib.error.URLError):
             if attempt:
                 raise
         time.sleep(1)

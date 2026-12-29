@@ -1,4 +1,5 @@
 import io
+import socket
 import subprocess
 import urllib.error
 import sys
@@ -67,14 +68,17 @@ class WorkerTest(unittest.TestCase):
     @patch('receive.time.sleep')
     @patch('receive.urllib.request.urlopen')
     def test_bounded_metadata_retry(self, request, sleep):
-        for error in [TimeoutError(), urllib.error.HTTPError('url', 504, 'timeout', {}, io.BytesIO())]:
+        for error in [TimeoutError(), socket.timeout(), urllib.error.HTTPError('url', 504, 'timeout', {}, io.BytesIO())]:
             request.side_effect = [error, io.BytesIO(b'{"ok":true}')]
             self.assertTrue(receive.api('/test')['ok'])
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
         request.reset_mock()
         request.side_effect = urllib.error.HTTPError('url', 403, 'forbidden', {}, io.BytesIO())
         with self.assertRaises(urllib.error.HTTPError):
             receive.api('/test')
         self.assertEqual(request.call_count, 1)
+        request.side_effect.close()
         request.reset_mock()
         request.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
