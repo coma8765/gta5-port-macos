@@ -23,6 +23,15 @@ fragment float4 ps(constant uint *push [[buffer(0)]], device const float4 *color
     if (sizes[1] != 32 || push[2] != 2) return float4(0);
     return colors[1]*image.sample(s,float2(0.5f,2.0f));
 }
+fragment float4 lookup(constant uint *push [[buffer(0)]], device const float4 *colors [[buffer(1)]],
+                       constant uint *sizes [[buffer(25)]], array<texture2d<float>,2> images [[texture(3)]],
+                       texture2d_array<float> volume [[texture(7)]], array<sampler,3> samplers [[sampler(2)]]) {
+    uint layer=uint(round(images[0].read(uint2(1,1)).r*255));
+    float2 uv=float2(0.5);
+    if (push[28]!=0xc000 || sizes[1]!=32 || layer>=volume.get_array_size()) return float4(0);
+    float4 color=volume.sample(samplers[0],uv,layer);
+    return float4(color.r,images[1].sample(samplers[1],uv).g,images[1].sample(samplers[2],uv).b,colors[1].a);
+}
 fragment float4 nearest3(constant uint *push [[buffer(0)]], device const float4 *colors [[buffer(1)]],
                          constant uint *sizes [[buffer(25)]], array<texture2d<float>,3> images [[texture(3)]],
                          array<sampler,3> samplers [[sampler(2)]]) {
@@ -52,6 +61,13 @@ struct Fixture {
         bool stale{};
         Address stale_padding{};
         mutable std::vector<Address> reads;
+        void stream_array(Word slot,const std::array<Word,8>& image,auto&& upload) const {
+            if (slot!=8 || image[0]!=0x400) throw std::runtime_error("wrong streamed image slot");
+            for (Word i=0; i<2; ++i) {
+                Word packed = i ? 1023u : 0u;
+                upload(i,0,0,1,1,{reinterpret_cast<const uint8_t*>(&packed),4});
+            }
+        }
         std::vector<uint8_t> read_rg16(Word slot, const std::array<Word,8>& image) const {
             if (slot!=0 || image[0]!=0x400) throw std::runtime_error("wrong ordered RG16 slot");
             std::vector<uint8_t> bytes(65536);
@@ -168,6 +184,27 @@ struct Fixture {
         add(0xc000,{0x92,0xfff000,0x05000000,0,0x92,0xfff000,0x05000000,0,0xa000,16<<16,2,0x4dfac});
         add(0x10000,Words(64,0x40));
         add(0x10100,Words(64,0xc000));
+    }
+    void layered_lookup() {
+        nearest_three();
+        auto& ps=draw.fragment;
+        Words users{0x100,0x40100000,0x4000,0x90500204,0,0x700000,0,0,
+            0x400,50<<20,0,0xd0900fac,1,0x700000,0,0,
+            0x110,130<<20,0,0x90100f2e,0,0x700000,0,0};
+        for (Word i=0;i<users.size();++i) bindings.sh[12+i]=users[i];
+        std::memcpy(ps.push_constants.data(),users.data(),96);
+        auto& two=ps.bindings[1];
+        two.count=2;
+        two.image_samplers={0,6};
+        two.guest_descriptor.assign(users.begin(),users.begin()+8);
+        two.guest_descriptor.insert(two.guest_descriptor.end(),users.begin()+16,users.end());
+        ps.bindings.push_back({0,69,CompiledBindingKind::sampled_image,CompiledBindingRole::guest_images,1,true,
+                               {users.begin()+8,users.begin()+16},{},{},{},{},{1},2});
+        std::erase_if(capture.resources,[](const auto& r){return r.address>=0x10000;});
+        Words lookup(1024);
+        lookup[4]=1<<8; // Standard4KB byte 17 at (1,1).
+        add(0x10000,lookup);
+        add(0x11000,Words(64,0x80ff));
     }
     void indirect_uv(bool sample=false) {
         // Move one V# and optionally the T# and S# into a table. Slots 16:17
@@ -556,6 +593,46 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
         reject("invalid_indexed_sample",execute);
         multiple.draw.fragment.bindings[1].image_samplers[2]=4;
         multiple.draw.fragment.bindings[2].guest_descriptor[10]^=1;
+        reject("indexed_descriptor_mismatch",execute);
+    }
+    {
+        Fixture f;
+        f.layered_lookup();
+        auto abi=[ps mutableCopy];
+        abi[@"entry_point"]=@"lookup";
+        abi[@"buffer_size_table_index"]=@25;
+        auto rows=[resources(@1,@3,@2) mutableCopy];
+        auto textures=[rows[1] mutableCopy], samplers=[rows[2] mutableCopy];
+        textures[@"count"]=@2;
+        samplers[@"count"]=@3;
+        rows[1]=textures;
+        rows[2]=samplers;
+        auto array=[textures mutableCopy];
+        array[@"binding"]=@69;
+        array[@"metal_index"]=@7;
+        array[@"shape"]=@"2d_array";
+        array[@"count"]=@1;
+        [rows addObject:array];
+        abi[@"resources"]=rows;
+        auto lookup=item;
+        lookup.fragment=[library newFunctionWithName:@"lookup"];
+        lookup.fragment_abi=abi;
+        auto execute=[&] {
+            return replay_bound_indexed_batch(queue,target,initial,lookup,vs,
+                indexed_binding_inputs(f,f.draw,IndexedBindingScope::independent));
+        };
+        const auto pixels=execute();
+        if (pixels.size()!=initial.size()) throw std::runtime_error("short array output");
+        for (size_t i=0;i<pixels.size();i+=4)
+            if (pixels[i]!=255 || std::abs(int(pixels[i+1])-55)>1 || pixels[i+2]!=255 || pixels[i+3]!=255)
+                throw std::runtime_error("wrong indexed array layer or sRGB channels");
+        array[@"metal_index"]=@4;
+        reject("indexed_pair_slot_collision",execute);
+        array[@"metal_index"]=@7;
+        array[@"shape"]=@"2d";
+        reject("invalid_indexed_metal_image",execute);
+        array[@"shape"]=@"2d_array";
+        f.draw.fragment.bindings.back().guest_descriptor[4]++;
         reject("indexed_descriptor_mismatch",execute);
     }
     item.fragment = [library newFunctionWithName:@"ps_bgra"];

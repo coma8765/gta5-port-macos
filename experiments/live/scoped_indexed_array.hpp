@@ -9,11 +9,7 @@
 namespace ps5::runtime::live_profile {
 // Only the paused independent capture records these. The diagnostic PS5S
 // is intentionally insufficient to replay a borrowed image on its own.
-struct IndexedArrayUse {
-    size_t draw;
-    gpu::Word slot;
-    std::array<gpu::Word,8> descriptor;
-};
+using gpu::IndexedArrayUse;
 
 // Pin whole padded planes for the lifetime of the journal, but keep only a
 // tile in scratch. Re-read at publication so the same storage that supplied
@@ -32,7 +28,7 @@ class IndexedArrayInputs {
     // Bound total unique texture storage and verification work separately
     // from the snapshot and shader-buffer budgets.
 public:
-    static constexpr size_t storage_limit = 4096 * tile;
+    static constexpr size_t storage_limit = gpu::indexed_array_limit;
     IndexedArrayInputs() = default;
     IndexedArrayInputs(const IndexedArrayInputs&) = delete;
     IndexedArrayInputs& operator=(const IndexedArrayInputs&) = delete;
