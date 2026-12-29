@@ -120,6 +120,7 @@ void benchmark(Engine& cpu) {
     uint32_t expected = 0xffffffff;
     for (unsigned i=0; i<count; ++i) expected = (expected+1)^0x55;
     for (unsigned offset : {0u,32u}) {
+        if (loop_only && offset) break; // Static input has no profile gap.
         std::array<uint64_t,31> samples;
         for (unsigned n=0; n<samples.size()+2; ++n) {
             cpu.reset_thread(0,seed(code+offset,count));
@@ -142,7 +143,8 @@ int main(int argc, char** argv) try {
     enable_native_instruction_guard(*cpu);
     const bool split = argc == 2 && std::string_view(argv[1]) == "--split";
     const bool wrong = argc == 2 && std::string_view(argv[1]) == "--wrong-image";
-    if (loop_only && argc != 1 && !wrong) return 2;
+    const bool timed = argc == 2 && std::string_view(argv[1]) == "--benchmark";
+    if (loop_only && argc != 1 && !wrong && !timed) return 2;
     setup(*cpu,split);
     if (wrong) cpu->write(code,std::array<uint8_t,1>{0x29}); // SUB replaces ADD before admission.
     check(arm_native_active(*cpu), "missing generated dispatcher");
@@ -158,7 +160,7 @@ int main(int argc, char** argv) try {
     }
     check(prepare_arm_session(*cpu,Clock::now()+std::chrono::seconds(5)) &&
           arm_session_active(*cpu), "admission");
-    if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark(*cpu);
+    if (timed) benchmark(*cpu);
     else verify(*cpu);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_owner %s\n",e.what());

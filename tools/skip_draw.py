@@ -40,6 +40,17 @@ def report(rows, path):
         print(f"| {label} | {statistics.median(values):.3f} | {p95:.3f} | {values[-1]:.3f} |")
 
 
+def command(live, image, flips):
+    return [live, image, "--execute-session", "--skip-draw-flips", str(flips),
+            "--validate-runtime", "--extended-mappings", "--scoped-seconds", "1800"]
+
+
+def completed(info, flips):
+    return (info["reason"] == "skip_draw_complete" and info["executed"] is True
+            and info["frames"] == 0 and info["retired_submissions"] >= flips
+            and info["worker_create_errors"] == 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("live")
@@ -48,16 +59,12 @@ def main():
     parser.add_argument("--csv", default="flips.csv")
     args = parser.parse_args()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
-    run = subprocess.run([args.live, args.image, "--execute-session", "--skip-draw-flips",
-                          str(args.flips), "--validate-runtime", "--extended-mappings",
-                          "--scoped-seconds", "1800"], env=env,
+    run = subprocess.run(command(args.live, args.image, args.flips), env=env,
                          text=True, capture_output=True, timeout=1950)
     if not run.stdout:
         raise SystemExit(f"No session report (exit {run.returncode})")
     info = json.loads(run.stdout)
-    if (run.returncode or info["reason"] != "skip_draw_complete" or not info["executed"]
-            or info["frames"] or info["retired_submissions"] < args.flips
-            or info["worker_create_errors"]):
+    if run.returncode or not completed(info, args.flips):
         raise SystemExit(f"Session failed ({info['reason']}, exit {run.returncode})")
     report(intervals(run.stderr, args.flips), args.csv)
 
