@@ -1,5 +1,8 @@
 """Synthetic scheduling checks for the static worker."""
+from contextlib import ExitStack
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -81,6 +84,84 @@ class CompileSchedule(unittest.TestCase):
             with self.assertRaisesRegex(prebuild.Failure, 'static_compile_failed'):
                 prebuild.compile_headers(headers, fail, {})
             self.assertEqual(calls, headers[:1])
+
+
+def block(*edges, size=1):
+    return [None] * (size - 1) + [(None, None, list(edges), None)]
+
+
+class LoopSelection(unittest.TestCase):
+    def test_repetition_limit_ignores_pc_and_node_order(self):
+        code = {}
+        for n in range(prebuild.MAX_LOOP_COPIES):
+            pc = 100 * (n + 1)
+            code[pc] = block(pc + 1, size=2 if n % 2 else 3)
+            code[pc + 1] = block(pc, size=3 if n % 2 else 2)
+        self.assertEqual(prebuild.compact_heads(code, []), set())
+        code.update({1: block(2, size=2), 2: block(1, size=3)})
+        repeated = set(code)
+        # Same total length, different block lengths.
+        code.update({11: block(12), 12: block(11, size=4)})
+        for order in (code, dict(reversed(list(code.items())))):
+            self.assertEqual(prebuild.compact_heads(order, []), repeated)
+
+    def test_loop_keeps_callee_body_and_return_path(self):
+        # Head 1 calls 2 and returns to 5. Both paths have acyclic tails.
+        code = {0: block(1), 1: block(2, 5), 2: block(3), 3: block(4), 4: block(),
+                5: block(1, 6), 6: block(7), 7: block(99), 8: block(7)}
+        self.assertEqual(prebuild.compact_heads(code, []), {0, 8})
+
+    def test_graph_pins_repeated_loops_within_successor_bound(self):
+        limit = prebuild.SUCCESSOR_DEPTH
+        code = {i: block(i, i + 1) for i in range(1, limit + 6)}
+        graph = SimpleNamespace(nodes=[SimpleNamespace(pc=p) for p in (2, 3)])
+        self.assertEqual(prebuild.compact_heads(code, [graph]), {1, limit + 4, limit + 5})
+
+    def test_shortest_path_to_shared_tail_wins(self):
+        limit = prebuild.SUCCESSOR_DEPTH
+        code = {pc: block(pc + 1) for pc in range(1, 2 * limit + 1)}
+        code[0] = block(0, 1)
+        code[-1] = block(-1, limit)
+        for order in (code, dict(reversed(list(code.items())))):
+            self.assertEqual(prebuild.compact_heads(order, []), {2 * limit})
+
+    def test_deep_cycle_is_iterative_and_keeps_long_loops(self):
+        code = {pc: block(pc + 1) for pc in range(4096)}
+        code[4095] = block(0, 4096)
+        code.update({4096: block(4097), 4097: block()})
+        self.assertEqual(prebuild.compact_heads(code, []), set())
+
+
+class ImagePlacement(unittest.TestCase):
+    def units(self, instructions):
+        code = {pc: block(pc + 32, size=min(32, instructions - pc))
+                for pc in range(0, instructions, 32)}
+        if code:
+            code[max(code)][-1][2][:] = [0]
+        code[instructions + 64] = block(size=64)  # Shared bodies do not size ordinary units.
+        files = ExitStack()
+        self.addCleanup(files.close)
+        owner = StringIO()
+        owner.name = 'program.hpp'
+        units = prebuild.ImageUnits(files)
+        with patch.object(Path, 'open', side_effect=lambda mode: StringIO()):
+            units.start(owner, code, [])
+        return units
+
+    def test_instruction_weight_and_compiler_unit_bounds(self):
+        size = prebuild.INSTRUCTIONS_PER_UNIT
+        for work, count in [(0, 2), (2 * size, 2), (2 * size + 1, 3), (25 * size, 24)]:
+            with self.subTest(work=work):
+                self.assertEqual(len(self.units(work).parts), count)
+
+    def test_stripes_wrap_independently_of_graphs(self):
+        units = self.units(2 * prebuild.INSTRUCTIONS_PER_UNIT + 1)
+        for n in range(4):
+            units.function(graph=True)
+            self.assertIs(units.stream, units.parts[n % 3])
+        for n in range(3 * 128 + 1):
+            units.function()
+            self.assertIs(units.stream, units.parts[(n // 128) % 3])
 
 
 if __name__ == '__main__':
