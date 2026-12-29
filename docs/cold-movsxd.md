@@ -7,7 +7,9 @@ architectural change. Aligned loads emit `LDAR W8,[X1]` then `SXTW X8,W8`.
 Unaligned loads copy the same four bytes under the existing acquire rule
 and sign-extend the result. Both preserve flags and commit one instruction.
 An unavailable grant returns to checked execution at the original PC.
-Register sources, missing REX.W and unsupported prefixes stay checked.
+Register sources use the same 32-to-64-bit extension. Missing REX.W and
+unsupported prefixes stay checked. See [other widening moves](cold-first-touch.md#widening-moves-1165)
+for register semantics and the mixed-loop test.
 
 ## Correctness
 
