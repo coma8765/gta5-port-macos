@@ -141,10 +141,10 @@ struct Hooks final : HLE::SyscallHandler {
         if (rebuilds) rebuilds->sample(run.CompiledBlocks, run.CompileNS, run.EmittedBytes,
                                       measured_frame->DebugLastCompiledGuestRip);
     }
-    void finish_compiles() {
+    void finish_compiles(uint64_t requested = 0) {
         if (rebuilds) {
             PreCompile();
-            rebuilds->drain();
+            rebuilds->drain(requested);
         }
     }
 #endif
@@ -1692,7 +1692,7 @@ struct FexExecutor::Impl {
         const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
         fex_ticks += ticks;
 #if defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
-        if (compiled != run.CompiledBlocks) hooks.finish_compiles();
+        if (compiled != run.CompiledBlocks) hooks.finish_compiles(r.pc);
 #endif
         ++calls;
         if (compiled == run.CompiledBlocks) ++hits;
@@ -2171,7 +2171,7 @@ struct FexExecutor::Impl {
         if (cold_owner && cold::trace_enabled()) {
             memory.trace_mutations();
 #ifdef FEXCORE_CHECKED_METRICS_V1
-            hooks.rebuilds = std::make_unique<cold::CheckedRebuilds>();
+            hooks.rebuilds = std::make_unique<cold::CheckedRebuilds>(memory,cold_owner->checked_profile());
             hooks.measured_frame = &frame;
 #endif
         }

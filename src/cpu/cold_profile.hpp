@@ -40,6 +40,26 @@ private:
     Reason reason{unknown};
     bool retry{};
 public:
+    // Called only on a real compile, before recording the checked attempt.
+    // A first visit is per session, even when the text epoch changes.
+    enum Visit { initial, later, refill, unassigned, visits_count };
+    Visit visit(uint64_t pc) const {
+        if (!current || current==&other || current->pc!=pc) return unassigned;
+        if (retry) return refill;
+        return current->total.calls ? later : initial;
+    }
+    std::array<uint64_t,visits_count> visits() const {
+        std::array<uint64_t,visits_count> result{};
+        for (const auto& [_,site]:sites) {
+            const auto& t=site.total;
+            if (!t.calls) continue;
+            ++result[initial];
+            result[refill]+=t.retries;
+            result[later]+=t.calls-1-t.retries;
+        }
+        result[unassigned]=other.total.calls;
+        return result;
+    }
     Site* decode(uint64_t pc, uint64_t epoch, std::span<const uint8_t> bytes) {
         if (sites.size()>=65536 && !sites.contains(pc)) return &other;
         auto& site=sites[pc];

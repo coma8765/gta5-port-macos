@@ -9,6 +9,7 @@ namespace ps5::cpu {
 class FexMemory;
 namespace arm_native { struct ScalarRun; }
 namespace cold {
+class CheckedProfile;
 
 // Missing sources request a transfer at the unchanged vector PC. Dirty
 // destinations supersede the paused image and must never be reread.
@@ -34,6 +35,7 @@ public:
     explicit Compiler(bool linking = true, bool optimize = true);
     ~Compiler();
     bool active() const;
+    const CheckedProfile* checked_profile() const;
     void first_guest();
     void checked_attempt();
     void checked_cost(uint64_t pc, uint64_t retired, uint64_t ticks);

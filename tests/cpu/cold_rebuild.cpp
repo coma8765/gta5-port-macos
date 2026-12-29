@@ -1,5 +1,7 @@
 #include "cpu/cold_trace.hpp"
 #include "cpu/cold_mutations.hpp"
+#include "cpu/cold_rebuild.hpp"
+#include "cpu/fex_memory.hpp"
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -30,6 +32,40 @@ void mutation_bounds() {
         events.record(cold::Mutation::write, base+page, 1);
     if (events.since(0, base, base+page) != cold::Impact::unknown)
         throw std::runtime_error("overwritten history was localized");
+}
+
+// Deterministic metric deltas exercise multiple compiler callbacks per
+// miss, a retry that compiles, and ambiguous work without a usable PC.
+void compile_fixture() {
+    FexMemory memory;
+    auto* text=memory.map(base,page,5);
+    constexpr uint8_t image[]{0xc7,0xc0,1,0,0,0,0x83,0xc0,1}; // MOV / ADD immediate
+    std::copy_n(image,sizeof(image),text);
+    cold::CheckedProfile profile;
+    cold::CheckedRebuilds costs(memory,&profile);
+    auto select=[&] {
+        profile.select(profile.decode(base,memory.text_epoch(),{text,15}),cold::CheckedProfile::semantics);
+    };
+    select();
+    costs.sample(1,12,56,base);
+    costs.sample(2,28,120,base+6);
+    costs.drain(base);
+    profile.record(base,0,0);
+    costs.sample(3,41,168,base);
+    costs.drain(base);
+    profile.record(base,1,0);
+    costs.clear();
+    text[0]=0xf7; // TEST EAX,imm32 at the original PC
+    memory.bump_text_epoch();
+    select();
+    costs.sample(4,51,224,base);
+    costs.drain(base);
+    profile.record(base,1,0);
+    select();
+    costs.sample(6,68,240,base); // Batch, do not blame the last PC.
+    costs.drain(base);
+    profile.record(base,1,0);
+    costs.report(1);
 }
 
 void exercise(Engine& cpu) {
@@ -85,6 +121,10 @@ void exercise(Engine& cpu) {
 
 int main(int argc, char** argv) try {
     mutation_bounds();
+    if (argc==2 && std::string_view(argv[1])=="--compile-fixture") {
+        compile_fixture();
+        return 0;
+    }
     Diagnostic trace;
     if (argc == 2 && std::string_view(argv[1]) == "--diagnose") cold::observer = &trace;
     exercise(*fexcore());

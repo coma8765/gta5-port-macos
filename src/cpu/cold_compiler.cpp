@@ -1054,6 +1054,10 @@ struct Compiler::Impl {
 Compiler::Compiler(bool linking, bool optimize) : impl(std::make_unique<Impl>(linking,optimize)) {}
 Compiler::~Compiler() = default;
 bool Compiler::active() const { return impl->slab; }
+const CheckedProfile* Compiler::checked_profile() const { return impl->profile.get(); }
+Form compiled_form(FexMemory& memory, uint64_t pc) {
+    return classify(Fetch{}.at(memory,pc));
+}
 const Links& Compiler::links() const { return impl->links; }
 const Promotions& Compiler::promotions() const { return impl->hot; }
 void Compiler::hint_register_loop(uint64_t pc, uint32_t size, uint64_t epoch) {
