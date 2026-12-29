@@ -53,7 +53,7 @@ struct Block {
     unsigned count{}, bits{}, condition{16};
     Flags flags{};
     Edge edge{};
-    bool backedge{};
+    bool backedge{}, empty_branch{};
     uint8_t sampled{};
     Shape shape{};
     Tier tier{};
@@ -588,6 +588,9 @@ struct Builder {
             for (unsigned i=0; i<16; ++i)
                 if ((resident->dirty>>i)&1) word(0xf9000000 | (i<<10) | resident->host[i]);
         }
+        // The owner already evaluates direct edges. A bare branch with
+        // no loop body needs only its metadata, not this empty epilogue.
+        b.empty_branch=!used && b.count==1 && b.edge==Edge::branch;
         word(0xaa0303e0); // done: MOV X0,X3
         word(0xd65f03c0);
     }
@@ -1049,9 +1052,14 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         Result result{};
         first_guest();
         const auto extra=s.linking && b->backedge ? bank.left/b->count-1 : 0;
-        const auto left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
-        bank.dirty |= b->vector.writes;
-        ++s.links.invocations;
+        uint64_t left=extra;
+        if (s.linking && b->empty_branch) {
+            ++s.links.branch_elided;
+        } else {
+            left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
+            bank.dirty |= b->vector.writes;
+            ++s.links.invocations;
+        }
         if (b->edge==Edge::ret) {
             if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
             bank.gpr[4]+=8;
@@ -1108,9 +1116,9 @@ void Compiler::report(uint64_t sequence) const {
     if (trace_enabled()) s.admission.report(sequence);
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
                  "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
-                 "direct_negative_hits=%llu direct_service_hits=%llu\n",
+                 "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
                  l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
-                 l.direct_negative_hits,l.direct_service_hits);
+                 l.direct_negative_hits,l.direct_service_hits,l.branch_elided);
 }
 }

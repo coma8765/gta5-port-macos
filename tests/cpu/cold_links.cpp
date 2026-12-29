@@ -233,6 +233,50 @@ void boundary_cost(const char* kind, uint8_t op) {
     report(kind,true,times);
     c.report(1);
 }
+
+void empty_branches() {
+    FexMemory memory;
+    auto* text=memory.map(code,4096,5);
+    constexpr uint8_t image[]{
+        0x74,6,                 // JE +8
+        0x0f,0x85,2,0,0,0,     // JNE +10
+        0xeb,0,                 // JMP +10
+        0xeb,0xfe,              // Self-loop has budget and cancellation code.
+        0x83,0xc0,1,0x75,1      // ADD EAX,1 / JNE +18 has real work.
+    };
+    std::memcpy(text,image,sizeof(image));
+    for (bool linking:{false,true}) {
+        cold::Compiler compiler(linking,false);
+        check(compiler.active(),"no native branch compiler");
+        uint64_t regs[16]{};
+        uint8_t cancel{};
+        arm_native::Bank bank{regs,nullptr,nullptr,code,2,0,0x42,0,false};
+        auto run=[&](uint64_t next,uint64_t left,uint64_t stop=0,uint64_t service=0) {
+            check(!compiler.run(memory,bank,stop,service,cancel) &&
+                  bank.pc==code+next && bank.left==left,"direct branch exit");
+        };
+        run(8,1,code+8);
+        run(8,1,0,code+8);
+        cancel=1;
+        run(8,1);
+        cancel=0;
+        run(10,0);
+        bank.pc=code;
+        bank.left=2;
+        bank.flags=2;
+        run(10,0);
+        const auto& links=compiler.links();
+        check(links.branch_elided==(linking?4:0) && links.invocations==(linking?0:4) &&
+              bank.flags==2,"incorrect branch call accounting");
+        bank.left=17;
+        run(10,0);
+        bank.pc=code+12;
+        bank.left=2;
+        run(18,0);
+        check(regs[0]==1 && links.branch_elided==(linking?4:0) &&
+              links.invocations==(linking?2:22),"elided a working leaf");
+    }
+}
 }
 
 int main(int argc,char** argv) try {
@@ -247,6 +291,7 @@ int main(int argc,char** argv) try {
     handoff(bench);
     stack_guards();
     fixed_boundaries();
+    empty_branches();
 } catch (const std::exception& e) {
     std::fprintf(stderr,"cold_links %s\n",e.what());
     return 1;

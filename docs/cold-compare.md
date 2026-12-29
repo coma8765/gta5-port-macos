@@ -51,3 +51,23 @@ the new CMP lowering.
 The prior path needed four refills. Both native runs retired 786,432
 non-service instructions in the owner. The timing applies to this
 aligned synthetic scan. Application latency requires a separate replay.
+
+## Empty direct branches
+
+The linked owner can evaluate a standalone direct branch from its
+metadata when the emitter produced only the return epilogue. The
+published entry stays available to the unlinked control. The owner
+preserves charge, cancellation, PC and edge accounting. A branch with
+arithmetic or an internal polling loop always executes its emitted body.
+
+`ARM_COLD_LINKS.branch_elided` counts skipped calls. `invocations`
+continues to count actual generated calls. This reduces the denominator
+of the checked-call percentage. Compare absolute calls and instruction
+charges alongside that percentage.
+
+On the same synthetic comparison scan at the later branch baseline, the
+serial baseline / elided / elided / baseline medians were 221.666 /
+206.667 / 227.792 / 248.416 µs. The corresponding p95 values were
+240.417 / 235.208 / 243.625 / 262.625 µs. Cumulative emitted calls fell
+from 655,360 to 393,216. Both versions visited 655,360 leaves, retired
+786,432 instructions and made zero checked calls. Timing ranges overlap.
