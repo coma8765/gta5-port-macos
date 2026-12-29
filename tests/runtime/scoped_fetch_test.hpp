@@ -100,13 +100,38 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
             }
         };
         w[40]=1;
-        fails("invalid_indexed_sample_array",0);
+        fails("invalid_indexed_standard_input",0);
         w[40]=0;
         w[36]=(128u<<14)|32; // 129x129 occupies four tiles per layer.
         w[38]=512;
         fails("indexed_sample_array_budget",513*4*65536);
         w[38]=2048;
-        fails("invalid_indexed_sample_array",0);
+        fails("invalid_indexed_standard_input",0);
+        w[35]=1u<<20;
+        w[36]=(64u<<14)|16; // 65x65, three partially covered blocks.
+        w[37]=0x90500204;
+        w[38]=0;
+        check(has(observe(array),image,4*4096));
+        std::vector<uint8_t> tile(4*4096,0xee);
+        tile[0]=1;
+        tile[4095]=2;
+        tile[4096]=3;
+        tile[8192]=4;
+        tile[12288]=5;
+        const std::span<const W,8> view(w.data()+34,8);
+        size_t seen=0;
+        gpu::for_each_indexed_r8(view,tile,0,[&](W x,W y,uint8_t value) {
+            ++seen;
+            const auto expected=x==0 && y==0 ? 1 : x==63 && y==63 ? 2 :
+                x==64 && y==0 ? 3 : x==0 && y==64 ? 4 : x==64 && y==64 ? 5 : 0xee;
+            check(value==expected);
+        });
+        check(seen==65*65);
+        tile.pop_back();
+        try { gpu::for_each_indexed_r8(view,tile,0,[](auto...){});check(false); }
+        catch (const gpu::Error& e) { check(std::string_view(e.reason)=="invalid_indexed_r8_input"); }
+        w[38]=1;
+        fails("invalid_indexed_standard_input",0);
     }
     auto resources = observe(input);
     check(has(resources,vh,224));

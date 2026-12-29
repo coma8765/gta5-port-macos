@@ -9,6 +9,7 @@
 #include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/indexed_standard_input.hpp"
 #include "gpu/buffer_view.hpp"
 #include "runtime/agc_submission.hpp"
 #include "scoped_extra_inputs.hpp"
@@ -582,21 +583,14 @@ class Snapshotter {
                         continue;
                     }
                 }
-                // A registered pixel input, not a writable volume. Standard64KB
-                // stores 128x128 packed 32-bit texels per tile. Each array
-                // slice includes its own edge padding. No mip or DCC alias.
+                // Capture only registered direct pixel inputs. Unknown controls
+                // continue through the ordinary descriptor checks below.
                 if (indexed_inputs && indexed && bank==0xc && pixel && pixel->direct_images[i] &&
-                    d[3]==0xd0900fac && (d[1]&~0xc00000ffu)==(50u<<20)) {
+                    ((d[3]==0xd0900fac && (d[1]&~0xc00000ffu)==(50u<<20)) ||
+                     (d[3]==0x90500204 && (d[1]&~0xc00000ffu)==(1u<<20)))) {
                     const auto image=image_words();
-                    const Address base=(Address(d[0])<<8) | (Address(d[1]&255)<<40);
-                    if (!image || !base || base%65536 || (d[2]&~0x0fffcfffu) || (*image)[4]>=2048 ||
-                        (*image)[5]!=0x700000 || (*image)[6] || (*image)[7])
-                        throw gpu::Error{"invalid_indexed_sample_array",draw,base,0,"resource"};
-                    const size_t width=1+(d[1]>>30)+4*(d[2]&4095), height=1+(d[2]>>14);
-                    const size_t layers=1+(*image)[4];
-                    const size_t bytes=((width+127)/128)*((height+127)/128)*65536*layers;
-                    if (bytes>(Address{1}<<48)-base)
-                        throw gpu::Error{"invalid_indexed_sample_array",draw,base,bytes,"resource"};
+                    if (!image) throw gpu::Error{"invalid_indexed_standard_input",draw};
+                    const auto [base,bytes]=gpu::indexed_standard_input(*image,draw).plane;
                     // A dynamic index can reach any layer. Never substitute
                     // slice zero or expand the submission snapshot budget.
                     if (bytes>read_limit)
@@ -797,6 +791,7 @@ class Snapshotter {
         const auto op = (p[0] >> 8) & 255;
         const size_t n = p.size();
         auto addr = [&](size_t at) { return pointer(p.subspan(at)); };
+        const auto packet_offset = active_buffers.empty() ? size_t(p.data()-submission.commands.words.data()) : 0;
         auto write = [&](Word slot, Word value) {
             if (slot >= 0x400) return;
             if (op == 0x69 || op == 0x9f) state.cx[slot] = value;
@@ -885,11 +880,11 @@ class Snapshotter {
             break;
         case 0x27:
             if (n == 6) indices(state, addr(2), 0, p[4], true);
-            bindings(state, false, 0, true, active_buffers.empty() ? size_t(p.data()-submission.commands.words.data()) : 0);
+            bindings(state, false, 0, true, packet_offset);
             break;
         case 0x35:
             if (n == 5) indices(state, state.index_base, p[2], p[3], true);
-            bindings(state, false, 0, true, active_buffers.empty() ? size_t(p.data()-submission.commands.words.data()) : 0);
+            bindings(state, false, 0, true, packet_offset);
             break;
         case 0x2d: bindings(state, false, p[1]); break;
         case 0x24: case 0x25: case 0x2c: case 0x38: {
