@@ -1001,10 +1001,11 @@ class Snapshotter {
             // Missing controls in a partial snapshot are checked at bind time.
             if (indexed_inputs && !copy_inputs && active_buffers.empty()) {
                 const auto control = at<1>(state.sh, 0x213);
-                // A complete direct buffer bank may describe a block move.
+                // A full bank may describe a block move or volume upload.
                 // Snapshot only program evidence here. Resolve all buffer
                 // ranges after authenticating the actual compute shader.
-                if (op == 0x15 && control && control->front() == block_move_resource2 &&
+                if (op == 0x15 && control &&
+                    (control->front() == block_move_resource2 || control->front() == 0xba0) &&
                     at<2>(state.sh,0x20c) && at<16>(state.sh,0x240)) {
                     dispatch_inputs = true;
                     program(state,0x20c);

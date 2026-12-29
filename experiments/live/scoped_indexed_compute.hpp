@@ -91,12 +91,14 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                 const auto delayed = first ? first : delayed_grid(p);
                 constexpr std::array<Word,6> required{0x207,0x208,0x209,0x20c,0x212,0x213};
                 std::array<bool,required.size()> found{};
+                std::optional<Word> resource3;
                 apply(p[4], [&](size_t i) {
                     std::array<Word, 2> record;
                     std::memcpy(record.data(), table.data() + i * 8, 8);
                     // Copy submissions publish the direct user bank only.
                     // Their tables cannot silently mutate another user bank.
                     if (compute_tables_only) require(record[0] >= 0x200 && record[0] < 0x240);
+                    if (first && record[0]==0x228) resource3=record[1];
                     if (delayed)
                         for (size_t j = 0; j < required.size(); ++j)
                             if (record[0] == required[j]) found[j] = true;
@@ -104,6 +106,8 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                 });
                 if (delayed) {
                     const auto count = (p[5] >> 16) & 0x3fff;
+                    if (first && state.resource2==0xba0 && resource3!=0)
+                        throw gpu::Error{"invalid_r16_upload_resources",at+first,0,0,"packet",p[first]};
                     if (std::ranges::find(found,false) != found.end() || ((state.resource2 >> 1) & 31) != count)
                         throw gpu::Error{"invalid_delayed_compute_state",at+delayed,0,0,"packet",p[delayed]};
                 }

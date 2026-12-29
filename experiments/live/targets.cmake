@@ -204,7 +204,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "$<BOOL:${PS5_TRACE_SCOPED_MAP}>" "--config=$<CONFIG>")
     set_tests_properties(services.scoped_map_trace PROPERTIES SKIP_RETURN_CODE 77)
 
-    add_library(feedback_metal STATIC experiments/live/scoped_feedback.mm experiments/live/scoped_block_move.mm)
+    add_library(feedback_metal STATIC experiments/live/scoped_feedback.mm experiments/live/scoped_block_move.mm
+        experiments/live/scoped_r16_upload.mm)
     set_target_properties(feedback_metal PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
     target_link_libraries(scoped_indexed_compute_test PRIVATE feedback_metal)
     target_link_libraries(scoped_copy_layout_test PRIVATE feedback_metal)

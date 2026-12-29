@@ -854,6 +854,23 @@ public:
     }
 
 private:
+    friend struct ScopedIndexedWork;
+    // A registered upload can borrow larger source images than a diagnostic
+    // capture. Keep the original bytes until the usual stale-input check.
+    std::span<const uint8_t> volume_input(gpu::BufferRange r) {
+        verify_owners();
+        if (closed || !r.bytes || r.bytes>(8u<<20) || r.bytes>(16u<<20)-observed_plane_bytes ||
+            !mappings.gpu_readable(engine,r.address,r.bytes) || command_alias(r.address,r.bytes))
+            throw std::runtime_error("invalid_scoped_volume_input");
+        if (auto bytes=ordered_source(r.address,r.bytes); !bytes.empty()) return bytes;
+        std::vector<uint8_t> data(r.bytes);
+        if (!read_target(r.address,data)) throw std::runtime_error("unreadable_scoped_volume_input");
+        observed_plane_bytes+=r.bytes;
+        immutable.push_back({r.address,r.bytes});
+        observed_planes.push_back({r.address,std::move(data)});
+        return observed_planes.back().bytes;
+    }
+
     friend class ScopedWaveMemory;
     // A verified volume store owns both expanded planes. Use the shared
     // attachment ceiling without extending ordinary dense write authority.

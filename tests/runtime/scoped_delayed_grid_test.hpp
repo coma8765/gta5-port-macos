@@ -130,4 +130,23 @@ static void delayed_grid_tests(std::span<const uint32_t> scratch) {
             catch (const gpu::Error& e) { check(e.offset==launches[0]); }
         }
     }
+    // A volume program must explicitly disable shared VGPRs in the
+    // same table. A preceding register value cannot supply the proof.
+    auto& sh=c.resources[1].bytes;
+    auto reg=[&](size_t off,W value){ std::memcpy(sh.data()+off,&value,4); };
+    reg(28,0xba0);
+    auto denied=[&]{
+        try { (void)fold(); check(false); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason)=="invalid_r16_upload_resources" && e.offset==launches[0]);
+        }
+    };
+    denied();
+    sh.resize(64);
+    words[4]=8;
+    reg(56,0x228);
+    reg(60,1);
+    denied();
+    reg(60,0);
+    check(fold().size()==launches.size());
 }
