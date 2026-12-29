@@ -206,3 +206,22 @@ For offline investigation, run
 loader-extracted image. It counts direct call targets and short conditional
 backedges outside entry-rooted discovery. Embedded data can resemble code.
 These counts are speculative and never change the production inventory.
+
+## Bounded switches and virtual calls
+
+The static worker passes `arm_tables.targets` to discovery. The optional
+`ps5_native_text SOURCE NEW_FILE --tables PATH` output contains only isolated,
+file-backed read-only segments from the selected snapshot. Each record has
+two little-endian uint64 fields (runtime base and length) followed by the
+bytes. The export is capped at 64 MiB. The worker key includes its digest.
+Keep this file private alongside RX and delete both after generation.
+
+For offline comparisons pass the same provider to `static_inventory` using
+`partial(arm_tables.targets, readonly=tuple(arm_tables.ranges(snapshot)))`.
+The provider checks unsigned fallthrough guards and RIP-relative bases,
+then reads signed table-relative dwords or absolute runtime pointers.
+A virtual slot requires an immutable receiver and a constant slot in its
+immutable table. The provider examines up to 256 cases per switch and
+16,384 slots per round. Shared discovery handles boundaries and recursion.
+New starts do not specialize the branch. A changed or unrecognized target
+still goes through the existing dynamic lookup and checked fallback.

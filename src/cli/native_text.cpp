@@ -25,30 +25,43 @@ void write_new(const char* path, std::span<const uint8_t> bytes) {
 }
 
 int main(int argc, char** argv) {
-    const bool callbacks = argc == 5 && std::string_view(argv[3]) == "--callbacks";
-    if (argc != 3 && !callbacks) {
-        std::cerr << "usage: ps5_native_text SOURCE NEW_FILE [--callbacks PATH]\n";
+    const char *callbacks = nullptr, *tables = nullptr;
+    for (int i = 3; i < argc; i += 2) {
+        if (i+1 >= argc) return 2;
+        const std::string_view option(argv[i]);
+        if (option == "--callbacks" && !callbacks) callbacks = argv[i+1];
+        else if (option == "--tables" && !tables) tables = argv[i+1];
+        else return 2;
+    }
+    if (argc < 3) {
+        std::cerr << "usage: ps5_native_text SOURCE NEW_FILE [--callbacks PATH] [--tables PATH]\n";
         return 2;
     }
     try {
         std::optional<std::string_view> selected;
         if (const char* digest = std::getenv("PS5_SELECTED_EXECUTABLE_SHA256")) selected = digest;
         ps5::loader::NativeImports imports;
+        ps5::content::Bytes snapshot;
         const auto text = ps5::runtime::native_text(*ps5::content::open_tree(argv[1]), selected,
-                                                    callbacks ? &imports : nullptr);
+                                                    callbacks ? &imports : nullptr,
+                                                    tables ? &snapshot : nullptr);
         const auto& range = text.single_range();
         write_new(argv[2], range.bytes);
-        if (callbacks) {
-            try {
+        bool wrote_callbacks = false;
+        try {
+            if (callbacks) {
                 std::ostringstream rows;
                 for (const auto& [slot, reg] : ps5::runtime::callback_slots(text.image, imports))
                     rows << slot << ' ' << reg << '\n';
                 const auto data = rows.str();
-                write_new(argv[4], {reinterpret_cast<const uint8_t*>(data.data()), data.size()});
-            } catch (...) {
-                unlink(argv[2]);
-                throw;
+                write_new(callbacks, {reinterpret_cast<const uint8_t*>(data.data()), data.size()});
+                wrote_callbacks = true;
             }
+            if (tables) write_new(tables, snapshot);
+        } catch (...) {
+            if (wrote_callbacks) unlink(callbacks);
+            unlink(argv[2]);
+            throw;
         }
         std::cout << range.base << ' ' << text.entry << '\n';
         return 0;

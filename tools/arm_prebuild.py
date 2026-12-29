@@ -82,7 +82,9 @@ def fingerprint(build, recipe_args):
     return h.hexdigest()
 
 
-def generate(rx, base, entry, header, stats, callbacks):
+def generate(rx, base, entry, header, stats, callbacks, tables):
+    from functools import partial
+    import arm_tables
     import arm_native
     from arm_pointers import pointers
     original = sys.argv
@@ -94,7 +96,8 @@ def generate(rx, base, entry, header, stats, callbacks):
         with contextlib.redirect_stdout(sys.stderr):
             slots = {int(slot): reg for slot, reg in
                      (line.split() for line in callbacks.read_text().splitlines())}
-            arm_native.main(providers=(pointers(slots),))
+            readonly = tuple(arm_tables.ranges(tables.read_bytes()))
+            arm_native.main(providers=(pointers(slots), partial(arm_tables.targets, readonly=readonly)))
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
     finally:
@@ -125,7 +128,7 @@ def compile_worker(build, args, rx, base, entry, stage, result):
     header, obj, worker = stage / 'program.hpp', stage / 'owner.o', stage / 'ps5_live'
     start = time.monotonic_ns()
     generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
-             stage / 'callbacks')
+             stage / 'callbacks', stage / 'tables')
     result['emit_ms'] = elapsed(start)
     start = time.monotonic_ns()
     compile_args = compile_args.copy()
@@ -157,13 +160,14 @@ def prepare(build, source, result):
         stage = Path(temp)
         rx = stage / 'image'
         start = time.monotonic_ns()
-        callbacks = stage / 'callbacks'
-        coords = run([build / 'ps5_native_text', source, rx, '--callbacks', callbacks],
+        callbacks, tables = stage / 'callbacks', stage / 'tables'
+        coords = run([build / 'ps5_native_text', source, rx, '--callbacks', callbacks, '--tables', tables],
                      build, 'static_image_failed')
         base, entry = map(int, coords.split())
         result['extract_ms'] = elapsed(start)
         identity = fingerprint(build, args)
-        key = hashlib.sha256(json.dumps([identity, base, entry, digest(rx), digest(callbacks)]).encode()).hexdigest()
+        inputs = [identity, base, entry, digest(rx), digest(callbacks), digest(tables)]
+        key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
         slot = directory / key
         with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
