@@ -130,24 +130,31 @@ void differential(Engine& cpu) {
         check(run(cpu,cut)==run(*oracle,cut),"store differential");
 
     constexpr uint64_t end=data+4*page;
-    for (const auto& f:forms) {
-        auto fault=[&](Engine& e) {
+    // Also test a twelve-byte instruction crossing an executable page.
+    // Its indexed address is R8 + RSI + 32.
+    constexpr uint8_t indexed[]{0x49,0xc7,0x84,0x30,32,0,0,0,0xff,0,0,0};
+    for (unsigned mode=0;mode<3;++mode) {
+        if (mode==1) for (auto* e:{&cpu,oracle.get()}) enable_native_instruction_guard(*e);
+        if (mode==2) for (auto* e:{&cpu,oracle.get()}) e->map(end,page,4);
+        auto fault=[&](Engine& e,std::span<const uint8_t> bytes,unsigned width) {
             std::array<uint8_t,8> guard{};
             guard.fill(0xa5);
             e.write(end-8,guard);
-            e.write(code,{f.bytes,f.length});
-            const auto address=end-f.width+1;
-            e.reset_thread(0,{.rip=code,.rax=address});
+            const auto pc=bytes.size()==sizeof(indexed)?code+page-1:code;
+            e.write(pc,bytes);
+            const auto address=end-width+1;
+            e.reset_thread(0,{.rip=pc,.rax=address,.rsi=5,.r8=address-37});
             auto r=e.run(0,2,forever);
             std::array<uint8_t,8> tail{};
             e.read(end-8,tail);
-            check(r.reason==Reason::fault && r.state.rip==code && r.state.rax==address &&
-                  r.detail=="write_unmapped","split store fault");
-            // The direct boundary above independently checks no native
-            // writes. Any later checked recovery must match the reference.
-            return std::pair{r.fault_address,tail};
+            check(r.reason==Reason::fault && r.state.rip==pc && r.state.rax==address &&
+                  r.detail==(mode==2?"write_protected":"write_unmapped"),"split store fault");
+            check(tail==guard && r.fault_address==end,"partial checked store or fault address");
         };
-        check(fault(cpu)==fault(*oracle),"store fault address or memory");
+        for (auto* e:{&cpu,oracle.get()}) {
+            for (const auto& f:forms) fault(*e,{f.bytes,f.length},f.width);
+            fault(*e,indexed,8);
+        }
     }
 }
 

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -355,27 +356,12 @@ struct Builder {
 
     unsigned immediate_store(Block& b, std::span<const uint8_t> s) {
         if (b.count || resident) return 0;
-        const bool half=s[0]==0x66;
-        unsigned i=half;
-        if (i==s.size()) return 0;
-        const unsigned rex=(s[i]&0xf0)==0x40 ? s[i++] : 0;
-        if (i==s.size() || (half && (rex&8))) return 0;
-        const auto op=s[i++];
-        if (op!=0xc7 && (op!=0xc6 || half)) return 0;
-        // Decode only the address inputs. ModRM.reg is the /0 extension,
-        // never a source register, even when the base aliases RAX.
-        auto m=decode_address(s,i,rex,{});
-        if (!m.length || (m.reg&7)) return 0;
-        const unsigned size=op==0xc6?0:half?1:rex&8?3:2;
-        const unsigned n=size==3?4:1u<<size;
-        if (s.size()-m.length<n) return 0;
+        const auto m=decode_store_imm(s);
+        if (!m.length) return 0;
+        const unsigned n=m.width==8?4:m.width;
+        const unsigned size=std::countr_zero(m.width);
         uint32_t value{};
-        std::memcpy(&value,s.data()+m.length,n);
-        m.length+=n; // The RIP base follows the immediate.
-        m.width=1u<<size;
-        m.opcode=op;
-        m.store=true;
-        m.unaligned=true;
+        std::memcpy(&value,s.data()+m.length-n,n);
         b.operand=m;
         if (value) {
             literal(8,value);

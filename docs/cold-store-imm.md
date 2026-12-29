@@ -29,10 +29,13 @@ The direct compiler test checks all bytes before a checked handoff,
 including a missing last byte, read-only or GPU-only pages, fences and
 read watches after a successful grant. The Unicorn comparison covers
 SIB aliases, split fetches, displacements, sign extension, flags and
-seven budget cuts. A separate fault check compares the final memory and
-fault address after recovery with Unicorn. The reference can commit a
-mapped prefix on a split store. The direct test verifies that the native
-owner itself writes no prefix.
+seven budget cuts. Unicorn could commit a mapped prefix before reporting
+a fault on the next page. The checked callback now decodes supported C7
+memory stores, reads live address inputs and checks both pages only for
+split stores. A denied suffix stops execution at its first bad byte.
+Valid stores retain normal Unicorn callbacks. The end-to-end tests
+require unchanged memory and the original RIP for missing and protected
+suffixes, including a twelve-byte instruction spanning two code pages.
 
 ## First and repeated visits
 
@@ -43,8 +46,10 @@ retry without compilation. Native execution published 128 blocks on
 the first pass, with zero checked calls or compilations on every pass.
 
 The synthetic comparison linked the same fixture to the compiler at
-`7dd03433` and to the updated compiler. Both executables were signed
-Release builds. Each timing mode used one warm-up pair then 15 alternating
+`7dd03433` and to the updated compiler. Both signed Release builds used
+the original checked callback and writable destinations. These timings
+do not measure the separate checked fault correction.
+Each timing mode used one warm-up pair then 15 alternating
 pairs of fresh processes on a shared host. Warm values are the median
 of each process's 15-pass median. All times are microseconds.
 
