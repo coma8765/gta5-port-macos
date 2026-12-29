@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <spawn.h>
@@ -56,9 +57,10 @@ class WindowExport {
         for (auto name : {"inspect_continuation_export.py", "prepare_live_shader_handoff.py",
                           "regenerate_frame_pack.sh"})
             fs::copy_file(source / name, dir / name);
-        for (auto name : {"apple-toolchain", "compiler-x86-build", "metal-build",
-                          "spirv-tools-build", "runs/genuine-restored"})
+        for (auto name : {"compiler-x86-build", "metal-build", "spirv-tools-build", "runs/genuine-restored"})
             fs::create_directory_symlink(fs::canonical(source / name), dir / name);
+        if (const char* metal = std::getenv("METAL_BIN_DIR"); !metal || !*metal)
+            fs::create_directory_symlink(fs::canonical(source / "apple-toolchain"), dir / "apple-toolchain");
         if (preparing) {
             fs::create_directories(dir / "replay/tools");
             fs::create_directory_symlink(tools, dir / "replay/tools/anyps5");

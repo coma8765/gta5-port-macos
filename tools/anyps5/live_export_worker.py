@@ -58,6 +58,10 @@ def main():
     work = Path(sys.argv[1]).resolve(strict=True)
     if work.name != "exporter":
         raise ValueError("invalid shader workspace")
+    # Keep the bundled tool selection local to the exporter process.
+    current = work / "apple-toolchain/mounted/Metal.xctoolchain/usr/metal/current/bin"
+    if not os.environ.get("METAL_BIN_DIR") and current.is_dir():
+        os.environ["METAL_BIN_DIR"] = str(current)
     sys.path.insert(0, str(work))
     with socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM) as channel:
         with open(os.devnull, "rb") as null:

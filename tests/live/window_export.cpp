@@ -1,4 +1,5 @@
 #include "../../experiments/live/window_export.hpp"
+#include <cstdlib>
 #include <thread>
 
 using ps5::runtime::live_profile::WindowExport;
@@ -28,7 +29,7 @@ int main() {
     const auto source = tmp.path / "pinned exporter";
     const auto store = tmp.path / "shader store";
     fs::create_directory(store);
-    for (auto name : {"apple-toolchain", "compiler-x86-build", "metal-build", "spirv-tools-build",
+    for (auto name : {"compiler-x86-build", "metal-build", "spirv-tools-build",
                       "runs/genuine-restored", "replay/tools/anyps5", "old cache"})
         fs::create_directories(source / name);
     // Tiny handoff fixtures exercise the live and projection process boundaries
@@ -37,6 +38,7 @@ int main() {
 import os, sys, pathlib, time
 frame = pathlib.Path(sys.argv[1])
 print("request", frame.name)
+(frame / "metal-bin").write_text(os.environ["METAL_BIN_DIR"])
 (frame / "pid").write_text(str(os.getpid()))
 if frame.name == "8":
     raise ValueError("test export failure")
@@ -54,6 +56,10 @@ mkdir -p "runs/$2/export" "runs/$2/pack"
 : > "runs/$2/storage-proof-candidates.txt"
 )sh";
     const auto tools = fs::canonical(LIVE_PROJECTION_SCRIPT).parent_path();
+    // An external Metal toolchain needs no bundled apple-toolchain directory.
+    const auto metal = tmp.path / "Metal tools";
+    fs::create_directory(metal);
+    check(::setenv("METAL_BIN_DIR", metal.c_str(), 1) == 0);
     for (bool projected : {true, false}) {
         const auto requests = tmp.path / (projected ? "projection" : "full");
         const auto frame = (projected ? requests / "projected" : requests) / "7";
@@ -62,6 +68,12 @@ mkdir -p "runs/$2/export" "runs/$2/pack"
         WindowExport exporter(source, true, projected ? store : fs::path{});
         exporter.run(frame, {}, projected);
         const auto dir = requests / "exporter";
+        check(!fs::is_symlink(dir / "apple-toolchain"));
+        if (!projected) {
+            std::string bin;
+            std::getline(std::ifstream(frame / "metal-bin"), bin);
+            check(bin == metal.string());
+        }
         std::ifstream config(dir / "metal-cache.conf");
         std::string generator, cache, owner;
         std::getline(config, generator);
@@ -71,6 +83,9 @@ mkdir -p "runs/$2/export" "runs/$2/pack"
         check(cache == (projected ? store / "artifacts-v1" : dir / "artifact-cache").string());
         check(fs::equivalent(dir / "replay/tools/anyps5", tools) && fs::is_directory(frame / "pack"));
     }
+    check(::unsetenv("METAL_BIN_DIR") == 0);
+    const auto current = source / "apple-toolchain/mounted/Metal.xctoolchain/usr/metal/current/bin";
+    fs::create_directories(current);
     {
         const auto requests = tmp.path / "reused";
         WindowExport exporter(source, true);
@@ -91,9 +106,13 @@ mkdir -p "runs/$2/export" "runs/$2/pack"
             return value;
         };
         submit(7, true);
+        check(fs::equivalent(requests / "exporter/apple-toolchain", source / "apple-toolchain"));
         try { submit(8); check(false); }
         catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "realtime_export_failed"); }
         submit(9);
+        std::string bin;
+        std::getline(std::ifstream(requests / "9/metal-bin"), bin);
+        check(fs::equivalent(bin, current));
         const auto worker = pid(9);
         check(pid(8) == worker && log("projected/7").find("pid=" + std::to_string(worker)) != std::string::npos);
         check(log("8").find("test export failure") != std::string::npos);

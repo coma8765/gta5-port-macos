@@ -60,6 +60,11 @@ open build/apps/macos/ps5_ui.app
 build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 ```
 
+If Automatic stops with `realtime_shader_compiler_unavailable`, a draw
+needs a translation missing from the prepared library. To compile missing
+variants and reuse verified results, [configure a trusted local exporter](docs/live-window.md#automatic-picker)
+with `PS5_WINDOW_SHADER_EXPORTER` before starting the app.
+
 ### Generated interactive desktop checks
 
 On an active macOS 14 or newer desktop with Metal, use the Release build
