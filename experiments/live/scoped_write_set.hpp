@@ -130,7 +130,13 @@ class ScopedWriteSet {
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return n && m && (a >= b ? a - b < m : b - a < n);
     }
-    size_t command_bytes() const { return commands.words.size() * sizeof(uint32_t); }
+    const IndexedCommandChain* chain{};
+    size_t command_bytes() const {
+        return (chain ? chain->root() : commands).words.size() * sizeof(uint32_t);
+    }
+    bool command_alias(uint64_t address,size_t bytes) const {
+        return chain ? chain->overlaps(address,bytes) : overlaps(address,bytes,commands.address,command_bytes());
+    }
 
     void check_input_alias(uint64_t address, size_t n) const {
         for (const auto& r : immutable)
@@ -234,9 +240,10 @@ class ScopedWriteSet {
                 i += count;
             }
         }
-        if (offset >= words.size() || !scratch_nops[offset] || address < commands.address ||
-            address % 4 || (address - commands.address) / 4 <= offset ||
-            (address - commands.address) / 4 >= offset + 10)
+        if (offset >= words.size() || !scratch_nops[offset])
+            throw std::runtime_error("invalid_scoped_scratch_target");
+        const auto start = chain ? chain->address(offset,10) : commands.address+offset*4;
+        if (address<=start || address%4 || address-start>=40)
             throw std::runtime_error("invalid_scoped_scratch_target");
     }
 
@@ -250,7 +257,7 @@ class ScopedWriteSet {
         if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes - bytes())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
-        if (!scratch && overlaps(address, n, commands.address, command_bytes()))
+        if (!scratch && command_alias(address,n))
             throw std::runtime_error("scoped_write_command_alias");
         check_input_alias(address,n);
 
@@ -333,8 +340,9 @@ public:
         if (!vm || descriptor != inventory.descriptor())
             throw std::runtime_error("invalid_scoped_write_submission");
         verify_owners();
+        chain=inventory.chain();
         bind_commands(inventory.diagnostic(),descriptor);
-        validate_agc_submission(engine,inventory.diagnostic(),descriptor);
+        if (!chain) validate_agc_submission(engine,inventory.diagnostic(),descriptor);
         indexed = std::make_unique<IndexedInputs>(inventory,std::move(owned));
         std::vector<uint8_t> scratch;
         verify_indexed(scratch);
@@ -349,7 +357,7 @@ public:
     // memory. Protect them before staging any sync or image outputs.
     void protect_image(uint64_t address, size_t bytes) {
         if (closed || !writes.empty() || !bytes || !mappings.gpu_readable(engine, address, bytes) ||
-            overlaps(address, bytes, commands.address, command_bytes()))
+            command_alias(address,bytes))
             throw std::runtime_error("invalid_scoped_image_input");
         immutable.push_back({address, bytes});
     }
@@ -368,7 +376,7 @@ public:
     void protect_draw_input(uint64_t address, size_t bytes) {
         if (closed || !bytes || address > UINT64_MAX - bytes ||
             !mappings.gpu_readable(engine, address, bytes) ||
-            overlaps(address, bytes, commands.address, command_bytes()))
+            command_alias(address,bytes))
             throw std::runtime_error("invalid_scoped_draw_input");
         for (const auto& write : writes)
             if (overlaps(address, bytes, write.address, write.size))
@@ -490,7 +498,7 @@ private:
             throw std::runtime_error(invalid);
         auto owners = [&](gpu::BufferRange plane, size_t alignment) {
             const auto [at,n] = plane;
-            if (overlaps(at,n,commands.address,command_bytes()))
+            if (command_alias(at,n))
                 throw std::runtime_error(invalid);
             std::vector<gpu::BufferRange> parts;
             for (const auto& m : mappings.query_mappings()) {
@@ -608,7 +616,7 @@ public:
         if (mappings.owns_virtual(address,64)) return;
         begin();
         verify_owners();
-        if (expected.size() != 64 || !writes.empty() || overlaps(address,64,commands.address,command_bytes()))
+        if (expected.size() != 64 || !writes.empty() || command_alias(address,64))
             throw std::runtime_error("invalid_scoped_draw_input");
         if (auto error = vertex_matrix_error(engine,mappings,reservations,address))
             throw std::runtime_error(error);
@@ -624,7 +632,7 @@ public:
     void read_ordered_image(uint64_t address, std::span<uint8_t> data) {
         const auto n = data.size();
         if (closed || !address || !n || address > UINT64_MAX - n ||
-            !engine.gpu_readable(address, n) || overlaps(address, n, commands.address, command_bytes()))
+            !engine.gpu_readable(address, n) || command_alias(address,n))
             throw std::runtime_error("invalid_scoped_image_input");
         if (auto bytes = ordered_source(address,n); !bytes.empty()) {
             std::memcpy(data.data(),bytes.data(),n);
@@ -640,7 +648,7 @@ public:
     void read_wave_range(uint64_t address, std::span<uint8_t> data, bool output) {
         if (output) {
             check_target(address, data.size());
-            if (closed || overlaps(address, data.size(), commands.address, command_bytes()))
+            if (closed || command_alias(address,data.size()))
                 throw std::runtime_error("invalid_scoped_wave_output");
             check_input_alias(address,data.size());
             for (const auto& w : writes)
@@ -708,7 +716,7 @@ public:
             const auto size = capture->second.bytes;
             // Prove isolation before rendering. The eventual dense stage
             // repeats these checks against any intervening operations.
-            if (overlaps(display, size, commands.address, command_bytes()))
+            if (command_alias(display,size))
                 throw std::runtime_error("scoped_write_command_alias");
             check_input_alias(display,size);
             for (const auto& w : prior)
@@ -1061,7 +1069,7 @@ public:
                 throw std::runtime_error("stale_scoped_commands");
         };
         for (const auto& parent : parents) verify(parent);
-        verify(commands);
+        if (!chain) verify(commands); // verify_indexed checks every physical segment.
         if (indexed) verify_indexed(live);
         // No guest store until every snapshot, including the original
         // compressed inputs, has compared equal.
