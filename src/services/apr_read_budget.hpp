@@ -6,7 +6,7 @@ namespace ps5::services {
 enum class AprReadBudget : uint64_t {
     ordinary = 64ULL << 20,
     large = 256ULL << 20,
-    automatic = 1ULL << 32,
+    automatic = 16ULL << 30,
 };
 
 // One-based read ordinal within the rejected submission. All sizes are bytes.
