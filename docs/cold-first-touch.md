@@ -125,7 +125,7 @@ caller synchronously. Guest quanta remain serialized.
 
 ```text
 Cold owner
-  MOV / CALL / RET -> dispatch-local RW range -> full-width access
+  MOV / CALL / RET -> local range with matching rights -> full-width access
                        miss -> checked window -> decline at exact PC
   E8 -> FF25 -> live slot, stack and helper policy
                        hit -> update XMM0 -> checked RET -> continuation
@@ -134,8 +134,8 @@ Cold owner
   child -> persistent worker -> park / wake on same host -> release
 ```
 
-The cold owner borrows RW ranges only for one exclusive run. Every access
-checks the full width against its range. The underlying window checks page
+The cold owner borrows ranges for one exclusive run. Every access checks
+its full width against a matching range. The underlying window checks page
 rights, GPU fences, watches and mapping epochs on a miss. Unaligned MOV
 uses an ordered copy after proving all bytes. Local ranges are cleared
 before calling a service. A paused mapping change invalidates the retained
@@ -152,6 +152,137 @@ and service families keep their ordinary exits. Cumulative
 `ARM_COLD_SERVICES` records helper calls, admission declines and pending
 returns. `ARM_DEADLINE` and `ARM_DUE` count per-frame deadline reads and
 bypasses when detailed timing is enabled. Finite limits still apply.
+
+### Counting cold RAM checks
+
+Set `PS5_ARM_COLD_GRANTS=1` in a separate C8 diagnostic run with
+`PS5_ARM_MEMORY_STATS=OFF`. The cold owner reads this setting once at
+construction. It counts grants only with an active C8 observer and the
+exact value `1`. Leave it unset during normal timing. The observer then
+keeps its compiler and admission counters without recording each RAM
+resolution. This setting never changes which accesses are granted. Each
+`ARM_COLD_GRANTS` row contains cumulative counters. Subtract the previous
+return for one frame, or subtract frame 1821 from 1940 for the 119-frame
+gameplay window. A missing row means the measurement is unavailable.
+No address or per-access timer enters this record.
+
+The prefixes `scalar`, `vector`, `stack` and `service` identify scalar and
+vector operands, implicit stack operations and the scalar helper's CALL
+push respectively. For each prefix use these identities.
+
+| Count | Calculation |
+|---|---|
+| Resolution attempts | `reuse + proofs` |
+| Local writable range hits | `reuse - read_reuse` |
+| Local read-only range hits | `read_reuse` |
+| Epoch-checked window hits | `proofs - refills` |
+| Successful backing and rights refills | `refills - denied` |
+| Failed window requests | `denied` |
+| Local writable range publications | `grants` |
+| Local read-only range publications | `read_grants` |
+
+With both publication counters, `proofs = grants + read_grants + denied`.
+Earlier traces omit the read-only fields.
+`stack_guard` and `vector_guard` count rejections before a resolution.
+`unaligned` counts ordered scalar copies. The helper's live import slot
+uses the ordinary TLB. Its reads, fills and denials appear under `slots`,
+`slot_fills` and `slot_denied`. A rejected candidate can still execute
+an ordinary CALL. Count helper transfers from `handoffs` and local slots
+cleared immediately before transfer from `revoked`. The latter excludes
+automatic expiry at owner return.
+
+### Measuring mapping CPU share
+
+The 2% criterion concerns CPU time. A refill fraction cannot establish
+it. A separate paired run needs CPU-time attribution for the same
+gameplay frames and owner threads, with equal guest charges and outputs.
+Count range and epoch checks, refills, backed-page and GPU rights checks,
+mapping changes and invalidation, checked-path translations and service
+memory guards. Include inlined operations. Attribute nested intervals
+once and exclude payload loads and stores. Divide the resulting mapping
+CPU time by full CPU-runtime thread time across the same frames. Report
+the aggregate and per-frame share. Exclude GPU execution and waits from
+both. Compare to an uninstrumented run for probe cost.
+
+The optional `PS5_ARM_MEMORY_STATS=ON` build times each window probe,
+including warm hits. Its `ARM_COLD_MEMORY.mapping_ns` excludes local
+range hits, slot checks, mapping changes and work outside this helper.
+Neither trace provides complete timed attribution. Keep the gate open
+until that coverage and instrumentation error are accounted for.
+
+### Grant counter checks
+
+Build `cold_grants_test` and run `cpu.cold_grants` twice with each
+memory-statistics setting. The signed test checks trace-on and trace-off
+execution, including revocation, alignment, slot fencing, admitted and
+declined helper callbacks and the resumed stack load. With detailed
+clocks enabled it independently reconciles the two counter sets.
+
+Compare `cold_grants_test --bench`, `cold_grants_test --trace --bench`
+and `PS5_ARM_COLD_GRANTS=1 cold_grants_test --trace --bench`.
+The writable source cases perform 4,096 loads on one page in one owner
+run or 4,096 separate runs. Across the warm-up and 31 timed batches both had
+exactly one window refill. The single-run case had 32 proofs and
+131,040 local reuses. The split case had 131,072 proofs and no reuse.
+
+These shared-host Release measurements give median thread CPU µs per
+batch. The same fixture ran in six pairs with reversed launch order.
+The comparison owner at `266dfcf3` already supported the cold trace.
+The traced runs below include grant accounting on the updated build.
+Per-proof timers were disabled.
+
+| Owner and trace | One run | Split runs |
+|---|---:|---:|
+| Previous, off | 89.6 | 117.4 |
+| Updated, off | 90.1 | 118.1 |
+| Previous, on | 94.3 | 152.4 |
+| Updated, on | 93.3 | 154.8 |
+
+A separate process with both diagnostics enabled measured 919.6 µs
+for split runs. This illustrates why proof clocks belong in a separate
+diagnostic. The count-only trace also has overhead.
+
+With grant accounting isolated, six paired launches alternating order
+compared the same signed Release binary with the C8 observer always
+enabled. For writable-source loads, the median of the six batch medians
+was 101.4 µs by default and 102.3 µs with grants. The split case measured
+167.2 and 175.2 µs respectively. This shared-host fixture cannot attribute
+variation in application replay times.
+
+### Read-only local grants
+
+Four local slots retain writable extents. One separate slot can borrow
+the exact current window for reads. A read proof may cover ordinary
+read-only RAM or only the pages validated during a GPU fence or mixed
+permissions. The slot points at live storage. It grants no immutability,
+and writes skip it entirely. The owner clears all five slots before
+calling a helper. Even a read following an accepted helper must probe
+the current window again.
+
+`cpu.cold_grants` tests read-to-write revalidation, a denied store without
+modification, a protected second page, a GPU read watch installed during
+a helper, and replacement backing at the same address. The benchmark
+uses the same commands as above with per-proof timers off. Signed Release
+processes ran in 18 groups, cycling all six launch orders. Each value is
+the median of 18 process medians in thread CPU µs for 4,096 iterations.
+The middle control forces inlining of `Access::resolve` and `query` on
+the earlier owner to isolate the additional slot.
+
+| Loop | Earlier owner | Earlier, inlined | Read slot, inlined |
+|---|---:|---:|---:|
+| Writable source | 89.5 | 89.3 | 87.6 |
+| Read-only source | 92.1 | 92.3 | 89.3 |
+| Read-only source and colliding writable destination | 145.9 | 142.3 | 141.5 |
+| Split runs, writable source | 117.7 | 120.0 | 120.1 |
+| Split runs, read-only source | 120.6 | 122.0 | 120.2 |
+| Split runs, copy | 188.4 | 180.1 | 187.1 |
+
+For the repeated read-only source, window probes fell from 4,096 to one
+per batch. The new code was faster in 15 of 18 groups versus the inlined
+control. The split runs expire every grant after one iteration. The
+split writable case regressed against the earlier owner. The copy case
+uses source and destination four guest pages apart. These shared-host
+diagnostics measure synthetic loops only.
 
 ### Synthetic checks
 
@@ -272,6 +403,117 @@ and 257 proofs. Each case had 256 taken edges and 193 weighted edges.
 Neither queued a job. The arithmetic control queued its first job on the
 64th taken edge. Both trace modes matched Unicorn state. Promotion behavior
 is unchanged. Gameplay attribution requires a new instrumented replay.
+
+### Choose a cycle diagnostic (#1169)
+
+Leave `PS5_ARM_COLD_CYCLES` and `PS5_ARM_COLD_GRANTS` unset for ordinary
+C8 timing. This keeps the compiler, checked-form and admission ledgers.
+For `PS5_ARM_COLD_CYCLES`, only the exact values
+`sampled` and `full` select extra work, read once when constructing the
+owner. Both require the existing C8 observer. Compare diagnostic runs
+separately from performance runs.
+
+With `PS5_ARM_COLD_CYCLES=sampled`, the owner updates one of 512 fixed
+slots at each backward or self transition and samples every 61st such
+transition. The key includes the exact source, destination and kind.
+Only bucket counts are reported. A continuous-call exit, executable
+change or checked dispatch with hidden interior steps separates histories.
+
+* `ARM_COLD_RECURRENCE` gives total backward transitions and samples.
+  `ARM_COLD_DISTANCE` groups the samples by `direct`, `call`, `ret`,
+  `indirect`, `checked` or `service`. Subtract counts by kind between
+  returns. An absent kind starts at zero.
+* `self` and the `bytes*` buckets describe the backward span between
+  entry PCs. A numbered bucket includes its upper endpoint and excludes
+  the preceding endpoint. `farther` covers spans above 4,096 bytes.
+* `unseen` means the slot has no entry in this continuous interval.
+  `collision` means it contains a different edge. Otherwise the `gap*`
+  buckets count dynamic steps since this edge last ran. For example,
+  `gap16` covers 9–16 steps. `longer` covers more than 1,024 steps.
+  One native leaf visit, checked retirement or inlined service transition
+  counts as one step. A zero-work retry contributes none.
+* `mixed` and `helper` count known gaps containing checked work or a service
+  transition respectively. `stable` requires two consecutive equal gaps.
+  `stable_native_long` also requires a current gap over eight steps with
+  neither checked nor service work. These are leads for a deeper trace.
+  Intervening paths may differ. Fixed-stride sampling can miss periodic
+  edges and the bounded table can evict a prior observation.
+
+For a signed Release build, run `cold_admission_test --trace --benchmark`
+with `PS5_EXPERIMENT_ARM_COLD=1 PS5_FEX_PRIMARY=1 PS5_FEX_CONTINUOUS=1
+PS5_FEX_PREFIX_POLLS=1 PS5_FEX_AOT_CACHE= PS5_FEX_MULTIBLOCK=1
+PS5_FEX_LINK_REGIONS=1 PS5_FEX_FAST_GUARDS=1 PS5_FEX_BUDGETREG=1`.
+Each scan visits nine distinct load leaves and one arithmetic branch
+4,096 times. Calling-thread CPU time around Engine::run excludes one
+warmup before 31 samples. Counts include warmup.
+
+| Cycle mode in serial run order | Median µs | p95 µs |
+|---|---:|---:|
+| Off | 515.917 | 524.542 |
+| Sampled | 533.125 | 538.333 |
+| Full | 623.875 | 674.833 |
+| Full | 617.375 | 639.458 |
+| Sampled | 532.292 | 562.125 |
+| Off | 508.292 | 562.625 |
+
+Every run retired 1,572,864 instructions across 1,310,720 native visits.
+The full trace marked all 131,040 backward transitions open. The sampler
+placed all 2,148 samples in `gap16`. These costs are fixture-specific.
+
+### Measure repeated paths (#1169)
+
+With `PS5_ARM_COLD_CYCLES=full` the observer keeps the last 16 retired steps per owner.
+One step is a complete native leaf, one checked instruction or an inlined
+service transition (CALL and PLT jump). Emitted self-loops contribute their
+actual iteration count without replaying them. The observer clears history
+at an external service or other continuous-call exit, a text generation
+change, a discontinuity or a checked dispatch with hidden interior edges.
+No address, site identifier or instruction bytes appear in these rows.
+
+At a backward or self edge, search the last eight steps for the nearest
+visit to its destination. Confirm only two adjacent equal paths with the
+same actual successors, step kinds, attributes and instruction counts.
+Credit the second and subsequent laps. A step can receive credit once.
+Longer cycles, alternate paths and overlapping rotations can be missed.
+This measures a lower bound on repeated work. It makes no admission or
+memory-safety decision.
+
+* `ARM_COLD_CYCLES` reconciles `backward = open + unmatched + overlap + laps`.
+  Open edges have no recent destination. Unmatched paths lack a matching
+  first lap. Overlap would reuse previously credited steps. `events` counts
+  all credited steps. `attempts = checked + zero + bulk` separates single
+  retirements, zero-work attempts and multi-instruction checked dispatches.
+  `to_checked`, `to_native` and `adjacent` count native-to-checked,
+  checked-to-native and consecutive checked retirements. `helpers` counts
+  committed inline CALL and PLT pairs, including declined helpers.
+  `external` counts exits at a service.
+* `ARM_COLD_CYCLE` partitions confirmed laps by `shape`. For a gameplay
+  interval subtract frame 1821 from 1940 within each shape. Missing rows
+  start at zero. Rank by `native` leaf visits and `charges` retired guest
+  instructions. `runs` counts repeated sequences. `hot` counts laps from
+  the 64th consecutive completion. Length bins count laps. `loads` and
+  `branches` count native operations. Other attributes count laps with at
+  least one matching obstacle, including `wide` above the 16-instruction cap.
+  Compare `registers` and `lea` first, then `one_read` if a future design can
+  retain full proofs for every iteration. Inspect `control`, `vector`,
+  `live_flags`, `stores` and `checked` separately. A successful past read
+  cannot authorize a future one.
+* At frames 1, 1821 and 1940, `ARM_CHECKED_CYCLE_FORM` gives frame, family,
+  width, address class, reason, calls, retirements and elapsed checked
+  nanoseconds. Include retries only when the same instruction eventually
+  retires in a credited lap. Use `checked_ns` only with `timed=1`.
+
+In `cpu.cold_admission`, 65 independent backward jumps made a static edge
+hot and contributed zero confirmed laps. A 257-trip RAM loop confirmed
+255 repeats with 510 native visits, 193 after the warmup threshold. LAHF
+produced 257 zero-work checked attempts and no confirmed laps. TEST AL,AL
+retired 257 times under checked execution, including 255 in credited laps.
+The test compares trace on and off against Unicorn and verifies the depth
+bound, service cuts and retry accounting. With tracing off, four serial
+`cold_load_tail_test --benchmark` runs per build showed median thread CPU
+times of 204–209 µs before and 191–198 µs after instrumentation. The p95
+ranges overlapped. This synthetic check found no slowdown with diagnostics
+disabled. Traced runs include observation cost.
 
 ## Byte loads (#1165)
 

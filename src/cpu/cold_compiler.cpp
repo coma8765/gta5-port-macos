@@ -4,6 +4,8 @@
 #include "cold_access.hpp"
 #include "cold_vector.hpp"
 #include "cold_profile.hpp"
+#include "cold_cycles.hpp"
+#include "cold_recurrence.hpp"
 #include "fex_memory.hpp"
 #include "fex_operand.hpp"
 #include "guest_integer.hpp"
@@ -15,7 +17,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <system_error>
@@ -34,10 +38,10 @@ uint64_t now() {
 // Generated leaves only see the session banks, one freshly checked RAM grant
 // (or a LEA value), and a private result. No host branches to guest values.
 struct Result { uint64_t value, rhs; };
-// Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
+// Only vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, logic, dec, imul };
+enum class Flags { none, add, sub, dec, logic, imul, shift_left, shift_right };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
@@ -64,6 +68,7 @@ struct Block {
     Link links[2]{};
     unsigned replace{};
     bool load_tail{};
+    uint16_t traits{};
     CheckedProfile::Site* site{};
     bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
 };
@@ -92,6 +97,22 @@ struct Admission {
 
     static bool ram(const Block& b) {
         return b.vector ? b.vector.memory : b.operand.length && !b.operand.lea;
+    }
+
+    static void cycle_traits(Block& b, bool step) {
+        using C=CycleProfile;
+        if (ram(b)) b.traits|=b.operand.store ? C::write : C::read;
+        if (b.vector) b.traits|=C::vector;
+        if (b.operand.lea) b.traits|=C::lea;
+        if (b.edge==Edge::branch) b.traits|=C::branch;
+        if (b.indirect() || b.edge==Edge::call) b.traits|=C::transfer;
+        if (b.edge==Edge::push || b.edge==Edge::pop || b.edge==Edge::call ||
+            b.edge==Edge::call_reg || b.edge==Edge::ret) b.traits|=C::stack;
+        if (b.flags!=Flags::none) b.traits|=C::flags;
+        if (b.flags==Flags::dec || (b.condition!=16 && b.flags==Flags::none)) b.traits|=C::live;
+        if (b.condition!=16 && b.condition!=4 && b.condition!=5) b.traits|=C::other_cc;
+        if (b.backedge && b.flags!=Flags::none) b.traits|=C::eligible;
+        if (step) b.traits|=C::split;
     }
 
     void decode(Block& b, uint64_t pc, bool step) {
@@ -227,6 +248,46 @@ struct Builder {
         for (unsigned i=1; (value>>=16)!=0; ++i)
             word(0xf2800000 | (i<<21) | ((value & 0xffff)<<5) | dst); // MOVK
     }
+    // D1 /4,/5,/7 and C1 /4,/5,/7. Preserve X10:X9 across a masked
+    // zero count so an earlier flag producer still owns the loop exit.
+    unsigned shift(Block& b, std::span<const uint8_t> s, unsigned i, unsigned op, unsigned rex) {
+        if (i+(op==0xc1)>=s.size()) return 0;
+        const unsigned modrm=s[i++];
+        const unsigned group=(modrm>>3)&7;
+        if (modrm<0xc0 || (group!=4 && group!=5 && group!=7)) return 0;
+        const unsigned reg=(modrm&7) | ((rex&1)<<3);
+        const bool wide=rex&8;
+        const unsigned bits=wide?64:32;
+        const unsigned n=op==0xd1 ? 1 : s[i++]&(bits-1);
+        if (!n) {
+            if (!wide) {
+                load(reg,8,false);
+                store(reg,8); // A 32-bit write still clears the high half.
+            }
+            return i;
+        }
+        load(reg,8,wide);
+        // ORR Wd,WZR,W8,{LSL,LSR,ASR} #k or the X-register equivalent.
+        // The penultimate result supplies the outgoing bit and prior sign.
+        const unsigned kind=group==4?0:group==5?1:2;
+        const auto mov=(wide?0xaa0803e0u:0x2a0803e0u) | (kind<<22);
+        word(mov | (n<<10) | 10);
+        word(mov | ((n-1)<<10) | 9);
+        store(reg,10);
+        if (!resident) word(0xa900244a); // STP X10,X9,[X2]
+        b.flags=group==4 ? Flags::shift_left : Flags::shift_right;
+        b.bits=bits;
+        return i;
+    }
+    // Sign-extended imm8/imm32 takes at most two words, including -1.
+    void signed_rhs(uint64_t raw, unsigned bits) {
+        const auto value=integer::sext(raw,bits);
+        if (value>>63) {
+            word(0x92800009 | ((~value&0xffff)<<5)); // MOVN X9,#imm16
+            if ((value>>16 & 0xffff)!=0xffff)
+                word(0xf2a00009 | ((value>>16 & 0xffff)<<5)); // MOVK X9,#imm16,LSL #16
+        } else literal(9,value);
+    }
     // REX.W, ModRM register only. Read both inputs before either write,
     // including F7 /5 where the source may itself be RAX or RDX.
     unsigned imul(Block& b, std::span<const uint8_t> s, unsigned i, unsigned op, unsigned rex) {
@@ -241,12 +302,7 @@ struct Builder {
         if (n) {
             uint64_t raw{};
             std::memcpy(&raw,s.data()+i,n);
-            const auto factor=integer::sext(raw,8*n);
-            if (factor>>63) {
-                word(0x92800009 | ((~factor&0xffff)<<5)); // MOVN X9,#imm16
-                if ((factor>>16 & 0xffff)!=0xffff)
-                    word(0xf2a00009 | ((factor>>16 & 0xffff)<<5)); // MOVK X9,#imm16,LSL #16
-            } else literal(9,factor);
+            signed_rhs(raw,n*8);
         } else load(dst,9,true);
         word(0x9b097d0a); // MUL X10,X8,X9
         word(0x9b497d09); // SMULH X9,X8,X9
@@ -331,6 +387,26 @@ struct Builder {
             resident->dirty |= 1u<<dst;
         }
         return i;
+    }
+
+    unsigned immediate_store(Block& b, std::span<const uint8_t> s) {
+        if (b.count || resident) return 0;
+        const auto m=decode_store_imm(s);
+        if (!m.length) return 0;
+        const unsigned n=m.width==8?4:m.width;
+        const unsigned size=std::countr_zero(m.width);
+        uint32_t value{};
+        std::memcpy(&value,s.data()+m.length-n,n);
+        b.operand=m;
+        if (value) {
+            literal(8,value);
+            if (size==3 && (value>>31)) word(0x93407d08); // SXTW X8,W8
+        }
+        // X1 is a complete writable RAM grant. As for vector stores,
+        // use an ordered plain store so misalignment cannot trap STLR.
+        word(0xd5033bbf); // DMB ISH
+        word(0x39000020 | (size<<30) | (value?8:31)); // STRB/H/W/X to [X1]
+        return m.length;
     }
 
     unsigned compare_memory(Block& b, std::span<const uint8_t> s) {
@@ -489,6 +565,8 @@ struct Builder {
         unsigned i = !!rex;
         if (i==s.size()) { why="truncated"; return 0; }
         const auto op = s[i++];
+        if (op==0xc6 || op==0xc7 || s[0]==0x66)
+            if (auto length=immediate_store(b,s)) return length;
         const bool compare=op==0x81 || op==0x83 || op==0x39 || op==0x3b;
         if (s[0]==0x66 || (compare && i<s.size() && s[i]<0xc0)) {
             if (auto length=compare_memory(b,s)) return length;
@@ -504,7 +582,8 @@ struct Builder {
             return v;
         };
         if (op==0x90 && !rex) { word(0xd503201f); return i; }
-        if (wide && (op==0x69 || op==0x6b || op==0xf7 ||
+        if (op==0xc1 || op==0xd1) return shift(b,s,i,op,rex);
+        if (wide && (op==0x69 || op==0x6b ||
                      (op==0x0f && i<s.size() && s[i]==0xaf)))
             return imul(b,s,i+(op==0x0f),op,rex);
         if (op>=0xb8 && op<=0xbf) {
@@ -560,6 +639,23 @@ struct Builder {
             return 0;
         }
         if (op==0x63 && wide) return widen(b,s,rex,i);
+        auto arithmetic=[&](unsigned kind,unsigned dst,unsigned src,unsigned n,bool test=false) -> unsigned {
+            // ADD, OR, AND, SUB, XOR, CMP. ADC/SBB consume earlier flags.
+            constexpr uint32_t alu[]{0x0b09010a,0x2a09010a,0,0,0x0a09010a,0x4b09010a,0x4a09010a,0x4b09010a};
+            if (!alu[kind] || s.size()-i<n) return 0;
+            load(dst,8,wide);
+            if (n) signed_rhs(immediate(n),n*8);
+            else load(src,9,wide);
+            word(alu[kind] | (wide?0x80000000:0)); // ALU X10/W10,X8/W8,X9/W9
+            if (!test && kind!=7) store(dst,10);
+            if (!resident) word(0xa900244a); // STP X10,X9,[X2] for the last arithmetic flags
+            b.flags=kind==0 ? Flags::add : kind==5 || kind==7 ? Flags::sub : Flags::logic;
+            b.bits=bits;
+            return i;
+        };
+        // Accumulator immediates have no ModRM. Only REX.W affects them.
+        if (op==0xa9) return arithmetic(4,0,0,4,true);
+        if (op<=0x3d && (op&7)==5) return arithmetic(op>>3,0,0,4);
         if (op==0xe8 || op==0xc3 || op==0xff) why="control";
         if (i>=s.size()) return 0;
         const unsigned modrm=s[i++];
@@ -623,25 +719,67 @@ struct Builder {
             store(op==0x89?rm:reg,8);
             return i;
         }
-        const bool imm=op==0x83 || op==0x81;
-        const bool test=op==0x85;
-        if (!imm && !test && !(op<=0x3b && (op&5)==1)) return 0;
-        const unsigned kind=imm ? ((modrm>>3)&7) : test ? 4 : op>>3;
-        // ADD, OR, AND, SUB, XOR, CMP. ADC/SBB consume earlier flags.
-        constexpr uint32_t alu[]{0x0b09010a,0x2a09010a,0,0,0x0a09010a,0x4b09010a,0x4a09010a,0x4b09010a};
-        const auto n=op==0x83 ? 1u : 4u;
-        if (!alu[kind] || (imm && s.size()-i<n)) return 0;
-        const bool reverse=!imm && (op&2);
-        const auto dst=reverse?reg:rm;
-        load(dst,8,wide);
-        if (imm) literal(9,integer::sext(immediate(n),n*8));
-        else load(reverse?rm:reg,9,wide);
-        word(alu[kind] | (wide?0x80000000:0)); // ALU X10/W10,X8/W8,X9/W9
-        if (!test && kind!=7) store(dst,10);
-        if (!resident) word(0xa900244a); // STP X10,X9,[X2] for the last arithmetic flags
-        b.flags=kind==0 ? Flags::add : kind==5 || kind==7 ? Flags::sub : Flags::logic;
-        b.bits=bits;
-        return i;
+        if (op==0xf7) {
+            const unsigned group=reg&7; // REX.R does not extend opcode fields.
+            if (group==5 && wide) return imul(b,s,i-1,op,rex);
+            if (!group) return arithmetic(4,rm,0,4,true);
+            if (group!=3) return 0;
+            // NEG is 0 minus the original operand. Keep that operand in
+            // X9 so both the final flag reconstruction and C9 see it.
+            load(rm,9,wide);
+            word(wide?0xcb0903ea:0x4b0903ea); // SUB X10/W10,XZR/WZR,X9/W9
+            store(rm,10);
+            if (!resident) word(0xa900244a);
+            b.flags=Flags::sub;
+            b.bits=bits;
+            return i;
+        }
+        if (op==0x83 || op==0x81) return arithmetic(reg&7,rm,0,op==0x83?1:4);
+        if (op==0x85) return arithmetic(4,rm,reg,0,true);
+        if (op>0x3b || (op&5)!=1) return 0;
+        return (op&2) ? arithmetic(op>>3,reg,rm,0) : arithmetic(op>>3,rm,reg,0);
+    }
+
+    void vector_tail(Block& b, FexMemory& mem, Fetch& fetch, uint64_t pc) {
+        // A cancelled run returns the completed count, byte length and
+        // dirty mask in W0. The ordinary exit returns zero in X0.
+        static_assert(max_insns*15<=UINT8_MAX);
+        struct Cut { unsigned branch, bytes, dirty; };
+        Cut cuts[max_insns-1];
+        while (b.count<max_insns) {
+            const auto bytes=fetch.at(mem,b.end);
+            if (bytes.empty() || (bytes[0]&0xfe)!=0xc4) break;
+            // Two Q loads and two Q stores at most. Stage the encoding
+            // before reserving the poll, normal RET and all cut exits.
+            uint32_t temp[4];
+            unsigned words{};
+            VectorLeaf next;
+            FexOperand ignored;
+            const auto n=next.build(bytes,ignored,[&](uint32_t op){
+                if (words<std::size(temp)) temp[words]=op;
+                ++words;
+            },true);
+            if (!n || words>std::size(temp) || used+2+words+2+3*b.count>code.size()) break;
+            word(0x08dffc8b); // LDARB W11,[X4]
+            cuts[b.count-1]={used,unsigned(b.end-pc),b.vector.writes};
+            word(0); // CBNZ W11,cut
+            for (unsigned i=0;i<words;++i) word(temp[i]);
+            // A write defines both halves of a YMM. Never import a paused
+            // source for an operand already defined by this run.
+            b.vector.reads|=next.reads&~b.vector.writes;
+            b.vector.writes|=next.writes;
+            ++b.count;
+            b.end+=n;
+        }
+        // No vector run is a loop. Keep rare exits after its normal RET.
+        finish(b,pc);
+        for (unsigned i=1;i<b.count;++i) {
+            const auto& cut=cuts[i-1];
+            code[cut.branch]=0x3500000b | ((used-cut.branch)<<5);
+            word(0x52800000 | ((cut.bytes<<8 | i)<<5)); // MOVZ W0,#prefix
+            word(0x72a00000 | (cut.dirty<<5)); // MOVK W0,#dirty,LSL #16
+            word(0xd65f03c0);
+        }
     }
 
     void register_tail(Block& b, FexMemory& mem, Fetch& fetch) {
@@ -666,14 +804,18 @@ struct Builder {
             const unsigned at=used;
             const auto n=instruction(tail,fetch.at(mem,tail.end));
             if (!n) { used=at; break; }
-            // Leave control-flow blocks intact, including hot register
-            // backedges. Never make a RAM read part of an emitted loop.
-            if (tail.edge!=Edge::fallthrough || tail.operand.length || tail.vector) {
+            // A register suffix already ends at its direct branch. Keep
+            // the same exit and never decode through to either successor.
+            // Bare branches already elide their calls. Leave backward
+            // and interior edges intact, including hot register loops.
+            const bool forward=tail.edge==Edge::branch && tail.count>1 && tail.target>=tail.end+n;
+            if ((tail.edge!=Edge::fallthrough && !forward) || tail.operand.length || tail.vector) {
                 used=start;
                 return;
             }
             ++tail.count;
             tail.end+=n;
+            if (forward) break;
         }
         if (tail.count==1 || tail.count==max_insns) { used=start; return; }
         b.load_tail=true;
@@ -681,6 +823,9 @@ struct Builder {
         b.count=tail.count;
         b.flags=tail.flags;
         b.bits=tail.bits;
+        b.edge=tail.edge;
+        b.target=tail.target;
+        b.condition=tail.condition;
     }
 
     void build(Block& b, FexMemory& mem, uint64_t pc, bool single, bool linking) {
@@ -692,6 +837,7 @@ struct Builder {
             b.end+=length;
             ++b.count;
         } while (!single && b.count<max_insns && b.edge==Edge::fallthrough && !b.operand.length);
+        if (linking && !single && b.vector.writes) return vector_tail(b,mem,fetch,pc);
         if (linking && !single && b.operand.length && !b.operand.compare) register_tail(b,mem,fetch);
         if (linking && !single && b.operand.compare) {
             // Only absorb one forward Jcc. A backwards edge must return
@@ -841,6 +987,8 @@ struct Compiler::Impl {
     arm_native::WindowCache windows;
     AccessStats access;
     std::unique_ptr<CheckedProfile> profile=trace_enabled()?std::make_unique<CheckedProfile>():nullptr;
+    std::unique_ptr<CycleProfile> cycles;
+    std::unique_ptr<Recurrence> samples;
     uint64_t epoch{};
     std::unique_ptr<NativeRebuilds> rebuilds;
     std::unordered_map<uint64_t,Block> index;
@@ -858,8 +1006,20 @@ struct Compiler::Impl {
     std::unordered_map<uint64_t,Hint> hints;
     uint64_t probes{}, entries{}, charges{}, misses{}, compiled{}, bytes{}, setup_ns{},
              compile_ns{}, publish_ns{}, unsupported{}, denied{}, invalidations{}, full{};
+    std::unique_ptr<GrantTrace> grants;
 
     explicit Impl(bool enable, bool promote) : linking(enable), optimize(enable && promote) {
+        if (profile) {
+            // Ordinary C8 skips grant counters and per-leaf path histories.
+            const auto* ledger=std::getenv("PS5_ARM_COLD_GRANTS");
+            if (ledger && !std::strcmp(ledger,"1"))
+                grants=std::make_unique<GrantTrace>();
+            const auto* mode=std::getenv("PS5_ARM_COLD_CYCLES");
+            if (mode && !std::strcmp(mode,"full"))
+                cycles=std::make_unique<CycleProfile>(threshold,max_insns);
+            else if (mode && !std::strcmp(mode,"sampled"))
+                samples=std::make_unique<Recurrence>();
+        }
         auto begin=now();
         if (pthread_jit_write_protect_supported_np()) {
             auto* p=mmap(nullptr,capacity,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE|MAP_JIT,-1,0);
@@ -975,7 +1135,10 @@ struct Compiler::Impl {
         b.generation=epoch;
         Builder out;
         out.build(b,mem,pc,single,linking);
-        if (trace_enabled()) admission.decode(b,pc,single);
+        if (trace_enabled()) {
+            admission.decode(b,pc,single);
+            if (cycles) Admission::cycle_traits(b,single);
+        }
         if (b.edge!=Edge::service) ++misses;
         const size_t size=out.used*sizeof(uint32_t);
         const auto generated=now();
@@ -998,6 +1161,10 @@ struct Compiler::Impl {
         // never supplies ARM bytes, pointer values or a writable code alias.
         const auto before=now();
         b.entry=publish(out.code.data(),size);
+        if (b.vector && b.count>1) {
+            ++links.vector_plans;
+            links.vector_planned+=b.count;
+        }
         if (optimize && b.backedge && b.flags!=Flags::none && !single) {
             auto hint=hints.find(pc);
             if (hint!=hints.end() && hint->second.generation==epoch && hint->second.size==b.end-pc) {
@@ -1054,6 +1221,10 @@ struct Compiler::Impl {
 Compiler::Compiler(bool linking, bool optimize) : impl(std::make_unique<Impl>(linking,optimize)) {}
 Compiler::~Compiler() = default;
 bool Compiler::active() const { return impl->slab; }
+const CheckedProfile* Compiler::checked_profile() const { return impl->profile.get(); }
+Form compiled_form(FexMemory& memory, uint64_t pc) {
+    return classify(Fetch{}.at(memory,pc));
+}
 const Links& Compiler::links() const { return impl->links; }
 const Promotions& Compiler::promotions() const { return impl->hot; }
 void Compiler::hint_register_loop(uint64_t pc, uint32_t size, uint64_t epoch) {
@@ -1072,10 +1243,20 @@ void Compiler::first_guest() {
     if (!started) { started=true; trace_guest(); }
 }
 void Compiler::checked_attempt() { ++impl->links.checked; first_guest(); }
-void Compiler::checked_cost(uint64_t pc, uint64_t retired, uint64_t ticks) {
-    if (impl->profile) impl->profile->record(pc,retired,ticks);
+void Compiler::checked_cost(uint64_t pc, uint64_t next, uint64_t retired, uint64_t ticks) {
+    if (impl->profile) {
+        auto& form=impl->profile->record(pc,retired,ticks);
+        if (impl->cycles) impl->cycles->attempt(pc,next,retired,ticks,form);
+        if (impl->samples) impl->samples->attempt(pc,next,impl->entries,retired);
+    }
+}
+void Compiler::trace_boundary(bool service) {
+    if (impl->cycles) impl->cycles->boundary(service);
+    if (impl->samples) impl->samples->boundary();
 }
 void Compiler::checked_snapshot(uint64_t frame, CheckedProfile::Scale ns, bool timed) const {
+    if (impl->cycles) impl->cycles->report(frame,ns,timed);
+    if (impl->samples) impl->samples->report(frame);
     if (impl->profile) impl->profile->snapshot(frame,ns,timed);
 }
 void Compiler::checked_sites(CheckedProfile::Scale ns) const {
@@ -1091,6 +1272,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     // Text changes only at paused-engine boundaries. No code pointer or
     // memory grant survives this call outside the epoch-keyed index.
     if (s.epoch!=mem.text_epoch()) {
+        trace_boundary(false);
         if (s.rebuilds) s.rebuilds->invalidate(mem.trace_mutations());
         else if (trace_enabled()) s.rebuilds=std::make_unique<NativeRebuilds>(mem.trace_mutations());
         if (s.epoch) ++s.invalidations;
@@ -1105,11 +1287,15 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     if (s.optimizer && !std::atomic_ref(cancel).load(std::memory_order_relaxed)) s.install(mem);
     Block* previous=nullptr;
     const bool diagnose=trace_enabled();
-    Access access(mem, s.windows, s.access);
+    auto* grants=diagnose?s.grants.get():nullptr;
+    Access access(mem, s.windows, s.access, grants);
+    auto* cycles=diagnose?s.cycles.get():nullptr;
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
         const auto pc=bank.pc;
         if (scalar && !service && access.service(bank, *scalar, stop, [this] { first_guest(); })) {
+            if (cycles) cycles->scalar(pc,bank.pc);
+            if (s.samples) s.samples->scalar(pc,bank.pc,s.entries);
             previous = nullptr;
             s.charges += 2;
             if (scalar->calls.pending_ret || s.epoch != mem.text_epoch()) break;
@@ -1118,8 +1304,17 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         auto* b=s.resolve(mem,previous,pc);
         if (b && b->edge==Edge::service) break;
         ++s.probes;
-        if (b && (bank.left<b->count || stop-pc<b->end-pc || service-pc<b->end-pc))
+        // A missing source in a suffix cannot preempt the first memory
+        // proof or a prior write. Stop lazily at the original reader PC.
+        const bool lazy=b && b->vector.reads && b->count>1 && vectors &&
+                        (b->vector.reads&~(vectors->live|bank.dirty));
+        if (b && (bank.left<b->count || stop-pc<b->end-pc || service-pc<b->end-pc || lazy)) {
+            if (b->vector && b->count>1) {
+                ++s.links.vector_splits;
+                s.links.vector_lazy+=lazy;
+            }
             b=s.get(mem,pc,true);
+        }
         auto checked=[&](CheckedProfile::Reason why) {
             if (s.profile) {
                 if (b && !b->site) b->site=s.profile->decode(pc,s.epoch,Fetch{}.at(mem,pc));
@@ -1143,6 +1338,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             // The checked path reports the alignment fault before any
             // page probe. No lazy source import is needed for a fault.
             if (data_operand && !m.unaligned && (addr & (m.width-1))) {
+                if (grants) ++grants->vector_guard;
                 ++s.denied;
                 return checked(CheckedProfile::alignment);
             }
@@ -1157,14 +1353,15 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         if (push || b->edge==Edge::ret || b->edge==Edge::pop) {
             const auto addr=bank.gpr[4]-(push?8:0);
             if (addr<limit && !(addr&7))
-                operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
+                operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push, GrantTrace::stack));
+            else if (grants) ++grants->stack_guard;
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
         uint64_t aligned_input;
         if (data_operand) {
             if (m.lea) operand=addr;
             else {
-                auto* p = access.resolve(addr, m.width, m.store);
+                auto* p = access.resolve(addr, m.width, m.store, b->vector?GrantTrace::vector:GrantTrace::scalar);
                 if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
                 if ((m.compare || b->load_tail) && (addr & (m.width-1))) {
                     // LDAR requires alignment. Copy only the granted width.
@@ -1173,7 +1370,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     aligned_input=0;
                     access.unaligned(p,aligned_input,m.width,false);
                     p=reinterpret_cast<uint8_t*>(&aligned_input);
-                } else if (!b->vector && (addr & (m.width-1))) {
+                } else if (!b->vector && !m.unaligned && (addr & (m.width-1))) {
                     first_guest();
                     auto& dst=bank.gpr[m.reg];
                     if (m.opcode==0x2b) {
@@ -1193,6 +1390,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     --bank.left;
                     ++s.charges;
                     ++s.entries;
+                    if (cycles) cycles->native(pc,bank.pc,b->traits|CycleProfile::unaligned,1);
                     previous = b;
                     continue;
                 }
@@ -1207,8 +1405,24 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             ++s.links.branch_elided;
         } else {
             left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
-            bank.dirty |= b->vector.writes;
             ++s.links.invocations;
+            if (b->vector.writes) {
+                if (left) {
+                    const auto retired=uint8_t(left);
+                    bank.dirty|=uint16_t(left>>16);
+                    bank.pc=pc+uint8_t(left>>8);
+                    bank.left-=retired;
+                    s.charges+=retired;
+                    ++s.entries;
+                    ++s.links.vector_cuts;
+                    break;
+                }
+                bank.dirty|=b->vector.writes;
+                if (b->count>1) {
+                    ++s.links.vector_runs;
+                    s.links.vector_instructions+=b->count;
+                }
+            }
         }
         if (b->load_tail) {
             if (left) {
@@ -1225,29 +1439,41 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
             bank.gpr[4]+=8;
         }
-        if (b->flags==Flags::logic || b->flags==Flags::imul) {
+        if (b->flags==Flags::logic || b->flags==Flags::imul ||
+            b->flags==Flags::shift_left || b->flags==Flags::shift_right) {
             // Checked FEX and Unicorn derive SF/ZF/PF from the low half
             // and clear AF. IMUL sets CF and OF if the high half differs
             // from the sign extension of the low half.
             integer::logic(bank.flags,result.value,b->bits);
-            if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
+            if (b->flags==Flags::shift_left || b->flags==Flags::shift_right) {
+                // The pinned engines compare the last two signs for OF,
+                // including for counts greater than one.
+                const auto sign=b->bits-1;
+                const auto carry=b->flags==Flags::shift_left ? result.rhs>>sign : result.rhs&1;
+                bank.flags|=carry | (((result.rhs^result.value)>>sign)<<11);
+            } else if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
                 bank.flags|=0x801;
         } else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
             integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
         }
-        if (b->edge==Edge::branch && m.compare) {
-            // Keep the original observation point between the two
-            // instructions. The flags commit even if the Jcc is cancelled.
-            if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
-                bank.pc=pc+m.length;
-                --bank.left;
-                ++s.charges;
-                ++s.entries;
-                break;
+        if (b->edge==Edge::branch && m.length) {
+            if (m.compare) {
+                // Keep the original observation point between the two
+                // instructions. The flags commit even if the Jcc is cancelled.
+                if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
+                    bank.pc=pc+m.length;
+                    --bank.left;
+                    ++s.charges;
+                    ++s.entries;
+                    break;
+                }
+                ++s.links.cmp_jcc;
+            } else if (b->load_tail) {
+                if (b->condition==16) ++s.links.load_jmp;
+                else ++s.links.load_jcc;
             }
-            ++s.links.cmp_jcc;
         }
         bank.pc=b->end;
         if (b->indirect()) bank.pc=result.value;
@@ -1261,8 +1487,19 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         s.entries+=repeated+1;
         s.probes+=repeated;
         s.links.direct_hits+=repeated;
-        if (diagnose && b->edge==Edge::branch && b->target<=pc) [[unlikely]]
-            s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
+        if (diagnose) [[unlikely]] {
+            if (b->edge==Edge::branch && b->target<=pc)
+                s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
+            if (cycles) {
+                const bool misaligned=data_operand && !m.lea && (addr & (m.width-1));
+                cycles->native(pc,bank.pc,b->traits|(misaligned?CycleProfile::unaligned:0),b->count,repeated);
+            } else if (s.samples && (repeated || bank.pc<=pc)) {
+                const auto kind=b->edge==Edge::ret ? Recurrence::ret :
+                    b->edge==Edge::indirect ? Recurrence::indirect :
+                    b->edge==Edge::branch ? Recurrence::direct : Recurrence::call;
+                s.samples->native(kind,pc,bank.pc,s.entries,repeated);
+            }
+        }
         if (b->backedge && s.optimize && !std::atomic_ref(cancel).load(std::memory_order_relaxed))
             s.observe(*b,mem,pc,repeated+uint64_t(bank.pc==pc));
         previous=b;
@@ -1280,6 +1517,7 @@ void Compiler::report(uint64_t sequence) const {
                  sequence,h.hinted,h.queued,h.coalesced,h.deferred,h.stale,h.declined,h.published,h.invocations,
                  h.queue_ns,h.cpu_ns,h.publish_ns,h.peak_publish_ns,h.peak_schedule_ns,h.bytes);
     const auto& a = s.access;
+    if (s.grants && trace_enabled()) s.grants->report(sequence);
     std::fprintf(stderr,"ARM_COLD_SERVICES frame=%llu calls=%llu declined=%llu pending=%llu\n",
                  sequence, a.calls, a.declined, a.pending);
 #ifdef PS5_ARM_MEMORY_STATS
@@ -1296,10 +1534,14 @@ void Compiler::report(uint64_t sequence) const {
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
                  "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
                  "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu cmp_jcc=%llu "
-                 "load_tails=%llu tail_instructions=%llu\n",
+                 "load_tails=%llu tail_instructions=%llu load_jcc=%llu load_jmp=%llu "
+                 "vector_plans=%llu vector_planned=%llu vector_runs=%llu vector_instructions=%llu "
+                 "vector_splits=%llu vector_lazy=%llu vector_cuts=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
                  l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
                  l.direct_negative_hits,l.direct_service_hits,l.branch_elided,l.cmp_jcc,
-                 l.load_tails,l.tail_instructions);
+                 l.load_tails,l.tail_instructions,l.load_jcc,l.load_jmp,
+                 l.vector_plans,l.vector_planned,l.vector_runs,l.vector_instructions,
+                 l.vector_splits,l.vector_lazy,l.vector_cuts);
 }
 }

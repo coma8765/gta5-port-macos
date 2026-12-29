@@ -6,6 +6,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_checked_forms import checked_forms, require
+from arm_checked_compiles import checked_compiles
 
 
 def run(name, *, timed=True, trace=True):
@@ -23,6 +24,7 @@ def run(name, *, timed=True, trace=True):
         require(not any(line.startswith('ARM_CHECKED_') for line in lines), 'inactive diagnostics')
         return
     result = checked_forms(lines)
+    compilation = checked_compiles(lines)
     if name == 'native':
         for phase in result.values():
             require(not phase['calls'] and not phase['forms'] and not phase['elapsed_ns'],
@@ -35,6 +37,21 @@ def run(name, *, timed=True, trace=True):
     require(len(sites) == 1 and all(r[1] == '1' for r in sites+gaps), 'expected a session ordinal')
     require(int(sites[0][2]) == result['through_1940']['calls'], 'site reconciliation')
     require(result['gameplay']['calls'] == 3, 'wrong window')
+    if name == 'sib':
+        require(compilation['startup']['visits']['retry'] == dict(calls=1, misses=0),
+                'refill counted as compiler miss')
+    if name in ('mov', 'rewrite'):
+        first, = compilation['startup']['forms']
+        require(first['family'] == 'mov_imm' and first['start'] == first['trigger'] == 'first'
+                and first['relation'] == 'entry' and first['blocks'] == 1 and first['bytes'] > 0,
+                'first checked start lost')
+        if name == 'rewrite':
+            second, = compilation['gameplay']['forms']
+            require(second['family'] == 'test' and second['start'] == 'after_clear' and
+                    second['trigger'] == 'later' and second['relation'] == 'entry',
+                    'stale compiled form after mutation')
+        else:
+            require(not compilation['gameplay']['blocks'], 'cache hit counted as compiler miss')
     return lines, result
 
 
@@ -46,7 +63,7 @@ if __name__ == '__main__':
         'perm': ('vpermilps', 128, 'reg', 'semantics'),
         'aligned': ('vmovaps_load', 256, 'base', 'alignment'),
         'mov': ('mov_imm', 32, 'reg', 'semantics'),
-        'test': ('test_imm', 32, 'reg', 'semantics'),
+        'test': ('test', 8, 'reg', 'semantics'),
         'byte': ('add_imm', 8, 'reg', 'semantics'),
         'prefix': ('mov_load', 32, 'segment', 'prefix'),
         'vex': ('vaddss', 32, 'reg', 'semantics'),
@@ -62,8 +79,14 @@ if __name__ == '__main__':
         require(first['retries'] == int(name == 'sib') and first['calls'] == 1+first['retries'],
                 'lost refill accounting')
     logs, changed = run('rewrite')
+    for tag in ('ARM_CHECKED_COMPILE 1940 ', 'ARM_CHECKED_VISIT 1 retry ', 'FEX_COMPILE 1821 '):
+        try:
+            checked_compiles(row for row in logs if not row.startswith(tag))
+        except ValueError:
+            continue
+        raise RuntimeError('accepted incomplete compiler ledger '+tag)
     last, = changed['gameplay']['forms']
-    require(last['family'] == 'test_imm' and last['after_invalidation'] == 1 and
+    require(last['family'] == 'test' and last['after_invalidation'] == 1 and
             len(changed['through_1940']['forms']) == 2, 'stale classification')
     for tag in ('ARM_CHECKED_FORM 1940', 'ARM_CHECKED_TOTAL 1 ', 'ARM_CHECKED_TOTAL 1821', 'FEX_FRAME 1 '):
         try:

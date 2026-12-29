@@ -17,7 +17,7 @@ memory transfers require full natural alignment. Scalar register merges,
 arithmetic and non-identical XOR sources retain checked execution.
 
 ```text
-reached VEX PC -> validated instruction bytes -> isolated vector leaf
+reached VEX PC -> validated instruction bytes -> vector leaf
    missing source -> import only the missing live YMM -> retry same PC
    memory operand -> prove entire width -> ordered load or store
    denied operand -> checked retry at unchanged PC
@@ -179,3 +179,67 @@ pairs on a shared host with eager banks.
 Warm checked calls fell from 256 to zero. Reference calls remained zero
 and native charges rose from 4,096 to 4,352. The timing includes work
 through the first service only. Frame impact requires a matched replay.
+
+## Grouping existing vector operations
+
+A linked leaf can execute up to 16 supported vector instructions. A
+single memory load may come first. Subsequent instructions are register
+copies or zero idioms. A store always owns a separate leaf. The first
+instruction retains its own length for RIP addressing. Each register
+move updates the split banks immediately, including the upper half.
+
+The compiler collects reads before the first write of each register.
+If any external source is absent, the owner selects the original
+single-instruction leaf. This keeps a denied load ahead of a later
+missing source. A prior write prevents any stale lazy import. A short
+budget or interior stop or service also selects single instructions.
+
+Each suffix starts with an acquire load of the cancellation byte.
+On cancellation the return value encodes the completed instruction
+count, byte length and dirty YMM mask. Normal execution skips the exit
+stubs. The builder checks the space for both paths before appending.
+A maximal load plus fifteen packed register copies fits in 142 of the
+152 available words.
+
+Use consecutive `ARM_COLD_LINKS` snapshots to compute interval deltas.
+
+| Fields | Cumulative meaning |
+|---|---|
+| `vector_plans`, `vector_planned` | Published groups and their instruction count |
+| `vector_runs`, `vector_instructions` | Completed groups and their instruction count |
+| `vector_splits`, `vector_lazy` | Single-leaf selections and the subset with a missing input |
+| `vector_cuts` | Partial returns on cancellation |
+
+Subtract completed runs from their instruction count to get the saved
+native calls for completed groups. Cancelled prefixes still contribute
+their actual retirements to `ARM_COLD charges`.
+
+### Checks and timing
+
+`cpu.cold_vex` compares the full 512-byte vector state with Unicorn after
+service returns and cuts. A direct fixture compares one grouped invocation
+with sixteen independent ones. It checks all fifteen interior budgets,
+stops, services and cancellation points. The test makes the first byte
+written by each selected instruction the cancellation signal. It also
+covers a fenced cross-page read, a dirty input, a missing input and a
+denied second access.
+
+The signed Release `cold_vex_test --bench` comparison used `9992f138` as
+the control. Both paths retire 34 native instructions and INT3, with
+zero checked calls through the measured service. The eight consecutive
+register operations reduced native invocations from 33 to 26 per run.
+First-pass native code grew from 796 to 880 bytes. The first and warm
+snapshots show one published group, then 129 completed groups comprising
+1,032 instructions. Each row below uses one warm-up pair and 15
+alternating pairs on a shared host. Times are median thread CPU
+microseconds per 128 resets and runs.
+
+| Banks | PS5_FEX_TIMING | Before | Grouped | Faster pairs |
+|---|---:|---:|---:|---:|
+| Eager | 0 | 160.667 | 150.917 | 13/15 |
+| Eager | 1 | 164.458 | 154.708 | 14/15 |
+| Lazy | 0 | 197.083 | 187.750 | 12/15 |
+| Lazy | 1 | 200.792 | 192.208 | 15/15 |
+
+This fixture intentionally contains consecutive copies. Application
+coverage and frame impact require a matched replay.

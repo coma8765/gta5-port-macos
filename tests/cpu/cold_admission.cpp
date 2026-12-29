@@ -1,8 +1,11 @@
 // A real checked handoff and a native RAM cycle. Neither can enter C9.
 #include "cpu/cold_trace.hpp"
+#include "cpu/cold_cycles.hpp"
 #include "ps5/cpu.hpp"
+#include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <ctime>
 #include <string_view>
 
 using namespace ps5::cpu;
@@ -23,6 +26,43 @@ constexpr uint8_t multi[]{0x8b,0x17,0x8b,0x17,0x01,0xd6,0x83,0xe9,1,0x75,0xf5,0x
 constexpr uint8_t ja[]{0x01,0xd6,0x83,0xe9,1,0x77,0xf9,0xcc};
 constexpr uint8_t count[]{0x01,0xd6,0x83,0xe9,1,0x75,0xf9,0xcc};
 constexpr uint8_t flags[]{0x83,0xe9,1,0x75,0xfe}; // JNZ reads ZF defined outside its own leaf.
+constexpr uint8_t address[]{0x8d,0x12,0x01,0xd6,0x83,0xe9,1,0x75,0xf7,0xcc};
+// Jump forward, back to an unvisited ADD, then to INT3. A hot backwards
+// edge across calls is not a repeated cycle within any call.
+constexpr uint8_t acyclic[]{0xeb,7,0x01,0xd6,0x83,0xe9,1,0xeb,2,0xeb,0xf7,0xcc};
+// Same arithmetic on an actual path with a forward jump in every lap.
+constexpr uint8_t control[]{0xeb,2,0x90,0x90,0x01,0xd6,0x83,0xe9,1,0x75,0xf5,0xcc};
+// TEST AL,AL retires with the checked owner, whereas LAHF needs a further handoff.
+constexpr uint8_t mixed[]{0x8b,0x17,0x84,0xc0,0x01,0xd6,0x83,0xe9,1,0x75,0xf5,0xcc};
+// Nine distinct MOV leaves before the arithmetic branch. The returning
+// edge recurs every ten steps, outside the exact eight-step window.
+constexpr uint8_t longer[]{0x8b,0x17,0x8b,0x17,0x8b,0x17,0x8b,0x17,0x8b,0x17,
+                          0x8b,0x17,0x8b,0x17,0x8b,0x17,0x8b,0x17,
+                          0x01,0xd6,0x83,0xe9,1,0x75,0xe7,0xcc};
+
+void profile_boundaries() {
+    cold::CycleProfile p(64,16);
+    cold::CheckedProfile::Totals t;
+    auto lap=[&] {
+        p.native(1,2,cold::CycleProfile::read,1);
+        p.attempt(2,2,0,7,t);
+        p.attempt(2,3,1,11,t);
+        p.scalar(3,1);
+    };
+    lap();
+    p.boundary(true);
+    lap();
+    if (t.cycle_calls) throw std::runtime_error("cycle crossed external service");
+    lap();
+    if (t.cycle_calls!=2 || t.cycle_retired!=1 || t.cycle_ticks!=18)
+        throw std::runtime_error("checked retry cost");
+    p.boundary(false);
+    for (unsigned j=0;j<4;++j) {
+        for (unsigned i=1;i<=8;++i) p.native(i,i+1,0,1);
+        p.attempt(9,1,1,11,t);
+    }
+    if (t.cycle_calls!=2) throw std::runtime_error("cycle exceeded depth bound");
+}
 
 struct Guest {
     Engine& cpu;
@@ -33,11 +73,13 @@ struct Guest {
         cpu.write(data,std::array<uint8_t,4>{3});
         thread=cpu.create({.rip=code});
     }
-    auto run(std::span<const uint8_t> image, unsigned rounds, bool load) {
+    auto run(std::span<const uint8_t> image, unsigned rounds, bool load, uint64_t* elapsed=nullptr) {
         if (load) cpu.write(code,image); // Same address, new executable generation.
         cpu.reset_thread(thread,{.rip=code,.rdi=data,.rdx=3,.rcx=rounds});
         const bool spin=image.data()==flags;
-        auto e=cpu.run(thread,spin?258:2048,forever);
+        const auto start=elapsed?clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID):0;
+        auto e=cpu.run(thread,spin?258:elapsed?16*rounds:2048,forever);
+        if (elapsed) *elapsed=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
         if (spin) {
             if (e.reason!=Reason::budget || e.state.rip!=code+3 || e.state.rcx!=1)
                 throw std::runtime_error("live flag budget");
@@ -50,10 +92,21 @@ struct Guest {
 }
 
 int main(int argc, char** argv) try {
+    profile_boundaries();
     Sink sink;
-    if (argc==2 && std::string_view(argv[1])=="--trace") cold::observer=&sink;
+    if (argc>=2 && std::string_view(argv[1])=="--trace") cold::observer=&sink;
     auto oracle=unicorn(), candidate=fexcore();
     Guest a(*oracle), b(*candidate);
+    if (argc==3 && std::string_view(argv[2])=="--benchmark") {
+        std::array<uint64_t,31> times{};
+        b.run(longer,4096,true,&times[0]);
+        for (auto& t:times) b.run(longer,4096,false,&t);
+        candidate->profile_frame(1);
+        std::sort(times.begin(),times.end());
+        std::printf("iterations=4096 samples=31 median_cpu_ns=%llu p95_cpu_ns=%llu\n",times[15],times[29]);
+        cold::observer=nullptr;
+        return 0;
+    }
     unsigned frame{};
     auto compare=[&](std::span<const uint8_t> image, unsigned rounds=257, bool load=true) {
         if (a.run(image,rounds,load)!=b.run(image,rounds,load))
@@ -68,6 +121,16 @@ int main(int argc, char** argv) try {
     compare(flags,2);
     compare(count,64);
     compare(count,2,false); // The 64th taken edge queues exactly one job.
+    compare(address);
+    for (unsigned i=0;i<65;++i) {
+        if (a.run(acyclic,1,!i)!=b.run(acyclic,1,!i))
+            throw std::runtime_error("non-cyclic jump state");
+    }
+    candidate->profile_frame(++frame);
+    compare(control);
+    compare(mixed);
+    compare(longer,128);
+    candidate->profile_frame(1821); // Normalized checked-form snapshot.
     cold::observer=nullptr;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());

@@ -29,11 +29,24 @@ void boundary() {
         // RIP-relative load, DEC preserving incoming CF.
         {0x8b,5,0,0,0,0,0xff,0xc8,0xcc},
         // Long suffix ending in a backwards branch into the registers.
-        {0x8b,7,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0xff,0xc9,0x75,0xee,0xcc}
+        {0x8b,7,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0xff,0xc9,0x75,0xee,0xcc},
+        // JO skips XOR EDI,EDI after the load overwrites its own base.
+        {0x8b,0x3f,0x83,0xc7,1,0x70,2,0x31,0xff,0xcc},
+        // Near JNE reads the original ZF across both MOVs.
+        {0x8b,7,0x89,0xc1,0x0f,0x85,2,0,0,0,0x31,0xc0,0xcc},
+        // MOVSX, DEC (preserve CF), near JMP.
+        {0x48,0x0f,0xbf,7,0x48,0xff,0xc8,0xe9,2,0,0,0,0x31,0xc0,0xcc},
+        {0x8b,7,0x74,2,0x31,0xc0,0xcc}, // No register suffix.
+        {0x8b,7,0x85,0xc0,0x75,0xfe}, // JNZ points inside the suffix.
+        {0x8b,0x15,0,0,0,0,0x85,0xd2,0x74,2,0x31,0xd2,0xcc}
     };
     std::memcpy(text,image,sizeof(image));
     constexpr int32_t disp=data+page-1-(code+64+6);
     std::memcpy(text+66,&disp,4);
+    constexpr int32_t branch_disp=data+page-1-(code+288+6);
+    std::memcpy(text+290,&branch_disp,4);
+    constexpr uint8_t truncated[]{0x8b,7,0x85,0xc0,0x0f,0x85};
+    std::memcpy(text+page-sizeof(truncated),truncated,sizeof(truncated));
     constexpr uint32_t value=0x7fffffff;
     std::memcpy(ram+page-1,&value,4);
     cold::Compiler linked(true,false), plain(false,false);
@@ -83,6 +96,41 @@ void boundary() {
     check(run(linked,32,12)==run(plain,32,12) && run(linked,96,49)==run(plain,96,49) &&
           row.load_tails==2 && !plain.links().load_tails,"fused a loop or the reference");
 
+    for (unsigned n:{1,2}) {
+        const auto cut=code+128+(n==1?2:5);
+        check(run(linked,128,n)==run(plain,128,n) &&
+              run(linked,128,4,cut)==run(plain,128,4,cut) &&
+              run(linked,128,4,0,cut)==run(plain,128,4,0,cut),"forward branch cut");
+    }
+    mem.fence_gpu_pages(std::array{GpuWriteRange{data+page,1}});
+    auto blocked=run(linked,128,4);
+    check(blocked==run(plain,128,4) && blocked.checked && blocked.pc==code+128 &&
+          blocked.left==4 && blocked.flags==0xad7 && blocked.regs[7]==data+page-1,
+          "fenced load committed a forward branch");
+    mem.release_gpu_pages();
+    check(run(linked,224,2)==run(plain,224,2) && run(linked,256,3)==run(plain,256,3) &&
+          row.load_tails==2 && !row.load_jcc && !row.load_jmp,"fused a bare, split or interior branch");
+    const auto calls=row.invocations, suffix=row.tail_instructions;
+    const auto taken=run(linked,128,4);
+    check(taken==run(plain,128,4) && taken.pc==code+137 && taken.left==1 &&
+          taken.regs[7]==0x80000000 && (taken.flags&0x800),"short JO over fallthrough");
+    auto fallthrough=run(linked,160,3);
+    check(fallthrough==run(plain,160,3) && fallthrough.pc==code+170 &&
+          fallthrough.flags==0xad7 && fallthrough.regs[1]==value,"near JNE incoming flags");
+    auto jump=run(linked,192,3);
+    check(jump==run(plain,192,3) && jump.pc==code+206 && jump.regs[0]==UINT64_MAX-1 &&
+          (jump.flags&1),"near JMP after DEC");
+    auto relative=run(linked,288,3);
+    check(relative==run(plain,288,3) && relative.regs[2]==value && relative.pc==code+298,
+          "RIP base included suffix");
+    check(row.load_jcc==3 && row.load_jmp==1 && row.invocations==calls+4 &&
+          row.tail_instructions==suffix+8 && !plain.links().load_tails,"forward call count");
+    const auto short_fetch=run(linked,page-sizeof(truncated),3);
+    check(short_fetch==run(plain,page-sizeof(truncated),3) && short_fetch.checked &&
+          short_fetch.pc==code+page-2 && short_fetch.left==1 && row.load_jcc==3,
+          "incomplete branch consumed a displacement");
+    const auto all_tails=row.load_tails;
+
     // Set cancellation after the entry check, before an uncached leaf runs.
     struct Cancel final : cold::Trace {
         uint8_t* flag{};
@@ -98,7 +146,18 @@ void boundary() {
     const auto partial=run(linked,0,4);
     check(cancel && !partial.checked && partial.pc==code+2 && partial.left==3 &&
           partial.flags==0xad7 && partial.regs[7]==value && !partial.regs[0] &&
-          row.load_tails==2,"cancelled load ran a suffix");
+          row.load_tails==all_tails,"cancelled load ran a suffix");
+    cancel=0;
+    auto branch=run(linked,128,4);
+    check(cancel && !branch.checked && branch.pc==code+130 && branch.left==3 &&
+          branch.flags==0xad7 && branch.regs[7]==value && row.load_jcc==3,"cancelled JO");
+    cold::observer=nullptr;
+    cancel=0;
+    mem.fence_gpu_pages(std::array{GpuWriteRange{data+page,1}});
+    arm_native::Bank resumed{branch.regs.data(),nullptr,nullptr,branch.pc,branch.left,0,branch.flags,0,false};
+    check(!linked.run(mem,resumed,0,0,cancel) && resumed.pc==taken.pc && resumed.left==taken.left &&
+          resumed.flags==taken.flags && branch.regs==taken.regs,"branch resume repeated a load");
+    mem.release_gpu_pages();
 }
 
 void differential(Engine& cpu) {
@@ -109,7 +168,7 @@ void differential(Engine& cpu) {
         engine->map(end+page,page,6);
         engine->create({});
     }
-    struct Form { std::array<uint8_t,12> bytes; unsigned length,width; };
+    struct Form { std::array<uint8_t,20> bytes; unsigned length,width; };
     constexpr Form forms[]{
         {{0x8b,0x3f,0x83,0xc7,1,0x89,0xf8},7,4},  // EDI aliases base
         {{0x8b,0x0c,0x8f,0x01,0xc8,0x89,0xc1},7,4}, // ECX aliases SIB index
@@ -119,9 +178,12 @@ void differential(Engine& cpu) {
         {{0x48,0x63,7,0x48,0x83,0xe8,1},7,4},     // MOVSXD
         {{0x48,0x0f,0xbf,7,0x48,0xff,0xc8},7,2},  // MOVSX, DEC
         {{0x0f,0xb6,7,0x83,0xc0,1},6,1},          // MOVZX
-        {{0x66,0x0f,0xbe,7,0x48,0x83,0xe8,1},8,1} // MOVSX to AX
+        {{0x66,0x0f,0xbe,7,0x48,0x83,0xe8,1},8,1}, // MOVSX to AX
+        {{0x48,0x0f,0xbf,7,0x48,0xff,0xc8,0x0f,0x85,2,0,0,0,0x89,0xc1},15,2},
+        {{0x8a,0x27,0x89,0xc1,0xeb,2,0x31,0xc0},8,1},
+        {{0x8b,0x0c,0x8f,0x01,0xc8,0xe9,2,0,0,0,0x31,0xc0},12,4}
     };
-    for (auto form:forms) {
+    auto compare=[&](Form form) {
         form.bytes[form.length]=0x9c; // PUSHFQ, POP RDX, INT3
         form.bytes[form.length+1]=0x5a;
         form.bytes[form.length+2]=0xcc;
@@ -140,11 +202,14 @@ void differential(Engine& cpu) {
             };
             check(run(*oracle)==run(cpu),"load tail result or flags differential");
         }
-    }
+    };
+    for (auto form:forms) compare(form);
+    for (uint8_t op=0x70;op<=0x7f;++op)
+        compare({{0x8b,0x3f,0x83,0xc7,1,op,2,0x89,0xf8},9,4});
 }
 
 // Two indexed loads with arithmetic consumers, then an independent store.
-void benchmark(Engine& cpu) {
+void benchmark(Engine& cpu, bool branches) {
     constexpr uint8_t loop[]{
         0x8b,0x54,0x8f,0xfc,      // MOV EDX,[RDI+RCX*4-4]
         0x01,0xd0,                // ADD EAX,EDX
@@ -153,24 +218,38 @@ void benchmark(Engine& cpu) {
         0x89,6,                   // MOV [RSI],EAX
         0x83,0xe9,1,0x75,0xec,0xcc // SUB ECX,1, JNZ loop, INT3
     };
+    constexpr uint8_t forward[]{
+        0x8b,0x54,0x8f,0xfc,       // MOV EDX,[RDI+RCX*4-4]
+        0x85,0xd2,0x78,2,          // TEST EDX,EDX, JS skip
+        0x01,0xd0,                 // ADD EAX,EDX
+        0x0f,0xb6,0x54,0x0f,0xff,  // skip: MOVZX EDX,byte [RDI+RCX-1]
+        0x31,0xd0,0xeb,2,0x0f,0x0b,// XOR EAX,EDX, JMP over UD2
+        0x89,6,                    // MOV [RSI],EAX
+        0x83,0xe9,1,0x75,0xe4,0xcc // SUB ECX,1, JNZ loop, INT3
+    };
+    std::span<const uint8_t> image=branches ? std::span<const uint8_t>(forward)
+                                            : std::span<const uint8_t>(loop);
     std::array<uint32_t,4096> words{};
-    for (unsigned i=0;i<words.size();++i) words[i]=17+11*i;
+    for (unsigned i=0;i<words.size();++i) words[i]=(17+11*i) | (branches && i%2 ? 0x80000000u : 0u);
     auto bytes=std::bit_cast<std::array<uint8_t,sizeof(words)>>(words);
     uint32_t expected{};
-    for (unsigned i=words.size();i;--i) expected=(expected+words[i-1])^bytes[i-1];
+    for (unsigned i=words.size();i;--i) {
+        if (!(words[i-1]>>31)) expected+=words[i-1];
+        expected^=bytes[i-1];
+    }
     cpu.map(code,page,5);
     cpu.map(data,sizeof(words)+page,6);
-    cpu.write(code,loop);
+    cpu.write(code,image);
     cpu.write(data,bytes);
     auto id=cpu.create({});
     auto run=[&] {
         cpu.reset_thread(id,{.rip=code,.rdi=data,.rsi=end,.rcx=words.size()});
         const auto start=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-        auto e=cpu.run(id,7*words.size()+2,forever);
+        auto e=cpu.run(id,(branches?10:7)*words.size()+2,forever);
         const auto elapsed=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
         std::array<uint8_t,4> result;
         cpu.read(end,result);
-        check(e.reason==Reason::service && e.trap_pc==code+20 && !e.state.rcx &&
+        check(e.reason==Reason::service && e.trap_pc==code+image.size()-1 && !e.state.rcx &&
               e.state.rax==expected && std::bit_cast<uint32_t>(result)==expected,"timed load loop");
         return elapsed;
     };
@@ -188,7 +267,8 @@ void benchmark(Engine& cpu) {
 int main(int argc,char** argv) try {
     auto trial=fexcore();
     check(arm_native_active(*trial),"cold compiler inactive");
-    if (argc==2 && std::string_view(argv[1])=="--benchmark") benchmark(*trial);
+    if (argc==2 && std::string_view(argv[1])=="--benchmark") benchmark(*trial,false);
+    else if (argc==2 && std::string_view(argv[1])=="--benchmark-forward") benchmark(*trial,true);
     else {
         boundary();
         differential(*trial);

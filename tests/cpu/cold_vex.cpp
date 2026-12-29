@@ -227,6 +227,103 @@ void low_boundary(bool pd) {
           "low-lane store width or source");
 }
 
+// A split-page RIP-relative load and a maximal register run.
+void runs() {
+    cold::Compiler grouped(true,false), single(false,false);
+    FexMemory memory;
+    auto* text=memory.map(code,4096,5);
+    auto* ram=memory.map(data,8192,6);
+    for (unsigned i=0;i<32;++i) ram[src-data+i]=0x41+i;
+    constexpr uint8_t load[]{0xc5,0xfe,0x6f,0x05}; // VMOVDQU YMM0,[RIP+disp32]
+    std::memcpy(text,load,sizeof(load));
+    constexpr int32_t disp=src-(code+8);
+    std::memcpy(text+4,&disp,4);
+    auto next=[](unsigned n) { return code+8+5*(n-1); };
+    for (unsigned to=1;to<16;++to) {
+        const auto from=to-1;
+        auto* p=text+(next(to)-code);
+        *p++=0xc4;
+        *p++=0xe1 ^ ((to>>3)<<7) ^ ((from>>3)<<5);
+        *p++=to==7?0x7a:0x7e; // One XMM copy clears all subsequent high lanes.
+        *p++=0x6f;
+        *p=0xc0 | ((to&7)<<3) | (from&7);
+    }
+    text[next(16)-code]=0xcc;
+    // A load, dependent copy, independent lazy source, zero idiom and store.
+    constexpr uint8_t mixed[]{
+        0xc5,0xfa,0x10,0x07, 0xc5,0xfe,0x6f,0xc8,
+        0xc4,0xc1,0x7e,0x6f,0xd7, 0xc5,0xe5,0xef,0xdb,
+        0xc5,0xfe,0x7f,0x16,0xcc
+    };
+    std::memcpy(text+256,mixed,sizeof(mixed));
+    struct State {
+        std::array<uint8_t,256> lo{},hi{};
+        uint64_t pc{},left{};
+        uint16_t dirty{},request{};
+        bool bridge{};
+        bool operator==(const State&) const = default;
+    };
+    auto run=[&](cold::Compiler& owner,unsigned budget=16,uint64_t stop=0,uint64_t service=0,
+                 unsigned cut=0,bool mix=false,uint16_t dirty=0) {
+        State s;
+        s.lo.fill(0xa7);
+        s.hi.fill(0x6d);
+        std::array<uint64_t,16> regs{};
+        regs[7]=src;
+        regs[6]=data+8192-31; // Last byte inaccessible.
+        const auto before=regs;
+        arm_native::Bank bank{regs.data(),s.lo.data(),s.hi.data(),code+(mix?256:0),budget,0,
+                              0x8d7,0x1fa0,false,dirty};
+        cold::VectorInputs vectors{};
+        // Alias the test cancellation byte to the first lane written by
+        // instruction 'cut'. This triggers each acquire without a race.
+        uint8_t clear{};
+        auto& signal=cut?s.lo[16*(cut-1)]:clear;
+        signal=0;
+        s.bridge=owner.run(memory,bank,stop,service,signal,nullptr,&vectors);
+        check(regs==before && bank.flags==0x8d7 && bank.mxcsr==0x1fa0,"vector run clobber");
+        s.pc=bank.pc;
+        s.left=bank.left;
+        s.dirty=bank.dirty;
+        s.request=vectors.request;
+        return s;
+    };
+    const auto& stats=grouped.links();
+    auto actual=run(grouped);
+    check(actual==run(single) && actual.pc==next(16) && !actual.left && actual.dirty==0xffff &&
+          !actual.request && !actual.bridge && stats.vector_plans==1 && stats.vector_planned==16 &&
+          stats.vector_runs==1 && stats.vector_instructions==16 && stats.invocations==1 &&
+          single.links().invocations==16,"maximal run or invocation count");
+    for (unsigned i=1;i<=16;++i) {
+        for (unsigned j=0;j<16;++j) {
+            const auto k=16*(i-1)+j;
+            check(actual.lo[k]==0x41+j && actual.hi[k]==(i<=7?0x51+j:0),"vector run lanes");
+        }
+        if (i==16) break;
+        const auto cancelled=run(grouped,16,0,0,i);
+        check(cancelled==run(single,16,0,0,i) && cancelled.pc==next(i) &&
+              cancelled.left==16-i && cancelled.dirty==(1u<<i)-1,"vector cancellation");
+        check(run(grouped,i)==run(single,i) &&
+              run(grouped,16,next(i))==run(single,16,next(i)) &&
+              run(grouped,16,0,next(i))==run(single,16,0,next(i)),"vector cut");
+    }
+    check(stats.vector_cuts==15 && stats.vector_splits && !stats.vector_lazy,"vector cuts counted");
+    auto mixed_run=[&](cold::Compiler& owner,uint16_t dirty=0) { return run(owner,5,0,0,0,true,dirty); };
+    memory.fence_gpu_pages(std::array{GpuWriteRange{data+4096,1}});
+    auto denied=mixed_run(grouped);
+    check(denied==mixed_run(single) && denied.bridge && denied.pc==code+256 &&
+          !denied.request && !denied.dirty && denied.left==5,"lazy import before load denial");
+    memory.release_gpu_pages();
+    auto lazy=mixed_run(grouped);
+    check(lazy==mixed_run(single) && lazy.pc==code+264 && lazy.left==3 && lazy.dirty==3 &&
+          lazy.request==0x8000 && stats.vector_lazy,"lazy suffix import");
+    const auto invocations=stats.invocations;
+    auto prior=mixed_run(grouped,0x8000);
+    check(prior==mixed_run(single,0x8000) && prior.bridge && prior.pc==code+273 &&
+          prior.left==1 && prior.dirty==0x800f && !prior.request &&
+          stats.invocations==invocations+1,"dirty suffix or second proof");
+}
+
 struct Test {
     Engine& cpu;
     Image seed;
@@ -321,6 +418,7 @@ int main(int argc, char** argv) try {
         scalar_boundary(8);
         low_boundary(false);
         low_boundary(true);
+        runs();
     }
     enable_native_instruction_guard(*trial);
     Test a{*oracle}, b{*trial};

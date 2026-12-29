@@ -114,6 +114,24 @@ void multiply() {
         check(f.run(f.hot,0,budget)==f.run(f.baseline,0,budget),"promoted IMUL budget");
 }
 
+void shift() {
+    // SHL RAX,1 / SHR ECX,32 / JNZ. ECX is zero-extended even though
+    // its count is masked to zero. SHL still supplies ZF, CF and OF.
+    constexpr uint8_t image[]{0x48,0xd1,0xe0,0xc1,0xe9,32,0x75,0xf8,0xcc};
+    Fixture f(image);
+    constexpr uint64_t input=0x100000005ull;
+    f.hot.hint_register_loop(pc,8,f.memory.text_epoch());
+    const auto expected=f.run(f.baseline,input);
+    check(!expected.regs[0] && expected.regs[1]==5 && expected.flags==0x847 &&
+          expected.next==pc+8 && expected.left==UINT64_MAX-192 &&
+          f.run(f.hot,input)==expected,"shift backedge");
+    f.drain();
+    check(f.hot.promotions().published==1 && f.run(f.hot,input)==expected &&
+          f.hot.promotions().invocations,"promoted shift flags");
+    for (unsigned budget=186;budget<=192;++budget)
+        check(f.run(f.hot,input,budget)==f.run(f.baseline,input,budget),"promoted shift budget");
+}
+
 void hint_and_remap() {
     Fixture f;
     const auto& h=f.hot.promotions();
@@ -184,8 +202,13 @@ int main(int argc,char** argv) try {
                        std::span<const uint8_t>(dec)}) compare(image,bench);
     compare(widen,false);
     compare(lanes,false);
+    // AND RAX,imm32 / NEG ECX twice. The final NEG defines ZF and the
+    // immediate must sign-extend without clobbering the resident count.
+    constexpr uint8_t neg[]{0x83,0xe9,1,0x48,0x25,0,0xff,0,0x80,0xf7,0xd9,0xf7,0xd9,0x75,0xf1,0xcc};
+    compare(neg,false);
     hint_and_remap();
     multiply();
+    shift();
     cancel();
     for (unsigned i=0;i<8;++i) {
         std::jthread other(pressure);
