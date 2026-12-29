@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <zlib.h>
 
@@ -69,9 +70,19 @@ public:
     }
 };
 
+inline constexpr auto rejection_name = "rejected.ps5gpu";
+inline constexpr size_t range_limit = max_payload + 16 + 32 * max_ranges;
+inline constexpr size_t rejection_limit = max_submission_bytes + range_limit + max_journal;
+
+inline bool diagnostic_token(std::string_view value) {
+    return !value.empty() && value.size() <= 128 &&
+           value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
+               std::string_view::npos;
+}
+
 // Inspired by AnyPS5 7251c7a8 SubmissionCapture.cpp and FrameCapture.cpp.
-// Persist a submission before attempting execution. A final unretired submit
-// is useful evidence for diagnosing precisely the operation that failed.
+// Accepted work may remain unretired (e.g. REWIND). A rejected attempt
+// is separate and never consumes a submission index.
 class Writer {
     fs::path directory;
     int fd = -1;
@@ -161,6 +172,55 @@ public:
         require(pending, "unexpected_capture_retire");
         record("retire " + std::to_string(count));
         pending = false;
+    }
+    // Only after sealing the prefix. Never advance order, serials or event count.
+    void rejected(std::string_view stage, std::string_view reason,
+                  const SubmissionCapture* capture = nullptr, bool inventoried = false,
+                  std::span<const Resource> extra = {}, std::span<const BufferRange> missing = {},
+                  const OfflineDisplay* display = nullptr, bool fresh = false,
+                  std::span<const uint64_t> ticks = {}) const {
+        require(fd == -1 && !pending && diagnostic_token(stage) && diagnostic_token(reason) &&
+                ticks.size() <= max_submission_words && (capture || !inventoried), "invalid_rejection");
+        std::vector<uint8_t> frame, ranges;
+        if (capture) {
+            auto trial = order;
+            trial.observe(capture->queue_id, capture->sequence);
+            frame = encode_submission(*capture);
+            ranges = encode_ranges(extra, missing);
+        }
+        if (display) display->validate();
+        std::vector<uint8_t> data{'P','S','5','R',1};
+        auto put = [&](uint64_t n) {
+            for (unsigned i = 0; i < 8; ++i) data.push_back(uint8_t(n >> (8*i)));
+        };
+        auto token = [&](std::string_view t) {
+            put(t.size());
+            data.insert(data.end(), t.begin(), t.end());
+        };
+        put(count); put(length); put(crc);
+        token(stage); token(reason);
+        put(inventoried && missing.empty());
+        put(fresh && !seen_graphics && capture && capture->queue_id == 1 && capture->sequence != 1);
+        put(display ? display->addresses.size() : 0);
+        if (display) {
+            put(display->handle); put(display->width); put(display->height);
+            put(display->mode); put(display->pitch); put(display->format); put(display->start);
+            for (auto address : display->addresses) put(address);
+        }
+        put(ticks.size());
+        for (auto tick : ticks) put(tick);
+        put(frame.size());
+        data.reserve(data.size() + frame.size() + ranges.size() + 8);
+        data.insert(data.end(), frame.begin(), frame.end());
+        data.insert(data.end(), ranges.begin(), ranges.end());
+        put(checksum(data));
+        require(data.size() <= rejection_limit, "rejection_limit");
+        const auto temp = directory / ".rejected.tmp";
+        const auto target = directory / rejection_name;
+        save_capture(temp.c_str(), data);
+        const int result = link(temp.c_str(), target.c_str());
+        unlink(temp.c_str());
+        require(result == 0, "rejection_publish_failed");
     }
     void finish() {
         record("end " + std::to_string(count) + " " + std::to_string(crc));

@@ -92,8 +92,14 @@ int main(int argc, char** argv) try {
         writer.finish();
         return 0;
     }
-    if (argc != 2) return 2;
+    const bool reject = mode == "reject" || mode == "missing" || mode == "mismatch" || mode == "success";
+    if (argc != 2 && !reject && mode != "no-root" && mode != "prefix") return 2;
     stream::Writer writer(argv[1]);
+    if (mode == "no-root") {
+        writer.finish();
+        writer.rejected("packet", "invalid_descriptor");
+        return 0;
+    }
     SubmissionCapture release{Origin::generated, 33, 4, 0x100001040};
     release.commands = {0x4000, {0xc0064900, 0x528, 0x60000000, 0x2000, 1, 0, 0, 0}};
     std::array<Resource, 1> label{{{0x100002000, std::vector<uint8_t>(8)}}};
@@ -107,7 +113,16 @@ int main(int argc, char** argv) try {
     writer.submit(release); // prior label is the sole observation of this address
     writer.retire();
     release.sequence = 3;
-    release.commands.words[0] = 0xc006fe00;
+    if (mode != "success") release.commands.words[0] = 0xc006fe00;
+    if (reject || mode == "prefix") {
+        writer.finish();
+        if (reject) {
+            std::array<BufferRange, 1> absent{{{0x5000, 8}}};
+            writer.rejected("packet", mode == "mismatch" ? "different_failure" : "unsupported_operation",
+                            &release, true, {}, std::span(absent).first(mode == "missing" ? 1 : 0));
+        }
+        return 0;
+    }
     writer.submit(release); // captured but not retired
     writer.finish();
     return 0;
