@@ -1249,6 +1249,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool static_worker = static_selection_enabled();
     if (clockless || static_worker) {
         std::stop_callback cancel(prep.limits.cancel, [&] { engine->cancel(); });
+        launch_timing.prepare();
         const bool prepared = cpu::prepare_arm_session(*engine, prep.deadline);
         prep.check();
         if (static_worker) require_static_owner(*engine, prepared);

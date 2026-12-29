@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
 
 using namespace ps5::macos;
@@ -26,6 +27,40 @@ static NSTask *workerTask(NSString *executable, NSArray<NSString *> *arguments, 
     return task;
 }
 
+uint64_t staticLaunchTimeNS() {
+#if defined(STATIC_PYTHON) && defined(STATIC_PREBUILD) && defined(STATIC_BUILD)
+    const char *timing = std::getenv("PS5_ARM_LAUNCH_TIMING");
+    // Match Python's Darwin monotonic_ns (mach_absolute_time, excluding sleep).
+    if (timing && std::string_view(timing) == "1" && ps5::runtime::static_selection_enabled())
+        return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#endif
+    return 0;
+}
+
+// Drain stderr independently of stdout, including while the helper waits for
+// a selection. Discard private diagnostics and any incomplete or oversized line.
+static void forwardTimings(NSPipe *pipe) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int fd = pipe.fileHandleForReading.fileDescriptor;
+        char bytes[8192], line[4096];
+        size_t size = 0;
+        for (;;) {
+            ssize_t count = read(fd, bytes, sizeof bytes);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            for (ssize_t i = 0; i < count; ++i) {
+                if (size < sizeof line) line[size++] = bytes[i];
+                if (bytes[i] != '\n') continue;
+                std::string_view record(line, size);
+                if (size < sizeof line && (record.starts_with("ARM_PREBUILD ") ||
+                                           record.starts_with("ARM_LAUNCH ")))
+                    std::fwrite(line, 1, size, stderr);
+                size = 0;
+            }
+        }
+    });
+}
+
 @implementation PS5Runner {
     std::shared_ptr<GuestKeyboard> _keyboard;
     std::shared_ptr<RuntimeChannel> _runtime;
@@ -38,13 +73,26 @@ static NSTask *workerTask(NSString *executable, NSArray<NSString *> *arguments, 
 - (void)preload {
 #if defined(STATIC_PYTHON) && defined(STATIC_PREBUILD) && defined(STATIC_BUILD)
     if (_standby || !ps5::runtime::static_selection_enabled()) return;
+    const auto begin = staticLaunchTimeNS();
     NSTask *task = workerTask(@STATIC_PYTHON, @[@"-B", @STATIC_PREBUILD, @"--build-dir",
                                                 @STATIC_BUILD, @"--standby"], nil);
     NSPipe *input = [NSPipe pipe];
     task.standardInput = input;
     // An import failure or a concurrent Stop can close the reader before us.
-    if (fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 ||
-        ![task launchAndReturnError:nil]) return;
+    if (fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1) return;
+    NSPipe *timings = nil;
+    if (begin) {
+        timings = [NSPipe pipe];
+        task.standardError = timings;
+        NSMutableDictionary *env = task.environment.mutableCopy;
+        env[@"PS5_ARM_SPAWN_NS"] = @(staticLaunchTimeNS()).stringValue;
+        task.environment = env;
+    }
+    if (![task launchAndReturnError:nil]) return;
+    if (timings) {
+        std::fprintf(stderr, "ARM_APP spawn_ms=%.3f\n", (staticLaunchTimeNS() - begin) / 1e6);
+        forwardTimings(timings);
+    }
     _standby = task;
     _request = input.fileHandleForWriting;
 #endif
@@ -100,10 +148,15 @@ static NSTask *workerTask(NSString *executable, NSArray<NSString *> *arguments, 
     NSData *selection = nil;
     if (arguments.count == 3 && [arguments[0] isEqual:@"--window"] &&
         [arguments[2] isEqual:@"--auto"] && ps5::runtime::static_selection_enabled()) {
-        if (!keyboard && !runtime && [arguments[1] hasPrefix:@"/"] && executableSHA256.length == 64)
-            selection = [NSJSONSerialization dataWithJSONObject:@{@"source": arguments[1],
-                                                                   @"selected": executableSHA256}
-                                                        options:0 error:nil];
+        if (!keyboard && !runtime && [arguments[1] hasPrefix:@"/"] && executableSHA256.length == 64) {
+            NSMutableDictionary *payload = [@{@"source": arguments[1], @"selected": executableSHA256} mutableCopy];
+            if (_launchNS) {
+                payload[@"selection_ns"] = @(_selectionNS ?: _launchNS);
+                payload[@"launch_ns"] = @(_launchNS);
+                _selectionNS = _launchNS = 0;
+            }
+            selection = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        }
         if (!selection.length || selection.length > 32768 || !_standby) {
             NSString *reason = _standby ? @"invalid_selection" : @"static_preparation_unavailable";
             [self preload];

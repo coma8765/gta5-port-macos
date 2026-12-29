@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_CALL_AUDIT
+#include "arm_call_audit.hpp"
+#endif
 #include "fexcore.hpp"
 #ifdef PS5_FEX_BUILD_BLOCK_PROFILE
 #include <os/signpost.h>
@@ -2645,6 +2648,9 @@ void FexExecutor::frame(uint64_t sequence) {
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
     if (x.primary_execution) {
+#ifdef PS5_ARM_CALL_AUDIT
+        call_audit::boundary(sequence);
+#endif
 #ifdef FEXCORE_CHECKED_METRICS_V1
         if (x.hooks.collecting) {
             x.hooks.PreCompile(); // Include the last cold block before this frame.

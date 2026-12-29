@@ -4,8 +4,13 @@
 
 namespace ps5::macos { class RuntimeChannel; }
 
+// Returns zero unless static launch timing is enabled.
+uint64_t staticLaunchTimeNS();
+
 // Main thread only. A failed worker can still supply a diagnostic report.
 @interface PS5Runner : NSObject
+// Consumed once by a static launch, across any intervening inspection.
+@property(nonatomic) uint64_t selectionNS, launchNS;
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
  completion:(void (^)(NSDictionary *report, NSString *error, BOOL stopRequested))completion;
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments

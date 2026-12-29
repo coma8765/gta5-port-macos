@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_CALL_AUDIT
+#include "arm_call_audit.hpp"
+#endif
 #include "ps5/cpu.hpp"
 #include "native_session.hpp"
 #include "prt_detach.hpp"
@@ -2432,6 +2435,9 @@ public:
                 const auto before = remaining;
                 const auto start = time_fallback ? Clock::now() : Clock::time_point{};
                 result = resume_execution(retry_pc);
+#ifdef PS5_ARM_CALL_AUDIT
+                call_audit::reference(UINT64_MAX, before - remaining);
+#endif
                 executor->record_fallback(before - remaining, time_fallback ?
                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() : 0);
             } else if constexpr (PrimaryFex) {
@@ -2510,6 +2516,9 @@ public:
 #ifndef PS5_FEX_REPLAY
                 if (run.decline == FexExecutor::Decline::unsupported_vex && single_fallback &&
                     remaining > 2 && stream_stores(run.pc)) {
+#ifdef PS5_ARM_CALL_AUDIT
+                    call_audit::reference(UINT64_MAX, fallback_start - remaining);
+#endif
                     executor->record_fallback(fallback_start - remaining, time_fallback ?
                         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() : 0);
                     continue;
@@ -2524,6 +2533,17 @@ public:
                 remaining -= reserved;
                 result = resume_execution(std::nullopt);
                 remaining += reserved;
+#ifdef PS5_ARM_CALL_AUDIT
+                if (call_audit::trace && call_audit::trace->active()) {
+                    const auto count = fallback_start - remaining;
+                    uint64_t next{};
+                    uint8_t opcode{};
+                    const bool known = count == 1 && single_fallback && result == UC_ERR_OK &&
+                        uc_reg_read(engine.get(), UC_X86_REG_RIP, &next) == UC_ERR_OK &&
+                        uc_mem_read(engine.get(), run.pc, &opcode, 1) == UC_ERR_OK;
+                    call_audit::reference(known ? run.pc : UINT64_MAX, count, next, opcode);
+                }
+#endif
                 executor->record_fallback(fallback_start - remaining, time_fallback ?
                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() : 0);
                 if (gpu_failure) std::rethrow_exception(gpu_failure);

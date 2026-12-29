@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpu_launch.hpp"
+#include "launch_timing.hpp"
 #include "../../src/cpu/fex_goal30.hpp"
 #include "../../src/cpu/native_session.hpp"
 #include <cstdio>
@@ -26,6 +27,7 @@ inline void require_static_owner(const cpu::Engine& engine, bool prepared) {
     if (!prepared || !cpu::arm_runtime_available() || !cpu::arm_session_active(engine) ||
         engine.began_execution())
         throw std::runtime_error("arm_program_not_admitted");
+    launch_timing.accept();
     std::fprintf(stderr, "ARM_STATIC_OWNER admitted=1\n");
 }
 

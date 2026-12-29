@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_CALL_AUDIT
+#include "arm_call_audit.hpp"
+#endif
 #include "arm_native.hpp"
 #ifdef PS5_ARM_WARM_MODULES
 #include "native_module.hpp"

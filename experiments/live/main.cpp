@@ -739,6 +739,7 @@ static int arm_cold_preflight(const char* source) {
 }
 
 int main(int argc, char** argv) {
+    ps5::runtime::live_profile::launch_timing.begin();
     if (argc >= 3 && std::string_view(argv[2]) == "--arm-cold-preflight")
         return argc == 3 ? arm_cold_preflight(argv[1]) : 2;
     const bool windowed = argc > 1 && std::string_view(argv[1]) == "--window";
