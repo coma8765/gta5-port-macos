@@ -2971,12 +2971,12 @@ IndexedSlots indexed_slots(const CompiledModule& module, NSDictionary* abi, id<M
                 slots.storage.sizes[index+i] = Word(buffers[i].size());
             }
         } else if (it->kind == CompiledBindingKind::sampled_image) {
-            if (![@"sampled_image" isEqual:row[@"type"]] || index >= 128 ||
+            if (![@"sampled_image" isEqual:row[@"type"]] || index >= 128 || it->count>128-index ||
                 ![@"2d" isEqual:row[@"shape"]] || ![@"float" isEqual:row[@"sample_scalar"]])
                 fail("invalid_indexed_metal_image");
             slots.texture = index;
         } else {
-            if (![@"sampler" isEqual:row[@"type"]] || index >= 16) fail("invalid_indexed_metal_sampler");
+            if (![@"sampler" isEqual:row[@"type"]] || index >= 16 || it->count>16-index) fail("invalid_indexed_metal_sampler");
             slots.sampler = index;
         }
     }
@@ -3043,7 +3043,32 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
         }
         id<MTLTexture> image = nil;
         id<MTLSamplerState> sampler = nil;
-        if (!std::holds_alternative<std::monostate>(data.sample)) {
+        std::array<id<MTLTexture>,8> textures{};
+        const auto* nearest = std::get_if<IndexedNearestSamples>(&data.sample);
+        if (nearest) {
+            auto desc = [MTLSamplerDescriptor new];
+            desc.normalizedCoordinates = YES;
+            desc.sAddressMode = desc.tAddressMode = desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
+            desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterNearest;
+            desc.mipFilter = MTLSamplerMipFilterNearest;
+            desc.lodMaxClamp = 4095.f/256.f;
+            sampler = [device newSamplerStateWithDescriptor:desc];
+            if (!sampler) fail("indexed_sample_upload");
+            for (size_t i=0; i<nearest->images.size(); ++i) {
+                const auto& [view,bytes] = nearest->images[i];
+                const bool rg = view.format==TiledPixelFormat::rg16_float;
+                const auto format = rg ? MTLPixelFormatRG16Float : MTLPixelFormatRGBA8Unorm;
+                auto texture = metal::color_texture(device,format,view.width,view.height,MTLTextureUsageShaderRead);
+                std::vector<uint8_t> linear;
+                if (rg) {
+                    linear.resize(size_t(view.row_bytes())*view.height);
+                    realtime_detail::unpack_attachment(view,bytes,linear);
+                }
+                if (!metal::upload_color8(texture,0,rg ? linear : bytes,view.row_bytes()))
+                    fail("indexed_sample_upload");
+                textures.at(i)=texture;
+            }
+        } else if (!std::holds_alternative<std::monostate>(data.sample)) {
             auto desc = [MTLSamplerDescriptor new];
             desc.normalizedCoordinates = YES;
             desc.sAddressMode = desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -3083,7 +3108,12 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
             if (ps.push) bind_stage(device,encoder,ps.storage,false,in.draw.packet_word_offset,nullptr);
             for (size_t i = 0; i < streams.size(); ++i)
                 [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
-            if (image) {
+            if (nearest) {
+                for (size_t i=0; i<nearest->images.size(); ++i)
+                    [encoder setFragmentTexture:textures[i] atIndex:ps.texture+i];
+                for (size_t i=0; i<nearest->sampler_count; ++i)
+                    [encoder setFragmentSamplerState:sampler atIndex:ps.sampler+i];
+            } else if (image) {
                 [encoder setFragmentTexture:image atIndex:ps.texture];
                 [encoder setFragmentSamplerState:sampler atIndex:ps.sampler];
             }
