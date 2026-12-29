@@ -7,7 +7,7 @@
 #endif
 
 namespace ps5::cpu::detail {
-enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, variable_qword_shift, arithmetic_dword_shift, and_not,
+enum class VectorKind { load, store, float_lanes, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, variable_qword_shift, arithmetic_dword_shift, and_not,
                       broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, unpack_high, sad_bytes, widen,
                       permute_qwords, minimum, pack_dwords, pack_words, shift_words, shared_word_shift, word_product, add_bytes,
                       blend_immediate, broadcast_lane, broadcast_qword, duplicate_float, extract_lane128,

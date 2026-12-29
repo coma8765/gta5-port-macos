@@ -966,15 +966,9 @@ private:
             case 0x02: case 0x40: // VPHADDD / VPMULLD
             case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d: case 0x3e: case 0x3f:
             case 0x36: case 0x37: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x5a: case 0x78: case 0x79:
-            case 0x98: case 0x9a: case 0x9c: case 0x9e:
-            case 0xa8: case 0xaa: case 0xac: case 0xae:
-            case 0xb8: case 0xba: case 0xbc: case 0xbe:
-            case 0x99: case 0x9b: case 0x9d: case 0x9f:
-            case 0xa9: case 0xab: case 0xad: case 0xaf:
-            case 0xb9: case 0xbb: case 0xbd: case 0xbf:
                 return true;
             default:
-                return false;
+                return is_fma3_opcode(opcode);
             }
         case 3:
             if (opcode == 0x44 || opcode == 0xdf) return (op[2] & 3) == 1; // VPCLMULQDQ / VAESKEYGENASSIST
