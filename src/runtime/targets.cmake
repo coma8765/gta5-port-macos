@@ -185,9 +185,13 @@ if(BUILD_TESTING)
         endif()
         if(PS5_STB_VORBIS_FILE AND PS5_FFMPEG)
             set(tone "${CMAKE_CURRENT_BINARY_DIR}/ps5-tone.ogg")
-            add_test(NAME services.vorbis.tone COMMAND "${PS5_FFMPEG}" -v error -nostdin -y
+            # Generate on the build host. The archived tests may run without FFmpeg.
+            add_custom_command(OUTPUT "${tone}" COMMAND "${PS5_FFMPEG}" -v error -nostdin -y
                 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.256
-                -ac 2 -c:a vorbis -strict experimental "${tone}")
+                -ac 2 -c:a vorbis -strict experimental "${tone}"
+                DEPENDS "${PS5_FFMPEG}" VERBATIM)
+            target_sources(vorbis_test PRIVATE "${tone}")
+            add_test(NAME services.vorbis.tone COMMAND vorbis_test "${tone}" --inspect)
             set_tests_properties(services.vorbis.tone PROPERTIES FIXTURES_SETUP vorbis_tone TIMEOUT 10)
             add_test(NAME services.vorbis COMMAND vorbis_test "${tone}")
             set_tests_properties(services.vorbis PROPERTIES FIXTURES_REQUIRED vorbis_tone)

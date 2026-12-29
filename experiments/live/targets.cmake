@@ -251,7 +251,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     if(PS5_ARM_STATIC_LAUNCH)
         add_test(NAME runtime.native_checkpoint_graphics COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint.py" "${CMAKE_BINARY_DIR}"
-            "$<TARGET_FILE:scoped_validation_fixture>")
+            "$<TARGET_FILE:scoped_validation_fixture>" "$<TARGET_FILE:gpu_replay>")
         set_tests_properties(runtime.native_checkpoint_graphics PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
     endif()
     if(TARGET native_owner_test)
@@ -312,6 +312,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_test(NAME runtime.live_texture COMMAND live_texture_test)
     set_tests_properties(runtime.live_texture PROPERTIES SKIP_RETURN_CODE 77)
     if(TEST services.vorbis.tone)
+        add_dependencies(live_texture_test vorbis_test)
         add_test(NAME runtime.sample_stream COMMAND live_texture_test "${tone}")
         set_tests_properties(runtime.sample_stream PROPERTIES FIXTURES_REQUIRED vorbis_tone
                             TIMEOUT 10 SKIP_RETURN_CODE 77)

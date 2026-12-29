@@ -135,7 +135,7 @@ struct Checkpoints {
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Native saves are one-shot, after a completed dispatcher iteration.
         if (native_checkpoint && ((!load && !save) || request != CpuRequest::automatic ||
-            extended_mappings || large_mappings || capture || gpu_directory || shader_library ||
+            extended_mappings || large_mappings || capture || shader_library ||
             varied || failure || before_event || !nid.empty())) return false;
         // Checkpoint deadlines are relative to the unscaled host clock.
         if (enabled() && guest_clock_divisor != 1) return false;

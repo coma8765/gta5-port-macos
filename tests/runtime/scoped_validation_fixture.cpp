@@ -56,14 +56,15 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool clock = mode == "clock" || mode == "timeout";
     const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
-    const bool graphics = mode == "graphics";
+    const bool reject = mode == "graphics-reject";
+    const bool graphics = mode == "graphics" || reject;
     const auto allocate = graphics ? import(5, "B+vc2AO2Zrc", true) : 0;
     const auto reserve = graphics ? import(6, "7oxv3PPCumo", true) : 0;
     const auto map = graphics ? import(7, "L-Q3LEjIbgA", true) : 0;
     const auto agc_init = graphics ? bind(8, "23LRUSvYu1M#E#C") : 0;
     const auto shader = graphics ? bind(9, "f3dg2CSgRKY#E#C") : 0;
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
-    const bool continuation = graphics && iterations == 2;
+    const bool continuation = reject || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
     const auto slots = continuation ? 11u : graphics ? 10u : archive || clock ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
@@ -216,6 +217,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
             emit({0x48,0x83,0xf8,10});
             require_equal();
         }
+        if (reject) {
+            // Preserve the owned label and command range. Only the reserved word is invalid.
+            emit({0x48,0x8b,0x3d}); displacement(packet);
+            emit({0xc7,0x47,0x1c,1,0,0,0});
+            arg(packet);
+            checked_call(submit);
+        }
         call(missing); // only reached after both relocations and retirement
         if (continuation) emit({0xc3});
         return elf;
@@ -350,7 +358,7 @@ int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

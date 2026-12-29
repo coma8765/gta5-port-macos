@@ -44,6 +44,21 @@ by saving. Loading starts the usual per-launch watchdog and retains the
 remaining dispatch allowance. Keep the same seconds setting and unscaled
 guest clock.
 
+Add `--gpu-capture-dir NEW_DIR` to journal GPU submissions across a native
+save. The save never resets the writer or its budget. Each launch allows
+512 MiB of accepted frame and range files plus the existing 16 MiB index
+and one bounded rejection sidecar. On payload or submission count exhaustion,
+`capture_limit` ends the recorded history. Execution continues. A later
+rejection can still report its stage and reason with `missing_evidence`.
+Recording failures report `gpu_capture_incomplete=1` on stderr. An unfinished
+index cannot establish replay.
+
+Restore always requires a new journal directory when capturing. Earlier
+retirements or suspensions add a checksum-covered `missing_prefix` record.
+Only the suffix is inventoried. Rendering fails without emitting frames,
+and a rejected attempt reports `missing_evidence` even with all local inputs.
+Only offline replay with matching stage and reason establishes reproduction.
+
 The v5 identity binds the running Mach-O UUID, modules, bindings, automatic
 memory and service limits, and renderer configuration. Rebuilds can require
 recapture. The owner must pass fresh admission before restore. The launcher
@@ -58,7 +73,7 @@ damage only. The automatic 8 GiB direct allocation policy stays in effect,
 with a separate snapshot cap of 4 GiB mapped, 262144 mapping records,
 65 CPU contexts and 5 GiB on disk. Fragmented allocations, merged backing
 views, outstanding graphics or callback work without a representation,
-external input, explicit mapping/CPU overrides, capture outputs and
+external input, explicit mapping/CPU overrides, single-submission capture and
 pre-dispatch triggers are unsupported. Retired slot counters, register
 history, suspension and known indexed raster state survive. Missing raster
 history remains unknown. Ordinary checkpoints below retain their original
