@@ -176,6 +176,11 @@ public:
             if (!context.result && context.worker.fs == fs) return &context.worker;
         return nullptr;
     }
+    const ScopedWorkers::Worker* live_stack(uint64_t address) const {
+        for (const auto& [id, c] : contexts)
+            if (!c.result && address >= c.worker.bottom && address < c.worker.top) return &c.worker;
+        return nullptr;
+    }
     void finish(unsigned thread, uint64_t value) {
         auto& c = contexts.at(thread);
         if (c.exits.active() || c.exits.size()) throw std::runtime_error("worker_destructors_pending");
@@ -187,6 +192,19 @@ public:
         if (c.joining_fs)
             session.waits.notify_sleepers([&](uint64_t fs) { return fs == *c.joining_fs; });
         session.waits.wake();
+    }
+    // A completed joinable worker retains its stack until joined or
+    // detached. An in-flight join already owns that worker's result.
+    uint32_t detach(uint64_t fs) {
+        if (!fs) return 22;
+        for (auto& [id, c] : contexts) {
+            if (c.worker.fs != fs) continue;
+            if (c.joined) return 3;
+            if (c.worker.detached || c.joining_fs) return 22;
+            c.worker.detached = true;
+            return 0;
+        }
+        return 3;
     }
     uint32_t join(cpu::GuestMemory& memory, uint64_t self, uint64_t fs, uint64_t output) {
         // AnyPS5 7251c7a8 Pthread/src/Thread.cpp:1558-1622. A parked

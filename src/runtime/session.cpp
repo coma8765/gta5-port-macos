@@ -251,10 +251,13 @@ ThreadWaits::Pending ThreadWaits::resume_front() {
 
 // AnyPS5 7251c7a8 libkernel/Time/Time.cpp:534. Resume the saved
 // service after the interval so the live binding and return are rechecked.
-bool ThreadWaits::delay(const Event& event, uint64_t caller, uint32_t micros) {
+bool ThreadWaits::delay(const Event& event, uint64_t caller, uint64_t micros) {
     if (!micros || saved_caller) return false;
-    pause(event.thread);
-    timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
+    const auto now = services::GuestClock::steady_now();
+    const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(Clock::time_point::max() - now);
+    const auto wake = micros > uint64_t(remaining.count()) ? Clock::time_point::max()
+                                                          : now + std::chrono::microseconds(micros);
+    sleep_until_ready(event, caller, wake);
     return true;
 }
 Event ThreadWaits::resume_timer() {

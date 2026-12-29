@@ -6,6 +6,9 @@ namespace ps5::services {
 // FileAndHeap.cpp, StdioExtras.cpp (_Znam, _ZdaPv) and Strings.cpp.
 inline constexpr std::string_view calloc_nid = "2X5agFjKxMc";
 inline constexpr std::string_view memalign_nid = "Ujf3KzMvRmI";
+inline constexpr std::string_view reallocalign_nid = "OGybVuPAhAY";
+inline constexpr std::string_view posix_memalign_nid = "cVSk9y8URbc";
+inline constexpr std::string_view malloc_stats_fast_nid = "KuOuD58hqn4";
 inline constexpr std::string_view array_new_nid = "hdm0YfMa7TQ";
 inline constexpr std::string_view array_delete_nid = "MLWl90SFWNE";
 

@@ -55,9 +55,20 @@ void scaled_timer() {
     const auto began = Guest::steady_now();
     check(!delay(500) && !delay(500) && Guest::steady_now() - began >= 1ms,
           "serialized sleep lost guest deadline or skipped second delay");
+    unsigned deadlines{};
+    const auto target = Guest::steady_now() + 1ms;
+    check(!serial.waits.serialized_wait(sleep, 35, [&]() -> std::optional<uint32_t> {
+        if (serial.waits.sleep_until(sleep, 35, [&] { ++deadlines; return target; })) return {};
+        return 0;
+    }) && deadlines == 1 && Guest::steady_now() >= target, "absolute sleep rearmed on retry");
+    // This many whole seconds becomes zero if the microsecond delay is
+    // narrowed to 32 bits. Cancellation must still interrupt the timer.
+    constexpr uint64_t seconds = 1ull << 26;
+    check(serial.waits.delay(sleep, 36, seconds * 1000000) && !serial.has_runnable(),
+          "whole-second sleep wrapped into a zero delay");
     cancel = true;
     try {
-        delay(2000000);
+        serial.waits.next(traps);
         throw std::runtime_error("cancelled sleep completed");
     } catch (const std::runtime_error& error) {
         check(std::string_view(error.what()) == "cancelled", "wrong sleep cancellation");
@@ -361,6 +372,8 @@ int main() try {
           schedule.join(memory, parent_fs, parent_fs, result) == 11 &&
           schedule.join(memory, parent_fs, UINT64_MAX, result) == 3, "join identity");
     expect(join, "scoped_join_wait");
+    check(schedule.detach(0) == 22 && schedule.detach(UINT64_MAX) == 3 &&
+          schedule.detach(third.fs) == 22, "detach stole a pending join");
     session.waits.sleep_until_ready(pending, 42);
     ScopedWorkers::Worker fourth{};
     const auto child_arg = r.rcx;
@@ -381,6 +394,7 @@ int main() try {
     const auto saved_result = step(pending_exits, third, a);
     check(saved_result == child_arg && !read(result), "early worker result publication");
     schedule.finish(child.thread, *saved_result);
+    check(schedule.detach(third.fs) == 22, "detach stole completed result from joiner");
     check(schedule.join(memory, fourth.fs, third.fs, result) == 45 && !read(result),
           "completed result stolen from parked joiner");
     check_retry(42);
@@ -392,6 +406,7 @@ int main() try {
     session.waits.validate(42);
     check(!kernel_join(third.fs) && read(result) == child_arg && join() == 3 &&
           kernel_join(third.fs) == 0x80020003u, "join publication");
+    check(schedule.detach(third.fs) == 3, "detach accepted joined thread");
     engine->set_rax(parent, 0);
     const auto other = session.waits.next(traps);
     check(other.thread == fourth.thread && other.exit.trap_pc == ScopedWorkers::return_trap &&
@@ -414,6 +429,22 @@ int main() try {
     check(!sync(mutex_lock), "lock before wait");
     expect([&] { sync(cond_wait); }, "scoped_cond_release");
     session.waits.sleep_until_ready(resumed, 43);
+    for (bool live : {true, false}) {
+        ScopedWorkers::Worker target{};
+        check(!workers.create(attrs, r, false, target), "detach worker creation");
+        schedule.start(target, bridge, data + 320);
+        check(schedule.live_stack(target.bottom) && !schedule.live_stack(target.top), "live stack bounds");
+        if (live) check(!schedule.detach(target.fs) && schedule.live_worker(target.fs)->detached,
+                        "detach live thread");
+        const auto returned = session.waits.next(traps);
+        check(returned.thread == target.thread && returned.exit.trap_pc == ScopedWorkers::return_trap,
+              "detach changed worker execution");
+        schedule.finish(target.thread, returned.exit.state.rax);
+        check(!schedule.live_stack(target.bottom), "retired stack stayed live");
+        if (!live) check(!schedule.detach(target.fs), "detach exited thread");
+        check(schedule.detach(target.fs) == 22 && schedule.join(memory, parent_fs, target.fs, result) == 22,
+              "detached thread accepted a second owner");
+    }
     session.waits.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });
     session.waits.wake();
     expect([&] { session.waits.next(traps); }, "scoped_workers_blocked");
@@ -482,7 +513,7 @@ int main() try {
     next_session.waits.wake();
     check(next_session.waits.next(traps).thread == parent, "restart lost its own notification");
     next_session.waits.validate(99);
-    for (unsigned i = 4; i < ScopedWorkers::max_workers; ++i)
+    for (unsigned i = 6; i < ScopedWorkers::max_workers; ++i)
         check(!workers.create(attrs, r, false, second), "premature worker limit");
     const auto last = second.fs;
     check(workers.create(attrs, r, false, second) == 35 && read(r.rdi) == last &&

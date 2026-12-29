@@ -1,5 +1,5 @@
 #pragma once
-#include "services/guest_clock.hpp"
+#include "services/scoped_clock.hpp"
 #include "services/scoped_web.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -343,17 +343,9 @@ public:
             return fail(50); // ENETDOWN
         }
         if (p == 2) {
-            clockid_t clock{};
-            switch (id) {
-            case 0: case 9: case 10: case 13: clock = CLOCK_REALTIME; break;
-            case 4: case 5: case 7: case 8: case 11: case 12: clock = CLOCK_MONOTONIC; break;
-            case 14: clock = CLOCK_THREAD_CPUTIME_ID; break;
-            case 15: clock = CLOCK_PROCESS_CPUTIME_ID; break;
-            default: return fail(22);
-            }
-            timespec now{};
-            if (GuestClock::read(clock,&now)) return fail(22);
-            return put(m,r.rsi,std::array<int64_t,2>{now.tv_sec,id==13 ? 0 : now.tv_nsec}) ? 0 : fail(14);
+            std::array<int64_t,2> now{};
+            if (auto error = read_scoped_clock(id, now)) return fail(error);
+            return put(m,r.rsi,now) ? 0 : fail(14);
         }
         if (p == 7) return uint32_t(getpid());
         if (p == 12) {

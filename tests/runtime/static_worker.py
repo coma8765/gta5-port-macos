@@ -61,6 +61,15 @@ def check(build, fixture, folder):
         assert report['current'] and report['history'] and not report['worker_retirements_dropped']
         return report['current'], report['history'], report['worker_lifecycle']
 
+    # Resolve all three core libraries on a signed ARM64 worker. The guest
+    # checks individual returns and reaches the marker only after a failed
+    # once callback, a successful retry and a cached third call.
+    core = folder / 'core'
+    subprocess.run([fixture, core, '1', 'core'], check=True)
+    worker, _ = prepare(core)
+    current, _, _ = run(worker, core, 12)
+    assert current['nid'] == 'BBBBBBBBBBB' and current['args'][:3] == [1, 2, (1 << 64) - 1], current
+
     expected = {game: run(build / 'ps5_live', game, count, reference=True)
                 for game, count in games.items()}
     with ThreadPoolExecutor(max_workers=2) as pool:

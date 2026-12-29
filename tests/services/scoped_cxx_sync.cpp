@@ -21,8 +21,9 @@ struct Memory final : cpu::GuestMemory {
     std::array<uint64_t, 8> words{};
     bool writable = true;
     cpu::CopyResult read(uint64_t slot, std::span<uint8_t> bytes) override {
-        if (slot % 8 || slot >= sizeof(words) || bytes.size() != 8) return cpu::CopyResult::unmapped;
-        std::memcpy(bytes.data(), &words[slot / 8], 8);
+        if (slot % 8 || slot > sizeof(words) || bytes.size() > sizeof(words) - slot)
+            return cpu::CopyResult::unmapped;
+        std::memcpy(bytes.data(), &words[slot / 8], bytes.size());
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t slot, std::span<const uint8_t> bytes) override {
@@ -114,6 +115,30 @@ int main() {
         expect("scoped_mutex_locked", [&] { call(destroy_mutex, 1, mutex); });
         check(!call(unlock, 1, mutex) && call(destroy_mutex, 1, mutex) == 77);
     }
+    constexpr uint64_t lazy = 32, target = 48;
+    auto timed = [&](uint64_t t) {
+        return sync.dispatch(timed_condition_nid, m, {.rdi=cond, .rsi=lazy, .rdx=t}, 1);
+    };
+    check(call(mutex_try_nid, 1, lazy) == 0 && call(mutex_try_nid, 1, lazy) == 3);
+    check(call(mutex_try_nid, 2, lazy) == 3);
+    expect("invalid_cxx_xtime", [&] { timed(target + 8); });
+    check(call(mutex_try_nid, 2, lazy) == 3); // Bad input never released the mutex.
+    expect("scoped_cond_release", [&] { timed(target); });
+    check(sync.condition_deadline(1) <= GuestClock::steady_now());
+    check(!call(mutex_try_nid, 2, lazy) && !call(signal, 2, cond));
+    check(!sync.condition_signalled(1)); // A late signal cannot cancel a timeout.
+    expect("scoped_lock_wait", [&] { timed(target); });
+    check(!call(unlock, 2, lazy) && timed(target) == 2 && call(mutex_try_nid, 2, lazy) == 3);
+    m.words[6] = INT64_MAX;
+    m.words[7] = 1000000000;
+    expect("invalid_cxx_xtime", [&] { timed(target); });
+    m.words[7] = 0;
+    expect("scoped_cond_release", [&] { timed(target); });
+    check(sync.condition_deadline(1) == std::chrono::steady_clock::time_point::max());
+    check(!call(signal, 2, cond) && sync.condition_signalled(1));
+    check(!timed(0) && !sync.condition_deadline(1)); // Target was copied before suspension.
+    check(!call(unlock, 1, lazy) && call(destroy_mutex, 1, lazy) == 77);
+    check(call(mutex_try_nid, 1, lazy) == 4);
     check(call(destroy_cond, 1, cond) == 77 && !m.words[2]);
     check(call(destroy_cond, 1, cond) == 77);
 }

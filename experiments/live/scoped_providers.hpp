@@ -23,6 +23,10 @@
 #include "services/scoped_dialogs.hpp"
 #include "services/callback_nids.hpp"
 #include "services/scoped_cxx.hpp"
+#include "services/scoped_cxx_lifetime.hpp"
+#include "services/scoped_kernel_core.hpp"
+#include "services/scoped_libc_core.hpp"
+#include "services/scoped_posix_io.hpp"
 #include "services/scoped_memory.hpp"
 #include "services/scoped_vm.hpp"
 #include "services/scoped_batch.hpp"
@@ -56,6 +60,7 @@ using runtime::scoped_posix_usleep_nid;
 inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
+inline constexpr uint64_t scoped_divide_trap = scoped_services + 0x140;
 inline constexpr uint64_t scoped_tls_trap = scoped_services + 0x342;
 inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
 
@@ -90,6 +95,7 @@ inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
 
 inline constexpr std::string_view scoped_kernel_join_nid = "onNY9Byn-W8";
 inline constexpr std::string_view scoped_kernel_exit_nid = "3kg7rT0NQIs";
+inline constexpr std::string_view posix_equal_nid = "7Xl257M4VNI", posix_detach_nid = "+U1R4WtXvoc";
 
 // scePthreadCreate already has a primary trap and takes the optional name in R8.
 constexpr std::string_view scoped_worker_operation(std::string_view nid) {
@@ -235,6 +241,22 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
                 offset += 2;
             }
         };
+        // Keep the revision and library local to these offers. A kernel
+        // or Unity export cannot borrow a POSIX errno wrapper.
+        const bool core = dep.abi == 0x209 && dep.module_bits == 0x101 && dep.library_bits == 1 &&
+                          dep.startup == NativeStartup::stateless;
+        if (core && dep.dependency == "libkernel.prx" && dep.module == "libkernel") {
+            if (dep.library == "libScePosix") {
+                install_group(std::array{posix_equal_nid, posix_detach_nid}, 0x2d4);
+                install_group(services::posix_io_nids, 0x2d8);
+                static_assert(0x2d8 + 2 * services::posix_io_nids.size() <= 0x300);
+            }
+            if (dep.library == "libkernel") {
+                install_group(std::array{services::kernel_fchmod_nid}, 0x370);
+                install_group(services::scoped_kernel_core_nids, 0x380);
+                static_assert(0x380 + 2 * services::scoped_kernel_core_nids.size() <= 0x400);
+            }
+        }
         if (dep.dependency == web_model_module && dep.library == "libSceNpCppWebApi") {
             uint64_t pc = web_model_first;
             for (auto method : web_methods) {
@@ -268,6 +290,16 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
                 if (!std::ranges::count(services::callback_allocation_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
             install(services::memalign_nid);
+            if (core && dep.module == "libc" && dep.library == "libc") {
+                install_group(std::array{services::scoped_clock_nid, services::mutex_try_nid,
+                    services::timed_condition_nid, services::thread_sleep_nid}, 0x120);
+                install_group(services::scoped_cxx_lifetime_nids, 0x130);
+                static_assert(scoped_services + 0x130 + 2 * services::scoped_cxx_lifetime_nids.size() <= scoped_divide_trap);
+                for (auto nid : services::libc_core_nids) {
+                    if (nid == services::udivti3_nid) install_group(std::array{nid}, scoped_divide_trap - scoped_services);
+                    else install(nid);
+                }
+            }
             if (next > batch_first) throw std::runtime_error("scoped_callback_batch_collision");
         }
         if (dep.dependency == "libSceAvPlayer.native.prx" && dep.module == "libSceAvPlayer" &&

@@ -17,6 +17,8 @@ namespace ps5::services {
 // ps5rs 6122a08e libkernel.txt, Create, Delete, Set, Wait.
 inline constexpr std::array<std::string_view, 4> scoped_event_flag_nids{
     "BpFoboUJoZU", "8mql9OcQnd4", "IOnSvHzqu6A", "JTvBflhYazQ"};
+inline constexpr std::string_view scoped_clear_event_flag_nid = "7uhBFWRAS60";
+inline constexpr std::string_view scoped_cancel_event_flag_nid = "PZku4ZrXJqg";
 
 // AnyPS5 7251c7a8 libkernel/EventFlag/src/EventFlag.cpp.
 // The scoped scheduler retries a parked import with its original registers.
@@ -26,7 +28,7 @@ class ScopedEventFlag {
     using Deadline = std::optional<Clock::time_point>;
     static constexpr uint32_t base = 0x80020000, denied = base + 1, missing = base + 3,
         exhausted = base + 12, deleted = base + 13, fault = base + 14, invalid = base + 22,
-        expired = base + 60, long_name = base + 63;
+        expired = base + 60, long_name = base + 63, canceled = base + 85;
     struct Flag {
         uint64_t bits;
         uint32_t attr;
@@ -148,13 +150,28 @@ public:
         if (nid == ids[3]) {
             auto w = std::ranges::find(waits, fs, &Wait::fs);
             if (w != waits.end()) return resume(m, request, w);
-        } else if (nid != ids[1] && nid != ids[2]) throw std::runtime_error("unknown_event_flag");
+        } else if (nid != ids[1] && nid != ids[2] && nid != scoped_clear_event_flag_nid &&
+                   nid != scoped_cancel_event_flag_nid) throw std::runtime_error("unknown_event_flag");
         auto it = flags.find(r.rdi);
         if (it == flags.end()) return missing;
         auto& flag = it->second;
+        if (nid == scoped_clear_event_flag_nid) {
+            flag.bits &= r.rsi;
+            return 0;
+        }
         const auto now = GuestClock::steady_now();
         const auto before = flag.bits;
         if (nid == ids[2]) flag.bits |= r.rsi;
+        if (nid == scoped_cancel_event_flag_nid) {
+            // Publish the count before changing the pattern or releasing waiters.
+            if (r.rdx) {
+                const auto count = std::ranges::count_if(waits, [&](const Wait& w) {
+                    return w.handle == r.rdi && !w.status && !w.elapsed(now);
+                });
+                if (!store(m, r.rdx, uint32_t(count))) return fault;
+            }
+            flag.bits = r.rsi;
+        }
         bool busy = false;
         for (auto& w : waits) {
             if (w.handle != r.rdi || w.status) continue;
@@ -163,6 +180,8 @@ public:
                 w.result = before;
             } else if (nid == ids[1]) {
                 w.status = deleted;
+            } else if (nid == scoped_cancel_event_flag_nid) {
+                w.status = canceled;
             } else if (nid == ids[2] && matches(flag.bits, w)) {
                 w.result = flag.bits;
                 w.status = 0;

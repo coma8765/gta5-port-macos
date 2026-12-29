@@ -55,10 +55,28 @@ class FallbackKernel {
     std::array<Key, 512> keys{};
 
 public:
+    // Retiring a guest thread removes its name along with its scheduling
+    // and key records. No host thread metadata is changed.
+    struct Metadata {
+        std::map<uint64_t, std::array<uint8_t, 32>> names;
+        std::array<uint8_t, 8> uuid_node{};
+        uint64_t uuid_time{};
+        uint32_t gpo{};
+    } metadata;
+
     template<class A> void checkpoint(A& ar) {
-        ar(current_fs, threads, next_tid, origin, keys);
+        // Preserve legacy archives when no optional state exists.
+        // UINT64_MAX cannot be a mapped guest thread FS base.
+        auto tag = metadata.names.empty() && !metadata.uuid_time && !metadata.gpo ? current_fs : UINT64_MAX;
+        ar(tag);
+        if (tag == UINT64_MAX) ar(current_fs, metadata);
+        else { current_fs = tag; metadata = {}; }
+        ar(threads, next_tid, origin, keys);
         if (!threads.contains(main_fs) || !threads.contains(current_fs))
             throw std::runtime_error("checkpoint_kernel_thread");
+        for (const auto& [fs, name] : metadata.names)
+            if (!threads.contains(fs) || name.back()) throw std::runtime_error("checkpoint_kernel_name");
+        if (metadata.uuid_time >= (uint64_t{1} << 60)) throw std::runtime_error("checkpoint_kernel_uuid");
     }
 
     static constexpr uint64_t clip_affinity(uint64_t mask) { return mask & process_mask; }
@@ -87,6 +105,14 @@ public:
         current_fs = fs;
     }
 
+    bool registered(uint64_t fs) const { return threads.contains(fs); }
+
+    uint64_t elapsed_ns() const {
+        const auto now = sample();
+        if (now <= origin) return 0;
+        return uint64_t(now.time_since_epoch().count()) - uint64_t(origin.time_since_epoch().count());
+    }
+
     void retire_thread(uint64_t fs) {
         auto it = threads.find(fs);
         if (fs == main_fs || it == threads.end()) throw std::runtime_error("invalid_kernel_thread");
@@ -96,13 +122,15 @@ public:
             if (keys[i].used && keys[i].destructor && it->second.values[i])
                 throw std::runtime_error("unsupported_thread_key_destructor");
         threads.erase(it);
+        metadata.names.erase(fs);
         if (current_fs == fs) current_fs = main_fs;
     }
 
     // AnyPS5 7251c7a8 Pthread/Posix/Thread.cpp:32-42,272-310,547-552.
     // Scheduling parameters are guest metadata. Preserve POSIX copy order
     // and return positive errno values without changing host priorities.
-    uint64_t posix_sched(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+    uint64_t posix_sched(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                         bool kernel_order = false) {
         const auto& [set, get] = scoped_posix_sched_nids;
         if (nid != set && nid != get) throw std::runtime_error("unsupported_posix_sched");
         if (!r.rdx || (nid == get && !r.rsi)) return 22;
@@ -125,6 +153,9 @@ public:
             return address <= UINT64_MAX - 3 &&
                    memory.write(address, std::bit_cast<std::array<uint8_t, 4>>(value)) == cpu::CopyResult::ok;
         };
+        // The kernel getter copies the priority before the policy. Its
+        // POSIX wrapper reverses that order, observable on a late fault.
+        if (kernel_order) return store(r.rdx, it->second.priority) && store(r.rsi, it->second.policy) ? 0 : 14;
         return store(r.rsi, it->second.policy) && store(r.rdx, it->second.priority) ? 0 : 14;
     }
 
@@ -169,13 +200,7 @@ public:
         }
         if (nid == counter_frequency_nid) return Counter::frequency();
         if (nid == counter_nid) return Counter(origin).read(sample());
-        if (nid == "4J2sUJmuHZQ") {
-            const auto now = sample();
-            if (now <= origin) return 0;
-            const auto ns = uint64_t(now.time_since_epoch().count()) -
-                            uint64_t(origin.time_since_epoch().count());
-            return ns / 1000;
-        }
+        if (nid == "4J2sUJmuHZQ") return elapsed_ns() / 1000;
         if (nid == "g0VTBxfJyu0") return std::countr_zero(threads.at(current_fs).affinity);
         // Pthread/src/Thread.cpp scePthread{Set,Get}affinity. No host scheduling changes.
         if (nid == scoped_set_affinity || nid == scoped_get_affinity) {

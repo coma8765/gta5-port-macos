@@ -61,6 +61,35 @@ void limits() {
     reject("invalid_scoped_callback_nesting", [&] { enter(1, 0); });
     for (unsigned i = 1; i < 16; ++i) enter(i, i);
     reject("scoped_callback_depth", [&] { enter(16, 16); });
+
+    // Invalid aligned allocations bypass guest code without pushing a frame.
+    // Check both synchronous error returns and one forwarded allocation.
+    constexpr uint64_t guarded = first + 0x300;
+    stub(*engine, guarded);
+    ScopedCallbacks initial, bridge;
+    initial.install(*engine, guarded, outer, true);
+    bridge.inherit_slots(initial);
+    check(bridge.checks_arguments(guarded) && !bridge.checks_arguments(first), "allocator guard");
+    engine->write(outer, std::array<uint8_t, 6>{0xb8,42,0,0,0,0xc3});
+    engine->write(entry, std::array<uint8_t, 6>{0xe8,0,0,0,0,0xcc});
+    engine->write(entry + 1, std::bit_cast<std::array<uint8_t, 4>>(int32_t(guarded-entry-5)));
+    for (auto result : std::array<uint64_t, 3>{0, 22, UINT64_MAX}) {
+        const auto thread = engine->create({entry, top, stack});
+        runtime::Session session(*engine, std::array{thread}, 4, 64,
+                                 std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        const runtime::Trap traps[]{{guarded, guarded+1}, {guarded+14, guarded+15}, {entry+5, entry+6}};
+        const auto start = session.dispatch(traps);
+        check(start.exit.trap_pc == guarded, "allocator entry");
+        engine->set_rax(thread, result);
+        if (result == UINT64_MAX) {
+            bridge.enter(guarded, start.exit.state, entry+5);
+            const auto returned = session.dispatch(traps);
+            check(bridge.finish(returned.exit.trap_pc, returned.exit.state, engine->memory()), "allocator callback");
+        }
+        const auto done = session.dispatch(traps);
+        check(done.exit.trap_pc == entry+5 && done.exit.state.rsp == top && !bridge.active() &&
+              done.exit.state.rax == (result == UINT64_MAX ? 42 : result), "allocator guard return");
+    }
 }
 
 void np_notifications() {

@@ -47,7 +47,28 @@ inline bool operator_new_binding(const loader::Binding& binding, uint64_t trap) 
 // range RW before enabling heap services. Metadata stays outside guest RAM.
 class Heap {
 public:
-    template<class A> void checkpoint(A& ar) { ar(available_, live_, secondary_enabled_); }
+    template<class A> void checkpoint(A& ar) {
+        ar(available_, live_, secondary_enabled_);
+        if (ar.loading()) {
+            in_use_ = 0;
+            for (const auto& [_, block] : live_) {
+                if (block.size > request_limit() || extent(block.size) > mapped_size() - in_use_)
+                    throw std::runtime_error("checkpoint_heap_usage");
+                in_use_ += extent(block.size);
+            }
+            peak_ = in_use_;
+        }
+    }
+
+    // Store the high-water mark separately to preserve legacy heap archives.
+    template<class A> void checkpoint_usage(A& ar) {
+        ar(peak_);
+        if (peak_ < in_use_ || peak_ > mapped_size()) throw std::runtime_error("checkpoint_heap_usage");
+    }
+
+    uint64_t mapped_size() const { return capacity + (secondary_enabled_ ? secondary_size_ : 0); }
+    uint64_t in_use() const { return in_use_; }
+    uint64_t peak_in_use() const { return peak_; }
 
     static constexpr uint64_t base = 0x50000000;
     static constexpr uint64_t capacity = 16 * 1024 * 1024;
@@ -64,6 +85,7 @@ private:
     };
     std::map<uint64_t, Block> available_{{base, {capacity}}};
     std::map<uint64_t, Block> live_;
+    uint64_t in_use_{}, peak_{};
     bool secondary_enabled_{};
     // Host-selected extent is part of the checkpoint identity. Preserve the
     // legacy wire format and never take the capacity from a saved free list.
@@ -177,6 +199,8 @@ public:
                 available_.insert(std::move(remainder));
             }
         }
+        in_use_ += extent(size);
+        peak_ = std::max(peak_, in_use_);
         AllocationTrace::event("alloc", address - base, extent(size));
     }
 
@@ -189,15 +213,16 @@ public:
     // https://pubs.opengroup.org/onlinepubs/9799919799/functions/realloc.html
     // Only positive sizes. Reserve a distinct replacement and keep the old
     // block live until the checked prefix transfer has committed.
-    uint64_t prepare_realloc(cpu::GuestMemory& memory, uint64_t pointer, uint64_t size) const {
-        if (!size) throw std::runtime_error("unsupported_realloc_zero");
-        if (!pointer) return candidate(size);
+    uint64_t prepare_realloc(cpu::GuestMemory& memory, uint64_t pointer, uint64_t size,
+                             uint64_t aligned_to = 0) const {
+        if (!size && !aligned_to) throw std::runtime_error("unsupported_realloc_zero");
+        if (!pointer) return candidate(size, aligned_to);
         const auto old = live_.find(pointer);
         if (old == live_.end() || old->second.aligned_to) {
             AllocationTrace::event("invalid_realloc");
             throw std::runtime_error("invalid_heap_realloc");
         }
-        const auto replacement = candidate(size);
+        const auto replacement = candidate(size, aligned_to);
         if (!replacement) return 0;
         const auto count = std::min(old->second.size, size);
         if (count) {
@@ -233,6 +258,7 @@ public:
     void retire_callable(uint64_t address) {
         if (!owns(address, 16) || !releasable(address)) throw std::runtime_error("invalid_worker_delete");
         live_.erase(address);
+        in_use_ -= extent(16);
         AllocationTrace::event("retire", address - base);
     }
 
@@ -247,6 +273,7 @@ public:
 
         // Reuse the allocation's node so free cannot need new metadata.
         block.mapped().size = extent(block.mapped().size);
+        in_use_ -= block.mapped().size;
         auto next = available_.lower_bound(address);
         if (next != available_.begin()) {
             auto prev = std::prev(next);

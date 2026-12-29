@@ -34,10 +34,11 @@ struct ScopedProcess {
 
     uint64_t replacement(std::string_view nid) const {
         if (nid == "bzQExy189ZI") return initialize;
-        constexpr std::array<std::string_view, 5> heap_nids{
-            malloc_nid, free_nid, calloc_nid, realloc_nid, memalign_nid};
+        constexpr std::array<std::string_view, 7> heap_nids{
+            malloc_nid, free_nid, calloc_nid, realloc_nid, memalign_nid, reallocalign_nid, posix_memalign_nid};
         for (size_t i = 0; i < heap_nids.size(); ++i)
             if (nid == heap_nids[i]) return allocator[i];
+        if (nid == malloc_stats_fast_nid) return allocator[8];
         for (size_t i = 0; i < operator_nids.size(); ++i)
             if (nid == operator_nids[i]) return operators[i];
         return 0;

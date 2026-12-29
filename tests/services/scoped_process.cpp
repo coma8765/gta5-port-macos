@@ -151,6 +151,9 @@ int main() {
         check(r.initialize == bias + text && r.finalize == bias + text + 8);
         check(r.replacement("Ujf3KzMvRmI") == bias + text + 6 * 8);
         check(r.replacement(services::realloc_nid) == bias + text + 5 * 8);
+        check(r.replacement(services::reallocalign_nid) == bias + text + 7 * 8);
+        check(r.replacement(services::posix_memalign_nid) == bias + text + 8 * 8);
+        check(r.replacement(services::malloc_stats_fast_nid) == bias + text + 10 * 8);
         for (size_t i = 0; i < r.operators.size(); ++i)
             check(r.operators[i] == bias + text + 0x100 + 8 * i);
         services::ScopedCxx state(plan, r.parameters);

@@ -132,6 +132,24 @@ inline bool returning(uint64_t pc) {
            std::ranges::none_of(scoped_calls, [pc](auto c) { return c.pc == pc && c.terminal; });
 }
 
+// __udivti3 returns RDX:RAX. Use the ordinary service scratch register
+// for the high word, then publish it in guest code on every launch path.
+inline constexpr uint8_t divide_stub[]{0xcc, 0x4c, 0x89, 0xda, 0xc3}; // int3; mov rdx,r11; ret
+inline std::span<const uint8_t> service_stub(uint64_t pc) {
+    static constexpr uint8_t normal[]{0xcc, 0xc3}, terminal[]{0xcc, 0};
+    if (pc == scoped_divide_trap) return divide_stub;
+    return returning(pc) ? std::span(normal) : std::span(terminal);
+}
+
+inline bool service_fits(const auto& occupied, uint64_t pc, size_t size) {
+    auto next = occupied.upper_bound(pc);
+    if (next != occupied.end() && next->first - pc < size) return false;
+    auto it = occupied.lower_bound(pc);
+    if (it == occupied.begin()) return true;
+    const auto prior = std::prev(it)->first;
+    return pc - prior >= (prior == scoped_divide_trap ? sizeof(divide_stub) : 2);
+}
+
 inline std::set<uint64_t> verified_traps(const loader::Plan& plan, const services::NativeObjects& objects,
                                          loader::PluginResidents resident = {}) {
     using namespace loader;
@@ -261,9 +279,10 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     startup.init_env = InitEnv{init->value, prefix.resume_pc};
     for (const auto pc : service_traps) {
         if (!scoped_detail::returning(pc)) continue;
-        check(startup.targets.contains(pc) && !startup.targets.contains(pc + 1) && pc % page != page - 1,
-              "scoped_trap_collision");
-        engine.write(pc + 1, std::array<uint8_t, 1>{0xc3});
+        const auto code = scoped_detail::service_stub(pc);
+        check(startup.targets.contains(pc) && scoped_detail::service_fits(startup.targets, pc, code.size()) &&
+              pc % page <= page - code.size(), "scoped_trap_collision");
+        engine.write(pc + 1, code.subspan(1));
     }
     install_native_process(engine, process, top, scoped_stack_size, callbacks, startup);
     engine.write(json_pure_virtual, std::array<uint8_t, 1>{0xcc});

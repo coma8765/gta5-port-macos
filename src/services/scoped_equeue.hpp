@@ -20,6 +20,8 @@ inline constexpr std::array<std::string_view, 8> scoped_equeue_nids{
 };
 
 inline constexpr std::string_view scoped_agc_add_eq_event_nid = "w2rJhmD+dsE";
+inline constexpr std::string_view scoped_event_filter_nid = "23CPPI1tyBY";
+inline constexpr std::string_view scoped_delete_user_event_nid = "LJDwdSNTnDg";
 
 // AnyPS5 7251c7a8 libSceAgcDriver/State/src/Status.cpp and Eq/src/{Query,Event}.cpp.
 inline constexpr std::array<std::string_view, 8> scoped_driver_nids{
@@ -197,6 +199,12 @@ public:
             if (!result) throw std::runtime_error("equeue_would_block");
             return *result;
         }
+        if (nid == scoped_event_filter_nid) {
+            std::array<uint8_t, 2> bytes{};
+            if (!r.rdi || r.rdi > UINT64_MAX - 9 || m.read(r.rdi + 8, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("invalid_equeue_event");
+            return uint32_t(std::bit_cast<int16_t>(bytes));
+        }
         if (nid == get_id || nid == get_data) {
             const uint64_t at = nid == get_id ? 0 : 16;
             std::array<uint8_t, 8> bytes;
@@ -222,7 +230,7 @@ public:
             return uint32_t(nid == context ? event.data >> 16 : event.data);
         }
         const bool agc = nid == scoped_agc_add_eq_event_nid || nid == remove;
-        if (!agc && nid != add_ampr && nid != add_user && nid != trigger)
+        if (!agc && nid != add_ampr && nid != add_user && nid != trigger && nid != scoped_delete_user_event_nid)
             throw std::runtime_error("unsupported_equeue_call");
         if (agc && int32_t(r.rsi) < 0) throw std::runtime_error("invalid_agc_event_id");
         auto it = queues.find(r.rdi);
@@ -232,6 +240,11 @@ public:
         const auto id = uint64_t(int32_t(r.rsi));
         const auto filter = agc ? graphics : nid == add_ampr ? ampr : user;
         auto entry = find(queue, id, filter);
+        if (nid == scoped_delete_user_event_nid) {
+            if (entry == queue.end()) return error + 2;
+            queue.erase(entry);
+            return 0;
+        }
         if (nid == remove) {
             if (entry == queue.end()) throw std::runtime_error("unregistered_agc_event");
             queue.erase(entry);

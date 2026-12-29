@@ -211,8 +211,9 @@ void ScopedPlugins::install_traps(Image& image, const Targets& targets) {
                 if (auto it = other.targets.find(pc); it != other.targets.end())
                     check(compatible(*it->second), "ambiguous_plugin_service");
             if (!extra_traps.contains(pc)) {
-                check(!startup.targets.contains(pc + 1) && !startup.targets.contains(pc - 1) &&
-                      !extra_traps.contains(pc + 1) && !extra_traps.contains(pc - 1), "plugin_trap_collision");
+                const auto bytes = scoped_detail::service_stub(pc).size();
+                check(pc - block <= page - bytes && scoped_detail::service_fits(startup.targets, pc, bytes) &&
+                      scoped_detail::service_fits(extra_traps, pc, bytes), "plugin_trap_collision");
                 auto first = startup.targets.lower_bound(block);
                 if (first == startup.targets.end() || first->first >= block + page) {
                     if (!extra_pages.contains(block)) engine.map(block, page, 5);
@@ -224,7 +225,7 @@ void ScopedPlugins::install_traps(Image& image, const Targets& targets) {
         if (!extra_traps[pc]++) allowed.push_back({pc, pc + 1});
         image.targets.emplace(pc, b);
         // Account for this slot before writing so rollback can release it.
-        if (publish) engine.write(pc, std::array<uint8_t, 2>{0xcc, uint8_t(scoped_detail::returning(pc) ? 0xc3 : 0)});
+        if (publish) engine.write(pc, scoped_detail::service_stub(pc));
     }
 }
 
@@ -239,7 +240,10 @@ void ScopedPlugins::release(uint32_t handle) {
         if (extra_pages.contains(block) && !--extra_pages.at(block)) {
             engine.unmap_module_segment(block, page);
             extra_pages.erase(block);
-        } else engine.write(pc, std::array<uint8_t, 2>{});
+        } else {
+            constexpr uint8_t zeros[sizeof(scoped_detail::divide_stub)]{};
+            engine.write(pc, std::span(zeros).first(scoped_detail::service_stub(pc).size()));
+        }
     }
     for (auto [start, size] : image.mappings | std::views::reverse)
         engine.unmap_module_segment(start, size);

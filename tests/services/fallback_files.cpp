@@ -2,6 +2,7 @@
 #include "services/heap.hpp"
 #include "services/random.hpp"
 #include "services/guest_files.hpp"
+#include "services/scoped_posix_io.hpp"
 
 using namespace ps5;
 
@@ -77,6 +78,42 @@ int main() {
         memory.data[path.size()] = 0;
         return call(op, base, flags);
     };
+    {
+        const auto& ids = services::posix_io_nids;
+        auto io = [&](std::string_view id, uint64_t a, uint64_t b = 0, uint64_t c = 0) {
+            return services::scoped_posix_io(id, other, memory, {.rdi=a, .rsi=b, .rdx=c}, base+128);
+        };
+        auto error = [&] {
+            uint32_t result;
+            std::memcpy(&result, memory.data.data()+128, 4);
+            return result;
+        };
+        constexpr std::string_view path = "/app0/dir/data";
+        std::copy(path.begin(), path.end(), memory.data.begin());
+        check(io(ids[0], base, 1) == UINT32_MAX && error() == 30);
+        const auto file = io(ids[0], base);
+        check(file == 3 && error() == 30);
+        check(io(ids[1], file, UINT64_MAX, 3) == UINT64_MAX && error() == 14);
+        check(io(ids[1], file, out, 3) == 3 && memory.data[4098] == 2);
+        check(io(ids[2], file, 0x8002000e) == 0x8002000e && io(ids[2], file, -1, 2) == length - 1);
+        check(!io(ids[3], file, out) && io(ids[3], file, 0) == UINT32_MAX && error() == 14);
+        check(io(ids[4], file, 0) == UINT32_MAX && error() == 22);
+        check(io(ids[5], file) == UINT32_MAX && error() == 30);
+        check(io(services::kernel_fchmod_nid, 127) == err + 9 && error() == 30);
+        check(io(services::kernel_fchmod_nid, file) == err + 30);
+        check(io(ids[6], file) == UINT32_MAX && error() == 30);
+        check(io(ids[7], file, out, 1) == UINT64_MAX && error() == 9);
+        check(io(ids[7], 1, out, 16) == 16 && io(ids[7], 2, 0, 1) == UINT64_MAX && error() == 14);
+        for (auto id : {ids[8], ids[9]}) {
+            check(io(id, file) == UINT64_MAX && error() == 38);
+            check(io(id, 123) == UINT64_MAX && error() == 9);
+        }
+        for (size_t i=10; i<ids.size(); ++i) check(io(ids[i], base, base) == UINT32_MAX && error() == 30);
+        check(io(ids[12], base, UINT64_MAX) == UINT32_MAX && error() == 14);
+        check(!other.dispatch(cl, memory, {.rdi=file}));
+        check(io(ids[1], file, out, 1) == UINT64_MAX && error() == 9);
+        tree.stats = 0;
+    }
     check(call(op, 0) == err + 14);
     check(call(op, base - 1) == err + 14);
     std::fill_n(memory.data.begin(), 4096, 'x');

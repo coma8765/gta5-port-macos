@@ -124,6 +124,7 @@ public:
     }
 
     bool condition_signalled(uint64_t fs) const { return sync.condition_signalled(fs); }
+    auto condition_deadline(uint64_t fs) const { return sync.condition_deadline(fs); }
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         if (nid == "bzQExy189ZI") {
@@ -141,7 +142,7 @@ public:
         }
         if (nid == guard_acquire_nid || nid == guard_release_nid || nid == guard_abort_nid)
             return guards.dispatch(nid, memory, r);
-        if (std::ranges::count(scoped_cxx_sync_nids, nid))
+        if (nid == mutex_try_nid || nid == timed_condition_nid || std::ranges::count(scoped_cxx_sync_nids, nid))
             return sync.dispatch(nid, memory, r, r.fs);
         throw std::runtime_error("unsupported_scoped_cxx");
     }
