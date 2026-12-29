@@ -20,7 +20,8 @@ void check(bool condition, const char* reason) {
 int main() try {
     FexMemory memory;
     arm_native::Dispatcher dispatch;
-    std::copy_n(image, sizeof(image), memory.map(code, 4096, 5));
+    std::copy_n(image, 4096, memory.map(code, 4096, 5));
+    std::copy_n(image+4096, sizeof(image)-4096, memory.map(code+4096, 4096, 5));
     auto* host = memory.map(data, 8192, 6);
     uint64_t r[16]{}, pc{};
     std::array<uint8_t,256> low{}, high{};
@@ -39,6 +40,11 @@ int main() try {
         std::memcpy(&v, host+offset, sizeof(v));
         return v;
     };
+    check(!dispatch.lookup(code+4096), "interior byte of ADD");
+    r[0] = 7;
+    check(run(0,4094) == 3 && pc == code+4101 && r[0] == 10, "full cross-page path");
+    r[0] = 7;
+    check(run(0,4095) == 2 && pc == code+4101 && r[0] == 10, "table suffix retirement");
     r[5] = data + 4092;
     r[0] = 42;
     check(run(0) == 5 && r[2] == 42 && word(4096) == 42, "cross-page store/load");

@@ -4,6 +4,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import emit, fuse, inventory
+from arm_static import discover
+from arm_tables import targets
 
 CASES = (
     '90 894500 8b4d00 894d04 8b5504',  # NOP, store, load, store, load
@@ -36,6 +38,23 @@ def generate(path):
     for j in (8, 9):
         seq = blocks[0x100000 + j * 32]
         assert len(fuse(seq, stack_singles=True)) == 2
+    # A guarded absolute table points into an existing straight-line path.
+    # The first ADD straddles the page. Its interior bytes are never legal entries.
+    base, table = 0x100000, 544
+    image.extend(b'\xcc' * (512-len(image)))
+    image.extend(bytes.fromhex('89 c1 48 89 4d f8 83 e8 01 77 0e 48 8b 7d f8 48 8d 15'))
+    image.extend((table - len(image) - 4).to_bytes(4, 'little', signed=True))
+    image.extend(bytes.fromhex('ff 24 fa cc'))
+    image.extend(b'\xcc' * (table-len(image)))
+    for offset in (4095, 4096):
+        image.extend((base+offset).to_bytes(8, 'little'))
+    image.extend(b'\xcc' * (4094-len(image)))
+    image.extend(bytes.fromhex('90 83 c0 01 83 c0 02 cc'))
+    static = discover(image, base, base+4094, seeds=[(512, 'symbol')], providers=(targets,))
+    extra, ranges, starts = inventory(static, len(static))
+    blocks.update(extra)
+    spans.extend(ranges)
+    observed.update(starts)
     path.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
     path.with_suffix('.inc').write_text(','.join(map(str, image)) + '\n')
 
